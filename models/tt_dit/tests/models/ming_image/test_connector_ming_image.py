@@ -2,166 +2,108 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ming-Image connector (proj_in -> 28 bidirectional Qwen2 layers -> norm -> proj_out) on a 4x8 Blackhole Galaxy with
-the real weights, both spec prompts, against transformers' Qwen2 on the CPU (the class the reference pipeline loads)
-in bf16 and fp32.
+"""Ming-Image connector (proj_in, bidirectional Qwen2 layers, norm, proj_out) against transformers' Qwen2 on the CPU.
 
-- test_connector_layers: single layers (0, 13, 27) from the CPU reference's bf16 hidden state at that layer.
-- test_connector: the whole path from the MLLM's query states (MING_REFERENCE/cpu), against the reference pipeline's
-  saved outputs and the CPU fp32 run; the warm time.
+Each layer's own update (output minus input) is checked from the layer's input on device, since the residual would hide
+a wrong one; then the whole output.
 
-The CPU layers run with the pipeline's all-ones additive mask and `is_causal = False`, as the reference's
-`load_image_gen_modules` sets them, so the result does not depend on how a transformers version builds masks; the
-test checks that the CPU run reproduces the saved pipeline tensors.
+- random: a small connector with random weights and inputs. Its attention logits are small, so it does not cover the
+  real model's logits of ~7000, where the attention precision matters most.
+- checkpoint: the real weights with random query states. These are not the MLLM's own states, so it need not reach the
+  same logits either; the pipeline's CLIP floors are the check on those.
 """
-
-from __future__ import annotations
-
-import copy
-import functools
-import time
 
 import pytest
 import torch
-from loguru import logger
+from torch import nn
+from transformers import Qwen2Config, Qwen2Model
 
 import ttnn
-from models.tt_dit.encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
-from models.tt_dit.tests.models.ming_image.common import (
-    DEVICE_PARAMS,
-    MESH_SHAPE,
-    Checks,
-    load,
-    reference_dir,
-    weights_dir,
-)
-from models.tt_dit.utils import tensor as tensor_utils
 
-LAYERS = (0, 13, 27)
-PROMPTS = (0, 1)
-MESH_PARAMS = pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8"]
-)
+from ....encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+from ....pipelines.ming_image.pipeline_ming_image import resolve_weights_dir
+from ....utils import tensor
+from ....utils.check import assert_quality
+from .common import MESH_PARAMS
 
 
-class _CpuConnector:
-    def __init__(self, weights) -> None:
-        from safetensors import safe_open
-        from transformers import Qwen2ForCausalLM
+def _random_connector() -> tuple[MingConnectorConfig, Qwen2Model, dict[str, torch.Tensor]]:
+    """(config, reference, state dict); the weights are scaled so that no layer's update is small next to its input."""
+    config = MingConnectorConfig(
+        llm_hidden_size=128,
+        hidden_size=256,
+        intermediate_size=512,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        out_size=192,
+    )
+    reference = Qwen2Model(
+        Qwen2Config(
+            vocab_size=32,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            num_hidden_layers=config.num_layers,
+            num_attention_heads=config.num_heads,
+            num_key_value_heads=config.num_kv_heads,
+            rms_norm_eps=config.norm_eps,
+            rope_parameters={"rope_type": "default", "rope_theta": config.rope_theta},
+        )
+    )
+    for p in reference.parameters():
+        nn.init.normal_(p, std=p.shape[1] ** -0.5) if p.ndim == 2 else nn.init.uniform_(p, 0.5, 1.5)
+    state = {k: v for k, v in reference.state_dict().items() if not k.startswith("embed_tokens.")}
+    for name, size_in, size_out in (
+        ("proj_in", config.llm_hidden_size, config.hidden_size),
+        ("proj_out", config.hidden_size, config.out_size),
+    ):
+        state |= {f"{name}.{k}": v for k, v in nn.Linear(size_in, size_out).state_dict().items()}
+    return config, reference, state
 
-        model = Qwen2ForCausalLM.from_pretrained(weights / "connector", dtype=torch.float32, attn_implementation="sdpa")
-        self.m = {torch.float32: model.model.eval()}
-        self.m[torch.bfloat16] = copy.deepcopy(model.model).to(torch.bfloat16).eval()
-        for m in self.m.values():
-            for layer in m.layers:
-                layer.self_attn.is_causal = False
-        self.proj = {}
-        with safe_open(weights / "mlp" / "model.safetensors", "pt") as f:
-            for name in ("proj_in", "proj_out"):
-                w, b = f.get_tensor(f"{name}.weight"), f.get_tensor(f"{name}.bias")
-                lin = torch.nn.Linear(w.shape[1], w.shape[0])
-                lin.load_state_dict({"weight": w, "bias": b})
-                self.proj[(name, torch.float32)] = lin.eval()
-                self.proj[(name, torch.bfloat16)] = copy.deepcopy(lin).to(torch.bfloat16).eval()
 
-    @torch.no_grad()
-    def layers(
-        self, x: torch.Tensor, dtype: torch.dtype, start: int = 0, stop: int | None = None
-    ) -> list[torch.Tensor]:
-        """[input of layer `start`, ..., output of layer `stop - 1`]; `stop` None: all layers, then the final norm."""
-        m = self.m[dtype]
-        x = x.to(dtype)
-        pos = torch.arange(x.shape[1])[None]
-        cos_sin = m.rotary_emb(x, pos)
-        mask = torch.ones(1, 1, x.shape[1], x.shape[1], dtype=dtype)
-        out = [x]
-        for layer in m.layers[start : len(m.layers) if stop is None else stop]:
-            x = layer(x, attention_mask=mask, position_ids=pos, position_embeddings=cos_sin)
-            x = x[0] if isinstance(x, tuple) else x
-            out.append(x)
-        if stop is None:
-            out.append(m.norm(x))
+@MESH_PARAMS
+@pytest.mark.parametrize("weights", ["random", "checkpoint"])
+@torch.no_grad()
+def test_connector(*, mesh_device: ttnn.MeshDevice, weights: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(0)
+    if weights == "random":
+        config, reference, state = _random_connector()
+    else:
+        folder = resolve_weights_dir()
+        config, state = MingConnectorConfig.from_checkpoint(folder), load_connector_state_dict(folder)
+        reference = Qwen2Model.from_pretrained(folder / "connector", dtype=torch.float32)
+    query = torch.randn(1, 256, config.llm_hidden_size)
+    rope = reference.rotary_emb(query, torch.arange(256)[None])
+
+    def reference_layer(index: int, x: torch.Tensor) -> torch.Tensor:
+        layer = reference.layers[index]
+        layer.self_attn.is_causal = False  # with no mask: every token attends to every token
+        return layer(x, attention_mask=None, position_embeddings=rope)
+
+    x = nn.functional.linear(query, state["proj_in.weight"].float(), state["proj_in.bias"].float())
+    for i in range(config.num_layers):
+        x = reference_layer(i, x)
+    expected = nn.functional.linear(reference.norm(x), state["proj_out.weight"].float(), state["proj_out.bias"].float())
+
+    connector = MingConnector(config, mesh_device=mesh_device)
+    connector.load_torch_state_dict(state)
+
+    layer_io = []
+    layer_class = type(connector.layers[0])
+    layer_forward = layer_class.forward
+
+    def recording_forward(self, x, *args, **kwargs):
+        before = tensor.to_torch(x).float()
+        out = layer_forward(self, x, *args, **kwargs)
+        layer_io.append((before, tensor.to_torch(out).float()))
         return out
 
-    @torch.no_grad()
-    def full(self, query: torch.Tensor, dtype: torch.dtype) -> list[torch.Tensor]:
-        """(proj_in output, connector output, proj_out output)."""
-        proj_in_out = self.proj[("proj_in", dtype)](query.to(dtype))
-        connector_out = self.layers(proj_in_out, dtype)[-1]
-        return [proj_in_out, connector_out, self.proj[("proj_out", dtype)](connector_out)]
+    monkeypatch.setattr(layer_class, "forward", recording_forward)
+    actual = tensor.to_torch(connector.forward(tensor.from_torch(query, device=mesh_device))).float()
 
-
-@functools.cache
-def _cpu_connector() -> _CpuConnector:
-    return _CpuConnector(weights_dir())
-
-
-def _to_device(x: torch.Tensor, mesh_device) -> ttnn.Tensor:
-    return tensor_utils.from_torch(x.to(torch.bfloat16), device=mesh_device)
-
-
-@MESH_PARAMS
-def test_connector_layers(mesh_device) -> None:
-    ref = reference_dir("cpu")
-    checks = Checks("connector_layers")
-    cpu = _cpu_connector()
-
-    # a connector holding only the tested layers
-    full_state = load_connector_state_dict(weights_dir())
-    state = {k: v for k, v in full_state.items() if not k.startswith("layers.")}
-    for i, index in enumerate(LAYERS):
-        prefix = f"layers.{index}."
-        state.update({f"layers.{i}.{k[len(prefix):]}": v for k, v in full_state.items() if k.startswith(prefix)})
-    model = MingConnector(
-        MingConnectorConfig.from_checkpoint(weights_dir(), num_layers=len(LAYERS)), mesh_device=mesh_device
-    )
-    model.load_torch_state_dict(state)
-
-    for p in PROMPTS:
-        hs = cpu.layers(load(ref, f"p{p}_proj_in_out"), torch.bfloat16, 0, max(LAYERS) + 1)
-        for i, index in enumerate(LAYERS):
-            x = hs[index]
-            ref16 = hs[index + 1].float()
-            ref32 = cpu.layers(x.float(), torch.float32, index, index + 1)[-1]
-            out = tensor_utils.to_torch(model.forward_layer(i, _to_device(x, mesh_device))).float()
-            tag = f"p{p} layer {index}"
-            checks(f"{tag} vs fp32", ref32, out)
-            checks(f"{tag} vs bf16", ref16, out)
-            # the layer's update alone, which a residual-dominated metric would hide
-            checks(f"{tag} update vs fp32", ref32 - x.float(), out - x.float(), gate=False)
-    checks.finish()
-
-
-@MESH_PARAMS
-def test_connector(mesh_device) -> None:
-    ref = reference_dir("cpu")
-    checks = Checks("connector")
-    cpu = _cpu_connector()
-    model = MingConnector(MingConnectorConfig.from_checkpoint(weights_dir()), mesh_device=mesh_device)
-    model.load_torch_state_dict(load_connector_state_dict(weights_dir()))
-
-    names = ("proj_in", "connector", "proj_out")
-    for p in PROMPTS:
-        query = load(ref, f"p{p}_mllm_query_final")  # [1, 256, 2048] bf16
-        saved = [load(ref, f"p{p}_{n}_out").float() for n in names]
-        ref16 = [t.float() for t in cpu.full(query, torch.bfloat16)]
-        ref32 = cpu.full(query.float(), torch.float32)
-        for n, s, r16 in zip(names, saved, ref16):
-            checks(f"p{p} {n}: CPU bf16 rerun vs saved", s, r16)
-
-        tt_query = _to_device(query, mesh_device)
-        outs = [tensor_utils.to_torch(t).float() for t in model.forward(tt_query, output_intermediates=True)]
-        for n, s, r32, o in zip(names, saved, ref32, outs):
-            checks(f"p{p} {n} vs saved bf16", s, o)
-            checks(f"p{p} {n} vs fp32", r32, o)
-
-        if p == 0:
-            times = []
-            for _ in range(3):
-                ttnn.synchronize_device(mesh_device)
-                t = time.time()
-                model.forward(tt_query)
-                ttnn.synchronize_device(mesh_device)
-                times.append(time.time() - t)
-            logger.info(f"connector: warm {min(times) * 1000:.1f} ms")
-    checks.finish()
+    assert len(layer_io) == config.num_layers
+    for i, (before, after) in enumerate(layer_io):
+        # No RMSE bar: the bf16 residual rounds away part of an update that is small next to it.
+        assert_quality(reference_layer(i, before) - before, after - before, pcc=0.99)
+    assert_quality(expected, actual, pcc=0.99, relative_rmse=0.05)

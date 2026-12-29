@@ -8,13 +8,14 @@ The architecture is the Wan 2.1 / Qwen-Image VAE run on one frame, so the decode
 channels (``input_channels: 4`` in the checkpoint config) and the checkpoint's own keys, read from the safetensors
 file (diffusers' ``AutoencoderKLWan`` does not know ``input_channels``).
 
-The latents are unscaled with the scalar ``latents / scaling_factor + shift_factor`` (8.0064 and 0; the config
-has no per-channel latents_mean / latents_std), as in the reference pipeline.
+The latents are unscaled with a scalar, ``latents / scaling_factor + shift_factor`` (8.0064 and 0), as in the
+reference pipeline.
 """
 
 from __future__ import annotations
 
 import json
+from functools import cache as memoize
 from pathlib import Path
 
 import numpy as np
@@ -26,16 +27,39 @@ from models.tt_dit.models.vae.vae_wan_2d import WanVaeDecoder2D, _bhwc_mesh_axes
 from models.tt_dit.parallel.config import VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import cache, tensor
-from models.tt_dit.utils.conv3d import conv3d_blocking_hash
+from models.tt_dit.utils.conv3d import _walk_conv3d_modules, conv3d_blocking_hash
+
+# 1x3x3 conv blockings on a Blackhole Galaxy (H split 8 ways, W 4 ways), swept at a 2048x2048 output:
+# (in, out) channels -> (C_in, C_out, T_out, H_out, W_out). C_in is that of the shared fallback table, so the output
+# matches the fallback blocking bit for bit. Times per device, this blocking vs the fallback.
+_BH_8X4_BLOCKINGS = {
+    (32, 384): (32, 96, 1, 2, 32),  # conv_in: 42 vs 420 us
+    (384, 384): (384, 96, 1, 8, 4),  # 267 vs 8231 us at 64x128, 111 vs 2371 us at 32x64
+    (384, 192): (192, 96, 1, 16, 8),  # 521 vs 588 us at 128x256, 179 vs 182 us at 64x128
+    (192, 384): (192, 96, 1, 8, 4),  # 154 vs 4515 us
+    (192, 192): (192, 96, 1, 16, 2),  # 256 vs 8994 us
+    (192, 96): (192, 96, 1, 16, 4),  # 473 vs 699 us
+    (96, 96): (96, 96, 1, 8, 16),  # 343 vs 10314 us
+    (96, 4): (96, 32, 1, 16, 16),  # conv_out (RGBA): 272 vs 4420 us
+}
+
+
+def _apply_conv_blockings(decoder: WanVaeDecoder2D, parallel_config: VaeHWParallelConfig) -> None:
+    """Set the swept blockings on the decoder's own conv configs (each conv has its own object). Call it before the
+    weights are loaded: their layout and cache key depend on C_in_block."""
+    split = (parallel_config.height_parallel.factor, parallel_config.width_parallel.factor)
+    if split != (8, 4) or not ttnn.device.is_blackhole():
+        return
+    for conv in _walk_conv3d_modules(decoder):
+        blocking = _BH_8X4_BLOCKINGS.get((conv._aligned_in_channels, conv.out_channels))
+        if blocking is not None and conv._kernel_3d == (1, 3, 3):
+            config = conv.conv_config
+            config.C_in_block, config.C_out_block, config.T_out_block, config.H_out_block, config.W_out_block = blocking
 
 
 class MingVaeDecoderAdapter:
-    """Torch-in, torch-out decoder for the Ming-Image VAE.
-
-    ``decode`` takes the scheduler's latents [B, 16, h, w] (BCHW, fp32, still scaled by ``scaling_factor``) and
-    returns the image [B, 4, 8h, 8w] (RGBA, fp32 values in [-1, 1]), like ``vae.decode`` after the reference
-    pipeline's unscale. ``decode_pil`` returns the PIL images of the reference ``VaeImageProcessor``.
-    """
+    """The Ming-Image VAE decoder: the scheduler's latents [B, 16, h, w] (still scaled by ``scaling_factor``) to RGBA
+    PIL images."""
 
     def __init__(
         self,
@@ -43,11 +67,9 @@ class MingVaeDecoderAdapter:
         vae_dir: str | Path,
         parallel_config: VaeHWParallelConfig,
         ccl_manager: CCLManager,
-        model_name: str = "Ming-Image-0.2-Design",
     ) -> None:
         self._vae_dir = Path(vae_dir)
         self._parallel_config = parallel_config
-        self._ccl_manager = ccl_manager
         self._device = ccl_manager.mesh_device
 
         config = json.loads((self._vae_dir / "config.json").read_text())
@@ -75,10 +97,11 @@ class MingVaeDecoderAdapter:
             device=self._device,
             ccl_manager=ccl_manager,
         )
+        _apply_conv_blockings(self._decoder, parallel_config)
         cache.load_model(
             self._decoder,
             get_torch_state_dict=self._load_torch_state_dict,
-            model_name=model_name,
+            model_name="Ming-Image-0.2-Design",
             subfolder=f"vae_{conv3d_blocking_hash(self._decoder)}",
             parallel_config=parallel_config,
             mesh_shape=tuple(self._device.shape),
@@ -91,57 +114,36 @@ class MingVaeDecoderAdapter:
         state = load_file(str(self._vae_dir / "diffusion_pytorch_model.safetensors"))
         return {k: v.float() for k, v in state.items() if not k.startswith(("encoder.", "quant_conv."))}
 
-    @property
-    def latents_mesh_axes(self) -> list[int | None]:
-        return _bhwc_mesh_axes(self._parallel_config)
-
-    def decode_device(self, tt_latents: ttnn.Tensor) -> ttnn.Tensor:
-        """Scaled latents [B, h, w, z_dim] (fp32 tile, sharded on H and W as ``latents_mesh_axes``) -> image
-        [B, 8h, 8w * C] row-major bf16, replicated on every device. Unscaled in fp32, then decoded in bf16."""
-        z = ttnn.multiply(tt_latents, 1.0 / self.scaling_factor)
-        if self.shift_factor != 0.0:
-            z = ttnn.add(z, self.shift_factor)
-        return self._decoder.forward(ttnn.typecast(z, ttnn.bfloat16))
-
     def _decode_to_host(self, latents: torch.Tensor) -> torch.Tensor:
-        """Scaled latents [B, z_dim, h, w] -> bf16 image [B, 8h, 8w, C] (BHWC)."""
+        """Scaled latents [B, z_dim, h, w] -> bf16 image [B, 8h, 8w, C]. Unscaled in fp32, decoded in bf16."""
         b, c, h, w = latents.shape
         assert c == self.z_dim, f"expected {self.z_dim} latent channels, got {c}"
         _check_divisible(self._parallel_config, latents_h=h, latents_w=w)
-        tt_latents = tensor.from_torch(
+        z = tensor.from_torch(
             latents.permute(0, 2, 3, 1).float(),
             device=self._device,
             dtype=ttnn.float32,
-            mesh_axes=self.latents_mesh_axes,
+            mesh_axes=_bhwc_mesh_axes(self._parallel_config),
         )
-        out = tensor.to_torch(self.decode_device(tt_latents))
+        z = ttnn.multiply(z, 1.0 / self.scaling_factor)
+        if self.shift_factor != 0.0:
+            z = ttnn.add(z, self.shift_factor)
+        out = tensor.to_torch(self._decoder.forward(ttnn.typecast(z, ttnn.bfloat16)))
         r = self.spatial_compression_ratio
         return out.reshape(b, h * r, w * r, self.out_channels)
 
     @torch.no_grad()
-    def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        """Scaled latents [B, z_dim, h, w] (torch, as the scheduler returns them) -> image [B, C, 8h, 8w] fp32 in
-        [-1, 1]."""
-        return self._decode_to_host(latents).float().permute(0, 3, 1, 2)
-
-    @torch.no_grad()
     def decode_pil(self, latents: torch.Tensor) -> list[Image.Image]:
-        """``VaeImageProcessor.postprocess(decode(latents), "pil")``: each bf16 value maps to its 8-bit pixel through
-        a 65536-entry table built with the postprocess arithmetic, without an fp32 image on the host."""
+        """The result of ``VaeImageProcessor.postprocess``, but each bf16 value is looked up in a table of
+        8-bit pixels: at 2048x2048 the processor's fp32 arithmetic takes the host about a second."""
         out = self._decode_to_host(latents)
         assert out.dtype == torch.bfloat16, out.dtype
         pixels = _bf16_pixel_table()[out.view(torch.int16).numpy().view(np.uint16)]
         return [Image.fromarray(i) for i in pixels]
 
 
-_PIXEL_TABLE = None
-
-
+@memoize
 def _bf16_pixel_table() -> np.ndarray:
     """uint8[65536]: the pixel ``(x / 2 + 0.5).clamp(0, 1) * 255``, rounded, of each bf16 bit pattern x."""
-    global _PIXEL_TABLE
-    if _PIXEL_TABLE is None:
-        x = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.int16)).view(torch.bfloat16).float()
-        x = (x / 2 + 0.5).clamp(0, 1).numpy()
-        _PIXEL_TABLE = (x * 255).round().astype(np.uint8)
-    return _PIXEL_TABLE
+    x = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.int16)).view(torch.bfloat16).float()
+    return ((x / 2 + 0.5).clamp(0, 1).numpy() * 255).round().astype(np.uint8)

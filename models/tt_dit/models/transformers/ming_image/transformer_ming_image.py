@@ -12,12 +12,9 @@ sequence. Each block is
     x = x + gate_msa * attention_norm2(attention(attention_norm1(x) * scale_msa))
     x = x + gate_mlp * ffn_norm2(feed_forward(ffn_norm1(x) * scale_mlp))
 
-(unmodulated blocks drop the scales and gates), the same structure as Ideogram 4's block, whose parallel layout
-this follows: the residual stream is [1, N / sp, dim / tp] (sequence on the SP axis, hidden on the TP axis), the four
-norms are DistributedRMSNorm with the adaLN scale (pre-norms) or the gate (post-norms) folded into their weight,
-QK-norm + RoPE are one fused per-head norm op, qkv / o / ff1 are column-parallel fused all-gather + matmuls and ff2
-is row-parallel with a fused matmul + reduce-scatter. The DiT's CCL manager must use the Ring topology. Heads are
-padded 30 -> 32 with zero heads.
+(unmodulated blocks drop the scales and gates). That is Ideogram 4's block, so its layers, parallel layout, attention,
+precision and modulated forward are used as they are: the residual stream is [1, N / sp, dim / tp] (sequence on the SP
+axis, hidden on the TP axis). Heads are padded 30 -> 32 with zero heads.
 
 Ming's RoPE is already the interleaved (complex pair) convention, so no channel permutation is needed.
 
@@ -25,101 +22,56 @@ Caption padding (`zero_masked`) only masks keys at the tail of a sequence:
 - noise refiner: the image tokens on the ring, no padding;
 - context refiner: caption only, replicated on the SP axis, plain SDPA with an additive key-padding bias; it does
   not depend on the timestep, so it runs once per image (`prepare_caption`);
-- main blocks: the unified sequence [image ; caption] is the ring sequence, padded at the tail to whole tiles per
-  device, and `logical_n = image_len + caption_len` masks the caption padding. The unified sequence is built once
-  per forward by gathering the SP-sharded image rows, appending the caption rows and re-partitioning along SP.
+- main blocks: the unified sequence [image ; caption] is the ring sequence and its logical length,
+  image_len + caption_len, masks the caption padding. The unified sequence is built once per forward by gathering the
+  SP-sharded image rows, appending the caption rows and re-partitioning along SP.
 """
 
 from __future__ import annotations
 
 import json
-import math
-from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
+from diffusers.models.embeddings import get_timestep_embedding
+from diffusers.models.transformers.transformer_flux import FluxPosEmbed
+from safetensors.torch import load_file
 
 import ttnn
 
-from ....layers.linear import ColParallelLinear, Linear, RowParallelLinear
+from ....encoders.transformer import MASK_VALUE
+from ....layers.linear import ColParallelLinear, Linear
 from ....layers.module import Module, ModuleList
-from ....layers.normalization import LayerNorm, RMSNorm
+from ....layers.normalization import RMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils import tensor as tensor_utils
-from ....utils.padding import PaddingConfig
+from ....utils.padding import PaddingConfig, torch_pad
 from ....utils.substate import rename_substate
-from ..transformer_ideogram4 import Ideogram4TransformerBlock, rope_halfsplit_to_interleaved_perm
-from .ops import key_padding_bias_torch, unified_padded_length
+from ..transformer_ideogram4 import Ideogram4TransformerBlock, _FinalLayer, rope_halfsplit_to_interleaved_perm
 
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32  # the reference pads the caption to a multiple of 32
-# ring SDPA chunks at the production shape (4096 + caption rows per device)
-RING_Q_CHUNK = 160
-RING_K_CHUNK = 384
-
-
-def _hifi4(mesh_device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
-    return ttnn.init_device_compute_kernel_config(
-        mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=True,
-    )
 
 
 class MingImageTransformerBlock(Ideogram4TransformerBlock):
-    """One Ming DiT block: Ideogram 4's layers, weight loading and precision, with Ming's own forward.
+    """Ideogram 4's block with Ming's weight names and an unmodulated variant.
 
-    `ring=True`: sequence sharded on the SP axis, ring SDPA masked by `logical_n`. `ring=False`: sequence replicated on
-    the SP axis, plain SDPA with an additive key bias (context refiner)."""
+    `modulation=True`: sequence sharded on the SP axis, ring SDPA masked by `spatial_sequence_length`.
+    `modulation=False` (context refiner): sequence replicated on the SP axis, plain SDPA with an additive `attn_mask`.
+    """
 
-    def __init__(
-        self,
-        *,
-        dim: int,
-        num_heads: int,
-        ffn_dim: int,
-        norm_eps: float,
-        modulation: bool,
-        ring: bool,
-        mesh_device: ttnn.MeshDevice,
-        ccl_manager: CCLManager,
-        parallel_config: DiTParallelConfig,
-        padding_config: PaddingConfig | None,
-    ) -> None:
-        super().__init__(
-            hidden_size=dim,
-            intermediate_size=ffn_dim,
-            num_heads=num_heads,
-            norm_eps=norm_eps,
-            adaln_dim=min(dim, ADALN_EMBED_DIM),
-            mesh_device=mesh_device,
-            ccl_manager=ccl_manager,
-            parallel_config=parallel_config,
-            padding_config=padding_config,
-        )
+    def __init__(self, *, modulation: bool, **kwargs) -> None:
+        super().__init__(**kwargs)
         self.modulation = modulation
-        self.ring = ring
-        if not modulation:
-            self.adaln_modulation = None
-        # Row-parallel: the 10240-wide intermediate stays sharded and the [N, 3840] partial sums are reduce-scattered.
-        # (Row-parallel o measured slower on the ring at the production shape.)
-        self.ff2 = RowParallelLinear(
-            ffn_dim, dim, bias=False, mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager
-        )
-
-        grid = mesh_device.compute_with_storage_grid_size()
-        if ring:
-            # the ring SDPA's K/V all-gather runs on the last core column
-            self.sdpa_worker_grid = (grid.x - 1, grid.y)
-            self.sdpa_q_chunk_size, self.sdpa_k_chunk_size = RING_Q_CHUNK, RING_K_CHUNK
+        if modulation:
+            # without SP, Ideogram 4's attention ignores spatial_sequence_length and the caption padding goes unmasked
+            assert self.sp_factor > 1, "ring blocks need sequence parallelism"
         else:
-            self.sdpa_worker_grid = (grid.x, grid.y)
-            self.sdpa_q_chunk_size = self.sdpa_k_chunk_size = 128
-        self._sdpa_program_configs = {}
-        self._mmrs_identity: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
+            self.adaln_modulation = None
+            # read only by Ideogram 4's forward and _attention: the sequence is not sharded, so K and V are complete
+            self.sp_factor = 1
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         """Rename Ming's keys to Ideogram 4's. Its loader permutes the q/k head dims from half-split to interleaved
@@ -137,10 +89,6 @@ class MingImageTransformerBlock(Ideogram4TransformerBlock):
         rename_substate(state, "adaLN_modulation.0", "adaln_modulation")
         super()._prepare_torch_state(state)
 
-    # ------------------------------------------------------------------------------------------------------
-    # forward
-    # ------------------------------------------------------------------------------------------------------
-
     def forward(
         self,
         x: ttnn.Tensor,
@@ -148,189 +96,59 @@ class MingImageTransformerBlock(Ideogram4TransformerBlock):
         cos: ttnn.Tensor,
         sin: ttnn.Tensor,
         adaln_input: ttnn.Tensor | None = None,
-        logical_n: ttnn.Tensor | int | None = None,
-        attn_bias: ttnn.Tensor | None = None,
+        attn_mask: ttnn.Tensor | None = None,
+        spatial_sequence_length: ttnn.Tensor | int | None = None,
     ) -> ttnn.Tensor:
         """x [1, N / sp (ring) or N, dim / tp]; cos/sin [1, 1, N / sp or N, head_dim]; adaln_input [1, 1, 256]."""
+        attn_kwargs = dict(cos=cos, sin=sin, attn_mask=attn_mask, spatial_sequence_length=spatial_sequence_length)
         if self.modulation:
-            mod = self.adaln_modulation(adaln_input, compute_kernel_config=self.adaln_compute_kernel_config)
-            scale_msa, gate_msa, scale_mlp, gate_mlp = ttnn.chunk(mod, 4, -1)
-            gate_msa = ttnn.tanh(gate_msa, fast_and_approximate_mode=False)
-            gate_mlp = ttnn.tanh(gate_mlp, fast_and_approximate_mode=False)
-            scale_msa = ttnn.add(scale_msa, 1.0)
-            scale_mlp = ttnn.add(scale_mlp, 1.0)
-        else:
-            scale_msa = scale_mlp = gate_msa = gate_mlp = None
+            return super().forward(x, adaln_input=adaln_input, **attn_kwargs)
 
-        # the post-norms fold in the gate, so each residual update is a single add
-        h = self._block_norm(self.attention_norm1, x, scale_msa)
-        h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
-        x = ttnn.add(x, self._block_norm(self.attention_norm2, h, gate_msa))
-
-        h = self._block_norm(self.ffn_norm1, x, scale_mlp)
-        h = self._tp_linear(self.ff1, h)
-        h = self._row_linear(self.ff2, h)
-        return ttnn.add(x, self._block_norm(self.ffn_norm2, h, gate_mlp))
-
-    def prepare_rows(self, rows: int) -> None:
-        """Upload the identity addcmul operands (zeros [1, 1, rows, dim / tp], ones [1, 1, 1, dim / tp]) of the fused
-        ff2 matmul + reduce-scatter for a local sequence length, ahead of the forward."""
-        if rows in self._mmrs_identity:
-            return
-        width = self.hidden_size // self.tp_factor
-        self._mmrs_identity[rows] = (
-            tensor_utils.from_torch(torch.zeros(1, 1, rows, width), device=self.mesh_device),
-            tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device),
-        )
-
-    def _row_linear(self, linear: RowParallelLinear, h: ttnn.Tensor) -> ttnn.Tensor:
-        """Row-parallel linear of the column-sharded h, reduce-scattered to the residual's hidden shard, as one fused
-        matmul + strided reduce-scatter. Its addcmul epilogue is the identity 0 + 1 * out: the post-norm that follows
-        keeps the gated residual from folding in."""
-        rows = h.shape[-2]
-        self.prepare_rows(rows)
-        zero, one = self._mmrs_identity[rows]
-        return linear.forward_fused_addcmul(h, zero, one, compute_kernel_config=self.matmul_compute_kernel_config)
-
-    def _sdpa_program_config(self, local_len: int) -> ttnn.SDPAProgramConfig:
-        """The block's q/k chunks, shrunk for short local sequences (small test sizes)."""
-        qc = self.sdpa_q_chunk_size if local_len >= self.sdpa_q_chunk_size else 32
-        kc = self.sdpa_k_chunk_size if local_len >= self.sdpa_k_chunk_size else 128
-        key = (qc, kc)
-        if key not in self._sdpa_program_configs:
-            self._sdpa_program_configs[key] = ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=self.sdpa_worker_grid,
-                q_chunk_size=qc,
-                k_chunk_size=kc,
-                exp_approx_mode=False,
-                min_blocked_pack_tiles=2,
-            )
-        return self._sdpa_program_configs[key]
-
-    def _attention(self, x, *, cos, sin, logical_n, attn_bias) -> ttnn.Tensor:
-        q, k, v = self._tp_linear(self.qkv, x)
-        q, k, v = (ttnn.unsqueeze(t, 0) for t in (q, k, v))
-        rope = dict(num_heads_per_device=self.n_local_heads, rope_cos=cos, rope_sin=sin, trans_mat=self.rope_trans_mat)
-        q = self.norm_q(q, per_head_norm=True, **rope)
-        k = self.norm_k(k, per_head_norm=True, **rope)
-        v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            v, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
-        )
-
-        if self.ring:
-            ccl = self.ccl_manager
-            out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                self.dummy_joint,
-                self.dummy_joint,
-                self.dummy_joint,
-                persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis, dtype=k.dtype),
-                persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis, dtype=v.dtype),
-                joint_strategy="rear",
-                logical_n=logical_n,
-                program_config=self._sdpa_program_config(q.shape[2]),
-                compute_kernel_config=self.sdpa_compute_kernel_config,
-                dim=2,
-                multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.sp_axis),
-                num_links=ccl.num_links,
-                cluster_axis=self.sp_axis,
-                mesh_device=self.mesh_device,
-                topology=ccl.topology,
-                subdevice_id=ccl.ccl_sub_device_id,
-                ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
-                use_column_major_ccl=True,
-            )
-        else:
-            out = ttnn.transformer.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=attn_bias,
-                is_causal=False,
-                program_config=self._sdpa_program_config(q.shape[2]),
-                compute_kernel_config=self.sdpa_compute_kernel_config,
-            )
-
-        out = ttnn.transformer.concatenate_heads(out)
-        return self._tp_linear(self.o, out)
-
-    def _tp_linear(self, linear: ColParallelLinear, x: ttnn.Tensor):
-        """Column-parallel linear of the TP-sharded x (fused all-gather + matmul)."""
-        return linear(x, compute_kernel_config=self.matmul_compute_kernel_config, parallel_config=self.parallel_config)
-
-
-class _FinalLayer(Module):
-    """linear(LayerNorm(x) * (1 + adaLN(silu(c)))), replicated (run on the TP-gathered stream)."""
-
-    def __init__(self, dim: int, out_channels: int, *, mesh_device: ttnn.MeshDevice) -> None:
-        super().__init__()
-        self.norm_final = LayerNorm(dim, norm_eps=1e-6, norm_elementwise_affine=False, mesh_device=mesh_device)
-        self.linear = Linear(dim, out_channels, bias=True, mesh_device=mesh_device)
-        self.adaln = Linear(ADALN_EMBED_DIM, dim, bias=True, mesh_device=mesh_device)
-        self.ckc = _hifi4(mesh_device)
-
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        rename_substate(state, "adaLN_modulation.1", "adaln")
-
-    def forward(self, x: ttnn.Tensor, c: ttnn.Tensor) -> ttnn.Tensor:
-        scale = ttnn.add(self.adaln(ttnn.silu(c), compute_kernel_config=self.ckc), 1.0)
-        return self.linear(ttnn.multiply(self.norm_final(x), scale), compute_kernel_config=self.ckc)
-
-
-@dataclass
-class MingCaption:
-    """Per-image caption state (timestep independent): refined caption rows for the unified sequence."""
-
-    unified_rows: ttnn.Tensor  # [1, padded_len - image_len, dim / tp], replicated on SP
-    caption_len: int  # valid caption tokens (256 + L_text)
+        h = self._attention(self._block_norm(self.attention_norm1, x), **attn_kwargs)
+        x = ttnn.add(x, self._block_norm(self.attention_norm2, h))
+        h = self._all_gather_hidden(self._block_norm(self.ffn_norm1, x))
+        h = self._all_gather_hidden(self.ff1(h, compute_kernel_config=self.matmul_compute_kernel_config))
+        h = self.ff2(h, compute_kernel_config=self.matmul_compute_kernel_config)
+        return ttnn.add(x, self._block_norm(self.ffn_norm2, h))
 
 
 class MingImageTransformer(Module):
     def __init__(
         self,
         *,
-        dim: int = 3840,
-        num_heads: int = 30,
-        num_layers: int = 30,
-        num_refiner_layers: int = 2,
-        in_channels: int = 16,
-        patch_size: int = 2,
-        cap_feat_dim: int = 2560,
-        norm_eps: float = 1e-5,
-        axes_dims: tuple[int, ...] = (32, 48, 48),
-        axes_lens: tuple[int, ...] = (20480, 512, 512),
-        rope_theta: float = 256.0,
-        t_scale: float = 1000.0,
+        dim: int,
+        num_heads: int,
+        num_layers: int,
+        num_refiner_layers: int,
+        in_channels: int,
+        patch_size: int,
+        cap_feat_dim: int,
+        norm_eps: float,
+        axes_dims: tuple[int, ...],
+        rope_theta: float,
+        t_scale: float,
         mesh_device: ttnn.MeshDevice,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
     ) -> None:
         super().__init__()
-        self.dim = dim
-        self.head_dim = dim // num_heads
         self.in_channels = in_channels
         self.patch_size = patch_size
-        self.axes_dims = tuple(axes_dims)
-        self.axes_lens = tuple(axes_lens)
-        self.rope_theta = rope_theta
+        self.rope = FluxPosEmbed(theta=rope_theta, axes_dim=axes_dims)
         self.t_scale = t_scale
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
-        self.parallel_config = parallel_config
-        self.tp_factor = parallel_config.tensor_parallel.factor
         self.tp_axis = parallel_config.tensor_parallel.mesh_axis
         self.sp_factor = parallel_config.sequence_parallel.factor
         self.sp_axis = parallel_config.sequence_parallel.mesh_axis
 
+        tp_factor = parallel_config.tensor_parallel.factor
         padding_config = (
-            PaddingConfig.from_tensor_parallel_factor(num_heads, self.head_dim, self.tp_factor)
-            if num_heads % self.tp_factor
+            PaddingConfig.from_tensor_parallel_factor(num_heads, dim // num_heads, tp_factor)
+            if num_heads % tp_factor
             else None
         )
         tp = dict(mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager)
-        ffn_dim = int(dim / 3 * 8)
 
         self.t_linear1 = Linear(ADALN_EMBED_DIM, 1024, bias=True, mesh_device=mesh_device)
         self.t_linear2 = Linear(1024, ADALN_EMBED_DIM, bias=True, mesh_device=mesh_device)
@@ -338,25 +156,26 @@ class MingImageTransformer(Module):
         self.cap_norm = RMSNorm(cap_feat_dim, norm_eps=norm_eps, bias=False, mesh_device=mesh_device)
         self.cap_linear = ColParallelLinear(cap_feat_dim, dim, bias=True, **tp)
 
-        def block(modulation: bool, ring: bool) -> MingImageTransformerBlock:
-            return MingImageTransformerBlock(
-                dim=dim,
-                num_heads=num_heads,
-                ffn_dim=ffn_dim,
-                norm_eps=norm_eps,
-                modulation=modulation,
-                ring=ring,
-                mesh_device=mesh_device,
-                ccl_manager=ccl_manager,
-                parallel_config=parallel_config,
-                padding_config=padding_config,
-            )
-
-        self.noise_refiner = ModuleList(block(True, True) for _ in range(num_refiner_layers))
-        self.context_refiner = ModuleList(block(False, False) for _ in range(num_refiner_layers))
-        self.layers = ModuleList(block(True, True) for _ in range(num_layers))
-        self.final_layer = _FinalLayer(dim, patch_size * patch_size * in_channels, mesh_device=mesh_device)
-        self.ckc = _hifi4(mesh_device)
+        block = partial(
+            MingImageTransformerBlock,
+            hidden_size=dim,
+            intermediate_size=int(dim / 3 * 8),
+            num_heads=num_heads,
+            norm_eps=norm_eps,
+            adaln_dim=ADALN_EMBED_DIM,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            padding_config=padding_config,
+        )
+        self.noise_refiner = ModuleList(block(modulation=True) for _ in range(num_refiner_layers))
+        self.context_refiner = ModuleList(block(modulation=False) for _ in range(num_refiner_layers))
+        self.layers = ModuleList(block(modulation=True) for _ in range(num_layers))
+        self.final_layer = _FinalLayer(
+            dim, patch_size * patch_size * in_channels, ADALN_EMBED_DIM, mesh_device=mesh_device
+        )
+        # the once-per-forward projections keep HiFi4, as Ideogram 4's do
+        self.ckc = self.final_layer.hifi4_config
 
     @classmethod
     def from_config(cls, config: dict, **kwargs) -> MingImageTransformer:
@@ -369,10 +188,10 @@ class MingImageTransformer(Module):
             num_layers=config["n_layers"],
             num_refiner_layers=config["n_refiner_layers"],
             in_channels=config["in_channels"],
+            patch_size=config["all_patch_size"][0],
             cap_feat_dim=config["cap_feat_dim"],
             norm_eps=config["norm_eps"],
             axes_dims=tuple(config["axes_dims"]),
-            axes_lens=tuple(config["axes_lens"]),
             rope_theta=config["rope_theta"],
             t_scale=config["t_scale"],
             **kwargs,
@@ -381,44 +200,16 @@ class MingImageTransformer(Module):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "all_x_embedder.2-1", "x_embedder")
         rename_substate(state, "all_final_layer.2-1", "final_layer")
+        rename_substate(state, "final_layer.adaLN_modulation.1", "final_layer.adaln_modulation")
         rename_substate(state, "cap_embedder.0", "cap_norm")
         rename_substate(state, "cap_embedder.1", "cap_linear")
         rename_substate(state, "t_embedder.mlp.0", "t_linear1")
         rename_substate(state, "t_embedder.mlp.2", "t_linear2")
 
-    # ------------------------------------------------------------------------------------------------------
-    # host-side inputs
-    # ------------------------------------------------------------------------------------------------------
-
-    def timestep_frequencies(self, timestep: torch.Tensor) -> torch.Tensor:
-        """[1, 256] sinusoid of t * t_scale ([cos, sin], fp32 as in the reference), cast to bf16 there."""
-        t = timestep.float().reshape(-1) * self.t_scale
-        half = ADALN_EMBED_DIM // 2
-        freqs = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)
-        args = t[:, None] * freqs[None]
-        return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-
-    def rope(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """cos, sin [n, head_dim] (interleaved pairs) for position ids [n, 3], as the reference RopeEmbedder."""
-        parts = []
-        for i, (d, e) in enumerate(zip(self.axes_dims, self.axes_lens, strict=True)):
-            freqs = 1.0 / (self.rope_theta ** (torch.arange(0, d, 2, dtype=torch.float64) / d))
-            table = torch.outer(torch.arange(e, dtype=torch.float64), freqs).float()
-            parts.append(table[ids[:, i].long()])
-        angles = torch.cat(parts, dim=-1)  # [n, head_dim / 2]
-        return torch.cos(angles).repeat_interleave(2, -1), torch.sin(angles).repeat_interleave(2, -1)
-
     @staticmethod
     def caption_lengths(text_len: int, num_query_tokens: int = 256) -> tuple[int, int]:
         caption_len = num_query_tokens + text_len
         return caption_len, -(-caption_len // SEQ_MULTI_OF) * SEQ_MULTI_OF
-
-    def position_ids(self, caption_padded_len: int, grid_h: int, grid_w: int) -> tuple[torch.Tensor, torch.Tensor]:
-        cap = torch.zeros(caption_padded_len, 3, dtype=torch.int64)
-        cap[:, 0] = torch.arange(1, caption_padded_len + 1)
-        hh, ww = torch.meshgrid(torch.arange(grid_h), torch.arange(grid_w), indexing="ij")
-        img = torch.stack([torch.full_like(hh, caption_padded_len + 1), hh, ww], dim=-1).reshape(-1, 3)
-        return img, cap
 
     def patchify(self, latents: torch.Tensor) -> torch.Tensor:
         """[1, C, H, W] -> [1, (H/2)(W/2), 4C], order (ph pw c) as the reference (F = 1)."""
@@ -433,181 +224,97 @@ class MingImageTransformer(Module):
         x = x.reshape(1, h // p, w // p, p, p, c).permute(0, 5, 1, 3, 2, 4)
         return x.reshape(1, c, h, w)
 
-    def _seq_sharded(self, t: torch.Tensor) -> ttnn.Tensor:
-        return tensor_utils.from_torch(t, device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None])
-
-    def prepare_geometry(
-        self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int | None = None
-    ) -> dict:
+    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int = 128) -> dict:
         """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths.
 
-        `caption_bucket` (a multiple of 32): the caption rows on device are the caption length rounded up to it
-        instead of to 32 (`caption_rows`), and the main layers' logical length is a device tensor (`logical_n`), so
-        every caption length in a bucket has the same shapes and compiled programs. The extra rows are padding the
-        model never sees: they are masked keys (context-refiner bias, ring SDPA logical length), their query rows are
-        dropped, and the RoPE positions stay the reference's (caption padded to 32, image tokens at caption_padded +
-        1)."""
-        p = self.patch_size
-        gh, gw = latent_h // p, latent_w // p
+        The caption rows on device are the caption length rounded up to `caption_bucket`, and the main layers' logical
+        length is a device tensor, so every caption length in a bucket has the same shapes and compiled programs. The
+        rows past the caption are padding the model never sees: they are masked keys, their query rows are dropped, and
+        the RoPE positions stay the reference's (caption padded to 32, image tokens at caption_padded + 1)."""
+        gh, gw = latent_h // self.patch_size, latent_w // self.patch_size
         image_len = gh * gw
         caption_len, caption_padded = self.caption_lengths(text_len)
-        caption_rows = caption_padded
-        if caption_bucket is not None:
-            assert caption_bucket % SEQ_MULTI_OF == 0, caption_bucket
-            caption_rows = -(-caption_len // caption_bucket) * caption_bucket
-        assert image_len % (ttnn.TILE_SIZE * self.sp_factor) == 0, image_len
-        unified_padded = unified_padded_length(
-            image_len + (caption_len if caption_bucket is None else caption_rows), self.sp_factor
-        )
-        img_ids, cap_ids = self.position_ids(caption_padded, gh, gw)
-        if caption_rows > caption_padded:  # padding rows: positions continue (masked, any value works)
-            extra = torch.zeros(caption_rows - caption_padded, 3, dtype=torch.int64)
-            extra[:, 0] = torch.arange(caption_padded + 1, caption_rows + 1)
-            cap_ids = torch.cat([cap_ids, extra])
-        img_cos, img_sin = self.rope(img_ids)
-        cap_cos, cap_sin = self.rope(cap_ids)
-        pad = unified_padded - image_len - caption_rows
-        uni_cos = torch.nn.functional.pad(torch.cat([img_cos, cap_cos]), (0, 0, 0, max(pad, 0)))[:unified_padded]
-        uni_sin = torch.nn.functional.pad(torch.cat([img_sin, cap_sin]), (0, 0, 0, max(pad, 0)))[:unified_padded]
-        rep = dict(device=self.mesh_device)
-        for blocks, rows in (
-            (self.noise_refiner, image_len // self.sp_factor),
-            (self.context_refiner, caption_rows),
-            (self.layers, unified_padded // self.sp_factor),
-        ):
-            for blk in blocks:
-                blk.prepare_rows(rows)
+        caption_rows = -(-caption_len // caption_bucket) * caption_bucket
+        # both parts are whole tiles on every SP device, so the unified sequence needs no padding of its own
+        shard_multiple = ttnn.TILE_SIZE * self.sp_factor
+        assert image_len % shard_multiple == 0 and caption_bucket % shard_multiple == 0, (image_len, caption_bucket)
+
+        img_ids = torch.cartesian_prod(torch.tensor([caption_padded + 1]), torch.arange(gh), torch.arange(gw))
+        cap_ids = torch.zeros(caption_rows, 3, dtype=torch.int64)
+        cap_ids[:, 0] = torch.arange(1, caption_rows + 1)
+        caption_bias = torch.zeros(1, 1, caption_rows, caption_rows)
+        caption_bias[..., caption_len:] = MASK_VALUE
+
+        def rope(ids: torch.Tensor, seq_axis: int | None) -> tuple[ttnn.Tensor, ...]:
+            axes = [None, None, seq_axis, None]
+            return tuple(
+                tensor_utils.from_torch(t[None, None], device=self.mesh_device, mesh_axes=axes) for t in self.rope(ids)
+            )
+
         return dict(
             image_len=image_len,
             caption_len=caption_len,
-            caption_padded=caption_padded,
             caption_rows=caption_rows,
-            unified_padded=unified_padded,
-            grid=(gh, gw),
-            image_rope=tuple(self._seq_sharded(t[None, None]) for t in (img_cos, img_sin)),
-            caption_rope=tuple(tensor_utils.from_torch(t[None, None], **rep) for t in (cap_cos, cap_sin)),
-            unified_rope=tuple(self._seq_sharded(t[None, None]) for t in (uni_cos, uni_sin)),
-            caption_bias=tensor_utils.from_torch(key_padding_bias_torch(caption_len, caption_rows), **rep),
-            logical_n=(
-                tensor_utils.logical_length_tensor(image_len + caption_len, device=self.mesh_device)
-                if caption_bucket is not None
-                else None
-            ),
+            image_rope=rope(img_ids, self.sp_axis),
+            caption_rope=rope(cap_ids, None),
+            unified_rope=rope(torch.cat([img_ids, cap_ids]), self.sp_axis),
+            caption_bias=tensor_utils.from_torch(caption_bias, device=self.mesh_device),
+            logical_n=tensor_utils.logical_length_tensor(image_len + caption_len, device=self.mesh_device),
         )
 
-    # ------------------------------------------------------------------------------------------------------
-    # device forward
-    # ------------------------------------------------------------------------------------------------------
+    def upload_timestep(self, timestep: torch.Tensor) -> ttnn.Tensor:
+        """[1, 1, 256] sinusoid of t * t_scale ([cos, sin], fp32 as in the reference), cast to bf16 there."""
+        t = timestep.float().reshape(-1) * self.t_scale
+        freq = get_timestep_embedding(t, ADALN_EMBED_DIM, flip_sin_to_cos=True, downscale_freq_shift=0)
+        return tensor_utils.from_torch(freq.reshape(1, 1, -1), device=self.mesh_device)
 
-    def _gather_tp(self, t: ttnn.Tensor) -> ttnn.Tensor:
-        return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
-
-    def embed_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> ttnn.Tensor:
-        """Context-refiner input [1, caption_rows, dim / tp] (replicated on SP): [cap_embedder(connector
-        features) ; direct-VLM features ; zero padding]. cap_feats [1, 256, 2560], cap_feats_2 [1, L_text, dim]."""
+    def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> ttnn.Tensor:
+        """Caption embedding + context refiner (once per image) -> the unified sequence's caption rows [1,
+        caption_rows, dim / tp], replicated on SP. The refiner's input is [cap_embedder(connector features) ;
+        direct-VLM features ; zero padding], from cap_feats [1, 256, 2560] and cap_feats_2 [1, L_text, dim]."""
         c = tensor_utils.from_torch(cap_feats, device=self.mesh_device)
         c = self.cap_linear(self.cap_norm(c, compute_kernel_config=self.ckc), compute_kernel_config=self.ckc)
         c = tensor_utils.to_torch(c, mesh_axes=[None, None, self.tp_axis])  # [1, 256, dim]
         cap = torch.cat([c.float(), cap_feats_2.float()], dim=1)
         assert cap.shape[1] == geometry["caption_len"], (cap.shape, geometry["caption_len"])
-        cap = torch.nn.functional.pad(cap, (0, 0, 0, geometry["caption_rows"] - cap.shape[1]))
-        return tensor_utils.from_torch(cap, device=self.mesh_device, mesh_axes=[None, None, self.tp_axis])
-
-    def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> MingCaption:
-        """Caption embedding + context refiner (once per image) -> rows appended to the image in the unified
-        sequence, padded to `unified_padded - image_len` rows."""
-        cap = self.embed_caption(cap_feats, cap_feats_2, geometry)
-        cap = self.run_context_refiner(cap, geometry)
-        rows = geometry["unified_padded"] - geometry["image_len"]
-        if rows > geometry["caption_rows"]:
-            cap = ttnn.pad(cap, [(0, 0), (0, rows - geometry["caption_rows"]), (0, 0)], 0.0)
-        elif rows < geometry["caption_rows"]:
-            cap = ttnn.slice(cap, [0, 0, 0], [1, rows, cap.shape[-1]])
-        return MingCaption(unified_rows=cap, caption_len=geometry["caption_len"])
-
-    def run_context_refiner(self, cap: ttnn.Tensor, geometry: dict) -> ttnn.Tensor:
+        cap = torch_pad(cap, geometry["caption_rows"] - cap.shape[1], dim=1)
+        cap = tensor_utils.from_torch(cap, device=self.mesh_device, mesh_axes=[None, None, self.tp_axis])
         cos, sin = geometry["caption_rope"]
         for blk in self.context_refiner:
-            cap = blk(cap, cos=cos, sin=sin, attn_bias=geometry["caption_bias"])
+            cap = blk(cap, cos=cos, sin=sin, attn_mask=geometry["caption_bias"])
         return cap
 
-    def embed_image(self, x_patches: ttnn.Tensor) -> ttnn.Tensor:
-        """[1, image_len / sp, 64] -> residual stream [1, image_len / sp, dim / tp]."""
-        return self.x_embedder(x_patches, compute_kernel_config=self.ckc)
-
-    def time_embed(self, t_freq: ttnn.Tensor) -> ttnn.Tensor:
-        """[1, 1, 256] -> adaln_input [1, 1, 256] (t_embedder MLP)."""
-        h = ttnn.silu(self.t_linear1(t_freq, compute_kernel_config=self.ckc))
-        return self.t_linear2(h, compute_kernel_config=self.ckc)
-
-    def run_noise_refiner(self, x: ttnn.Tensor, adaln: ttnn.Tensor, geometry: dict) -> ttnn.Tensor:
-        cos, sin = geometry["image_rope"]
-        for blk in self.noise_refiner:
-            x = blk(x, cos=cos, sin=sin, adaln_input=adaln, logical_n=geometry["image_len"])
-        return x
-
-    def unify(self, x: ttnn.Tensor, caption: MingCaption) -> ttnn.Tensor:
-        """[1, image_len / sp, dim / tp] image rows + caption rows -> [1, unified_padded / sp, dim / tp]."""
-        x = self.ccl_manager.all_gather(x, dim=1, mesh_axis=self.sp_axis, use_hyperparams=False)
-        x = ttnn.reshape(x, [1, x.shape[-2], x.shape[-1]])
-        u = ttnn.concat([x, caption.unified_rows], dim=1)
-        ttnn.deallocate(x)
-        return ttnn.mesh_partition(u, dim=1, cluster_axis=self.sp_axis) if self.sp_factor > 1 else u
-
-    def run_layers(self, u, adaln, geometry, caption: MingCaption, start: int = 0, end: int | None = None):
-        cos, sin = geometry["unified_rope"]
-        logical_n = geometry.get("logical_n")  # device tensor with caption buckets
-        if logical_n is None:
-            logical_n = geometry["image_len"] + caption.caption_len
-        for blk in self.layers[start:end]:
-            u = blk(u, cos=cos, sin=sin, adaln_input=adaln, logical_n=logical_n)
-        return u
-
-    def epilogue(self, u: ttnn.Tensor, adaln: ttnn.Tensor) -> ttnn.Tensor:
-        return self.final_layer(self._gather_tp(u), adaln)
-
-    def forward(self, x_patches: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict) -> ttnn.Tensor:
-        """x_patches [1, image_len / sp, 64] (SP-sharded), t_freq [1, 1, 256] -> [1, unified_padded / sp, 64]
-        (SP-sharded; rows < image_len are the image tokens' patch velocities, before the pipeline's negation)."""
-        adaln = self.time_embed(t_freq)
-        x = self.embed_image(x_patches)
-        x = self.run_noise_refiner(x, adaln, geometry)
-        u = self.unify(x, caption)
-        u = self.run_layers(u, adaln, geometry, caption)
-        return self.epilogue(u, adaln)
-
-    def velocity(self, latents: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict) -> ttnn.Tensor:
+    def forward(self, latents: ttnn.Tensor, t_freq: ttnn.Tensor, caption: ttnn.Tensor, geometry: dict) -> ttnn.Tensor:
         """One denoising forward on device-resident latents [1, image_len, 64] fp32 patchified, replicated ->
         model output rows [1, image_len, 64] bf16, replicated (before the pipeline's negation). The latents are cast
         to bf16 for the transformer as in the reference; the caller keeps them in fp32 for the Euler step."""
-        x = ttnn.mesh_partition(latents, dim=1, cluster_axis=self.sp_axis) if self.sp_factor > 1 else latents
-        x = ttnn.typecast(x, ttnn.bfloat16)
-        out = self.forward(x, t_freq, caption, geometry)
-        out = self.ccl_manager.all_gather(out, dim=1, mesh_axis=self.sp_axis, use_hyperparams=False)
-        out = ttnn.reshape(out, [1, out.shape[-2], out.shape[-1]])
+        adaln = ttnn.silu(self.t_linear1(t_freq, compute_kernel_config=self.ckc))
+        adaln = self.t_linear2(adaln, compute_kernel_config=self.ckc)
+
+        x = ttnn.typecast(ttnn.mesh_partition(latents, dim=1, cluster_axis=self.sp_axis), ttnn.bfloat16)
+        x = self.x_embedder(x, compute_kernel_config=self.ckc)
+        cos, sin = geometry["image_rope"]
+        for blk in self.noise_refiner:
+            x = blk(x, cos=cos, sin=sin, adaln_input=adaln, spatial_sequence_length=geometry["image_len"])
+
+        x = ttnn.concat([self._gather_sequence(x), caption], dim=1)
+        x = ttnn.mesh_partition(x, dim=1, cluster_axis=self.sp_axis)
+        cos, sin = geometry["unified_rope"]
+        for blk in self.layers:
+            x = blk(x, cos=cos, sin=sin, adaln_input=adaln, spatial_sequence_length=geometry["logical_n"])
+
+        x = self.ccl_manager.all_gather_persistent_buffer(x, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
+        out = self._gather_sequence(self.final_layer(x, adaln))
         return ttnn.slice(out, [0, 0, 0], [1, geometry["image_len"], out.shape[-1]])
 
-    # ------------------------------------------------------------------------------------------------------
-    # host convenience
-    # ------------------------------------------------------------------------------------------------------
+    velocity = forward
 
-    def upload_latents(self, latents: torch.Tensor) -> ttnn.Tensor:
-        x = self.patchify(latents.float())  # [1, image_len, 64]
-        return tensor_utils.from_torch(x, device=self.mesh_device, mesh_axes=[None, self.sp_axis, None])
-
-    def upload_timestep(self, timestep: torch.Tensor) -> ttnn.Tensor:
-        return tensor_utils.from_torch(self.timestep_frequencies(timestep).reshape(1, 1, -1), device=self.mesh_device)
-
-    def download_velocity(self, out: ttnn.Tensor, geometry: dict, latent_h: int, latent_w: int) -> torch.Tensor:
-        """[1, unified_padded / sp, 64] -> model output [1, C, H, W] fp32 (the reference transformer output)."""
-        o = tensor_utils.to_torch(out, mesh_axes=[None, self.sp_axis, None]).float()
-        return self.unpatchify(o[:, : geometry["image_len"]], latent_h, latent_w)
+    def _gather_sequence(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        return self.ccl_manager.all_gather(x, dim=1, mesh_axis=self.sp_axis, use_hyperparams=False)
 
 
 def load_ming_dit_state_dict(transformer_dir: str | Path) -> tuple[dict, dict[str, torch.Tensor]]:
     """(config, bf16 state dict) of the checkpoint's `transformer/` folder (safetensors)."""
-    from safetensors.torch import load_file
-
     folder = Path(transformer_dir)
     config = json.loads((folder / "config.json").read_text())
     state = {}

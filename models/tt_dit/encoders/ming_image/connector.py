@@ -15,9 +15,9 @@ modeling_bailingmm2.py). `connector_norm` is false for 0.2-Design (no L2 normali
 ConditionedTransformer mlp is Identity, so proj_out's output goes to the DiT as is.
 
 The connector is small (1.3B parameters, 256 tokens), so every device of the mesh holds the whole model and
-runs it redundantly: no collectives, and the output is replicated, ready for any DiT layout. Precision follows the
-other tt_dit text encoders: ttnn SDPA, the default linears and a bf16 residual stream. The attention logits are large
-here (|logit| ~ 7400, no qk-norm), so this path is the first to check if image quality drops.
+runs it redundantly: no collectives, and the output is replicated, ready for any DiT layout. The decoder layers are
+those of the other tt_dit text encoders (`encoders/transformer.py`), at their precision but with bf16 weights. The
+attention logits are large here (|logit| ~ 7400, no qk-norm), so this path is the first to check if image quality drops.
 """
 
 from __future__ import annotations
@@ -32,9 +32,8 @@ import ttnn
 
 from ...layers.linear import Linear
 from ...layers.module import Module, ModuleList
-from ...layers.normalization import RMSNorm
-from .ops import _hifi4_config as _hifi4
-from .ops import rope_tables_to_device
+from ..transformer import TransformerRmsNorm
+from . import ops
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -51,7 +50,7 @@ class MingConnectorConfig:
     out_size: int = 2560
 
     @classmethod
-    def from_checkpoint(cls, weights_dir: str | Path, **overrides) -> MingConnectorConfig:
+    def from_checkpoint(cls, weights_dir: str | Path) -> MingConnectorConfig:
         weights_dir = Path(weights_dir)
         c = json.loads((weights_dir / "connector" / "config.json").read_text())
         m = json.loads((weights_dir / "mlp" / "config.json").read_text())
@@ -62,7 +61,7 @@ class MingConnectorConfig:
         if m.get("img_gen_scales") != [16]:
             msg = f"only img_gen_scales [16] is supported, got {m.get('img_gen_scales')}"
             raise NotImplementedError(msg)
-        kwargs = dict(
+        return cls(
             llm_hidden_size=top["llm_config"]["hidden_size"],
             hidden_size=c["hidden_size"],
             intermediate_size=c["intermediate_size"],
@@ -74,177 +73,52 @@ class MingConnectorConfig:
             norm_eps=c["rms_norm_eps"],
             out_size=m["diffusion_c_input_dim"],
         )
-        return cls(**{**kwargs, **overrides})
-
-
-def connector_rope_cos_sin(seq_len: int, head_dim: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Qwen2 1D rotary tables (seq_len, head_dim), positions 0..seq_len-1: fp32 angles, cast to bf16 as the
-    reference does (cos/sin take the hidden-state dtype)."""
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.int64).float() / head_dim))
-    freqs = torch.outer(torch.arange(seq_len).float(), inv_freq)
-    emb = torch.cat([freqs, freqs], dim=-1)
-    return emb.cos().to(torch.bfloat16), emb.sin().to(torch.bfloat16)
-
-
-class _RmsNorm(RMSNorm):
-    """RMSNorm (no bias) at HiFi4, as in the other text encoders."""
-
-    def __init__(self, dim: int, *, eps: float, mesh_device: ttnn.MeshDevice) -> None:
-        super().__init__(dim, norm_eps=eps, bias=False, mesh_device=mesh_device)
-        self._ckc = _hifi4(mesh_device)
-
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        return super().forward(x, compute_kernel_config=self._ckc)
-
-
-class ConnectorAttention(Module):
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
-        super().__init__()
-        self._heads = config.num_heads
-        self._kv_heads = config.num_kv_heads
-        qkv_size = (config.num_heads + 2 * config.num_kv_heads) * config.head_dim
-        self.qkv_proj = Linear(config.hidden_size, qkv_size, bias=True, mesh_device=mesh_device)
-        self.o_proj = Linear(
-            config.num_heads * config.head_dim, config.hidden_size, bias=False, mesh_device=mesh_device
-        )
-        self._sdpa_compute_kernel_config = _hifi4(mesh_device)
-        self._sdpa_program_config = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-            q_chunk_size=128,
-            k_chunk_size=128,
-            exp_approx_mode=False,
-        )
-
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        # [q heads | k heads | v heads], the layout nlp_create_qkv_heads splits
-        for t in ("weight", "bias"):
-            names = [f"{n}_proj.{t}" for n in ("q", "k", "v")]
-            if all(n in state for n in names):
-                state[f"qkv_proj.{t}"] = torch.cat([state.pop(n) for n in names], dim=0)
-
-    def forward(self, x: ttnn.Tensor, *, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        qkv = self.qkv_proj.forward(x)  # [1, S, (12 + 2 + 2) * 128]
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            ttnn.unsqueeze(qkv, 1),
-            num_heads=self._heads,
-            num_kv_heads=self._kv_heads,
-            transpose_k_heads=False,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        ttnn.deallocate(qkv)
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
-        out = ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=False,  # bidirectional: no mask
-            program_config=self._sdpa_program_config,
-            compute_kernel_config=self._sdpa_compute_kernel_config,
-        )
-        out = ttnn.transformer.concatenate_heads(out)  # [1, S, 12 * 128]
-        return self.o_proj.forward(out)
-
-
-class ConnectorMlp(Module):
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
-        super().__init__()
-        d, f = config.hidden_size, config.intermediate_size
-        self.gate_proj = Linear(d, f, bias=False, mesh_device=mesh_device)
-        self.up_proj = Linear(d, f, bias=False, mesh_device=mesh_device)
-        self.down_proj = Linear(f, d, bias=False, mesh_device=mesh_device)
-
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        h = ttnn.multiply(ttnn.silu(self.gate_proj.forward(x)), self.up_proj.forward(x))
-        return self.down_proj.forward(h)
-
-
-class ConnectorLayer(Module):
-    """Qwen2DecoderLayer with bidirectional attention."""
-
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
-        super().__init__()
-        self.input_layernorm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.self_attn = ConnectorAttention(config, mesh_device=mesh_device)
-        self.post_attention_layernorm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.mlp = ConnectorMlp(config, mesh_device=mesh_device)
-
-    def forward(self, x: ttnn.Tensor, *, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, S, hidden]."""
-        h = self.self_attn.forward(self.input_layernorm.forward(x), cos=cos, sin=sin)
-        x = ttnn.add(x, h)
-        ttnn.deallocate(h)
-        h = self.mlp.forward(self.post_attention_layernorm.forward(x))
-        x = ttnn.add(x, h)
-        ttnn.deallocate(h)
-        return x
 
 
 class MingConnector(Module):
-    """proj_in -> connector Qwen2 (28 bidirectional layers, final norm) -> proj_out, replicated on every device.
-
-    forward(query_states [1, 256, 2048] bf16 replicated) -> [1, 256, 2560] bf16 replicated.
-    """
+    """proj_in -> connector Qwen2 (bidirectional layers, final norm) -> proj_out, replicated on every device."""
 
     def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__()
         self.config = config
         self._device = mesh_device
-        self.proj_in = Linear(config.llm_hidden_size, config.hidden_size, bias=True, mesh_device=mesh_device)
-        self.layers = ModuleList(ConnectorLayer(config, mesh_device=mesh_device) for _ in range(config.num_layers))
-        self.norm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.proj_out = Linear(config.hidden_size, config.out_size, bias=True, mesh_device=mesh_device)
-        self._rope_cache: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
+        self.proj_in = Linear(config.llm_hidden_size, config.hidden_size, mesh_device=mesh_device)
+        self.layers = ModuleList(
+            ops.MingEncoderLayer(config, qkv_bias=True, qk_norm=False, mesh_device=mesh_device)
+            for _ in range(config.num_layers)
+        )
+        self.norm = TransformerRmsNorm(config.hidden_size, eps=config.norm_eps, ctx=ops.replicated_context(mesh_device))
+        self.proj_out = Linear(config.hidden_size, config.out_size, mesh_device=mesh_device)
+        self._layer_inputs: dict[int, dict] = {}
 
-    def _rope(self, seq_len: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        if seq_len not in self._rope_cache:
-            cos, sin = connector_rope_cos_sin(seq_len, self.config.head_dim, self.config.rope_theta)
-            self._rope_cache[seq_len] = rope_tables_to_device(cos, sin, device=self._device)
-        return self._rope_cache[seq_len]
+    def _inputs(self, seq_len: int) -> dict:
+        """The rotary tables and attention bias of every layer, for a sequence length that is a multiple of 32."""
+        if seq_len not in self._layer_inputs:
+            inv_freq = ops.inverse_frequencies(self.config.head_dim, self.config.rope_theta)
+            angles = torch.outer(torch.arange(seq_len).float(), inv_freq)
+            self._layer_inputs[seq_len] = {
+                "pos_embeds": ops.rope_tables(angles, device=self._device),
+                # The shared attention is causal unless it gets a bias, so a zero bias makes it bidirectional.
+                "attn_bias": ttnn.zeros(
+                    [1, 1, seq_len, seq_len], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self._device
+                ),
+            }
+        return self._layer_inputs[seq_len]
 
-    def forward(self, query_states: ttnn.Tensor, *, output_intermediates: bool = False):
-        """query_states: [1, 256, llm_hidden] bf16. Returns [1, 256, out_size] bf16, or with
-        output_intermediates (proj_in_out, connector_out, proj_out_out)."""
-        _, seq_len, _ = query_states.shape
-        cos, sin = self._rope(seq_len)
-        proj_in_out = self.proj_in.forward(query_states)
-        x = proj_in_out
+    def forward(self, query_states: ttnn.Tensor) -> ttnn.Tensor:
+        """query_states [1, 256, llm_hidden] bf16 replicated -> [1, 256, out_size] bf16 replicated."""
+        x = self.proj_in.forward(query_states)
         for layer in self.layers:
-            x = layer.forward(x, cos=cos, sin=sin)
-        connector_out = self.norm.forward(x)  # hidden_states[-1] = final norm output
-        out = self.proj_out.forward(connector_out)
-        if output_intermediates:
-            return proj_in_out, connector_out, out
-        return out
-
-    def forward_layer(self, index: int, x: ttnn.Tensor) -> ttnn.Tensor:
-        """One decoder layer on x [1, S, hidden] (for tests)."""
-        cos, sin = self._rope(x.shape[1])
-        return self.layers[index].forward(x, cos=cos, sin=sin)
+            x = layer.forward(x, **self._inputs(x.shape[1]))
+        return self.proj_out.forward(self.norm.forward(x))
 
 
 def load_connector_state_dict(weights_dir: str | Path) -> dict[str, torch.Tensor]:
     """The MingConnector state dict from the checkpoint: connector/ (Qwen2, minus embed_tokens / lm_head, which
     the connector path never uses: it is fed inputs_embeds and returns hidden states) and proj_in / proj_out from
     mlp/model.safetensors."""
-    from safetensors import safe_open
-
     weights_dir = Path(weights_dir)
-    state = {}
-    folder = weights_dir / "connector"
-    weight_map = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
-    by_file: dict[str, list[str]] = {}
-    for key, file in weight_map.items():
-        if key.startswith("model.") and not key.startswith("model.embed_tokens."):
-            by_file.setdefault(file, []).append(key)
-        elif not key.startswith(("model.embed_tokens.", "lm_head.")):
-            msg = f"unexpected connector weight {key}"
-            raise ValueError(msg)
-    for file, keys in by_file.items():
-        with safe_open(folder / file, "pt") as f:
-            for key in keys:
-                state[key.removeprefix("model.")] = f.get_tensor(key)
-    with safe_open(weights_dir / "mlp" / "model.safetensors", "pt") as f:
-        for key in ("proj_in.weight", "proj_in.bias", "proj_out.weight", "proj_out.bias"):
-            state[key] = f.get_tensor(key)
-    return state
+    return {
+        **ops.read_safetensors(weights_dir / "connector", "model.layers.", "model.norm.", strip="model."),
+        **ops.read_safetensors(weights_dir / "mlp", "proj_in.", "proj_out."),
+    }

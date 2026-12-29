@@ -10,57 +10,45 @@ latents must equal the first image's bit for bit. Each section must stay under a
 regression; BenchmarkData is saved in CI.
 """
 
-from __future__ import annotations
-
-import pytest
 import torch
 from loguru import logger
 
+import ttnn
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from models.tt_dit.pipelines.events import profiler_event_callback
-from models.tt_dit.pipelines.ming_image.pipeline_ming_image import MingImagePipeline
-from models.tt_dit.tests.models.ming_image.common import DEVICE_PARAMS, MESH_SHAPE, PROMPTS, weights_dir
 
-WIDTH = HEIGHT = 2048
-STEPS = 12
-SECTIONS = ("encoder", "denoising", "vae", "total")
-# Warm seconds. TODO: re-measure; these ceilings predate the move to Ideogram 4's precision settings.
-TARGETS = {"encoder": 0.4, "denoising": 2.9, "vae": 0.25, "total": 3.2}
+from ....pipelines.events import profiler_event_callback
+from ....pipelines.ming_image.pipeline_ming_image import MingImagePipeline
+from .common import GENERATE_KWARGS, MESH_PARAMS, PROMPTS
+
+# Ceilings in seconds. Measured warm: 0.26, 1.93, 0.15 and 2.34.
+TARGETS = {"encoder": 0.35, "denoising": 2.2, "vae": 0.2, "total": 2.7}
 
 
-@pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8sp4tp8"]
-)
-def test_ming_image_performance(*, mesh_device, is_ci_env) -> None:
-    pipe = MingImagePipeline.create_pipeline(mesh_device=mesh_device, weights_dir=weights_dir(), run_warmup=False)
-    kwargs = dict(width=WIDTH, height=HEIGHT, num_inference_steps=STEPS, guidance_scale=1.0, seed=0)
-    pipe(PROMPTS[0], **kwargs)  # compiles
+@MESH_PARAMS
+def test_ming_image_performance(*, mesh_device: ttnn.MeshDevice, is_ci_env: bool) -> None:
+    pipe = MingImagePipeline.create_pipeline(mesh_device=mesh_device, run_warmup=False)
+    pipe(PROMPTS[0], **GENERATE_KWARGS)  # compiles
     first_latents = pipe.last_latents
 
     profiler = BenchmarkProfiler()
     with profiler("run", iteration=0):
-        pipe(PROMPTS[0], **kwargs, on_event=profiler_event_callback(profiler, 0))
-    measurements = {s: profiler.get_duration(s) for s in SECTIONS}
-    logger.info(
-        f"{WIDTH}x{HEIGHT}, {STEPS} steps: "
-        + " | ".join(f"{s} {measurements[s]:.3f} s" for s in SECTIONS)
-        + f" | {pipe.last_timings.summary()}"
-    )
+        pipe(PROMPTS[0], **GENERATE_KWARGS, on_event=profiler_event_callback(profiler, 0))
+    measurements = {s: profiler.get_duration(s) for s in TARGETS}
+    logger.info(" | ".join(f"{s} {t:.3f} s" for s, t in measurements.items()))
     assert torch.equal(first_latents, pipe.last_latents), "the warm image differs from the first"
 
-    targets = TARGETS
     if is_ci_env:
         benchmark_data = BenchmarkData()
-        for s in SECTIONS:
+        for s, target in TARGETS.items():
             benchmark_data.add_measurement(
-                profiler=profiler, iteration=0, step_name=s, name=s, value=measurements[s], target=targets[s]
+                profiler=profiler, iteration=0, step_name=s, name=s, value=measurements[s], target=target
             )
         benchmark_data.save_partial_run_json(
             profiler,
             run_type="BH_GLX",
             ml_model_name="Ming-Image-0.2-Design",
             batch_size=1,
-            config_params={"width": WIDTH, "height": HEIGHT, "steps": STEPS},
+            config_params=GENERATE_KWARGS,
         )
-    regressions = [f"{s}: {measurements[s]:.3f} s > {targets[s]} s" for s in SECTIONS if measurements[s] > targets[s]]
+    regressions = [f"{s}: {measurements[s]:.3f} s > {t} s" for s, t in TARGETS.items() if measurements[s] > t]
     assert not regressions, "perf regression: " + "; ".join(regressions)

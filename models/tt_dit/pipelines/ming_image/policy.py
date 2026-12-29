@@ -4,8 +4,8 @@
 
 """What Ming-Image-0.2-Design serves on each mesh: image sizes, step count, prompt limit, and the request checks.
 
-Sizes are (width, height). This module imports no device code, so a server process can import it to validate a
-request before any worker opens a device.
+Sizes are (width, height). The checks open no device, so a server process can validate a request before any
+worker does.
 """
 
 from __future__ import annotations
