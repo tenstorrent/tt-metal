@@ -70,11 +70,12 @@ class OutputNorm:
 
 @dataclass(frozen=True)
 class RawOutput:
-    """Return the first value_dim corrected channels per head in FP32, before any model-specific gating."""
+    """Return the first value_dim corrected channels per head at the last update of each token, before gating."""
 
     num_heads: int
     value_dim: int
     memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG
+    updates_per_token: int = 1
 
     def __post_init__(self):
         if self.value_dim <= 0 or self.value_dim % ttnn.TILE_SIZE:
@@ -294,7 +295,11 @@ class RelayChunkScan:
         gate_workspace = None
         if isinstance(output_norm, RawOutput):
             gate_input = gate_weight = norm_weight = None
-            output_options = dict(raw_output_width=output_norm.value_dim, output_dtype=ttnn.float32)
+            output_options = dict(
+                raw_output_width=output_norm.value_dim,
+                updates_per_token=output_norm.updates_per_token,
+                output_dtype=ttnn.float32,
+            )
         else:
             gate_input, gate_weight, norm_weight = output_norm.gate_input, output_norm.gate_weight, output_norm.weight
             output_options = dict(

@@ -18,9 +18,7 @@ ttnn::Tensor sigmoid_gated_rms_norm(
     DataType output_dtype,
     uint32_t gate_column_offset,
     bool silu_gate,
-    bool gate_before_norm,
-    uint32_t input_row_stride,
-    uint32_t input_row_offset) {
+    bool gate_before_norm) {
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE && input.is_allocated(),
         "sigmoid_gated_rms_norm: input must be an allocated device tensor");
@@ -45,9 +43,7 @@ ttnn::Tensor sigmoid_gated_rms_norm(
         output_dtype,
         gate_column_offset,
         silu_gate,
-        gate_before_norm,
-        input_row_stride,
-        input_row_offset);
+        gate_before_norm);
 }
 
 }  // namespace ttnn::experimental::kda

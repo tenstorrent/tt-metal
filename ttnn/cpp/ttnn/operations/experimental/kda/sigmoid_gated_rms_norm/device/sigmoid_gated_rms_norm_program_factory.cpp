@@ -3,7 +3,7 @@
 
 #include "ttnn/operations/experimental/kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_program_factory.hpp"
 
-#include <cstring>
+#include <bit>
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -88,8 +88,7 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
         make_dfb(EPS_DFB, 1, tt::DataFormat::Float16_b),
     };
 
-    uint32_t eps_bits = 0;
-    std::memcpy(&eps_bits, &attrs.epsilon, sizeof(float));
+    const bool per_head = in.weight.logical_shape().rank() == 3;
 
     m2::KernelSpec reader{
         .unique_id = READER,
@@ -114,12 +113,10 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
             {{"Vt", Vt},
              {"H", attrs.num_heads},
              {"Mt", Mt},
-             {"epsilon_bits", eps_bits},
+             {"epsilon_bits", std::bit_cast<uint32_t>(attrs.epsilon)},
              {"gate_row_tiles", static_cast<uint32_t>(in.gate.padded_shape()[-1]) / TILE_WIDTH},
              {"gate_offset_tiles", attrs.gate_column_offset / TILE_WIDTH},
-             {"per_head", in.weight.logical_shape().rank() == 3 ? 1u : 0u},
-             {"stride", attrs.input_row_stride},
-             {"offset", attrs.input_row_offset}},
+             {"per_head", per_head ? 1u : 0u}},
         .runtime_arg_schema = {.runtime_arg_names = {"wi_start", "wi_count"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -174,8 +171,8 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
             {{"Vt", Vt},
              {"silu_gate", attrs.silu_gate ? 1u : 0u},
              {"gate_before_norm", attrs.gate_before_norm ? 1u : 0u},
-             {"per_head", in.weight.logical_shape().rank() == 3 ? 1u : 0u}},
-        .runtime_arg_schema = {.runtime_arg_names = {"wi_count"}},
+             {"weight_rows", per_head ? Mt : total}},
+        .runtime_arg_schema = {.runtime_arg_names = {"wi_start", "wi_count"}},
         .hw_config = std::move(compute_hw),
     };
 
@@ -188,7 +185,10 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
             reader_run_args.runtime_arg_values, core, {{"wi_start", dist.wi_start[i]}, {"wi_count", dist.wi_count[i]}});
         m2::AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, core, {{"wi_start", dist.wi_start[i]}, {"wi_count", dist.wi_count[i]}});
-        m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"wi_count", dist.wi_count[i]}});
+        m2::AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
+            core,
+            {{"wi_start", dist.wi_start[i]}, {"wi_count", dist.wi_count[i]}});
     }
 
     m2::ProgramSpec spec{

@@ -41,6 +41,7 @@ struct RelayChunkScanParams {
     uint32_t slab_index_offset = 0;
     // Nonzero for head-major FP32 outputs before the model-specific gate and norm.
     uint32_t raw_output_width = 0;
+    uint32_t updates_per_token = 1;
 };
 
 // Each landing shard holds one or two heads, with an entry state and a final state per head.

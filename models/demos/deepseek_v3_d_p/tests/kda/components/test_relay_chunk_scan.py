@@ -385,9 +385,9 @@ _LAYOUTS = {
 
 @_MESH
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
-@pytest.mark.parametrize("width,heads_per_core", [(32, 2), (64, 2), (96, 2), (64, 1)])
+@pytest.mark.parametrize("width,heads_per_core,updates", [(32, 2, 1), (64, 2, 1), (96, 2, 1), (64, 1, 4)])
 @pytest.mark.parametrize("compact", [False, True], ids=["square", "compact"])
-def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core):
+def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core, updates):
     """Compare a narrowed correction and an owner-sharded slab with the square FP32 relay."""
     start, end, actual_start, actual_end = _bounds(mesh_device, "split-bounded")
     # Keep the correction grid constant while varying the number of relay workers.
@@ -437,23 +437,24 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core):
         SlabEntry(slab, make_actual_start(mesh_device, 1)),
         final_e,
         final_b,
-        RawOutput(_HEADS // 2, width),
+        RawOutput(_HEADS // 2, width, updates_per_token=updates),
         actual_start,
         actual_end,
     )
     assert state.buffer_address() == slab.buffer_address()
-    chunks = _rank_chunks(sp_size, start, end)
+    # With four updates and ten chunks per worker, adjacent workers share an output tile.
+    # Compare the entire result including unwritten tails and every entry of the recurrent slab.
+    assert tuple(narrow.shape) == (_HEADS, _ROWS // updates, width)
     for i, (want_y, got_y, want_state, got_state) in enumerate(
         zip(*(ttnn.get_device_tensors(x) for x in (output, narrow, carry, state)), strict=True)
     ):
         rank = _rank_tp(mesh_device, i)[0]
-        rows = 32 * chunks[rank][0]
         expected = entries[:, rank * per_rank : (rank + 1) * per_rank].clone()
         expected[1] = ttnn.to_torch(want_state)[rank * per_rank : (rank + 1) * per_rank, :, :stored]
         assert_equal(expected, ttnn.to_torch(got_state), name=f"live slab device={i}", bitwise=True)
         assert_equal(
-            ttnn.to_torch(want_y)[:, :rows].contiguous(),
-            ttnn.to_torch(got_y)[:, :rows].contiguous(),
+            ttnn.to_torch(want_y)[:, updates - 1 :: updates].contiguous(),
+            ttnn.to_torch(got_y),
             name=f"live output device={i}",
             bitwise=True,
         )
@@ -490,8 +491,8 @@ def test_relay_chunk_scan_output_norm(mesh_device, case):
 @pytest.mark.parametrize(
     "mesh_device,device_params", [kda_mesh_param((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4")], indirect=True
 )
-def test_relay_raw_output_norm(mesh_device, device_params, expect_error):
-    """The standalone epilogue selects one update per token and applies the gate on either side of RMSNorm."""
+def test_relay_raw_output_norm(mesh_device, device_params):
+    """The standalone epilogue applies either activation on either side of RMSNorm."""
     gen = torch.Generator().manual_seed(137)
     heads, rows, width, offset = 3, 2560, 64, 2112
     config = ttnn.init_device_compute_kernel_config(
@@ -501,20 +502,19 @@ def test_relay_raw_output_norm(mesh_device, device_params, expect_error):
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
     )
-    for stride, silu in ((1, False), (1, True), (3, True), (4, True)):
-        pick = 0 if stride == 1 else 2
+    for before, silu in ((False, False), (False, True), (True, False), (True, True)):
         projected = torch.randn(1, rows, offset + heads * width, generator=gen).bfloat16()
-        weight = torch.randn((heads, 1, width) if pick else (width,), generator=gen).bfloat16()
+        weight = torch.randn((heads, 1, width) if before else (width,), generator=gen).bfloat16()
         gate = projected[0, :, offset:].reshape(rows, heads, width).transpose(0, 1).float()
         gate = torch.nn.functional.silu(gate) if silu else gate.sigmoid()
         args = [_replicated(mesh_device, t, dtype=ttnn.bfloat16) for t in (projected, weight)]
-        for dtype in (ttnn.bfloat16, ttnn.float32) if pick else (ttnn.float32,):
-            x = torch.randn(heads, stride * rows, width, generator=gen)
+        for dtype in (ttnn.bfloat16, ttnn.float32) if before else (ttnn.float32,):
+            x = torch.randn(heads, rows, width, generator=gen)
             if dtype == ttnn.bfloat16:
                 x = x.bfloat16().float()
             inp = _replicated(mesh_device, x, dtype=dtype)
 
-            def run(step=stride, index=pick):
+            def run():
                 return ttnn.experimental.kda.sigmoid_gated_rms_norm(
                     inp,
                     *args,
@@ -523,14 +523,11 @@ def test_relay_raw_output_norm(mesh_device, device_params, expect_error):
                     silu_gate=silu,
                     output_dtype=ttnn.bfloat16,
                     compute_kernel_config=config,
-                    input_row_stride=step,
-                    input_row_offset=index,
-                    gate_before_norm=bool(pick),
+                    gate_before_norm=before,
                 )
 
-            selected = x[:, pick::stride]
-            expected = torch.nn.functional.rms_norm(selected * gate if pick else selected, (width,), eps=1e-5) * weight
-            expected = (expected if pick else expected * gate).transpose(0, 1).reshape(1, rows, -1)
+            expected = torch.nn.functional.rms_norm(x * gate if before else x, (width,), eps=1e-5) * weight
+            expected = (expected if before else expected * gate).transpose(0, 1).reshape(1, rows, -1)
             eager = ttnn.to_torch(ttnn.get_device_tensors(run())[0]).float()
             assert (eager - expected).norm() < 0.01 * expected.norm()
             with TracedStep(mesh_device, run, compile_runs=0) as trace:
@@ -539,10 +536,6 @@ def test_relay_raw_output_norm(mesh_device, device_params, expect_error):
                 assert all(
                     torch.equal(ttnn.to_torch(chip).float(), eager) for chip in ttnn.get_device_tensors(trace.output)
                 )
-            if pick and dtype == ttnn.float32:
-                for step, index in ((0, 0), (stride, stride), (7, 0)):
-                    with expect_error(RuntimeError, "stride must divide"):
-                        run(step, index)
 
 
 @_MESH
@@ -676,7 +669,7 @@ def test_relay_chunk_scan_adds_the_entry_state_and_b_in_fp32(mesh_device):
 
 @_MESH
 def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
-    """Only a raw relay can use a rectangular slab, and its output must match the stored width."""
+    """Raw output must match a rectangular slab and produce a whole number of tile rows."""
     relay = _relay(mesh_device)
     transforms = _Transforms(mesh_device, relay, seed=172)
     terms, final_e, final_b = transforms.inputs
@@ -692,6 +685,10 @@ def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
     start = make_actual_start(mesh_device, 640)
     for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 96), transforms.norm):
         with expect_error(RuntimeError, "slab must be"):
+            relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
+    for updates in (0, 3):
+        with expect_error(RuntimeError, "updates_per_token must divide"):
+            norm = RawOutput(_HEADS, 64, updates_per_token=updates)
             relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
 
 

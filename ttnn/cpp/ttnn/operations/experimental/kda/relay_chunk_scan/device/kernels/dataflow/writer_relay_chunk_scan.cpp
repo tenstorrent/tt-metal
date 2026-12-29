@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/correction_core.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/gate_matmul_dataflow.hpp"
@@ -22,6 +23,27 @@ constexpr uint32_t first_row = get_compile_time_arg_val(7);
 constexpr uint32_t heads = get_compile_time_arg_val(8);
 constexpr auto output_args = TensorAccessorArgs<9>();
 constexpr bool raw = get_named_compile_time_arg_val("raw_output_tiles") != 0;
+constexpr uint32_t updates = get_named_compile_time_arg_val("updates_per_token");
+static_assert(updates == 1 || (raw && num_chunks % updates == 0));
+
+// Neighboring correction cores can share a destination tile. Each writes just the rows whose final
+// update belongs to its chunk. Raw outputs are FP32, so a face row is an aligned NoC transfer.
+inline void write_token_rows(uint32_t src, uint64_t dst, uint32_t chunk) {
+    using namespace tt::constants;
+    constexpr auto row_offset = [](uint32_t row) {
+        return ((row / FACE_HEIGHT) * FACE_HEIGHT * TILE_WIDTH + row % FACE_HEIGHT * FACE_WIDTH) * sizeof(float);
+    };
+    noc_async_write_one_packet_set_state(dst, FACE_WIDTH * sizeof(float));
+    const uint32_t first = chunk * TILE_HEIGHT;
+    for (uint32_t token = first / updates; token < (first + TILE_HEIGHT) / updates; ++token) {
+        const uint32_t from = src + row_offset((token + 1) * updates - 1 - first);
+        const uint32_t to = static_cast<uint32_t>(dst) + row_offset(token % TILE_HEIGHT);
+        for (uint32_t face = 0; face < TILE_WIDTH / FACE_WIDTH; ++face) {
+            const uint32_t offset = face * FACE_HW * sizeof(float);
+            noc_async_write_one_packet_with_state(from + offset, to + offset);
+        }
+    }
+}
 
 // Only the normalized path binds the gate operands following the output.
 template <uint32_t offset>
@@ -48,25 +70,31 @@ void kernel_main() {
     cb_pop_front(cb_chron, 1);
 
     const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(0));
-    const uint32_t out_tile = get_tile_size(cb_norm);
-    for (uint32_t c = 0; c < chunks; ++c) {
-        cb_wait_front(cb_norm, columns);
-        // Raw output is head-major. The fused gate produces token-major rows.
-        const uint32_t page = raw ? (head * num_chunks + first_chunk + c) * columns
-                                  : (((head / heads) * num_chunks + first_chunk + c) * heads + head % heads) * columns;
-        for (uint32_t j = 0; j < columns; ++j) {
-            noc_async_write_page(page + j, output, get_read_ptr(cb_norm) + j * out_tile);
+    DataflowBuffer rows(cb_norm);
+    const uint32_t out_tile = rows.get_tile_size();
+    for (uint32_t c = 0; c < (raw ? core_chunks : chunks); ++c) {
+        const bool pad = raw && c >= chunks;
+        if (!pad) {
+            rows.wait_front(columns);
+        } else if (c == chunks) {
+            // Compute is finished. Reuse a single zero tile for every remaining raw row.
+            dataflow_kernel_lib::zero_tile(rows);
         }
-        noc_async_writes_flushed();
-        cb_pop_front(cb_norm, columns);
-    }
-    if (raw && chunks < core_chunks) {
-        // Raw rows feed a separate full-width gate. The compute core is finished with this output CB.
-        const uint32_t zero_tile = get_read_ptr(cb_norm);
-        dataflow_kernel_lib::fill_l1_range<sizeof(uint32_t)>(zero_tile, out_tile, 0);
-        const uint32_t base = (head * num_chunks + first_chunk) * columns;
-        for (uint32_t j = chunks * columns; j < core_chunks * columns; ++j) {
-            noc_async_write_page(base + j, output, zero_tile);
+        const uint32_t chunk = first_chunk + c;
+        // Raw output is head-major. The fused gate produces token-major rows.
+        const uint32_t page = raw ? (head * num_chunks + chunk) / updates * columns
+                                  : (((head / heads) * num_chunks + chunk) * heads + head % heads) * columns;
+        for (uint32_t j = 0; j < columns; ++j) {
+            const uint32_t src = pad ? rows.get_write_ptr() : rows.get_read_ptr() + j * out_tile;
+            if constexpr (updates == 1) {
+                noc_async_write_page(page + j, output, src);
+            } else {
+                write_token_rows(src, output.get_noc_addr(page + j), chunk);
+            }
+        }
+        if (!pad) {
+            noc_async_writes_flushed();
+            rows.pop_front(columns);
         }
     }
     noc_async_write_barrier();
