@@ -11,6 +11,7 @@ import runpy
 import sys
 import types
 from collections import Counter
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -264,12 +265,13 @@ def test_a_traced_rank_without_media_stages_nothing(monkeypatch):
     runtime.model.stage_media.assert_not_called()
 
 
-def test_traced_media_refs_need_the_host_bounds(expect_error):
-    runtime = _runtime(use_trace=True)
-    runtime.model.traces_media = True
+@pytest.mark.parametrize("use_trace", [False, True])
+def test_media_refs_need_the_host_bounds(expect_error, use_trace):
+    runtime = _runtime(use_trace=use_trace)
+    runtime.model.traces_media = use_trace
     with expect_error(ValueError, "host slot and bounds"):
         runtime.prefill_chunk(None, None, None, None, None, media_refs=[REF])
-    runtime.model.stage_media.assert_not_called()
+    runtime.model.fetch_images.assert_not_called()
 
 
 @pytest.mark.parametrize("mtp_levels", [0, 1])
@@ -288,18 +290,26 @@ def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_le
 
 
 @pytest.mark.parametrize("first", [True, False])
-def test_rope_offset_and_grids_give_the_chunk_positions(monkeypatch, first):
+def test_rope_offset_and_grids_give_the_chunk_positions(monkeypatch, expect_error, first):
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: None)
     runtime = _runtime(is_first_rank=first)
-    runtime.model.fetch_images.side_effect = lambda chunks, refs, with_grids: (refs, "rows_of", ((40, 2, 4),))
+    grid = (40, 4, 8)  # tokens [40, 72): across the chunks [32, 64) and [64, 96)
+    runtime.model.fetch_images.side_effect = lambda chunks, refs, with_grids: (refs, "rows_of", (grid,))
     staged = []
     runtime._stage_media_positions = lambda *args: staged.append(args)
-    kwargs = {"media_refs": [REF]} if first else {"media_grids": ((40, 2, 4),)}
-    runtime.prefill_chunk(None, None, 3, 32, 64, rope_offset=-6, **kwargs)
-    assert staged == [(3, 32, 64, MediaPositions(-6, (MediaGrid(40, 2, 4),)))]
-    assert runtime.media_grids == ((40, 2, 4),)
-    runtime.prefill_chunk(None, None, 3, 64, 96, rope_offset=0)
-    assert len(staged) == 1 and runtime.media_grids == ()
+    kwargs = {"media_refs": [REF]} if first else {"media_grids": (grid,)}
+    for start in (32, 64):
+        runtime.prefill_chunk(None, None, 3, start, start + 32, rope_offset=-6, **kwargs)
+        assert staged[-1] == (3, start, start + 32, MediaPositions(-6, (MediaGrid(*grid),)))
+        assert runtime.media_grids == (grid,)
+    runtime.model.fetch_images.side_effect = lambda chunks, refs, with_grids: ([], None, ())  # every fetch failed
+    runtime.prefill_chunk(None, None, 3, 96, 128, rope_offset=0, **({"media_refs": [REF]} if first else {}))
+    assert len(staged) == 2 and runtime.media_grids == ()
+    runtime.media_grids = (grid,)
+    runtime.model.fetch_images.side_effect = ValueError("store")
+    with expect_error(ValueError, "store") if first else nullcontext():  # no stale grids, whatever happens after
+        runtime.prefill_chunk(None, None, 3, 128, 160, **({"media_refs": [REF]} if first else {}))
+    assert runtime.media_grids == ()
 
 
 def _transformer(**attrs):

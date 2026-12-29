@@ -296,6 +296,10 @@ def test_d2d_record_carries_the_rope_offset_and_grids_and_acks_without_the_grids
     ack = runner._ack_metadata(later_rank, runner.SocketBuffers(metadata=None), received, d2h_service=object())
     assert ack.flatten().tolist() == [3, 512, C, -240, *levels]
     assert runner._layer_ack_record_bytes(False) == 16 + 4 * mtp
+    monkeypatch.setattr(runner, "USE_TRACE", True)  # the traced runtime slices the received record itself
+    sockets = runner.SocketBuffers(metadata=None)
+    sockets.metadata = "received record"
+    assert runner._ack_metadata(later_rank, sockets, received, d2h_service=object()) == "received record"
 
 
 @pytest.mark.parametrize("mtp", [0, 1])
