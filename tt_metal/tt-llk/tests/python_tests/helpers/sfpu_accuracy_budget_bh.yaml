@@ -1252,7 +1252,7 @@ SfpuBinaryRemainder:
 - {input: Float32, output: Float32, dest: 'Yes', measured: 16, note: 'bh: max 16 ULP, 5 variants / 66k lanes'}
 SfpuClampedSiluGlu:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, note: 'bh: max 1 ULP, 1 variants / 33k lanes'}
-- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 0 ULP in the sweep, 1 variants / 33k lanes; the sweep does not reach gate 5.9375 with up 1.0, which is 1 ULP'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 33k lanes; gate 5.9375 and 2^-7 with up 1.0 are 1 ULP and the sweep does not reach them (test_clamped_silu_glu_dst_rounding)'}
 - {input: Float16_b, output: Float32, dest: 'No', measured: 65536, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result'}
 - {input: Float16_b, output: Float32, dest: 'Yes', measured: 2, note: 'bh: max 2 ULP, 1 variants / 33k lanes'}
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 1 variants / 16k lanes'}
