@@ -59,7 +59,9 @@ class ImagePlan:
     vit_grid: tuple[int, int]
     """Rows and columns of ViT patches."""
     llm_grid: tuple[int, int]
-    """Rows and columns of tokens after the aligner's downsample (a partial last 3x3 block counts)."""
+    """Rows and columns of tokens after the aligner's downsample (a partial last block counts)."""
+    downsample: int = DOWNSAMPLE
+    """The aligner's downsample ratio the grids were planned with."""
 
     @property
     def n_tokens(self) -> int:
@@ -75,9 +77,9 @@ class ImagePlan:
     def n_vit_patches(self) -> int:
         return self.vit_grid[0] * self.vit_grid[1]
 
-    def padded_vit_patches(self, downsample: int = DOWNSAMPLE) -> int:
+    def padded_vit_patches(self) -> int:
         """Patches the aligner unfolds: the grid padded up to whole downsample x downsample blocks."""
-        return self.llm_grid[0] * downsample * self.llm_grid[1] * downsample
+        return self.llm_grid[0] * self.downsample * self.llm_grid[1] * self.downsample
 
 
 def span_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -126,7 +128,7 @@ def plan_image_grid(width: int, height: int, spec: GridSpec | None = None) -> Im
         n_h, n_w = llm_grid(best_h, best_w, spec)
     if n_h < 1 or n_w < 1 or span_tokens(n_h, n_w) > spec.max_tokens:
         raise ValueError(f"no canvas for {width}x{height} fits {spec.max_tokens} tokens")
-    return ImagePlan((best_h, best_w), (best_h // p, best_w // p), (n_h, n_w))
+    return ImagePlan((best_h, best_w), (best_h // p, best_w // p), (n_h, n_w), spec.downsample)
 
 
 def placed_size(width: int, height: int, canvas: tuple[int, int]) -> tuple[int, int]:

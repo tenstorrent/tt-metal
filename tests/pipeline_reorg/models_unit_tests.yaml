@@ -2717,6 +2717,22 @@
   team: models
   budget_type: unit
 
+- name: DeepSeek-V4.1-Flash vision host unit tests
+  cmd: |
+    # CPU-only (no device, no weights, no checkpoint): the media plugin's image preprocessing and grid planner against the
+    # checkpoint's image_processor.py, the Mooncake stored value, and the encode path with a stand-in encoder. --noconftest:
+    # the suite asserts that ttnn is never imported.
+    pytest --timeout 300 --noconftest models/demos/deepseek_v41_flash/tests/test_media_host.py
+  model: deepseek-v4.1-flash
+  model_family: DeepSeek
+  skus:
+    bh_p150b_civ2:
+      timeout: 5
+      tier: 1
+  owner_id: U0C6T5R03FD # Bogdan Burlacu
+  team: models
+  budget_type: unit
+
 - name: QB2 TTOP smoke test
   cmd: |
     # 1. The runner reaches the worker on the QB2

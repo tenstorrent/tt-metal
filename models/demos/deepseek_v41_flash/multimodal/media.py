@@ -114,9 +114,10 @@ def _check_config(hf_config: dict) -> None:
         for key, value in want.items():
             if key not in got and value is not None:
                 raise ValueError(f"config.json's {name} has no {key}")
-            if got.get(key) != value:
+            # The type too: 14.0 == 14, but a float patch size would make float canvas sizes that Pillow refuses.
+            if got.get(key) != value or type(got.get(key)) is not type(value):
                 raise ValueError(f"config.json's {name}.{key} is {got.get(key)!r}; this module is built for {value!r}")
-    if hf_config.get("image_token_id") != IMAGE_TOKEN_ID:
+    if hf_config.get("image_token_id") != IMAGE_TOKEN_ID or type(hf_config["image_token_id"]) is not int:
         raise ValueError(f"config.json's image_token_id is {hf_config.get('image_token_id')!r}, not {IMAGE_TOKEN_ID}")
 
 
@@ -150,12 +151,12 @@ class DeepSeekV41Media:
         self.hidden = HIDDEN
         self.placeholder_token_ids = {"image": IMAGE_TOKEN_ID}
         self.max_stored_nbytes = media_format.MAX_STORED_NBYTES
-        vision = hf_config["vision_config"]
+        # The checked config equals these constants (and has their types), so the planner is built from them.
         self._spec = GridSpec(
-            patch_size=vision["patch_size"],
-            downsample=vision["downsample_ratio"],
-            min_pixels=vision["min_pixels"],
-            max_tokens=vision["max_image_tokens"],
+            patch_size=VISION_CONFIG["patch_size"],
+            downsample=VISION_CONFIG["downsample_ratio"],
+            min_pixels=VISION_CONFIG["min_pixels"],
+            max_tokens=VISION_CONFIG["max_image_tokens"],
         )
         self._stub = False
         self._device_loaded = False
@@ -256,10 +257,15 @@ class DeepSeekV41Media:
         if not (self._stub or self._device_loaded):
             raise RuntimeError("encode before load, or after close")
         for item, buf in zip(items, out):
-            buf = buf.cast("B")  # the header and the rows are at byte offsets, whatever the slot's format
-            media_format.Header(media_format.MediaKind.IMAGE, item.grid).write(buf)
-            rows = media_format.embeddings(buf, self.hidden)
-            rows[:] = _stub_rows(item, self.hidden) if self._stub else self._checked_rows(item)
+            # The rows first, and no view of the slot until they are in hand: an error keeps its frames, and a view in
+            # one keeps the slot exported (a SharedMemory cannot close, a bytearray cannot grow).
+            rows = _stub_rows(item, self.hidden) if self._stub else self._checked_rows(item)
+            self._write(buf, item, rows)
+
+    def _write(self, buf: memoryview, item: DeepSeekV41Image, rows: np.ndarray) -> None:
+        """Header then rows into the validated slot, in any format: no view of it outlives a statement."""
+        media_format.Header(media_format.MediaKind.IMAGE, item.grid).write(buf)
+        media_format.embeddings(buf, self.hidden)[:] = rows
 
     def _checked_rows(self, item: DeepSeekV41Image) -> np.ndarray:
         rows = self._encode_item(item)

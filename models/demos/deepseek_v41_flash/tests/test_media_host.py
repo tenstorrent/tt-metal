@@ -3,6 +3,11 @@
 
 """VAL-T0: host checks of the DeepSeek-V4.1-Flash media module. CPU only: no device, no ttnn, no checkpoint.
 
+    python -m pytest --noconftest models/demos/deepseek_v41_flash/tests/test_media_host.py
+
+`--noconftest` skips the root conftest, which imports ttnn at collection (the `expect_error` fixture below stands in
+for its own); the suite also runs under it.
+
 Covers the host-only import, the preprocessing against the checkpoint's `inference/image_processor.py`, the grid and
 span bounds, the stored value's format, and the encode path of the plugin with a stand-in encoder. With
 $DSV41_HF_MODEL (a checkpoint folder holding `inference/image_processor.py`) the preprocessing is also compared with
@@ -10,6 +15,8 @@ the checkpoint's own code.
 """
 
 import ast
+import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -24,6 +31,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from loguru import logger
 from PIL import Image, ImageOps
 
 from models.demos.deepseek_v41_flash.multimodal import format as media_format
@@ -35,6 +43,25 @@ from models.demos.deepseek_v41_flash.multimodal.media import (
     _bf16_bits,
     _stub_rows,
 )
+
+
+@pytest.fixture
+def expect_error():
+    """The root conftest's ``expect_error`` fixture (the CI triager's [EXPECTED_ERROR] markers), local to this module:
+    the host suite runs with ``--noconftest`` because the root conftest imports ttnn at collection."""
+
+    @contextlib.contextmanager
+    def expect_error_(error, message):
+        names = ", ".join(e.__name__ for e in (error if isinstance(error, tuple) else (error,)))
+        logger.info(f'[EXPECTED_ERROR BEGIN] {names} message="{message}"')
+        try:
+            with pytest.raises(error, match=message) as exc_info:  # allow-pytest.raises: the fixture body, no conftest
+                yield exc_info
+        finally:
+            logger.info(f'[EXPECTED_ERROR END] {names} message="{message}"')
+
+    return expect_error_
+
 
 PACKAGE = Path(media_format.__file__).parent
 HF_MODEL_ENV = "DSV41_HF_MODEL"
@@ -224,13 +251,45 @@ def test_locked_constants_are_the_checkpoints():
     ],
 )
 def test_refuses_another_config(expect_error, path, value, message):
-    config = pickle.loads(pickle.dumps(HF_CONFIG))
+    config = copy.deepcopy(HF_CONFIG)
     target = config
     for key in path[:-1]:
         target = target[key]
     target[path[-1]] = value
     with expect_error(ValueError, message):
         DeepSeekV41Media(config)
+
+
+@pytest.mark.parametrize(
+    "path, value",
+    [
+        (("vision_config", "patch_size"), 14.0),
+        (("vision_config", "downsample_ratio"), 3.0),
+        (("vision_config", "max_image_tokens"), 1024.0),
+        (("vision_config", "min_pixels"), 295936.0),
+        (("vision_config", "max_wh_ratio"), 0),
+        (("vision_config", "hidden_size"), 1024.0),
+        (("text_config", "hidden_size"), 5120.0),
+        (("vision_config", "patch_size"), "14"),
+        (("image_token_id",), 129264.0),
+    ],
+)
+def test_refuses_a_config_value_of_another_type(expect_error, path, value):
+    """14.0 == 14, but a float patch size would give the planner float canvas sizes, which Pillow refuses."""
+    config = copy.deepcopy(HF_CONFIG)
+    target = config
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with expect_error(ValueError, f"{path[-1]} is {value!r}"):
+        DeepSeekV41Media(config)
+
+
+def test_the_planner_is_built_from_the_canonical_ints():
+    media = _media()
+    assert {type(v) for v in vars(media._spec).values()} == {int}
+    item = media.prepare_image(Image.new("RGB", (640, 480)))  # Pillow takes the canvas sizes
+    assert all(type(n) is int for n in (item.n_llm_h, item.n_llm_w, item.width, item.height))
 
 
 def test_refuses_a_config_without_vision(expect_error):
@@ -422,6 +481,7 @@ def test_placed_size_is_pillows():
 def test_item_pickles_and_keeps_no_image():
     media = _media()
     item = media.prepare_image(_noise(200, 300))
+    # The service sends items to a worker process: the item must pickle. The bytes are this test's own.
     again = pickle.loads(pickle.dumps(item))
     assert again.grid == item.grid and np.array_equal(again.pixels, item.pixels)
     assert (again.width, again.height) == (200, 300)
@@ -535,6 +595,17 @@ def test_fold_span_rejects_bad_rows(expect_error):
         plan.fold_span(good[0][:5], good[1], 2, 3)
     with expect_error(ValueError, "delimiters"):
         plan.fold_span(good[0], np.zeros((2, 4), np.uint16), 2, 3)
+
+
+def test_padded_vit_patches_use_the_plans_downsample():
+    spec = plan.GridSpec(patch_size=14, downsample=4, min_pixels=0, max_tokens=1024)
+    p = plan.plan_image_grid(112, 112, spec)
+    assert p.vit_grid == (8, 8) and p.llm_grid == (2, 2) and p.downsample == 4
+    assert p.padded_vit_patches() == 64  # whole 4x4 blocks of the 8x8 grid
+    odd = plan.plan_image_grid(98, 112, spec)  # 7x8 patches: the last column of blocks is partly padding
+    assert odd.vit_grid == (8, 7) and odd.padded_vit_patches() == 64 > odd.n_vit_patches == 56
+    default = plan.plan_image_grid(630, 630)  # the checkpoint's spec: 45x45 patches in 15x15 blocks of 3x3
+    assert default.downsample == 3 and default.padded_vit_patches() == 2025 == default.n_vit_patches
 
 
 def test_token_types_count_matches_the_planned_span():
@@ -804,7 +875,7 @@ def _slot(media, item):
 
 def test_stub_encode_writes_a_value_prefill_reads(expect_error):
     media = _media()
-    item = pickle.loads(pickle.dumps(media.prepare_image(_noise(448, 672))))  # the service sends items to a worker
+    item = media.prepare_image(_noise(448, 672))
     media.load(None, None, "image", {"stub_embeddings": True})
     buf = _slot(media, item)
     with expect_error(ValueError, "C-contiguous"):
@@ -826,6 +897,54 @@ def test_stub_rows_are_seeded_by_the_pixels():
     assert np.array_equal(_stub_rows(a, 64), _stub_rows(a, 64)) and not np.array_equal(
         _stub_rows(a, 64), _stub_rows(b, 64)
     )
+
+
+def _encode_error_leaves_the_slot_free(media, item, expect_error, error, message):
+    slot = bytearray(media.stored_nbytes(item))
+    view = memoryview(slot)
+    with expect_error(error, message) as held:
+        media.encode([item], [view])
+    view.release()  # as SharedMemory.close does
+    slot.append(0)  # a bytearray cannot grow while any view of it is alive, such as one the error's frames hold
+    assert held.value.__traceback__  # the error was held until here
+
+
+def test_encode_errors_hold_no_view_of_the_slot(monkeypatch, expect_error, tmp_path):
+    media = _media()
+    monkeypatch.setattr(media, "_load_device_encoder", lambda *args: None)
+    media.load(object(), str(tmp_path), "image", {})
+    item = media.prepare_image(_noise(300, 300))
+
+    def raises(_item):
+        raise RuntimeError("the chip hung")
+
+    monkeypatch.setattr(media, "_encode_item", raises)
+    _encode_error_leaves_the_slot_free(media, item, expect_error, RuntimeError, "the chip hung")
+    for bad in (np.zeros((item.n_tokens - 1, 5120), np.uint16), np.zeros((item.n_tokens, 5120), np.float32)):
+        monkeypatch.setattr(media, "_encode_item", lambda _item, bad=bad: bad)
+        _encode_error_leaves_the_slot_free(media, item, expect_error, RuntimeError, "the device encoder gave")
+    monkeypatch.undo()
+    monkeypatch.setattr(media, "_load_device_encoder", lambda *args: None)
+    _encode_error_leaves_the_slot_free(media, item, expect_error, NotImplementedError, "STEP-03/04")
+
+
+def test_encode_leaves_the_slot_free_when_it_succeeds_and_when_the_slot_is_refused(expect_error):
+    media = _media()
+    media.load(None, None, "image", {"stub_embeddings": True})
+    item = media.prepare_image(_noise(300, 300))
+    slot = bytearray(media.stored_nbytes(item))
+    view = memoryview(slot)
+    media.encode([item], [view])
+    assert media_format.Header.read(slot).grid == item.grid
+    view.release()
+    slot.append(0)
+    short = bytearray(media.stored_nbytes(item) - 2)
+    view = memoryview(short)
+    with expect_error(ValueError, "a slot of") as held:
+        media.encode([item], [view])
+    view.release()
+    short.append(0)
+    assert held.value.__traceback__
 
 
 def test_encode_checks_every_slot_before_writing(expect_error):
