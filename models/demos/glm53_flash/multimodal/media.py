@@ -76,6 +76,12 @@ class GLMImage:
     def n_tokens(self) -> int:
         return self.n_patches // MERGE_TOKENS
 
+    @property
+    def token_grid(self) -> tuple[int, int]:
+        """Token rows and columns: the patch grid after the 2x2 merge."""
+        rows, cols = self.grid
+        return rows // 2, cols // 2
+
 
 def _stub_rows(item: GLMImage, hidden: int) -> np.ndarray:
     """Stand-in embeddings for item, seeded by its pixels: bf16 bits as uint16, [n_tokens, hidden]."""
@@ -123,8 +129,7 @@ class GLM54Media:
 
     def position_grid(self, item: GLMImage) -> list[tuple[int, int, int]]:
         """The image's (t, h, w) in merged token positions, for M-RoPE: t * h * w == n_tokens."""
-        rows, cols = item.grid
-        return [(1, rows // self._processor.merge_size, cols // self._processor.merge_size)]
+        return [(1, *item.token_grid)]
 
     def stored_nbytes(self, item: GLMImage) -> int:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
@@ -196,7 +201,8 @@ class GLM54Media:
             raise
 
     def encode(self, items: list[GLMImage], out: list[memoryview]) -> None:
-        """Write each item's stored value into its slot in out: format.Header("image"), then its tokens' embeddings.
+        """Write each item's stored value into its slot in out: format.Header("image", its token grid), then its tokens'
+        embeddings.
 
         A slot is a writable, C-contiguous memoryview of stored_nbytes(item) bytes. Every slot is checked before
         anything is written. If encode raises, the caller must not use the slots of that call.
@@ -211,7 +217,7 @@ class GLM54Media:
             raise RuntimeError("encode before load, or after close")
         for item, buf in zip(items, out):
             buf = buf.cast("B")
-            media_format.Header(media_format.MediaKind.IMAGE).write(buf)
+            media_format.Header(media_format.MediaKind.IMAGE, item.token_grid).write(buf)
             rows = media_format.embeddings(buf, self.hidden)
             rows[:] = _stub_rows(item, self.hidden) if self._stub else self._embeddings(item)
 

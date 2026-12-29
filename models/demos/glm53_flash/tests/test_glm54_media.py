@@ -69,15 +69,28 @@ def test_prepare_imports_no_ttnn():
 
 def test_stub_encode_writes_a_value_prefill_reads(expect_error):
     media = GLM54Media(HF_CONFIG)
-    item = pickle.loads(pickle.dumps(media.prepare_image(_image(448, 448))))  # the service sends items to a worker
+    item = pickle.loads(pickle.dumps(media.prepare_image(_image(448, 672))))  # the service sends items to a worker
     media.load(None, None, "image", {"stub_embeddings": True})
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     with expect_error(ValueError, "C-contiguous"):
         media.encode([item], [buf[:-1]])
     assert not any(buf)
     media.encode([item], [buf])
-    assert media_format.Header.read(buf).kind == "image"
+    assert media_format.Header.read(buf) == media_format.Header(media_format.MediaKind.IMAGE, (16, 24))
     assert np.array_equal(media_format.embeddings(buf, 6144), _stub_rows(item, 6144))
+
+
+def test_header_grid_round_trips(expect_error):
+    buf = memoryview(bytearray(media_format.stored_nbytes(6, 64)))
+    for grid in [None, (2, 3)]:
+        media_format.Header(media_format.MediaKind.IMAGE, grid).write(buf)
+        assert media_format.Header.read(buf).grid == grid
+    assert bytes(buf[:16]) == bytes(8) + (2).to_bytes(4, "little") + (3).to_bytes(4, "little")
+    with expect_error(ValueError, "two positive token counts"):
+        media_format.Header(media_format.MediaKind.IMAGE, (2, 0))
+    buf[8:12] = (0).to_bytes(4, "little")  # a grid of no rows
+    with expect_error(ValueError, "two positive token counts"):
+        media_format.Header.read(buf)
 
 
 def test_a_failed_load_frees_the_tower(monkeypatch, expect_error):
