@@ -502,12 +502,16 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
                     raw = json.dumps({"status": "ok", "landing_slot": 0, "weight_version": 0}).encode("utf-8")
                 self.send_response(200)
             elif self.path == "/migrate":
-                raw = json.dumps({"status": "SUCCESSFUL", "settled": True, "migrationId": body["migration_id"]}).encode(
-                    "utf-8"
-                )
-                self.send_response(200)
+                if mode["val"] in ("migrate_fail", "migrate_and_resume_fail"):
+                    raw = json.dumps({"status": "FAILED", "settled": True, "reason": "migrate failed"}).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    raw = json.dumps(
+                        {"status": "SUCCESSFUL", "settled": True, "migrationId": body["migration_id"]}
+                    ).encode("utf-8")
+                    self.send_response(200)
             elif self.path == "/commit_weights":
-                if mode["val"] in ("commit_fail", "commit_and_resume_fail"):
+                if mode["val"] == "commit_fail":
                     raw = b"commit failed"
                     self.send_response(500)
                 else:
@@ -517,11 +521,14 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
                 if mode["val"] == "flush_fail":
                     raw = b"flush failed"
                     self.send_response(500)
+                elif mode["val"] == "flush_error_json":
+                    raw = json.dumps({"status": "error", "detail": "kv cache busy"}).encode("utf-8")
+                    self.send_response(200)
                 else:
                     raw = json.dumps({"status": "ok"}).encode("utf-8")
                     self.send_response(200)
             elif self.path == "/resume_generation":
-                if mode["val"] == "commit_and_resume_fail":
+                if mode["val"] == "migrate_and_resume_fail":
                     raw = b"resume also failed"
                     self.send_response(500)
                 else:
@@ -565,21 +572,31 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
             client.send_weights(hf_dict, version=0)
         assert events == ["/pause_generation", "/resume_generation"]
 
-        # 2. Pre-commit failure (/commit_weights 500) triggers best-effort /resume_generation.
+        # 2. Pre-commit failure (/migrate failure) triggers best-effort /resume_generation
+        #    and does not mutate _version_offset.
+        events.clear()
+        mode["val"] = "migrate_fail"
+        with expect_error(RuntimeError, "migrate failed"):
+            client.send_weights(hf_dict, version=0)
+        assert events == ["/pause_generation", "/migrate", "/resume_generation"]
+        assert client._version_offset == 0
+
+        # 3. Failing best-effort /resume_generation still re-raises the original /migrate error.
+        events.clear()
+        mode["val"] = "migrate_and_resume_fail"
+        with expect_error(RuntimeError, "migrate failed"):
+            client.send_weights(hf_dict, version=0)
+        assert events == ["/pause_generation", "/migrate", "/resume_generation"]
+
+        # 4. Once /commit_weights is attempted, failures must NOT call /resume_generation.
         events.clear()
         mode["val"] = "commit_fail"
         with expect_error(RuntimeError, "commit failed"):
             client.send_weights(hf_dict, version=0)
-        assert events == ["/pause_generation", "/migrate", "/commit_weights", "/resume_generation"]
+        assert events == ["/pause_generation", "/migrate", "/commit_weights"]
+        assert client._pushed_once is False
 
-        # 3. Failing best-effort /resume_generation still re-raises the original /commit_weights error.
-        events.clear()
-        mode["val"] = "commit_and_resume_fail"
-        with expect_error(RuntimeError, "commit failed"):
-            client.send_weights(hf_dict, version=0)
-        assert events == ["/pause_generation", "/migrate", "/commit_weights", "/resume_generation"]
-
-        # 4. Post-commit /flush_cache 500 must NOT call /resume_generation (avoid stale KV cache!).
+        # 5. Post-commit /flush_cache 500 or error JSON must NOT call /resume_generation (avoid stale KV cache!).
         events.clear()
         mode["val"] = "flush_fail"
         with expect_error(RuntimeError, "flush failed"):
@@ -588,6 +605,13 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
         assert client._pushed_once is True
         assert client._last_logical_version == 0
         assert client._last_wire_version == 1
+
+        events.clear()
+        mode["val"] = "flush_error_json"
+        with expect_error(RuntimeError, "flush_cache reported failure"):
+            client.send_weights(hf_dict, version=0)
+        assert events == ["/pause_generation", "/migrate", "/commit_weights", "/flush_cache"]
+        assert client._last_wire_version == 2
     finally:
         if sender is not None:
             sender.close()
@@ -595,3 +619,52 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
+
+
+def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
+    assert codec.service_root_url("http://127.0.0.1:8000/v1/completions/") == "http://127.0.0.1:8000"
+    assert codec.service_root_url("http://127.0.0.1:8000/v1/chat/completions") == "http://127.0.0.1:8000"
+    assert codec.service_root_url("http://127.0.0.1:8000/v1") == "http://127.0.0.1:8000"
+    assert codec.service_root_url("http://127.0.0.1:8000/generate") == "http://127.0.0.1:8000"
+    assert codec.service_root_url("http://127.0.0.1:8000/prefix/") == "http://127.0.0.1:8000/prefix"
+
+    # OpenAI worker_url defaults control_url to the stripped service root.
+    c = http_rollout_client.HttpRolloutClient(
+        worker_url="http://127.0.0.1:8000/v1/completions",
+        num_generations=1,
+        max_completion_length=4,
+    )
+    assert c.control_url == "http://127.0.0.1:8000"
+    assert c._worker_root_url == "http://127.0.0.1:8000"
+
+    # Fractional float weight_version / token_ids are rejected instead of truncated.
+    with expect_error(RuntimeError, "Expected integer"):
+        codec.parse_generate_response(
+            {"output_ids": [1], "meta_info": {"output_token_logprobs": [[-0.1, 1]], "weight_version": 1.5}},
+            protocol="sglang",
+        )
+
+    # Non-token-id text strings raise RuntimeError mentioning return_tokens_as_token_ids=True.
+    with expect_error(RuntimeError, "return_tokens_as_token_ids=True"):
+        codec.parse_generate_response(
+            {
+                "choices": [{"logprobs": {"tokens": ["hello"], "token_logprobs": [-0.1]}}],
+                "weight_version": 1,
+            },
+            protocol="openai",
+        )
+
+    # Contradictory token IDs across choice.token_ids and logprobs.token_ids fail closed.
+    with expect_error(RuntimeError, "contradictory token IDs"):
+        codec.parse_generate_response(
+            {
+                "choices": [
+                    {
+                        "token_ids": [10, 11],
+                        "logprobs": {"token_ids": [10, 99], "token_logprobs": [-0.1, -0.2]},
+                    }
+                ],
+                "weight_version": 1,
+            },
+            protocol="openai",
+        )
