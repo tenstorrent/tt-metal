@@ -76,7 +76,6 @@ class TtDirectMQA(SparseKvTransport):
         layout,
         token_slots,
         qkv_k_block=None,
-        sparse_l1_budget=None,
         dispatch_from=None,
         num_links=2,
         cache_path=None,
@@ -85,7 +84,6 @@ class TtDirectMQA(SparseKvTransport):
         self.hidden_size = cfg["hidden_size"]
         self.q_width = self.heads * self.head_dim
         self.qkv_k_block = qkv_k_block
-        self.sparse_l1_budget = sparse_l1_budget
         if cfg["num_key_value_heads"] != 1 or cfg["v_head_dim"] != self.head_dim:
             raise ValueError("Direct MQA requires one KV head with equal key and value widths")
         if layout.cache_format != MlaKvCacheFormat.SCALED_FP8 or layout.geometry.latent_dim != self.head_dim * 2:
@@ -264,7 +262,6 @@ class TtDirectMQA(SparseKvTransport):
                 plan,
                 SparseKvDispatchPart.ALL,
                 self._sparse_dispatch_slot_kwargs(vk, batch, metadata),
-                l1_budget=self.sparse_l1_budget,
             )
             indices = plan.compact_indices
             # This layer owns its selections. Release its plan after the only
@@ -297,7 +294,6 @@ class TtDirectMQA(SparseKvTransport):
             scale=self.head_dim**-0.5,
             block_cyclic_chunk_local=self.local_rows,
             compact=compact,
-            l1_budget=self.sparse_l1_budget,
         )
         head_sharded = self._restore_head_shards(att[..., : self.head_dim], ttnn.L1_MEMORY_CONFIG)
         rows = ttnn.experimental.nlp_concat_heads(head_sharded)

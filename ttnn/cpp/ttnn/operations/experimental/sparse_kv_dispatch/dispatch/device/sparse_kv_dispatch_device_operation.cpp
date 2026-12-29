@@ -260,6 +260,11 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
 
 using namespace CMAKE_UNIQUE_NAMESPACE;
 
+uint64_t sparse_kv_dispatch_l1_budget(const tt::tt_metal::IDevice* device) {
+    constexpr uint64_t kStep = 64 * 1024;
+    return ttnn::operations::core::usable_program_l1_capacity(device) / kStep * kStep;
+}
+
 ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
     const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     const auto batch_spec = t.batch_index_tensor.has_value()
@@ -286,7 +291,7 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.fabric_config,
             mesh_device->shape(),
             fabric_nodes,
-            p.l1_budget,
+            sparse_kv_dispatch_l1_budget(mesh_device),
             t.input_tensor.tensor_spec(),
             t.workspace ? std::optional(t.workspace->tensor_spec()) : std::nullopt,
             t.output_tensor.tensor_spec(),
@@ -355,29 +360,17 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    const std::optional<Tensor>& workspace,
-    std::optional<uint32_t> l1_budget) {
+    const std::optional<Tensor>& workspace) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
     const auto grid = core_grid.value_or(mesh_device->worker_cores(
         tt::tt_metal::HalProgrammableCoreType::TENSIX, mesh_device->get_sub_device_ids().at(0)));
-    // Resolve once, before the cache lookup. The program key and CB layout must use the same
-    // budget. An explicit plan must still fit the live L1 on every launch, including cache hits.
-    constexpr uint64_t kStep = 64 * 1024;
-    const auto available = ttnn::operations::core::usable_program_l1_capacity(mesh_device);
-    const auto budget = l1_budget.value_or(available / kStep * kStep);
-    TT_FATAL(
-        budget > 0 && budget <= available,
-        "sparse_kv_dispatch: requested {} bytes of L1, {} usable",
-        budget,
-        available);
     return ttnn::device_operation::launch<SparseKvDispatchDeviceOperation>(
         SparseKvDispatchParams{
             .stripe_chunk = stripe_chunk,
             .max_rows = max_rows,
             .num_links = num_links,
-            .l1_budget = budget,
             .core_grid = grid,
             .fabric_config = tt::tt_fabric::GetFabricConfig(),
             .fence_semaphore = fence_semaphore,

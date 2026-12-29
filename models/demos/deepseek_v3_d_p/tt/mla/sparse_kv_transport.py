@@ -162,7 +162,7 @@ class SparseKvTransport:
             record_routes=record_routes,
         )
 
-    def _kv_send(self, storage, output, plan, part, slot, *, l1_budget=None):
+    def _kv_send(self, storage, output, plan, part, slot):
         """Move the requested rows into the compact buffer on the planner's dispatch grid."""
         return self._dispatch.dispatch(
             storage,
@@ -171,7 +171,6 @@ class SparseKvTransport:
             part,
             query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            l1_budget=l1_budget,
             **slot,
         )
 
@@ -193,7 +192,6 @@ class SparseKvTransport:
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
         prefetch=None,
-        l1_budget: Optional[int] = None,
     ) -> ttnn.Tensor:
         """Attend to selected rows with the TP split on sequence.
 
@@ -276,7 +274,6 @@ class SparseKvTransport:
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,
             memory_config=out_mem,
-            l1_budget=l1_budget,
             **block_cyclic,
         )
         if self._sdpa_out_slot is not None:

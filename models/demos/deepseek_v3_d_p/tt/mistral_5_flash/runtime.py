@@ -3,7 +3,6 @@
 
 """Flash stages on Blaze's chunk, packed forward, D2D and completion interfaces."""
 
-
 from weakref import ref
 
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
@@ -60,8 +59,6 @@ class FlashRuntime(TtPrefillRuntime):
             record = self._meta_words_dev(tuple(forward_metadata_words(chunks, width)))
         x = self._packed_warm_input(chunks)
         self._run(x, kv_caches, chunks, None, record)
-        if self.config.use_trace:
-            self.model.warm_eager_transport(kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         if self.config.use_trace:
             prepare = self._prepare_trace if width == 1 else self._prepare_trace_packed
@@ -160,9 +157,9 @@ class FlashRuntime(TtPrefillRuntime):
                 global_layer_idx=layer,
                 d2h_service=d2h_service,
                 metadata_msg=record,
-                on_layer_complete=None
-                if capturing
-                else self._layer_complete_cb(c.slot_id, c.actual_start, c.actual_end),
+                on_layer_complete=(
+                    None if capturing else self._layer_complete_cb(c.slot_id, c.actual_start, c.actual_end)
+                ),
                 trace_controller=self._controller if capturing else None,
             )
 
@@ -175,6 +172,7 @@ class FlashRuntime(TtPrefillRuntime):
             moe_metadata=metadata_msg,
             on_write=ack if notify else None,
             after_layer=None if capturing else self._on_layer_hidden,
+            warm_eager_transport=not (capturing or self.compiled),
         )
         if not capturing:
             self.live_prefixes.update(updated)

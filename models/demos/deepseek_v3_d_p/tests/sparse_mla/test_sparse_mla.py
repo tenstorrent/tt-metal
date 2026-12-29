@@ -1411,7 +1411,7 @@ def test_sparse_mla_dispatch_layers_chunked(
                 if dispatch:
                     results[start, i] = y
                     if spec.prefix is not None:
-                        assert_l1_invariant(mesh_device, run, y)
+                        assert_l1_invariant(mesh_device, run, y, warm_layout=True)
                 else:
                     torch.testing.assert_close(y, results[start, i], atol=0, rtol=0)
                 ttnn.deallocate(x)

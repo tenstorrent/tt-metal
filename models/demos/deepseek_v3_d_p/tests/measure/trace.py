@@ -18,8 +18,9 @@ TracedStep = partial(trace.TracedStep, controller_factory=SubDeviceTraceControll
 measure_host = partial(trace.measure_host, controller_factory=SubDeviceTraceController)
 
 
-def assert_l1_invariant(mesh, run, expected):
-    """Repeat a warmed step with 64 KiB less free L1 per core. Check program reuse and every returned field."""
+def assert_l1_invariant(mesh, run, expected, *, warm_layout=False):
+    """Check exact outputs and program reuse with 64 KiB less free L1 per core."""
+
     grid = mesh.compute_with_storage_grid_size()
     programs = mesh.num_program_cache_entries()
     extra = ttnn.empty(
@@ -30,11 +31,17 @@ def assert_l1_invariant(mesh, run, expected):
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     try:
-        actual = run()
+        if warm_layout:
+            # Adaptive ops may specialize once for this artificial memory layout.
+            torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+            programs = mesh.num_program_cache_entries()
+        torch.testing.assert_close(run(), expected, rtol=0, atol=0)
         assert mesh.num_program_cache_entries() == programs
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
         ttnn.deallocate(extra)
+    if warm_layout:
+        torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+        assert mesh.num_program_cache_entries() == programs
 
 
 def device_samples_us(mesh_device, step, samples=7):

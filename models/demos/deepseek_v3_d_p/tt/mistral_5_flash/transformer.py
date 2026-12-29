@@ -9,7 +9,6 @@ from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 
-from .model_config import FlashConfig
 from .moe import moe_forward_kwargs
 from .stage import FlashStage
 from .weight_cache import claim_routed_cache
@@ -53,19 +52,6 @@ class FlashDecoderStage:
             FlashLayer(self.mesh, weights.cfg, self.stage, i, weights.layer(i), cache_path=cache) for i in layer_ids
         ]
 
-    def warm_eager_transport(self, state):
-        """Warm both rotated cache writes at every local DSA layer before trace capture."""
-        layout = self.stage.layout
-        x = ttnn.zeros(
-            (1, 1, layout.blk, FlashConfig.EMB_SIZE // layout.tp),
-            device=self.mesh,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-        )
-        for layer in self.layers:
-            if layer.dsa:
-                layer.attention.warm_eager_transport(x, state)
-
     def set_trace_controller(self, controller):
         for layer in self.layers:
             if layer.dsa:
@@ -88,6 +74,7 @@ class FlashDecoderStage:
         on_write=None,
         device_chunks=None,
         moe_metadata=None,
+        warm_eager_transport=False,
     ):
         """Return the packed residual and next offsets. Publish offsets after completion.
 
@@ -112,15 +99,17 @@ class FlashDecoderStage:
             chunks = chunks[: layout.retained]
         # Share the convolution and scan bounds across the rank, as K3 does.
         bounds = [
-            None
-            if c.is_empty
-            else multi_update_bounds(
-                self.mesh,
-                c.slot_id,
-                c.actual_start,
-                c.actual_end,
-                stage.layout.geo.updates_per_token,
-                None if device_chunks is None else device_chunks[i][0],
+            (
+                None
+                if c.is_empty
+                else multi_update_bounds(
+                    self.mesh,
+                    c.slot_id,
+                    c.actual_start,
+                    c.actual_end,
+                    stage.layout.geo.updates_per_token,
+                    None if device_chunks is None else device_chunks[i][0],
+                )
             )
             for i, c in enumerate(chunks)
         ]
@@ -147,6 +136,7 @@ class FlashDecoderStage:
                 state_only=state_only and layer.layer == stage.layout.layers[-1],
                 release_input=local,
                 keep_output_in_l1=next_local,
+                warm_eager_transport=warm_eager_transport,
             )
             local = next_local
             if after_layer is not None:

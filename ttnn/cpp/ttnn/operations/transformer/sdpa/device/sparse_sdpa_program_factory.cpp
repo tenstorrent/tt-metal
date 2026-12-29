@@ -303,10 +303,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         }
     }
     // The free L1 already excludes an L1 output: the op's outputs are allocated before its program is hashed or built.
-    // The program key already includes the resulting split, K FIFO depth and staging page count.
-    const auto available = ttnn::operations::data_movement::get_max_l1_space(t.q);
-    const uint64_t free_l1 = attrs.l1_budget.value_or(available);
-    TT_FATAL(free_l1 <= available, "sparse_sdpa: requested {} L1 bytes, only {} available", free_l1, available);
+    const uint64_t free_l1 = ttnn::operations::data_movement::get_max_l1_space(t.q);
     const uint64_t cb_align = t.q.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
     const auto footprint = [&](bool split_k, uint32_t k_slabs) {
         return cb_footprint(make_cbs(attrs, t, split_k, k_slabs), cb_align);
@@ -316,12 +313,6 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     // Keep the whole-token split when the merge CBs do not fit in the free L1 (e.g. large H with large k_chunk).
     if (plan.split_k && footprint(true, min_slabs) > free_l1) {
         plan = Plan{.split_k = false, .num_used = num_cores};
-    }
-    if (attrs.l1_budget) {
-        TT_FATAL(
-            footprint(plan.split_k, min_slabs) <= free_l1,
-            "sparse_sdpa: minimum circular buffers exceed the requested L1 budget of {} bytes",
-            free_l1);
     }
     plan.k_slabs = min_slabs;
     if (!attrs.has_scaled_kv()) {

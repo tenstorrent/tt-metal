@@ -125,6 +125,7 @@ class FlashLayer:
         state_only=False,
         release_input=False,
         keep_output_in_l1=False,
+        warm_eager_transport=False,
     ):
         """The decoder validates all lanes before cropping. Standalone calls supply their current prefixes."""
         if state_only and (self.dsa or self.layer != FlashConfig.NUM_LAYERS - 1):
@@ -149,6 +150,9 @@ class FlashLayer:
             part = x if len(chunks) == 1 else ttnn.slice(x, [0, 0, i * rows, 0], [1, 1, (i + 1) * rows, x.shape[3]])
             record = None if device_chunks is None else device_chunks[i]
             pieces.append(self._attention(part, state, chunk, record, state_only=state_only))
+            # Warm rotated KV dispatch with the same residual and shortcut live as on a restart.
+            if warm_eager_transport and self.dsa and i == 0:
+                self.attention.warm_eager_transport(part, state)
             if on_write is not None and not chunk.is_empty:
                 on_write(self.layer, i, chunk)
         if state_only:
