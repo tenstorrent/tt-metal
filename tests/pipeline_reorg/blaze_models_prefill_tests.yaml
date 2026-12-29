@@ -391,6 +391,203 @@
   sp_config: sc1
 
 
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE op unit tests, all accuracy, determinism, perf"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $PT $O/flat_routed_expert
+      step $PT $O/routed_experts_combine $O/sparse_dispatch_2d
+      step $PT $O/moe_tail $O/test_moe_head_lb.py $O/test_moe_tail_lb.py
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_ops.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_ops.out || { echo "::error::moe_gate_ops: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_ops
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
+      timeout: 110
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE block model tests 8x4, all models"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $PT $M -k "8x4 and not perf and not eager and not sweep and not weka"
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_8x4.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_8x4.out || { echo "::error::moe_gate_8x4: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_8x4
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 110
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE block model tests 4x4 RING RING carve, all models"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $T/run_subtorus_4x4_tests.sh --timeout-s 6000 --allow-skip ".*" $M --maxfail=0 -k "not perf and not eager and not sweep and not weka"
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_xy4.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_xy4.out || { echo "::error::moe_gate_xy4: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_xy4
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 110
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE block perf 8x4 and 4x4 RING RING carve, Kimi-K3, Kimi-K3.1, GLM-5.3"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $PT $T/perf/test_moe_block_host_perf.py $M::test_moe_block_perf -k "8x4 and not weka and not real"
+      step $T/run_subtorus_4x4_tests.sh --timeout-s 2400 --allow-skip ".*" $T/perf/test_moe_block_host_perf.py $M::test_moe_block_perf --maxfail=0
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_perf.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_perf.out || { echo "::error::moe_gate_perf: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_perf
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
+      timeout: 75
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE block other tests, padding, dispatch, weight switch, cache"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $PT $T/moe_block/test_dispatch_paths.py $T/moe_block/test_moe_block_weight_switch.py $T/moe_block/test_moe_tail_all_to_all.py
+      step env -u DS_PREFILL_REUSE_MODEL $PT $T/moe_block/test_moe_block_smoke.py
+      step $PT $T/moe_block/test_moe_block_padding.py $T/moe_block/test_moe_block_skew.py
+      step $PT $T/moe_block/test_flat_gather.py $T/moe_block/test_moe_block_ffn_packing.py $T/cache/test_moe_impl_cache.py
+      step env TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK $PT $T/cache/test_moe_block_cache_build.py $T/moe_block/test_flat_gather.py
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_misc.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_misc.out || { echo "::error::moe_gate_misc: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_misc
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 90
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
 - name: "(Kimi-K3-2.8T, Kimi-K3.1) MoE block perf 8x4 5k, 4x4 [RING, RING] carve 2.5k, 5k, 10k"
   # Host time (test_moe_block_host_perf) and per-op device time (test_moe_block_perf) of one MoE block layer: K3 on 8x4 at
   # 5,120 tokens; the 4x4 stage on the [RING, RING] carve: K3.1 at 2,560, K3 at 5,120 and 10,240 (two and four packed
