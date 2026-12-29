@@ -42,7 +42,6 @@ void greater_than_equal_zero_init();
 void greater_than_zero_init();
 void hardmish_init();
 void hardshrink_init();
-void hardtanh_init();
 void heaviside_init();
 void i0_init();
 void isfinite_init();
@@ -155,8 +154,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::hardmish_init();
     } else if constexpr (sfpu_op == SfpuType::hardshrink) {
         sfpu::hardshrink_init();
-    } else if constexpr (sfpu_op == SfpuType::hardtanh) {
-        sfpu::hardtanh_init();
     } else if constexpr (sfpu_op == SfpuType::heaviside) {
         sfpu::heaviside_init();
     } else if constexpr (sfpu_op == SfpuType::i0) {
