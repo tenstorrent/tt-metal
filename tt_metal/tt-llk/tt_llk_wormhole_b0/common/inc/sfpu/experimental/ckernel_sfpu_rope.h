@@ -4,15 +4,15 @@
 
 // SFPU RoPE for [1, 32] tiny tiles.
 //
-// Addressing (BlackholeA0 ISA, SFPLOAD):
+// Addressing (SFPLOAD, same on Wormhole and Blackhole; tt-isa-documentation
+// TensixTile/TensixCoprocessor/SFPLOAD.md):
 //     Row    = (Addr & ~3) + Lane/8
 //     Column = (Lane & 7) * 2 + (Addr & 2 ? 1 : 0)
 // so one vector is 4 rows x 8 columns of ONE column parity, Addr>>2 selects the
 // row group, and bit 1 selects even/odd columns.  For a [1, 32] tile only DEST
 // row 0 of each face is live, so lanes 0..7 carry the data and lanes 8..31 read
-// whatever custom_mm left in rows 1..3 (zeros with clear_src, otherwise
-// products of stale SrcB rows).  Those lanes are computed and stored back too,
-// but a [1, 32] tile only ever packs row 0, so they are inert.
+// whatever the op that wrote the tile left in rows 1..3.  Those lanes are computed
+// and stored back too, but a [1, 32] tile only ever packs row 0, so they are inert.
 //
 // cos/sin are in the interleaved (Meta) layout, each angle duplicated across
 // the two slots of its pair: cos = (c0,c0,c1,c1,...).  A single even-parity
@@ -136,8 +136,8 @@ inline void sfpu_rope_face(const std::uint32_t x_addr)
  * position — so the nesting is (width tile, face) outer and head inner, and each
  * cos/sin pair is loaded once rather than per tile.
  *
- * x_stride is 64 when x came from copy_tile (Tile32x32 slots) and 32 when it is
- * a Dense-layout custom_mm result still sitting in DEST.
+ * x_stride is 64 when x came from copy_tile (Tile32x32 slots) and 32 when x is
+ * packed two tiles per slot (dense layout, e.g. a dense matmul result in DEST).
  *
  * scale_fp32 is required rather than defaulted: under has_scale a missing value
  * would scale cos/sin by zero and silently zero every output. Callers with
@@ -201,8 +201,8 @@ inline void sfpu_rope_all_rows(const std::uint32_t scale_fp32)
  * ``is_fp32_dest_acc_en`` selects the DEST register representation for both
  * x and fused phases, independently of their original input memory format.
  *
- * x_stride is 64 when x came from copy_tile (Tile32x32 slots) and 32 when it is
- * a Dense-layout custom_mm result still sitting in DEST.
+ * x_stride is 64 when x came from copy_tile (Tile32x32 slots) and 32 when x is
+ * packed two tiles per slot (dense layout, e.g. a dense matmul result in DEST).
  */
 template <
     std::uint32_t Ht,
