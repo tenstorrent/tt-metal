@@ -6,15 +6,12 @@
 import math
 
 import torch
-from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_CHUNK_SIZE,
-    KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE,
     kimi_k3_program_config,
-    preparation_bytes,
     tuned_projection_matmul_configs,
 )
 from models.demos.deepseek_v3_d_p.tt.kda.kda import (
@@ -29,7 +26,6 @@ from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometr
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config, output_projection, tp_weight
 
-PREPARATION_L1_MASK = 0x7F ^ (1 << 5)  # All terms except final_decay.
 _TILE = ttnn.TILE_SIZE
 
 
@@ -241,20 +237,6 @@ class TtMultiUpdateKDA:
         )
         self.conv_cfg = hifi4_fp32_config(mesh)
         self.exchange = _HistoryExchange.shared(mesh, sum(self.conv_widths))
-        # The recurrence pads V to K for square transitions. Keep final_decay in DRAM.
-        on_chip = preparation_bytes(
-            heads, updates * self.local_rows // KDA_CHUNK_SIZE, key, key, output_mask=PREPARATION_L1_MASK
-        )
-        budget = KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE.get((grid.x, grid.y), 0)
-        keep_terms = on_chip <= grid.x * grid.y * budget
-        if not keep_terms:
-            logger.warning(
-                "Multi-update KDA using DRAM for chunk terms on {}x{} ({} bytes required, {} bytes per core available)",
-                grid.x,
-                grid.y,
-                on_chip,
-                budget,
-            )
         self.scan = KDARecurrence(
             mesh,
             cfg.recurrence,
@@ -263,11 +245,8 @@ class TtMultiUpdateKDA:
             heads=heads,
             key_dim=key,
             value_dim=value,
-            preparation_l1_mask=PREPARATION_L1_MASK if keep_terms else 0,
             updates_per_token=updates,
             heads_per_group=geo.stored_heads,
-            # One entry and final state per core leaves room for a packed residual during preparation.
-            heads_per_relay_core=1 if keep_terms else 2,
         )
         self.raw = RawOutput(value, ttnn.L1_MEMORY_CONFIG, updates_per_token=updates)
 
@@ -333,8 +312,8 @@ class TtMultiUpdateKDA:
             program_config=self.conv_program,
         )
         inputs = self.prepare(q, k, v, main)
-        # Release the L1 projection before materializing the selected chunk terms.
-        extract = bool(self.scan.preparation_l1_mask) or self.gate_groups is not None
+        # Release the L1 projection before materializing the chunk terms.
+        extract = self.scan.preparation_memory.buffer_type == ttnn.BufferType.L1 or self.gate_groups is not None
         if not state_only:
             gate = self._extract_gate(main) if extract else main
         if extract:

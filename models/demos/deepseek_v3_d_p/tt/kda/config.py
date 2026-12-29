@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from enum import IntFlag, auto
 from typing import Literal
 
 import ttnn
@@ -17,7 +18,21 @@ KDA_QKV_DTYPE = ttnn.bfloat16
 KDA_GATE_DTYPE = ttnn.bfloat16
 KDA_RECURRENT_STATE_DTYPE = ttnn.float32
 KDA_SCAN_OUTPUT_DTYPE = ttnn.bfloat16
-KDA_PREP_OUTPUT_BF16_MASK = (1 << 1) | (1 << 2) | (1 << 5)
+
+
+class PreparationOutput(IntFlag):
+    """Storage flags in prepare_chunk_recurrence return order."""
+
+    V_BETA = auto()
+    KD = auto()
+    Q_DECAY = auto()
+    INTRA = auto()
+    K_DEC_T = auto()
+    FINAL_DECAY = auto()
+    T_INV = auto()
+
+
+KDA_PREP_OUTPUT_BF16_MASK = int(PreparationOutput.KD | PreparationOutput.Q_DECAY | PreparationOutput.FINAL_DECAY)
 # The L1 budgets below are static: they are sized on Galaxy SP8xTP4 against what is live next to these tensors
 # there (the local summary and prefix buffers, the scans' circular buffers and the CCL semaphores), not measured at
 # run time. They assume the device is opened with an L1_SMALL region (as the model's prefill tests do), so the CCL
@@ -32,10 +47,10 @@ KDA_PREPARATION_L1_BYTES_PER_CORE = 320 * 1024
 # to the chunk terms, which then fit Kimi-K3's per-chip workload on a 12x10 grid (256 KiB per core). On 11x10 its
 # 279 KiB per core would push the emitted terms into the summary's circular buffers: its chunk terms stay in DRAM.
 KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE = 256 * 1024
-# Three updates per token give 12 heads x 60 chunks per chip, versus K3's 24 x 20.
-# With final_decay in DRAM the other terms need 336 KiB per core. The one-head
-# relay frees the space for them on this grid. Unprofiled grids keep the DRAM path.
-KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE = {(12, 10): 336 * 1024}
+# Three updates per token give 12 heads x 60 chunks per chip versus K3's 24 x 20.
+# One head per relay core, with a K x V final carry, leaves room for all seven
+# outputs alongside the summary on this grid. Other grids use DRAM.
+KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE = {(12, 10): 384 * 1024}
 # The decay gate stays in interleaved L1 from its projection until chunk preparation has read it when its share of
 # each worker core fits this budget (32 KiB for Kimi-K3 on Galaxy SP8xTP4); larger geometries keep it in DRAM.
 KDA_DECAY_L1_BYTES_PER_CORE = 48 * 1024
@@ -93,19 +108,14 @@ def l1_when_it_fits(device, nbytes: int, bytes_per_core: int) -> ttnn.MemoryConf
     return ttnn.L1_MEMORY_CONFIG if nbytes <= bytes_per_core * grid.x * grid.y else ttnn.DRAM_MEMORY_CONFIG
 
 
-def preparation_bytes(
-    batch_heads: int, num_chunks: int, key_dim: int, value_dim: int, *, output_mask: int = 0x7F
-) -> int:
-    """Storage for the selected outputs, including tile padding. Mask bits follow the seven-output ABI."""
-    if not 0 <= output_mask < 1 << 7:
-        raise ValueError("KDA preparation has seven outputs")
+def preparation_bytes(batch_heads: int, num_chunks: int, key_dim: int, value_dim: int) -> int:
+    """Bytes of chunk preparation's seven outputs, in the order and formats KDA_PREP_OUTPUT_BF16_MASK selects."""
     key_tiles, value_tiles = key_dim // ttnn.TILE_SIZE, value_dim // ttnn.TILE_SIZE
     # v_beta, kd, q_decay, intra, k_dec_t, final_decay, t_inv tiles per chunk.
     tiles = (value_tiles, key_tiles, key_tiles, 1, key_tiles, key_tiles, 1)
     tile_bytes = sum(
         count * ttnn.TILE_SIZE * ttnn.TILE_SIZE * (2 if KDA_PREP_OUTPUT_BF16_MASK & (1 << index) else 4)
         for index, count in enumerate(tiles)
-        if output_mask & (1 << index)
     )
     return batch_heads * num_chunks * tile_bytes
 

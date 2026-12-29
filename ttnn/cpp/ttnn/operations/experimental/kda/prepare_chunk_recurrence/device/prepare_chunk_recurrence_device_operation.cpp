@@ -174,8 +174,7 @@ PrepareChunkRecurrenceOperation::spec_return_value_t PrepareChunkRecurrenceOpera
     const operation_attributes_t& attrs, const tensor_args_t&) {
     const auto spec = [&](const Shape& shape, uint32_t index) {
         const auto dtype = (attrs.output_bf16_mask & (1U << index)) ? DataType::BFLOAT16 : DataType::FLOAT32;
-        const auto& memory = (attrs.output_l1_mask & (1U << index)) ? ttnn::L1_MEMORY_CONFIG : attrs.output_mem_config;
-        return TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory));
+        return TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE), attrs.output_mem_config));
     };
     const auto BH = attrs.num_heads;
     const auto NC = attrs.num_chunks;
@@ -236,10 +235,8 @@ std::vector<Tensor> prepare_chunk_recurrence(
     uint32_t sequence_parallel_axis,
     float gate_scale,
     uint32_t beta_logits_column_offset,
-    uint32_t output_l1_mask,
     uint32_t updates_per_token,
     uint32_t heads_per_group) {
-    TT_FATAL(output_l1_mask < (1U << 7), "prepare_chunk_recurrence: L1 mask must name only the seven outputs");
     TT_FATAL(std::isfinite(gate_scale), "prepare_chunk_recurrence: gate_scale must be finite");
     TT_FATAL(!actual_end || actual_start, "prepare_chunk_recurrence: actual_end requires actual_start");
     if (actual_start) {
@@ -282,7 +279,6 @@ std::vector<Tensor> prepare_chunk_recurrence(
             .key_dim = key_dim,
             .value_dim = value_dim,
             .output_bf16_mask = output_bf16_mask,
-            .output_l1_mask = output_l1_mask,
             .updates_per_token = updates,
             .heads_per_group = heads_per_group,
             .input_value_dim = input_value_dim,

@@ -59,8 +59,6 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
                 most 32. Bounds and output rows count updates.
             heads_per_group (int): With multiple updates, K and V columns are ordered
                 [head group, update, head within group, channel]. Must divide H. Defaults to 1.
-            output_l1_mask (int): Seven bits in return order. Set bits place those tensors in
-                interleaved L1. Unset bits retain memory_config. Defaults to 0.
             output_bf16_mask (int): Bit mask selecting BFLOAT16 storage for outputs.
                 Bits 0, 1, 2, 4, and 5 are supported; unselected outputs use FLOAT32.
                 Defaults to 0.
@@ -103,7 +101,6 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
         nb::arg("sequence_parallel_axis") = 0,
         nb::arg("gate_scale") = 1.0F,
         nb::arg("beta_logits_column_offset") = 0,
-        nb::arg("output_l1_mask") = 0,
         nb::arg("updates_per_token") = 1,
         nb::arg("heads_per_group") = 1);
 }
