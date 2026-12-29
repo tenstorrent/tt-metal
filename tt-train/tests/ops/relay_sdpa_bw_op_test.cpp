@@ -358,12 +358,12 @@ void relay_expect_cache_hit_reads_new_inputs(const RelayShape& s) {
     }
 }
 
-RelayShape relay_gqa_multi_kv_rounds_shape(uint32_t S, AttentionMaskType mask_type) {
+RelayShape relay_gqa_multi_kv_rounds_shape(uint32_t S, uint32_t group_size, AttentionMaskType mask_type) {
     const auto capacity = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
                               ttml::autograd::ctx().get_device(), S, 64U, 1U, mask_type)
                               .capacity;
     const uint32_t hk = capacity + 1U;
-    return {.B = 1, .H = 2U * hk, .S = S, .d = 64, .block_tiles = 1, .mask_type = mask_type, .Hk = hk};
+    return {.B = 1, .H = group_size * hk, .S = S, .d = 64, .block_tiles = 1, .mask_type = mask_type, .Hk = hk};
 }
 
 struct RelayShapeCase {
@@ -519,8 +519,12 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
 
 TEST_F(RelaySdpaBwCacheTest, GqaCacheHitAcrossMultiKvRounds) {
     // Hk = capacity + 1 exercises the full grid, uneven multi-KV rounds, GQA boundary resets, and cache-hit rebinding.
-    relay_expect_cache_hit_reads_new_inputs(relay_gqa_multi_kv_rounds_shape(512U, AttentionMaskType::Causal));
-    relay_expect_cache_hit_reads_new_inputs(relay_gqa_multi_kv_rounds_shape(256U, AttentionMaskType::None));
+    relay_expect_cache_hit_reads_new_inputs(
+        relay_gqa_multi_kv_rounds_shape(/*S=*/512U, /*group_size=*/2U, AttentionMaskType::Causal));
+    // Three ring steps per head × three heads flips the ping-pong slot at the next KV round.
+    // The middle query head both receives and passes on the accumulated dK/dV.
+    relay_expect_cache_hit_reads_new_inputs(
+        relay_gqa_multi_kv_rounds_shape(/*S=*/96U, /*group_size=*/3U, AttentionMaskType::None));
 }
 
 TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {

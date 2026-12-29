@@ -84,6 +84,29 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask(expect_error):
                 )
 
 
+@pytest.mark.parametrize("raw_mask", [False, True], ids=["autograd", "ttnn"])
+@pytest.mark.parametrize("is_causal", [True, False])
+def test_default_explicit_mask_overrides_is_causal(raw_mask, is_causal):
+    # Only key 1 is visible. Query 0 would return 0 under causal masking and 1/32 without a mask.
+    zeros = np.zeros((1, 1, 32, 32), dtype=np.float32)
+    values = zeros.copy()
+    values[:, :, 1, :] = 1.0
+    mask = zeros.copy()
+    mask[:, :, :, 1] = 1.0
+    dout = zeros.copy()
+    dout[:, :, 0, :] = 1.0
+
+    q, k, v = _to_ag(zeros, True), _to_ag(zeros, True), _to_ag(values, True)
+    mask_ag = _to_ag(mask)
+    out = ttml.ops.attention.scaled_dot_product_attention(
+        q, k, v, mask=mask_ag.get_value() if raw_mask else mask_ag, is_causal=is_causal
+    )
+    out.set_grad(_to_ag(dout).get_value())
+    out.backward(False)
+    np.testing.assert_allclose(out.to_numpy(), 1.0, rtol=1e-2)
+    np.testing.assert_allclose(v.get_grad_tensor().to_numpy(), values, rtol=1e-2)
+
+
 @pytest.mark.parametrize("mode", [ttml.ops.attention.SDPABackward.Default, ttml.ops.attention.SDPABackward.Relay])
 def test_full_attention_first_query_reaches_every_value(mode):
     # Uniform scores: the first query sees the second half of V only in full attention.

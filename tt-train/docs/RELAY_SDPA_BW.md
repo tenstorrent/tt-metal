@@ -36,7 +36,7 @@ Under a **causal mask**, only the lower triangle of `(row i, col j)` block pairs
 
 1. **Every core stays busy at every timestep:** balance the causal triangle so no core sits idle waiting on heavier columns.
 2. **Zero `dQ_i` conflicts:** at any timestep, no two cores ever work on the same row `i` — eliminating `atomicAdd` completely.
-3. **1-hop neighbor packet sharing:** consecutive visits to a row keep its packet on the same core or pass it to an adjacent worker on the grid, avoiding a DRAM round trip.
+3. **1-hop neighbor packet sharing:** when a row is active at consecutive timesteps, its packet stays on the same core or moves to an adjacent worker. Across gaps, the partial `dQ` spills to DRAM and is reloaded.
 4. **Stationary K/V columns in L1:** each core holds its K/V column in local L1 and swaps it with DRAM as rarely as possible.
 
 The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps:
@@ -47,7 +47,9 @@ For the closed-form schedule equations and formal proofs of balance, 1-hop local
 
 ### Full attention
 
-With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a folded ring, carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
+With `mask=None, is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a folded ring, carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
+
+An explicit mask overrides `is_causal` with `SDPABackward.Default`. `SDPABackward.Relay` rejects explicit masks.
 
 The animation illustrates the folded layout. Follow **R8**: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
 
@@ -124,7 +126,7 @@ Because groups are axis-aligned rectangles and `find_relay_plan` picks the large
 
 ### 4.1 Distributing Multiple Heads Across Groups (and Time)
 
-One core group of `C` cores processes one `(batch, query_head)` slice in `T + 1` steps. A real input has `B * H` query heads sharing `B * Hk` KV heads (`group_size = H / Hk`; standard MHA has `Hk = H`), while the chip fits `capacity` independent core groups side by side (§3).
+One group of `C` cores processes one `(batch, query_head)` slice in `steps_per_head = last_step() + 1` steps: `T + 1` for causal attention and `T = C` for full attention. A real input has `B * H` query heads sharing `B * Hk` KV heads (`group_size = H / Hk`; standard MHA has `Hk = H`), while the chip fits `capacity` independent core groups side by side (§3).
 
 `relay_assign_groups` (`relay_layout.cpp`) handles this in two layers — **parallel across groups, sequential within a group**:
 
@@ -139,7 +141,7 @@ Group 1:  [KV 1: Q2, Q3]  →  [KV 4: Q8, Q9]  →  [KV 7: Q14, Q15]   (6 heads)
 Group 2:  [KV 2: Q4, Q5]  →  [KV 5: Q10, Q11]                      (4 heads)
 ```
 
-**No barrier between heads:** When a core group finishes head `n` and moves to head `n + 1`, the cores do **not** stop, drain the pipeline, or reset semaphores. Instead, they keep counting one continuous step index `s = n · (T + 1) + t` across all heads on that group. Because all packet-ready, credit, and `E1`/`E2` semaphores are strictly increasing counters (and the 2-slot ping-pong buffer just alternates on `s % 2`), a core finishing the last step of head `n` can immediately prefetch and start step `0` of head `n + 1` while slower peers are still finishing head `n`.
+**No barrier between heads:** Each group counts steps continuously as `s = n · steps_per_head + t`. Semaphore counters keep increasing and the ping-pong buffer alternates on `s % 2`. A core can start head `n + 1` while peers finish head `n`, without draining the pipeline or resetting semaphores.
 
 ### 4.2 GQA Without Atomics or Workspace Buffers
 
@@ -149,19 +151,20 @@ Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute de
 
 | Condition | Expression | Meaning |
 |---|---|---|
-| `seeded` | `gi > 0` | Not the first query head for this KV head: DRAM already holds partial `dK, dV` from earlier query heads. |
+| `seeded` | `gi > 0` | Earlier query heads contributed to `dK, dV`. Only causal column swaps need DRAM seeds. |
 | `carry_in` | `gi > 0` | Previous iteration on this group shared the same KV head. |
 | `carry_out` | `gi + 1 < group_size` | Next iteration on this group shares the same KV head. |
 
 #### In-L1 Boundary Carry-Over
 
 1. **Across a GQA boundary (`carry_out` → `carry_in`):**
-   - At `t = T`, writer skips writing `dK, dV` to DRAM and compute skips `handover_column_gradients`.
+   - At `t = last_step()`, writer skips writing `dK, dV` to DRAM and compute skips `handover_column_gradients`.
    - At `t = 0` of the next query head, `column_starts` is `false`: writer skips loading `K, V` and DRAM `dK, dV` seeds, compute skips re-transposing `K` to `K^T`, and `update_column_gradients` keeps accumulating straight onto `cb_grad_key_accum` and `cb_grad_value_accum` via packer L1 accumulation (`pack_reconfig_l1_acc(1)`).
-2. **At mid-head column swaps (`j0 → j1` and `j1 → j0`):**
+   - Full attention keeps `K, V` and the running `dK, dV` in L1 through all sharing query heads and flushes once at the end. It needs no DRAM seeds or endpoint publications.
+2. **At mid-head column swaps (causal only, `j0 → j1` and `j1 → j0`):**
    - On `gi == 0` (`!seeded`): the first visit to `j0` and `j1` overwrites DRAM directly (so output tensors `dK, dV` do **not** require zero-initialization); the revisit to `j0` reloads its earlier partial.
    - On `gi > 0` (`seeded`): every swap issues a deferred read of the running `dK, dV` from DRAM into `cb_grad_{key,value}_seed` (after `K, V` and the first row's statistics, so it overlaps compute). When compute finishes the column run, `handover_column_gradients` adds the new L1 accumulator onto the seed buffer via `pack_reconfig_l1_acc(1)` before writer flushes it back to DRAM.
-3. **Deferred `dV` scaling stays exact:** Because compute accumulates unscaled `P'^T · dO = (1 / √d) · P^T · dO` and only multiplies by `√d` (`inv_scaler_bits`) inside `handover_column_gradients`, carrying `cb_grad_value_accum` across query heads adds unscaled contributions cleanly and rescales once at handover.
+3. **Deferred `dV` scaling:** Compute accumulates `P'^T · dO = (1 / √d) · P^T · dO` across carried heads and multiplies by `√d` (`inv_scaler_bits`) once in `handover_column_gradients`.
 
 ---
 
