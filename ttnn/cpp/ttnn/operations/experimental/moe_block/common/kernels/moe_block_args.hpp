@@ -34,8 +34,7 @@
 // Also (the MoE head, whose chips differ in common arg values too): moe_block_args::common(i) for
 // get_common_arg_val(i) - with moe_block_args_common_in_block 1 the kernel's common args sit in its block from word
 // moe_block_args_common_at on. A compute kernel cannot read DRAM: the data-movement kernel on its core
-// (moe_block_args_peer_page_sender 1) hands it its args as one page of CB moe_block_args_peer_cb after its own load(),
-// and the compute kernel (moe_block_args_compute_reads_page 1) reads them from that page.
+// publishes the block in its CB after patching addresses. Compute reads the prefix in place.
 #pragma once
 
 #include <cstdint>
@@ -50,7 +49,7 @@
 namespace moe_block_args {
 
 inline constexpr bool kComputeReadsPage = get_named_compile_time_arg_val(moe_block_args_names::kComputeReadsPage) != 0;
-inline constexpr uint32_t kPeerCb = get_named_compile_time_arg_val(moe_block_args_names::kPeerCb);
+inline constexpr uint32_t kBlockCb = get_named_compile_time_arg_val(moe_block_args_names::kBlockCb);
 inline constexpr uint32_t kCommonAt = get_named_compile_time_arg_val(moe_block_args_names::kCommonAt);
 
 // (compute, with kComputeReadsPage) the page the data-movement kernel pushed: this core's runtime args, its common
@@ -58,8 +57,8 @@ inline constexpr uint32_t kCommonAt = get_named_compile_time_arg_val(moe_block_a
 inline volatile tt_l1_ptr uint32_t* g_block = nullptr;
 inline void load() {
     if constexpr (kComputeReadsPage) {
-        cb_wait_front(kPeerCb, 1);  // (never popped: the page holds the args for the whole launch)
-        g_block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_tile_address(kPeerCb, 0));
+        cb_wait_front(kBlockCb, 1);  // (never popped: the page holds the args for the whole launch)
+        g_block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_tile_address(kBlockCb, 0));
     }
 }
 inline __attribute__((always_inline)) uint32_t arg(uint32_t i) {
@@ -107,10 +106,8 @@ inline constexpr uint32_t kBlockCb = get_named_compile_time_arg_val(moe_block_ar
 inline constexpr uint32_t kBlockCbOffset = get_named_compile_time_arg_val(moe_block_args_names::kBlockCbOffset);
 inline constexpr bool kCommonInBlock = get_named_compile_time_arg_val(moe_block_args_names::kCommonInBlock) != 0;
 inline constexpr uint32_t kCommonAt = get_named_compile_time_arg_val(moe_block_args_names::kCommonAt);
-inline constexpr bool kPeerPageSender = get_named_compile_time_arg_val(moe_block_args_names::kPeerPageSender) != 0;
-inline constexpr uint32_t kPeerAt = get_named_compile_time_arg_val(moe_block_args_names::kPeerAt);
 inline constexpr uint32_t kPeerWords = get_named_compile_time_arg_val(moe_block_args_names::kPeerWords);
-inline constexpr uint32_t kPeerCb = get_named_compile_time_arg_val(moe_block_args_names::kPeerCb);
+static_assert(!kPeerWords || (kBlockInCb && kBlockCbOffset == 0));
 
 inline volatile tt_l1_ptr uint32_t* g_block = nullptr;
 inline uint32_t g_base = 0;
@@ -129,6 +126,9 @@ inline void load() {
         constexpr uint32_t a = kCommonIndex;
         const uint32_t table = get_common_arg_val<uint32_t>(a), block = get_common_arg_val<uint32_t>(a + 1);
         const uint32_t banks = get_common_arg_val<uint32_t>(a + 2), gx = get_common_arg_val<uint32_t>(a + 3);
+        if constexpr (kPeerWords > 0) {
+            cb_reserve_back(kBlockCb, 1);
+        }
         const uint32_t l1 = block_l1_address();
         const uint32_t page = get_absolute_logical_y() * gx + get_absolute_logical_x();
         noc_async_read(get_noc_addr_from_bank_id<true>(page % banks, table + (page / banks) * block), l1, block);
@@ -140,14 +140,10 @@ inline void load() {
             const uint32_t e = g_block[kFixupsAt + 1 + k];
             g_block[e & 0xFFFF] += get_common_arg_val<uint32_t>(a + 6 + (e >> 16));
         }
-        if constexpr (kPeerPageSender) {
-            // (the compute kernel's args, from word kPeerAt of this block: one page of its CB, fixups applied)
-            cb_reserve_back(kPeerCb, 1);
-            volatile tt_l1_ptr uint32_t* peer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(kPeerCb));
-            for (uint32_t k = 0; k < kPeerWords; ++k) {
-                peer[k] = g_block[kPeerAt + k];
-            }
-            cb_push_back(kPeerCb, 1);
+        if constexpr (kPeerWords > 0) {
+            // Compute owns the prefix. Both views remain valid until the end of the launch.
+            cb_push_back(kBlockCb, 1);
+            g_block += kPeerWords;
         }
     }
 }

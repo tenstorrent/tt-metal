@@ -30,6 +30,8 @@ struct MinimalMatmulRowReduceScatterAsyncParams {
     std::vector<ttnn::GlobalSemaphore> semaphores;  // one per ring direction
     bool transpose_a = false;
     bool transpose_b = false;
+    // With it the senders start behind a barrier.
+    std::optional<ttnn::GlobalSemaphore> barrier_semaphore;
 };
 
 struct MinimalMatmulRowReduceScatterAsyncInputs {

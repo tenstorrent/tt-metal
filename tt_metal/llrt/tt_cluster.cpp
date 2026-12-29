@@ -69,11 +69,11 @@ bool is_in_core_memory(
     uint64_t memory_size = 0;
     switch (core.core_type) {
         case tt::CoreType::TENSIX:
-        case tt::CoreType::WORKER: memory_size = soc_desc.worker_l1_size; break;
+        case tt::CoreType::WORKER: memory_size = soc_desc.get_worker_l1_size(); break;
         case tt::CoreType::ETH:
         case tt::CoreType::ACTIVE_ETH:
-        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.eth_l1_size; break;
-        case tt::CoreType::DRAM: memory_size = soc_desc.dram_bank_size; break;
+        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.get_eth_l1_size(); break;
+        case tt::CoreType::DRAM: memory_size = soc_desc.get_dram_bank_size(); break;
         default: return false;
     }
     return (addr < memory_size) && (size <= (memory_size - addr));
@@ -334,7 +334,7 @@ void Cluster::validate_harvesting_masks() const {
     // Metal expects all chips to have same number of harvested cores for a given core type
     std::optional<HarvestingMasks> harvesting_mask_tracker = std::nullopt;
     for (const auto device_id : this->user_exposed_chip_ids()) {
-        HarvestingMasks masks = sdesc_per_chip_.at(device_id).harvesting_masks;
+        HarvestingMasks masks = sdesc_per_chip_.at(device_id).get_harvesting_masks();
         if (!harvesting_mask_tracker.has_value()) {
             harvesting_mask_tracker = masks;
         } else {
@@ -479,7 +479,7 @@ void Cluster::get_metal_desc_from_tt_desc() {
             dram_metadata_yaml_path = default_dram_metadata_yaml;
         }
         const bool fully_backed =
-            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
+            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.get_dram_bank_size());
         std::optional<uint64_t> dram_view_size_limit;
         if (emulator_model != nullptr && !fully_backed && !dram_uncapped) {
             dram_view_size_limit = emulator_model->dram_size_per_channel;
@@ -545,7 +545,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
             mock_cluster_desc = get_mock_cluster_desc(rtoptions_);
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .cluster_descriptor = mock_cluster_desc.get(),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),
@@ -554,7 +554,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
         } else {
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .target_devices = simulator_target_devices(rtoptions_.get_simulator_path(), this->arch_),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),
@@ -916,7 +916,7 @@ void Cluster::write_dram_vec(
     int dram_view,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering,
-    tt::umd::SysmemBuffer* pinned_src) const {
+    tt::umd::SystemMemoryBuffer* pinned_src) const {
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -979,7 +979,7 @@ void Cluster::write_core(
     tt_cxy_pair core,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering,
-    tt::umd::SysmemBuffer* pinned_src) const {
+    tt::umd::SystemMemoryBuffer* pinned_src) const {
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -1060,9 +1060,6 @@ static void check_quasar_rocc_window_read(
 void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core, uint64_t addr) const {
     const ChipId chip_id = core.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
-    check_quasar_rocc_window_read(
-        this->arch_, soc_desc.get_coord_at(core, CoordSystem::TRANSLATED).core_type, core, addr, size_in_bytes);
-
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");
         tt::watcher_sanitize_host_noc_read(
@@ -1079,6 +1076,7 @@ void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core,
             size_in_bytes);
     }
     tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
+    check_quasar_rocc_window_read(this->arch_, core_coord.core_type, core, addr, size_in_bytes);
 
     if (this->use_dma_read(chip_id, size_in_bytes, addr)) {
         this->driver_->dma_read_from_device(mem_ptr, size_in_bytes, core.chip, core_coord, addr);
@@ -1159,9 +1157,6 @@ void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr
     const unsigned int size_in_bytes = sizeof(uint32_t);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
-    check_quasar_rocc_window_read(
-        this->arch_, soc_desc.get_coord_at(target, CoordSystem::TRANSLATED).core_type, target, addr, size_in_bytes);
-
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");
         tt::watcher_sanitize_host_noc_read(
@@ -1178,6 +1173,7 @@ void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr
             size_in_bytes);
     }
     tt::umd::CoreCoord target_coord = soc_desc.get_coord_at(target, CoordSystem::TRANSLATED);
+    check_quasar_rocc_window_read(this->arch_, target_coord.core_type, target, addr, size_in_bytes);
     this->driver_->read_from_device_reg(mem_ptr, target.chip, target_coord, addr, size_in_bytes);
 }
 
@@ -1248,7 +1244,7 @@ void Cluster::read_sysmem(
 
 void Cluster::advance_device_execution(ChipId device_id) const { this->driver_->advance_device_execution(device_id); }
 
-std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
+std::unique_ptr<tt::umd::SystemMemoryBuffer> Cluster::allocate_sysmem_buffer(
     ChipId device_id, size_t sysmem_buffer_size, bool map_to_noc) const {
     tt::umd::SystemMemoryAllocator* allocator = this->driver_->get_chip(device_id)->get_system_memory_allocator();
     if (!allocator) {
@@ -1257,7 +1253,7 @@ std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
     return allocator->allocate_buffer(sysmem_buffer_size, map_to_noc);
 }
 
-std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
+std::unique_ptr<tt::umd::SystemMemoryBuffer> Cluster::map_sysmem_buffer(
     ChipId device_id,
     void* buffer,
     size_t sysmem_buffer_size,

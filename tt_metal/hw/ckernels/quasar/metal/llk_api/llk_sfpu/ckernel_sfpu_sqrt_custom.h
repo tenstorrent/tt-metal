@@ -41,7 +41,7 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
         }
         out = approx * val;
     }
-    v_endif;
+    v_endif
 
     // IEEE sqrt(-inf) = NaN, where the pass-through above yields -inf. Opt-in because it is not
     // free (always-on costs erfinv ~1.13x) and no production consumer can reach a -inf; only the
@@ -52,7 +52,7 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     if constexpr (NEGATIVE_INFINITY_SAFE) {
         constexpr std::int32_t negative_infinity_bits = static_cast<std::int32_t>(0xFF800000);
         v_if(sfpi::as<sfpi::vInt>(val) == negative_infinity_bits) { out = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
     }
     return out;
 }

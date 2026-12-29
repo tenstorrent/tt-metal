@@ -128,7 +128,7 @@ Each fabric run (one per sub-context) stores its files under `<logs>/generated/f
 
 **Cross-stage integrity guarantees:**
 - **Provenance binding:** Capture records the manifest's BLAKE3 digest and `.bin` digest; decode verifies exact manifest build identity, schema versions, and BLAKE3 hashes across all three input files before reading.
-- **Typed contract sync:** `fabric_decode --emit-ts` generates `ui/js/decoded_types.d.ts` directly from the decoded output struct tree, verified byte-for-byte in unit tests and checked against all UI JS modules by `tsc --noEmit`.
+- **Typed contract sync:** The native build generates `fabric_visualizer/decoded_types.d.ts` in the build tree from the decoded output struct tree. [UI checks](ui/docs/MODEL.md#compile-time-contract-sync) use it to type-check all JS modules.
 
 ---
 

@@ -26,7 +26,7 @@
 // two LLKs that the op does not use.
 //
 // Fused word: bf16 value (bits 31:16) | u16 index (bits 15:0). Dest is fp32,
-// full sync; K=2048 fills tiles 0-7.
+// full sync; K=2048 fills tiles 0-7. The copy-only mode also runs with a 16-bit Dest.
 
 #include <cstdint>
 
@@ -80,6 +80,11 @@ std::uint32_t math_sync_tile_dst_index = 0;
 //                            separate_indices_row_major decodes the coordinate one.
 //   TOPK_XL_REINIT_AFTER_COPY: reach each merge stage through the post-copy reinit
 //                            entry points instead of a full topk_xl_init
+//   TOPK_XL_COPY_ONLY:       (define) run only the topk_xl copy pair (unpack + math datacopy) and
+//                            pack every copied chunk, so the copy has its own perf number.
+//                            Each chunk is one Dest section; the copy inits run in INIT.
+//   TOPK_XL_CHECK_COPY_HANDOFF: (define) hold back the padding sources of each partial 32-bit tile
+//                            and assert that math has not finished issuing the tile's copy
 
 constexpr std::uint32_t ELEMENTS_PER_TILE = ckernel::TILE_R_DIM * ckernel::TILE_C_DIM;
 constexpr std::uint32_t TILES_PER_SEQ     = (TOPK_XL_K + ELEMENTS_PER_TILE - 1) / ELEMENTS_PER_TILE;
@@ -94,6 +99,11 @@ constexpr bool SORT_MODE_EARLY_EXIT = (TOPK_XL_SORT_MODE == 2);
 constexpr bool SORT_MODE_COLUMNS    = (TOPK_XL_SORT_MODE == 3);
 
 constexpr bool FUSED_REDUCE = TOPK_XL_FUSED_REDUCE;
+#ifdef TOPK_XL_COPY_ONLY
+constexpr bool COPY_ONLY = true;
+#else
+constexpr bool COPY_ONLY = false;
+#endif
 // Fused END-TO-END (the topk_large_indices wide-row family): runtime chunk-id
 // stamp in index bits [15:11], fused merge/rebuild, one row-major GLOBAL split
 // at the end (plain, or with a segment base for segmented fusion). The row's
@@ -102,9 +112,18 @@ constexpr bool FUSED_E2E = TOPK_XL_FUSED_E2E;
 static_assert(TOPK_XL_FIRST_CHUNK == 0 || FUSED_E2E, "TOPK_XL_FIRST_CHUNK offsets the fused end-to-end stamps only");
 static_assert(!FUSED_E2E || (TOPK_XL_FIRST_CHUNK < 32 && TOPK_XL_NUM_CHUNKS <= 32 - TOPK_XL_FIRST_CHUNK), "the chunk id stamp holds 32 chunks");
 
+// The copy-only mode has no SFPU stage, so every knob below the copy is left at its default.
+static_assert(
+    !COPY_ONLY || (INDEX_OP_ROW_MAJOR && TOPK_XL_SORT_MODE == 0 && !FUSED_REDUCE && !FUSED_E2E && !TOPK_XL_REINIT_AFTER_COPY),
+    "the copy-only mode runs no sort, merge or index step");
+// Only the copy-only mode fits a 16-bit Dest: every other step works on 32-bit fused words.
+static_assert(COPY_ONLY || is_fp32_dest_acc_en, "the sort, merge and index steps need a 32-bit Dest");
+
 // The early-exit column sort is the one sort the compute API does not pair with a
 // dummy SrcB valid: it returns before anything consumes the operand.
-constexpr bool LOCAL_SORT_NEEDS_SRCB = !SORT_MODE_EARLY_EXIT && !SORT_MODE_COLUMNS;
+constexpr bool LOCAL_SORT_NEEDS_SRCB = !SORT_MODE_EARLY_EXIT && !SORT_MODE_COLUMNS && !COPY_ONLY;
+// Every merge after the first chunk takes a dummy SrcB valid for its rebuild.
+constexpr bool MERGE_NEEDS_SRCB = !SORT_MODE_COLUMNS && !COPY_ONLY;
 
 // copy_sort_rt hard-codes the dispatch sort, so TOPK_XL_SORT_MODE reaches copy_sort
 // only. Under fused-e2e a non-default mode would compile and then be ignored: Generic
@@ -134,7 +153,7 @@ constexpr std::uint32_t SLOT1 = (FUSED_REDUCE || FUSED_E2E || SORT_MODE_COLUMNS)
 // the fused path merges/rebuilds only when there is a second operand.
 // Both TRISCs use this: MATH issues the rebuild, UNPACK the SrcB dummy valid feeding it.
 // Fused variants leave TOPK_XL_INDEX_OP at its 0 default and ignore it, hence the !FUSED_REDUCE.
-constexpr bool REBUILD_LONE_CHUNK = !FUSED_REDUCE && !FUSED_E2E && INDEX_OP_ROW_MAJOR && TOPK_XL_NUM_CHUNKS == 1;
+constexpr bool REBUILD_LONE_CHUNK = !FUSED_REDUCE && !FUSED_E2E && !COPY_ONLY && INDEX_OP_ROW_MAJOR && TOPK_XL_NUM_CHUNKS == 1;
 
 constexpr std::uint32_t CHUNK_BASE_HI16 = (TOPK_XL_CHUNK_BASE >> 16) & 0xFFFF;
 constexpr std::uint32_t CHUNK_BASE_LO16 = TOPK_XL_CHUNK_BASE & 0xFFFF;
@@ -150,6 +169,24 @@ inline constexpr std::uint32_t tile_active_elements(std::uint32_t active, std::u
     return (t == 0) ? ((active < ELEMENTS_PER_TILE) ? active : ELEMENTS_PER_TILE) : ((active > ELEMENTS_PER_TILE) ? (active - ELEMENTS_PER_TILE) : 0);
 }
 
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+// Only the copy-only main loop on math posts the semaphore, and only a 32-bit input is unpacked to Dest.
+static_assert(
+    COPY_ONLY && unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "the hand-off check needs a 32-bit copy-only run with all threads unmocked");
+
+// Math posts it after the copy of each tile the hand-off check covers. Nothing else uses it in the copy-only mode.
+constexpr std::uint8_t COPY_RETURNED_SEM = ckernel::semaphore::FPU_SFPU;
+
+// How long the unpacker holds back a tile's padding sources. If math reached the hand-off later than this, the check would
+// pass without testing the order. On Blackhole 50 cycles are enough for the K=512 case; the rest is margin.
+constexpr std::uint32_t HANDOFF_SETTLE_CYCLES = 20000;
+
+inline constexpr bool copy_pads_before_unpack_to_dest(std::uint32_t elements_this_tile)
+{
+    return elements_this_tile != 0 && elements_this_tile < ELEMENTS_PER_TILE;
+}
+#endif
+
 // Global index of input tile `t` of chunk `c` in row `r`.
 inline constexpr std::uint32_t input_tile_index(std::uint32_t r, std::uint32_t c, std::uint32_t t)
 {
@@ -160,6 +197,7 @@ inline constexpr std::uint32_t input_tile_index(std::uint32_t r, std::uint32_t c
 
 #include "ckernel_template.h" // ckernel_template used by the topk_xl copy MOP below
 #include "experimental/llk_unpack_A_topk_xl_copy.h"
+#include "llk_assert.h"
 #include "llk_unpack_common.h"
 
 // Replicates llk_unpack_topk_xl_copy_one_tile_unpack() from the metal API wrapper:
@@ -168,7 +206,26 @@ inline void unpack_copy_one_tile(std::uint32_t l1_tile_address, std::uint32_t sr
 {
     const std::uint32_t adc_count = (elements_this_tile == 0) ? (ELEMENTS_PER_TILE - 1) : (elements_this_tile - 1);
     TT_SETADCXX(p_setadc::UNP_A, adc_count, 0x0);
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+    // Math can't pad this tile until the unpacker supplies the sources below. If its copy has already returned, it sent the
+    // Dest address without waiting for the padding.
+    const bool check_handoff = copy_pads_before_unpack_to_dest(elements_this_tile);
+    if (check_handoff)
+    {
+        ckernel::wait(HANDOFF_SETTLE_CYCLES);
+        LLK_ASSERT(ckernel::semaphore_read(COPY_RETURNED_SEM) == 0, "math finished the copy before the padding was written");
+    }
+#endif
     ckernel::_llk_unpack_topk_xl_copy_(l1_tile_address, src_format, dst_format, elements_this_tile);
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+    if (check_handoff)
+    {
+        while (ckernel::semaphore_read(COPY_RETURNED_SEM) == 0)
+        {
+        }
+        ckernel::semaphore_get(COPY_RETURNED_SEM);
+    }
+#endif
 }
 
 // Replicates topk_xl_copy_tile<K>() unpack half: 1 tile for K<=1024, 2 tiles for K=2048.
@@ -195,11 +252,12 @@ inline void topk_xl_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        _perf_unpack_to_dest_handshakes();
+        // Padding sources first: math sends the tile address only after the padding has used them.
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        _perf_unpack_to_dest_handshakes();
     }
     else
     {
@@ -221,8 +279,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            src_format, src_format, dst_format, dst_format, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES /* unpA_num_faces */, TILE_NUM_FACES /* unpB_num_faces */);
+            src_format, src_format, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+        // Wait until math has reset COPY_RETURNED_SEM, so the check can't read a count an earlier kernel left behind.
+        [[maybe_unused]] const std::uint32_t reset_done = ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -247,7 +309,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
                         }
-                        if (c > 0 && !SORT_MODE_COLUMNS)
+                        if (c > 0 && MERGE_NEEDS_SRCB)
                         {
                             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
                         }
@@ -272,7 +334,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_unpack_set_srcb_dummy_valid_(); // local_sort
                         }
-                        if (c > 0 && !SORT_MODE_COLUMNS)
+                        if (c > 0 && MERGE_NEEDS_SRCB)
                         {
                             _llk_unpack_set_srcb_dummy_valid_(); // rebuild(slot0)
                         }
@@ -579,11 +641,11 @@ inline void topk_xl_perf_math_drain_copy(std::uint32_t elements, std::uint32_t d
             return;
         }
 
-        math_unpack_to_dest_math_ready();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        math_unpack_to_dest_math_ready();
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_tile);
         math::math_unpack_to_dest_tile_ready();
     }
@@ -604,13 +666,13 @@ inline void topk_xl_perf_math_drain(std::uint32_t loop_factor)
                 const std::uint32_t active = chunk_active_elements(c);
                 for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
                 {
-                    topk_xl_perf_math_drain_copy(tile_active_elements(active, t), SLOT1 + t);
+                    topk_xl_perf_math_drain_copy(tile_active_elements(active, t), (COPY_ONLY ? SLOT0 : SLOT1) + t);
                 }
                 if constexpr (LOCAL_SORT_NEEDS_SRCB)
                 {
                     _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
                 }
-                if (c > 0 && !SORT_MODE_COLUMNS)
+                if (c > 0 && MERGE_NEEDS_SRCB)
                 {
                     _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
                 }
@@ -636,7 +698,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-        topk_xl_scrub_dest();
+        if constexpr (COPY_ONLY)
+        {
+            // Nothing else reprograms the copy MOP, so the init runs once, as the
+            // unpack side's does. The copy writes every lane (inactive ones as -inf),
+            // so it needs no Dest scrub here; the exit scrub still runs.
+            ckernel::_llk_math_topk_xl_copy_init_(math_format);
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+            // Math does the reset because it also posts: a reset on unpack could erase an early post.
+            ckernel::t6_semaphore_init(COPY_RETURNED_SEM, 0 /*min_value*/, ckernel::semaphore::SEMAPHORE_MAX_VALUE /*max_value*/);
+            ckernel::tensix_sync();
+            ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, 0 /*data*/);
+#endif
+        }
+        else
+        {
+            topk_xl_scrub_dest();
+        }
         PROFILER_SYNC();
     }
 
@@ -648,6 +726,38 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             topk_xl_perf_math_drain(LOOP_FACTOR);
+        }
+        else if constexpr (COPY_ONLY)
+        {
+            // One Dest section per chunk: copy its tiles into SLOT0 and hand them to PACK.
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            {
+                for (std::uint32_t r = 0; r < TOPK_XL_NUM_ROWS; r++)
+                {
+                    for (std::uint32_t c = 0; c < TOPK_XL_NUM_CHUNKS; c++)
+                    {
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_math_wait_for_dest_available_<dest_sync>();
+                        }
+                        const std::uint32_t active = chunk_active_elements(c);
+                        for (std::uint32_t t = 0; t < TILES_PER_SEQ; t++)
+                        {
+                            ckernel::_llk_math_topk_xl_copy_(SLOT0 + t, math_format, tile_active_elements(active, t));
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+                            if (copy_pads_before_unpack_to_dest(tile_active_elements(active, t)))
+                            {
+                                ckernel::semaphore_post(COPY_RETURNED_SEM);
+                            }
+#endif
+                        }
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        }
+                    }
+                }
+            }
         }
         else
         {
@@ -750,7 +860,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    topk_xl_scrub_dest();
+    if constexpr (!COPY_ONLY)
+    {
+        topk_xl_scrub_dest();
+    }
+    else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+    {
+        // The copy init left datacopy's address modes, so set up the SFPU's for the scrub.
+        // PACK_ISOLATE skips it: MATH wrote no Dest there, and with no math-pack sync the
+        // scrub would overlap PACK's TILE_LOOP and slow it (Dest port contention).
+        _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
+        topk_xl_scrub_dest();
+    }
 }
 
 #endif // LLK_TRISC_MATH
@@ -770,7 +891,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     const std::uint32_t pack_src_format = formats.pack_src;
-    const std::uint32_t pack_dst_format = formats.pack_dst; // UInt32: raw 32-bit words.
+    const std::uint32_t pack_dst_format = formats.pack_dst; // UInt32 raw 32-bit words; Float16_b for a 16-bit Dest copy.
 
     {
         START_PERF_MEASURE("INIT")
@@ -803,6 +924,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t r = 0; r < TOPK_XL_NUM_ROWS; r++)
                 {
+                    if constexpr (COPY_ONLY)
+                    {
+                        // Each chunk's copy lands in buffer_Res at its input tile's (r,c,t) slot.
+                        for (std::uint32_t c = 0; c < TOPK_XL_NUM_CHUNKS; c++)
+                        {
+                            if constexpr (sync_with_math)
+                            {
+                                _llk_packer_wait_for_math_done_();
+                            }
+                            for (std::uint32_t t = 0; t < TILES_PER_SEQ; t++)
+                            {
+                                _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                                    SLOT0 + t, L1_ADDRESS(buffer_Res[input_tile_index(r, c, t)]));
+                            }
+                            if constexpr (sync_with_math)
+                            {
+                                _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                            }
+                        }
+                        continue;
+                    }
+
                     if constexpr (sync_with_math)
                     {
                         _llk_packer_wait_for_math_done_();
