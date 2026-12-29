@@ -95,7 +95,8 @@ inline void _llk_unpack_topk_xl_copy_(
     {
         if (elements_this_tile < 1024)
         {
-            // clear to -inf first for padding
+            // Clear to -inf first for padding. Must stay ahead of the Dest address wait below: math sends the address
+            // only after the padding has used these sources.
             hal::unpack::Unpacker0
                 .clear<hal::unpack::Clear {.value = hal::unpack::ClearValue::NegativeInfinity, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
             hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
