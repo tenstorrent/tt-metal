@@ -1,0 +1,230 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The serving runtime's packed forward on the host, no device: which chunks of a forward run grouped, what each
+forward writes and publishes around the model, and the adapter's opt-in.
+
+``ErgoPrefillRuntime.prefill_forward`` splits the runner's forward into each slot's run of chunks and the run by
+``group_chunks``; a group goes through ``prefill_forward_group`` and every other chunk through the one-chunk path. The
+model, metadata writes and ring copies are stand-ins that record their calls.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from models.demos.common.prefill.adapter import PrefillRunParams
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, packed_forward_refusals
+from models.demos.ergo_d_p.tt import tt_prefill_runtime
+from models.demos.ergo_d_p.tt.runners.adapters.ergo import ErgoKvCaches, ErgoPrefillAdapter
+from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
+
+SP = 4
+CHUNK = 5120
+ROWS = CHUNK // SP
+SLIDING = [True, True, False]
+
+
+class Tensor:
+    """A device-tensor stand-in naming where it came from; ``deallocate`` marks it freed."""
+
+    def __init__(self, name, rows=ROWS):
+        self.name, self.shape, self.freed = name, [1, 1, rows], False
+
+    def deallocate(self, force=True):
+        self.freed = True
+
+
+class Model:
+    """Records every forward with its chunks' slot starts and every layer it reports."""
+
+    def __init__(self, calls):
+        self.calls, self.ccl = calls, None
+
+    def prefill_forward(self, x, rope, kv, metadata, slot_start, skip_lm_head, on_layer_complete):
+        self.calls.append(("forward", [x.name], [slot_start]))
+        for i in range(len(SLIDING)):
+            if on_layer_complete is not None:
+                on_layer_complete(i)
+        return Tensor("logits" if not skip_lm_head else "out")
+
+    def prefill_forward_group(self, xs, rope, kv, metadatas, slot_starts, on_layer_complete):
+        assert len(metadatas) == len(xs)
+        self.calls.append(("group", [x.name for x in xs], slot_starts))
+        for i in range(len(SLIDING)):
+            if on_layer_complete is not None:
+                on_layer_complete(i)
+        return [Tensor("out") for _ in xs]
+
+    def write_group_padding(self, chunks):
+        self.calls.append(("padding", [(c.actual_start, c.actual_end) for c in chunks]))
+
+
+def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True):
+    """A runtime over stand-ins, recording calls in order, with a window-only cache of two slots."""
+    calls = []
+    fake_ttnn = SimpleNamespace(
+        DRAM_MEMORY_CONFIG=None,
+        slice=lambda t, begin, end, memory_config: Tensor(f"{t.name}[{begin[2] // ROWS}]"),
+        deallocate=lambda t: t.deallocate(),
+        synchronize_device=lambda mesh_device: None,
+    )
+    monkeypatch.setattr(tt_prefill_runtime, "ttnn", fake_ttnn)
+    monkeypatch.setattr(
+        tt_prefill_runtime,
+        "write_chunk_metadata",
+        lambda metadata, chunk, **kwargs: calls.append(("metadata", metadata, chunk)),
+    )
+    monkeypatch.setattr(
+        tt_prefill_runtime, "import_window_rings", lambda *args, slot, end, **kwargs: calls.append(("load", slot, end))
+    )
+    monkeypatch.setattr(
+        tt_prefill_runtime,
+        "export_window_rings",
+        lambda *args, slot, end, **kwargs: calls.append(("export", slot, end)),
+    )
+    monkeypatch.setattr(tt_prefill_runtime, "rings_hold_slabs", lambda *args, **kwargs: False)
+    runtime = ErgoPrefillRuntime.__new__(ErgoPrefillRuntime)
+    runtime.moe_chunks, runtime.max_chunk_size = moe_chunks, CHUNK
+    runtime.config = SimpleNamespace(
+        sp_factor=SP,
+        sp_axis=0,
+        default_chunk_size=CHUNK,
+        max_seq_len=64 * CHUNK,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+    )
+    runtime.hf_config, runtime.mesh_device, runtime.rope_indexed = None, None, {CHUNK: None}
+    runtime.model = Model(calls)
+    runtime.metadata = "one"
+    runtime.group_metadata = [f"group {k}" for k in range(moe_chunks)]
+    runtime.ring_end = {}
+    runtime._embed_tokens = lambda t: Tensor(f"embed {t.name}")
+    runtime._layer_completion_sink = (
+        SimpleNamespace(layers_completed=lambda a, b, slot, start, end: calls.append(("done", a, slot, start, end)))
+        if sink
+        else None
+    )
+    runtime.expert_swaps = (
+        SimpleNamespace(
+            before_chunk=lambda: calls.append(("before",)),
+            after_chunk=lambda grouped=False: calls.append(("after", grouped)),
+        )
+        if swaps
+        else None
+    )
+    kv = SimpleNamespace(
+        num_users=2,
+        bounded_sliding=True,
+        layer_map=[(sliding, 0, 1) for sliding in SLIDING],
+        sliding_capacity=2 * CHUNK,
+    )
+    return runtime, ErgoKvCaches([kv], rings="rings"), calls
+
+
+def forwards(calls):
+    return [call for call in calls if call[0] in ("forward", "group")]
+
+
+def chunk(slot, k, end=None):
+    return PrefillChunk(slot, k * CHUNK, (k + 1) * CHUNK if end is None else end)
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        ([chunk(0, 2), chunk(0, 3)], [("group", ["embed in[0]", "embed in[1]"], [(0, 2 * CHUNK), (0, 3 * CHUNK)])]),
+        (
+            [chunk(0, 3), chunk(0, 4)],
+            [("forward", ["embed in[0]"], [(0, 3 * CHUNK)]), ("forward", ["embed in[1]"], [(0, 4 * CHUNK)])],
+        ),
+        (
+            [chunk(1, 0), chunk(0, 4)],
+            [("forward", ["embed in[0]"], [(1, 0)]), ("forward", ["embed in[1]"], [(0, 4 * CHUNK)])],
+        ),
+        ([chunk(0, 6), PrefillChunk(0, 0, 0)], [("forward", ["embed in[0]"], [(0, 6 * CHUNK)])]),
+        (
+            [chunk(0, 4), chunk(0, 5, 5 * CHUNK + 7)],
+            [("group", ["embed in[0]", "embed in[1]"], [(0, 4 * CHUNK), (0, 5 * CHUNK)])],
+        ),
+        (
+            [PrefillChunk(0, 4 * CHUNK + 64, 5 * CHUNK + 64), PrefillChunk(0, 5 * CHUNK + 64, 6 * CHUNK + 64)],
+            [("forward", ["embed in[0]"], [(0, 4 * CHUNK + 64)]), ("forward", ["embed in[1]"], [(0, 5 * CHUNK + 64)])],
+        ),
+    ],
+    ids=["even-pair", "odd-pair-alone", "two-slots", "one-chunk-and-empty", "partial-tail", "off-grid"],
+)
+def test_packed_forward_groups_on_the_absolute_grid(monkeypatch, chunks, expected):
+    runtime, kv, calls = make_runtime(monkeypatch)
+    inp = Tensor("in", rows=2 * ROWS)
+    assert runtime.prefill_forward(inp, kv, chunks) is None
+    assert forwards(calls) == expected
+    assert inp.freed
+
+
+def test_grouped_forward_loads_once_publishes_every_chunk_and_exports_at_its_end(monkeypatch):
+    runtime, kv, calls = make_runtime(monkeypatch)
+    runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(1, 2), chunk(1, 3, 3 * CHUNK + 9)])
+    first, second = (1, 2 * CHUNK, 3 * CHUNK), (1, 3 * CHUNK, 3 * CHUNK + 9)
+    done = [("done", layer, *chunk) for layer in (2, 0, 1) for chunk in (first, second)]
+    assert calls == [
+        ("load", 1, 2 * CHUNK),
+        ("metadata", "group 0", first),
+        ("metadata", "group 1", second),
+        ("padding", [first[1:], second[1:]]),
+        ("before",),
+        ("group", ["embed in[0]", "embed in[1]"], [(1, 2 * CHUNK), (1, 3 * CHUNK)]),
+        done[0],
+        done[1],
+        ("after", True),
+        ("export", 1, 3 * CHUNK + 9),
+        *done[2:],
+    ]
+    assert runtime.ring_end == {1: 3 * CHUNK + 9}
+
+
+def test_one_chunk_forward_keeps_the_prefill_chunk_order(monkeypatch):
+    runtime, kv, calls = make_runtime(monkeypatch, moe_chunks=1, sink=False, swaps=False)
+    logits = runtime.prefill_chunk(
+        Tensor("in"), kv, slot_id=0, actual_start=CHUNK, actual_end=2 * CHUNK, skip_lm_head=False
+    )
+    assert logits.name == "logits"
+    assert calls == [
+        ("load", 0, CHUNK),
+        ("metadata", "one", (0, CHUNK, 2 * CHUNK)),
+        ("forward", ["embed in"], [(0, CHUNK)]),
+        ("export", 0, 2 * CHUNK),
+    ]
+
+
+def test_packed_forward_refuses_a_headed_group(monkeypatch):
+    runtime, kv, _ = make_runtime(monkeypatch)
+    with pytest.raises(AssertionError):
+        runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(0, 0), chunk(0, 1)], skip_lm_head=False)
+
+
+@pytest.mark.parametrize("forward_chunks", [1, 2])
+def test_adapter_builds_the_runtime_at_the_forward_width(monkeypatch, forward_chunks):
+    built = {}
+    monkeypatch.setattr(tt_prefill_runtime.ErgoPrefillRuntime, "__init__", lambda self, **kwargs: built.update(kwargs))
+    params = PrefillRunParams(
+        mesh_shape=(SP, 8),
+        num_layers=4,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=8 * CHUNK,
+        chunk_size=CHUNK,
+        num_users=2,
+        capacity_factor=8,
+        num_links=2,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=True,
+        weight_cache_path=None,
+        forward_chunks=forward_chunks,
+    )
+    ErgoPrefillAdapter().build_runtime(mesh_device=None, hf_config=None, params=params)
+    assert built["moe_chunks"] == forward_chunks
+    assert ErgoPrefillAdapter.supports_packed_forward
+    assert packed_forward_refusals(2, supports_packed_forward=ErgoPrefillAdapter.supports_packed_forward) == []

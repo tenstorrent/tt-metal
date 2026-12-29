@@ -24,13 +24,25 @@ after it (``expert_placement``). The warm-up builds every move program and then 
 zero-token chunks never place experts. ``expert_replicas`` adds that many spare slots per chip to every MoE layer, so
 the plans also copy hot experts into spares.
 A model without MoE layers runs no ``OnlineExpertSwaps``.
+
+``moe_chunks`` > 1 (the runner's forward_chunks) builds the model's grouped forward and adds ``prefill_forward``, the
+runner's packed-forward entry: each slot's run of chunks in the forward is split by ``group_chunks``, so chunks that
+share a group on the absolute chunk grid run as one grouped forward (attention per chunk, each MoE once over their
+rows) and every other chunk runs alone through ``prefill_chunk``'s path. A grouped forward loads the rings before its
+first chunk like a one-chunk forward, publishes each layer for all its chunks, makes one expert-move boundary and
+exports the rings at its last chunk's end; inside it, a chunk reads the slab the previous chunk wrote at that layer.
+``moe_chunks`` 1 keeps every call on the one-chunk path, op for op.
 """
 
+import itertools
 from typing import Optional
 
+import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
 from models.demos.common.prefill.runners.migration import KvCacheStage, serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
@@ -40,15 +52,18 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 from .checkpoint import ErgoCheckpoint
 from .expert_placement import OnlineExpertSwaps
 from .kv_migration import build_window_kv_chunk_table, export_window_rings, import_window_rings, rings_hold_slabs
-from .model import ErgoModel, allocate_chunk_metadata
+from .model import ErgoModel, allocate_chunk_metadata, group_chunks
 from .rope import build_indexed_rope
 from .runners.adapters.ergo import ErgoKvCaches
 
 
 class ErgoPrefillRuntime(TtPrefillRuntime):
-    def __init__(self, *args, online_expert_swaps: bool = True, expert_replicas: int = 1, **kwargs):
+    def __init__(
+        self, *args, online_expert_swaps: bool = True, expert_replicas: int = 1, moe_chunks: int = 1, **kwargs
+    ):
         self.online_expert_swaps = online_expert_swaps
         self.expert_replicas = expert_replicas
+        self.moe_chunks = moe_chunks
         super().__init__(*args, **kwargs)
 
     def _build_model(self, state_dict: dict) -> None:
@@ -73,9 +88,13 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             expert_dtype=c.expert_weight_dtype,
             movable_experts=self.online_expert_swaps,
             expert_replicas=self.expert_replicas,
+            moe_chunks=self.moe_chunks,
         )
         self.expert_swaps = OnlineExpertSwaps(self.model) if self.model.expert_labels is not None else None
         self.metadata = allocate_chunk_metadata(self.mesh_device)
+        self.group_metadata = [
+            allocate_chunk_metadata(self.mesh_device) for _ in range(self.moe_chunks if self.moe_chunks > 1 else 0)
+        ]
         self.ring_end = {}
         self.model_built = True
 
@@ -93,9 +112,14 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         }
 
     def compile(self, kv_caches: Optional[ErgoKvCaches] = None) -> None:
-        """The base warm-up, every expert move program, then the ring check a chunk moved back below its slot's end
-        runs."""
+        """The base warm-up, one grouped forward with ``moe_chunks`` > 1, every expert move program, then the ring
+        check a chunk moved back below its slot's end runs."""
         super().compile(kv_caches)
+        if self.moe_chunks > 1:
+            chunk = self.max_chunk_size
+            group = [PrefillChunk(0, k * chunk, (k + 1) * chunk) for k in range(self.moe_chunks)]
+            self._prefill(group, [self.make_chunk_input([0] * chunk, chunk) for _ in group], kv_caches, True)
+            ttnn.synchronize_device(self.mesh_device)
         if self.expert_swaps is not None:
             self.model.warm_expert_moves()
             self.expert_swaps.reset()
@@ -137,79 +161,177 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         assert actual_start < actual_end <= actual_start + chunk_size <= self.config.max_seq_len
         kv = self._resolve_kv(kv_caches)
         assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
-        if kv.bounded_sliding and actual_start > 0:
-            rings, ccl, end = kv_caches.rings, self.model.ccl, self.ring_end.get(slot_id)
-            moved_back = end is not None and actual_start < end
-            if moved_back and rings_hold_slabs(
-                self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size
-            ):
-                assert (
-                    end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start
-                ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
-            else:
-                assert (
-                    not moved_back or actual_start % chunk_size == 0
-                ), f"slot {slot_id} resumes at {actual_start}, below its end {end}, on rings loaded elsewhere"
-                import_window_rings(
-                    self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size
-                )
-        write_chunk_metadata(
-            self.metadata,
-            (slot_id, actual_start, actual_end),
-            hf_config=self.hf_config,
-            mesh_device=self.mesh_device,
-            chunk_size_global=chunk_size,
-            sp_axis=self.config.sp_axis,
+        outs = self._prefill([PrefillChunk(slot_id, actual_start, actual_end)], [input_tensor], kv_caches, skip_lm_head)
+        return outs[0] if outs else None
+
+    def make_forward_input(self, chunk_tokens: list, starts: list) -> ttnn.Tensor:
+        """A packed forward's tokens for ``prefill_forward``: each chunk_size natural-order chunk rotated by its start,
+        chip-major (``pack_forward_tokens``), as the H2D socket delivers them; first rank only."""
+        assert self.config.is_first_rank, "a later rank's forward input is the previous rank's activation"
+        assert len(chunk_tokens) == self.moe_chunks, f"a forward holds {self.moe_chunks} chunks"
+        assert all(len(tokens) == self.max_chunk_size for tokens in chunk_tokens), "pad every chunk to chunk_size"
+        sp = self.config.sp_factor
+        tokens = torch.tensor(pack_forward_tokens(chunk_tokens, starts, sp), dtype=torch.int32).reshape(sp, 1, -1)
+        return ttnn.from_torch(
+            tokens,
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=self.config.mesh_shape, dims=(self.config.sp_axis, None)
+            ),
         )
-        x = self._embed_tokens(input_tensor) if self.config.is_first_rank else input_tensor
+
+    def prefill_forward(
+        self,
+        input_tensor: ttnn.Tensor,
+        kv_caches,
+        chunks: list[PrefillChunk],
+        request_id: int = 0,
+        d2h_service=None,
+        record_dev=None,
+        *,
+        skip_lm_head: bool = True,
+        get_last_token: int = -1,
+        metadata_msg=None,
+    ) -> Optional[ttnn.Tensor]:
+        """One packed forward of ``moe_chunks`` ``chunks`` (``validate_chunks``), its input in the packed layout: each
+        slot's run grouped by ``group_chunks``. Returns None on the last rank, or the logits of a one-chunk forward
+        without ``skip_lm_head``; on a later-rank pipeline, the packed activation with zero rows for empty chunks."""
+        assert d2h_service is None, "Ergo prefill acks layers through the host callback (PREFILL_LAYER_ACK_D2H=0)"
+        chunk = self.max_chunk_size
+        kv = self._resolve_kv(kv_caches)
+        validate_chunks(
+            chunks,
+            chunk_size=chunk,
+            forward_chunks=self.moe_chunks,
+            num_users=kv.num_users,
+            max_seq_len=self.config.max_seq_len,
+        )
+        real = [c for c in chunks if not c.is_empty]
+        assert skip_lm_head or len(real) == 1, "a forward of several chunks is headless"
+        rows = chunk // self.config.sp_factor
+        inputs = []
+        for k in range(len(real)):
+            begin, end = [0] * len(input_tensor.shape), list(input_tensor.shape)
+            begin[2], end[2] = k * rows, (k + 1) * rows
+            inputs.append(ttnn.slice(input_tensor, begin, end, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(input_tensor)
+        outs, k = [], 0
+        for _, run in itertools.groupby(real, key=lambda c: c.slot_id):
+            for group in group_chunks([(c.actual_start, c.actual_end) for c in run], self.moe_chunks, chunk):
+                outs += self._prefill(real[k : k + len(group)], inputs[k : k + len(group)], kv_caches, skip_lm_head)
+                k += len(group)
+        if self.config.is_last_rank:
+            return outs[0] if outs else None
+        outs += [ttnn.zeros_like(outs[0]) for _ in chunks[len(real) :]]
+        out = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for part in outs:
+            part.deallocate(True)
+        return out
+
+    def _load_window(self, kv, kv_caches, slot_id: int, actual_start: int) -> None:
+        """Rebuilds slot ``slot_id``'s local slabs for a forward at ``actual_start`` > 0 from its rings, unless it is a
+        chunk moved back below the slot's end whose slabs still match the rings."""
+        rings, ccl, end, chunk_size = kv_caches.rings, self.model.ccl, self.ring_end.get(slot_id), self.max_chunk_size
+        moved_back = end is not None and actual_start < end
+        if moved_back and rings_hold_slabs(
+            self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size
+        ):
+            assert (
+                end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start
+            ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
+        else:
+            assert (
+                not moved_back or actual_start % chunk_size == 0
+            ), f"slot {slot_id} resumes at {actual_start}, below its end {end}, on rings loaded elsewhere"
+            import_window_rings(self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size)
+
+    def _prefill(self, chunks: list[PrefillChunk], inputs: list, kv_caches, skip_lm_head: bool) -> list[ttnn.Tensor]:
+        """One forward of ``chunks``, consecutive chunks of one slot: one chunk through ``prefill_forward``, a group of
+        ``moe_chunks`` through ``prefill_forward_group``. Returns the outputs, none on a last rank with
+        ``skip_lm_head``."""
+        kv = self._resolve_kv(kv_caches)
+        chunk_size, slot_id, first = self.max_chunk_size, chunks[0].slot_id, chunks[0]
+        if kv.bounded_sliding and first.actual_start > 0:
+            self._load_window(kv, kv_caches, slot_id, first.actual_start)
+        metadatas = [self.metadata] if len(chunks) == 1 else self.group_metadata
+        for metadata, c in zip(metadatas, chunks, strict=True):
+            write_chunk_metadata(
+                metadata,
+                (c.slot_id, c.actual_start, c.actual_end),
+                hf_config=self.hf_config,
+                mesh_device=self.mesh_device,
+                chunk_size_global=chunk_size,
+                sp_axis=self.config.sp_axis,
+            )
+        if len(chunks) > 1:
+            self.model.write_group_padding(chunks)
         if self.config.is_first_rank:
-            ttnn.deallocate(input_tensor)
+            xs = [self._embed_tokens(t) for t in inputs]
+            for t in inputs:
+                ttnn.deallocate(t)
+        else:
+            xs = inputs
 
         # Local layers publish after their ring export.
         deferred = [i for i, (sliding, _, _) in enumerate(kv.layer_map) if sliding] if kv.bounded_sliding else []
         sink = self._layer_completion_sink
-        first = self.config.first_layer_idx
+        first_layer = self.config.first_layer_idx
 
         def publish(layers: list[int]) -> None:
             # Migration reads outside this queue: sync first.
             ttnn.synchronize_device(self.mesh_device)
             for layer in layers:
-                sink.layers_completed(first + layer, first + layer + 1, slot_id, actual_start, actual_end)
+                for c in chunks:
+                    sink.layers_completed(
+                        first_layer + layer, first_layer + layer + 1, c.slot_id, c.actual_start, c.actual_end
+                    )
 
         def on_layer_complete(layer_idx: int) -> None:
             if layer_idx not in deferred:
                 publish([layer_idx])
 
+        callback = on_layer_complete if sink is not None else None
         if self.expert_swaps is not None:
             self.expert_swaps.before_chunk()
-        out = self.model.prefill_forward(
-            x,
-            self.rope_indexed[chunk_size],
-            kv,
-            self.metadata,
-            (slot_id, actual_start),
-            skip_lm_head=skip_lm_head or not self.config.is_last_rank,
-            on_layer_complete=on_layer_complete if sink is not None else None,
-        )
-        if self.expert_swaps is not None:
-            self.expert_swaps.after_chunk()
-        if kv.bounded_sliding:
-            export_window_rings(
-                self.mesh_device,
+        if len(chunks) == 1:
+            out = self.model.prefill_forward(
+                xs[0],
+                self.rope_indexed[chunk_size],
                 kv,
-                kv_caches.rings,
-                self.model.ccl,
-                slot=slot_id,
-                end=actual_end,
-                chunk_size=chunk_size,
+                self.metadata,
+                (slot_id, first.actual_start),
+                skip_lm_head=skip_lm_head or not self.config.is_last_rank,
+                on_layer_complete=callback,
             )
-            self.ring_end[slot_id] = actual_end
+            outs = [out]
+        else:
+            assert skip_lm_head or not self.config.is_last_rank, "a grouped forward is headless"
+            outs = self.model.prefill_forward_group(
+                xs,
+                self.rope_indexed[chunk_size],
+                kv,
+                self.group_metadata,
+                [(c.slot_id, c.actual_start) for c in chunks],
+                on_layer_complete=callback,
+            )
+        if self.expert_swaps is not None:
+            self.expert_swaps.after_chunk(grouped=len(chunks) > 1)
+        if kv.bounded_sliding:
+            end = chunks[-1].actual_end
+            export_window_rings(
+                self.mesh_device, kv, kv_caches.rings, self.model.ccl, slot=slot_id, end=end, chunk_size=chunk_size
+            )
+            self.ring_end[slot_id] = end
             if sink is not None:
                 publish(deferred)
         if skip_lm_head and self.config.is_last_rank:
-            out.deallocate(True)
-            return None
-        return out
+            for out in outs:
+                out.deallocate(True)
+            return []
+        return outs
 
     def kv_migration_stages(
         self, kv_caches: ErgoKvCaches, first_layer_idx: Optional[int] = None, num_my_layers: Optional[int] = None

@@ -5,7 +5,9 @@
 
 Ergo is GQA, so its KV cache is GPT-OSS prefill's (one kv head per TP column, block-cyclic over the SP rows) and
 the runtime subclasses GPT-OSS's. The checkpoint directory is PREFILL_HF_MODEL and the tensor cache root
-PREFILL_TTNN_CACHE. Heavy imports stay inside the methods so the H2D producers can import this module cheaply.
+PREFILL_TTNN_CACHE. Heavy imports stay inside the methods so the H2D producers can import this module cheaply. A
+forward of several chunks (PREFILL_FORWARD_TOKENS_BUDGET) runs through the runtime's ``prefill_forward``, which groups
+each slot's chunks for the grouped MoE forward on the absolute chunk grid.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
     ttnn_cache_default = "/mnt/weka/model-cache/scratch/ergo-prefill"
     prefill_trace_default = "/mnt/weka/model-cache/scratch/ergo-prefill-ref/trace-218/producer"
     verify_layer_completions = True
+    supports_packed_forward = True
 
     def load_hf_config(self):
         from models.demos.ergo_d_p.tt.config import ErgoConfig
@@ -104,4 +107,10 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
             is_last_rank=params.is_last_rank,
             first_layer_idx=params.first_layer_idx,
         )
-        return ErgoPrefillRuntime(mesh_device=mesh_device, hf_config=hf_config, state_dict={}, config=config)
+        return ErgoPrefillRuntime(
+            mesh_device=mesh_device,
+            hf_config=hf_config,
+            state_dict={},
+            config=config,
+            moe_chunks=params.forward_chunks,
+        )
