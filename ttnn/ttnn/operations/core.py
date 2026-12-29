@@ -1016,7 +1016,8 @@ def as_tensor(
         logger.debug(f"Loaded cache for {cache_file_name} of shape {tensor.shape}")
     except RuntimeError as e:
         if not _as_tensor_cache_repair:
-            raise RuntimeError(f"Failed to load cache file {cache_file_name}: {e}. Delete it to regenerate.") from e
+            hint = " Delete it to regenerate." if _as_tensor_cache_create else ""
+            raise RuntimeError(f"Failed to load cache file {cache_file_name}: {e}.{hint}") from e
         logger.warning(f"Failed to load cache for {cache_file_name}: {e}")
         tensor = from_torch_and_dump(torch_tensor, dtype, layout, cache_file_name, mesh_mapper)
 
