@@ -1355,7 +1355,7 @@ def test_conv3d_optional_tensor_memory_config_is_hashed(device, optional_tensor)
     """Moving an optional tensor between DRAM and L1 must miss the program cache (#55831).
 
     The bias, halo and pad-offset buffers are baked into the kernels as compile-time
-    TensorAccessorArgs (IsDram, page size, sharding), which override_runtime_arguments cannot patch.
+    TensorAccessorArgs (DRAM or L1, page size, sharding), which override_runtime_arguments cannot patch.
     Before the fix the hash keyed only on has_value(), so the second call below hit the entry
     compiled for the other memory space and read the tensor through the wrong accessor. Everything
     but the optional tensor's placement is held fixed (same input/weight tensors, same values) so a
@@ -1466,7 +1466,7 @@ def test_conv3d_optional_tensor_memory_config_is_hashed(device, optional_tensor)
         logger.info(f"{optional_tensor} in {memory_config.buffer_type}: {pcc_message}")
         assert pcc_passed, f"{optional_tensor} in {memory_config.buffer_type}: {pcc_message}"
 
-    # Warm-up in DRAM compiles conv3d (IsDram=1 for the tensor under test) plus any helper ops the
+    # Warm-up in DRAM compiles conv3d (DRAM accessor for the tensor under test) plus any helper ops the
     # loop below also dispatches, so from here on new entries can only come from conv3d itself.
     run_checked(ttnn.DRAM_MEMORY_CONFIG)
     entries_after_warmup = device.num_program_cache_entries()

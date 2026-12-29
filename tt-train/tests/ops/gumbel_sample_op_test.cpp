@@ -553,8 +553,8 @@ TEST_F(GumbelSampleOpTest, TestSamplingRaggedShapes) {
 }
 
 TEST_F(GumbelSampleOpTest, TestSamplingHonoursBufferPlacement) {
-    // TensorAccessorArgs bakes buffer placement into the reader/writer COMPILE-TIME args: it sets
-    // ArgConfig::IsDram from buffer->is_dram() and emits the buffer's aligned_page_size, both of
+    // TensorAccessorArgs bakes buffer placement into the reader/writer COMPILE-TIME args: it
+    // encodes whether the buffer is in DRAM or L1 and emits the buffer's aligned_page_size, both of
     // which differ between DRAM and L1 (see tensor_accessor_args.cpp). Two calls that differ ONLY in
     // placement therefore need two different programs -- but they have identical shapes, dtypes and
     // mask-ness, so they collide in the program cache unless placement is part of its key. On the
