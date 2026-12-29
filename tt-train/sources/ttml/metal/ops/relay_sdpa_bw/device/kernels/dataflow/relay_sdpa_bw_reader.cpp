@@ -198,12 +198,7 @@ void load_immutable_fields(const Rows& rows, const Layout& layout, uint32_t bh, 
     relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
         rows.query, first_row_page, slot.query, live_tiles, kRowTiles, layout.tile_bytes);
     relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
-        rows.grad_output,
-        first_row_page,
-        slot.grad_output,
-        live_tiles,
-        kRowTiles,
-        layout.tile_bytes);
+        rows.grad_output, first_row_page, slot.grad_output, live_tiles, kRowTiles, layout.tile_bytes);
     relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
         rows.lse, first_stat_page, slot.lse, live_stats, kBt, layout.stat_tile_bytes);
     relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
@@ -217,12 +212,7 @@ template <typename Rows>
 void load_grad_query_dram(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t slot) {
     const uint32_t dst = slot_of(layout, slot).grad_query;
     relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
-        rows.grad_query,
-        row_page(bh, gi),
-        dst,
-        live_row_tiles(gi),
-        kRowTiles,
-        layout.grad_tile_bytes);
+        rows.grad_query, row_page(bh, gi), dst, live_row_tiles(gi), kRowTiles, layout.grad_tile_bytes);
     relay_dataflow::dual_noc_read_barrier();
 }
 
@@ -337,8 +327,7 @@ void finish_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t
 }
 
 template <typename Rows>
-void spill_grad_query(
-    const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t s, bool inter_streak) {
+void spill_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t s, bool inter_streak) {
     const uint32_t src = slot_of(layout, s % 2U).grad_query;
     relay_dataflow::write_pages_dual_noc(
         rows.grad_query, row_page(bh, gi), src, live_row_tiles(gi), layout.grad_tile_bytes);

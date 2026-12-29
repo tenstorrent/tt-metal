@@ -548,8 +548,7 @@ TEST_F(RelaySdpaBwTest, CausalSingleColumnAndWideHeadLoop) {
     const RelayShape s{.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4};
     const auto& dev = ttml::autograd::ctx().get_device();
     const auto plan = device::plan_relay_layout(dev, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type);
-    ASSERT_FALSE(plan.dual_column)
-        << "S=512, d=224, Bt=4 must exercise causal single-column mode";
+    ASSERT_FALSE(plan.dual_column) << "S=512, d=224, Bt=4 must exercise causal single-column mode";
     relay_check_against_fp64(s);
 }
 

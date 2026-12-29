@@ -59,8 +59,7 @@ inline void read_barrier_with_trid(uint32_t trid) {
 }
 
 template <typename Accessor>
-void write_pages_dual_noc(
-    const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes) {
+void write_pages_dual_noc(const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes) {
     for (uint32_t k = 0U; k < count; ++k) {
         const uint32_t page = first + k;
         noc_async_write_page(page, tensor, l1 + k * tile_bytes, 0U, 0U, dram_noc_for_page(page));
@@ -94,12 +93,7 @@ constexpr uint32_t live_block_tiles(uint32_t i, uint32_t block_tiles, uint32_t s
 
 template <bool DualNoc = false, typename Accessor>
 void read_pages_zero_padded(
-    const Accessor& tensor,
-    uint32_t first,
-    uint32_t l1,
-    uint32_t live,
-    uint32_t total,
-    uint32_t tile_bytes) {
+    const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t live, uint32_t total, uint32_t tile_bytes) {
     for (uint32_t k = 0U; k < live; ++k) {
         const uint32_t page = first + k;
         if constexpr (DualNoc) {

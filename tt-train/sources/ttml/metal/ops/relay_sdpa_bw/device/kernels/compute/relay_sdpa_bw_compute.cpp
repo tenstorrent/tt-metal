@@ -63,6 +63,7 @@ constexpr bool kDualColumn = get_compile_time_arg_val(8) != 0U;
 constexpr uint32_t kTotalBlocks = (kSeqTiles + Bt - 1U) / Bt;
 constexpr RelayHeadPlan kHeadPlan(kCores, kTotalBlocks, kMode);
 constexpr bool kMultiPass = kHeadPlan.multi_pass();
+static_assert(!kDualColumn || (!kMultiPass && kMode == RelayScheduleMode::Causal));
 
 static_assert(Bt >= 1U, "Bt must be at least 1");
 
@@ -376,7 +377,12 @@ uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked)
 
 // Stage 1: recompute transposed attention weights P'^T = a * P^T and score gradients dS'^T = a * dS^T into L1 scratch.
 // Sweeps all Bt x Bt score tiles in groups of kGroup <= 2 so each group fits in one half of FP32 DST (4 tiles).
-void compute_scores(const bool diagonal, const bool skip_masked, const bool column_starts, const uint32_t cb_k = cb_key, const uint32_t cb_v = cb_value) {
+void compute_scores(
+    const bool diagonal,
+    const bool skip_masked,
+    const bool column_starts,
+    const uint32_t cb_k = cb_key,
+    const uint32_t cb_v = cb_value) {
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
     pack_reconfig_data_format(column_starts ? cb_key_t : cb_grad_key_accum, cb_attention_weights);
@@ -403,7 +409,8 @@ void compute_scores(const bool diagonal, const bool skip_masked, const bool colu
 // On a row's first visit (row_seeded=false), L1_acc=0 overwrites the slot; on relayed/reloaded visits (true),
 // L1_acc=1 adds directly onto the running dQ_i^T in L1. Inter-streak spills and relay hops stay tile-transposed; only
 // the row's final visit (!row_continues) transposes dQ_i in place back to DRAM layout before handing off to the reader.
-void update_grad_query(const bool row_seeded, const bool row_continues, const bool skip_masked, const uint32_t cb_kt = cb_key_t) {
+void update_grad_query(
+    const bool row_seeded, const bool row_continues, const bool skip_masked, const uint32_t cb_kt = cb_key_t) {
     cb_wait_front(cb_grad_query_seed, kRowTiles);
     cb_reserve_back(cb_grad_query_out, kRowTiles);
     pack_reconfig_data_format(cb_grad_scores, cb_grad_query_out);
@@ -596,10 +603,7 @@ void run_dual_column_compute(const uint32_t core, const uint32_t heads) {
             const bool row_continues = sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
             update_grad_query(row_seeded, row_continues, skip_masked, cb_key_t_slot[slot]);
             update_column_gradients</*Resident=*/true>(
-                /*accumulate=*/!first_visit,
-                skip_masked,
-                cb_grad_value_accum_slot[slot],
-                cb_grad_key_accum_slot[slot]);
+                /*accumulate=*/!first_visit, skip_masked, cb_grad_value_accum_slot[slot], cb_grad_key_accum_slot[slot]);
             release_packet();
         }
         if (!carry_out) {

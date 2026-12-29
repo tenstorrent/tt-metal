@@ -49,6 +49,7 @@ constexpr RelaySchedule kSched(kCores, kMode);
 constexpr uint32_t kTotalBlocks = (kSeqTiles + Bt - 1U) / Bt;
 constexpr RelayHeadPlan kHeadPlan(kCores, kTotalBlocks, kMode);
 constexpr bool kMultiPass = kHeadPlan.multi_pass();
+static_assert(!kDualColumn || (!kMultiPass && kMode == RelayScheduleMode::Causal));
 
 constexpr uint32_t cb_key = cb::kKey;
 constexpr uint32_t cb_value = cb::kValue;
@@ -90,8 +91,7 @@ void init_constant_tiles() {
 }
 
 template <bool DualNoc = false, typename Accessor>
-void read_column_block(
-    uint32_t cb, const Accessor& tensor, uint32_t start, uint32_t live_tiles) {
+void read_column_block(uint32_t cb, const Accessor& tensor, uint32_t start, uint32_t live_tiles) {
     cb_reserve_back(cb, kRowTiles);
     relay_dataflow::read_pages_zero_padded<DualNoc>(
         tensor, start, get_write_ptr(cb), live_tiles, kRowTiles, get_tile_size(cb));
@@ -100,12 +100,7 @@ void read_column_block(
 // Split K (TRID 1) and V (TRID 2) so compute starts transposing K while V streams from DRAM.
 template <bool DualNoc = false, typename KeyT, typename ValueT>
 void load_kv_column(
-    uint32_t cb_k,
-    uint32_t cb_v,
-    const KeyT& key,
-    const ValueT& value,
-    uint32_t key_start,
-    uint32_t live_tiles) {
+    uint32_t cb_k, uint32_t cb_v, const KeyT& key, const ValueT& value, uint32_t key_start, uint32_t live_tiles) {
     constexpr uint32_t kKeyTrid = 1U;
     constexpr uint32_t kValTrid = 2U;
     relay_dataflow::set_read_trid<DualNoc>(kKeyTrid);

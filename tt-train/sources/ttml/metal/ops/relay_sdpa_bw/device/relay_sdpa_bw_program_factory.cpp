@@ -130,10 +130,7 @@ std::vector<uint32_t> writer_compile_args(
 }
 
 tt::tt_metal::KernelDescriptor compute_kernel(
-    const tt::tt_metal::CoreRangeSet& region,
-    const RelayPlan& plan,
-    uint32_t seq_tiles,
-    uint32_t d) {
+    const tt::tt_metal::CoreRangeSet& region, const RelayPlan& plan, uint32_t seq_tiles, uint32_t d) {
     const auto head_dim = static_cast<float>(d);
     const std::vector<uint32_t> args = {
         plan.cores,
@@ -145,8 +142,7 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
         seq_tiles,
         plan.dual_column ? 1U : 0U};
-    // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
-    // In dual_column mode, dK accumulators (kGradKeyAccum / kGradKeyAccum1) are written directly from L1 without unpack.
+    // Preserve FP32 when copying sums through DST. Resident dK goes straight from L1 to DRAM.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     unpack_modes[cb::kGradQuerySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
