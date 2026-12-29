@@ -68,6 +68,11 @@ def claim_routed_cache(folder, checkpoint, arch, *, initialize=True):
     return folder
 
 
+def is_read_only_cache(folder):
+    """Treat the shared mount as immutable even when running as its publisher."""
+    return folder.resolve().is_relative_to(SHARED_ROOT) or (folder.is_dir() and not os.access(folder, os.W_OK))
+
+
 @contextmanager
 def open_weight_cache(folder, checkpoint, arch):
     """Load published weights without repair or conversion. Writable overrides can build a new cache."""
@@ -75,7 +80,7 @@ def open_weight_cache(folder, checkpoint, arch):
         yield None
         return
     folder = Path(folder)
-    read_only = folder.resolve().is_relative_to(SHARED_ROOT) or (folder.is_dir() and not os.access(folder, os.W_OK))
+    read_only = is_read_only_cache(folder)
     claim_routed_cache(folder, checkpoint, arch, initialize=not read_only)
     with ttnn.as_tensor_cache_repair(False, allow_create=False) if read_only else nullcontext():
         yield folder

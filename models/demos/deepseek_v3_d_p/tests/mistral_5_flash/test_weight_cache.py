@@ -117,7 +117,14 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     reads.clear()
     assert all(a is b for a, b in zip(saved, warm._host_sources([0], nongated=True), strict=True))
     assert not reads and "direction" not in vars(warm.host_sd["routed_expert_weights"][0].source)
+    with monkeypatch.context() as shared:
+        shared.setattr("models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache.SHARED_ROOT", tmp_path)
+        published = block()
+    assert all(a is b for a, b in zip(saved, published._host_sources([0], nongated=True), strict=True))
     del cache[cold.host_source_cache / "layer_3.local_0_up_proj"]
+    with expect_error(FileNotFoundError, "Missing cached up_proj"):
+        published._host_sources([0], nongated=True)
+    assert not reads
     recovered = warm._host_sources([0], nongated=True)
     assert all(torch.equal(a, b) for a, b in zip(saved, recovered, strict=True))
     assert len(set(reads)) == len(reads) == 16 and {name for _, name in reads} == {"w1"}

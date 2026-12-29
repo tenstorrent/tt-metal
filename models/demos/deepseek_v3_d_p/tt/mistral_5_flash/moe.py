@@ -16,6 +16,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONV
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
 from .stage import CHUNK
+from .weight_cache import is_read_only_cache
 
 
 def moe_forward_kwargs(chunks, metadata_msg=None):
@@ -44,10 +45,12 @@ def moe_forward_kwargs(chunks, metadata_msg=None):
 class _Expert:
     """Dequantize only the projections requested by the current expert gather batch."""
 
-    source: CheckpointExperts
+    source: CheckpointExperts | None
     expert: int
 
     def __getitem__(self, projection):
+        if self.source is None:
+            raise FileNotFoundError(f"Missing cached {projection} for routed expert {self.expert}")
         return self.source.weight(self.expert, {"up_proj": "w1", "down_proj": "w2"}[projection])
 
 
@@ -80,7 +83,11 @@ def build_moe(mesh, layer, w, *, cache_path=None):
     chips = mesh.shape[0] * mesh.shape[1]
     # One physical order for the router, correction bias and weights. No device ID remap.
     router_ids = _expert_order(w["gate.weight"], chips)
-    experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
+    # The first forward gathers the experts after the stage constructor's cache scope has closed.
+    # A read-only cache must supply both projections, so never provide a conversion source on a miss.
+    experts = None
+    if cache_path is None or not is_read_only_cache(cache_path):
+        experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
     state = {
         "gate_weights": {
             "weight": w["gate.weight"][router_ids].contiguous(),
