@@ -3,6 +3,8 @@
 
 """A Flash pipeline stage on one 4x4 Galaxy half."""
 
+from contextlib import nullcontext
+
 import ttnn
 from models.demos.common.prefill.packed_activations import PackedLayout, activation_prefix, pad_activation
 from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
@@ -28,7 +30,10 @@ class FlashDecoderStage:
         self.mesh = mesh
         self.stage = FlashStage.build(weights.cfg, rank, forward_chunks=forward_chunks, users=users)
         # Reject stale shards before materializing either the embedding or any layer.
-        with open_weight_cache(cache_path, weights.ckpt, mesh.arch()) as cache:
+        cache_context = (
+            open_weight_cache(cache_path, weights.ckpt, mesh.arch()) if cache_path is not None else nullcontext()
+        )
+        with cache_context as cache:
             self.embedding = None
             if rank == 0:
                 self.embedding = TtParallelEmbedding(
