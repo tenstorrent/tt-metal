@@ -201,9 +201,7 @@ test_multi_hop_sliding_halo_linear_topology_accuracy = _matches_shared(
 )
 
 # Trace replay with the slot/prefix metadata refreshed per replay (eager, program-cache hit and replay).
-test_metadata_trace_replay_sliding = _matches_shared(
-    shared.test_ring_joint_metadata_trace_replay_mixed_sliding_dense_three_semaphores
-)
+test_metadata_trace_replay_sliding = _matches_shared(shared.test_ring_joint_metadata_trace_replay_mixed_sliding_dense)
 
 # Gemma4's production sliding chunks: the shared perf gate's utilization bands, measured on the fork. The shared
 # test's other marks (the power guard) are kept; its parametrization is narrowed to the sliding configs.
