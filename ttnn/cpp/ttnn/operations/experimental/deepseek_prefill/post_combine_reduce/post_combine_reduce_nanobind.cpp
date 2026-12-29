@@ -110,7 +110,7 @@ void bind_post_combine_reduce(nb::module_& mod) {
                 expert_dim (int, keyword-only): dimension to reduce over. Defaults to 3.
                 num_links (int, optional): links per direction; defaults as in reduce_scatter.
                 topology (ttnn.Topology, optional): must resolve to Ring; defaults as in reduce_scatter.
-                num_row_batches (int, keyword-only): row batches the reduce-scatter streams. Defaults to 2.
+                num_row_batches (int, keyword-only): row batches the reduce-scatter streams. Defaults to 1.
                 memory_config (ttnn.MemoryConfig, optional): output memory config. Defaults to DRAM.
 
             Returns:
@@ -126,7 +126,7 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::arg("expert_dim") = 3,
         nb::arg("num_links") = nb::none(),
         nb::arg("topology").noconvert() = nb::none(),
-        nb::arg("num_row_batches") = 2,
+        nb::arg("num_row_batches") = 1,
         nb::arg("memory_config") = nb::none());
 }
 

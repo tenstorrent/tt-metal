@@ -72,7 +72,7 @@ ttnn::Tensor post_combine_reduce_scatter(
     uint32_t expert_dim = 3,
     std::optional<uint32_t> num_links = std::nullopt,
     std::optional<tt::tt_fabric::Topology> topology = std::nullopt,
-    uint32_t num_row_batches = 2,
+    uint32_t num_row_batches = 1,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce

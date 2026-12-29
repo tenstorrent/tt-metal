@@ -66,6 +66,8 @@ from .norm import load_tp_row, tp_rms_norm
 DISPATCH_CAPACITY_FACTOR = 2
 # Dispatch's senders and workers share one row.
 DISPATCH_ROWS = 1
+# Row batches the fused reduce-scatter streams.
+REDUCE_ROW_BATCHES = 2
 # Swept on one chip at 1,280 x 8,192 x 256.
 ROUTER_GRID = ttnn.CoreCoord(8, 10)
 ROUTER_IN0_BLOCK_W = 16
@@ -424,6 +426,7 @@ class ErgoMoE:
             expert_dim=3,
             num_links=self.ccl.num_links,
             topology=self.ccl.topology,
+            num_row_batches=REDUCE_ROW_BATCHES,
         )
         shared_normed = tp_rms_norm(
             shared,
