@@ -19,10 +19,11 @@ namespace experimental {
 /*
     Quasar iDMA row copy for DM kernels, local L1 -> local L1.
 
-    Copies num_rows rows of row_bytes each. Source rows are src_stride_bytes apart; destination rows are
-    packed back to back. This is the compaction step that gives Quasar narrow-row pack-untilize: pack whole
-    tiles, then copy the valid prefix of each padded row into a dense buffer. iDMA addresses L1 by the byte,
-    so row_bytes and the addresses need no alignment.
+    Copies num_rows rows of row_bytes each. Source rows are src_stride_bytes apart and destination rows are
+    dst_stride_bytes apart. This is the compaction step that gives Quasar narrow-row pack-untilize: pack whole
+    tiles, then copy the valid prefix of each padded row into the destination at its row pitch. The bytes
+    between the end of a destination row and the start of the next are left as they are. iDMA addresses L1 by
+    the byte, so row_bytes, the strides and the addresses need no alignment.
 
     One iDMA transaction per row, spread over num_vcs iDMA VCs (default: all of them). Blocks until every
     row has landed.
@@ -30,14 +31,16 @@ namespace experimental {
     Borrows cmdbuf 0, which is also the NOC write cmdbuf, and addrgen 0. Call it with no NOC writes
     outstanding; it hands cmdbuf 0 back to the NOC write path before returning.
 */
-inline void idma_copy_rows(
+inline void idma_copy_rows_strided(
     std::uint32_t src_addr,
     std::uint32_t src_stride_bytes,
     std::uint32_t dst_addr,
+    std::uint32_t dst_stride_bytes,
     std::uint32_t row_bytes,
     std::uint32_t num_rows,
     std::uint32_t num_vcs = overlay::CMDBUF_NUM_IDMA_VCS) {
     ASSERT(num_vcs >= 1 && num_vcs <= overlay::CMDBUF_NUM_IDMA_VCS);
+    ASSERT(dst_stride_bytes >= row_bytes);
     if (num_rows == 0) {
         return;
     }
@@ -64,7 +67,7 @@ inline void idma_copy_rows(
     overlay::setup_src_base_start_addrgen_0(l1_phys(src_addr));
     overlay::setup_src_inner_loop_addrgen_0(src_stride_bytes, (std::uint64_t)num_rows * src_stride_bytes);
     overlay::setup_dest_base_start_addrgen_0(l1_phys(dst_addr));
-    overlay::setup_dest_inner_loop_addrgen_0(row_bytes, (std::uint64_t)num_rows * row_bytes);
+    overlay::setup_dest_inner_loop_addrgen_0(dst_stride_bytes, (std::uint64_t)num_rows * dst_stride_bytes);
 
     for (std::uint32_t r = 0; r < num_rows; r++) {
         overlay::push_both_addrgen_0();
@@ -75,6 +78,17 @@ inline void idma_copy_rows(
     }
     WAYPOINT("IDAD");
     init_wr_cmd_buf(noc_local_xy());
+}
+
+// idma_copy_rows_strided with the destination rows packed back to back (dst_stride_bytes == row_bytes).
+inline void idma_copy_rows(
+    std::uint32_t src_addr,
+    std::uint32_t src_stride_bytes,
+    std::uint32_t dst_addr,
+    std::uint32_t row_bytes,
+    std::uint32_t num_rows,
+    std::uint32_t num_vcs = overlay::CMDBUF_NUM_IDMA_VCS) {
+    idma_copy_rows_strided(src_addr, src_stride_bytes, dst_addr, row_bytes, row_bytes, num_rows, num_vcs);
 }
 
 }  // namespace experimental

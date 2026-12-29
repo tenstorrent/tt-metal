@@ -118,19 +118,19 @@ ttnn::device_operation::ProgramArtifacts NLPCreateQKVHeadsDecodeShardedProgramFa
         .borrowed_from = V_OUT_TENSOR,
     });
 
-    // cores for q
+    // cores for q. corerange_to_cores walks the shard grid itself; grid_to_cores() would number a
+    // rectangle anchored at logical (0, 0) and attach index_in_cores to the wrong workers.
     uint32_t q_num_cores = q_cores.num_cores();  // number of cores of the output
-    auto q_core_grid = q_cores.bounding_box();
-    uint32_t q_num_cores_x = q_core_grid.end_coord.x + 1, q_num_cores_y = q_core_grid.end_coord.y + 1;
-    const auto& q_cores_vector = grid_to_cores(q_num_cores, q_num_cores_x, q_num_cores_y, true);
+    const auto q_cores_vector = corerange_to_cores(q_cores, q_num_cores, /*row_wise=*/true);
 
     // cores for k
     uint32_t k_num_cores = k_cores.num_cores();  // number of cores of the output
     const auto& k_cores_vector = corerange_to_cores(k_cores, k_num_cores, true);
 
-    // cores for input
-    auto in_core_grid = in_cores.bounding_box();
-    uint32_t in_num_cores_x = in_core_grid.end_coord.x + 1, in_num_cores_y = in_core_grid.end_coord.y + 1;
+    // Input tile count is num_x * num_y. grid_size() is the bounding rectangle; end_coord + 1
+    // counts from logical (0, 0) and inflates a grid that does not start there.
+    const auto in_grid_extent = in_cores.bounding_box().grid_size();
+    uint32_t in_num_cores_x = in_grid_extent.x, in_num_cores_y = in_grid_extent.y;
 
     // In case of overlapping qk coregrid, we create a single set of kernels for q which also process k and v heads
     // from the input and write to the respective output buffers while if q and k are not overlapped, we create two

@@ -145,7 +145,8 @@ enum : uint32_t { HALF, COUNT };
 // ---------------------------------------------------------------------------------------------------------------
 // Matmul writer (BRISC, NoC1)
 // ---------------------------------------------------------------------------------------------------------------
-// Compile-time args; TensorAccessorArgs of the output follow from COUNT.
+// Compile-time args; TensorAccessorArgs of the first output and then the second follow from COUNT. Output columns
+// [0, SPLIT_N_TILES) go to the first output, the rest to the second (SPLIT_N_TILES == OUT_N_TILES: one output).
 namespace writer_ct {
 enum : uint32_t {
     CB_FINISHED,
@@ -163,12 +164,13 @@ enum : uint32_t {
     CHUNK_N,
     BLOCK_M,
     BLOCK_N,
+    SPLIT_N_TILES,
     COUNT
 };
 }  // namespace writer_ct
 // Common; tail from COUNT: num_waves wave words, then for half 0 and then half 1, one kind word per entry.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, MAILBOX_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, OUT_HI_ADDR, MAILBOX_ADDR, COUNT };
 }  // namespace writer_common
 // Per-core; MAILBOX_SLOT_OFFSET = k * MAILBOX_STRIDE (the kernel adds MAILBOX_ADDR); HALF picks the core's kinds.
 namespace writer_rt {

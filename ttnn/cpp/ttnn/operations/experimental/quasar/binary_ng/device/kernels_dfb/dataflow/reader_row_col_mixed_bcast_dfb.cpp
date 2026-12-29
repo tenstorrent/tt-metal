@@ -45,14 +45,12 @@
 // volatile, so this is a HARDWARE store-ordering hazard, not a compiler one; the NoC read feeding the fill
 // is already ordered by async_read_barrier(), so only the RISC stores are exposed.
 //
-// Not fixed here, deliberately: (1) craq-sim applies every store synchronously and has no store-buffer state,
-// so the hazard cannot be reproduced or regression-tested on the only substrate available; (2) it is a
-// platform-wide contract gap, not ours -- Semaphore::up() (api/dataflow/noc_semaphore.h) publishes through the
-// same uncached alias with no fence, and DFB sites that publish BEFORE filling (DFB-as-L1-scratch) mean a
-// fence inside push_back would order the wrong side. Stopgap if this reaches HW before the platform fix: one
+// Not fixed here, deliberately: (1) no simulator run has reproduced the hazard, so no regression test holds it;
+// (2) it is a platform-wide contract gap, not ours -- Semaphore::up() (api/dataflow/noc_semaphore.h) publishes
+// through the same uncached alias with no fence, and DFB sites that publish BEFORE filling (DFB-as-L1-scratch)
+// mean a fence inside push_back would order the wrong side. Stopgap if this reaches HW before the platform fix: one
 // `fence` before each push_back below -- bare `fence` = iorw,iorw; __atomic_thread_fence(RELEASE) emits only
-// `fence rw,w`, which does NOT order I/O-region accesses such as the overlay write. Not free on craq-sim: a
-// bare fence there maps to a full DM L1 D$ flush-all.
+// `fence rw,w`, which does NOT order I/O-region accesses such as the overlay write.
 
 void kernel_main() {
     const uint32_t start_tile_id = get_arg(args::start_tile_id);

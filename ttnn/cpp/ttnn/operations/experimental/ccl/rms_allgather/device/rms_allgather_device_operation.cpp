@@ -42,6 +42,14 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
             tensor_args.stats->dtype(),
             fp32_dest_acc_en,
             expected_stats_dtype);
+        const auto& stats_shard_spec = tensor_args.stats->memory_config().shard_spec();
+        TT_FATAL(stats_shard_spec.has_value(), "fused_rms_minimal: stats tensor must be sharded");
+        TT_FATAL(
+            stats_shard_spec->shape[0] * stats_shard_spec->shape[1] >= tt::constants::TILE_HW,
+            "fused_rms_minimal: stats shard {}x{} must hold at least one {}-element tile",
+            stats_shard_spec->shape[0],
+            stats_shard_spec->shape[1],
+            tt::constants::TILE_HW);
     }
 
     TT_FATAL(a.padded_shape().rank() == 4, "Input shape must be rank 4");
@@ -241,11 +249,10 @@ tt::tt_metal::TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
         args.output_mem_config.shard_spec().has_value(),
         "fused_rms_minimal requires a sharded output memory config (width-sharded in L1); an interleaved output "
         "memory config is not supported.");
-    auto output_shard_spec = args.output_mem_config.shard_spec().value();
-    auto input_shard_spec = input_tensor.shard_spec().value();
-    if (output_shard_spec != input_shard_spec) {
-        output_padded_shape[3] = output_shard_spec.shape[1] * output_shard_spec.num_cores();
-    }
+    // Keep the input's padded width even when the output shard grid is wider than the tensor (e.g. 24 x 96 over
+    // 2048): that grid padding is not tensor padding, and consumers such as the gather_in0 ring matmul derive it from
+    // the shard spec. Since tensor_layout_from_padded_shape keeps a 2D-sharded TILE tensor's given width padding,
+    // padding to shard width x cores here would make the output's padded K (2304) disagree with the weight's (2048).
 
     auto mem_config = args.output_mem_config;
 

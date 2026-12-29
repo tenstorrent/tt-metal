@@ -4,6 +4,8 @@
 
 #include "common/device_fixture.hpp"
 
+#include <tt-logger/tt-logger.hpp>
+
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -33,7 +35,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelMultipleThreads) {
     // We are going to use the first device (0) and the first core (0, 0) on the device.
     const NodeCoord node{0, 0};
     // Command queue lets us submit work (execute programs and read/write buffers) to the device.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Prepare a workload and a device coordinate range that spans the mesh.
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -89,6 +91,58 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelMultipleThreads) {
     ASSERT_EQ(actual_values, expected_values);
 }
 
+// What a plain kernel global and a thread_local read back on each of the four Neos after all four have written their
+// own value.
+TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelFourNeoGlobalVisibility) {
+    auto mesh_device = devices_[0];
+    const NodeCoord node{0, 0};
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+    distributed::MeshWorkload workload;
+    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
+
+    const uint32_t l1_address = MetalContext::instance().hal().get_dev_addr(
+        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    constexpr uint32_t num_neos = 4;
+    std::vector<uint32_t> init_values(2 * num_neos, 0);
+    slow_dispatch::WriteToL1(*mesh_device, node, l1_address, init_values);
+
+    const KernelSpecName PROBE_KERNEL{"four_neo_global_probe"};
+    KernelSpec probe_spec{
+        .unique_id = PROBE_KERNEL,
+        .source = OVERRIDE_KERNEL_PREFIX "tests/tt_metal/tt_metal/test_kernels/compute/four_neo_global_probe.cpp",
+        .num_threads = num_neos,
+        .runtime_arg_schema = {.runtime_arg_names = {"report_addr"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+    WorkUnitSpec main_wu{.name = "main", .kernels = {PROBE_KERNEL}, .target_nodes = node};
+    ProgramSpec spec{.name = "four_neo_global_probe", .kernels = {probe_spec}, .work_units = {main_wu}};
+    Program program(*mesh_device, spec);
+
+    ProgramRunArgs params;
+    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = PROBE_KERNEL,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"report_addr", l1_address}}),
+    }};
+    program.set_program_run_args(params);
+    workload.add_program(device_range, std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, true);
+
+    std::vector<uint32_t> report(2 * num_neos, 0);
+    slow_dispatch::ReadFromL1(*mesh_device, node, l1_address, 2 * num_neos * sizeof(uint32_t), report);
+
+    for (uint32_t neo = 0; neo < num_neos; ++neo) {
+        log_info(
+            tt::LogTest,
+            "Neo {}: plain global reads {:#x}, thread_local reads {:#x} (own value {:#x})",
+            neo,
+            report[2 * neo],
+            report[2 * neo + 1],
+            0x100 + neo);
+        // A thread_local is per Neo: it reads back the Neo's own value.
+        EXPECT_EQ(report[2 * neo + 1], 0x100 + neo) << "Neo " << neo;
+    }
+}
+
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelSingleThread) {
     auto mesh_device = devices_[0];
 
@@ -102,7 +156,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelSingleThread) {
     // We are going to use the first device (0) and the first core (0, 0) on the device.
     const NodeCoord node{0, 0};
     // Command queue lets us submit work (execute programs and read/write buffers) to the device.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Prepare a workload and a device coordinate range that spans the mesh.
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());

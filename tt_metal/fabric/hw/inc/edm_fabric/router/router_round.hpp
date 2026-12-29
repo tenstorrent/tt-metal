@@ -23,16 +23,8 @@
 
 namespace fabric_router {
 
-enum class ContextSwitchState : uint32_t {
-    NORMAL_EXECUTION = 0,  // set by the master at init; the default
-    RETRAIN_INTENT = 1,    // master: about to switch; wait for the other ERISC
-    INTENT_ACK = 2,        // other ERISC: parked
-    RETRAIN_COMPLETE = 3,  // master: switch done
-    COMPLETE_ACK = 4,      // other ERISC: resuming
-};
-
 FORCE_INLINE uint32_t context_switch_state() { return read_stream_scratch_register<ETH_RETRAIN_LINK_SYNC_STREAM_ID>(); }
-FORCE_INLINE void set_context_switch_state(ContextSwitchState s) {
+FORCE_INLINE void set_context_switch_state(CoordinatedEriscContextSwitchState s) {
     write_stream_scratch_register<ETH_RETRAIN_LINK_SYNC_STREAM_ID>(static_cast<uint32_t>(s));
 }
 
@@ -41,7 +33,7 @@ constexpr bool is_context_switch_master = enable_context_switch;
 // At init, before the ERISCs' first sync: the context-switch register in its start state, where this router switches.
 FORCE_INLINE void init_context_switch_state() {
     if constexpr (is_context_switch_master) {
-        set_context_switch_state(ContextSwitchState::NORMAL_EXECUTION);
+        set_context_switch_state(CoordinatedEriscContextSwitchState::NORMAL_EXECUTION);
     }
 }
 
@@ -74,7 +66,7 @@ FORCE_INLINE InterDomainCommand inter_domain_command() {
 FORCE_INLINE void set_inter_domain_state(InterDomainState s) { inter_domain_control()->state = s; }
 
 // Wait until the context-switch register reads `s`, or termination or disconnect.
-FORCE_INLINE void wait_for_context_switch_state(ContextSwitchState s) {
+FORCE_INLINE void wait_for_context_switch_state(CoordinatedEriscContextSwitchState s) {
     while (context_switch_state() != static_cast<uint32_t>(s)) {
         if (!keep_running()) {
             return;
@@ -86,12 +78,12 @@ FORCE_INLINE void wait_for_context_switch_state(ContextSwitchState s) {
 template <typename F>
 FORCE_INLINE void with_other_erisc_parked(F&& f) {
     if constexpr (NUM_ACTIVE_ERISCS > 1) {
-        set_context_switch_state(ContextSwitchState::RETRAIN_INTENT);
-        wait_for_context_switch_state(ContextSwitchState::INTENT_ACK);
+        set_context_switch_state(CoordinatedEriscContextSwitchState::RETRAIN_INTENT);
+        wait_for_context_switch_state(CoordinatedEriscContextSwitchState::INTENT_ACK);
         f();
-        set_context_switch_state(ContextSwitchState::RETRAIN_COMPLETE);
-        wait_for_context_switch_state(ContextSwitchState::COMPLETE_ACK);
-        set_context_switch_state(ContextSwitchState::NORMAL_EXECUTION);
+        set_context_switch_state(CoordinatedEriscContextSwitchState::RETRAIN_COMPLETE);
+        wait_for_context_switch_state(CoordinatedEriscContextSwitchState::COMPLETE_ACK);
+        set_context_switch_state(CoordinatedEriscContextSwitchState::NORMAL_EXECUTION);
     } else {
         f();
     }
@@ -101,16 +93,25 @@ FORCE_INLINE void with_other_erisc_parked(F&& f) {
 // NORMAL_EXECUTION: the master may already have moved on to its next RETRAIN_INTENT (a PAUSE right after a switch),
 // which the next round's check then acknowledges.
 FORCE_INLINE void follow_context_switch() {
-    if (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT)) {
-        set_context_switch_state(ContextSwitchState::INTENT_ACK);
-        wait_for_context_switch_state(ContextSwitchState::RETRAIN_COMPLETE);
-        set_context_switch_state(ContextSwitchState::COMPLETE_ACK);
-        while (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::COMPLETE_ACK)) {
+    if (context_switch_state() == static_cast<uint32_t>(CoordinatedEriscContextSwitchState::RETRAIN_INTENT)) {
+        set_context_switch_state(CoordinatedEriscContextSwitchState::INTENT_ACK);
+        wait_for_context_switch_state(CoordinatedEriscContextSwitchState::RETRAIN_COMPLETE);
+        set_context_switch_state(CoordinatedEriscContextSwitchState::COMPLETE_ACK);
+        while (context_switch_state() == static_cast<uint32_t>(CoordinatedEriscContextSwitchState::COMPLETE_ACK)) {
             if (!keep_running()) {
                 return;
             }
         }
     }
+}
+
+// We need to check for context switch within the middle of our inner loop to avoid long stalls while erisc0 waits for
+// erisc1.
+constexpr size_t FOLLOW_POLL_PASSES = 32;
+constexpr bool follows_within_round = !is_context_switch_master && NUM_ACTIVE_ERISCS > 1;
+
+FORCE_INLINE bool context_switch_requested() {
+    return context_switch_state() == static_cast<uint32_t>(CoordinatedEriscContextSwitchState::RETRAIN_INTENT);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -143,9 +144,9 @@ __attribute__((noinline)) bool end_round(RoundCounters& counters, bool send_atte
     }
 #if defined(PROFILE_STREAMING) && defined(ARCH_BLACKHOLE)
     // The streaming profiler's clock sync port on this link (link_sync.hpp): the host gives one ERISC of a synced link
-    // a role (ERISC 0, whatever router program it runs) and every other ERISC a hook that does nothing. The port sends
-    // on a TX queue of its own; it serves a round of stamped frames when one is due, checked every few rounds.
-    link_sync::RouterHook::step(counters.heartbeat);
+    // a role (the one that runs the receiver's passes) and every other ERISC a hook that does nothing. The port sends
+    // on a TX queue of its own; it serves a round of stamped frames when one is due, polled here and in the loops.
+    link_sync::RouterHook::poll();
 #endif
     if constexpr (is_context_switch_master) {
         if (IDLE_CONTEXT_SWITCHING && send_attempted) {

@@ -30,6 +30,7 @@
 #include "kernels/fused_recurrent_gdn_cb.hpp"
 #include "kernels/fused_recurrent_gdn_units.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -183,18 +184,18 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
 
     std::vector<uint32_t> reader_ct = {
         Kt, Vt, use_blk_idx, has_state, in_bf16, g_bf16, b_bf16, attrs.H, attrs.HV, attrs.HV / attrs.H, NV};
-    TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.g.buffer()).append_to(reader_ct);  // the log decay; the kernel takes exp(g)
-    TensorAccessorArgs(*in.beta.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(in.initial_state.has_value() ? in.initial_state->buffer() : nullptr).append_to(reader_ct);
+    TensorAccessorArgs(in.q.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(in.k.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(in.v.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(in.g.mesh_tensor()).append_to(reader_ct);  // the log decay; the kernel takes exp(g)
+    TensorAccessorArgs(in.beta.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(in.initial_state)).append_to(reader_ct);
     TensorAccessorArgs(blk_buf).append_to(reader_ct);
 
     const uint32_t o_bf16 = outputs[0].dtype() == tt::tt_metal::DataType::BFLOAT16 ? 1u : 0u;
     std::vector<uint32_t> writer_ct = {Kt, Vt, per_token, use_blk_idx, o_bf16, attrs.HV, NV};
-    TensorAccessorArgs(*outputs[0].buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*outputs[1].buffer()).append_to(writer_ct);
+    TensorAccessorArgs(outputs[0].mesh_tensor()).append_to(writer_ct);
+    TensorAccessorArgs(outputs[1].mesh_tensor()).append_to(writer_ct);
 
     KernelDescriptor reader;
     reader.kernel_source = kdir + "dataflow/reader_fused_recurrent_gated_delta_rule.cpp";

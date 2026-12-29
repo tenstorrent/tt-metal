@@ -1498,8 +1498,8 @@ def test_create_stats_buffer_host_input_local_norm(mesh_device):
 # All-gather cache hits: every launch binds a different live tensor set
 # ---------------------------------------------------------------------------
 # T3K / LoudBox (2,4): TP=4 rides mesh axis 1 (a 4-chip line) and axis 0 replicates, so the
-# workload holds one program per chip. Four tile rows per chip spread over four workers, so
-# the 2-link variant gets two forwarders and exercises forwarder 1 on every hit.
+# workload holds one program with per-chip run args. Four tile rows per chip spread over four
+# workers, so the 2-link variant gets two forwarders and exercises forwarder 1 on every hit.
 _AG_CACHE_TP = 4
 _AG_CACHE_TP_AXIS = 1
 _AG_CACHE_LINKS = 1

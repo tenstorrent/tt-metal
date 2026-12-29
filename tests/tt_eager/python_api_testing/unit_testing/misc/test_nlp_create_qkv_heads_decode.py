@@ -72,6 +72,130 @@ def run_test_create_head_interleaved(device, n_local_heads, n_local_kv_heads, he
     assert out_pass_q and out_pass_k and out_pass_v
 
 
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1)))
+def test_create_head_interleaved_offset_output_grid(device, core_x, core_y):
+    """Interleaved decode with the output height-shard grid off (0, 0).
+
+    Per-core batch offsets must land on the cores that actually run. With batch 8 on a grid that
+    starts at (1, 0), the Q cores wrap onto a second row, so the batch order is checked too.
+    """
+    grid = device.compute_with_storage_grid_size()
+    batch = 8
+    if core_x >= grid.x or core_y >= grid.y or (grid.x - core_x) * (grid.y - core_y) < batch:
+        pytest.skip(f"Grid {grid.x}x{grid.y} cannot hold {batch} cores from ({core_x}, {core_y})")
+
+    torch.manual_seed(0)
+    seq_len = 1
+    n_local_heads = 8
+    n_local_kv_heads = 1
+    head_dim = 64
+    total_heads = n_local_heads + n_local_kv_heads * 2
+    proj_output = torch.rand(1, seq_len, batch, head_dim * total_heads)
+    proj_output_tt = ttnn.from_torch(proj_output, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    proj_output_tt = proj_output_tt.to(device=device, mem_config=ttnn.L1_MEMORY_CONFIG)
+
+    out_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(core_x, core_y), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+    )
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(out_grid, [32, head_dim], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    q_heads_tt, k_heads_tt, v_heads_tt = ttnn.experimental.nlp_create_qkv_heads_decode(
+        proj_output_tt,
+        num_heads=n_local_heads,
+        num_kv_heads=n_local_kv_heads,
+        memory_config=memory_config,
+    )
+    assert q_heads_tt.memory_config().shard_spec.grid.bounding_box().start == ttnn.CoreCoord(core_x, core_y)
+
+    q_heads_torch = proj_output[:, :, :batch, : head_dim * n_local_heads].view(seq_len, batch, n_local_heads, head_dim)
+    k_heads_torch = proj_output[
+        :, :, :batch, head_dim * n_local_heads : head_dim * (n_local_heads + n_local_kv_heads)
+    ].view(seq_len, batch, n_local_kv_heads, head_dim)
+    v_heads_torch = proj_output[:, :, :batch, head_dim * (n_local_heads + n_local_kv_heads) :].view(
+        seq_len, batch, n_local_kv_heads, head_dim
+    )
+    for name, got, ref in (
+        ("Q", ttnn.to_torch(q_heads_tt), q_heads_torch),
+        ("K", ttnn.to_torch(k_heads_tt), k_heads_torch),
+        ("V", ttnn.to_torch(v_heads_tt), v_heads_torch),
+    ):
+        passing, output_pcc = comp_pcc(got, ref, pcc=0.9999)
+        logger.info(f"{name} PCC value: {output_pcc}")
+        assert passing, f"{name} mismatch on output grid ({core_x}, {core_y})"
+
+
+@pytest.mark.parametrize("overlap_qk_coregrid", (True, False))
+@pytest.mark.parametrize("out_x, out_y", ((1, 0), (0, 2)))
+def test_create_head_sharded_offset_output_grid(device, overlap_qk_coregrid, out_x, out_y):
+    """Width-sharded input at (0, 0) with the output height-shard grid off the origin.
+
+    An origin-anchored single-range input selects the plain sharded factory (not the
+    subcoregrid one), so this covers index_in_cores on offset output workers there.
+    The input is a 5x2 rectangle (two tiles per core) so source walks also cross rows.
+    """
+    grid = device.compute_with_storage_grid_size()
+    in_cols, in_rows = 5, 2
+    batch = 8
+    # Non-overlapped K starts one core past the batch Q cores: 2 * batch + 1 output cores.
+    out_cores_needed = 2 * batch + 1 if not overlap_qk_coregrid else batch
+    out_cols, out_rows = grid.x - out_x, grid.y - out_y
+    if grid.x < in_cols or grid.y < in_rows or out_cols * out_rows < out_cores_needed:
+        pytest.skip(f"Grid {grid.x}x{grid.y} too small for this layout")
+
+    torch.manual_seed(0)
+    seq_len = 1
+    n_local_heads = 8
+    n_local_kv_heads = 1
+    head_dim = 64
+    total_heads = n_local_heads + 2 * n_local_kv_heads
+    in_shard_width = head_dim * total_heads // (in_cols * in_rows)
+
+    in_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(in_cols - 1, in_rows - 1))})
+    in_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(in_grid, [32, in_shard_width], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    out_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(out_x, out_y), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    out_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(out_grid, [32, head_dim], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+    proj_output = torch.rand(1, seq_len, batch, head_dim * total_heads)
+    proj_output_tt = ttnn.from_torch(
+        proj_output, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=in_mem_config
+    )
+    q_heads_tt, k_heads_tt, v_heads_tt = ttnn.experimental.nlp_create_qkv_heads_decode(
+        proj_output_tt,
+        num_heads=n_local_heads,
+        num_kv_heads=n_local_kv_heads,
+        overlap_qk_coregrid=overlap_qk_coregrid,
+        memory_config=out_mem_config,
+    )
+    assert q_heads_tt.memory_config().shard_spec.grid.bounding_box().start == ttnn.CoreCoord(out_x, out_y)
+
+    q_heads_torch = proj_output[:, :, :batch, : head_dim * n_local_heads].view(seq_len, batch, n_local_heads, head_dim)
+    k_heads_torch = proj_output[
+        :, :, :batch, head_dim * n_local_heads : head_dim * (n_local_heads + n_local_kv_heads)
+    ].view(seq_len, batch, n_local_kv_heads, head_dim)
+    v_heads_torch = proj_output[:, :, :batch, head_dim * (n_local_heads + n_local_kv_heads) :].view(
+        seq_len, batch, n_local_kv_heads, head_dim
+    )
+    for name, got, ref in (
+        ("Q", ttnn.to_torch(q_heads_tt), q_heads_torch),
+        ("K", ttnn.to_torch(k_heads_tt), k_heads_torch),
+        ("V", ttnn.to_torch(v_heads_tt), v_heads_torch),
+    ):
+        passing, output_pcc = comp_pcc(got, ref, pcc=0.9999)
+        logger.info(f"{name} PCC value: {output_pcc}")
+        assert passing, f"{name} mismatch on output grid ({out_x}, {out_y}), overlap={overlap_qk_coregrid}"
+
+
 @pytest.mark.parametrize(
     "n_q_heads, n_kv_heads, head_dim",
     (

@@ -20,7 +20,9 @@ The vLLM TT plugin (``model_runner._gather_multi_modal_inputs``) hands ``prefill
 aligned with the batch rows; a row's entry is ``None`` (text) or a per-item list aligned with the request's
 ``mm_features``: ``pixel_values`` / ``image_grid_thw`` hold a tensor on image items, ``pixel_values_videos`` /
 ``video_grid_thw`` on video items (``None`` elsewhere), and ``mm_placeholder_offsets`` / ``mm_placeholder_lengths``
-the item's placeholder range (``vLLM mm_position``). ``mm_items`` parses that, ``feature_rows`` maps every item to
+the item's placeholder range (``vLLM mm_position``), ``mm_identifiers`` vLLM's identifier of the item. With prefix
+caching, an item inside the request's cached prefix arrives with ``None`` pixel entries (``mm_stripped``).
+``mm_items`` parses that, ``feature_rows`` maps every item to
 the absolute prompt rows its features scatter into, ``chunk_scatter`` restricts those rows to one device
 prefill chunk ``[start, end)`` (an item straddling a chunk boundary is split: the rows before ``end`` take the
 first part of its features, the next chunk takes the rest; nothing is ever written past the chunk end).
@@ -52,13 +54,15 @@ class MMItem:
     """One multimodal item of a prompt: an image (``grid_thw`` one row ``[1, h, w]``) or a video (one row
     ``[t, h, w]``: ``t`` temporal groups of 2 frames). ``pixel_values`` ``[n_patches, PATCH_DIM]`` fp32 (the
     processor's patches, both modalities share the layout). ``offset`` / ``length``: the item's placeholder range
-    in the prompt (vLLM ``mm_position``) when the plugin forwarded it, else None (rows are then found by order)."""
+    in the prompt (vLLM ``mm_position``) when the plugin forwarded it, else None (rows are then found by order).
+    ``identifier``: vLLM's identifier of the item (``mm_identifiers``) when the plugin forwarded it."""
 
     kind: str  # "image" | "video"
     pixel_values: torch.Tensor
     grid_thw: torch.Tensor
     offset: int | None = None
     length: int | None = None
+    identifier: str | None = None
 
     def __post_init__(self):
         if self.kind not in ("image", "video"):
@@ -121,16 +125,38 @@ def _row_entries(kwargs: dict, key: str, row: int):
     return list(entry) if isinstance(entry, (list, tuple)) else [entry]
 
 
+def mm_stripped(kwargs: dict, row: int) -> list[tuple[int, int, str | None]]:
+    """The items of batch row ``row`` that arrived without a pixel payload, as ``(offset, length, identifier)``: with
+    prefix caching, vLLM strips the payload of an item whose placeholders lie entirely inside the request's cached
+    prefix (the plugin keeps its placeholder range and identifier)."""
+    pv = _row_entries(kwargs, "pixel_values", row) or []
+    pvv = _row_entries(kwargs, "pixel_values_videos", row) or []
+    offs = _row_entries(kwargs, "mm_placeholder_offsets", row) or []
+    lens = _row_entries(kwargs, "mm_placeholder_lengths", row) or []
+    ids = _row_entries(kwargs, "mm_identifiers", row) or []
+    out = []
+    for j in range(max(len(pv), len(pvv), len(offs))):
+        if (pv[j] if j < len(pv) else None) is None and (pvv[j] if j < len(pvv) else None) is None:
+            off = offs[j] if j < len(offs) else None
+            length = lens[j] if j < len(lens) else None
+            if off is not None and length is not None:
+                out.append((int(off), int(length), ids[j] if j < len(ids) else None))
+    return out
+
+
 def mm_items(kwargs: dict, row: int) -> list[MMItem]:
     """The multimodal items of batch row ``row`` in the request's feature order (the plugin's per-item lists;
     an item is an image when its ``pixel_values`` entry is a tensor, a video when ``pixel_values_videos`` is).
-    An item with neither (a payload stripped by prefix caching, which this adapter declares off) is refused."""
+    An item with neither is a payload stripped by prefix caching: with its placeholder range it is left out (its
+    rows lie in the request's cached prefix: ``mm_stripped``), without one it is refused (the items are matched to
+    the prompt by order)."""
     pv = _row_entries(kwargs, "pixel_values", row) or []
     ig = _row_entries(kwargs, "image_grid_thw", row) or []
     pvv = _row_entries(kwargs, "pixel_values_videos", row) or []
     vg = _row_entries(kwargs, "video_grid_thw", row) or []
     offs = _row_entries(kwargs, "mm_placeholder_offsets", row) or []
     lens = _row_entries(kwargs, "mm_placeholder_lengths", row) or []
+    ids = _row_entries(kwargs, "mm_identifiers", row) or []
     n = max(len(pv), len(pvv))
     if n == 0:
         return []
@@ -142,20 +168,21 @@ def mm_items(kwargs: dict, row: int) -> list[MMItem]:
         length = lens[j] if j < len(lens) else None
         off = None if off is None else int(off)
         length = None if length is None else int(length)
+        ident = ids[j] if j < len(ids) else None
         if image is not None:
             grid = ig[j] if j < len(ig) else None
             if grid is None:
                 raise ValueError(f"row {row} item {j}: pixel_values without image_grid_thw")
-            items.append(MMItem("image", torch.as_tensor(image).float(), grid, off, length))
+            items.append(MMItem("image", torch.as_tensor(image).float(), grid, off, length, ident))
         elif video is not None:
             grid = vg[j] if j < len(vg) else None
             if grid is None:
                 raise ValueError(f"row {row} item {j}: pixel_values_videos without video_grid_thw")
-            items.append(MMItem("video", torch.as_tensor(video).float(), grid, off, length))
-        else:
+            items.append(MMItem("video", torch.as_tensor(video).float(), grid, off, length, ident))
+        elif off is None or length is None:
             raise ValueError(
-                f"row {row} item {j}: no pixel payload (a prefix-cached item? the GLM53 adapter declares "
-                "supports_prefix_caching False) and nothing to encode"
+                f"row {row} item {j}: no pixel payload and no placeholder range: the item cannot be placed in the "
+                "prompt"
             )
     return items
 
@@ -217,8 +244,8 @@ def feature_rows(
     """Per item (in ``items`` order) the absolute prompt rows its features scatter into. ``ids`` is the prefix up
     to the end of the chunk being prefilled (video spans are detected from it); the plugin forwards EVERY item of
     a request on every engine chunk, so an item entirely past the prefix gets no rows, an item the prefix cuts
-    (the engine chunk ends inside its placeholder; vLLM's ``disable_chunked_mm_input`` avoids it, the adapter
-    tolerates it) gets its rows so far (the next chunk, with a longer prefix, re-derives the full list), and a
+    (the engine chunk ends inside its placeholder: a video longer than one step, with the stack class's
+    ``supports_chunked_multimodal_input``) gets its rows so far (the next chunk, with a longer prefix, re-derives the full list), and a
     complete item exactly ``item.n_tokens`` rows. With placeholder ranges on every item: the image-token rows
     inside ``[offset, offset + length)``; otherwise the items are matched by order and kind to
     ``placeholder_runs`` (only the last run of the prefix may be cut)."""

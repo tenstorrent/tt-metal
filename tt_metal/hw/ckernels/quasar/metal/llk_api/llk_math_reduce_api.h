@@ -20,18 +20,26 @@
  * @tparam EN_32BIT_DEST: Set to true to use 32bit destination register mode
  * @tparam math_fidelity: Only works for AVG/SUM pool types,  0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls
  * precision of multiplication
+ * @tparam dense_tiles: Set to true to place the result in Dest as a tiny output tile instead of a full tile
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
  *
  */
-template <PoolType pool_type, ReduceDim reduce_dim, const bool EN_32BIT_DEST, ckernel::MathFidelity math_fidelity>
+template <
+    PoolType pool_type,
+    ReduceDim reduce_dim,
+    const bool EN_32BIT_DEST,
+    ckernel::MathFidelity math_fidelity,
+    const bool dense_tiles = false>
 inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operandA_id);
     constexpr bool swap_operands = reduce_swaps_operands<pool_type, reduce_dim>();
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
-    const bool src_2x = pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
+    // The 4-row variant has no MxFp4_2x formats: its source registers do not pack FP4.
+    const bool src_2x = ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT && pool_type != PoolType::MAX &&
+                        reduce_dim == ReduceDim::REDUCE_COL &&
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
     // MxFp4_2x_B deviates from unpack_dst_format[]; the tracker keys on formats, so it is still programmed.
@@ -49,7 +57,8 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     };
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(alu_format(srcA_format), alu_format(srcB_format));
-    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(srcA_format, srcB_format, tensor_shape);
+    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, dense_tiles>(
+        srcA_format, srcB_format, tensor_shape);
 }
 
 /**

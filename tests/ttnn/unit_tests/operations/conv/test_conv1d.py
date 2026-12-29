@@ -643,6 +643,8 @@ def run_conv1d_replicate_pad(
         (1, 64, 32, 512, 3, 1, 2, 2, 1),
         # depthwise (groups == in_channels == out_channels) with replicate pad.
         (1, 32, 32, 512, 3, 1, 1, 1, 32),
+        # kernel == stride: kernel-stride folding would pad with zeros, so it must stay off.
+        (1, 64, 32, 64, 4, 4, 2, 1, 1),
     ),
 )
 def test_conv1d_replicate_pad(

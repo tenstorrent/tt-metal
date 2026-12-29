@@ -42,6 +42,40 @@ FUSED_GATE_UP_M_BLOCK = 2
 FUSED_GATE_UP_MAX_N_BLOCK = 24
 FUSED_GATE_UP_MAX_CORES = 110  # full-height columns, leaving one to the fabric workers
 FUSED_GATE_UP_MUX_BUFFERS = 8
+# GLU activations the gathered gate|up matmul applies itself (fuse_swiglu: silu(gate) * up, or SiTU-GLU with the
+# model's betas), so neither the gate/up pair nor a separate activation op reaches DRAM. Others (the clamped SiLU-GLU)
+# run as a separate op on the matmul's two outputs.
+FUSED_GLU_ACTIVATIONS = (ACTIVATION_SILU, ACTIVATION_SITU)
+
+
+def tile_pair_interleave(gate: ttnn.Tensor, up: ttnn.Tensor) -> ttnn.Tensor:
+    """[..., K, H] gate and up weights (TILE, per chip) -> [..., K, 2H] whose 32-column tiles alternate gate and up:
+    [g0 u0 g1 u1 ...], the weight layout of the fused GLU (all_gather_minimal_matmul_async fuse_swiglu).
+
+    On device, so it works from the cached weights on any mesh (a stage across hosts included) and leaves the cache
+    format alone. Whole tiles only change places, so a block-float weight comes back bit-identical."""
+    dtype, memory_config = gate.dtype, gate.memory_config()
+    *lead, k, h = gate.shape
+    assert list(up.shape) == list(gate.shape), f"gate {gate.shape} and up {up.shape} differ"
+    tiles = h // ttnn.TILE_SIZE
+    rows = gate.logical_volume() // h  # the leading dims folded into K's rows, restored at the end
+    halves = []
+    # Block-float has no ROW_MAJOR form: such a weight goes through bf16, which holds every block-float value exactly.
+    # Others (bf16, fp32) move as they are.
+    via_bf16 = dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)
+    for weight in (gate, up):
+        if via_bf16:
+            weight = ttnn.typecast(weight, ttnn.bfloat16)
+        weight = ttnn.to_layout(weight, ttnn.ROW_MAJOR_LAYOUT)
+        halves.append(ttnn.reshape(weight, (rows, tiles, 1, ttnn.TILE_SIZE)))
+    pairs = ttnn.concat(halves, dim=2)  # [rows, tiles, 2, 32]: tile t of gate, then tile t of up
+    for half in halves:
+        ttnn.deallocate(half)
+    interleaved = ttnn.to_layout(ttnn.reshape(pairs, (*lead, k, 2 * h)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    ttnn.deallocate(pairs)
+    if via_bf16:
+        interleaved = ttnn.typecast(interleaved, dtype, memory_config=memory_config)
+    return interleaved
 
 
 class TtFfn(TtSharedExpert):
@@ -58,6 +92,11 @@ class TtFfn(TtSharedExpert):
                     -- or SiTU-GLU (ttnn.situ_glu) when activation == "situ"
         output_full = activated @ down_proj
         output = reduce_scatter(output_full)         (only when TP > 1)
+
+    With fuse_tp_collectives (fuses_tp_collectives) the TP gather runs inside the gate|up matmul
+    (all_gather_minimal_matmul_async) and the reduce-scatter inside the down matmul
+    (matmul_reduce_scatter_prefill); for a SiLU or SiTU GLU (fuses_glu) the gate|up matmul also
+    applies the GLU to tile-pair-interleaved weights, so one activated tensor leaves it.
     """
 
     def __init__(
@@ -116,6 +155,8 @@ class TtFfn(TtSharedExpert):
             and fused_grid.x < grid.x
             and activations_dtype == ttnn.bfloat16
         )
+        # The gathered matmul also applies the GLU (one output, hidden_dim / TP wide) where it can.
+        self.fuses_glu = self.fuses_tp_collectives and activation in FUSED_GLU_ACTIVATIONS
         if self.fuses_tp_collectives:
             local_k_tiles = emb_dim // tp // ttnn.TILE_SIZE
             self._fused_k_block = next(b for b in FUSED_GATE_UP_K_BLOCKS if local_k_tiles % b == 0)
@@ -124,8 +165,21 @@ class TtFfn(TtSharedExpert):
                 b for b in range(min(core_n_tiles, FUSED_GATE_UP_MAX_N_BLOCK), 0, -1) if core_n_tiles % b == 0
             )
             self._fused_subblock_w = next(w for w in (4, 3, 2, 1) if self._fused_n_block % w == 0)
-            # One gate|up weight per chip; the gathered matmul splits its output back into the two (chunks=2).
-            self.gate_up_proj = ttnn.concat([self.gate_proj, self.up_proj], dim=-1)
+            if self.fuses_glu:
+                # The GLU takes a (gate, up) tile pair a core: whole pairs a core (the op pads the output tiles to the
+                # cores), even N blocks and subblocks.
+                core_n_tiles = 2 * -(-hidden_dim // tp // ttnn.TILE_SIZE // fused_grid.x)
+                self._fused_n_block = next(
+                    b
+                    for b in range(min(core_n_tiles, FUSED_GATE_UP_MAX_N_BLOCK), 0, -1)
+                    if core_n_tiles % b == 0 and b % 2 == 0
+                )
+                self._fused_subblock_w = next(w for w in (4, 2) if self._fused_n_block % w == 0)
+                # One gate|up weight per chip, tile pairs interleaved; the matmul emits the activated GLU.
+                self.gate_up_proj = tile_pair_interleave(self.gate_proj, self.up_proj)
+            else:
+                # One gate|up weight per chip; the gathered matmul splits its output back into the two (chunks=2).
+                self.gate_up_proj = ttnn.concat([self.gate_proj, self.up_proj], dim=-1)
             ttnn.deallocate(self.gate_proj)
             ttnn.deallocate(self.up_proj)
             self.gate_proj = self.up_proj = None
@@ -137,20 +191,29 @@ class TtFfn(TtSharedExpert):
                 packer_l1_acc=True,
             )
             self._fused_grid = fused_grid
-            self._fused_gate_up_kwargs = {}  # per row count; see prepare_fused
+            self._fused_gate_up_kwargs = {}
+            self._packed_rows = 0
             self._fused_down_compute_config = ttnn.ComputeConfigDescriptor(
                 math_fidelity=self.compute_kernel_config.math_fidelity
             )
 
     def prepare_fused(self, rows: int) -> dict:
+        """Reserve the full forward's gather and fix the down projection's reduction shape."""
+        self._packed_rows = rows
+        return self._gate_up_kwargs(rows)
+
+    def _gate_up_kwargs(self, rows: int) -> dict:
         """The fused gather's arguments for `rows` rows per chip. The first call allocates its buffer and semaphores
         (shared with KDA's fused gather), so callers make it at construction."""
         kwargs = self._fused_gate_up_kwargs.get(rows)
         if kwargs is None:
             grid = self._fused_grid
             links = max(1, min(self.num_links, grid.y // 2))
+            # The gather accepts a buffer with at least M rows. Reuse the full pack's buffer and
+            # semaphores across serial trace variants, while tuning the matmul for the actual height.
+            capacity = max(rows, self._packed_rows)
             kwargs = dict(
-                tp_gather_resources(self.mesh_device, rows, self.emb_dim),
+                tp_gather_resources(self.mesh_device, capacity, self.emb_dim),
                 config=ttnn.MinimalMatmulConfig(
                     M_block_size=min(FUSED_GATE_UP_M_BLOCK, -(-rows // ttnn.TILE_SIZE // grid.y)),
                     K_block_size=self._fused_k_block,
@@ -166,12 +229,16 @@ class TtFfn(TtSharedExpert):
                 num_buffers_per_channel=FUSED_GATE_UP_MUX_BUFFERS,
                 force_transpose=False,
                 use_mcast=True,
-                chunks=2,
+                chunks=1 if self.fuses_glu else 2,
             )
+            if self.fuses_glu:
+                kwargs["fuse_swiglu"] = True
+                if self.activation == ACTIVATION_SITU:
+                    kwargs.update(situ_beta=self.situ_beta, situ_linear_beta=self.situ_linear_beta)
             self._fused_gate_up_kwargs[rows] = kwargs
         return kwargs
 
-    def _forward_fused(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def _forward_fused(self, x: ttnn.Tensor, *, packed: bool) -> ttnn.Tensor:
         """TP-sharded input [..., rows, emb_dim / TP] to the TP-sharded output of the same shape."""
         out_shape = list(x.shape)
         tp = self.mesh_device.shape[self.tp_axis]
@@ -179,14 +246,25 @@ class TtFfn(TtSharedExpert):
         rows = x.logical_volume() // out_shape[-1]
         if x.dtype != self.activations_dtype:
             x = ttnn.typecast(x, self.activations_dtype)
-        gate_out, up_out = ttnn.experimental.all_gather_minimal_matmul_async(
+        outputs = ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=ttnn.reshape(x, (1, rows, self.emb_dim // tp)),
             weight_tensor=self.gate_up_proj,
             compute_kernel_config=self._fused_gate_up_compute_config,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            **self.prepare_fused(rows),
+            **self._gate_up_kwargs(rows),
         )
-        activated = self._activate(gate_out, up_out)
+        if self.fuses_glu:
+            (activated,) = outputs
+        else:
+            gate_out, up_out = outputs
+            activated = self._activate(gate_out, up_out)
+        # Changing M can change the down matmul's reduction order. Small BF16 differences
+        # can change later top-k routes. Keep this projection on the full pack's schedule.
+        compact = packed and rows < self._packed_rows
+        if compact:
+            padded = ttnn.pad(activated, [(0, 0), (0, self._packed_rows - rows), (0, 0)], 0.0)
+            ttnn.deallocate(activated)
+            activated = padded
         output = ttnn.experimental.matmul_reduce_scatter_prefill(
             activated,
             self.down_proj,
@@ -198,6 +276,10 @@ class TtFfn(TtSharedExpert):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(activated)
+        if compact:
+            prefix = ttnn.slice(output, (0, 0, 0), (1, rows, out_shape[-1]))
+            ttnn.deallocate(output)
+            output = prefix
         return ttnn.reshape(output, out_shape)
 
     @staticmethod
@@ -236,14 +318,14 @@ class TtFfn(TtSharedExpert):
         ttnn.deallocate(up_out)
         return activated
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, packed: bool = False) -> ttnn.Tensor:
         """
         Original simple forward pass — plain matmuls, fused SiLU via ttnn.mul, and
         reduce_scatter over the TP axis. Independent of the sub-device-aware path
         in TtSharedExpert.forward().
         """
         if self.fuses_tp_collectives:
-            return self._forward_fused(x)
+            return self._forward_fused(x, packed=packed)
         batch_size = x.shape[0]
         logger.debug(f"Forward pass: input shape={x.shape}, batch_size={batch_size}")
 

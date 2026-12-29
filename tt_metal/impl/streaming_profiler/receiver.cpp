@@ -24,8 +24,8 @@
 
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-umd/io_window/io_window.hpp>
+#include <tt-umd/pcie/silicon_tlb_window.hpp>
 #include <tt-umd/pcie/tlb_handle.hpp>
-#include <tt-umd/pcie/tlb_window.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 
@@ -60,7 +60,7 @@ constexpr uint32_t kWallClockReads = 30;
 // because UMD's read32 times every access and, past its budget, runs a NoC hang check behind a lock that all slow
 // accesses share, which can hold a timed read for milliseconds.
 const volatile uint32_t* mapped_word(tt::umd::IoWindow& window, uint64_t offset) {
-    auto& tlb = dynamic_cast<tt::umd::TlbWindow&>(window);
+    auto& tlb = dynamic_cast<tt::umd::SiliconTlbWindow&>(window);
     const tt::umd::TlbHandle& handle = tlb.handle_ref();
     TT_FATAL(handle.get_base() != nullptr, "streaming profiler: I/O window has no host mapping");
     return reinterpret_cast<const volatile uint32_t*>(

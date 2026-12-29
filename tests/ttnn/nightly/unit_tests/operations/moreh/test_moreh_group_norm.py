@@ -774,3 +774,22 @@ def test_moreh_group_norm_deprecation_warning_points_at_caller(fast_runtime_mode
             ttnn.operations.moreh.group_norm(tt_input, 1, are_required_outputs=(True, False, False))
     deprecations = [w for w in record if issubclass(w.category, FutureWarning) and "moreh_group_norm" in str(w.message)]
     assert [(w.filename, w.lineno) for w in deprecations] == [(__file__, call_line)]
+
+
+@pytest.mark.parametrize("are_required_outputs", [(True,), (True, True)], ids=["one", "two"])
+def test_moreh_group_norm_rejects_short_required_outputs(device, are_required_outputs, expect_error):
+    with expect_error(RuntimeError, "are_required_outputs must have 3 entries"):
+        ttnn.operations.moreh.group_norm(
+            to_ttnn(torch.rand([1, 32, 32, 32]), device=device), 1, are_required_outputs=are_required_outputs
+        )
+
+
+@pytest.mark.parametrize("are_required_outputs", [(True,), (True, True)], ids=["one", "two"])
+def test_moreh_group_norm_backward_rejects_short_required_outputs(device, are_required_outputs, expect_error):
+    N, C, num_groups = 1, 32, 1
+    tensor = to_ttnn(torch.rand([N, C, 32, 32]), device=device)
+    mean_rstd = to_ttnn(torch.rand([1, 1, N, num_groups]), device=device)
+    with expect_error(RuntimeError, "are_required_outputs must have 3 entries"):
+        ttnn.operations.moreh.group_norm_backward(
+            tensor, tensor, mean_rstd, mean_rstd, num_groups, are_required_outputs=are_required_outputs
+        )

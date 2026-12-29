@@ -16,7 +16,7 @@
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "impl/context/metal_context.hpp"

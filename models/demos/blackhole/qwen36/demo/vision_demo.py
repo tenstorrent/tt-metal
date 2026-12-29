@@ -56,12 +56,16 @@ _MULTI = _MESH_SHAPE != (1, 1)
 # so a trace region is always required (ttnn's DEFAULT_TRACE_REGION_SIZE is 0). 256 MiB matches the
 # validated serving config and is ample for the short multimodal prompts here.
 _TRACE_REGION_SIZE = 256 * 1024 * 1024
+# ring for a Galaxy column (TP ring all-gather needs the wrap link)
+_FABRIC = (
+    ttnn.FabricConfig.FABRIC_1D_RING if os.environ.get("QWEN36_FABRIC_RING") == "1" else ttnn.FabricConfig.FABRIC_1D
+)
 DEVICE_PARAMS = [
     {
         "l1_small_size": 24576,
         "num_command_queues": 2,
         "trace_region_size": _TRACE_REGION_SIZE,
-        **({"fabric_config": ttnn.FabricConfig.FABRIC_1D} if _MULTI else {}),
+        **({"fabric_config": _FABRIC} if _MULTI else {}),
     }
 ]
 
@@ -359,7 +363,7 @@ def test_demo_vision(mesh_device, prompt_file, use_trace, max_generated_tokens, 
     # Prompt length, not max_seq_len: the text-demo targets are keyed on the text
     # sequence, and a vision TTFT must not be checked against those.
     report_e2e_metrics(
-        "qwen3.6-27b",
+        model.args.base_model_name,
         {
             "prefill_time_to_first_token": perf["ttft"],
             "decode_t/s": perf["decode_tok_s"],

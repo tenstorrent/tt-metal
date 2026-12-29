@@ -403,9 +403,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeTransposeWHShortInit) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeTransposeWHDest) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        GTEST_SKIP() << "TensixComputeTransposeWHDest not implemented for Quasar yet";
-    }
     unit_tests::compute::transpose::TransposeConfig test_config = {
         .short_init = false,
         .transpose_dest = true,
@@ -526,7 +523,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat16b) {
 // ============================================================================
 // Id-free (2.0) transpose (WH): per-tile within-tile transpose, tiled c_0 -> tiled c_16. Validated against the
 // gold_transpose_wh host golden via the file's validate_transpose_wh helper (packed compare, rtol 0.02).
-// Single Float16_b tile ({1,1,32,32}). Runs on Blackhole (BH-only API).
+// Single tile ({1,1,32,32}), Float16_b and Float32. Runs on Blackhole (BH-only API).
 // ============================================================================
 TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGolden) {
     constexpr std::uint32_t num_tiles = 1;
@@ -542,6 +539,28 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGolden) {
         /*fp32_dest_acc_en=*/false,
         "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp");
     unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float16_b);
+}
+
+// Float32 at fp32 Dest: the 32-bit route, copy_direct_to_dest_block under one Dest borrow, then the legacy
+// transpose_dest. Exact compare.
+TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGoldenFloat32) {
+    constexpr std::uint32_t num_tiles = 1;
+    const std::vector<std::uint32_t> shape{1, 1, 32, 32};
+    std::vector<std::uint32_t> src(constants::TILE_HW * num_tiles);
+    std::mt19937 rng(0x1234);
+    std::uniform_real_distribution<float> dist(-100.0f, 100.0f);
+    std::generate(src.begin(), src.end(), [&]() { return std::bit_cast<std::uint32_t>(dist(rng)); });
+    auto result = unit_tests::llk::single_core::run_unary(
+        this->device(),
+        tt::DataFormat::Float32,
+        tt::DataFormat::Float32,
+        src,
+        num_tiles,
+        /*fp32_dest_acc_en=*/true,
+        "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp",
+        /*cb_depth_tiles=*/1,
+        /*unpack_to_dest_fp32=*/true);
+    unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float32);
 }
 
 }  // namespace tt::tt_metal

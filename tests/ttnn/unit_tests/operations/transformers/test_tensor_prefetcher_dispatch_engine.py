@@ -21,9 +21,9 @@ the groups instead, in delivery order. It compares every delivered block against
 mismatch, so a stale mask or list hangs the test rather than failing it; run with ``--timeout``.
 
 Run on the Quasar ttsim with fast dispatch (the CQs move to DRAM on their own). ttsim needs the dispatch engines
-in its SoC descriptor -- copy tt_metal/soc_descriptors/quasar_32_arch.yaml, not quasar_32_arch_ttsim.yaml, to
-<sim>/soc_descriptor.yaml -- and it does not model the PLIC that FDS go signals need yet, so keep them on the NOC
-(drop TT_METAL_DISABLE_FDS once ttsim supports FDS, which is expected soon):
+in its SoC descriptor -- copy tt_metal/soc_descriptors/quasar_32_arch.yaml to <sim>/soc_descriptor.yaml -- and it
+does not model the PLIC that FDS go signals need yet, so keep them on the NOC (drop TT_METAL_DISABLE_FDS once ttsim
+supports FDS, which is expected soon):
   TT_METAL_SIMULATOR=<sim>/libttsim.so TT_METAL_SIMULATOR_HOME=<sim> TT_METAL_DISABLE_FDS=1 \
   pytest --timeout 600 tests/ttnn/unit_tests/operations/transformers/test_tensor_prefetcher_dispatch_engine.py
 """

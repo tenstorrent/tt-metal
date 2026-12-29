@@ -32,6 +32,15 @@ class GrowthBar:
     factor: float
 
 
+def limit_violation(value: float, kind: Kind, limit: float) -> str | None:
+    """Why a measurement fails its inclusive limit, or None for a finite value within bounds."""
+    if kind == "max" and value > limit:
+        return f"> {limit}"
+    if kind == "min" and value < limit:
+        return f"< {limit}"
+    return None if math.isfinite(value) else "is not finite"
+
+
 def check(windows: Sequence[dict], bars: Sequence[AcceptanceBar | GrowthBar]) -> list[str]:
     """Every bar failure, as text naming the metric, value and window. Fail closed: a non-finite value fails, and so
     does a bar whose metric no window measures."""
@@ -48,9 +57,8 @@ def check(windows: Sequence[dict], bars: Sequence[AcceptanceBar | GrowthBar]) ->
         if isinstance(bar, AcceptanceBar):
             for w in measured:
                 value = w[bar.metric]
-                if value > bar.value if bar.kind == "max" else value < bar.value:
-                    sign = ">" if bar.kind == "max" else "<"
-                    failures.append(f"{bar.metric} {value:.6g} {sign} {bar.value} in [{w['start']}, {w['end']})")
+                if violation := limit_violation(value, bar.kind, bar.value):
+                    failures.append(f"{bar.metric} {value:.6g} {violation} in [{w['start']}, {w['end']})")
         else:
             t = trend(measured, bar.metric, "max")
             if t["worst_over_first"] > bar.factor:

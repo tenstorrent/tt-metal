@@ -1104,14 +1104,14 @@ void H2DStreamService::barrier() {
     TT_FATAL(completion_issued_ != nullptr, "H2DStreamService::barrier: completion issued counter unavailable");
     tt_driver_atomics::mfence();
     const uint32_t target = *completion_issued_;
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_.get());
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_.get());
     for (auto* counter : completion_counters_) {
         while (true) {
             tt_driver_atomics::mfence();
             if (static_cast<uint32_t>(target - *counter) == 0) {
                 break;
             }
-            ecc_watch.poll();
+            error_watch.poll();
         }
     }
 }

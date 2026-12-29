@@ -414,15 +414,23 @@ class ModelBackend(ABC):
     prefill_state_io: bool = False
 
     # ---- prompt-supplied input rows (image features; StackBackend under GLM53_STACK_MM=1): the embedding table carries
-    # `mm_extra_rows` rows after the vocabulary. Before a chunk with image positions the generator stages that chunk's
-    # rows there (stage_mm_rows) and gives those positions the ids first, first + 1, ...: the chunk's own embedding
-    # lookup reads them, so the prefill programs and traces are the text ones. 0 = none (image rows are refused).
+    # `mm_extra_rows` rows after the vocabulary. Before a chunk with image positions (or, with the MTP-cache fill armed,
+    # a chunk whose last fill row reads an image row: _mm_stage) -- or a packed replay with image segments (the
+    # segments' rows in segment order: _mm_pack_ids) -- the generator stages those rows there (stage_mm_rows) and gives
+    # those positions the ids first, first + 1, ...: the replay's own embedding lookup reads them, so the prefill
+    # programs and traces are the text ones. 0 = none (image rows are refused).
     mm_extra_rows: int = 0
+
+    def mtp_armed_ids(self, slot: int) -> Optional[torch.Tensor]:
+        """the ids the MTP-cache fill armed for `slot` reads (mutable: _mm_stage points its image positions at the
+        staged extra rows), or None: no fill armed for that slot (the default: a backend without an MTP drafter)"""
+        return None
 
     def stage_mm_rows(self, rows: torch.Tensor) -> int:
         """Write `rows` [m, hidden] (m <= mm_extra_rows; bf16 values) into the extra embedding rows, ordered behind
-        every chunk enqueued so far (the previous chunk has read the rows it was given), and return the id of the
-        first (the vocabulary size): the next chunk's position of row j takes the id first + j."""
+        every replay enqueued so far (the previous one has read the rows it was given), and return the id of the first
+        (the vocabulary size): in the next replay (a chunk, or a packed replay's segments in order) the position of
+        row j takes the id first + j."""
         raise NotImplementedError(f"{type(self).__name__} has no extra embedding rows (image input)")
 
     def decode_tee(self, kv_cache) -> bool:
@@ -2095,13 +2103,15 @@ class Glm53Generator(_ReadinessGenerator):
             self._count_slice("regrouped")
         return group
 
-    def _admit_batch(self, b: _CacheBinding, users: list) -> dict:
+    def _admit_batch(self, b: _CacheBinding, users: list, mm: Optional[dict] = None) -> dict:
         """Stage 16 batched admission: users = [(key, slot, ids, SlotState)] fresh requests with device sampling. Groups
         of exactly nb (the backend's captured batched-prefill trace, GLM53_PF_BATCH) whose prompts fit its bucket and
         whose page rows cover them are prefilled by ONE replay each; returns {key: first token} of the admitted users
-        (their SlotState installed, seq_len / decode token set). The rest stay for the per-user path."""
-        done = self._admit_packed(b, users)  # mixed lengths first (GLM53_PF_PACKED), the rest below
-        users = [u for u in users if u[0] not in done]
+        (their SlotState installed, seq_len / decode token set). The rest stay for the per-user path. `mm` = {key:
+        (positions, rows)}: the image users' feature rows -- they can join a packed replay (_admit_packed), never a
+        batched one."""
+        done = self._admit_packed(b, users, mm)  # mixed lengths first (GLM53_PF_PACKED), the rest below
+        users = [u for u in users if u[0] not in done and u[0] not in (mm or {})]
         cap, nb = getattr(self.backend, "prefill_batch_size", lambda: (0, 0))()
         if nb < 2 or self.host_sampling:
             return done
@@ -2133,14 +2143,54 @@ class Glm53Generator(_ReadinessGenerator):
                 done[key] = int(tok)
         return done
 
-    def _packed_step(self, b: _CacheBinding, segs: list) -> dict:
+    def _mm_packable(self, segs: list, mm: Optional[dict]) -> tuple:
+        """The image rows of packed segments. segs = [(key, slot, n, start)], mm = {key: (positions, rows)} (the
+        call's mm_rows). Returns ({key: its (positions, rows) inside [start, start + n)}, {keys that cannot pack}): a
+        segment packs its image rows when they fit the extra rows and no MTP-cache fill is armed for its slot (a packed
+        replay fills no MTP rows; the per-user path points such a fill at the staged rows: _mm_stage). A segment
+        without image rows inside its range packs as text."""
+        rows, out = {}, set()
+        cap = int(self.backend.mm_extra_rows)
+        for key, slot, n, start in segs:
+            if key not in (mm or {}):
+                continue
+            r = self._mm_rows(mm[key], start, n)
+            keep = None if r is None else r[0] < start + n  # (the row at start + n: the MTP fill's only)
+            if r is None or not bool(keep.any()):
+                continue
+            pos, rws = r[0][keep], r[1][keep]
+            if int(pos.numel()) > cap or self.backend.mtp_armed_ids(int(slot)) is not None:
+                out.add(key)
+                continue
+            rows[key] = (pos, rws)
+        return rows, out
+
+    def _mm_pack_ids(self, group: list, rows: dict) -> dict:
+        """ONE stage_mm_rows for the image rows of a packed replay's segments (group = [(key, ids, start)] in segment
+        order; rows from _mm_packable, their sum <= the extra rows), behind the previous replay. Returns {key: a copy of
+        its ids with its image positions remapped to its staged rows' ids} (mm_chunk_ids); text segments are absent."""
+        parts = [(key, ids, start, rows[key]) for key, ids, start in group if key in rows]
+        if not parts:
+            return {}
+        first = int(self.backend.stage_mm_rows(torch.cat([rws for *_, (_, rws) in parts])))
+        out, off = {}, 0
+        for key, ids, start, (pos, rws) in parts:
+            out[key] = mm_chunk_ids(torch.as_tensor(ids).clone().to(torch.int64), pos - start, first + off)
+            off += int(rws.shape[0])
+        self.counters["mm_packed_segments"] = self.counters.get("mm_packed_segments", 0) + len(parts)
+        self.counters["mm_rows"] = self.counters.get("mm_rows", 0) + off
+        return out
+
+    def _packed_step(self, b: _CacheBinding, segs: list, mm: Optional[dict] = None) -> dict:
         """ONE packed replay for a vLLM step's rows (backend prefill_packed_caps: continuation + no_head): segs =
         [(key, slot, ids, start, head, SamplingParams)] in row order -- fresh prompts (start 0), continuations (start =
         the slot's cached length, a multiple of continuation_align) and head-less intermediate chunks (no sample: the
         slot's RNG does not advance). Packs the longest prefix of rows whose segment-aligned lengths (the backend's
         prefill_packed_align: 32, 128 with the DSA indexer) fit the largest packed bucket T with K <= KMAX (K >= 2; the
         rest run below), then replays the smallest bucket that holds the group (prefill_packed_sizes, as _admit_packed);
-        a segment whose last row would be a chip slice's first row runs below too (_slice_safe_group);
+        a segment whose last row would be a chip slice's first row runs below too (_slice_safe_group). `mm` = {key:
+        (positions, rows)}: image segments join with their rows staged for the replay (_mm_packable, _mm_pack_ids); an
+        image segment that cannot pack, or whose rows would pass the extra rows, is skipped (it runs below);
         returns {key: first token, or -1 for a head-less row}."""
         sizes = getattr(self.backend, "prefill_packed_sizes", None)
         sizes = sizes() if sizes is not None else [getattr(self.backend, "prefill_packed_size", lambda: (0, 0))()]
@@ -2150,7 +2200,9 @@ class Glm53Generator(_ReadinessGenerator):
         t, kmax = sizes[-1]
         seg_al = getattr(self.backend, "prefill_packed_align", lambda: 32)()
         bs, al = self.backend.block_size, self.backend.prefill_align
-        group, rows = [], 0
+        mrows, nomm = self._mm_packable([(k_, s_, int(i_.numel()), st_) for k_, s_, i_, st_, *_ in segs], mm)
+        cap = int(self.backend.mm_extra_rows)
+        group, rows, m = [], 0, 0
         for key, slot, ids, start, head, sp in segs:
             n = int(ids.numel())
             st = b.slots[slot]
@@ -2159,13 +2211,18 @@ class Glm53Generator(_ReadinessGenerator):
                   and -(-round_up(start + n, al) // bs) <= b.coverage[slot]
                   and start + n <= min(b.max_seq_len, self.backend.supported_context))  # fmt: skip
             r = round_up(n, seg_al)
+            mu = int(mrows[key][0].numel()) if key in mrows else 0
+            if key in nomm or m + mu > cap:  # (this image row runs below; the rows after it can still pack)
+                continue
             if not ok or rows + r > t or len(group) == kmax:
                 break
             group.append((key, slot, ids, start, head, sp))
             rows += r
+            m += mu
         group = self._slice_safe_group(group, [int(g_[2].numel()) for g_ in group], seg_al, sizes)
         if len(group) < 2:
             return {}
+        staged = self._mm_pack_ids([(k_, i_, st_) for k_, _, i_, st_, _, _ in group], mrows)
         rows = sum(round_up(int(g_[2].numel()), seg_al) for g_ in group)
         t = min(t_ for t_, k_ in sizes if t_ >= rows and k_ >= len(group))
         for key, slot, ids, start, head, sp in group:
@@ -2174,7 +2231,8 @@ class Glm53Generator(_ReadinessGenerator):
                 self._new_request_rng(b, slot, sp)
             else:
                 b.slots[slot].active = True
-        firsts = self.backend.prefill_packed_tp([(ids, slot, int(ids.numel())) for _, slot, ids, *_ in group],
+        firsts = self.backend.prefill_packed_tp([(staged.get(key, ids), slot, int(ids.numel()))
+                                                 for key, slot, ids, *_ in group],
                                                 kv_cache=b.kv_cache, io=b.io, t=t,
                                                 sample=[sp if head else None for *_, head, sp in group],
                                                 starts=[start for _, _, _, start, _, _ in group],
@@ -2193,12 +2251,14 @@ class Glm53Generator(_ReadinessGenerator):
                 self.counters["prefill_unsampled_rows"] = self.counters.get("prefill_unsampled_rows", 0) + 1
         return done
 
-    def _admit_packed(self, b: _CacheBinding, users: list) -> dict:
+    def _admit_packed(self, b: _CacheBinding, users: list, mm: Optional[dict] = None) -> dict:
         """Stage 16 PACKED admission (mixed ISL, coordinator 2026-10-22 03:15Z): fresh device-sampled users of DIFFERENT
         prompt lengths packed back to back (32-row aligned) into ONE replay of the backend's (T, K) packed trace
         (GLM53_PF_PACKED), greedily in arrival order while the rounded lengths fit T and K <= KMAX (groups of >= 2; a
-        segment on a chip slice's first row leaves its group: _slice_safe_group);
-        returns {key: first token} of the admitted users (SlotState installed, seq_len / decode token set)."""
+        segment on a chip slice's first row leaves its group: _slice_safe_group). `mm` = {key: (positions, rows)}: image
+        users join, their rows staged for their group's replay (_mm_packable: within the extra rows, no MTP fill armed;
+        _mm_pack_ids); returns {key: first token} of the admitted users (SlotState installed, seq_len / decode token
+        set)."""
         sizes = getattr(self.backend, "prefill_packed_sizes", None)
         sizes = sizes() if sizes is not None else [getattr(self.backend, "prefill_packed_size", lambda: (0, 0))()]
         sizes = sorted((int(t_), int(k_)) for t_, k_ in sizes if int(k_) >= 2)
@@ -2206,18 +2266,22 @@ class Glm53Generator(_ReadinessGenerator):
             return {}
         t, kmax = sizes[-1]  # groups against the largest packed bucket; each replays the smallest bucket that holds it
         lim = min(t, self.backend.supported_context)
-        ok = [u for u in users if 1 <= int(u[2].numel()) <= lim
+        mrows, nomm = self._mm_packable([(k_, s_, int(i_.numel()), 0) for k_, s_, i_, _ in users], mm)
+        cap = int(self.backend.mm_extra_rows)
+        ok = [u for u in users if 1 <= int(u[2].numel()) <= lim and u[0] not in nomm
               and -(-round_up(int(u[2].numel()), self.backend.prefill_align) // self.backend.block_size)
               <= b.coverage[u[1]]]  # fmt: skip
         al = getattr(self.backend, "prefill_packed_align", lambda: 32)()  # 128 with the DSA indexer
-        groups, cur, rows = [], [], 0
+        groups, cur, rows, m = [], [], 0, 0
         for u in ok:
             r = round_up(int(u[2].numel()), al)
-            if cur and (rows + r > t or len(cur) == kmax):
+            mu = int(mrows[u[0]][0].numel()) if u[0] in mrows else 0
+            if cur and (rows + r > t or len(cur) == kmax or m + mu > cap):
                 groups.append(cur)
-                cur, rows = [], 0
+                cur, rows, m = [], 0, 0
             cur.append(u)
             rows += r
+            m += mu
         if cur:
             groups.append(cur)
         done = {}
@@ -2230,7 +2294,8 @@ class Glm53Generator(_ReadinessGenerator):
                 self._new_request_rng(b, slot, st.params)
             rows_g = sum(round_up(int(ids.numel()), al) for _, _, ids, _ in g)
             t_g = min(t_ for t_, k_ in sizes if t_ >= rows_g and k_ >= len(g))
-            firsts = self.backend.prefill_packed_tp([(ids, slot, int(ids.numel())) for _, slot, ids, _ in g],
+            staged = self._mm_pack_ids([(key, ids, 0) for key, _, ids, _ in g], mrows)
+            firsts = self.backend.prefill_packed_tp([(staged.get(key, ids), slot, int(ids.numel())) for key, slot, ids, _ in g],
                                                     kv_cache=b.kv_cache, io=b.io, t=t_g,
                                                     sample=[st.params for *_, st in g])  # fmt: skip
             self.counters["prefill_packed"] = self.counters.get("prefill_packed", 0) + 1
@@ -2266,8 +2331,9 @@ class Glm53Generator(_ReadinessGenerator):
         `cut_snap` (with `snap_at`): the entry that receives the state at the cut snap_at, written by the planned chunk
         that carries it (the in-pass prefix snapshot, GLM53_PF_KDA_SNAPSHOT).
         `mm`: (positions [m] absolute, rows [m, hidden]) -- the prompt's image feature rows; the rows inside
-        [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the
-        others are ignored. Such a prompt runs chunk by chunk (no layer-major group)."""
+        [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the row
+        at start_pos + n is kept for the MTP fill's last row only (_mm_rows), the others are ignored. Such a prompt runs
+        chunk by chunk (no layer-major group)."""
         n = int(ids.numel())
         if cut_snap is not None and not (snap_at is not None and start_pos < int(snap_at) <= start_pos + n):
             raise ValueError(f"cut_snap: the cut {snap_at} outside the prefill ({start_pos}, {start_pos + n}]")
@@ -2323,7 +2389,7 @@ class Glm53Generator(_ReadinessGenerator):
             chunk = torch.zeros(pl.physical, dtype=torch.int64)
             chunk[: pl.n_valid] = ids[pl.offset : pl.offset + pl.n_valid]
             if mm is not None:  # this chunk's image rows -> the extra embedding rows, their positions -> those ids
-                self._mm_stage(chunk, pl.start, pl.n_valid, mm)
+                self._mm_stage(chunk, pl.start, pl.n_valid, mm, slot=slot)
             rows = "all" if all_logits else ("last" if last else "none")
             sio = {}
             if in_trace:
@@ -2423,8 +2489,10 @@ class Glm53Generator(_ReadinessGenerator):
         return result[..., : self.backend.vocab_size].reshape(1, -1)
 
     def _mm_rows(self, mm: Optional[tuple], start: int, n: int) -> Optional[tuple]:
-        """A prompt's image rows (positions [m], rows [m, hidden]) checked and cut to [start, start + n): None when
-        none falls inside (the call is plain text)"""
+        """A prompt's image rows (positions [m], rows [m, hidden]) checked and cut to [start, start + n]: None when
+        none falls inside (the call is plain text). The row at start + n (the next call's first position) is kept for
+        the MTP-cache fill's last row only (_mm_stage stages it when a fill is armed; the chunk's lookup never reads
+        it)."""
         if mm is None:
             return None
         pos, rows = mm
@@ -2434,7 +2502,7 @@ class Glm53Generator(_ReadinessGenerator):
             raise ValueError(f"image rows {tuple(rows.shape)} for {int(pos.numel())} positions: one [hidden] row each")
         if pos.numel() > 1 and not bool((pos[1:] > pos[:-1]).all()):
             raise ValueError("image row positions must ascend (distinct, in prompt order)")
-        keep = (pos >= int(start)) & (pos < int(start) + int(n))
+        keep = (pos >= int(start)) & (pos <= int(start) + int(n))
         if not bool(keep.any()):
             return None
         if int(getattr(self.backend, "mm_extra_rows", 0) or 0) <= 0:
@@ -2442,20 +2510,37 @@ class Glm53Generator(_ReadinessGenerator):
                              "(StackBackend: GLM53_STACK_MM=1)")  # fmt: skip
         return pos[keep], rows[keep]
 
-    def _mm_stage(self, chunk: torch.Tensor, start: int, n_valid: int, mm: tuple) -> None:
+    def _mm_stage(self, chunk: torch.Tensor, start: int, n_valid: int, mm: tuple, slot: Optional[int] = None) -> None:
         """The planned chunk [start, start + n_valid): its image rows into the backend's extra embedding rows, their
-        chunk positions remapped in place to those rows' ids (mm_chunk_ids)"""
+        chunk positions remapped in place to those rows' ids (mm_chunk_ids).
+        The MTP-cache fill armed for `slot` (the backend's mtp_armed_ids: the speculating request's ids; MTP position p
+        embeds the token at p + 1) reads the same table in the chunk's replay: its image positions take the same
+        staged ids, so the MTP rows embed the feature rows, not the placeholder. The chunk's last fill row takes the
+        token at start + n_valid (the next planned chunk's first, or the next call's: _mm_rows keeps that row): when
+        that is an image row, its row is staged behind the chunk's (one more extra row) and the fill's id points at
+        it. With the extra rows full, that one row keeps the placeholder's embedding (draft quality only)."""
         pos, rows = mm
         sel = torch.nonzero((pos >= start) & (pos < start + n_valid)).reshape(-1)
-        if sel.numel() == 0:
-            return
+        fill = self.backend.mtp_armed_ids(int(slot)) if slot is not None else None
+        nxt = torch.nonzero(pos == start + n_valid).reshape(-1) if fill is not None else sel[:0]
         cap = int(self.backend.mm_extra_rows)
         if int(sel.numel()) > cap:
             raise ValueError(f"a chunk of {n_valid} tokens holds {int(sel.numel())} image rows > the {cap} extra rows")
-        first = int(self.backend.stage_mm_rows(rows[sel]))
-        mm_chunk_ids(chunk, pos[sel] - start, first)
-        self.counters["mm_chunks"] = self.counters.get("mm_chunks", 0) + 1
-        self.counters["mm_rows"] = self.counters.get("mm_rows", 0) + int(sel.numel())
+        if int(sel.numel()) + int(nxt.numel()) > cap:  # (no room: that one MTP row keeps the placeholder's embedding)
+            nxt = nxt[:0]
+        staged = torch.cat([sel, nxt])
+        if staged.numel() == 0:
+            return
+        first = int(self.backend.stage_mm_rows(rows[staged]))
+        if sel.numel():
+            mm_chunk_ids(chunk, pos[sel] - start, first)
+            self.counters["mm_chunks"] = self.counters.get("mm_chunks", 0) + 1
+            self.counters["mm_rows"] = self.counters.get("mm_rows", 0) + int(sel.numel())
+        if fill is not None:
+            q = pos[staged]
+            inside = q < int(fill.numel())
+            fill[q[inside]] = first + torch.arange(int(staged.numel()), dtype=fill.dtype)[inside]
+            self.counters["mm_mtp_rows"] = self.counters.get("mm_mtp_rows", 0) + int(inside.sum())
 
     def prefill_forward(
         self,
@@ -2504,8 +2589,10 @@ class Glm53Generator(_ReadinessGenerator):
         `head_rows[i]` False (chunk pipelining, doc/ttnn/09-vllm/chunk_pipelining.md): the same head-less row as
         `sample_rows[i]` False, also without `sampling_params` (its result row is then zero logits).
         `mm_rows[i]` = (positions [m] absolute, rows [m, hidden] bf16): row i's image feature rows (its rows inside
-        [start_pos[i], start_pos[i] + prompt_lens[i]) are used, see _prefill_user); such a row runs the per-user path
-        (never a packed / batched replay: those embed every segment from the one chunk's ids)."""
+        [start_pos[i], start_pos[i] + prompt_lens[i]) are used, and the row at the end for the MTP fill's last row only:
+        see _prefill_user). Such a row joins a packed replay when its rows fit the extra rows and no MTP fill is armed
+        for its slot (the replay's segments' rows staged together, each segment's image positions remapped:
+        _mm_packable / _mm_pack_ids), else it runs the per-user path; never a batched replay."""
         b = self._binding(kv_cache)
         # Stage 17: while slot 0 speculates every slot's state row is one of its candidate rows -- a prefill (and its
         # prefix_attach / snapshot_after / prefix_states pool copies) runs after spec_leave only
@@ -2621,13 +2708,13 @@ class Glm53Generator(_ReadinessGenerator):
             done = self._packed_step(b, [(i, slots[i], tokens[i, : lens[i]], starts[i], not skip[i],
                                           sampling_params[i] or GREEDY) for i in range(batch)
                                          if i not in prefix_states and i not in prefix_attach
-                                         and i not in snapshot_after and i not in snaps and i not in mm])  # fmt: skip
+                                         and i not in snapshot_after and i not in snaps], mm)  # fmt: skip
         if sampling_params is not None and not return_all_logits:
             done.update(self._admit_batch(b, [(i, slots[i], tokens[i, : lens[i]],
                                           SlotState(active=True, params=sampling_params[i] or GREEDY))
                                          for i in range(batch)
                                          if starts[i] == 0 and not skip[i] and i not in done
-                                         and i not in snapshot_after and i not in snaps and i not in mm]))  # fmt: skip
+                                         and i not in snapshot_after and i not in snaps], mm))  # fmt: skip
         outs = []
         for i in range(batch):
             if i in done:
@@ -3702,8 +3789,8 @@ class Glm53Generator(_ReadinessGenerator):
         `next_input(user, step, predicted) -> token` teacher-forces inputs (called once per prediction). `page_table`
         [max_batch, blocks] gives the listed slots these block rows (rewritten in place under the live trace);
         without it each slot gets its own identity blocks back. `mm[i]` = (positions [m], rows [m, hidden] bf16):
-        prompt i's image feature rows (positions inside the prompt; _prefill_user); such a prompt is prefilled on the
-        per-user path, never in a batched / packed admission.
+        prompt i's image feature rows (positions inside the prompt; _prefill_user); such a prompt can join a packed
+        admission (_admit_packed), never a batched one, else it is prefilled on the per-user path.
         `spec_k` (Stage 17 M0, opt-in; None / 0 = plain): ONE greedy text prompt in slot 0 decodes through the backend's
         speculative step with K = spec_k drafts (= the backend's GLM53_SPEC_K) -- the prefill also fills the MTP layer's
         cache (backend arm_mtp_prefill), then spec_enter, spec_step until max_new_tokens / a stop token (a step commits
@@ -3770,10 +3857,10 @@ class Glm53Generator(_ReadinessGenerator):
             mk = lambda i: SlotState(active=True, params=params[i], max_new_tokens=mnt[i],  # noqa: E731
                                      stop_ids=stops if stop_on_eos else frozenset())  # fmt: skip
             # (GLM53_SPEC_MULTI: every user on the per-user path, its prefill armed for its group's MTP cache -- a
-            # batched / packed admission fills no MTP rows)
+            # batched / packed admission fills no MTP rows; an image prompt can join a packed one, not a batched one)
             admitted = {} if multi else self._admit_batch(b, [(i, s, torch.as_tensor(list(p), dtype=torch.int64), mk(i))
-                                                              for i, (p, s) in enumerate(zip(prompts, slots))
-                                                              if mm[i] is None])  # fmt: skip
+                                                              for i, (p, s) in enumerate(zip(prompts, slots))],
+                                                          {i: m for i, m in enumerate(mm) if m is not None})  # fmt: skip
             for i, (p, s) in enumerate(zip(prompts, slots)):
                 if i in admitted:
                     self._emit(b, s, outputs[i], admitted[i], next_input, user_of, feed)
@@ -3910,8 +3997,9 @@ class Glm53Generator(_ReadinessGenerator):
                     mm=None) -> None:  # fmt: skip
         """generate_batch(spec_k=K)'s preconditions (the backend's speculative step serves ONE greedy user in slot 0)"""
         why = []
-        if mm is not None and any(m is not None for m in mm):  # (the MTP-cache fill embeds token ids, not image rows)
-            why.append("a text prompt (no image rows: the MTP-cache prefill embeds the placeholder ids)")
+        if mm is not None and any(m is not None for m in mm):  # (generate_batch(spec_k) is validated on text prompts;
+            # the served adapter's image requests speculate: _mm_stage points their MTP fill at the staged rows)
+            why.append("a text prompt (image prompts are not validated with spec_k on generate_batch)")
         if self.spec_k_max() != K:
             why.append(
                 f"the backend's speculative step with K = {K} (GLM53_SPEC_K; the backend has {self.spec_k_max()})"
