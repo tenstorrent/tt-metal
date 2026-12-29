@@ -105,6 +105,7 @@ public:
     AllocationStatus allocation_status_ = AllocationStatus::ALLOCATION_REQUESTED;
     bool hooked_allocation_ = false;
     DeviceAddr address_ = 0;
+    bool address_fits_in_32_bits_ = false;
 
     DeviceAddr page_size_;
     std::optional<ShardSpecBuffer> shard_spec_;

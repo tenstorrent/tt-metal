@@ -88,19 +88,19 @@ inline bool ReadFromL1(
 }
 
 inline bool WriteToDRAMChannel(
-    distributed::MeshDevice& unit_mesh, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer) {
+    distributed::MeshDevice& unit_mesh, int dram_channel, DeviceAddr address, std::vector<uint32_t>& host_buffer) {
     return WriteToDeviceDRAMChannel(physical_device_from_unit_mesh(unit_mesh), dram_channel, address, host_buffer);
 }
 
 inline bool WriteToDRAMChannel(
-    distributed::MeshDevice& unit_mesh, int dram_channel, uint32_t address, std::span<const uint8_t> host_buffer) {
+    distributed::MeshDevice& unit_mesh, int dram_channel, DeviceAddr address, std::span<const uint8_t> host_buffer) {
     return WriteToDeviceDRAMChannel(physical_device_from_unit_mesh(unit_mesh), dram_channel, address, host_buffer);
 }
 
 inline bool ReadFromDRAMChannel(
     distributed::MeshDevice& unit_mesh,
     int dram_channel,
-    uint32_t address,
+    DeviceAddr address,
     uint32_t size,
     std::vector<uint32_t>& host_buffer) {
     return ReadFromDeviceDRAMChannel(
@@ -108,7 +108,7 @@ inline bool ReadFromDRAMChannel(
 }
 
 inline bool ReadFromDRAMChannel(
-    distributed::MeshDevice& unit_mesh, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer) {
+    distributed::MeshDevice& unit_mesh, int dram_channel, DeviceAddr address, std::span<uint8_t> host_buffer) {
     return ReadFromDeviceDRAMChannel(physical_device_from_unit_mesh(unit_mesh), dram_channel, address, host_buffer);
 }
 

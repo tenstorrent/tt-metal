@@ -90,7 +90,8 @@ void WriteToDeviceSharded(
                     pinned_src);
                 written_l1_cores.insert(core_coordinates);
             } else {
-                auto bank_local_address = buffer.address() + (write_device_page * buffer.aligned_page_size()) + offset;
+                const DeviceAddr bank_local_address =
+                    buffer.address<DeviceAddr>() + (write_device_page * buffer.aligned_page_size()) + offset;
                 WriteToDeviceDRAMChannel(*device, bank_id, bank_local_address, page, pinned_src);
             }
         };
@@ -129,7 +130,7 @@ DeviceAddr CalculateAddressDeviceInterleavedContiguous(const Buffer& buffer, uin
     if (buffer.is_dram()) {
         uint32_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
         uint32_t pages_offset_within_bank = page_index / num_banks;
-        addr = buffer.address() + pages_offset_within_bank * buffer.aligned_page_size();
+        addr = buffer.address<DeviceAddr>() + pages_offset_within_bank * buffer.aligned_page_size();
     } else {
         TT_ASSERT(buffer.is_l1());
         addr = buffer.page_address(bank_index, page_index);
@@ -302,7 +303,8 @@ void read_pages_to_host_helper(
         }
     } else {
         std::vector<uint8_t> page(aligned_page_size);
-        auto bank_local_address = dev_buffer.address() + (core_page_id * dev_buffer.aligned_page_size());
+        const DeviceAddr bank_local_address =
+            dev_buffer.address<DeviceAddr>() + (core_page_id * dev_buffer.aligned_page_size());
         ReadFromDeviceDRAMChannel(*device, bank_id, bank_local_address, std::span<uint8_t>(page));
         std::memcpy(host_buffer + host_buffer_start, page.data(), page_size);
     }
@@ -435,7 +437,7 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
 bool WriteToDeviceDRAMChannel(
     IDevice& device,
     int dram_channel,
-    uint32_t address,
+    DeviceAddr address,
     std::span<const uint8_t> host_buffer,
     tt::umd::SysmemBuffer* pinned_src) {
     TT_FATAL(host_buffer.size() <= kMax32, "DRAM transfer size {} exceeds {} bytes", host_buffer.size(), kMax32);
@@ -455,7 +457,8 @@ bool WriteToDeviceDRAMChannel(
     return true;
 }
 
-bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer) {
+bool WriteToDeviceDRAMChannel(
+    IDevice& device, int dram_channel, DeviceAddr address, std::vector<uint32_t>& host_buffer) {
     TT_FATAL(host_buffer.size() <= kMax32 / sizeof(uint32_t), "DRAM transfer exceeds {} bytes", kMax32);
     return WriteToDeviceDRAMChannel(
         device,
@@ -464,7 +467,7 @@ bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t addres
         std::span(reinterpret_cast<const uint8_t*>(host_buffer.data()), host_buffer.size() * sizeof(uint32_t)));
 }
 
-bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer) {
+bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, DeviceAddr address, std::span<uint8_t> host_buffer) {
     TT_FATAL(host_buffer.size() <= kMax32, "DRAM transfer size {} exceeds {} bytes", host_buffer.size(), kMax32);
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
     metal_ctx.get_cluster().dram_barrier(device.id());
@@ -473,7 +476,7 @@ bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t addre
 }
 
 bool ReadFromDeviceDRAMChannel(
-    IDevice& device, int dram_channel, uint32_t address, uint32_t size, std::vector<uint32_t>& host_buffer) {
+    IDevice& device, int dram_channel, DeviceAddr address, uint32_t size, std::vector<uint32_t>& host_buffer) {
     host_buffer.resize((size + sizeof(uint32_t) - 1) / sizeof(uint32_t));
     return ReadFromDeviceDRAMChannel(
         device, dram_channel, address, std::span(reinterpret_cast<uint8_t*>(host_buffer.data()), size));

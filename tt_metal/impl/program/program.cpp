@@ -1075,7 +1075,7 @@ detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTenso
     const auto& mesh_buffer = tensor.mesh_buffer();
     return BoundTensorFootprint{
         .buffer_type = mesh_buffer.device_local_config().buffer_type,
-        .address = mesh_buffer.address(),
+        .address = mesh_buffer.address<DeviceAddr>(),
         .size_per_bank = mesh_buffer.get_reference_buffer()->aligned_size_per_bank(),
         .buffer_id = mesh_buffer.unique_id()};
 }

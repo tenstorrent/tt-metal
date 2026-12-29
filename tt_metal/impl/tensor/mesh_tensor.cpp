@@ -42,7 +42,14 @@ const TensorSpec& MeshTensor::tensor_spec() const { return impl().spec(); }
 
 bool MeshTensor::is_valueless_after_move() const { return impl_ == nullptr; }
 
-DeviceAddr MeshTensor::address() const { return mesh_buffer().address(); }
+template <typename T>
+    requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+T MeshTensor::address() const {
+    return mesh_buffer().address<T>();
+}
+
+template uint32_t MeshTensor::address<uint32_t>() const;
+template DeviceAddr MeshTensor::address<DeviceAddr>() const;
 
 DataType MeshTensor::dtype() const { return tensor_spec().data_type(); }
 

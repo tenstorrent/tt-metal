@@ -135,7 +135,8 @@ bool match_tensor_bind(
         const tt::tt_metal::MeshTensor& program_tensor = *bound->second;
         // A copy, slice, or layout conversion the op made before its device operation is a different allocation.
         TT_FATAL(
-            program_tensor.mesh_buffer().address() == bind_tensor.mesh_buffer().address() &&
+            program_tensor.mesh_buffer().address<tt::tt_metal::DeviceAddr>() ==
+                    bind_tensor.mesh_buffer().address<tt::tt_metal::DeviceAddr>() &&
                 program_tensor.mesh_buffer().device() == bind_tensor.mesh_buffer().device(),
             "CmdListParam '{}' passed as '{}' is not the tensor the device operation reads: TensorParameter '{}' of "
             "{} is bound to a different allocation, so the op copied or converted it first",

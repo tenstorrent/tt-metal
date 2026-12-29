@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -40,8 +41,8 @@ DeviceInfo get_device_info(tt::tt_metal::distributed::MeshDevice* device);
 
 struct BufferInfo {
     uint32_t device_id;
-    uint32_t address;
-    uint32_t max_size_per_bank;
+    tt::tt_metal::DeviceAddr address;
+    tt::tt_metal::DeviceAddr max_size_per_bank;
     tt::tt_metal::BufferType buffer_type;
     tt::tt_metal::TensorMemoryLayout buffer_layout;
 };
@@ -50,12 +51,12 @@ std::vector<BufferInfo> get_buffers(const std::vector<tt::tt_metal::distributed:
 
 struct BufferPageInfo {
     uint32_t device_id;
-    uint32_t address;
+    tt::tt_metal::DeviceAddr address;
     uint32_t core_y;
     uint32_t core_x;
     uint32_t bank_id;
     uint32_t page_index;
-    uint32_t page_address;
+    tt::tt_metal::DeviceAddr page_address;
     uint32_t page_size;
     tt::tt_metal::BufferType buffer_type;
 };

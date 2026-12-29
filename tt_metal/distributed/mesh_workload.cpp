@@ -851,7 +851,7 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
                     global_kernel_bin_buf_config,
                     device_local_kernel_bin_buf_config,
                     mesh_device,
-                    kernel_bin_buf_->address());
+                    kernel_bin_buf_->address<DeviceAddr>());
 
                 mesh_cq.enqueue_write_shard_to_sub_grid(
                     *kernel_bin_buf_view,
@@ -861,7 +861,7 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
 
                 std::shared_ptr<Buffer> buffer_view = BufferImpl::create(
                     view_device,
-                    kernel_bin_buf_->address(),
+                    kernel_bin_buf_->address<DeviceAddr>(),
                     kernel_bin_size,
                     HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
                     BufferType::DRAM,

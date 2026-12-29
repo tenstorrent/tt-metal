@@ -78,7 +78,9 @@ distributed::MeshBuffer create_sram_buffer_view(
         }
         result.buffers_.at(coord) = distributed::MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(local));
     }
-    result.address_ = per_core ? result.get_reference_buffer()->address() : lockstep_address;
+    const Buffer* reference_buffer = result.get_reference_buffer();
+    result.address_ = per_core ? reference_buffer->address() : lockstep_address;
+    result.address_fits_in_32_bits_ = reference_buffer->impl().address_fits_in_32_bits_;
     Inspector::mesh_buffer_allocated(&result);
     return result;
 }
@@ -129,7 +131,8 @@ std::shared_ptr<distributed::MeshBuffer> create_on_single_device(
         device_local_config.sub_device_id,
         *mesh_buffer->unique_id_);
 
-    mesh_buffer->address_ = buffer->address();
+    mesh_buffer->address_ = buffer->address<DeviceAddr>();
+    mesh_buffer->address_fits_in_32_bits_ = buffer->impl().address_fits_in_32_bits_;
     mesh_buffer->buffers_.at(coord) = distributed::MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
     return mesh_buffer;
 }

@@ -4,6 +4,7 @@
 
 #include "ttnn/tensor/tensor_utils.hpp"
 
+#include <limits>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
 #include <tt_stl/overloaded.hpp>
@@ -73,8 +74,15 @@ uint32_t get_cb_address(const CBDescriptor& desc) {
     if (buffer == nullptr) {
         return desc.address_offset;
     }
-    return tt::tt_metal::experimental::per_core_allocation::get_shard_base_address(*buffer, desc.core_ranges) +
-           desc.address_offset;
+    constexpr tt::tt_metal::DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+    const tt::tt_metal::DeviceAddr base_address =
+        tt::tt_metal::experimental::per_core_allocation::get_shard_base_address(*buffer, desc.core_ranges);
+    TT_FATAL(
+        base_address <= kMax32 - desc.address_offset,
+        "CB base address {:#x} and offset {} exceed UINT32_MAX",
+        base_address,
+        desc.address_offset);
+    return static_cast<uint32_t>(base_address + desc.address_offset);
 }
 
 std::vector<CoreCoord> get_optimal_worker_cores_for_sharded_tensor(const Tensor& tensor, NOC noc) {

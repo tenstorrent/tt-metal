@@ -51,6 +51,7 @@ set(UNIT_TESTS_API_SOURCES
     test_elf_host_shared_object.cpp
     test_graph_tracking.cpp
     test_cb_statistics.cpp
+    test_buffer_address_64bit.cpp
     test_buffer_region.cpp
     test_compile_time_args.cpp
     test_compile_defines.cpp

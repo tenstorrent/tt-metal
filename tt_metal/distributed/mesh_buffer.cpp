@@ -193,7 +193,7 @@ std::shared_ptr<Buffer> create_device_buffer_at_lockstep_address(const MeshBuffe
     const auto& config = mesh_buffer.device_local_config();
     return BufferImpl::create(
         device,
-        mesh_buffer.address(),
+        mesh_buffer.address<DeviceAddr>(),
         mesh_buffer.device_local_size(),
         config.page_size,
         config.buffer_type,
@@ -268,6 +268,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
     if (mesh_device->get_device_ids().empty()) {
         auto mesh_buffer = std::shared_ptr<MeshBuffer>(
             new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
+        mesh_buffer->address_fits_in_32_bits_ = true;
         mesh_buffer->initialize_device_buffers();
         Inspector::mesh_buffer_allocated(mesh_buffer.get());
         return mesh_buffer;
@@ -299,6 +300,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
                 *mesh_buffer->unique_id_);
             device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
         }
+        mesh_buffer->address_fits_in_32_bits_ = mesh_buffer->get_reference_buffer()->impl().address_fits_in_32_bits_;
     } else if (!address.has_value()) {
         // In HYBRID mode, set device-level allocators on the mesh allocator so it
         // can query their per-bank ranges and avoid regions occupied on any device.
@@ -349,6 +351,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer = std::shared_ptr<MeshBuffer>(
             new MeshBuffer(mesh_buffer_config, device_local_config, address.value(), device_local_size, mesh_device));
         mesh_buffer->initialize_device_buffers();
+        mesh_buffer->address_fits_in_32_bits_ = mesh_buffer->get_reference_buffer()->impl().address_fits_in_32_bits_;
     }
 
     Inspector::mesh_buffer_allocated(mesh_buffer.get());
@@ -402,6 +405,24 @@ bool MeshBuffer::is_allocated() const {
     return true;
 }
 
+MeshBuffer::MeshBuffer(
+    const MeshBufferConfig& config,
+    const DeviceLocalBufferConfig& device_local_config,
+    DeviceAddr device_local_size,
+    MeshDevice* mesh_device,
+    std::shared_ptr<Buffer> backing_buffer) :
+    config_(config),
+    device_local_config_(device_local_config),
+    mesh_device_(mesh_device->shared_from_this()),
+    devices_lifetime_(devices_lifetime_of(*mesh_device)),
+    address_(backing_buffer->address<DeviceAddr>()),
+    address_fits_in_32_bits_(backing_buffer->impl().address_fits_in_32_bits_),
+    device_local_size_(device_local_size),
+    buffers_(MeshShape(mesh_device->shape())),
+    unique_id_(backing_buffer->unique_id()),
+    state_(OwnedBufferState{std::move(backing_buffer)}),
+    built_device_buffers_(std::make_unique<std::atomic<Buffer*>[]>(buffers_.shape().mesh_size())) {}
+
 MeshBuffer::~MeshBuffer() { deallocate(); }
 
 MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
@@ -410,6 +431,7 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     mesh_device_(std::move(other.mesh_device_)),
     devices_lifetime_(std::move(other.devices_lifetime_)),
     address_(other.address_),
+    address_fits_in_32_bits_(other.address_fits_in_32_bits_),
     device_local_size_(other.device_local_size_),
     buffers_(std::move(other.buffers_)),
     unique_id_(std::exchange(other.unique_id_, std::nullopt)),
@@ -419,6 +441,7 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     Inspector::mesh_buffer_moved(&other, this);
     other.state_ = DeallocatedState{};
     other.address_ = 0;
+    other.address_fits_in_32_bits_ = true;
     other.device_local_size_ = 0;
 }
 
@@ -430,6 +453,7 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         mesh_device_ = std::move(other.mesh_device_);
         devices_lifetime_ = std::move(other.devices_lifetime_);
         address_ = other.address_;
+        address_fits_in_32_bits_ = other.address_fits_in_32_bits_;
         device_local_size_ = other.device_local_size_;
         buffers_ = std::move(other.buffers_);
         unique_id_ = std::exchange(other.unique_id_, std::nullopt);
@@ -440,6 +464,7 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         Inspector::mesh_buffer_moved(&other, this);
         other.state_ = DeallocatedState{};
         other.address_ = 0;
+        other.address_fits_in_32_bits_ = true;
         other.device_local_size_ = 0;
     }
     return *this;
@@ -610,6 +635,22 @@ uint32_t MeshBuffer::alignment() const {
 uint32_t MeshBuffer::num_pages() const {
     return device_local_config_.page_size == 0 ? 0 : device_local_size_ / device_local_config_.page_size;
 }
+
+template <typename T>
+    requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+T MeshBuffer::address() const {
+    if constexpr (std::same_as<T, uint32_t>) {
+        TT_FATAL(
+            address_fits_in_32_bits_,
+            "Buffer at {:#x} reaches past 4 GB in its bank; use address<DeviceAddr>()",
+            address_);
+    }
+    return static_cast<T>(address_);
+}
+
+template uint32_t MeshBuffer::address<uint32_t>() const;
+template DeviceAddr MeshBuffer::address<DeviceAddr>() const;
+
 DeviceAddr MeshBuffer::aligned_page_size() const { return tt::align(device_local_config_.page_size, alignment()); }
 uint32_t MeshBuffer::num_dev_pages() const {
     const auto& sharding_args = device_local_config_.sharding_args;

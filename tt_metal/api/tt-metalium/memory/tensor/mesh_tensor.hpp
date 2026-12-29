@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <concepts>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -152,7 +153,10 @@ public:
     const std::optional<ShardSpec>& shard_spec() const;
     const std::optional<NdShardSpec>& nd_shard_spec() const;
 
-    DeviceAddr address() const;
+    // Plain address() fails if the buffer reaches past 4 GB in its bank. Use address<DeviceAddr>() for the full value.
+    template <typename T = uint32_t>
+        requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+    T address() const;
 
     // Utils:
 
@@ -186,5 +190,8 @@ private:
     // Otherwise, please add manual TT_FATAL checks for nullptr.
     std::unique_ptr<MeshTensorImpl> impl_;
 };
+
+extern template uint32_t MeshTensor::address<uint32_t>() const;
+extern template DeviceAddr MeshTensor::address<DeviceAddr>() const;
 
 }  // namespace tt::tt_metal

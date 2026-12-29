@@ -140,7 +140,7 @@ ttnn::Tensor narrow(
             narrowed_global_config,
             device_local_config,
             storage.get_mesh_buffer().device(),
-            storage.get_mesh_buffer().address() + offset_bytes);
+            storage.get_mesh_buffer().address<tt::tt_metal::DeviceAddr>() + offset_bytes);
 
         tt::tt_metal::TensorSpec subtensor_spec = tt::tt_metal::TensorSpec(
             output_tensor_shape,

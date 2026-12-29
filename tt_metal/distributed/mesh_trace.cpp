@@ -101,7 +101,7 @@ void MeshTrace::populate_mesh_buffer(
     trace_buffer->dram_high_water_mark = std::max(dram_allocation_high_water_mark, dram_deletion_high_water_mark);
     const DeviceAddr effective_high_water_mark = std::max({trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark});
     if (trace_region_size == 0 && effective_high_water_mark > 0) {
-        DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
+        DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address<DeviceAddr>();
         if (trace_buffer_address < effective_high_water_mark) {
             // Determine which high water mark caused the overlap for a more specific error message
             bool allocation_overlap =

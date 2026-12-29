@@ -1837,10 +1837,10 @@ public:
                             page_offset = kg_transfer_info.page_offsets[kernel_idx] % num_banks;
                             uint32_t num_full_pages_written_per_bank =
                                 kg_transfer_info.page_offsets[kernel_idx] / num_banks;
-                            base_address = kernels_buffer->address() +
+                            base_address = kernels_buffer->address<DeviceAddr>() +
                                            num_full_pages_written_per_bank * kernels_buffer->page_size();
                         } else {
-                            base_address = kernels_buffer->address();
+                            base_address = kernels_buffer->address<DeviceAddr>();
                             page_offset = kg_transfer_info.page_offsets[kernel_idx];
                         }
 
@@ -1892,7 +1892,7 @@ public:
                             cores);
                     }
 
-                    const DeviceAddr base_address = kernels_buffer->address();
+                    const DeviceAddr base_address = kernels_buffer->address<DeviceAddr>();
                     uint32_t page_offset = kg_transfer_info.page_offsets[kernel_idx];
 
                     // TODO: pack all these writes into 1 linear write
@@ -2604,7 +2604,8 @@ void assemble_device_commands(
         program_command_sequence.program_binary_command_sequence.size_bytes() ==
         program_command_sequence.program_binary_command_sequence.write_offset_bytes());
     if (use_prefetcher_cache) {
-        program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(*mesh_device)->address();
+        program_command_sequence.kernel_bins_base_addr =
+            program.get_kernels_buffer(*mesh_device)->address<DeviceAddr>();
     }
 
     // Assemble wait barrier command sequence

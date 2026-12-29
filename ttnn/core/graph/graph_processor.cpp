@@ -282,11 +282,11 @@ void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
     node_id counter = graph.size();
     int stacking_level = static_cast<int>(current_op_id.size()) - 1;
 
-    uint32_t max_size_per_bank = buffer->aligned_size_per_bank();
+    const tt::tt_metal::DeviceAddr max_size_per_bank = buffer->aligned_size_per_bank();
 
     std::unordered_map<std::string, std::string> params = {
         {kSize, std::to_string(buffer->size())},
-        {kAddress, std::to_string(buffer->address())},
+        {kAddress, std::to_string(buffer->address<tt::tt_metal::DeviceAddr>())},
         {kType, buffer->is_dram() ? "DRAM" : "L1"},
         {kBufferType, std::to_string(static_cast<int>(buffer->buffer_type()))},
         {kLayout, tensorMemoryLayoutToString(buffer->buffer_layout())},
@@ -308,7 +308,7 @@ void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
     // The same address may be re-allocated with a different page configuration
     // (e.g. fold at ps=448 then max_pool2d at ps=128).  Each allocation is
     // recorded with its graph counter so the importer can pick the right version.
-    uint64_t addr = buffer->address();
+    uint64_t addr = buffer->address<tt::tt_metal::DeviceAddr>();
     if (capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
         auto all_pages = ttnn::reports::get_buffer_pages(captured_mesh_devices);
         std::vector<ttnn::reports::BufferPageInfo> pages_for_addr;
@@ -334,7 +334,7 @@ void GraphProcessor::track_deallocate(tt::tt_metal::Buffer* buffer) {
     int stacking_level = static_cast<int>(current_op_id.size()) - 1;
     std::unordered_map<std::string, std::string> params = {
         {kSize, std::to_string(buffer->size())},
-        {kAddress, std::to_string(buffer->address())},
+        {kAddress, std::to_string(buffer->address<tt::tt_metal::DeviceAddr>())},
         {kType, buffer->is_dram() ? "DRAM" : "L1"},
         {kBufferType, std::to_string(static_cast<int>(buffer->buffer_type()))},
         {kLayout, tensorMemoryLayoutToString(buffer->buffer_layout())},
@@ -1003,7 +1003,7 @@ node_id GraphProcessor::add_tensor(const Tensor& t) {
                 device_tensors_json.push_back(
                     {{"device_id", device_buffer->device()->id()},
                      {kMeshDeviceId, lockstep ? buffer->device()->id() : device_buffer->device()->id()},
-                     {"address", device_buffer->address()}});
+                     {"address", device_buffer->address<tt::tt_metal::DeviceAddr>()}});
             }
         }
     }
@@ -1036,7 +1036,7 @@ node_id GraphProcessor::add_tensor(const Tensor& t) {
     // Add buffer-related info (primary device for single-device tensors)
     if (lockstep) {
         params[kDeviceId] = std::to_string(buffer->device()->id());
-        params[kAddress] = std::to_string(buffer->address());
+        params[kAddress] = std::to_string(buffer->address<tt::tt_metal::DeviceAddr>());
     }
 
     if (!device_tensors_json.empty()) {

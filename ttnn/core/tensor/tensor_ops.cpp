@@ -91,7 +91,7 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_view_buffer(
         config.sharding_args = spec.compute_buffer_sharding_args();
     }
     return tt::tt_metal::distributed::MeshBuffer::create_view(
-        source_buffer, config, source_buffer.device(), source_buffer.address());
+        source_buffer, config, source_buffer.device(), source_buffer.address<tt::tt_metal::DeviceAddr>());
 }
 
 }  // namespace

@@ -114,7 +114,7 @@ public:
         bool remote_chip) :
         BufferWriteDispatchParams(src_noc_xy, src_addr, src_pinned, remote_chip), dst_page_index(dst_page_index) {
         this->num_banks = buffer.device()->allocator()->get_num_banks(buffer.buffer_type());
-        this->address = buffer.address();
+        this->address = buffer.address<DeviceAddr>();
 
         this->page_size_to_write = buffer.aligned_page_size();
         this->data_size_to_copy = buffer.page_size();
@@ -199,7 +199,7 @@ public:
             src_pinned,
             remote_chip),
         buffer(buffer),
-        curr_full_pages_start_address(buffer.address()),
+        curr_full_pages_start_address(buffer.address<DeviceAddr>()),
         size_of_partial_page(partial_page_spec.partial_page_size),
         num_partial_pages_in_single_full_page(partial_page_spec.num_partial_pages_per_full_page),
         full_pages_to_write(num_full_pages) {
@@ -1452,7 +1452,7 @@ BufferReadDispatchParams initialize_interleaved_buf_read_dispatch_params(
     dispatch_params.src_page_index = checked_page_count(region.offset / root_buffer->page_size());
     dispatch_params.cq_id = cq_id;
     dispatch_params.device = device;
-    dispatch_params.address = root_buffer->address();
+    dispatch_params.address = root_buffer->address<DeviceAddr>();
     dispatch_params.unpadded_dst_offset = 0;
     dispatch_params.expected_num_workers_completed = expected_num_workers_completed;
     dispatch_params.num_banks = device->allocator()->get_num_banks(root_buffer->buffer_type());

@@ -255,7 +255,7 @@ void bind_fusion_dispatch_op(nb::module_& mod) {
         "_descriptor_references_tensor",
         [](const tt::tt_metal::ProgramDescriptor& desc, const Tensor& tensor) {
             const auto* buffer = tensor.buffer();
-            const auto address = buffer->address();
+            const tt::tt_metal::DeviceAddr address = buffer->address<tt::tt_metal::DeviceAddr>();
             for (const auto& kernel : desc.kernels) {
                 for (const auto& [core, args] : kernel.runtime_args) {
                     for (const auto value : args) {

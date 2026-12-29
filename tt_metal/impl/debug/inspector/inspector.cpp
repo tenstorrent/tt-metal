@@ -485,7 +485,7 @@ void Inspector::mesh_socket_created(const distributed::MeshSocket* socket) noexc
                 socket->get_config().socket_mem_config.per_core_allocation
                     ? experimental::per_core_allocation::get_per_core_address(
                           data_buffer, receiver_core.device_coord, receiver_core.core_coord)
-                    : data_buffer.address();
+                    : data_buffer.address<DeviceAddr>();
         }
         socket_data.local_cores.reserve(by_core.size());
         for (auto& [key, core_data] : by_core) {

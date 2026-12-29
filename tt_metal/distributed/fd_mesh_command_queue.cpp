@@ -1811,7 +1811,7 @@ void FDMeshCommandQueue::submit_replay_buffer(
         sub_device_ids,
         buffer.page_size(),
         buffer.num_pages(),
-        buffer.address());
+        buffer.address<DeviceAddr>());
 
     for (auto* device : mesh_device_->impl().get_devices()) {
         trace_dispatch::issue_trace_commands(

@@ -30,12 +30,12 @@ DeviceAddr get_shard_base_address(const Buffer& buffer, CoreCoord core) {
     if (is_per_core_allocation(buffer)) {
         return get_per_core_address(buffer, core);
     }
-    return buffer.address();
+    return buffer.address<DeviceAddr>();
 }
 
 DeviceAddr get_shard_base_address(const Buffer& buffer, const CoreRangeSet& cores) {
     if (!is_per_core_allocation(buffer)) {
-        return buffer.address();
+        return buffer.address<DeviceAddr>();
     }
     std::optional<DeviceAddr> address;
     CoreCoord address_core;

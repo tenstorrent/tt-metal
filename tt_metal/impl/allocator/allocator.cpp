@@ -314,7 +314,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
 
 void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto address = buffer->address();
+    const DeviceAddr address = buffer->impl().address_;
     auto buffer_type = buffer->buffer_type();
 
     // Per-core deallocation path
@@ -429,7 +429,7 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocatio
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
-        return buffer->unique_id() == unique_id && buffer->address() == address;
+        return buffer->unique_id() == unique_id && buffer->address<DeviceAddr>() == address;
     });
 }
 

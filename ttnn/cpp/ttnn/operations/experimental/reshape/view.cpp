@@ -111,7 +111,8 @@ ttnn::Tensor alias_view(
     device_config.page_size = view_page;
     namespace distributed = tt::tt_metal::distributed;
     const distributed::ReplicatedBufferConfig global_config{.size = view_spec.compute_packed_buffer_size_bytes()};
-    auto view_buffer = distributed::MeshBuffer::create(global_config, device_config, owner.device(), owner.address());
+    std::shared_ptr<distributed::MeshBuffer> view_buffer =
+        distributed::MeshBuffer::create(global_config, device_config, owner.device(), owner.address<DeviceAddr>());
     MeshTensor view_mesh_tensor =
         mesh_tensor_from_buffer_with_topology(std::move(*view_buffer), view_spec, tensor.tensor_topology());
     DeviceStorage view_storage(tensor.device_storage(), std::move(view_mesh_tensor));

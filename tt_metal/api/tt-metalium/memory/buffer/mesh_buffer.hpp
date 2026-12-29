@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <atomic>
 #include <memory>
+#include <concepts>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -159,7 +160,10 @@ public:
     MeshDevice* device() const;
     DeviceAddr size() const;
     DeviceAddr device_local_size() const { return device_local_size_; }
-    DeviceAddr address() const { return address_; };
+    // Plain address() fails if the buffer reaches past 4 GB in its bank. Use address<DeviceAddr>() for the full value.
+    template <typename T = uint32_t>
+        requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+    T address() const;
 
     [[deprecated(
         "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
@@ -245,17 +249,7 @@ private:
         const DeviceLocalBufferConfig& device_local_config,
         DeviceAddr device_local_size,
         MeshDevice* mesh_device,
-        std::shared_ptr<Buffer> backing_buffer) :
-        config_(config),
-        device_local_config_(device_local_config),
-        mesh_device_(mesh_device->shared_from_this()),
-        devices_lifetime_(devices_lifetime_of(*mesh_device)),
-        address_(backing_buffer->address()),
-        device_local_size_(device_local_size),
-        buffers_(MeshShape(mesh_device->shape())),
-        unique_id_(backing_buffer->unique_id()),
-        state_(OwnedBufferState{std::move(backing_buffer)}),
-        built_device_buffers_(std::make_unique<std::atomic<Buffer*>[]>(buffers_.shape().mesh_size())) {}
+        std::shared_ptr<Buffer> backing_buffer);
 
     // Creates a non-owning `MeshBuffer` as "view" over an existing `address`.
     MeshBuffer(
@@ -284,6 +278,7 @@ private:
     // parent keeps the devices open.
     std::weak_ptr<const void> devices_lifetime_;
     DeviceAddr address_ = 0;
+    bool address_fits_in_32_bits_ = false;
     DeviceAddr device_local_size_ = 0;
 
     DistributedMeshContainer<std::shared_ptr<Buffer>> buffers_;
@@ -319,5 +314,8 @@ private:
         const tt::tt_metal::distributed::MeshCoordinate&);
 #pragma GCC diagnostic pop
 };
+
+extern template uint32_t MeshBuffer::address<uint32_t>() const;
+extern template DeviceAddr MeshBuffer::address<DeviceAddr>() const;
 
 }  // namespace tt::tt_metal::distributed

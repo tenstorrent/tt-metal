@@ -482,7 +482,7 @@ void LightMetalReplayImpl::execute(const tt::tt_metal::flatbuffer::EnqueueWriteB
         "LightMetalReplay(EnqueueWriteBuffer) cq_global_id: {} buffer_global_id: {} addr: 0x{:x}",
         cmd->cq_global_id(),
         cmd->buffer_global_id(),
-        buffer->address());
+        buffer->address<DeviceAddr>());
 
     // TODO (kmabee) - consider storing/getting CQ from global map instead.
     // HWCommandQueue& cq = this->device_->command_queue(cmd->cq_global_id());
@@ -503,7 +503,7 @@ void LightMetalReplayImpl::execute(const tt::tt_metal::flatbuffer::EnqueueReadBu
         "LightMetalReplay(EnqueueReadBuffer) cq_global_id: {} buffer_global_id: {} addr: 0x{:x} buf_size: {}",
         cmd->cq_global_id(),
         cmd->buffer_global_id(),
-        buffer->address(),
+        buffer->address<DeviceAddr>(),
         buffer->size());
 
     // TODO (kmabee) - consider storing/getting CQ from global map instead.

@@ -58,15 +58,16 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id);
 bool WriteToDeviceDRAMChannel(
     IDevice& device,
     int dram_channel,
-    uint32_t address,
+    DeviceAddr address,
     std::span<const uint8_t> host_buffer,
     tt::umd::SysmemBuffer* pinned_src = nullptr);
-bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer);
+bool WriteToDeviceDRAMChannel(
+    IDevice& device, int dram_channel, DeviceAddr address, std::vector<uint32_t>& host_buffer);
 
 // Copies `host_buffer.size()` bytes from `address` within DRAM channel `dram_channel` into `host_buffer`.
-bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer);
+bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, DeviceAddr address, std::span<uint8_t> host_buffer);
 // Resizes `host_buffer` to hold `size` bytes and reads them.
 bool ReadFromDeviceDRAMChannel(
-    IDevice& device, int dram_channel, uint32_t address, uint32_t size, std::vector<uint32_t>& host_buffer);
+    IDevice& device, int dram_channel, DeviceAddr address, uint32_t size, std::vector<uint32_t>& host_buffer);
 
 }  // namespace tt::tt_metal::slow_dispatch

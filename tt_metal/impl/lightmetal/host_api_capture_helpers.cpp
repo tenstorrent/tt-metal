@@ -171,7 +171,7 @@ void CaptureBufferDeallocate(const Buffer& buffer) {
         __FUNCTION__,
         buffer_global_id,
         buffer.size(),
-        buffer.address());
+        buffer.address<DeviceAddr>());
 
     auto cmd = tt::tt_metal::flatbuffer::CreateBufferDeallocateCommand(ctx.get_builder(), buffer_global_id);
     CaptureCommand(tt::tt_metal::flatbuffer::CommandType::BufferDeallocateCommand, cmd.Union());
@@ -187,7 +187,7 @@ void CaptureBufferDelete(const Buffer& buffer) {
         log_debug(
             tt::LogMetalTrace,
             "Cannot capture Buffer Delete without CreateBuffer() - ignoring Buffer w/ addr: 0x{:x}",
-            buffer.address());
+            buffer.address<DeviceAddr>());
         return;
     }
 
@@ -199,7 +199,7 @@ void CaptureBufferDelete(const Buffer& buffer) {
         __FUNCTION__,
         buffer_global_id,
         buffer.size(),
-        buffer.address());
+        buffer.address<DeviceAddr>());
 
     auto cmd = tt::tt_metal::flatbuffer::CreateBufferDeleteCommand(ctx.get_builder(), buffer_global_id);
     CaptureCommand(tt::tt_metal::flatbuffer::CommandType::BufferDeleteCommand, cmd.Union());

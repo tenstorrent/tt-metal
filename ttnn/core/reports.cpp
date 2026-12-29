@@ -50,7 +50,7 @@ std::vector<BufferInfo> get_buffers(const std::vector<tt::tt_metal::distributed:
         // NOLINTNEXTLINE(bugprone-nondeterministic-pointer-iteration-order)
         for (const auto& buffer : allocated_buffers) {
             auto device_id = device->id();
-            auto address = buffer->address();
+            const tt::tt_metal::DeviceAddr address = buffer->address<tt::tt_metal::DeviceAddr>();
 
             auto num_pages = buffer->num_pages();
             auto page_size = buffer->page_size();
@@ -110,7 +110,7 @@ std::vector<BufferPageInfo> get_buffer_pages(const std::vector<tt::tt_metal::dis
             }
 
             auto device_id = device->id();
-            auto address = buffer->address();
+            const tt::tt_metal::DeviceAddr address = buffer->address<tt::tt_metal::DeviceAddr>();
 
             auto page_size = buffer->page_size();
             auto num_pages = buffer->num_pages();
@@ -128,7 +128,9 @@ std::vector<BufferPageInfo> get_buffer_pages(const std::vector<tt::tt_metal::dis
                 for (auto mapped_page : buffer_page_mapping) {
                     auto core = buffer_page_mapping.all_cores[mapped_page.core_id];
                     auto bank_id = device->allocator()->get_bank_ids_from_logical_core(buffer_type, core)[0];
-                    auto page_address = buffer->address() + (mapped_page.device_page * buffer->aligned_page_size());
+                    const tt::tt_metal::DeviceAddr page_address =
+                        buffer->address<tt::tt_metal::DeviceAddr>() +
+                        (mapped_page.device_page * buffer->aligned_page_size());
                     buffer_page_infos.push_back(BufferPageInfo{
                         .device_id = device_id,
                         .address = address,

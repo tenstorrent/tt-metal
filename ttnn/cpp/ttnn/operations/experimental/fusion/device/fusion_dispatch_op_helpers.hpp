@@ -16,7 +16,7 @@
 
 namespace ttnn::operations::experimental::fusion {
 
-using OptionalAddr = std::optional<std::uint32_t>;
+using OptionalAddr = std::optional<tt::tt_metal::DeviceAddr>;
 
 // ── Low-level address-matching helpers (shared with discover_address_slots) ──
 
@@ -26,7 +26,7 @@ inline std::vector<OptionalAddr> collect_io_tensor_addresses(const std::vector<T
     addrs.reserve(io_tensors.size());
     for (const auto& t : io_tensors) {
         auto* buf = t.buffer();
-        addrs.push_back(buf ? std::optional{buf->address()} : std::nullopt);
+        addrs.push_back(buf ? std::optional{buf->address<tt::tt_metal::DeviceAddr>()} : std::nullopt);
     }
     return addrs;
 }

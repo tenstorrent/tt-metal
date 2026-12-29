@@ -14,6 +14,7 @@
 #include <tt_stl/reflection.hpp>
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -39,6 +40,11 @@
 
 namespace tt::tt_metal {
 namespace {
+
+bool address_fits_in_32_bits(const Buffer& buffer, DeviceAddr address) {
+    constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+    return address <= kMax32 && (!buffer.is_dram() || buffer.aligned_size_per_bank() <= (kMax32 + 1) - address);
+}
 
 BufferShardingArgsImpl make_sharding_args_impl(std::optional<BufferDistributionSpec> spec) {
     const auto layout = spec.has_value() ? TensorMemoryLayout::ND_SHARDED : TensorMemoryLayout::INTERLEAVED;
@@ -603,6 +609,7 @@ std::shared_ptr<Buffer> BufferImpl::create_owning(
         unique_id));
 
     if (buffer->impl().size_ == 0) {
+        buffer->impl().address_fits_in_32_bits_ = true;
         buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;
         return buffer;
     }
@@ -638,6 +645,7 @@ std::shared_ptr<Buffer> BufferImpl::create(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, false /* owns data */));
 
     buffer->impl().address_ = address;
+    buffer->impl().address_fits_in_32_bits_ = address_fits_in_32_bits(*buffer, address);
     buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;
 
     // Explicit-address (non-owning) buffers skip allocate_impl(), so register their
@@ -704,6 +712,7 @@ std::shared_ptr<Buffer> BufferImpl::view(Buffer& self, const BufferRegion& regio
     }
 
     buffer->impl().root_buffer_ = root_buffer(self);
+    buffer->impl().address_fits_in_32_bits_ = buffer->impl().root_buffer_->impl().address_fits_in_32_bits_;
     buffer->impl().root_buffer_offset_ = root_buffer_offset_ + region.offset;
     buffer->impl().buffer_page_mapping_ = new_page_mapping;
 
@@ -720,10 +729,6 @@ void BufferImpl::allocate_impl(Buffer& self) {
         validate_sub_device_manager_id(sub_device_manager_id_, device_);
 
         address_ = allocator_->allocate_buffer(&self);
-
-        // Assertion here because buffer class returns a u32 when address is queried
-        // Requires updating all use cases of buffer address to accept a u64 to remove
-        TT_ASSERT(address_ <= std::numeric_limits<uint32_t>::max());
 
         if (is_emule_device(device_)) {
             if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
@@ -752,6 +757,7 @@ void BufferImpl::allocate_impl(Buffer& self) {
 #endif
     }
 
+    address_fits_in_32_bits_ = address_fits_in_32_bits(self, address_);
     // Important! Graph tracker must called after the allocation status is updated.
     allocation_status_ = AllocationStatus::ALLOCATED;
 
@@ -792,8 +798,7 @@ void BufferImpl::deallocate_impl(Buffer& self) {
                     .rtoptions()
                     .get_profiler_buffer_usage_enabled()) {
                 TracyFreeN(
-                    reinterpret_cast<const void*>(self.address()),
-                    get_buffer_location_name(buffer_type_, device_->id()));
+                    reinterpret_cast<const void*>(address_), get_buffer_location_name(buffer_type_, device_->id()));
             }
 #endif
             validate_sub_device_manager_id(sub_device_manager_id_, device_);
@@ -832,12 +837,23 @@ TensorMemoryLayout Buffer::buffer_layout() const { return impl_->buffer_layout_;
 bool Buffer::has_shard_spec() const { return impl_->shard_spec_.has_value(); }
 size_t Buffer::unique_id() const { return impl_->unique_id_; }
 
-uint32_t Buffer::address() const {
+template <typename T>
+    requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+T Buffer::address() const {
     TT_FATAL(
         impl_->allocation_status_ != BufferImpl::AllocationStatus::ALLOCATION_REQUESTED,
         "Can only query the address of a buffer that has been allocated");
-    return impl_->address_;
+    if constexpr (std::same_as<T, uint32_t>) {
+        TT_FATAL(
+            impl_->address_fits_in_32_bits_,
+            "Buffer at {:#x} reaches past 4 GB in its bank; use address<DeviceAddr>()",
+            impl_->address_);
+    }
+    return static_cast<T>(impl_->address_);
 }
+
+template uint32_t Buffer::address<uint32_t>() const;
+template DeviceAddr Buffer::address<DeviceAddr>() const;
 
 DeviceAddr Buffer::page_size() const { return impl_->page_size_; }
 
@@ -938,7 +954,7 @@ std::optional<uint32_t> Buffer::num_cores() const {
 }
 
 DeviceAddr BufferImpl::translate_page_address(const Buffer& self, DeviceAddr offset, uint32_t bank_id) const {
-    DeviceAddr base_page_address = self.address() + allocator_->get_bank_offset(buffer_type_, bank_id);
+    DeviceAddr base_page_address = self.address<DeviceAddr>() + allocator_->get_bank_offset(buffer_type_, bank_id);
     return base_page_address + offset;
 }
 

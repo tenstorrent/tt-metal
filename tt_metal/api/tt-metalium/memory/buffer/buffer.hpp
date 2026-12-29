@@ -7,6 +7,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <array>
 #include <cstddef>
+#include <concepts>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -148,7 +149,10 @@ public:
     bool is_allocated() const;
 
     // Returns address of buffer in the first bank
-    uint32_t address() const;
+    // Plain address() fails if the buffer reaches past 4 GB in its bank. Use address<DeviceAddr>() for the full value.
+    template <typename T = uint32_t>
+        requires(std::same_as<T, uint32_t> || std::same_as<T, DeviceAddr>)
+    T address() const;
 
     DeviceAddr page_size() const;
 
@@ -184,6 +188,9 @@ public:
 private:
     std::unique_ptr<BufferImpl> impl_;
 };
+
+extern template uint32_t Buffer::address<uint32_t>() const;
+extern template DeviceAddr Buffer::address<DeviceAddr>() const;
 
 }  // namespace tt::tt_metal
 

@@ -69,11 +69,12 @@ ttnn::Tensor aggregate(const std::vector<ttnn::Tensor>& tensors) {
 
     // Validate all tensor specs and mesh buffer addresses are the same.
     const auto& reference_spec = tensors[0].tensor_spec();
-    auto reference_address = tensors[0].mesh_buffer().address();
+    const tt::tt_metal::DeviceAddr reference_address = tensors[0].mesh_buffer().address<tt::tt_metal::DeviceAddr>();
     for (size_t i = 1; i < tensors.size(); i++) {
         TT_FATAL(tensors[i].tensor_spec() == reference_spec, "All tensors must have the same tt::tt_metal::TensorSpec");
         TT_FATAL(
-            tensors[i].mesh_buffer().address() == reference_address, "All mesh buffers must be at the same address");
+            tensors[i].mesh_buffer().address<tt::tt_metal::DeviceAddr>() == reference_address,
+            "All mesh buffers must be at the same address");
     }
 
     synchronize_parent_allocator_with_submeshes(parent_mesh.get());
@@ -127,7 +128,7 @@ std::vector<ttnn::Tensor> disaggregate(const ttnn::Tensor& tensor) {
     }
 
     const auto& input_mesh_buffer = tensor.mesh_buffer();
-    const auto input_address = input_mesh_buffer.address();
+    const tt::tt_metal::DeviceAddr input_address = input_mesh_buffer.address<tt::tt_metal::DeviceAddr>();
     const auto& reference_spec = tensor.tensor_spec();
 
     // For all unit meshes, create individual mesh buffers with the same address.

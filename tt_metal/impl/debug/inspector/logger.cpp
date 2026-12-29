@@ -144,7 +144,7 @@ void Logger::log_mesh_buffer_allocated(const distributed::MeshBuffer* mesh_buffe
         // socket map are both keyed by, so this is what correlates a log entry with everything else.
         mesh_buffers_ostream << "- mesh_buffer_allocated:\n";
         mesh_buffers_ostream << "    id: " << reinterpret_cast<uintptr_t>(mesh_buffer) << "\n";
-        mesh_buffers_ostream << "    address: " << mesh_buffer->address() << "\n";
+        mesh_buffers_ostream << "    address: " << mesh_buffer->address<DeviceAddr>() << "\n";
         mesh_buffers_ostream << "    size: " << mesh_buffer->size() << "\n";
         mesh_buffers_ostream << "    device_local_size: " << mesh_buffer->device_local_size() << "\n";
         mesh_buffers_ostream << "    buffer_type: "
@@ -166,7 +166,7 @@ void Logger::log_mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buf
         // is deliberately not touched: it throws once the MeshDevice is gone, which is common at teardown.
         mesh_buffers_ostream << "- mesh_buffer_deallocated:\n";
         mesh_buffers_ostream << "    id: " << reinterpret_cast<uintptr_t>(mesh_buffer) << "\n";
-        mesh_buffers_ostream << "    address: " << mesh_buffer->address() << "\n";
+        mesh_buffers_ostream << "    address: " << mesh_buffer->address<DeviceAddr>() << "\n";
         mesh_buffers_ostream << "    timestamp_ns: " << convert_timestamp(std::chrono::high_resolution_clock::now())
                              << "\n";
         mesh_buffers_ostream.flush();

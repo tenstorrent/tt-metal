@@ -335,7 +335,10 @@ QueryOutput query_op_constraints_with_initial_state(
         output_allocations.reserve(outputs.size());
         for (const auto& output : outputs) {
             const auto& buffer = output.buffer();
-            output_allocations.push_back({buffer->buffer_type(), buffer->address(), buffer->aligned_size_per_bank()});
+            output_allocations.push_back(
+                {buffer->buffer_type(),
+                 buffer->template address<tt::tt_metal::DeviceAddr>(),
+                 buffer->aligned_size_per_bank()});
         }
         return QueryOutput{
             detail::build_success_response(op_trace, outputs),
