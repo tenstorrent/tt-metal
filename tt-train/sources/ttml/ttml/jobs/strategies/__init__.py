@@ -9,6 +9,7 @@ cleanup). Everything specific to a training method lives behind a :class:`JobStr
 
 - ``read_config(yaml_config)`` parses and validates the config with no device open, returning a settings object whose
   ``.strategy == self.name``;
+- ``resume_identity(config)`` returns the JSON-serializable dict recorded in DCP checkpoint headers;
 - ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun`;
 - ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device.
 

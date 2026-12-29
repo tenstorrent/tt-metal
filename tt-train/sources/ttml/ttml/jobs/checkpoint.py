@@ -22,8 +22,8 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional
@@ -97,7 +97,7 @@ def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     for flag in ("amsgrad", "kahan_summation"):
         if bool(optimizer.get(flag, False)):
             identity[flag] = True
-    is_sgd = opt_type in ("SGD", "SGDComposite")
+    is_sgd = opt_type == "SGD"
     top_momentum = _has_positive_momentum(optimizer.get("momentum", 0.0)) if is_sgd else False
     if top_momentum:
         identity["has_momentum"] = True
@@ -203,16 +203,17 @@ def _finite_or_none(value: Optional[float]) -> Optional[float]:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
+        os.replace(tmp_path, path)
     except BaseException:
         try:
-            os.unlink(tmp_name)
+            os.unlink(tmp_path)
         except OSError:
             pass
         raise
@@ -265,9 +266,8 @@ def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...
                 walk(child, key_path)
             elif key_path in scalars and isinstance(child, (bool, int, float)):
                 desired = scalars[key_path]
-                coerced = bool(desired) if isinstance(child, bool) else type(child)(desired)
-                if node[name] != coerced:
-                    node[name] = coerced
+                if type(node[name]) is not type(desired) or node[name] != desired:
+                    node[name] = desired
                     changed = True
 
     walk(state, ())
@@ -312,6 +312,17 @@ class Checkpoints:
         provider_name: Optional[str] = None,
     ) -> None:
         self.settings = settings
+        if not isinstance(settings.save_last, bool):
+            raise ValueError(f"checkpoint.save_last must be a bool, got {settings.save_last!r}")
+        if not isinstance(settings.resume_state, bool):
+            raise ValueError(f"checkpoint.resume_state must be a bool, got {settings.resume_state!r}")
+        if settings.every is not None:
+            try:
+                validate_positive_int(settings.every, what="checkpoint.every")
+            except TypeError as error:
+                raise ValueError(
+                    f"checkpoint.every must be a positive integer or None, got {settings.every!r}"
+                ) from error
         if settings.every is None and not settings.save_last:
             raise ValueError(
                 "checkpoint has save_last=False and no save interval (training_config.model_save_interval=0), "
@@ -323,8 +334,14 @@ class Checkpoints:
         except TypeError as error:
             raise ValueError(f"checkpoint.output_dir must be a non-empty path, got {settings.output_dir!r}") from error
         self.output_dir = Path(out_str).expanduser()
-        if (self.output_dir.exists() or self.output_dir.is_symlink()) and not self.output_dir.is_dir():
-            raise ValueError(f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory")
+        from ttml.formats import validate_out_dir
+
+        try:
+            validate_out_dir(self.output_dir)
+        except NotADirectoryError as error:
+            raise ValueError(
+                f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory: {error}"
+            ) from error
         # As the header stores it: strict finite JSON validated up front before opening a device.
         try:
             self.identity = dcp.check_json(IDENTITY, dict(identity))

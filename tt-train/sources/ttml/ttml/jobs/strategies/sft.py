@@ -377,8 +377,8 @@ def build_trainer(
     vocab_size: Optional[int] = None,
 ) -> Any:
     """The run's ``SFTTrainer``, on the open device: the data loaders, the optimizer and the precision it is applied
-    with, the LR schedule, the loss, the validation and saving at the start and end of the run, and the checkpoints'
-    saver and loader."""
+    with, the LR schedule, the loss, validation at the start and end of the run, saving on interval and at the end, and
+    the checkpoints' saver and loader."""
     from ttml.datasets import InMemoryDataloader, sft_collate_fn
     from ttml.trainers import SFTConfig, SFTTrainer
 
