@@ -11,7 +11,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_ids
-from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import SampleExperts
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block import routed_weights
@@ -39,41 +40,20 @@ def test_claim_from_both_ranks(tmp_path, cfg, expect_error):
         FlashDecoderStage(mesh, weights, 0, users=4, forward_chunks=1, cache_path=folder)
 
 
-class _Source:
-    n = 512
-
-    def __init__(self):
-        self.read = []
-
-    def weight(self, expert, name):
-        self.read.append((expert, name))
-        # Retain each projection's full K axis and two complete 16-output groups.
-        width = {"w1": 1536, "w2": 7168}[name]
-        return torch.randn(32, width, generator=torch.Generator().manual_seed(expert), dtype=torch.bfloat16)
-
-
 @pytest.fixture
 def inputs(monkeypatch):
     monkeypatch.setattr(routed_weights, "dominant_input", lambda w: w[:, 0].contiguous())
+    ids = torch.arange(FlashConfig.NUM_ROUTED_EXPERTS)
     return {
-        "experts": _Source(),
-        "gate.weight": torch.zeros(512, 1),
-        "router_biases": torch.zeros(512),
+        "experts": SampleExperts(FlashConfig),
+        "gate.weight": ids[:, None].bfloat16(),
+        "router_biases": ids.float() * 0.125,
         "shared_experts.w1.weight": None,
         "shared_experts.w2.weight": None,
-        "routed_expert_down_proj.weight": torch.ones(1536, 1),
+        "routed_expert_down_proj.weight": torch.ones(FlashConfig.ROUTED_EXPERT_HIDDEN_SIZE, 1),
         "routed_expert_norm.weight": None,
         "routed_expert_up_proj.weight": None,
     }
-
-
-def test_checkpoint_projection_is_order_independent(inputs):
-    source = routed_weights.CheckpointExperts(inputs["experts"], inputs["routed_expert_down_proj.weight"])
-    for expert in (511, 0):
-        for name in ("w2", "w1"):
-            data = source.weight(expert, name)
-            assert torch.equal(data, _bfp4_round_trip(data))
-            assert inputs["experts"].read.count((expert, name)) == 1
 
 
 def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeypatch, expect_error):
@@ -92,24 +72,22 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     def block():
         return build_moe(mesh, 3, inputs, cache_path=tmp_path)
 
-    kwargs = {"nongated": True}
+    reads = inputs["experts"].read
     cold = block()
-    saved = cold._host_sources([0], **kwargs)
+    saved = cold._host_sources([0], nongated=True)
     assert len(saved) == len(cache) == 2
     assert all(p.parent == cold.host_source_cache for p in cache)
     assert cold.host_source_cache.name == "projected-v1" and cold.host_source_cache.parent.parent == tmp_path
-    assert len(set(inputs["experts"].read)) == len(inputs["experts"].read) == 32
+    assert len(set(reads)) == len(reads) == 32
 
     warm = block()
-    inputs["experts"].read.clear()
-    assert all(a is b for a, b in zip(saved, warm._host_sources([0], **kwargs), strict=True))
-    assert not inputs["experts"].read and "direction" not in vars(warm.host_sd["routed_expert_weights"][0].source)
-    missing = "up_proj"
-    del cache[next(p for p in cache if p.name.endswith(missing))]
-    recovered = warm._host_sources([0], **kwargs)
+    reads.clear()
+    assert all(a is b for a, b in zip(saved, warm._host_sources([0], nongated=True), strict=True))
+    assert not reads and "direction" not in vars(warm.host_sd["routed_expert_weights"][0].source)
+    del cache[cold.host_source_cache / "layer_3.local_0_up_proj"]
+    recovered = warm._host_sources([0], nongated=True)
     assert all(torch.equal(a, b) for a, b in zip(saved, recovered, strict=True))
-    assert len(inputs["experts"].read) == 16
-    assert {name for _, name in inputs["experts"].read} == {"w1"}
+    assert len(set(reads)) == len(reads) == 16 and {name for _, name in reads} == {"w1"}
 
     def fail(data, **kwargs):
         raise RuntimeError("transfer failed")
@@ -117,20 +95,14 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     monkeypatch.setattr(ttnn, "from_torch", fail)
     warm.host_source_cache = None
     with expect_error(RuntimeError, "transfer failed"):
-        warm._host_sources([0], **kwargs)
-
-
-@pytest.fixture
-def router_weights(inputs):
-    ids = torch.arange(512)
-    return {**inputs, "gate.weight": ids[:, None].bfloat16(), "router_biases": ids.float() * 0.125}
+        warm._host_sources([0], nongated=True)
 
 
 @pytest.mark.parametrize("layer", [5, 41])
-def test_checkpoint_router_and_flat_sources_share_one_order(router_weights, tmp_path, layer):
+def test_checkpoint_router_and_flat_sources_share_one_order(inputs, tmp_path, layer):
     mesh = SimpleNamespace(shape=(4, 4))
-    original = torch.arange(512)
-    w = router_weights
+    original = torch.arange(FlashConfig.NUM_ROUTED_EXPERTS)
+    w = inputs
     op = build_moe(mesh, layer, w, cache_path=tmp_path)
     assert op.options.combine_landing is None
     checkpoint = checkpoint_ids(op)

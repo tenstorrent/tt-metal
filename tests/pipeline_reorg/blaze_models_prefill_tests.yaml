@@ -122,7 +122,7 @@
       python3 -m pytest "$F" --ignore="$F/test_layer.py" \
         --ignore="$F/test_dsa_reference.py" \
         "$T/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table" \
-        "$T/cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
+        "$T/cache/test_routed_expert_cache.py" "$T/moe_block/test_routed_weights.py" \
         "$T/moe_block/test_moe_block_ffn_packing.py::test_program_cache_separates_models_but_shares_layers" \
         "$C/test_model_descriptor.py::test_worker_descriptor" "$C/test_model_descriptor.py::test_worker_reconnect" \
         "$C/test_prefill_registry.py::test_two_stage_profile" \
