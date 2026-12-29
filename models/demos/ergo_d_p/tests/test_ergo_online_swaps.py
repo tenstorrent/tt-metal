@@ -16,6 +16,12 @@ token's local experts in top-k order before the reduce-scatter across columns; t
 the expert's weights. So the chunk outputs, every layer's K/V and each chunk's routed counts per expert must equal
 moves off bit for bit. Both passes must plan the same moves, every expert and replica must stay in its home column,
 a forced replica must serve rows, and the traced pass must not build a program after capture.
+
+With ``moe_chunks`` 2 every pass runs nine chunks as grouped forwards of two (``ErgoModel.prefill_forward_group``)
+and a trailing one-chunk forward, traced through both captured traces, with one move boundary per forward
+(``OnlineExpertSwaps.after_chunk(grouped=True)``), so moves land before two grouped forwards and the one-chunk one.
+The grouped MoEs read the same label table and write the same slot tensors as the one-chunk MoEs
+(``ErgoMoE.with_rows`` shares them), so the same bit-for-bit argument holds per forward, counts included.
 """
 
 import json
@@ -34,46 +40,63 @@ from models.demos.ergo_d_p.tests.common import (
     TTFT_DOC,
     Prefill,
     capture_chunk_trace,
+    capture_group_trace,
     pcc,
 )
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.expert_placement import OnlineExpertSwaps, expert_counts, label_rows, level_slices, owners
 from models.demos.ergo_d_p.tt.kv_export import read_layer_kv
-from models.demos.ergo_d_p.tt.model import LABEL_SLICES, ErgoModel
+from models.demos.ergo_d_p.tt.model import LABEL_SLICES, ErgoModel, group_chunks
 from models.demos.ergo_d_p.tt.moe import label_slot
 
 LAYER_IDS = [0, 1, 3]
-N_TOKENS = 4 * CHUNK_SIZE
+# Chunks per pass by moe_chunks; lag 2 moves before forward 2 on.
+N_CHUNKS = {1: 4, 2: 9}
 OFF_SLOT, EAGER_SLOT, TRACED_SLOT = 0, 1, 2
 
 
-def run_chunks(model, prefill, ids, slot, swaps=None, traced_output=None):
-    """Prefill ``ids`` into KV ``slot`` with ``swaps`` around every chunk; eager unless a trace's ``traced_output``
-    is given. Returns the output rows, each chunk's routed rows per expert and per label."""
+def run_chunks(model, prefill, ids, slot, swaps=None, traced_outputs=None):
+    """Prefill all of ``ids`` into KV ``slot`` in forwards of ``model.moe_chunks`` chunks, with ``swaps`` around every
+    forward; eager unless the one-chunk and grouped traces' ``traced_outputs`` are given. Returns the output rows,
+    each forward's routed rows per expert and per label."""
     outputs, counts, ledgers = [], [], []
-    for start, end in prefill.chunks(N_TOKENS):
+    for group in group_chunks(prefill.chunks(ids.numel()), model.moe_chunks, prefill.chunk_size):
+        grouped = len(group) > 1
         if swaps is not None:
             swaps.before_chunk()
         labels = model.label_table.clone()
-        prefill.write_metadata(start, end, slot=slot)
-        if traced_output is None:
-            x = model.embed(prefill.shard_tokens(ids, start))
-            out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)
+        if grouped:
+            model.write_group_padding(prefill.write_group(ids, group, slot=slot))
+            if traced_outputs is None:
+                xs = [model.embed(tokens) for tokens in prefill.group_tokens]
+                outs = model.prefill_forward_group(
+                    xs, prefill.rope, prefill.kv, prefill.group_metadata, prefill.group_slot_starts
+                )
+            else:
+                model.group_trace_controller.replay()
+                outs = traced_outputs[1]
         else:
-            prefill.shard_tokens(ids, start)
-            model.trace_controller.replay()
-            out = traced_output
+            ((start, end),) = group
+            prefill.write_metadata(start, end, slot=slot)
+            tokens = prefill.shard_tokens(ids, start)
+            if traced_outputs is None:
+                x = model.embed(tokens)
+                outs = [model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)]
+            else:
+                model.trace_controller.replay()
+                outs = [traced_outputs[0]]
         if swaps is not None:
-            swaps.after_chunk()
-        outputs.append(prefill.gather_rows(out, tp_sharded=True))
-        shards = ttnn.get_device_tensors(model.route_ledger)[: MESH_SHAPE[1]]
-        columns = [ttnn.to_torch(shard) for shard in shards]
+            swaps.after_chunk(grouped=grouped)
+        outputs += [prefill.gather_rows(out, tp_sharded=True) for out in outs]
+        ledger = model.group_route_ledger if grouped else model.route_ledger
+        columns = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(ledger)[: MESH_SHAPE[1]]]
         counts.append(expert_counts(columns, labels))
         ledgers.append(torch.stack(columns).long().sum(0).reshape(len(labels), -1))
-        if traced_output is None:
-            out.deallocate(True)
-    return torch.cat(outputs)[:N_TOKENS], counts, ledgers
+        if traced_outputs is None:
+            for out in outs:
+                out.deallocate(True)
+    return torch.cat(outputs)[: ids.numel()], counts, ledgers
 
 
 def force_replicas(model, counts) -> list[int]:
@@ -96,12 +119,14 @@ def force_replicas(model, counts) -> list[int]:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
+@pytest.mark.parametrize("moe_chunks", [1, 2], ids=["moe-1", "moe-2"])
 @pytest.mark.timeout(1500)
-def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replicas):
+def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replicas, moe_chunks):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
-    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:N_TOKENS])
-    assert ids.numel() == N_TOKENS, f"document has only {ids.numel()} tokens"
-    prefill = Prefill(mesh_device, config, N_TOKENS, cache_layers=len(LAYER_IDS), num_users=3)
+    n_tokens = N_CHUNKS[moe_chunks] * CHUNK_SIZE
+    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:n_tokens])
+    assert ids.numel() == n_tokens, f"document has only {ids.numel()} tokens"
+    prefill = Prefill(mesh_device, config, n_tokens, cache_layers=len(LAYER_IDS), num_users=3, moe_chunks=moe_chunks)
     model = ErgoModel(
         mesh_device,
         config,
@@ -113,6 +138,7 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
         with_head=False,
         movable_experts=True,
         expert_replicas=expert_replicas,
+        moe_chunks=moe_chunks,
     )
     home = model.label_table.clone()
     reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
@@ -125,14 +151,16 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
     model.place_experts(home)
 
     traced_swaps = OnlineExpertSwaps(model)
-    trace_output = capture_chunk_trace(model, prefill)
+    trace_outputs = (capture_chunk_trace(model, prefill), capture_group_trace(model, prefill) if moe_chunks > 1 else [])
     programs = mesh_device.num_program_cache_entries()
     try:
         if expert_replicas:
             force_replicas(model, reference_counts[0])
-        traced = run_chunks(model, prefill, ids, TRACED_SLOT, traced_swaps, traced_output=trace_output)
+        traced = run_chunks(model, prefill, ids, TRACED_SLOT, traced_swaps, traced_outputs=trace_outputs)
     finally:
         model.trace_controller.release()
+        if moe_chunks > 1:
+            model.group_trace_controller.release()
     new_programs = mesh_device.num_program_cache_entries() - programs
     traced_labels = model.label_table.clone()
 
@@ -141,21 +169,24 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
         [(record["moves"], record["dropped"]) for record in swaps.boundaries] for swaps in (eager_swaps, traced_swaps)
     ]
     assert any(moves for moves, _ in plans[0]), f"the planner moved no expert: {eager_swaps.totals()}"
+    if moe_chunks > 1:
+        moved = sum(bool(moves) for moves, _ in plans[0])
+        assert moved >= 2, f"moves at {moved} boundaries of the grouped pass: {eager_swaps.totals()}"
     assert plans[0] == plans[1], "eager and traced passes planned different moves"
     column = MESH_SHAPE[0] * model.moes[0].experts_per_chip
     for name, labels in (("eager", eager_labels), ("traced", traced_labels)):
         assert torch.equal(labels // column, home // column), f"{name} moves took an expert out of its column"
     for name, (_, _, ledgers) in (("eager", eager), ("traced", traced)):
         served = [int(ledgers[0][row, spare]) for row, spare in enumerate(spares)]
-        assert all(served), f"{name} forced replicas served {served} rows in chunk 0"
+        assert all(served), f"{name} forced replicas served {served} rows in forward 0"
 
     mismatched = []
     for name, slot, (output, counts, _) in (("eager", EAGER_SLOT, eager), ("traced", TRACED_SLOT, traced)):
         pairs = [(f"{name} output", reference, output)]
-        pairs += [(f"{name} chunk {i} counts", e, g) for i, (e, g) in enumerate(zip(reference_counts, counts))]
+        pairs += [(f"{name} forward {i} counts", e, g) for i, (e, g) in enumerate(zip(reference_counts, counts))]
         for cache_layer, layer_idx in enumerate(LAYER_IDS):
             expected_kv, got_kv = (
-                read_layer_kv(mesh_device, prefill.kv, s, cache_layer, N_TOKENS, prefill.chunk_size)
+                read_layer_kv(mesh_device, prefill.kv, s, cache_layer, n_tokens, prefill.chunk_size)
                 for s in (OFF_SLOT, slot)
             )
             pairs += [(f"{name} L{layer_idx} {kv}", e, g) for kv, e, g in zip(("k", "v"), expected_kv, got_kv)]
@@ -164,9 +195,10 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
             if not torch.equal(expected, got):
                 mismatched.append((stream, int((expected != got).sum())))
     assert not mismatched, f"moves on differ from moves off (stream, differing elements): {mismatched}"
-    for i, ((start, end), counts) in enumerate(zip(prefill.chunks(N_TOKENS), reference_counts)):
-        expected = config.num_experts_per_tok * (end - start)
-        assert torch.all(counts.sum(-1) == expected), f"chunk {i} counts total {counts.sum(-1)}, not {expected}"
+    groups = group_chunks(prefill.chunks(n_tokens), moe_chunks, prefill.chunk_size)
+    for i, (group, counts) in enumerate(zip(groups, reference_counts)):
+        expected = config.num_experts_per_tok * sum(end - start for start, end in group)
+        assert torch.all(counts.sum(-1) == expected), f"forward {i} counts total {counts.sum(-1)}, not {expected}"
 
 
 def sham_moves(model, scratch, sync, moves, labels) -> None:
@@ -197,11 +229,14 @@ def sham_moves(model, scratch, sync, moves, labels) -> None:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
+@pytest.mark.parametrize("moe_chunks", [1, 2], ids=["moe-1", "moe-2"])
 @pytest.mark.timeout(1500)
-def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas):
+def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas, moe_chunks):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
-    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:N_TOKENS])
-    prefill = Prefill(mesh_device, config, N_TOKENS, cache_layers=len(LAYER_IDS), num_users=3)
+    n_tokens = N_CHUNKS[moe_chunks] * CHUNK_SIZE
+    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:n_tokens])
+    assert ids.numel() == n_tokens, f"document has only {ids.numel()} tokens"
+    prefill = Prefill(mesh_device, config, n_tokens, cache_layers=len(LAYER_IDS), num_users=3, moe_chunks=moe_chunks)
     model = ErgoModel(
         mesh_device,
         config,
@@ -213,6 +248,7 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas)
         with_head=False,
         movable_experts=True,
         expert_replicas=expert_replicas,
+        moe_chunks=moe_chunks,
     )
     reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
     model.warm_expert_moves()
@@ -225,10 +261,10 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas)
         output, counts, _ = run_chunks(model, prefill, ids, slot, swaps)
         planned[name] = swaps.totals()
         pairs = [("output", reference, output)]
-        pairs += [(f"chunk {i} counts", e, g) for i, (e, g) in enumerate(zip(reference_counts, counts))]
+        pairs += [(f"forward {i} counts", e, g) for i, (e, g) in enumerate(zip(reference_counts, counts))]
         for cache_layer, layer_idx in enumerate(LAYER_IDS):
             expected_kv, got_kv = (
-                read_layer_kv(mesh_device, prefill.kv, s, cache_layer, N_TOKENS, prefill.chunk_size)
+                read_layer_kv(mesh_device, prefill.kv, s, cache_layer, n_tokens, prefill.chunk_size)
                 for s in (OFF_SLOT, slot)
             )
             pairs += [(f"L{layer_idx} {kv}", e, g) for kv, e, g in zip(("k", "v"), expected_kv, got_kv)]
