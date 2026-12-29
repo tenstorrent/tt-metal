@@ -95,8 +95,9 @@ Each `PeerDrops*` case sends 64 packets per cable, invalid header and destinatio
 After each such batch it checks that the ports stay in service, then sends 64 legal packets the same way: scatter
 writes with a final semaphore increment, header-only inline writes and header-only atomic increments. All must land.
 Run `PeerDropsAMalformedPacket` with and without Watcher, whose NoC sanitizer stops a router that issues an empty
-write. The cable routers fit their code space under Watcher only at `Os`:
-`TT_METAL_WATCHER=10 TT_METAL_FABRIC_OPT_LEVEL=Os TEST=PeerDropsAMalformedPacket`.
+write. All of Watcher at the default optimization level overflows a cable router's code space, so for that run set
+`TT_METAL_WATCHER=10 TT_METAL_WATCHER_DISABLE_ASSERT=1 TT_METAL_WATCHER_DISABLE_WAYPOINT=1` and
+`TT_METAL_FABRIC_OPT_LEVEL=Os`, which keep the sanitizer.
 The receiving domain sums `get_inter_domain_control(port).refused_packets` across its cable routers.
 This 32-bit counter starts at router initialization and counts each refused VC2 slot once, including
 landings rejected by a relay owner. A refused slot returns its normal credit without reporting an error
