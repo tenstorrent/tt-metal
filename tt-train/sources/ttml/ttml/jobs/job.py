@@ -47,8 +47,10 @@ def _clear_exception_frames(exc: Optional[BaseException]) -> None:
         seen.add(id(cur))
         if cur.__traceback__ is not None:
             traceback.clear_frames(cur.__traceback__)
-        for nxt in (cur.__cause__, cur.__context__, *getattr(cur, "exceptions", ())):
-            if nxt is not None:
+        sub = getattr(cur, "exceptions", None)
+        children = sub if isinstance(sub, tuple) else ()
+        for nxt in (cur.__cause__, cur.__context__, *children):
+            if isinstance(nxt, BaseException):
                 stack.append(nxt)
 
 
@@ -156,9 +158,11 @@ class TrainingJob:
             except Exception:  # noqa: BLE001 -- nothing to reset without a device
                 pass
         self._reset()
-        if failed_exc is not None:
-            _clear_exception_frames(failed_exc)
-            failed_exc = None
-        gc.collect()
-        if mesh_open:
-            mesh.close()
+        try:
+            if failed_exc is not None:
+                _clear_exception_frames(failed_exc)
+                failed_exc = None
+            gc.collect()
+        finally:
+            if mesh_open:
+                mesh.close()

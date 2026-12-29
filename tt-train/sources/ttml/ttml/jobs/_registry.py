@@ -26,8 +26,11 @@ def _check_options_schema(kind: str, name: str, factory: Any) -> Optional[type[B
         return None
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
         raise TypeError(f"{kind} {name!r} defines Options={schema!r}, expected a pydantic BaseModel subclass or None")
-    if schema.model_config.get("extra") != "forbid":
-        raise TypeError(f"{kind} {name!r} Options schema {schema.__name__} must subclass ttml.jobs.Block (extra='forbid')")
+    if schema.model_config.get("extra") != "forbid" or schema.model_config.get("allow_inf_nan") is not False:
+        raise TypeError(
+            f"{kind} {name!r} Options schema {schema.__name__} must subclass ttml.jobs.Block "
+            "(extra='forbid', allow_inf_nan=False)"
+        )
     return schema
 
 

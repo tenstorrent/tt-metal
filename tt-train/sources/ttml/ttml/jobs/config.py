@@ -32,12 +32,14 @@ fields). ``read_config`` checks every value with no device open.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Optional
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+import numpy as np
+from pydantic import ConfigDict, Field, StrictStr, field_validator, model_validator
 
 from ttml.common.schedulers import (
     DEFAULT_MIN_LR_RATIO,
@@ -58,9 +60,6 @@ from ._block import (
     read_block,
 )
 
-SCHEDULERS = ("identity", "warmup_linear")
-RUNNERS = ("default", "memory_efficient")
-
 _TOP_LEVEL_KEYS = frozenset({"training_config", "transformer_config", "device_config", "multihost_config"})
 
 # Defaults matching ttml.common.config.TrainingConfig.
@@ -73,12 +72,29 @@ DEFAULT_GRAD_ACCUM = 1
 # ── Pydantic config schemas ──
 
 
+def _check_finite_extra(value: Any, path: str) -> None:
+    if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+        raise ValueError(f"{path} must be finite, got {value!r}")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _check_finite_extra(v, f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            _check_finite_extra(item, f"{path}[{i}]")
+
+
 class OptimizerBlock(Block):
     """``training_config.optimizer``: requires non-empty ``type`` and allows optimizer-specific hyperparameters."""
 
-    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False, protected_namespaces=())
 
     type: NonEmptyStr
+
+    @model_validator(mode="after")
+    def _check_extra_finite(self) -> "OptimizerBlock":
+        if self.model_extra:
+            _check_finite_extra(self.model_extra, "optimizer")
+        return self
 
 
 class TrainingConfigBlock(DefaultedBlock):
@@ -109,13 +125,18 @@ class TrainingConfigBlock(DefaultedBlock):
     def _check_precision(cls, value: Any) -> Any:
         from ttml.common.utils import validate_precision
 
-        validate_precision(value)
+        try:
+            validate_precision(value)
+        except (TypeError, RuntimeError, ValueError) as error:
+            raise ValueError(str(error)) from None
         return dict(value) if isinstance(value, Mapping) else value
 
     @model_validator(mode="after")
     def _require_stop_condition(self) -> "TrainingConfigBlock":
         if not (self.max_steps or self.num_epochs):
-            raise ValueError("set training_config.max_steps or training_config.num_epochs: the run ends at whichever comes first")
+            raise ValueError(
+                "set training_config.max_steps or training_config.num_epochs: the run ends at whichever comes first"
+            )
         return self
 
 
@@ -151,13 +172,22 @@ class DeviceConfigBlock(DefaultedBlock):
     enable_tp: StrictBool = False
     enable_ddp: StrictBool = False
     enable_cp: StrictBool = False
-    cp_sharding: Optional[str] = None
+    cp_sharding: Optional[StrictStr] = None
     cp_reuse_forward_kv: StrictBool = False
     moe_axis: StrictInt = Field(default=-1, ge=-1)
     enable_fsdp: StrictBool = False
     enable_sp: StrictBool = False
     lazy_parameter_init: StrictBool = True
-    fsdp_replicate_params: Optional[list[str]] = None
+    fsdp_replicate_params: Optional[list[StrictStr]] = None
+
+    @field_validator("fsdp_replicate_params", mode="before")
+    @classmethod
+    def _check_fsdp_replicate_seq(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, NON_SEQ_ITERABLES) or not isinstance(value, Sequence):
+            raise ValueError(f"must be a sequence of regex patterns, got {value!r}")
+        return list(value)
 
     @field_validator("mesh_shape", mode="before")
     @classmethod
@@ -196,7 +226,7 @@ class DeviceConfigBlock(DefaultedBlock):
     @model_validator(mode="after")
     def _check_mesh_consistency(self) -> "DeviceConfigBlock":
         total = self.mesh_shape[0] * self.mesh_shape[1]
-        if self.device_ids and len(self.device_ids) != total:
+        if self.device_ids is not None and len(self.device_ids) != total:
             raise ValueError(
                 f"device_config.device_ids has {len(self.device_ids)} device(s), expected {total} "
                 f"for mesh_shape {list(self.mesh_shape)}"
@@ -250,8 +280,8 @@ def lr_lambda(run: RunSettings, total_steps: int) -> Callable[[int], float]:
 
 
 def check_optimizer(optimizer: Mapping[str, Any]) -> None:
-    """Refuse an optimizer ``type`` ttml has no optimizer registered for (ttml's or a plug-in's), with no device.
-    Its other keys are the optimizer's own and not checked."""
+    """Refuse an optimizer ``type`` ttml has no optimizer registered for (built-in or via
+    ``ttml.optimizers.register_optimizer``), with no device. Its other keys are the optimizer's own and not checked."""
     import ttml
 
     kind = optimizer.get("type")
@@ -310,28 +340,15 @@ def run_settings_from_block(tc: TrainingConfigBlock, eval_on_start: bool, eval_o
     )
 
 
-def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: bool) -> RunSettings:
-    """``training_config``'s run length, accumulation, clipping, seed, validation interval and LR schedule."""
-    from .strategies import strategy_config_keys
-
-    raw = {k: v for k, v in training_block(yaml_config).items() if k not in strategy_config_keys()}
-    if "optimizer" not in raw:
-        raw["optimizer"] = {"type": "_placeholder"}
-    return run_settings_from_block(read_block(TrainingConfigBlock, raw, "training_config"), eval_on_start, eval_on_end)
-
-
-def read_optimizer(yaml_config: Mapping[str, Any]) -> dict:
-    """``training_config.optimizer``: the dict ``ttml.optimizers.create_optimizer`` takes, its ``type`` first."""
-    opt = read_block(OptimizerBlock, training_block(yaml_config).get("optimizer"), "training_config.optimizer")
-    return opt.model_dump()
-
-
 def read_precision(yaml_config: Mapping[str, Any]) -> Optional[dict]:
     """``training_config.precision``, checked once with ``validate_precision``, for the trainer to apply."""
     from ttml.common.utils import validate_precision
 
     precision = training_block(yaml_config).get("precision")
-    validate_precision(precision)
+    try:
+        validate_precision(precision)
+    except (TypeError, RuntimeError, ValueError) as error:
+        raise ValueError(str(error)) from None
     return dict(precision) if isinstance(precision, Mapping) else precision
 
 

@@ -12,12 +12,13 @@ can also be handed a provider object (a test, or a service with its own data).
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 import numpy as np
 
-from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX, validate_int_arg
+from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX, validate_int_arg, validate_positive_int
 
 from ._registry import Registry
 
@@ -76,9 +77,9 @@ class InMemoryProvider:
     """Examples already tokenized, in memory."""
 
     def __init__(self, train: Sequence[Example], validation: Optional[Sequence[Example]] = None) -> None:
-        if isinstance(train, NON_SEQ_ITERABLES):
+        if isinstance(train, (*NON_SEQ_ITERABLES, AbstractSet)):
             raise TypeError(f"InMemoryProvider train must be a sequence of examples, not {type(train).__name__}")
-        if validation is not None and isinstance(validation, NON_SEQ_ITERABLES):
+        if validation is not None and isinstance(validation, (*NON_SEQ_ITERABLES, AbstractSet)):
             raise TypeError(
                 f"InMemoryProvider validation must be a sequence of examples or None, not {type(validation).__name__}"
             )
@@ -105,11 +106,12 @@ class Examples:
     batches_per_epoch: int
 
 
-_UINT32_MAX = UINT32_MAX
-
-
 def _is_indexable(obj: Any) -> bool:
-    return not isinstance(obj, NON_SEQ_ITERABLES) and hasattr(obj, "__len__") and hasattr(obj, "__getitem__")
+    if isinstance(obj, (*NON_SEQ_ITERABLES, type)):
+        return False
+    if isinstance(obj, np.ndarray) and obj.ndim != 1:
+        return False
+    return hasattr(obj, "__len__") and hasattr(obj, "__getitem__")
 
 
 def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
@@ -121,14 +123,14 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
         if seq.size == 0:
             raise ValueError(f"{label} must be non-empty")
         if allow_ignore and np.issubdtype(seq.dtype, np.signedinteger):
-            valid = (seq <= _UINT32_MAX) & ((seq >= 0) | (seq == -100))
+            valid = (seq <= UINT32_MAX) & ((seq >= 0) | (seq == -100))
         else:
-            valid = (seq >= 0) & (seq <= _UINT32_MAX)
+            valid = (seq >= 0) & (seq <= UINT32_MAX)
         if not bool(valid.all()):
             bad = seq[~valid][0].item()
             if allow_ignore:
-                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {bad!r}")
-            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {bad!r}")
+                raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {bad!r}")
+            raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {bad!r}")
         return int(seq.size)
     if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
         raise TypeError(f"{label} must be a sequence of ints, got {type(seq).__name__}")
@@ -142,12 +144,12 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
                 num = validate_int_arg(tok, label)
             except TypeError:
                 if allow_ignore:
-                    raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}") from None
-                raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}") from None
-        if num > _UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
+                    raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {tok!r}") from None
+                raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {tok!r}") from None
+        if num > UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
             if allow_ignore:
-                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}")
-            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}")
+                raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {tok!r}")
+            raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {tok!r}")
     return len(seq)
 
 
@@ -170,12 +172,14 @@ def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
 
 def load_examples(provider: DatasetProvider, settings: DataSettings) -> Examples:
     """The provider's examples; validates structure and refuses training examples that don't fill one batch."""
+    batch_size = validate_positive_int(settings.batch_size, what="training_config.batch_size")
     train = _validate_example_split(provider.train_examples(), "training")
     raw_val = provider.validation_examples()
     validation = _validate_example_split(raw_val, "validation") if raw_val is not None else None
-    batches = len(train) // settings.batch_size
+    batches = len(train) // batch_size
     if batches == 0:
         raise ValueError(
-            f"{len(train)} training examples do not fill one batch of {settings.batch_size} (training_config.batch_size)"
+            f"{len(train)} training examples do not fill one batch of {batch_size} (training_config.batch_size)"
         )
-    return Examples(train, validation or None, batches)
+    val = validation if validation is not None and len(validation) > 0 else None
+    return Examples(train, val, batches)

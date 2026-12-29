@@ -13,7 +13,7 @@ A model provider makes the model in two steps, so a bad request fails before a d
   ``transformer_config.model_type`` overrides the checkpoint's ``model_type`` when needed).
 - ``register_model_provider`` adds one, for a model from elsewhere (a service's store, random init, or a non-HF
   architecture). Non-HF providers set ``exports_hf = False`` and return ``BuiltModel(model, base, hf_spec=None)``;
-  they train with ``tt`` checkpoints (or no checkpoints) and do not need ``model_source`` or ``hf_spec``.
+  they do not need ``model_source`` or ``hf_spec``.
 """
 
 from __future__ import annotations
@@ -55,9 +55,9 @@ class BuiltModel:
     Attributes:
         model: What trains: a ``LoraModel`` with LoRA, whose adapters alone take a gradient.
         base: The model under the adapters; ``model`` itself without LoRA.
-        hf_spec: The base model's declarative HuggingFace spec (``ttml.formats.hf.HfSpec``), which the ``peft`` and
-            ``hf`` checkpoint formats write by; None when the model has no HF form (it saves ``tt`` checkpoints alone).
-        hf_source_dir: An HF directory whose config and tokenizer files an ``hf`` checkpoint copies.
+        hf_spec: Optional declarative HuggingFace spec (``ttml.formats.hf.HfSpec``) for downstream HF/PEFT export;
+            None when the model has no HuggingFace form.
+        hf_source_dir: Optional HF directory providing config and tokenizer metadata for export.
     """
 
     model: Any
@@ -72,9 +72,8 @@ class ModelProvider(Protocol):
 
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
-        base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``); may be
-            None for non-HF providers using ``tt`` checkpoints.
-        exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need.
+        base_model: Optional base model identifier recorded by downstream checkpoint/export integrations.
+        exports_hf: Whether ``build()`` provides an ``hf_spec`` for HF/PEFT export.
     """
 
     tokenizer: Any
@@ -157,7 +156,34 @@ def _runner_overrides(settings: ModelSettings) -> dict:
     import ttml
 
     runner = ttml.models.RunnerType
-    return {"runner_type": runner.MemoryEfficient if settings.runner_type == "memory_efficient" else runner.Default}
+    if settings.runner_type == "memory_efficient":
+        return {"runner_type": runner.MemoryEfficient}
+    if settings.runner_type == "default":
+        return {"runner_type": runner.Default}
+    raise ValueError(
+        f"transformer_config.runner_type must be 'default' or 'memory_efficient', got {settings.runner_type!r}"
+    )
+
+
+def _validate_placement(raw_placement: Any, resolved_type: Optional[str], mesh: MeshPlan) -> Any:
+    """Parse and validate an explicit ``embedding_placement`` against *resolved_type* and *mesh*."""
+    from ttml.models import EmbeddingPlacement
+
+    if isinstance(raw_placement, EmbeddingPlacement):
+        placement = raw_placement
+    elif isinstance(raw_placement, str):
+        placement = EmbeddingPlacement.from_string(raw_placement)
+    else:
+        raise ValueError(f"transformer_config.embedding_placement must be a placement name, got {raw_placement!r}")
+    if resolved_type is not None and resolved_type != "llama":
+        raise ValueError(
+            f"transformer_config.embedding_placement is only supported for 'llama' models, not {resolved_type!r}"
+        )
+    if not mesh.tensor_parallel and placement != EmbeddingPlacement.Replicated:
+        raise ValueError(
+            f"transformer_config.embedding_placement {placement.value!r} requires device_config.enable_tp: true"
+        )
+    return placement
 
 
 def _placement_overrides(settings: ModelSettings, mesh: MeshPlan, directory: str) -> dict:
@@ -178,36 +204,11 @@ def _placement_overrides(settings: ModelSettings, mesh: MeshPlan, directory: str
 
     resolved_type = settings.model_type if settings.model_type is not None else hf_cfg.get("model_type")
     if settings.embedding_placement is not None:
-        placement = EmbeddingPlacement.from_string(settings.embedding_placement)
-        if resolved_type is not None and resolved_type != "llama":
-            raise ValueError(
-                f"transformer_config.embedding_placement is only supported for 'llama' models, not {resolved_type!r}"
-            )
-        if not mesh.tensor_parallel and placement != EmbeddingPlacement.Replicated:
-            raise ValueError(
-                f"transformer_config.embedding_placement {placement.value!r} requires device_config.enable_tp: true"
-            )
+        placement = _validate_placement(settings.embedding_placement, resolved_type, mesh)
         return {"embedding_placement": placement} if resolved_type == "llama" else {}
     if mesh.tensor_parallel and resolved_type == "llama" and hf_cfg.get("tie_word_embeddings") is True:
         return {"embedding_placement": EmbeddingPlacement.VocabParallel}
     return {}
-
-
-def _check_static_placement(settings: ModelSettings, mesh: MeshPlan) -> None:
-    """Validate explicit ``embedding_placement`` constraints that do not need ``config.json`` before Hub downloads."""
-    if settings.embedding_placement is None:
-        return
-    from ttml.models import EmbeddingPlacement
-
-    placement = EmbeddingPlacement.from_string(settings.embedding_placement)
-    if settings.model_type is not None and settings.model_type != "llama":
-        raise ValueError(
-            f"transformer_config.embedding_placement is only supported for 'llama' models, not {settings.model_type!r}"
-        )
-    if not mesh.tensor_parallel and placement != EmbeddingPlacement.Replicated:
-        raise ValueError(
-            f"transformer_config.embedding_placement {placement.value!r} requires device_config.enable_tp: true"
-        )
 
 
 class HfModelProvider:
@@ -224,8 +225,10 @@ class HfModelProvider:
 
         if not isinstance(settings.name, str) or not settings.name.strip():
             raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
-        read_block(EmptyOptions, settings.options, "training_config.sft_config.model.options")
-        _check_static_placement(settings, mesh)
+        if type(self) is HfModelProvider:
+            read_block(EmptyOptions, settings.options, "model.options")
+        if settings.embedding_placement is not None:
+            _validate_placement(settings.embedding_placement, settings.model_type, mesh)
         self.settings, self.mesh = settings, mesh
         self.directory = resolve_hf_dir(settings.name, settings.revision)
         self.overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}

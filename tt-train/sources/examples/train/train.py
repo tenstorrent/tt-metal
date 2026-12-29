@@ -42,10 +42,13 @@ from ttml.common.performance import (
     get_device_peak_tflops_bf16,
 )
 from ttml.common.schedulers import (
+    DEFAULT_MIN_LR_RATIO as _WARMUP_LINEAR_MIN_LR_FRACTION,
+    DEFAULT_WARMUP_RATIO as _WARMUP_LINEAR_WARMUP_FRACTION,
     build_lr_lambda as _build_lr_lambda,
     resolve_effective_max_steps as _resolve_effective_max_steps,
     resolve_warmup_steps as _resolve_warmup_steps,
 )
+from ttml.common.utils import UINT32_MAX as _MAX_RANDOM_SEED
 from ttml.common.utils import (
     build_mesh,
     create_optimizer,
@@ -89,10 +92,6 @@ MemoryUsageTracker = ttml.core.utils.MemoryUsageTracker
 
 
 # ── Training config ───────────────────────────────────────────────────────────
-
-# Defaults for the warmup_linear schedule; overridable via training_config.
-_WARMUP_LINEAR_WARMUP_FRACTION = 0.1
-_WARMUP_LINEAR_MIN_LR_FRACTION = 0.01
 
 
 class TrainingConfig(BaseTrainingConfig):
@@ -281,8 +280,6 @@ def build_lr_lambda(training_cfg: TrainingConfig, total_steps: int) -> Callable[
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
-
-_MAX_RANDOM_SEED = 2**32 - 1
 
 
 def _extract_last_step_logits(logits: ttml.autograd.Tensor) -> ttml.autograd.Tensor:

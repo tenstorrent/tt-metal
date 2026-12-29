@@ -35,7 +35,7 @@ def provider(vocab: int = 128) -> InMemoryProvider:
     return InMemoryProvider(examples(8, seed=0, vocab=vocab), examples(3, seed=1, vocab=vocab))
 
 
-def job_config(model_source="org/dummy", out=None, lora=True, fmt=None, **keys) -> dict:
+def job_config(model_source="org/dummy", lora=True, **keys) -> dict:
     """A small SFT run in train.py's YAML layout."""
     sft: dict[str, Any] = {"data": {"provider": "in_memory"}}
     if lora:
@@ -50,9 +50,6 @@ def job_config(model_source="org/dummy", out=None, lora=True, fmt=None, **keys) 
         "optimizer": {"type": "AdamW", "lr": 1e-3},
         "sft_config": sft,
     }
-    if out is not None:
-        training.update(checkpoint_dir=str(out), model_save_interval=2)
-        sft["checkpoint"] = {"format": fmt or ("peft" if lora else "hf")}
     for key, value in keys.items():
         (sft if key in SFT_KEYS else training)[key] = value
     return {"training_config": training, "transformer_config": {"max_sequence_length": SEQ}}
@@ -132,12 +129,12 @@ def refused_before_device(
     return record
 
 
-def snapshot_registries(*, include_plugins: bool = False) -> list[tuple[dict, dict]]:
+def snapshot_registries() -> list[tuple[dict, dict]]:
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")
     sft = importlib.import_module("ttml.jobs.strategies.sft")
     strategy = importlib.import_module("ttml.jobs.strategies")
-    saved = [
+    return [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
         (sft._LOSSES._factories, dict(sft._LOSSES._factories)),
@@ -145,10 +142,6 @@ def snapshot_registries(*, include_plugins: bool = False) -> list[tuple[dict, di
         (strategy._BY_CONFIG_KEY, dict(strategy._BY_CONFIG_KEY)),
         (ttml.optimizers._py_optimizer_registry, dict(ttml.optimizers._py_optimizer_registry)),
     ]
-    if include_plugins:
-        plugins = importlib.import_module("ttml.jobs.plugins")
-        saved.append((plugins._loaded, dict(plugins._loaded)))
-    return saved
 
 
 def restore_registries(saved: list[tuple[dict, dict]]) -> None:

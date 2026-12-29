@@ -11,7 +11,7 @@ A config selects SFT when its ``training_config`` has an ``sft_config`` block:
       sft_config:
         model: {provider: hf, revision: null, options: {}}    # how training_config.model_source is found
         lora: {r: 8, alpha: 16, target_modules: [q_proj, v_proj]}   # unset: every weight trains
-        data: {provider: sst2, options: {}, shuffle: true}
+        data: {provider: in_memory, options: {}, shuffle: true}
         loss: {type: cross_entropy, options: {}}              # unset: SFTTrainer's default loss
         eval_on_start: true       # validate before the first step
         eval_on_end: true         # and after the last
@@ -27,9 +27,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from ttml.common.utils import UINT32_MAX
+from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX
 
 from .._block import (
     Block,
@@ -78,6 +78,13 @@ class _LoraBlock(Block):
     dropout: FiniteFloat = Field(default=0.0, ge=0.0, lt=1.0)
     target_modules: list[NonEmptyStr] = Field(min_length=1)
     use_rslora: StrictBool = False
+
+    @field_validator("target_modules", mode="before")
+    @classmethod
+    def _reject_non_sequence(cls, value: Any) -> Any:
+        if isinstance(value, NON_SEQ_ITERABLES) or not isinstance(value, Sequence):
+            raise ValueError(f"must be a sequence of projection names, got {value!r}")
+        return list(value)
 
 
 class ModelSource(Block):
@@ -144,7 +151,9 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
     if block.model.provider == "hf" and tc.model_source is None:
         raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
 
-    validation_batch_size = tc.validation_batch_size if tc.validation_batch_size is not None else max(tc.batch_size // 2, 1)
+    validation_batch_size = (
+        tc.validation_batch_size if tc.validation_batch_size is not None else max(tc.batch_size // 2, 1)
+    )
     transformer = read_transformer(yaml_config)
 
     lora_cfg: Optional[LoraConfig] = None
@@ -276,7 +285,7 @@ def build_trainer(
         examples.train, collate, batch_size=batch_size, shuffle=config.data.shuffle, drop_last=True, seed=run.seed
     )
     val_loader = None
-    if examples.validation:
+    if examples.validation is not None and len(examples.validation) > 0:
         val_batch = config.data.validation_batch_size
         val_loader = InMemoryDataloader(
             examples.validation, partial(collate, batch_size=val_batch), batch_size=val_batch, drop_last=False
@@ -285,6 +294,8 @@ def build_trainer(
     if config.loss is not None:
         context = LossContext(model=built.model, tokenizer=tokenizer, config=config)
         loss = _LOSSES.get(config.loss.type)(dict(config.loss.options), context)
+        if not callable(loss):
+            raise TypeError(f"loss factory {config.loss.type!r} must return a callable, got {type(loss).__name__}")
     return SFTTrainer(
         built.model,
         train_loader,
@@ -331,13 +342,14 @@ class SFTStrategy:
         # Resolve model and data (still with no device open).
         model = build_model_provider(config.model, mesh)
         tokenizer = getattr(model, "tokenizer", None)
+        _pad_token_id(tokenizer)
         data_provider = (
             dataset
             if dataset is not None
             else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
         )
         examples = load_examples(data_provider, config.data)
-        if examples.validation:
+        if examples.validation is not None and len(examples.validation) > 0:
             mesh.check_batch(
                 config.data.validation_batch_size,
                 "training_config.validation_batch_size (by default half of training_config.batch_size)",

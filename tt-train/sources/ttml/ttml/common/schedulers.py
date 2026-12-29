@@ -30,7 +30,11 @@ def resolve_effective_max_steps(
         caps.append(max_steps)
     if num_epochs is not None and num_epochs > 0:
         if epoch_units is not None:
+            from ttml.common.utils import validate_positive_int
+
             num, den = epoch_units
+            num = validate_positive_int(num, what="epoch_units[0]")
+            den = validate_positive_int(den, what="epoch_units[1]")
             epoch_steps = max(1, (num_epochs * num + den - 1) // den)
         else:
             epoch_steps = max(1, math.ceil(num_epochs * steps_per_epoch))
@@ -60,7 +64,11 @@ def build_lr_lambda(
     ``warmup_linear`` runs linear warmup followed by linear decay to *min_lr_ratio* over *lr_schedule_steps*
     (or *total_steps* when 0); anything else returns a constant factor of ``1.0``."""
     if scheduler_type == "warmup_linear":
+        if lr_schedule_steps < 0:
+            raise ValueError(f"lr_schedule_steps must be >= 0, got {lr_schedule_steps}")
         horizon = lr_schedule_steps or total_steps
+        if horizon <= 0:
+            raise ValueError(f"total_steps must be positive for warmup_linear, got {horizon}")
         sched = SpeedrunScheduler(
             SpeedrunSchedulerConfig(
                 max_lr=1.0,

@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Mapping, Optional, TypeVar
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt, ValidationError, model_validator
+from pydantic_core import PydanticUndefined
 
 from ttml.common.utils import validate_finite_float, validate_non_empty_str
 
@@ -38,7 +39,7 @@ class Block(BaseModel):
     """A pydantic model that refuses unknown fields and non-finite numbers, so a misspelled or invalid setting fails
     instead of training with its default."""
 
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, protected_namespaces=())
 
 
 class DefaultedBlock(Block):
@@ -50,8 +51,12 @@ class DefaultedBlock(Block):
     def _null_as_default(cls, data: Any) -> Any:
         if not isinstance(data, Mapping):
             return data
-        defaults = {(f.alias or name): f.default for name, f in cls.model_fields.items()}
-        return {k: v for k, v in data.items() if not (v is None and k in defaults and defaults[k] is not None)}
+        has_default = {
+            (f.alias or name)
+            for name, f in cls.model_fields.items()
+            if (f.default is not PydanticUndefined and f.default is not None) or f.default_factory is not None
+        }
+        return {k: v for k, v in data.items() if not (v is None and k in has_default)}
 
 
 class EmptyOptions(Block):
@@ -72,7 +77,7 @@ def read_block(block: type[B], raw: Any, where: str) -> B:
             problem = f"{where}.{field}" if field else where
             problem += f": {issue['msg'].removeprefix('Value error, ')}"
             if issue["type"] == "extra_forbidden" and len(issue["loc"]) == 1:
-                allowed = ", ".join(block.model_fields)
+                allowed = ", ".join(f.alias or name for name, f in block.model_fields.items())
                 problem += f" (it takes {allowed})" if allowed else " (it takes no fields)"
             problems.append(problem)
         raise ValueError("\n".join(problems)) from None

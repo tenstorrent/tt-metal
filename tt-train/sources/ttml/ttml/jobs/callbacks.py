@@ -14,7 +14,7 @@ from ttml.trainers import TrainerCallback
 class JobCallback(TrainerCallback):
     """A ``TrainerCallback`` (all of the trainer's hooks) with the two hooks only ``TrainingJob`` fires:
 
-    - ``on_setup_error(job, exception)``: ``setup`` failed: a config or a check, a plug-in, the device, the model.
+    - ``on_setup_error(job, exception)``: ``setup`` failed: a config or a check, the device, the model.
       There may be no trainer yet.
     - ``on_train_error(trainer, exception)``: ``train`` raised, a callback's exception (a cancellation, say) included.
       The trainer's ``on_train_end`` doesn't fire.
