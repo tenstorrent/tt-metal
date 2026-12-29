@@ -217,7 +217,8 @@ inline void calculate_sfpu_binary(
             sfpi::vFloat in0_r = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
             result = result * in0_r;
             sfpi::vFloat in1_r = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-            // calculate_log_body already returns NaN for a NaN in1; this only adds ln(negative) = NaN.
+            // calculate_log_body already returns NaN for negative and NaN in1. It maps -0.0 and negative
+            // denormals to -inf (its normalisation makes them +0); this keeps those lanes at NaN.
             v_if(in1_r < 0.0f) { result = nan; }
             v_endif;
             // torch.xlogy(0, y) == 0 for any non-NaN y; setsgn clears the sign (SFPSETCC is unspecified for -0.0).
