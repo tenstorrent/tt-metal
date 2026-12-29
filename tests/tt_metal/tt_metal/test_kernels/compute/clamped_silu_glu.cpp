@@ -44,10 +44,11 @@ void kernel_main() {
     // format registers.
     compute_kernel_hw_startup(cb_gate, cb_out);
     copy_init(cb_gate);
-    // Stands in for an earlier op that owned Prgm0. Every case runs against it, so an init that
-    // stops repairing Prgm0 fails the ULP bar. Any value but 2.0 does it: Prgm0 is read only as
-    // `x*y - Prgm0` to gate a Newton step, and x*y is ~1, so anything below ~1 skips refinement.
+    // Stands in for an earlier op that owned Prgm0 and Prgm1. Every case runs against them, so an init that
+    // stops repairing either one fails the ULP bar. The bf16 arm reads Prgm0 = 2.0 and Prgm1 = 1/ln2. The fp32
+    // arm reads Prgm1 only. 0.125 and 0.5 are far from both values.
     MATH((sfpi::vConstFloatPrgm0 = 0.125f));
+    MATH((sfpi::vConstFloatPrgm1 = 0.5f));
     clamped_silu_glu_tile_init();
 
     for (uint32_t t = 0; t < num_tiles; ++t) {

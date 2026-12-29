@@ -1251,12 +1251,12 @@ SfpuBinaryRemainder:
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 5 variants / 82k lanes'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 16, note: 'bh: max 16 ULP, 5 variants / 66k lanes'}
 SfpuClampedSiluGlu:
-- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
-- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 0 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
-- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result; 0 where the logistic factor underflows (floor: the largest such golden)'}
-- {input: Float16_b, output: Float32, dest: 'Yes', measured: 4, near_zero_atol: 8.734557265504937e-36, note: 'bh: max 4 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
-- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 1.0203290965137456e-35, note: 'bh: max 1 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
-- {input: Float32, output: Float32, dest: 'Yes', measured: 3, near_zero_atol: 1.022244512326972e-35, note: 'bh: max 3 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, note: 'bh: max 1 ULP, 1 variants / 33k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 0 ULP in the sweep, 1 variants / 33k lanes; the sweep does not reach gate 5.9375 with up 1.0, which is 1 ULP'}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 2, note: 'bh: max 2 ULP, 1 variants / 33k lanes'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 1 variants / 16k lanes'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 2, note: 'bh: max 2 ULP, 1 variants / 16k lanes'}
 SfpuElwEq:
 - {output: Float16, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}
 - {output: Float16_b, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}

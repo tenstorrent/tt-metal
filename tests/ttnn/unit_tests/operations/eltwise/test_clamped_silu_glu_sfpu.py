@@ -32,11 +32,14 @@ IN_DTYPES = {
 }
 OUT_PAGE_BYTES = TILE_ELEMS * 2  # the output CB is bf16
 
-# The op always packs bf16, so the bf16 arm is gated in ULP (measured worst case: 0.89). The bar also
-# catches an init that leaves vConstFloatPrgm0 unrepaired: 2.54 ULP in bf16 dst, 1.82 in fp32 dst.
-# bfp8_b quantizes the inputs before the op runs, so that arm is gated by PCC only.
+# The op always packs bf16, so the bf16 arm is gated in ULP (measured worst case: 0.52). The bar also
+# catches an init that leaves vConstFloatPrgm0 or vConstFloatPrgm1 unrepaired. Prgm0 unrepaired: 480 ULP in
+# bf16 dst. Prgm1 unrepaired: over 1e13 ULP in bf16 and fp32 dst.
 BF16_ULP = 2
 OFF_BY_ONE_RATE = 0.02  # share of lanes that may differ from the correctly rounded bf16 value (bf16 Dest arm)
+SMALLEST_NORMAL = 2.0**-126
+# The kernel's relative error is below 2^-13, so a product this close to the smallest normal float may go either way.
+FLUSH_EDGE_BAND = 2.0**-12
 BF16_PCC = 0.999
 BFP8_PCC = 0.99
 
@@ -158,6 +161,76 @@ def test_clamped_silu_glu_below_sigmoid_underflow(device, fp32_dest, up_value):
     assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=BF16_ULP)
 
 
+@pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")
+@pytest.mark.parametrize("fp32_dest", [False, True], ids=["bf16_dst", "fp32_dst"])
+def test_clamped_silu_glu_below_silu_underflow(device, fp32_dest):
+    """gate in [-94.0, -92.0] with up = LIMIT: silu(gate) is below the smallest normal float, but silu(gate) * up
+    is still normal (down to gate = -94.18). The reference is silu(gate) * up in float64, rounded to bf16. The
+    result must not flush to 0 there."""
+    page_bytes = IN_DTYPES["bf16"][1]
+    gate_values = torch.arange(-94.0, -91.9, 0.5).to(torch.bfloat16)  # the 5 bf16 values in the window
+    gate_t = gate_values.repeat(TILE_ELEMS // gate_values.numel() + 1)[:TILE_ELEMS]
+    up_t = torch.full((TILE_ELEMS,), LIMIT, dtype=torch.bfloat16)
+
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, page_bytes, fp32_dest)
+
+    g64 = gate_t.to(torch.float64)
+    reference = (g64 / (1.0 + torch.exp(-g64)) * LIMIT).to(torch.bfloat16)
+    assert (actual != 0).all(), "clamped_silu_glu flushed a normal result to 0 for gate in [-94.0, -92.0]"
+    assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=BF16_ULP)
+
+
+def _check_flush_edge(actual, gate_t, up_t):
+    """The result is 0 exactly where silu(gate) * up is subnormal. A product within FLUSH_EDGE_BAND of the
+    smallest normal float may go either way."""
+    g64 = gate_t.to(torch.float64)
+    exact = g64 / (1.0 + torch.exp(-g64)) * up_t.to(torch.float64)
+    magnitude = exact.abs()
+    normal = magnitude >= SMALLEST_NORMAL * (1 + FLUSH_EDGE_BAND)
+    flushed = magnitude < SMALLEST_NORMAL * (1 - FLUSH_EDGE_BAND)
+    assert normal.any() and flushed.any(), "the lanes must lie on both sides of the edge"
+
+    logger.debug(f"{int(normal.sum())} normal lanes, {int(flushed.sum())} flushed lanes")
+    assert (actual[normal] != 0).all(), "clamped_silu_glu flushed a normal product to 0"
+    assert (actual[flushed] == 0).all(), "clamped_silu_glu returned non-zero for a product below the smallest normal"
+    assert_with_ulp(
+        expected_result=exact[normal].to(torch.bfloat16), actual_result=actual[normal], ulp_threshold=BF16_ULP
+    )
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")
+@pytest.mark.parametrize("fp32_dest", [False, True], ids=["bf16_dst", "fp32_dst"])
+def test_clamped_silu_glu_flush_edge_negative_gate(device, fp32_dest):
+    """Every bf16 gate in [-96, -90] with up in {1, 2, 4, 8, 10, -10}. The edge between a normal and a flushed
+    product is at gate = -91.86 for up = 1 and at gate = -94.18 for up = 10."""
+    gates = _bf16_values(90.0, 96.5)
+    gates = gates[gates < 0]
+    ups = torch.tensor([1.0, 2.0, 4.0, 8.0, LIMIT, -LIMIT], dtype=torch.bfloat16)
+    pairs = torch.cartesian_prod(gates.to(torch.float32), ups.to(torch.float32)).to(torch.bfloat16)
+    lanes = pairs.repeat(TILE_ELEMS // pairs.shape[0] + 1, 1)[:TILE_ELEMS]
+    gate_t, up_t = lanes[:, 0].contiguous(), lanes[:, 1].contiguous()
+
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, IN_DTYPES["bf16"][1], fp32_dest)
+    _check_flush_edge(actual, gate_t, up_t)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")
+def test_clamped_silu_glu_flush_edge_tiny_gate(device):
+    """Gate near the smallest normal float, where silu(gate) = gate / 2 is subnormal for 2^-126 <= |gate| < 2^-125
+    but silu(gate) * up is normal for up >= 2. bf16 Dest only: fp32 Dest adds 2^-127 to a bf16 input this small
+    before the kernel runs."""
+    exponents = range(-126, -121)
+    magnitudes = torch.tensor([m * 2.0**e for e in exponents for m in (1.0, 1.5)], dtype=torch.float32)
+    gates = torch.cat([magnitudes, -magnitudes]).to(torch.bfloat16)
+    ups = torch.tensor([1.0, 2.0, 4.0, LIMIT, -LIMIT], dtype=torch.bfloat16)
+    pairs = torch.cartesian_prod(gates.to(torch.float32), ups.to(torch.float32)).to(torch.bfloat16)
+    lanes = pairs.repeat(TILE_ELEMS // pairs.shape[0] + 1, 1)[:TILE_ELEMS]
+    gate_t, up_t = lanes[:, 0].contiguous(), lanes[:, 1].contiguous()
+
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, IN_DTYPES["bf16"][1], fp32_dest=False)
+    _check_flush_edge(actual, gate_t, up_t)
+
+
 def _bf16_values(low, high):
     """Every bf16 value with low <= |x| < high."""
     patterns = torch.arange(2**16, dtype=torch.int32)
@@ -169,20 +242,22 @@ def _bf16_values(low, high):
 
 @pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for BH only")
 @pytest.mark.parametrize("up_value", [1.0, LIMIT], ids=["up_1", "up_limit"])
-def test_clamped_silu_glu_bf16_dst_rounding(device, up_value):
+@pytest.mark.parametrize("fp32_dest", [False, True], ids=["bf16_dst", "fp32_dst"])
+def test_clamped_silu_glu_dst_rounding(device, fp32_dest, up_value):
     """For every bf16 gate with 2^-12 <= |gate| < 16, the result must be the correctly rounded value or its
-    neighbour, and at most OFF_BY_ONE_RATE of the lanes may be the neighbour."""
+    neighbour, and at most OFF_BY_ONE_RATE of the lanes may be the neighbour. In fp32 Dest with up = 1, gate = 5.9375
+    and gate = 2^-7 come out one ULP off."""
     gate_t = _bf16_values(2.0**-12, 16.0)
     assert gate_t.numel() == 4 * TILE_ELEMS
     up_t = torch.full_like(gate_t, up_value)
 
-    actual = _run(device, gate_t, up_t, ttnn.bfloat16, IN_DTYPES["bf16"][1], fp32_dest=False)
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, IN_DTYPES["bf16"][1], fp32_dest)
 
     gate_c = gate_t.to(torch.float64).clamp(max=LIMIT)
     reference = (gate_c / (1.0 + torch.exp(-gate_c)) * up_value).to(torch.bfloat16)
     assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=1)
     off_by_one = int((actual != reference).sum())
-    logger.debug(f"up={up_value}: {off_by_one} of {gate_t.numel()} lanes are one ULP off")
+    logger.debug(f"fp32_dest={fp32_dest} up={up_value}: {off_by_one} of {gate_t.numel()} lanes are one ULP off")
     assert off_by_one <= OFF_BY_ONE_RATE * gate_t.numel(), (
         f"{off_by_one} of {gate_t.numel()} lanes are one ULP off the correctly rounded bf16 value, "
         f"the bound is {OFF_BY_ONE_RATE:.0%}"

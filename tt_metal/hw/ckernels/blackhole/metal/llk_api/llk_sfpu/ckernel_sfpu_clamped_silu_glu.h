@@ -16,9 +16,13 @@
 // gate and up are pinned in dst simultaneously, so the activation runs in one pass with no
 // intermediate materialized to L1/DRAM. See api/compute/clamped_silu_glu.h for the kernel-facing API.
 //
-// silu comes from _sfpu_silu_bf16_ and _sfpu_silu_fp32_. Both read vConstFloatPrgm0 = 2.0f for the reciprocal
-// and vConstFloatPrgm1 = 1/ln2 for the exp. Nothing on the binary SFPU init path programs them, and a wrong
-// value yields a wrong result with no fault, so clamped_silu_glu_init below is mandatory.
+// silu comes from _sfpu_silu_bf16_ and _sfpu_silu_fp32_. The bf16 arm reads vConstFloatPrgm0 = 2.0f for the
+// reciprocal and vConstFloatPrgm1 = 1/ln2 for the exp. The fp32 arm reads only Prgm1. Nothing on the binary
+// SFPU init path programs them, and a wrong value yields a wrong result with no fault, so clamped_silu_glu_init
+// below is mandatory.
+//
+// silu(gate) is subnormal below gate = -91.86, but the product with up = 10 is normal down to gate = -94.18. The
+// helpers return silu(gate) at a power-of-two scale and the kernel removes the scale after it multiplies by up.
 
 namespace ckernel::sfpu {
 
@@ -49,6 +53,8 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
     constexpr float limit = Config::limit;
     constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
 
+    constexpr float unscale = is_fp32_dest_acc_en ? SILU_FP32_UNSCALE : SILU_BF16_SCALE;
+
     HoistedIf<!is_fp32_dest_acc_en> c1 = SILU_CUBIC_C1, c2 = SILU_CUBIC_C2, c3 = SILU_CUBIC_C3;
     HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = EXP_FP32_NEG_LN2_LO, p1 = EXP_FP32_P1;
 #pragma GCC unroll 8
@@ -63,15 +69,16 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
         // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value.
         sfpi::vFloat silu;
         if constexpr (is_fp32_dest_acc_en) {
-            silu = _sfpu_silu_fp32_</*accurate_recip=*/true>(gate, neg_ln2_hi, neg_ln2_lo, p1);
+            silu = _sfpu_silu_fp32_</*accurate_recip=*/true, /*scaled=*/true>(gate, neg_ln2_hi, neg_ln2_lo, p1);
         } else {
-            silu = _sfpu_silu_bf16_(gate, 1.0f, c1, c2, c3);
+            silu = _sfpu_silu_bf16_</*scaled=*/true>(gate, 1.0f /*c0*/, c1, c2, c3);
         }
 
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
         up = sfpi::clamp(up, -limit, limit);
 
         sfpi::vFloat result = silu * up;
+        result = result * unscale;
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }

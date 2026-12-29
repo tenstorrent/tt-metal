@@ -24,6 +24,10 @@
 // silu comes from _sfpu_silu_bf16_ and _sfpu_silu_fp32_ below. Both take their reciprocal from _sfpu_reciprocal_,
 // which requires vConstFloatPrgm0 to hold 2.0f. Nothing on the binary SFPU init path programs it, so
 // clamped_silu_glu_init is used.
+//
+// The result flushes to 0 only where the product silu(gate) * up is below the smallest normal float. silu(gate)
+// alone is subnormal below gate = -91.86, but the product with up = 10 is normal down to gate = -94.18. The
+// helpers return silu(gate) at a power-of-two scale, and the kernel removes the scale after it multiplies by up.
 
 namespace ckernel::sfpu {
 
@@ -36,12 +40,20 @@ constexpr float SILU_BF16_UNSCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  /
 constexpr int SILU_FP32_SHIFT = 49;
 constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  // 2^-49
 constexpr float SILU_FP32_CLAMP = -122.0f;
+constexpr float SILU_BF16_ONE_K = __builtin_ldexpf(1.0f, SILU_BF16_SHIFT);  // 2^32, 1.0 at the scale of tk
+constexpr float SILU_FP32_ONE_K = __builtin_ldexpf(1.0f, SILU_FP32_SHIFT);  // 2^49, 1.0 at the scale of tk
 constexpr float SILU_ONE_LN2 = 1.442695f;
+constexpr int SILU_EXP_BIAS = 127;  // float32 exponent bias
 
 static_assert(
-    SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + 127 > -0.5f &&
-        SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + 127 < 0.5f,
+    SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + SILU_EXP_BIAS > -0.5f &&
+        SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + SILU_EXP_BIAS < 0.5f,
     "P must be 0 at the clamp");
+
+// A constant that the loop reads in every iteration. When COND is true, it is a vFloat that the kernel loads once
+// before the loop and keeps in an LReg. Otherwise it is a float which sfpi loads again where it is used.
+template <bool COND>
+using HoistedIf = std::conditional_t<COND, sfpi::vFloat, float>;
 
 // The 2^f polynomial of the bf16 arm: p(f) = 1 + c1 f + c2 f^2 + c3 f^3 for f in [0, 1). It is the minimax fit
 // with p(0) = 1 and p(f) < 2, so setexp is valid. Its relative error is 8.6e-5. A tiny gate gives f = 0 and p = 1.
@@ -57,24 +69,26 @@ constexpr float SILU_CUBIC_C3 = __builtin_ldexpf(0.0770675986f, -69);
 // wherever silu(x) is one and 0 elsewhere.
 // The exp_21f construction of _sfpu_exp_21f_bf16_ gives tk. Its bias is 127 + 32 and its
 // xlog2 clamps at 0.
-sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
+//
+// The result is silu(x) * 2^32 and the caller removes the 2^-32. For x >= 0 the numerator is x * 2^32, so every
+// lane carries the same scale. A caller that multiplies by a factor before it removes the scale keeps a result
+// that is normal even when silu(x) alone is subnormal.
+// c1, c2 and c3 are SILU_CUBIC_C1..C3, as floats or as vFloats that the kernel loaded before its loop.
+template <typename C1, typename C2, typename C3>
+sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C1 c1, C2 c2, C3 c3) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
-    sfpi::vFloat xlog2 = sfpi::max(na * SILU_ONE_LN2 + (127.0f + SILU_BF16_SHIFT), 0.0f);
+    sfpi::vFloat xlog2 = sfpi::max(na * SILU_ONE_LN2 + static_cast<float>(SILU_EXP_BIAS + SILU_BF16_SHIFT), 0.0f);
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
     sfpi::vInt e = sfpi::exexp(z, sfpi::ExponentMode::Biased);
     sfpi::vMag m = sfpi::exman(z);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
-    frac = PolynomialEvaluator::eval(frac, 1.0f, SILU_CUBIC_C1, SILU_CUBIC_C2, SILU_CUBIC_C3);
+    frac = PolynomialEvaluator::eval(frac, 1.0f /*c0*/, c1, c2, c3);
     sfpi::vFloat tk = sfpi::setexp(frac, e);
     sfpi::vFloat d = tk * SILU_BF16_UNSCALE + 1.0f;  // 1 + t, in [1, 2]
-    sfpi::vFloat y = _sfpu_reciprocal_<1>(d);
-    // Numerator is x for x >= 0 and x * t for x < 0
-    v_if(x < 0.0f) {
-        x = x * tk;
-        x = x * SILU_BF16_UNSCALE;
-    }
+    sfpi::vFloat y = _sfpu_reciprocal_</*max_iter=*/1>(d);
+    v_if(x >= 0.0f) { tk = SILU_BF16_ONE_K; }
     v_endif;
-    return x * y;
+    return (x * tk) * y;
 }
 
 // t = e^-|x| is in (0, 1] and does not overflow.
@@ -92,10 +106,12 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
 //      So -inf gives x * tk = -inf * 0 = NaN and +inf gives denominator d = 1 + t = 1.
 //      For x >= -91.9 (j >= -133) the field is at least 43 and P is a normal float.
 //   4. t = tk * 2^-49. When 2^j is subnormal, t flushes to 0 and d = 1 + t = 1.
-//   5. For x < 0, the numerator is (x * tk) * 2^-49.
-//      x * tk is 2^49 times larger than x * t, so it is a normal float. If x * tk is subnormal, the result flushes to
-//      0.
+//   5. For x < 0, the numerator is x * tk, which is 2^49 times larger than x * t. For x >= 0, the numerator is x *
+//   2^49.
 //   6. 1/d is _sfpu_reciprocal_<2>.
+//
+// The result is silu(x) * 2^49 and the caller removes the 2^-49. A caller that multiplies by a factor before it
+// removes the scale keeps a result that is normal even when silu(x) is subnormal.
 sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
     sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
@@ -103,17 +119,13 @@ sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x) {
     sfpi::vFloat r = _sfpu_exp_fp32_split_(nc, i);
 
     sfpi::vFloat one = 1.0f;
-    sfpi::vFloat p = sfpi::setexp(one, i + (SILU_FP32_SHIFT + 127));
+    sfpi::vFloat p = sfpi::setexp(one, i + (SILU_FP32_SHIFT + SILU_EXP_BIAS));
     sfpi::vFloat tk = r * p;
     sfpi::vFloat d = tk * SILU_FP32_UNSCALE + 1.0f;  // 1 + t
-    sfpi::vFloat y = _sfpu_reciprocal_<2>(d);
-    // Numerator is x for x >= 0 and x * t for x < 0
-    v_if(x < 0.0f) {
-        x = x * tk;
-        x = x * SILU_FP32_UNSCALE;
-    }
+    sfpi::vFloat y = _sfpu_reciprocal_</*max_iter=*/2>(d);
+    v_if(x >= 0.0f) { tk = SILU_FP32_ONE_K; }
     v_endif;
-    return x * y;
+    return (x * tk) * y;
 }
 
 // Distinct from ckernel::sfpu::calculate_swiglu (moe_gpt/device/kernels/swiglu_sfpu.h), the
@@ -168,26 +180,31 @@ template <bool is_fp32_dest_acc_en, int ITERATIONS = 8, class Config = ClampedSi
 inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
     constexpr float limit = Config::limit;
     constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    constexpr float unscale = is_fp32_dest_acc_en ? SILU_FP32_UNSCALE : SILU_BF16_UNSCALE;
+
+    HoistedIf<!is_fp32_dest_acc_en> c1 = SILU_CUBIC_C1, c2 = SILU_CUBIC_C2, c3 = SILU_CUBIC_C3;
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
-        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
 
         // The gate half clamps only the top, the up half clamps both ends. The asymmetry is
         // the model's (DeepseekV4Experts._apply_gate for the routed experts this kernel serves,
         // and DeepseekV4MLP.forward for the dense/shared one), not a saturation bound.
         gate = sfpi::min(gate, limit);
-        up = sfpi::clamp(up, -limit, limit);
 
         // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value.
         sfpi::vFloat silu;
         if constexpr (is_fp32_dest_acc_en) {
             silu = _sfpu_silu_fp32_(gate);
         } else {
-            silu = _sfpu_silu_bf16_(gate);
+            silu = _sfpu_silu_bf16_(gate, c1, c2, c3);
         }
 
+        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+        up = sfpi::clamp(up, -limit, limit);
+
         sfpi::vFloat result = silu * up;
+        result = result * unscale;
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }

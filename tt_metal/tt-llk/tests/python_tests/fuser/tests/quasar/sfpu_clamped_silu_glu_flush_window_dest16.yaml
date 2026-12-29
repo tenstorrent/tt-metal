@@ -1,5 +1,8 @@
 # clamped_silu_glu on gate in [-91.5, -87.5], where sigmoid(gate) is subnormal but silu(gate) * up is a normal float,
-# with up 1 or 10. atol is about the smallest normal, so a result flushed to 0 fails.
+# and on gate in [-94.0, -92.0], where silu(gate) is subnormal and silu(gate) * up is normal only for a large up.
+# Up is 1, 2, 5 or 10. The edge is at gate -91.86 for up 1, -92.56 for up 2, -93.48 for up 5 and -94.18 for up 10.
+# atol is about the smallest normal, so a result flushed to 0 fails. Past the edge the product is subnormal, and a
+# result of 0 passes.
 # Bfloat16 in and out, 16-bit Dest. rtol: two bf16 ulps.
 
 dest_acc: false
@@ -11,12 +14,15 @@ operands:
     stimuli:
       include:
         - [-91.5, -87.5]
+        - [-94.0, -92.0]
   - name: "up"
     dims: [32, 32]
     format: [Float16_b]
     stimuli:
       include:
         - 1.0
+        - 2.0
+        - 5.0
         - 10.0
   - name: "sfpu_out"
     dims: [32, 32]
