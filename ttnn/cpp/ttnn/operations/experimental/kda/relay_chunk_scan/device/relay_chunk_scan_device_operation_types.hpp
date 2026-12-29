@@ -5,9 +5,11 @@
 
 #include <array>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -18,6 +20,28 @@ namespace ttnn::experimental::prim {
 // the first rank, the final carry on every other).
 inline constexpr uint32_t relay_semaphores = 2;
 
+struct RelayGate {
+    uint32_t num_heads;
+    tt::tt_metal::MathFidelity math_fidelity;
+    float epsilon;
+
+    uint32_t batches(uint32_t heads) const {
+        TT_FATAL(
+            num_heads > 0 && heads % num_heads == 0,
+            "relay_chunk_scan: num_heads {} must be positive and divide B*H = {}",
+            num_heads,
+            heads);
+        return heads / num_heads;
+    }
+};
+
+struct RelayRawOutput {
+    uint32_t value_dim;
+    uint32_t updates_per_token;
+};
+
+using RelayOutput = std::variant<RelayGate, RelayRawOutput>;
+
 struct RelayChunkScanParams {
     uint32_t sequence_parallel_axis;
     uint32_t local_rows;
@@ -26,11 +50,7 @@ struct RelayChunkScanParams {
     // corrects its j-th share of the chunks), then two sender cores per link: the relay's, and the final carry's
     // second, then the relay cores (RelayPlacement::slot: each runs the hop of up to two heads of one link).
     std::vector<tt::tt_metal::CoreCoord> cores;
-    // The gated output norm: heads per batch (the output is [B, T, H*V]), the output gate's math fidelity, epsilon,
-    // and the output's dtype and memory.
-    uint32_t num_heads;
-    tt::tt_metal::MathFidelity gate_math_fidelity;
-    float norm_epsilon;
+    RelayOutput output;
     tt::tt_metal::DataType output_dtype;
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
@@ -39,9 +59,6 @@ struct RelayChunkScanParams {
     std::array<uint32_t, relay_semaphores> semaphore_addresses{};
     uint32_t slab_index_scale = 1;
     uint32_t slab_index_offset = 0;
-    // Nonzero for head-major FP32 outputs before the model-specific gate and norm.
-    uint32_t raw_output_width = 0;
-    uint32_t updates_per_token = 1;
 };
 
 // Each landing shard holds one or two heads, with an entry state and a final state per head.
@@ -60,7 +77,7 @@ struct RelayChunkScanInputs {
     Tensor landing;
     // L1, height-sharded over the correction cores, the same bytes on each: the output gate's K blocks of x and W. Only
     // used within the call: allocated right before it, it lands in whatever L1 the layer has freed by then.
-    std::optional<Tensor> gate_workspace;
+    std::optional<Tensor> gate_workspace = std::nullopt;
     // The rank's final transition in complement form, which the first rank applies to the relayed final state when
     // the interval ends in a separated tail, and the optional exclusive valid end that decides it.
     Tensor final_e;
@@ -68,11 +85,11 @@ struct RelayChunkScanInputs {
     std::optional<Tensor> actual_end;
     // The gated output norm: its gate x @ W from the [B, T, X] input x and the [X, H*V] weight W, and the [V] weight.
     // With gate_local, x's columns of this rank's TP slice are read from gate_local's [B, T, X / TP] instead.
-    std::optional<Tensor> gate_input;
-    std::optional<Tensor> gate_local;
-    std::optional<Tensor> gate_weight;
-    std::optional<Tensor> norm_weight;
-    // initial_state is then an SP-sharded [entries, H / SP, K, K] slab (SP rank r holds heads [r * H / SP, (r + 1) * H
+    std::optional<Tensor> gate_input = std::nullopt;
+    std::optional<Tensor> gate_local = std::nullopt;
+    std::optional<Tensor> gate_weight = std::nullopt;
+    std::optional<Tensor> norm_weight = std::nullopt;
+    // initial_state is then an SP-sharded [entries, H / SP, K, V] slab (SP rank r holds heads [r * H / SP, (r + 1) * H
     // / SP)), read at its entry (zeros at actual_start == 0); the final carry is written back into the same entry, in
     // place, and the slab is returned as the carry. The other ranks send their heads of the entry to the
     // chronologically first rank over the fabric, and the final carry goes to each head's rank only.
@@ -90,7 +107,8 @@ inline RelayStateGeometry relay_state_geometry(const RelayChunkScanInputs& in) {
     if (!in.slab_index) {
         return {state[0], state[1]};
     }
-    const uint32_t key_dim = state[-2];
+    TT_FATAL(state.rank() == 4 && state[2] > 0, "relay_chunk_scan: slab must be [entries, H, K, V] with K > 0");
+    const uint32_t key_dim = state[2];
     return {static_cast<uint32_t>(in.packed.physical_volume() / (2ull * key_dim * key_dim)), key_dim};
 }
 

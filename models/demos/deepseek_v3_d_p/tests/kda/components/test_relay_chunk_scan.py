@@ -395,7 +395,7 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core, u
     relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0] + extra, heads_per_relay_core=heads_per_core)
     assert relay.terms_memory_config.buffer_type == _LAYOUTS[layout][1]
     transforms = _Transforms(mesh_device, relay, seed=140, batch=2)
-    transforms.norm = RawOutput(_HEADS // 2, width)
+    transforms.norm = RawOutput(width)
     output, carry = _run(relay, transforms, actual_start, actual_end)
     assert output.dtype == ttnn.float32
     assert tuple(output.shape) == (_HEADS, _ROWS, width)
@@ -403,7 +403,7 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core, u
     transforms.assert_matches_reference(output, carry, actual_start, start, end)
 
     # Check the square correction bitwise with the same state and transforms.
-    transforms.norm = RawOutput(_HEADS // 2, _KEY)
+    transforms.norm = RawOutput(_KEY)
     full, full_carry = _run(relay, transforms, actual_start, actual_end)
     for name, expected, actual, columns in (("rows", full, output, width), ("carry", full_carry, carry, _KEY)):
         for i, (wide, narrow) in enumerate(
@@ -437,7 +437,7 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core, u
         SlabEntry(slab, make_actual_start(mesh_device, 1)),
         final_e,
         final_b,
-        RawOutput(_HEADS // 2, width, updates_per_token=updates),
+        RawOutput(width, updates_per_token=updates),
         actual_start,
         actual_end,
     )
@@ -683,18 +683,18 @@ def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
     )
     entry = SlabEntry(slab, make_actual_start(mesh_device, 0))
     start = make_actual_start(mesh_device, 640)
-    for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 96), transforms.norm):
+    for norm in (RawOutput(32), RawOutput(96), transforms.norm):
         with expect_error(RuntimeError, "slab must be"):
             relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
     for updates in (0, 3):
         with expect_error(RuntimeError, "updates_per_token must divide"):
-            norm = RawOutput(_HEADS, 64, updates_per_token=updates)
+            norm = RawOutput(64, updates_per_token=updates)
             relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
 
 
 @_MESH
 def test_relay_chunk_scan_rejects_low_fidelity(mesh_device, expect_error):
-    """Below HiFi3 the norm's FPU products truncate 1 / rms and the squares: HiFi2 is refused when the relay is built."""
+    """The recurrent state and correction matmuls need HiFi3 even before gating."""
     with expect_error(ValueError, "needs math_fidelity HiFi3 or HiFi4"):
         _relay(mesh_device, math_fidelity=ttnn.MathFidelity.HiFi2)
 

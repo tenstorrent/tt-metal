@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
+
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
 
 #include "api/dataflow/dataflow_api.h"
@@ -14,24 +16,17 @@
 
 // The chronology (relay_chronology.hpp), from common arg 0.
 using Chronology = kda_relay::Chronology<0, 0>;
-constexpr uint32_t correction_ct = Chronology::next_ct;
-constexpr uint32_t kt = get_compile_time_arg_val(correction_ct);  // key tiles
+using namespace kda_relay::config;
+constexpr bool raw = get_named_compile_time_arg_val("raw_output");
+constexpr uint32_t cores_per_head = get_named_compile_time_arg_val("cores_per_head");
+constexpr uint32_t heads_per_column = get_named_compile_time_arg_val("heads_per_column");
+constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
+constexpr uint32_t first_row = get_named_compile_time_arg_val("first_row");
+constexpr uint32_t kt = get_named_compile_time_arg_val("key_tiles");
 constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
-// The entry correction: the seeds its chunks start from (the entry state, and P for a separated tail), and the chunk
-// terms F(0) and F(I), interleaved and streamed a chunk row at a time, or in place in the core's shard.
-constexpr uint32_t cb_seed = get_compile_time_arg_val(correction_ct + 1);
-constexpr uint32_t cb_tail = get_compile_time_arg_val(correction_ct + 2);
-constexpr uint32_t cb_terms = get_compile_time_arg_val(correction_ct + 3);
-constexpr uint32_t core_chunks = get_compile_time_arg_val(correction_ct + 4);
-constexpr bool streamed = get_compile_time_arg_val(correction_ct + 5);
-constexpr uint32_t landed_semaphore_id = get_compile_time_arg_val(correction_ct + 6);
-// The cores' layout (correction_core.hpp).
-constexpr uint32_t cores_per_head = get_compile_time_arg_val(correction_ct + 7);
-constexpr uint32_t heads_per_column = get_compile_time_arg_val(correction_ct + 8);
-constexpr uint32_t first_row = get_compile_time_arg_val(correction_ct + 9);
-constexpr auto terms_args = TensorAccessorArgs<correction_ct + 10>();
-constexpr bool raw = get_named_compile_time_arg_val("raw_output_tiles") != 0;
+constexpr bool streamed = get_named_compile_time_arg_val("streamed");
+constexpr auto terms_args = TensorAccessorArgs<Chronology::next_ct>();
 constexpr uint32_t state_tiles = State::tiles;
 constexpr uint32_t num_chunks = Chronology::local_rows / tt::constants::TILE_HEIGHT;
 // The common args after the chronology's: the terms, then the norm weight.
@@ -41,13 +36,8 @@ constexpr uint32_t weight_arg = terms_arg + 1;
 // The raw path has no gate or norm accessor in its argument list.
 template <uint32_t norm_ct>
 inline void load_gate(uint32_t head, uint32_t chunks) {
-    // The gated output norm: the mean's scaler, each chunk's gate rows (g of the head's chunks, formed by the matmul on
-    // the core) and the weight.
-    constexpr uint32_t cb_scaler = get_compile_time_arg_val(norm_ct);
-    constexpr uint32_t cb_weight = get_compile_time_arg_val(norm_ct + 2);
-    constexpr auto weight_args = TensorAccessorArgs<norm_ct + 4>();
-    // The output gate's operands (gate_matmul_dataflow.hpp): this kernel moves the head's W, on NoC 0.
-    using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset()>;
+    constexpr auto weight_args = TensorAccessorArgs<norm_ct>();
+    using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset(), weight_arg + 1>;
     // The head's W for the core's matmul.
     Gate::move_w(head);
 

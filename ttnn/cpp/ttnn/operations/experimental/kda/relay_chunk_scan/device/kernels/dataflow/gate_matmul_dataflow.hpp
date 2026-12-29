@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 
 // The output gate's operands, shared in sets: a set's leader reads each K block of the operand from DRAM into its own
@@ -244,31 +246,26 @@ private:
 
 // The output gate's operands as a kernel moves them: each core forms its head's columns of its rows over all of K.
 //
-// Compile-time args from `ct`: x's, W's and the progress CBs; the rows and a head's columns (tiles) a core forms; the
-// K block and K (tiles); the K tiles of the local input (0: none); W's tile columns; the heads per batch; the x groups
-// (one per place of a batch's heads; W's groups follow, one per head); where the gate's common args start; x's and W's
-// block count semaphores; the progress words each operand has in the progress CB (x's, then W's); then the input's,
-// the local input's and W's accessor args. Common args: the input, the local input, W, the TP rank, then the group
-// table.
-template <uint32_t ct>
+// The three tensor accessors start at ct. Their addresses, TP rank and sharing table start at common.
+template <uint32_t ct, uint32_t common>
 struct Operands {
-    static constexpr uint32_t cb_x = get_compile_time_arg_val(ct);
-    static constexpr uint32_t cb_w = get_compile_time_arg_val(ct + 1);
-    static constexpr uint32_t cb_progress = get_compile_time_arg_val(ct + 2);
-    static constexpr uint32_t rows = get_compile_time_arg_val(ct + 3);
-    static constexpr uint32_t columns = get_compile_time_arg_val(ct + 4);
-    static constexpr uint32_t kb = get_compile_time_arg_val(ct + 5);
-    static constexpr uint32_t k = get_compile_time_arg_val(ct + 6);
-    static constexpr uint32_t local_k = get_compile_time_arg_val(ct + 7);
-    static constexpr uint32_t width = get_compile_time_arg_val(ct + 8);
-    static constexpr uint32_t heads = get_compile_time_arg_val(ct + 9);
-    static constexpr uint32_t x_groups = get_compile_time_arg_val(ct + 10);
-    static constexpr uint32_t common = get_compile_time_arg_val(ct + 11);
+    static constexpr bool gated = !get_named_compile_time_arg_val("raw_output");
+    static constexpr uint32_t cb_x = kda_relay::config::cb_gin0;
+    static constexpr uint32_t cb_w = kda_relay::config::cb_gin1;
+    static constexpr uint32_t cb_progress = kda_relay::config::cb_progress;
+    static constexpr uint32_t rows = get_named_compile_time_arg_val("core_chunks");
+    static constexpr uint32_t columns = get_named_compile_time_arg_val("key_tiles");
+    static constexpr uint32_t kb = gated ? get_named_compile_time_arg_val("gate_k_block") : 1;
+    static constexpr uint32_t k = gated ? get_named_compile_time_arg_val("gate_k") : 0;
+    static constexpr uint32_t local_k = gated ? get_named_compile_time_arg_val("gate_local_k") : 0;
+    static constexpr uint32_t width = gated ? get_named_compile_time_arg_val("gate_columns") : 0;
+    static constexpr uint32_t heads = gated ? get_named_compile_time_arg_val("gate_heads") : 1;
+    static constexpr uint32_t x_groups = gated ? get_named_compile_time_arg_val("gate_x_groups") : 0;
     static constexpr uint32_t table = common + 4;
-    static constexpr uint32_t x_valid_id = get_compile_time_arg_val(ct + 12);
-    static constexpr uint32_t w_valid_id = get_compile_time_arg_val(ct + 13);
-    static constexpr uint32_t progress_words = get_compile_time_arg_val(ct + 14);
-    static constexpr auto input_args = TensorAccessorArgs<ct + 15>();
+    static constexpr uint32_t x_valid_id = kda_relay::config::x_valid_semaphore_id;
+    static constexpr uint32_t w_valid_id = kda_relay::config::w_valid_semaphore_id;
+    static constexpr uint32_t progress_words = kda_relay::config::gate_progress_words;
+    static constexpr auto input_args = TensorAccessorArgs<ct>();
     static constexpr auto local_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     static constexpr auto weight_args = TensorAccessorArgs<local_args.next_compile_time_args_offset()>();
     static constexpr uint32_t blocks = k / kb;

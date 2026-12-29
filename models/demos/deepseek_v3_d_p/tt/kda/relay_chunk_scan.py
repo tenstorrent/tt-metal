@@ -72,7 +72,6 @@ class OutputNorm:
 class RawOutput:
     """Return the first value_dim corrected channels per head at the last update of each token, before gating."""
 
-    num_heads: int
     value_dim: int
     memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG
     updates_per_token: int = 1
@@ -162,7 +161,6 @@ class RelayChunkScan:
             raise ValueError("Expected one or two heads per relay core")
         if key_dim != value_dim:
             raise ValueError("relay prefix requires K == V")
-        # The gated norm's FPU products lose too much below HiFi3; the op also refuses it at its first call.
         if math_fidelity not in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4):
             raise ValueError(f"relay_chunk_scan needs math_fidelity HiFi3 or HiFi4, got {math_fidelity}")
         heads_per_link = -(-batch_heads // num_links)
@@ -294,20 +292,8 @@ class RelayChunkScan:
             initial_state = initial_state.slab
         gate_workspace = None
         if isinstance(output_norm, RawOutput):
-            gate_input = gate_weight = norm_weight = None
-            output_options = dict(
-                raw_output_width=output_norm.value_dim,
-                updates_per_token=output_norm.updates_per_token,
-                output_dtype=ttnn.float32,
-            )
+            output_options = dict(value_dim=output_norm.value_dim, updates_per_token=output_norm.updates_per_token)
         else:
-            gate_input, gate_weight, norm_weight = output_norm.gate_input, output_norm.gate_weight, output_norm.weight
-            output_options = dict(
-                gate_local=output_norm.gate_local,
-                gate_math_fidelity=output_norm.gate_math_fidelity,
-                norm_epsilon=output_norm.norm_epsilon,
-                output_dtype=output_norm.output_dtype,
-            )
             gate_workspace = ttnn.allocate_tensor_on_device(
                 self._gate_workspace_shape,
                 ttnn.float32,
@@ -315,26 +301,32 @@ class RelayChunkScan:
                 self.mesh_device,
                 self._gate_workspace_memory_config,
             )
+            output_options = dict(
+                gate_input=output_norm.gate_input,
+                gate_weight=output_norm.gate_weight,
+                norm_weight=output_norm.weight,
+                gate_workspace=gate_workspace,
+                num_heads=output_norm.num_heads,
+                gate_local=output_norm.gate_local,
+                gate_math_fidelity=output_norm.gate_math_fidelity,
+                norm_epsilon=output_norm.norm_epsilon,
+                output_dtype=output_norm.output_dtype,
+            )
         result = ttnn.experimental.kda.relay_chunk_scan(
             packed,
             terms,
             initial_state,
             final_e,
             final_b,
-            gate_input,
-            gate_weight,
-            norm_weight,
-            actual_start,
-            self._landing,
-            gate_workspace,
-            self.semaphores,
+            actual_start=actual_start,
+            landing=self._landing,
+            semaphores=self.semaphores,
             local_rows=self.local_rows,
             num_links=self.num_links,
             cores=self.cores,
             actual_end=actual_end,
             sequence_parallel_axis=self.axis,
             compute_kernel_config=self.compute_config,
-            num_heads=output_norm.num_heads,
             memory_config=output_norm.memory_config,
             **output_options,
             **slab_kwargs,

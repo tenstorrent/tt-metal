@@ -26,35 +26,6 @@ struct RelayChunkScanOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 
-std::tuple<Tensor, Tensor> relay_chunk_scan(
-    const Tensor& packed,
-    const Tensor& terms,
-    const Tensor& initial_state,
-    const Tensor& final_e,
-    const Tensor& final_b,
-    const std::optional<Tensor>& gate_input,
-    const std::optional<Tensor>& gate_local,
-    const std::optional<Tensor>& gate_weight,
-    const std::optional<Tensor>& norm_weight,
-    const Tensor& actual_start,
-    const std::optional<Tensor>& actual_end,
-    const Tensor& landing,
-    const std::optional<Tensor>& gate_workspace,
-    uint32_t num_heads,
-    tt::tt_metal::MathFidelity gate_math_fidelity,
-    float norm_epsilon,
-    tt::tt_metal::DataType output_dtype,
-    const tt::tt_metal::MemoryConfig& memory_config,
-    const DeviceComputeKernelConfig&,
-    const std::array<uint32_t, relay_semaphores>& semaphore_addresses,
-    uint32_t sequence_parallel_axis,
-    uint32_t local_rows,
-    uint32_t num_links,
-    const std::vector<tt::tt_metal::CoreCoord>& cores,
-    const std::optional<Tensor>& slab_index = std::nullopt,
-    uint32_t slab_index_scale = 1,
-    uint32_t slab_index_offset = 0,
-    uint32_t raw_output_width = 0,
-    uint32_t updates_per_token = 1);
+std::tuple<Tensor, Tensor> relay_chunk_scan(const RelayChunkScanParams& attrs, const RelayChunkScanInputs& in);
 
 }  // namespace ttnn::experimental::prim
