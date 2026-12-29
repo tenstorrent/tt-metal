@@ -247,12 +247,16 @@ def cache_with_failing_load(tmp_path, monkeypatch):
     return kwargs, cache_path, real_load
 
 
-def test_as_tensor_cache_load_failure_raises_and_keeps_file_without_repair(cache_with_failing_load, expect_error):
+@pytest.mark.parametrize("allow_create", [True, False])
+def test_as_tensor_cache_load_failure_raises_and_keeps_file_without_repair(
+    cache_with_failing_load, expect_error, allow_create
+):
     kwargs, cache_path, _ = cache_with_failing_load
     good_bytes = cache_path.read_bytes()
-    with ttnn.as_tensor_cache_repair(False):
-        with expect_error(RuntimeError, "read error"):
+    with ttnn.as_tensor_cache_repair(False, allow_create=allow_create):
+        with expect_error(RuntimeError, "read error") as error:
             ttnn.as_tensor(torch.zeros((7, 3), dtype=torch.float32), **kwargs)
+    assert ("Delete it to regenerate" in str(error.value)) == allow_create
     assert cache_path.read_bytes() == good_bytes
 
 
