@@ -771,14 +771,13 @@ def _random_mtp(monkeypatch, tmp_path, config, model_cfg, state_dict):
 
 
 def _mtp_planes(rig, name, chunks) -> list[torch.Tensor]:
-    """MTP's KV and index keys in every slot, on every chip: the last layer plane of each user, up to the last chunk."""
-    rows = max(end for _, _, end in chunks) // rig.mesh.shape[SP_AXIS]
+    """MTP's KV and index keys in every slot, on every chip: the last layer plane of each user."""
     caches, users = rig.caches[name], 1 + max(slot for slot, _, _ in chunks)
     planes = []
     for t in _raw(caches.kvpe.storage) + _raw(caches.index):
         t = _bits(t)
         layers = t.shape[0] // users
-        planes += [t[slot * layers + layers - 1, :, :rows] for slot in range(users)]
+        planes += [t[slot * layers + layers - 1] for slot in range(users)]
     return planes
 
 

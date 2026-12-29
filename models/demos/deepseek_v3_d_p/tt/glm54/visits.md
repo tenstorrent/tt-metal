@@ -1,6 +1,6 @@
 # GLM-5.4 on 4×4 stages that visit the loop twice
 
-GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1` and `sc4` give each pass its own stage. The two placements here run both passes of a loop layer on one stage, so its weights and KV are stored once. A chunk (2,560 tokens) then visits the loop's stages twice. A visit is a consecutive range of passes on one stage.
+GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1` runs the whole model on one 8×4 stage, and `sc4` gives each pass its own stage. The two placements here split the model over 4×4 stages and run both passes of a loop layer on the same one, so its weights and KV are stored once. A chunk (2,560 tokens) then visits the loop's stages twice. A visit is a consecutive range of passes on one stage.
 
 | Launcher config | Plan | Layers per stage | Stage order per chunk |
 | --- | --- | --- | --- |

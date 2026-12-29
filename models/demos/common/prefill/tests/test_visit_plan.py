@@ -185,7 +185,7 @@ def host_only(monkeypatch):
         monkeypatch.setattr(runner, name, value)
 
 
-def _host_returns(monkeypatch, plan, hosts_per_stage):
+def _host_returns(monkeypatch, plan, hosts_per_stage, segments=1):
     """{rank: its end of the host return}, connected over loopback. A host tensor is {chip: its bytes}."""
     layout, wire = StageLayout(hosts_per_stage), Queue()
     rows, cols = 4, 2
@@ -217,19 +217,21 @@ def _host_returns(monkeypatch, plan, hosts_per_stage):
     source, target = (plan.visits[i].stage for i in (plan.host_visit - 1, plan.host_visit))
     ranks = [*layout.ranks_of(target), *layout.ranks_of(source)]
     with ThreadPoolExecutor(len(ranks)) as pool:
-        return dict(zip(ranks, pool.map(lambda r: runner._HostReturn(plan, layout, r, None, [segment]), ranks)))
+        return dict(
+            zip(ranks, pool.map(lambda r: runner._HostReturn(plan, layout, r, None, [segment] * segments), ranks))
+        )
 
 
 def test_host_return_from_two_hosts_keeps_every_chips_bytes(monkeypatch, host_only):
-    ends = _host_returns(monkeypatch, pp8(), (1, 1, 1, 1, 1, 2, 1, 1))
+    ends = _host_returns(monkeypatch, pp8(), (1, 1, 1, 1, 1, 2, 1, 1), segments=2)
     receiver, *senders = ends.values()
     for chunk in range(4):
         record = host_return.Record(0, chunk, 0, 0, 32, 0)
         receiver.receiver.reserve(record)
         for end in senders:
-            end.send(record, [[chunk + 1]])
-        inbox = [[]]
-        assert receiver.take(chunk, inbox) == 0 and inbox == [[chunk + 1]]
+            end.send(record, [[chunk + 1], [chunk + 51]])
+        inbox = [[], []]
+        assert receiver.take(chunk, inbox) == 0 and inbox == [[chunk + 1], [chunk + 51]]
     for end in ends.values():
         end.close()
 
@@ -261,8 +263,11 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, plan, f
         words = source.get(timeout=6)
         return [words[1]], None, runner._meta_from_words(words)
 
-    def visit(i, lane, inputs, caches, slot, start, end, **kwargs):
-        assert inputs == [[start]]
+    def provided(start):
+        return start // 32 % 2
+
+    def visit(i, lane, inputs, caches, slot, start, end, provided_levels):
+        assert inputs[0] == [start] and provided_levels == provided(start)
         # Before the loop return, or in an owner's second pass.
         if (fault, i, start) in (("visit", stages // 2, 64), ("visit2", last - 3, 64)):
             raise ValueError("bad visit")
@@ -291,6 +296,8 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, plan, f
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", gather)
     monkeypatch.setattr(runner.ttnn, "distributed_context_barrier", barrier.wait)
     monkeypatch.setattr(runner, "_socket_next", read)
+    monkeypatch.setattr(runner, "MTP_LEVELS", 1)
+    monkeypatch.setattr(runner, "mtp_provided_levels", lambda ids, meta: provided(meta["actual_start"]))
     monkeypatch.setattr(runner, "_d2d_send", _send)
     monkeypatch.setattr(runner, "_d2d_recv", _recv)
     monkeypatch.setattr(runner, "_fill_send_record", lambda *args: None)
