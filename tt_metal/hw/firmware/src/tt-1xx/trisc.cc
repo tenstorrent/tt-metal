@@ -94,6 +94,15 @@ constexpr bool cb_init_write = false;
 
 using namespace ckernel;
 
+// TRISC0 parks once idle only on Blackhole, where a parked TRISC's clock gater stops its clock. On Wormhole the clock
+// keeps running, so parking TRISC0 would save nothing and its wake path costs launch latency; TRISC0 keeps polling
+// there. Defined the same in brisc.cc and trisc.cc.
+#if defined(ARCH_BLACKHOLE)
+constexpr bool TRISC0_PARKS_WHEN_IDLE = true;
+#else
+constexpr bool TRISC0_PARKS_WHEN_IDLE = false;
+#endif
+
 // Parks this TRISC on a read of its own PC buffer until BRISC pushes to it (wake_triscs() in brisc.cc). While the
 // buffer is empty the read blocks, and with this TRISC's clock gater enabled its clock stops
 // (tt-isa-documentation TensixTile/ClockGating.md, idle RISCV cores). The instruction after the load must not be a
@@ -160,7 +169,7 @@ int main(int argc, char* argv[]) {
     }
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;
-    if constexpr (COMPILE_FOR_TRISC == 0) {
+    if constexpr (COMPILE_FOR_TRISC == 0 && TRISC0_PARKS_WHEN_IDLE) {
         // Not parked. Should BRISC still read a 1 left from before a reset, it only pushes once more than needed.
         mailboxes->trisc0_parked = 0;
     }
@@ -171,14 +180,31 @@ int main(int argc, char* argv[]) {
     [[maybe_unused]] bool parked_since_go = false;
     while (1) {
         WAYPOINT("W");
-        if constexpr (COMPILE_FOR_TRISC == 0) {
+        if constexpr (COMPILE_FOR_TRISC == 0 && !TRISC0_PARKS_WHEN_IDLE) {
+            while (*trisc_run != RUN_SYNC_MSG_GO) {
+                if (*trisc_run == RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
+                    init_sync_registers();
+                    *trisc_run = RUN_SYNC_MSG_DONE;
+                }
+#if defined(ARCH_WORMHOLE)
+                // Avoid hammering L1 while other cores are trying to work. Seems not to
+                // be needed on Blackhole, probably because invalidate_l1_cache takes
+                // time.
+                asm volatile("nop; nop; nop; nop; nop");
+#endif
+                invalidate_l1_cache();
+                // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and ttsim
+                // stops stepping the core for a while, which matters with hundreds of idle cores.
+                __builtin_riscv_pause();
+            }
+        } else if constexpr (COMPILE_FOR_TRISC == 0) {
             // TRISC0 also clears the sync registers after every launch, and waking it from a park for each of those
             // put the wake between back-to-back launches (+30 ns per traced single-core launch on Blackhole). So it
             // polls while launches keep coming and parks only once it has polled TRISC0_IDLE_POLLS times with nothing
             // to do; BRISC pushes its PC buffer only while trisc0_parked is set, so a busy TRISC0 costs BRISC nothing.
             // No lost wakeup: TRISC0 sets the flag and then checks for a message; BRISC stores the message and then
-            // checks the flag (for GO at once, for INIT only if TRISC0 hasn't answered it by the next launch). Each
-            // waits for its store to land before its check, so at least one of them sees the other's store. Where
+            // checks the flag (for GO at once, for INIT only if TRISC0 hasn't answered it well into the next launch).
+            // Each waits for its store to land before its check, so at least one of them sees the other's store. Where
             // both do, BRISC pushes for a message TRISC0 handles without parking, and that push makes a later park
             // return at once; TRISC0 then parks again.
             constexpr uint32_t TRISC0_IDLE_POLLS = 32768;
@@ -202,14 +228,8 @@ int main(int argc, char* argv[]) {
                 }
                 if (idle_polls < TRISC0_IDLE_POLLS) {
                     idle_polls++;
-#if defined(ARCH_WORMHOLE)
-                    // Avoid hammering L1 while other cores are trying to work. Seems not to
-                    // be needed on Blackhole, probably because invalidate_l1_cache takes
-                    // time.
-                    asm volatile("nop; nop; nop; nop; nop");
-#endif
-                    // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and
-                    // ttsim stops stepping the core for a while, which matters with hundreds of idle cores.
+                    // Tells the core it's waiting (Zihintpause): a fence on Blackhole, and ttsim stops stepping the
+                    // core for a while, which matters with hundreds of idle cores.
                     __builtin_riscv_pause();
                     continue;
                 }
