@@ -8,8 +8,8 @@
 // histogram masked by which experts are present on this device.
 //
 // Inputs:
-//   - input [sp_dim, topk_dim]: UINT16 height-sharded tensor of expert indices
-//     selected for each token (one row per token, one column per top-k slot).
+//   - input [sp_dim, topk_dim]: UINT16 TILE or ROW_MAJOR interleaved tensor of expert
+//     indices selected for each token (one row per token, one column per top-k slot).
 //   - expert_dispatch_table [n_routed_experts]: INT32 tensor mapping experts to
 //     chip IDs. Negative (-1) means absent (skip), non-negative values (chip IDs)
 //     mean present (count).
@@ -96,8 +96,8 @@ void kernel_main() {
     uint32_t out_addr = cb_out.get_write_ptr();
     uint32_t mask_l1_addr = cb_mask_obj.get_write_ptr();
 
-    // Phase 1: Read the TILE pages covering this RISC's global row range [h_start, h_start + h_count).
-    // The input is TILE-interleaved; page_id indexes 32-row tiles (width is padded to a single tile).
+    // Phase 1: Read the pages covering this RISC's global row range [h_start, h_start + h_count).
+    // page_id indexes tile_h-row pages: 32-row tiles (width padded to one tile), or single ROW_MAJOR rows.
     // Row ranges are not tile-aligned in general, so adjacent RISCs/cores may read a shared boundary
     // tile — each reads independently and counts only its own rows.
     uint32_t first_tile = 0;
@@ -144,6 +144,7 @@ void kernel_main() {
     // each). Experts occupy columns [0, num_experts_per_token) which fall in the left faces (0 and 2),
     // so element (row r within a tile, column c) sits at uint16 offset:
     //   (r / 16) * 2 * 256 + (r % 16) * 16 + c
+    // A ROW_MAJOR page (tile_h == 1) has within == 0, so its row starts at the page.
     constexpr uint32_t FACE_DIM = 16;
     constexpr uint32_t FACE_SIZE = FACE_DIM * FACE_DIM;  // 256 uint16 per face
     const uint32_t tile_elems = input_page_size / 2;     // uint16 per tile page

@@ -27,11 +27,14 @@ tt::tt_metal::ProgramDescriptor MaskedBincountProgramFactory::create_descriptor(
         tt::tt_metal::datatype_to_dataformat_converter(tt::tt_metal::DataType::UINT32);
     uint32_t n_routed_experts = operation_attributes.n_routed_experts;
 
-    // Input is TILE + interleaved (no shard spec). Each core gets a contiguous range of the LOGICAL token rows; it
-    // reads the TILE pages covering them from interleaved memory and untiles in-kernel (a range may start mid-tile).
-    // The split must use the logical count: the padded rows of the last tile hold no picks, and counting them would
-    // add phantom tokens to whichever expert the padding value (0) names.
-    const uint32_t tile_h = input.tensor_spec().page_config().get_tile().get_height();
+    // Input is TILE or ROW_MAJOR + interleaved (no shard spec). Each core gets a contiguous range of the LOGICAL token
+    // rows; it reads the pages covering them from interleaved memory and untiles TILE pages in-kernel (a range may
+    // start mid-tile). The split must use the logical count: the padded rows of the last tile hold no picks, and
+    // counting them would add phantom tokens to whichever expert the padding value (0) names.
+    // A ROW_MAJOR page is one token row.
+    const uint32_t tile_h = input.layout() == tt::tt_metal::Layout::ROW_MAJOR
+                                ? 1
+                                : input.tensor_spec().page_config().get_tile().get_height();
     const uint32_t tokens = input.logical_shape()[0];
 
     // 8 cores (one row): 5120 picks are ~320 per RISC, counted locally; the collector then gathers the 7 other
@@ -45,7 +48,7 @@ tt::tt_metal::ProgramDescriptor MaskedBincountProgramFactory::create_descriptor(
     uint32_t h_brisc = shard_height / 2;
     uint32_t h_ncrisc = shard_height - h_brisc;
 
-    // Max TILE pages a RISC's row range can span (misaligned ranges straddle one extra tile).
+    // Max pages a RISC's row range can span (misaligned ranges straddle one extra tile).
     uint32_t max_tiles_brisc = (h_brisc + tile_h - 1) / tile_h + 1;
     uint32_t max_tiles_ncrisc = (h_ncrisc + tile_h - 1) / tile_h + 1;
 
@@ -56,7 +59,7 @@ tt::tt_metal::ProgramDescriptor MaskedBincountProgramFactory::create_descriptor(
     TT_FATAL(dst_buffer != nullptr, "output buffer must be allocated on device");
     TT_FATAL(mask_buffer != nullptr, "expert_mask buffer must be allocated on device");
 
-    uint32_t input_page_size = src_buffer->aligned_page_size();  // one TILE (32x32 uint16)
+    uint32_t input_page_size = src_buffer->aligned_page_size();  // one TILE or one token row
     uint32_t output_page_size = dst_buffer->aligned_page_size();
     uint32_t mask_page_size = mask_buffer->aligned_page_size();
 

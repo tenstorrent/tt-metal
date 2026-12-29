@@ -2,10 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Cache-hit coverage for ttnn.experimental.deepseek_prefill.masked_bincount.
+"""Cache-hit and layout coverage for ttnn.experimental.deepseek_prefill.masked_bincount.
 
 The histogram must follow the buffers of the current call. A program-cache hit that
 kept the first call's addresses would count the wrong expert ids or the wrong mask.
+ROW_MAJOR indices (one page per token row) must count exactly what the TILE path counts.
 """
 
 import pytest
@@ -28,8 +29,18 @@ def _golden(indices, mask, n_routed_experts, num_experts_per_token):
     return counts
 
 
-def _run(device, indices, mask, n_routed_experts, num_experts_per_token):
-    tt_indices = ttnn.from_torch(indices.to(torch.int16), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+def _run(
+    device,
+    indices,
+    mask,
+    n_routed_experts,
+    num_experts_per_token,
+    layout=ttnn.TILE_LAYOUT,
+    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+):
+    tt_indices = ttnn.from_torch(
+        indices.to(torch.int16), dtype=ttnn.uint16, layout=layout, device=device, memory_config=memory_config
+    )
     tt_mask = ttnn.from_torch(mask, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     output = ttnn.experimental.deepseek_prefill.masked_bincount(
         tt_indices, tt_mask, n_routed_experts, num_experts_per_token
@@ -69,3 +80,25 @@ def test_masked_bincount_program_cache_hit_patches_addresses(device):
         histograms.append(actual.clone())
 
     assert not torch.equal(histograms[0], histograms[1])
+
+
+@pytest.mark.parametrize("memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1", "dram"])
+@pytest.mark.parametrize(
+    "tokens,num_experts_per_token",
+    [(64, 6), (96, 4), (640, 8)],
+    ids=["narrow_rows", "mid_tile_ranges", "ergo"],
+)
+def test_masked_bincount_row_major_matches_tile(device, tokens, num_experts_per_token, memory_config):
+    n_routed_experts = 256
+    generator = torch.Generator().manual_seed(tokens)
+    # n_routed_experts is the pad-row sentinel.
+    indices = torch.randint(0, n_routed_experts + 1, (tokens, num_experts_per_token), generator=generator)
+    mask = torch.randint(-1, 4, (n_routed_experts,), generator=generator, dtype=torch.int32)
+    expected = _golden(indices, mask, n_routed_experts, num_experts_per_token)
+    retained = []
+    for layout in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
+        buffers, actual = _run(
+            device, indices, mask, n_routed_experts, num_experts_per_token, layout=layout, memory_config=memory_config
+        )
+        retained.extend(buffers)
+        assert torch.equal(actual, expected), f"{layout} histogram differs from the reference"
