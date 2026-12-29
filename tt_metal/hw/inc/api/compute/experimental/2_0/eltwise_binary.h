@@ -80,6 +80,29 @@ ALWI void binary_tile(
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
 }
+
+// Shared execute of a block (add/sub/mul_block): Dest[start_idst + i] = A[start_itile0 + i] [op] B[start_itile1 + i],
+// i < ct_dim * rt_dim.
+template <
+    EltwiseBinaryType type,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    DataFormat FA,
+    TensorShape SA,
+    DataFormat FB,
+    TensorShape SB>
+ALWI void binary_block(
+    LLKOperand<FA, SA> a,
+    LLKOperand<FB, SB> b,
+    std::uint32_t start_itile0,
+    std::uint32_t start_itile1,
+    std::uint32_t start_idst) {
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "binary block: exceeds Dest");
+    LLK_ASSERT(ct_dim * rt_dim == 1 || (contiguous(a) && contiguous(b)), "binary block: contiguous operands only");
+    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
+        binary_tile<type, BroadcastType::NONE>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
+    }
+}
 }  // namespace detail
 
 // clang-format off
@@ -228,15 +251,7 @@ ALWI void add_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "add_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "add_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "add_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "add_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        add_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWADD, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // clang-format off
@@ -267,15 +282,7 @@ ALWI void sub_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "sub_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "sub_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "sub_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "sub_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        sub_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWSUB, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // clang-format off
@@ -306,15 +313,7 @@ ALWI void mul_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "mul_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "mul_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "mul_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "mul_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        mul_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWMUL, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // =====================================================================================================================
