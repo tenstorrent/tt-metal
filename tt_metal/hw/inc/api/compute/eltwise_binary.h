@@ -18,6 +18,14 @@
 
 namespace ckernel {
 
+#ifndef TRISC_PACK
+namespace detail {
+// Source hand-off of the two-operand ops. Both the inits and the *_tiles calls below use it, so they always agree. With
+// a 16-bit Dest, Blackhole hands each tile to math as one source bank; the other architectures ignore the value.
+constexpr SrcDvalid BINARY_SRC_DVALID = DST_ACCUM_MODE ? SrcDvalid::PerFace : SrcDvalid::PerTile;
+}  // namespace detail
+#endif
+
 // clang-format off
  /**
  * Template for initializing element-wise binary operations.
@@ -38,11 +46,15 @@ ALWI void binary_tiles_init(
     std::uint32_t icb0, std::uint32_t icb1, bool acc_to_dest = false, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
 
-    MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY>(
-        icb0, icb1, acc_to_dest)));
+    MATH((llk_math_eltwise_binary_init<
+          eltwise_binary_type,
+          BroadcastType::NONE,
+          MATH_FIDELITY,
+          EltwiseBinaryReuseDestType::NONE,
+          detail::BINARY_SRC_DVALID>(icb0, icb1, acc_to_dest)));
 
     if constexpr (full_init) {
-        UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1, Transpose::None)));
+        UNPACK((llk_unpack_AB_init<BroadcastType::NONE, detail::BINARY_SRC_DVALID>(icb0, icb1, Transpose::None)));
     }
 }
 
@@ -235,17 +247,14 @@ ALWI void mul_tiles(
     // mul_tiles_initf();
     // first = false;
 
-#if defined(ARCH_BLACKHOLE)
-    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
-#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
           MATH_FIDELITY,
-          EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
+          EltwiseBinaryReuseDestType::NONE,
+          detail::BINARY_SRC_DVALID>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
 }
 
 // clang-format off
@@ -269,17 +278,14 @@ ALWI void mul_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void add_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
-#if defined(ARCH_BLACKHOLE)
-    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
-#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
+          EltwiseBinaryReuseDestType::NONE,
+          detail::BINARY_SRC_DVALID>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
 }
 
 // clang-format off
@@ -303,17 +309,14 @@ ALWI void add_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sub_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
-#if defined(ARCH_BLACKHOLE)
-    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
-#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
+          EltwiseBinaryReuseDestType::NONE,
+          detail::BINARY_SRC_DVALID>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
 }
 
 // clang-format off

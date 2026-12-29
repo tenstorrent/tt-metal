@@ -52,7 +52,7 @@ constexpr bool PERF_PACK_SECTION_RELEASE = false;
 
 // The run types whose source mock goes through the MOP expander: on Wormhole, MATH_ISOLATE's unpack mock and
 // UNPACK_ISOLATE's math mock. On Blackhole, MATH_ISOLATE's unpack mock (UNPACK_ISOLATE math stand-in keeps the
-// Wormhole-only unpack-to-dest invariant, PR #64853). Every other caller keeps the RISC-V loop mocks below.
+// Wormhole-only unpack-to-dest invariant). Every other caller keeps the RISC-V loop mocks below.
 template <PerfRunType RUN_TYPE>
 constexpr bool perf_mock_mop()
 {
@@ -72,7 +72,7 @@ constexpr bool perf_mock_mop()
 // source handshakes to its own MOP expander: up to 128 per MOP (template 0), or a whole burst and run pattern in a few MOPs
 // (template 1 with the burst in the replay buffer). Its RISC-V pushes a few instructions per MOP rather than looping once
 // per handshake, so the measured thread waits only for the handshakes themselves. A handshake is STALLWAIT + SETDVALID /
-// CLEARDVALID on Wormhole, or UNPACR_NOP (producer) on Blackhole per PR #70310.
+// CLEARDVALID on Wormhole, or UNPACR_NOP (producer) on Blackhole.
 namespace llk_perf_mock
 {
 // The sources one handshake gives (SETDVALID) or takes back (CLEARDVALID): bit 0 SrcA, bit 1 SrcB
@@ -635,7 +635,6 @@ inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::u
 inline void _perf_math_unpack_to_dest_handshakes(
     const std::uint32_t loops, const std::uint32_t tiles, const std::uint32_t dst_count, const std::uint32_t dst_first = 0)
 {
-#if defined(ARCH_WORMHOLE)
     for (std::uint32_t loop = 0; loop < loops; ++loop)
     {
         for (std::uint32_t tile = 0; tile < tiles; ++tile)
@@ -645,12 +644,6 @@ inline void _perf_math_unpack_to_dest_handshakes(
             ckernel::math::math_unpack_to_dest_tile_ready();
         }
     }
-#else
-    (void)loops;
-    (void)tiles;
-    (void)dst_count;
-    (void)dst_first;
-#endif
 }
 #endif
 

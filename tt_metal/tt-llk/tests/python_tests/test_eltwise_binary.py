@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
@@ -51,6 +52,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
+    PER_FACE_HANDOFF,
     PER_OPERAND_SRC_FORMATS,
     PER_TILE_RECONFIG,
     REUSE_DEST_TYPE,
@@ -423,6 +425,7 @@ def _run_eltwise_binary_test(
     tile_dimensions_B=None,
     srcb_bf16_round_bits=False,
     per_tile_reconfig=False,
+    match_per_face_handoff=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -529,7 +532,15 @@ def _run_eltwise_binary_test(
     # Prepare golden src_A: apply tile-level transpose if enabled
     # Hardware does transpose_faces then transpose_within_faces during unpack
     golden_src_A = src_A_tilized_flat
-    if transpose_srca == Transpose.Yes:
+    if transpose_srca == Transpose.Yes and tile_dimensions == [16, 16]:
+        # TransposeGolden takes 32x32 tiles only; one face has no face order to transpose.
+        assert not formats.input_format.is_block_float()
+        golden_src_A = (
+            src_A_tilized_flat.reshape(-1, face_r_dim, FACE_C_DIM)
+            .transpose(1, 2)
+            .flatten()
+        )
+    elif transpose_srca == Transpose.Yes:
         transpose_golden = get_golden_generator(TransposeGolden)
         # Apply face transpose — also quantizes BFP formats to float16_b
         golden_src_A = transpose_golden.transpose_faces_multi_tile(
@@ -671,9 +682,30 @@ def _run_eltwise_binary_test(
         configuration.run(perf_report)
         return
 
+    per_face = None
+    if match_per_face_handoff:
+        per_face = create_test_or_perf_config(
+            is_perf=False,
+            run_types=run_types,
+            test_config_kwargs={
+                **test_config_kwargs,
+                "templates": test_config_kwargs["templates"] + [PER_FACE_HANDOFF()],
+            },
+        )
+        # Build both first: under --compile-producer `run()` skips once the first variant is built.
+        configuration.prepare()
+        per_face.prepare()
+
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    if per_face is not None:
+        per_face_tensor = result_tensor(
+            per_face.run().result, formats.output_format, golden_tensor
+        )
+        assert torch.equal(
+            res_tensor, per_face_tensor
+        ), "Per-tile and per-face source hand-off gave different results"
 
     check_kwargs = {"print_errors": False} if int8_inputs else {}
     if (
@@ -842,6 +874,47 @@ def test_eltwise_binary_mixed_formats(
         tile_dimensions,
         acc_to_dest,
         per_tile_reconfig=per_tile_reconfig,
+    )
+
+
+@skip_for_wormhole
+@skip_for_quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    ],
+    mathop=BASE_MATH_OPS,
+    math_fidelity=lambda mathop: (
+        ALL_MATH_FIDELITIES if mathop == MathOperation.Elwmul else [MathFidelity.LoFi]
+    ),
+    transpose_srca=[Transpose.No, Transpose.Yes],
+    tile_dimensions=[[32, 32], [16, 16]],
+    acc_to_dest=[False, True],
+)
+def test_eltwise_binary_per_tile_handoff(
+    formats, mathop, math_fidelity, transpose_srca, tile_dimensions, acc_to_dest
+):
+    """Blackhole's per-tile source hand-off gives the per-face one's exact result.
+
+    The golden tolerance is wide enough to pass with a fidelity phase missing; bit equality is
+    not. The fourth HiFi4 phase is below half a bf16 step, so only the Float16 Dest shows it.
+    The 16x16 tiles unpack several one-face tiles after one init, so a face counter that is
+    not reset between tiles reads the wrong face.
+    """
+    _run_eltwise_binary_test(
+        dest_acc=DestAccumulation.No,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        formats=formats,
+        broadcast_type=BroadcastType.None_,
+        mathop=mathop,
+        math_fidelity=math_fidelity,
+        transpose_srca=transpose_srca,
+        input_dimensions=[8 * tile_dimensions[0], tile_dimensions[1]],
+        tile_dimensions=tile_dimensions,
+        acc_to_dest=acc_to_dest,
+        match_per_face_handoff=True,
     )
 
 

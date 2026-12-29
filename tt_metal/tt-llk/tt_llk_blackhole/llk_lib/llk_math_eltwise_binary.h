@@ -49,6 +49,27 @@ template <BroadcastType bcast_type>
 inline constexpr rwc::Src CLR_SRC_FLIP = (bcast_type == BroadcastType::COL || bcast_type == BroadcastType::SCALAR) ? rwc::Src::A : (rwc::Src::A | rwc::Src::B);
 
 /**
+ * @brief Whether the unpacker hands this tile to math as one bank of each source (see @ref SrcDvalid).
+ *
+ * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>
+ * @param tensor_shape: Tensor shape describing tile dimensions; faces shorter than 16 rows are handed over one by one
+ */
+template <BroadcastType bcast_type, SrcDvalid src_dvalid>
+constexpr bool is_whole_tile_bank(const ckernel::TensorShape tensor_shape)
+{
+    return src_dvalid == SrcDvalid::PerTile && bcast_type == BroadcastType::NONE && tensor_shape.face_r_dim == FACE_R_DIM;
+}
+
+template <BroadcastType bcast_type, EltwiseBinaryReuseDestType binary_reuse_dest, SrcDvalid src_dvalid>
+constexpr void validate_src_dvalid()
+{
+    static_assert(
+        src_dvalid == SrcDvalid::PerFace || (bcast_type == BroadcastType::NONE && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE),
+        "SrcDvalid::PerTile supports neither broadcast nor dest reuse");
+}
+
+/**
  * @brief Program the four address-mod slots used by eltwise binary MOPs (per-row, no-op, fidelity-step, face-step).
  *
  * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
@@ -127,13 +148,14 @@ inline void program_eltwise_binary_mop(
     const std::uint32_t outerloop,
     const std::uint32_t acc_to_dest,
     const ckernel::TensorShape tensor_shape,
-    const std::uint32_t start_op = hal::nop::thread_operation())
+    const std::uint32_t start_op       = hal::nop::thread_operation(),
+    const std::uint32_t faces_per_bank = 1)
 {
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
-    // Inner loop: number of MAX_FPU_ROWS (8-row) operations per face
+    // Inner loop: number of MAX_FPU_ROWS (8-row) operations per source bank, which holds faces_per_bank faces
     // Even if face_r_dim < 16, we still process at least 1 inner loop iteration
-    const std::uint8_t innerloop = tensor_shape.face_r_dim > MAX_FPU_ROWS ? (tensor_shape.face_r_dim >> MAX_FPU_ROWS_LOG2) : 1;
+    const std::uint8_t innerloop = tensor_shape.face_r_dim > MAX_FPU_ROWS ? (faces_per_bank * (tensor_shape.face_r_dim >> MAX_FPU_ROWS_LOG2)) : 1;
 
     // Scalar and Col broadcast should not Clear B within a MOP - B is cleared outside of MOP
     constexpr auto CLR_SRC = CLR_SRC_RELEASE<bcast_type>;
@@ -186,59 +208,30 @@ inline void program_eltwise_binary_mop(
  * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast, no dest reuse, 16-bit Dest)
+ * consumes a tile of 16-row faces as one bank of each source, with the fidelity phase as the outer loop. Must match the unpack init.
  * @param acc_to_dest: Accumulate result to destination register instead of overwriting
  * @param tensor_shape: Tensor shape describing tile dimensions
  */
-template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi, bool is_fp32_dest_acc_en = false>
+template <
+    EltwiseBinaryType eltwise_binary_type,
+    BroadcastType bcast_type,
+    MathFidelity math_fidelity = MathFidelity::LoFi,
+    SrcDvalid src_dvalid       = SrcDvalid::PerFace>
 inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_dest, const ckernel::TensorShape tensor_shape)
 {
     static_assert(
         math_fidelity == MathFidelity::LoFi || eltwise_binary_type == EltwiseBinaryType::ELWMUL,
         "Math fidelity larger than LoFi only works with Eltwise multiply");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("eltwise_binary_configure_mop_standard", tensor_shape);
-    const std::uint32_t face_r_dim      = tensor_shape.face_r_dim;
     const std::uint32_t num_faces       = tensor_shape.total_num_faces();
     const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
 
-    if constexpr (bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
+    if (is_whole_tile_bank<bcast_type, src_dvalid>(tensor_shape))
     {
-        constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
-        constexpr auto CLR_SRC       = CLR_SRC_RELEASE<bcast_type>;
-        constexpr std::uint32_t end_op =
-            rwc::MathCounter {.src_a = rwc::AdvanceAndReset(0), .src_b = rwc::AdvanceAndReset(0), .flip = CLR_SRC_FLIP<bcast_type>}.operation();
-
-        if (face_r_dim == FACE_R_DIM)
-        {
-            const std::uint8_t full_innerloop = num_faces * (face_r_dim >> MAX_FPU_ROWS_LOG2);
-            if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
-            {
-                const std::uint32_t elw =
-                    eltwise_binary_func<eltwise_binary_type, bcast_type>(hal::fpu::SourceRelease::None, acc_to_dest, hal::AddressModifier::AddrMod0);
-                hal::mop::program(hal::mop::loop(1, hal::nop::thread_operation(), hal::mop::loop(full_innerloop, elw, hal::nop::thread_operation()), end_op));
-            }
-            else
-            {
-                const std::uint32_t elw = eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(
-                    hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod0);
-                if constexpr (high_fidelity)
-                {
-                    hal::mop::program(
-                        hal::mop::loop(to_underlying(math_fidelity), hal::mop::loop(full_innerloop, elw))
-                            .patch(
-                                hal::mop::last_outer,
-                                eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(CLR_SRC, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod3))
-                            .patch(
-                                hal::mop::last_inner,
-                                eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(
-                                    hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod2)));
-                }
-                else
-                {
-                    hal::mop::program(hal::mop::loop(1, hal::mop::loop(full_innerloop, elw, hal::nop::thread_operation()), end_op));
-                }
-            }
-            return;
-        }
+        detail::program_eltwise_binary_mop<eltwise_binary_type, bcast_type, math_fidelity>(
+            1 /*outerloop*/, acc_to_dest, tensor_shape, hal::nop::thread_operation(), num_faces);
+        return;
     }
 
     // Outer loop depends on broadcast type:
@@ -255,6 +248,8 @@ inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_des
  * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast, no dest reuse, 16-bit Dest)
+ * consumes a tile of 16-row faces as one bank of each source, with the fidelity phase as the outer loop. Must match the unpack init.
  * @param tensor_shape: Tensor shape describing tile dimensions
  * @param acc_to_dest: Accumulate result to destination register instead of overwriting
  * @note @ref _llk_math_eltwise_binary_standard_ runs the configured op with matching template args.
@@ -263,13 +258,13 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity = MathFidelity::LoFi,
-    bool is_fp32_dest_acc_en   = false>
+    SrcDvalid src_dvalid       = SrcDvalid::PerFace>
 inline void _llk_math_eltwise_binary_standard_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t acc_to_dest)
 {
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_binary_standard_init_", tensor_shape);
 
     eltwise_binary_configure_addrmod<eltwise_binary_type, src_b_bcast_type, math_fidelity>();
-    eltwise_binary_configure_mop_standard<eltwise_binary_type, src_b_bcast_type, math_fidelity, is_fp32_dest_acc_en>(acc_to_dest, tensor_shape);
+    eltwise_binary_configure_mop_standard<eltwise_binary_type, src_b_bcast_type, math_fidelity, src_dvalid>(acc_to_dest, tensor_shape);
 
     enable_src_dvalid_clear();
 
@@ -284,6 +279,8 @@ inline void _llk_math_eltwise_binary_standard_init_(const ckernel::TensorShape t
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: Enable FP32 mode in destination register
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast, no dest reuse, 16-bit Dest)
+ * consumes a tile of 16-row faces as one bank of each source, with the fidelity phase as the outer loop. Must match the unpack init.
  * @param tensor_shape: Tensor shape describing tile dimensions
  * @param dst_index: Tile index into the destination register
  * @note Call @ref _llk_math_eltwise_binary_standard_init_ with matching template args before this function.
@@ -293,7 +290,8 @@ template <
     BroadcastType src_b_bcast_type,
     DstSync Dst,
     bool is_fp32_dest_acc_en,
-    MathFidelity math_fidelity = MathFidelity::LoFi>
+    MathFidelity math_fidelity = MathFidelity::LoFi,
+    SrcDvalid src_dvalid       = SrcDvalid::PerFace>
 inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor_shape, std::uint32_t dst_index)
 {
     static_assert(
@@ -312,11 +310,7 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
 
     if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
     {
-        if constexpr (src_b_bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
-        {
-            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-        }
-        else if constexpr (src_b_bcast_type == BroadcastType::COL)
+        if constexpr (src_b_bcast_type == BroadcastType::COL)
         {
             // COL broadcast: MOP processes num_faces_c_dim faces (one row of faces); runtime calls it once per row of
             // faces, with CLR_B after each row to allow the next B column to be loaded
@@ -339,29 +333,7 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
     }
     else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL)
     {
-        if constexpr (src_b_bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
-        {
-            const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
-            if (face_r_dim == FACE_R_DIM)
-            {
-                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-            }
-            else if constexpr (high_fidelity)
-            {
-                const std::uint32_t num_faces = tensor_shape.total_num_faces();
-#pragma GCC unroll 0
-                for (std::uint32_t i = 0; i < num_faces; i++)
-                {
-                    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-                    rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(MAX_FPU_ROWS), .flexible = rwc::Encoding::Incrwc}>();
-                }
-            }
-            else
-            {
-                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-            }
-        }
-        else if constexpr (src_b_bcast_type == BroadcastType::COL)
+        if constexpr (src_b_bcast_type == BroadcastType::COL)
         {
             // COL broadcast: MOP processes fidelity phases for one face (HiFi) or all face columns (LoFi)
             const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
@@ -387,9 +359,9 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
         }
         else
         {
-            // NONE/ROW/SCALAR: MOP handles all faces, fidelity requires multiple runs
-            const std::uint32_t num_faces     = tensor_shape.total_num_faces();
-            const std::uint32_t fidelity_loop = high_fidelity ? num_faces : 1;
+            // NONE/ROW/SCALAR: MOP handles all faces, fidelity requires one run per source bank
+            const std::uint32_t num_banks     = is_whole_tile_bank<src_b_bcast_type, src_dvalid>(tensor_shape) ? 1 : tensor_shape.total_num_faces();
+            const std::uint32_t fidelity_loop = high_fidelity ? num_banks : 1;
 #pragma GCC unroll 0
             for (std::uint32_t i = 0; i < fidelity_loop; i++)
             {
@@ -735,6 +707,8 @@ inline void _llk_math_eltwise_binary_with_dest_reuse_(const ckernel::TensorShape
  * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam binary_reuse_dest: Reuse destination as source type, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast, no dest reuse, 16-bit Dest)
+ * consumes a tile of 16-row faces as one bank of each source, with the fidelity phase as the outer loop. Must match the unpack init.
  * @param tensor_shape: Tensor shape describing tile dimensions
  * @param acc_to_dest: Accumulate result to destination register instead of overwriting
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_init_ which feeds SrcA/SrcB.
@@ -745,12 +719,13 @@ template <
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity                   = MathFidelity::LoFi,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool is_fp32_dest_acc_en                     = false>
+    SrcDvalid src_dvalid                         = SrcDvalid::PerFace>
 inline void _llk_math_eltwise_binary_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t acc_to_dest)
 {
+    hal_lib::validate_src_dvalid<src_b_bcast_type, binary_reuse_dest, src_dvalid>();
     if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)
     {
-        hal_lib::_llk_math_eltwise_binary_standard_init_<eltwise_binary_type, src_b_bcast_type, math_fidelity, is_fp32_dest_acc_en>(tensor_shape, acc_to_dest);
+        hal_lib::_llk_math_eltwise_binary_standard_init_<eltwise_binary_type, src_b_bcast_type, math_fidelity, src_dvalid>(tensor_shape, acc_to_dest);
     }
     else
     {
@@ -776,6 +751,8 @@ inline void _llk_math_eltwise_binary_init_(const ckernel::TensorShape tensor_sha
  * @tparam is_fp32_dest_acc_en: Enable FP32 mode in destination register
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam binary_reuse_dest: Reuse destination as source type, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast, no dest reuse, 16-bit Dest)
+ * consumes a tile of 16-row faces as one bank of each source, with the fidelity phase as the outer loop. Must match the unpack init.
  * @param tensor_shape: Tensor shape describing tile dimensions
  * @param dst_index: Tile index into the destination register
  * @param clear_fp32_dst_acc: Clears index in destination register when float32 mode is enabled
@@ -789,9 +766,15 @@ template <
     DstSync Dst,
     bool is_fp32_dest_acc_en,
     MathFidelity math_fidelity                   = MathFidelity::LoFi,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    SrcDvalid src_dvalid                         = SrcDvalid::PerFace>
 inline void _llk_math_eltwise_binary_(const ckernel::TensorShape tensor_shape, std::uint32_t dst_index, const bool clear_fp32_dst_acc = false)
 {
+    hal_lib::validate_src_dvalid<src_b_bcast_type, binary_reuse_dest, src_dvalid>();
+    static_assert(
+        src_dvalid == SrcDvalid::PerFace || !is_fp32_dest_acc_en,
+        "SrcDvalid::PerTile needs a 16-bit Dest; the compute API picks it from DST_ACCUM_MODE, so *_tiles must not override that mode");
+
     // Zero-flag leak guard. ELWADD/ELWMUL/ELWSUB honor ALU_ACC_CTRL_Zero_Flag_disabled_src; a prior
     // copy_init/datacopy op leaking PRESERVE here changes denormal Src results. eltwise_binary_init
     // must have re-established the format-driven DEFAULT (fires only under LLK asserts).
@@ -802,7 +785,8 @@ inline void _llk_math_eltwise_binary_(const ckernel::TensorShape tensor_shape, s
 
     if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)
     {
-        hal_lib::_llk_math_eltwise_binary_standard_<eltwise_binary_type, src_b_bcast_type, Dst, is_fp32_dest_acc_en, math_fidelity>(tensor_shape, dst_index);
+        hal_lib::_llk_math_eltwise_binary_standard_<eltwise_binary_type, src_b_bcast_type, Dst, is_fp32_dest_acc_en, math_fidelity, src_dvalid>(
+            tensor_shape, dst_index);
     }
     else
     {
