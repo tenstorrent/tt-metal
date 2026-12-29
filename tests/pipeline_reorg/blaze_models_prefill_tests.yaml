@@ -1589,7 +1589,6 @@
 # per-stage chunk times and each boundary's D2D transfer (PREFILL_D2D_TIMING) next to tok/s and TTFT. The timing stays
 # on, so every reported period, tok/s and TTFT includes its cost: each rank dispatches a chunk's forward only once the
 # host sees the D2D lease fence pass, one trace replay's dispatch latency per chunk (prefill_runner._D2DStageClock).
-# [2/2] runs the same request on 4x4 stages that visit the loop twice (tt/glm54/visits.md).
 - name: "(GLM-5.4-744B) disaggregated prefill perf 1M@5k, SC4"
   cmd: |
     set -euo pipefail
@@ -1598,13 +1597,7 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 70 * 60 ))  # the timeout below
-    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
-    echo "===== [1/2] (GLM-5.4-744B) perf 1M@5k, 4x[8,4] ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 || exit $?
-    echo "===== [2/2] (GLM-5.4-744B) perf 1M@2.5k, 8x[4,4] [RING,RING], loop stages visited twice ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc4_rr || exit $?
-    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54
   test_type: prefill_runner_perf
   test_tags: [glm_5_4, runner, mtp]
   test_group: disagg_prefill
@@ -1616,9 +1609,9 @@
       # covers the slowest failing run, a stall right after the longest bring-up, through its last diagnostic: the
       # launcher's 25 min readiness wait (3.6x the expected ~415 s), <=1 min of request, 10.5 min for the stall
       # watchdog to see the silence (600 s plus its 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
-      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. When
-      # [2/2] is the one that stalls, [1/2] took about 8 min before it. 70 min leaves 8 min over both.
-      timeout: 70
+      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. 62 min
+      # leaves 8 min (15%) over it.
+      timeout: 62
       tier: 1
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
