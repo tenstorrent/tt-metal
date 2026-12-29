@@ -629,19 +629,17 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     }
 
     // ---- Assemble spec + run args ----
-    // Orders the partials' PACK writes before the UNPACK reload.
-    SemaphoreSpec packed_sem{.unique_id = RO_PACKED_SEM, .target_nodes = all_cores};
-    packed_sem.advanced_options.max_value = 1;
-
-    // One tile when K is not split (the kernel names the scratchpad either way); none with the partials on out.
-    Group<ScratchpadSpec> scratchpads;
-    if (!partials_on_out) {
-        scratchpads.push_back(ScratchpadSpec{
-            .unique_id = RO_INTERM0_SCRATCH,
-            .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
-            .data_format_metadata = interm0_data_format,
-            .tile_format_metadata = output_tile});
-    }
+    SemaphoreSpec packed_sem =
+        operations::experimental::quasar::matmul::utilities::make_packed_semaphore(RO_PACKED_SEM, all_cores);
+    // No fused bias in this factory: the kernel packs partials only when K is split.
+    Group<ScratchpadSpec> scratchpads = operations::experimental::quasar::matmul::utilities::make_partials_scratchpad(
+        RO_INTERM0_SCRATCH,
+        partials_on_out,
+        num_blocks > 1,
+        out_block_tiles,
+        interm0_single_tile_size,
+        interm0_data_format,
+        output_tile);
 
     ProgramSpec spec{
         .name = "matmul_multicore_reuse_optimized",

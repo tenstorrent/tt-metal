@@ -472,18 +472,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     dataflow_buffers.reserve(8);
     dataflow_buffers.push_back(std::move(in0_dfb_spec));
     dataflow_buffers.push_back(std::move(in1_dfb_spec));
-    Group<ScratchpadSpec> scratchpads;
-    // One tile when K is not split: the kernel names the scratchpad either way.
-    scratchpads.push_back(ScratchpadSpec{
-        .unique_id = INTERMED0_SCRATCH,
-        .size_per_node = (operations::experimental::quasar::matmul::utilities::packs_partials(
-                              num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format)
-                              ? out_block_tiles
-                              : 1) *
-                         interm0_single_tile_size,
-        .data_format_metadata = interm0_data_format,
-        .tile_format_metadata = output_tile,
-    });
+    Group<ScratchpadSpec> scratchpads = operations::experimental::quasar::matmul::utilities::make_partials_scratchpad(
+        INTERMED0_SCRATCH,
+        /*partials_on_out=*/false,
+        operations::experimental::quasar::matmul::utilities::packs_partials(
+            num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+        out_block_tiles,
+        interm0_single_tile_size,
+        interm0_data_format,
+        output_tile);
     if (shards_per_block > 1) {
         // One block of scratch for a storage core that does no compute to assemble its multi-shard
         // block in: its in0 slot lies inside the multicast rectangle and receives the other senders'
@@ -511,12 +508,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
 
     Group<SemaphoreSpec> semaphores;
     semaphores.reserve(4);
-    {
-        // Orders the partials' PACK writes before the UNPACK reload.
-        SemaphoreSpec packed{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
-        packed.advanced_options.max_value = 1;
-        semaphores.push_back(std::move(packed));
-    }
+    semaphores.push_back(
+        operations::experimental::quasar::matmul::utilities::make_packed_semaphore(PACKED_SEM, all_cores_in_rect_grid));
     semaphores.push_back(SemaphoreSpec{
         .unique_id = IN0_MCAST_SENDER_SEM,
         .target_nodes = all_cores_in_rect_grid,

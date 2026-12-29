@@ -266,23 +266,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         .data_format_metadata = in1_data_format,
         .tile_format_metadata = in1_tile,
     };
-    // One tile when K is not split (the kernel names the scratchpad either way); none with the partials on out.
-    Group<ScratchpadSpec> scratchpads;
-    if (!partials_on_out) {
-        scratchpads.push_back(ScratchpadSpec{
-            .unique_id = INTERMED0_SCRATCH,
-            .size_per_node = (operations::experimental::quasar::matmul::utilities::packs_partials(
-                                  num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format)
-                                  ? interm0_num_entries
-                                  : 1) *
-                             interm0_single_tile_size,
-            .data_format_metadata = interm0_data_format,
-            .tile_format_metadata = output_tile,
-        });
-    }
-    // Orders the partials' PACK writes before the UNPACK reload.
-    SemaphoreSpec packed_sem{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
-    packed_sem.advanced_options.max_value = 1;
+    Group<ScratchpadSpec> scratchpads = operations::experimental::quasar::matmul::utilities::make_partials_scratchpad(
+        INTERMED0_SCRATCH,
+        partials_on_out,
+        operations::experimental::quasar::matmul::utilities::packs_partials(
+            num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+        interm0_num_entries,
+        interm0_single_tile_size,
+        interm0_data_format,
+        output_tile);
+    SemaphoreSpec packed_sem =
+        operations::experimental::quasar::matmul::utilities::make_packed_semaphore(PACKED_SEM, all_cores_in_rect_grid);
 
     Group<DataflowBufferSpec> dataflow_buffers;
     dataflow_buffers.reserve(bias_tensor.has_value() ? 3 : 2);

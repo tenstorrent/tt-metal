@@ -142,6 +142,164 @@ void bind_compute_engines(
     }
 }
 
+namespace m2 = tt::tt_metal;
+using namespace mcast_names;
+
+m2::KernelSpec::CompilerOptions::Defines to_m2_defines(const std::map<std::string, std::string>& m) {
+    m2::KernelSpec::CompilerOptions::Defines result;
+    for (const auto& [k, v] : m) {
+        result.insert({k, v});
+    }
+    return result;
+}
+
+m2::KernelSpec make_mcast_compute_kernel(
+    uint32_t in0_block_w,
+    uint32_t in0_num_subblocks,
+    uint32_t in0_block_num_tiles,
+    uint32_t in0_subblock_num_tiles,
+    uint32_t in1_num_subblocks,
+    uint32_t in1_block_num_tiles,
+    uint32_t in1_per_core_w,
+    uint32_t num_blocks,
+    uint32_t out_num_blocks_x,
+    uint32_t out_num_blocks_y,
+    uint32_t out_subblock_h,
+    uint32_t out_subblock_w,
+    uint32_t out_subblock_num_tiles,
+    uint32_t batch,
+    uint32_t out_block_tiles,
+    bool untilize_out,
+    bool in0_transpose_tile,
+    bool has_bias,
+    uint32_t bias_ntiles,
+    bool row_broadcast_bias,
+    const std::map<std::string, std::string>& mm_kernel_defines,
+    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
+    const m2::ComputeHardwareConfig& compute_hw_config,
+    uint32_t num_threads,
+    bool in0_resident,
+    bool out_resident,
+    bool partials_on_out) {
+    auto defines = to_m2_defines(mm_kernel_defines);
+    std::vector<m2::DFBBinding> dfb_bindings = {m2::ConsumerOf(RO_IN1_DFB, "cb_in1")};
+    std::vector<m2::TensorBinding> tensor_bindings;
+    if (in0_resident) {
+        defines.insert({"IN0_RESIDENT", "1"});
+        tensor_bindings.push_back(m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"});
+    } else {
+        dfb_bindings.push_back(m2::ConsumerOf(RO_IN0_DFB, "cb_in0"));
+    }
+    if (out_resident) {
+        defines.insert({"OUT_RESIDENT", "1"});
+        tensor_bindings.push_back(m2::TensorBinding{.tensor_parameter_name = RO_OUT_TENSOR, .accessor_name = "out"});
+    } else {
+        dfb_bindings.push_back(m2::ProducerOf(RO_OUT_DFB, "cb_out"));
+    }
+    std::vector<m2::ScratchpadBinding> scratchpad_bindings;
+    if (partials_on_out) {
+        defines.insert({"PARTIALS_ON_OUT", "1"});
+    } else {
+        scratchpad_bindings.push_back(
+            m2::ScratchpadBinding{.scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"});
+    }
+    if (has_bias) {
+        dfb_bindings.push_back(m2::DFBBinding{
+            .dfb_spec_name = RO_BIAS_DFB, .accessor_name = "cb_bias", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+    }
+    if (in0_transpose_tile) {
+        // The compute kernel both produces (transposes into) and consumes the transposed in0 DFB.
+        dfb_bindings.push_back(m2::DFBBinding{
+            .dfb_spec_name = RO_IN0_TRANSPOSE_DFB,
+            .accessor_name = "cb_in0_transposed",
+            .endpoint_type = m2::DFBEndpointType::PRODUCER});
+        dfb_bindings.push_back(m2::DFBBinding{
+            .dfb_spec_name = RO_IN0_TRANSPOSE_DFB,
+            .accessor_name = "cb_in0_transposed",
+            .endpoint_type = m2::DFBEndpointType::CONSUMER});
+    }
+
+    m2::KernelSpec::CompileTimeArgs cta = {
+        {"in0_block_w", in0_block_w},
+        {"in0_num_subblocks", in0_num_subblocks},
+        {"in0_block_num_tiles", in0_block_num_tiles},
+        {"in0_subblock_num_tiles", in0_subblock_num_tiles},
+        {"in1_num_subblocks", in1_num_subblocks},
+        {"in1_block_num_tiles", in1_block_num_tiles},
+        {"in1_block_w", in1_per_core_w},
+        {"num_blocks_inner_dim", num_blocks},
+        {"num_blocks_w_dim", out_num_blocks_x},
+        {"num_blocks_h_dim", out_num_blocks_y},
+        {"out_subblock_h", out_subblock_h},
+        {"out_subblock_w", out_subblock_w},
+        {"out_subblock_num_tiles", out_subblock_num_tiles},
+        {"batch", batch},
+        {"out_block_num_tiles", out_block_tiles},
+        {"untilize_out", (uint32_t)untilize_out},
+        {"get_batch_from_reader", 0u},
+        {"bias_ntiles", bias_ntiles},
+    };
+    if (has_bias) {
+        cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
+    }
+    if (mm_kernel_defines.contains("SFPU_ACTIVATION")) {
+        const auto params = get_activation_params(fused_activation.value());
+        cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
+        cta.insert({"activation_param0", params.param0});
+        cta.insert({"activation_param1", params.param1});
+        cta.insert({"activation_param2", params.param2});
+    }
+
+    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+    // (the TT-1.x default) for all of them.
+    auto hw_config = compute_hw_config;
+    for (const auto& binding : dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
+    m2::KernelSpec compute{
+        .unique_id = RO_COMPUTE_KERNEL,
+        .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
+        .compiler_options = {.defines = std::move(defines)},
+        .dfb_bindings = std::move(dfb_bindings),
+        .semaphore_bindings = {m2::SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
+        .scratchpad_bindings = std::move(scratchpad_bindings),
+        .tensor_bindings = std::move(tensor_bindings),
+        .compile_time_args = std::move(cta),
+        .hw_config = std::move(hw_config),
+    };
+    bind_compute_engines(compute, num_threads, RO_OUT_DFB, out_subblock_num_tiles);
+    return compute;
+}
+
+m2::Group<m2::ScratchpadSpec> make_partials_scratchpad(
+    const m2::ScratchpadSpecName& name,
+    bool partials_on_out,
+    bool packs_partials,
+    uint32_t tiles,
+    uint32_t tile_size,
+    tt::DataFormat format,
+    const tt::tt_metal::Tile& tile) {
+    if (partials_on_out) {
+        return {};
+    }
+    return {m2::ScratchpadSpec{
+        .unique_id = name,
+        .size_per_node = (packs_partials ? tiles : 1) * tile_size,
+        .data_format_metadata = format,
+        .tile_format_metadata = tile,
+    }};
+}
+
+m2::SemaphoreSpec make_packed_semaphore(const m2::SemaphoreSpecName& name, const m2::CoreRangeSet& nodes) {
+    m2::SemaphoreSpec packed{.unique_id = name, .target_nodes = nodes};
+    packed.advanced_options.max_value = 1;
+    return packed;
+}
+
 uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a) {
     auto* device = input_tensor_a.device();
     auto lowest_address = device->lowest_occupied_compute_l1_address();
