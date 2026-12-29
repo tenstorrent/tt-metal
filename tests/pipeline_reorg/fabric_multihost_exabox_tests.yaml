@@ -265,6 +265,34 @@
   sp_config: sc4
   release_ready: false
 
+# ----------------------------------------------------------------------------
+# Inter-domain fabric on the quad: two domains of two Galaxies each, one 16x4 mesh and one process per Galaxy. The
+# runner (tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_quad.sh) takes the ring order from
+# /etc/ttop/rankfile, runs the split and non-aux relaying cases one job each, and stops at the first failure (a failed
+# bring-up leaves ethernet cores stuck). A case that skips counts as a failure. The aux relaying cases are not run: a
+# domain of whole Galaxies has no side with more links than planes, so they skip.
+# ----------------------------------------------------------------------------
+- name: "Fabric inter-domain: two 16x4 domains of two Galaxies each (SC4)"
+  cmd: |
+    source tests/scripts/multihost/fabric_exabox_sections.sh
+
+    inter_domain_quad() {
+      local out="${PIPELINE_DIR}/inter_domain_quad"
+      mkdir -p "${out}"
+      OUT="${out}" ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_quad.sh
+    }
+
+    run_section --timeout 30 "Inter-domain 2-Galaxy domains (13 cases)" inter_domain_quad
+    finish_sections
+  skus:
+    bh_sc4:
+      timeout: 30  # 1 section: 13 cases of about 1 min each, plus job setup
+  owner_id: U0845EV7A5U # Umair Cheema
+  team: scaleout
+  budget_type: e2e
+  sp_config: sc4
+  release_ready: false
+
 # ============================================================================
 # SC1 (single BH Galaxy) fabric perf
 # ============================================================================
