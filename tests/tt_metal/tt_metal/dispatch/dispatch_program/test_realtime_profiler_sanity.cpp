@@ -20,19 +20,25 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include <internal/mesh_device.hpp>
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -419,6 +425,92 @@ TEST(RealtimeProfilerSanity, TraceReplayResolvesKernelSources) {
     }
     EXPECT_GT(trace_records, 0u) << "No records observed for the trace-replayed program (runtime_id=" << kTraceRuntimeId
                                  << ")";
+
+    EXPECT_TRUE(mesh_device->close());
+}
+
+// Every program of a MeshWorkload shares one runtime_id, so each chip's record must carry the core count of the program
+// that ran on that chip. Covers direct enqueue and trace replay, which record the count separately.
+TEST(RealtimeProfilerSanity, HeterogeneousMeshWorkloadCoreCountIsPerChip) {
+    constexpr uint32_t kEnqueueRuntimeId = 0x7001;
+    constexpr uint32_t kTraceRuntimeId = 0x7002;
+    constexpr size_t kTraceRegionSize = 8 * 1024 * 1024;
+
+    if (GetNumAvailableDevices() < 2) {
+        GTEST_SKIP() << "Needs two chips";
+    }
+    std::shared_ptr<distributed::MeshDevice> mesh_device;
+    try {
+        mesh_device = distributed::MeshDevice::create(
+            distributed::MeshDeviceConfig(distributed::MeshShape{1, 2}),
+            DEFAULT_L1_SMALL_SIZE,
+            kTraceRegionSize,
+            /*num_command_queues=*/1,
+            DispatchCoreConfig{DispatchCoreType::WORKER});
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "Could not open a 1x2 mesh: " << e.what();
+    }
+
+    const distributed::MeshCoordinate small_coord{0, 0};
+    const distributed::MeshCoordinate wide_coord{0, 1};
+    const auto* small_device = internal::get_device(*mesh_device, small_coord);
+    const auto* wide_device = internal::get_device(*mesh_device, wide_coord);
+    if (!IsProgramRealtimeProfilerActive() || !small_device->is_mmio_capable() || !wide_device->is_mmio_capable()) {
+        mesh_device->close();
+        GTEST_SKIP() << "Real-time profiler is not active on both chips";
+    }
+
+    std::vector<ProgramRealtimeRecord> records;
+    ProgramRealtimeProfilerCallbackHandle handle =
+        RegisterProgramRealtimeProfilerCallback([&records](const ProgramRealtimeRecordBatch& batch) {
+            records.insert(records.end(), batch.records.begin(), batch.records.end());
+        });
+
+    const CoreCoord compute_grid = mesh_device->compute_with_storage_grid_size();
+    const CoreRange one_core(CoreCoord{0, 0}, CoreCoord{0, 0});
+    const CoreRange all_cores(CoreCoord{0, 0}, CoreCoord{compute_grid.x - 1, compute_grid.y - 1});
+
+    distributed::MeshWorkload workload;
+    for (const auto& [coord, cores] : {std::pair{small_coord, one_core}, std::pair{wide_coord, all_cores}}) {
+        Program program = CreateProgram(*mesh_device);
+        // Two kernels on the same cores: each core must be counted once.
+        const std::string kernel_src = make_sanity_kernel_source(kEnqueueRuntimeId);
+        CreateKernelFromString(
+            program,
+            kernel_src,
+            cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        CreateKernelFromString(program, kernel_src, cores, ComputeConfig{});
+        program.set_runtime_id(kEnqueueRuntimeId);
+        workload.add_program(distributed::MeshCoordinateRange(coord, coord), std::move(program));
+    }
+
+    auto& mesh_cq = mesh_device->mesh_command_queue(0);
+    distributed::EnqueueMeshWorkload(mesh_cq, workload, true);
+    for (auto& [_, program] : workload.get_programs()) {
+        program.set_runtime_id(kTraceRuntimeId);
+    }
+    distributed::MeshTraceId trace_id = mesh_device->begin_mesh_trace(mesh_cq);
+    distributed::EnqueueMeshWorkload(mesh_cq, workload, false);
+    mesh_device->end_mesh_trace(mesh_cq, trace_id);
+    mesh_device->replay_mesh_trace(mesh_cq, trace_id, true);
+
+    mesh_device->quiesce_devices();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    UnregisterProgramRealtimeProfilerCallback(handle);
+    mesh_device->release_mesh_trace(trace_id);
+
+    // (runtime_id, chip_id) -> core_count
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> core_counts;
+    for (const auto& rec : records) {
+        core_counts[{rec.runtime_id, rec.chip_id}] = rec.core_count;
+    }
+    for (uint32_t runtime_id : {kEnqueueRuntimeId, kTraceRuntimeId}) {
+        const uint32_t small_count = core_counts[{runtime_id, static_cast<uint32_t>(small_device->id())}];
+        const uint32_t wide_count = core_counts[{runtime_id, static_cast<uint32_t>(wide_device->id())}];
+        EXPECT_EQ(small_count, one_core.size()) << "runtime_id=" << runtime_id;
+        EXPECT_EQ(wide_count, all_cores.size()) << "runtime_id=" << runtime_id;
+    }
 
     EXPECT_TRUE(mesh_device->close());
 }

@@ -28,6 +28,7 @@
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_coord_utils.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/distributed/mesh_device_view_impl.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/distributed/mesh_workload_utils.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
@@ -36,6 +37,7 @@
 #include "tt_metal/impl/context/metal_env_impl.hpp"
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include "tt_metal/impl/dataflow_buffer/prefetcher_pipe.hpp"
+#include "tt_metal/impl/dispatch/data_collection.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/dispatch_mem_map.hpp"
 #include "tt_metal/impl/dispatch/dispatch_settings.hpp"
@@ -1538,6 +1540,9 @@ void CommandListBuilderImpl::add(
                  program.impl(), &mesh_device, staged_node.num_workers, use_prefetcher_cache),
              .per_device_runtime_args =
                  per_device != nullptr ? snapshot_per_device_runtime_args(*per_device) : nullptr});
+        // Not get_local_devices(): its cache is guarded by the api lock, which isn't held here.
+        tt::RecordProgramCoreCount(
+            program.impl().get_context_id(), program.impl(), mesh_device.get_view().impl().get_devices(device_range));
     }
     std::vector<PrefetcherPipeBindingSnapshot> new_pipe_bindings;
     ListedPipeParameters listed_pipe_parameters;

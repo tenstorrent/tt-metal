@@ -58,6 +58,10 @@ public:
         const tt_metal::KernelGroup& kernel_group);
     void RecordProgramRun(uint64_t program_id);
     void RecordProgramMetadata(tt_metal::detail::ProgramImpl& program);
+    void RecordProgramCoreCount(
+        const tt_metal::detail::ProgramImpl& program, const std::vector<tt_metal::Device*>& devices);
+    // Core count of the program last dispatched to device_id with runtime_id; 0 if unknown.
+    uint32_t GetProgramCoreCount(tt::ChipId device_id, uint16_t runtime_id) const;
     void RecordProgramSubDevice(
         tt::ChipId device_id,
         uint64_t sub_device_manager_id,
@@ -125,6 +129,11 @@ private:
     std::unordered_set<std::string> unique_kernel_sources_;
     std::unordered_map<uint64_t, std::vector<std::string_view>> program_id_to_kernel_sources_;
     std::array<std::atomic<const std::vector<std::string_view>*>, kRuntimeIdSlots> runtime_id_to_kernel_sources_{};
+    // Core counts for the real-time profiler: computed once per program, then stored per chip in a table indexed by
+    // runtime_id. The dispatch thread writes and the receiver thread reads.
+    mutable std::mutex core_count_mutex_;
+    std::unordered_map<uint64_t, uint32_t> program_id_to_core_count_;
+    std::unordered_map<tt::ChipId, std::vector<uint32_t>> chip_id_to_core_counts_;
     std::map<std::pair<tt::ChipId, uint64_t>, tt::ProgramSubDeviceInfo> runtime_id_to_sub_device;
     mutable std::mutex runtime_id_to_sub_device_mutex_;
     mutable std::mutex program_realtime_profiler_callbacks_mutex_;

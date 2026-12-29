@@ -498,6 +498,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
                 program_dispatch::create_trace_node(program.impl(), mesh_device_, num_workers, use_prefetcher_cache)));
+            tt::RecordProgramCoreCount(
+                program.impl().get_context_id(), program.impl(), mesh_device_->impl().get_local_devices(device_range));
             // Snapshot the per-device runtime args with the node, as create_trace_node snapshots the program's own.
             std::shared_ptr<const PerDeviceRuntimeArgs> per_device_snapshot;
             if (const auto* per_device = mesh_workload.impl().per_device_runtime_args(device_range)) {
@@ -669,6 +671,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(
             RecordProgramMetadata(program.impl().get_context_id(), program.impl());
         }
 
+        tt::RecordProgramCoreCount(program.impl().get_context_id(), program.impl(), local_devices);
         sub_device_recorder.record(local_devices, program.get_runtime_id(), sub_device_id);
         if (per_device_resolved != nullptr) {
             this->write_program_commands_to_devices(

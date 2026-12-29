@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/device/device_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "tt-metalium/workload/program.hpp"
 
@@ -152,6 +153,30 @@ void DataCollector::RecordProgramMetadata(ProgramImpl& program) {
         }
     }
     runtime_id_to_kernel_sources_[runtime_id].store(&it->second, std::memory_order_release);
+}
+
+void DataCollector::RecordProgramCoreCount(const ProgramImpl& program, const std::vector<Device*>& devices) {
+    const auto runtime_id = static_cast<uint16_t>(program.get_runtime_id());
+    std::lock_guard<std::mutex> lock(core_count_mutex_);
+    auto [it, inserted] = program_id_to_core_count_.try_emplace(program.get_id(), 0);
+    if (inserted) {
+        for (const auto& cores : program.logical_cores()) {
+            it->second += cores.size();
+        }
+    }
+    for (const auto* device : devices) {
+        auto& core_counts = chip_id_to_core_counts_[device->id()];
+        if (core_counts.empty()) {
+            core_counts.resize(kRuntimeIdSlots);
+        }
+        core_counts[runtime_id] = it->second;
+    }
+}
+
+uint32_t DataCollector::GetProgramCoreCount(tt::ChipId device_id, uint16_t runtime_id) const {
+    std::lock_guard<std::mutex> lock(core_count_mutex_);
+    auto it = chip_id_to_core_counts_.find(device_id);
+    return it != chip_id_to_core_counts_.end() ? it->second[runtime_id] : 0;
 }
 
 void DataCollector::RecordProgramSubDevice(
