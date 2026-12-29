@@ -94,10 +94,17 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::get_or_create_cluster() {
         // instead (acquire_power_vote()). low_power skips discovery's claim; building the cluster's chips still
         // claims each one, so drop those claims before any writer exists.
         options.topology_discovery_options.low_power = true;
-        shared_cluster_ = std::make_shared<tt::umd::Cluster>(options);
-        for (const auto chip_id : shared_cluster_->get_target_mmio_device_ids()) {
-            shared_cluster_->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::LOW);
+        auto cluster = std::make_shared<tt::umd::Cluster>(options);
+        for (const auto chip_id : cluster->get_target_mmio_device_ids()) {
+            try {
+                cluster->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::LOW);
+            } catch (const std::exception& e) {
+                // The connector still works; this chip just stays powered while this process lives.
+                log_warning(
+                    tt::LogMetal, "PCIeCoreWriter: releasing chip {}'s power vote failed: {}", chip_id, e.what());
+            }
         }
+        shared_cluster_ = std::move(cluster);
     }
     return shared_cluster_;
 }
