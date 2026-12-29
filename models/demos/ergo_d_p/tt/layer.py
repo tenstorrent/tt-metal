@@ -137,6 +137,32 @@ class ErgoDecoderLayer:
         normed.deallocate(True)
         return out
 
+    def attend(
+        self,
+        x,
+        rope_mats,
+        transformation_mat,
+        kv_cache,
+        metadata: ChunkMetadata,
+        cache_layer: int,
+        slot_start: tuple[int, int],
+    ) -> ttnn.Tensor:
+        """The attention half of one chunk [1, 1, chunk/SP, hidden/TP]: writes its K/V, returns the gated residual."""
+        h = self._norm(x, self.attention_norm, gate=False)
+        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
+        h.deallocate(True)
+        return self._gate(attn, self.post_attention_norm, self.attention_residual, x)
+
+    def feed_forward(self, x_attn, metadata: ChunkMetadata | None, ffn=None) -> ttnn.Tensor:
+        """The FFN half on ``x_attn``'s rows, through ``ffn`` (a MoE of ``ErgoMoE.with_rows``) or this layer's FFN."""
+        h = self._gathered_norm(x_attn, self.ffn_norm)
+        if self.config.is_dense(self.layer_idx):
+            out = self.ffn(h)
+        else:
+            out = (ffn or self.ffn)(h, metadata)
+        h.deallocate(True)
+        return self._gate(out, self.post_ffn_norm, self.ffn_residual, x_attn)
+
     def __call__(
         self,
         x,
@@ -148,16 +174,7 @@ class ErgoDecoderLayer:
         slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
         """One SP chunk of the TP-sharded residual stream [1, 1, chunk/SP, hidden/TP] -> the layer output."""
-        h = self._norm(x, self.attention_norm, gate=False)
-        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
-        h.deallocate(True)
-        x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)
-        h = self._gathered_norm(x_attn, self.ffn_norm)
-        if self.config.is_dense(self.layer_idx):
-            ffn = self.ffn(h)
-        else:
-            ffn = self.ffn(h, metadata)
-        h.deallocate(True)
-        out = self._gate(ffn, self.post_ffn_norm, self.ffn_residual, x_attn)
+        x_attn = self.attend(x, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
+        out = self.feed_forward(x_attn, metadata)
         x_attn.deallocate(True)
         return out
