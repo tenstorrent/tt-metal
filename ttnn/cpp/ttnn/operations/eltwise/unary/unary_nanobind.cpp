@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: Â© 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -213,12 +213,12 @@ void bind_unary_operation_overload_complex_return_complex(
             input_tensor (ttnn.Tensor or ComplexTensor): the input tensor.
 
         Keyword Args:
-            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
+            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`. Required when ``input_tensor`` is a ``ComplexTensor``.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`. When ``input_tensor`` is a ``ComplexTensor``, this argument is not supported.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`. When ``input_tensor`` is a ``ComplexTensor``, this argument is not supported.
 
         Returns:
-            ttnn.Tensor: the output tensor.
+            ttnn.Tensor or ComplexTensor: the output tensor, a ``ComplexTensor`` when ``input_tensor`` is one.
 
         Note:
             Supported dtypes and layouts:
@@ -549,9 +549,9 @@ void bind_unary_operation_with_int_parameter(
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            {2} (int): {3}.
 
         Keyword Args:
+            {2} (int, optional): {3}.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
@@ -938,8 +938,8 @@ void bind_gelu(nb::module_& mod) {
 
         Keyword Args:
             variant (ttnn.GeluVariant, optional): Select GELU implementation. Defaults to `GeluVariant.Accurate`.
-                - `Accurate`: piecewise CDF (BF16) or FP32 erf — matches torch.nn.functional.gelu (exact).
-                - `FastLut`: 6-segment piecewise-linear LUT — fastest, ~1% absolute error.
+                - `Accurate`: piecewise CDF (BF16) or FP32 erf â€” matches torch.nn.functional.gelu (exact).
+                - `FastLut`: 6-segment piecewise-linear LUT â€” fastest, ~1% absolute error.
                 - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), as torch.nn.functional.gelu(approximate="tanh"); FP32 on Wormhole and with FP32 DEST accumulation, a fitted BF16 kernel (below 1 BF16 ULP, except 0 at inputs at or below -10.0625 and results within 2^-12 above the smallest normal) on Blackhole with BF16 DEST, so Wormhole and Blackhole give different bits there.
             fast_and_approximate_mode (bool, optional): Legacy alias. `True` maps to `variant=FastLut`, `False` to `variant=Accurate`. Defaults to `False`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
@@ -1455,7 +1455,7 @@ void py_module(nb::module_& mod) {
             input_tensor (ttnn.Tensor or ComplexTensor): the input tensor.
 
         Keyword Args:
-            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
+            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`. Required when ``input_tensor`` is a ``ttnn.ComplexTensor``.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`. When ``input_tensor`` is a ``ttnn.ComplexTensor``, this argument is not supported.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`. When ``input_tensor`` is a ``ttnn.ComplexTensor``, this argument is not supported.
 
@@ -2133,7 +2133,7 @@ void py_module(nb::module_& mod) {
         mod,
         "k",
         "k value",
-        R"doc(Performs polygamma function on :attr:`input_tensor`, :attr:`decimals`. it is supported for range 1 to 10 only)doc");
+        R"doc(Performs polygamma function on :attr:`input_tensor` of order :attr:`k`. It is supported for range 1 to 10 only)doc");
 
     // unary composite with float imported into ttnn
     bind_unary_operation_with_float_parameter_default<"hardshrink", &ttnn::hardshrink>(
@@ -2181,7 +2181,7 @@ void py_module(nb::module_& mod) {
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            sub_core_grids (ttnn.CoreRangeSet, optional): Sub core grids to run the operation on. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): Sub-core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
