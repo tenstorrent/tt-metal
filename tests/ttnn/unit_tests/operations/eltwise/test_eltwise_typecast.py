@@ -296,6 +296,33 @@ def test_typecast_fp_to_int_saturates_out_of_range(device, tt_input_dtype, tt_ou
     assert_equal(expected, ttnn.to_torch(tt_output).to(torch.int64))
 
 
+@pytest.mark.parametrize("tt_input_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("memory_config", mem_configs)
+def test_typecast_widen_to_fp32_is_exact_for_tiny_values(device, tt_input_dtype, memory_config):
+    """Widening to float32 is exact, including normal values below 2**-104 (#66568). Subnormals are left out: the
+    device flushes them to zero."""
+    torch.manual_seed(0)
+
+    def tile(min_exponent, max_exponent):
+        sign = torch.where(torch.rand(32, 32) < 0.5, -1.0, 1.0)
+        exponent = torch.randint(min_exponent, max_exponent, (32, 32)).float()
+        return sign * (1 + torch.rand(32, 32)) * torch.exp2(exponent)
+
+    # One magnitude band per tile, so a block-float tile shares a tiny exponent.
+    torch_input = torch.cat([tile(-126, -104), tile(-126, -125), tile(-110, -104), tile(-8, 8)], dim=0)
+
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=tt_input_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    # The value the device holds before the cast, read back on the host.
+    expected = ttnn.to_torch(input_tensor).to(torch.float32)
+
+    output = ttnn.to_torch(ttnn.typecast(input_tensor, ttnn.float32, memory_config=memory_config))
+
+    assert output.dtype == torch.float32
+    assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
+
+
 @pytest.mark.skip("Issue #17237: Does not work with new mantissa rounding")
 def test_typecast_bf16_to_bfp8_b(device):
     torch.manual_seed(0)

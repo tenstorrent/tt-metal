@@ -55,8 +55,17 @@ Tensor typecast_on_device(
         (is_8_bit_int(output_dtype) and (input_dtype == DataType::BFLOAT16 or input_dtype == DataType::BFLOAT8_B or
                                          input_dtype == DataType::BFLOAT4_B)) or
         (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype);
+    // Widening a bfloat16-family value to FLOAT32 is exact from a 16-bit Dest, where the packer emits the Float32. A
+    // 32-bit Dest adds 2**-127 to values below about 2**-104 on Wormhole and Blackhole (#66568), so it stays off there.
+    // Quasar widens through its 32-bit Dest, so it keeps it.
+    const bool widens_to_float32_from_16_bit_dest =
+        output_dtype == DataType::FLOAT32 and
+        (input_dtype == DataType::BFLOAT16 or input_dtype == DataType::BFLOAT8_B or
+         input_dtype == DataType::BFLOAT4_B) and
+        input_tensor.device()->arch() != tt::ARCH::QUASAR;
     const bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
-                                  output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
+                                  output_dtype == DataType::INT32 or
+                                  (output_dtype == DataType::FLOAT32 and not widens_to_float32_from_16_bit_dest) or
                                   input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
                                   output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
     const bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
