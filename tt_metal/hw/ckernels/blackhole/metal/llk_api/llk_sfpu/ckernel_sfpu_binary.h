@@ -143,9 +143,11 @@ inline void calculate_sfpu_binary(
             // denormals to -inf (its normalisation makes them +0); this keeps those lanes at NaN.
             v_if(in1_r < 0.0f) { result = nan; }
             v_endif;
-            // torch.xlogy(0, y) == 0 for any non-NaN y; setsgn clears the sign (SFPSETCC is unspecified for -0.0).
-            constexpr float inf = std::numeric_limits<float>::infinity();
-            v_if(sfpi::setsgn(in0_r, 0) == 0.0f && sfpi::setsgn(in1_r, 0) <= inf) { result = 0.0f; }
+            // torch.xlogy(0, y) == 0 for any non-NaN y; setsgn clears x's sign (SFPSETCC is unspecified
+            // for -0.0), and the integer NaN test matches nextafter (SFPSETCC is unreliable for NaN/inf).
+            v_if(sfpi::setsgn(in0_r, 0) == 0.0f && (sfpi::as<sfpi::vInt>(in1_r) & 0x7FFFFFFF) <= 0x7F800000) {
+                result = 0.0f;
+            }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are
