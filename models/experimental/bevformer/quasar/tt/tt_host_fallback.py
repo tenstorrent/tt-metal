@@ -353,6 +353,20 @@ def forced(where):
         _forced = None
 
 
+class Arg:
+    """Stands for positional argument ``index`` in a recorded call's keyword arguments: an op that writes
+    into its input gets one tensor twice, and two tensors of the same spec would not test that."""
+
+    def __init__(self, index):
+        self.index = index
+
+
+def _shared(args, kwargs):
+    """``kwargs`` with each tensor that is also a positional argument as its Arg."""
+    positions = {id(arg): i for i, arg in enumerate(args) if isinstance(arg, ttnn.Tensor)}
+    return {key: Arg(positions[id(value)]) if id(value) in positions else value for key, value in kwargs.items()}
+
+
 # Dedup key of a saved call -> its entry in RECORD_DIR/index.json.
 _saved_calls = {}
 # Calls one call site makes on tensors of the same specs that differ only in integer arguments (a band
@@ -430,6 +444,8 @@ def _source(value, stats):
     values are described too (_tensor_source)."""
     if isinstance(value, ttnn.Tensor):
         return _tensor_source(value, stats)
+    if isinstance(value, Arg):
+        return f"Arg({value.index})"
     if isinstance(value, ttnn.MeshDevice):
         return "DEVICE"
     if isinstance(value, list):
@@ -501,6 +517,7 @@ def _save_call(name, args, kwargs, failed=False):
     aborts in the call leaves it there with its site. ``failed``: the device op raised, so the call
     is recorded past _MAX_INT_VARIANTS too."""
     try:
+        kwargs = _shared(args, kwargs)
         # Large whole numbers are a case of their own: a call with the same specs on 0s and 1s does not
         # show the lost bit that reads a neighbouring row.
         key = name + _source((args, kwargs), False) + str([_large_whole(t) for t in _tensors([args, kwargs])])

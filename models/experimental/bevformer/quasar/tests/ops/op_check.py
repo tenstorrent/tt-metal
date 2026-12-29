@@ -14,6 +14,7 @@ import ttnn
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import (
     _FILL_MAGNITUDE,
     _TORCH_DTYPES,
+    Arg,
     _reason,
     _tensors,
     _to_torch,
@@ -154,7 +155,11 @@ def _run(name, device, args, kwargs, where, device_error=None):
     raises ``device_error`` is an expected failure; any other error fails the test."""
     generator = torch.Generator().manual_seed(0)
     pad_value = PAD_VALUE if name in PADDING_OPS else None
-    args, kwargs = _build(args, device, generator, pad_value), _build(kwargs, device, generator, pad_value)
+    args = _build(args, device, generator, pad_value)
+    kwargs = {
+        key: args[value.index] if isinstance(value, Arg) else _build(value, device, generator, pad_value)
+        for key, value in kwargs.items()
+    }
     # Before the op, which may free its input (max_pool2d's deallocate_input).
     torch_args, torch_kwargs = _to_torch(args), _to_torch(kwargs)
     with forced(where):

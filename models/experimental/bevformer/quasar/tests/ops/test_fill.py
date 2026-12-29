@@ -13,7 +13,7 @@ failure. Written by generate_op_tests.py; regenerate, do not edit.
 import pytest
 
 import ttnn
-from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_call
+from models.experimental.bevformer.quasar.tests.ops.op_check import Arg, T, check_call
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
@@ -24,11 +24,7 @@ CALLS = [
             T((1,), ttnn.DataType.INT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1170563072]),
             40000,
         ),
-        {
-            "output_tensor": T(
-                (1,), ttnn.DataType.INT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1170563072]
-            )
-        },
+        {"output_tensor": Arg(0)},
         None,
         id="tt_ms_deformable_attention_128",
     ),
@@ -39,11 +35,7 @@ CALLS = [
             T((1,), ttnn.DataType.INT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1066614727]),
             900,
         ),
-        {
-            "output_tensor": T(
-                (1,), ttnn.DataType.INT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1066614727]
-            )
-        },
+        {"output_tensor": Arg(0)},
         None,
         id="tt_ms_deformable_attention_128_2",
     ),

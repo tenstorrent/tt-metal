@@ -120,7 +120,7 @@ def main(record_dir, recorded):
         lines.append(FOOTER.format(op=op))
         body = "".join(lines[1:])
         # Only the names a file uses, or autoflake strips the rest from a generated file.
-        imports = ", ".join(name for name in ("DEVICE", "T") if re.search(rf"\b{name}\b", body))
+        imports = ", ".join(name for name in ("Arg", "DEVICE", "T") if re.search(rf"\b{name}\b", body))
         lines[0] = lines[0].replace("{imports}", ", ".join(filter(None, (imports, "check_call"))))
         with open(path, "w") as stream:
             stream.write("".join(lines))
