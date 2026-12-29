@@ -344,7 +344,7 @@ class GRPOConfig:
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
     # Async rollout backends: scored batches buffered between the rollout producer and trainer.
-    rollout_queue_capacity: int = 2
+    rollout_queue_capacity: Optional[int] = None
     # The YAML's training_config.precision block (master_dtype, reduce_dtype) as a dict; get_grpo_config reads it from
     # there. The trainer applies it once, right after the model is built and before its weights or a trainer
     # checkpoint load, so fp32 master weights resume unrounded and the optimizer state follows the stored dtype.
@@ -433,7 +433,7 @@ class GRPOConfig:
             self.max_staleness = self.weight_sync_every
         if self.max_staleness < 0:
             raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
-        if (
+        if self.rollout_queue_capacity is not None and (
             isinstance(self.rollout_queue_capacity, bool)
             or not isinstance(self.rollout_queue_capacity, int)
             or self.rollout_queue_capacity < 1
@@ -515,7 +515,7 @@ class GRPOConfig:
                     raise ValueError(
                         f"remote_rollout_config: 'rollout_queue_capacity' must be an int >= 1 (got {legacy_cap!r})."
                     )
-                if self.rollout_queue_capacity != 2 and self.rollout_queue_capacity != legacy_cap:
+                if self.rollout_queue_capacity is not None and self.rollout_queue_capacity != legacy_cap:
                     raise ValueError(
                         "grpo_config: both 'remote_rollout_config.rollout_queue_capacity' (deprecated) and "
                         f"'grpo_config.rollout_queue_capacity' are set with different values ({legacy_cap} vs "
@@ -526,6 +526,9 @@ class GRPOConfig:
                     "set 'rollout_queue_capacity' under training_config.grpo_config instead."
                 )
                 self.rollout_queue_capacity = legacy_cap
+
+        if self.rollout_queue_capacity is None:
+            self.rollout_queue_capacity = 2
 
         if self.top_k is not None:
             if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or (self.top_k != -1 and self.top_k < 1):
