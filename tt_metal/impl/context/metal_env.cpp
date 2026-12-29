@@ -676,8 +676,7 @@ bool MetalEnvImpl::set_fabric_config(
 
 void MetalEnvImpl::teardown_fabric_config() {
     // defer clear_fabric_context to fabric firmware teardown if devices are still open
-    const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
-                                    !MetalContext::instance().device_manager()->get_all_active_devices().empty();
+    const bool devices_still_open = has_active_devices();
 
     bool need_eager_control_plane = false;
     {

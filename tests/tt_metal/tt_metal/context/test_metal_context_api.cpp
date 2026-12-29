@@ -552,13 +552,14 @@ TEST_F(MetalContextTest, DeallocateCircularBuffersSkipsLaterProcessorsAfterCallb
 }
 
 TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReopen) {
-    // Use a 2-chip mock env so chip 1 keeps the env-owned context and its DeviceManager alive while chip 0 closes and
-    // reopens the same Device object with a new DeviceLifetime.
-    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
-    auto mesh_anchor = distributed::MeshDevice::open_unit_mesh(env, 1);
+    // Calling get_system_mesh() registers the env-owned MetalContext so open_unit_mesh() reuses it instead of
+    // creating separate mesh-owned contexts, keeping the DeviceManager alive across close/reopen.
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    (void)env.get_system_mesh();
     auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
     auto* dev_first = dynamic_cast<Device*>(mesh->get_device(0, 0));
     ASSERT_NE(dev_first, nullptr);
+    const ContextId ctx_first = dev_first->get_context_id();
 
     struct RecordingProcessor : public IGraphProcessor {
         int alloc_calls = 0;
@@ -612,6 +613,7 @@ TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReope
     mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
     auto* dev_reopened = dynamic_cast<Device*>(mesh->get_device(0, 0));
     ASSERT_NE(dev_reopened, nullptr);
+    ASSERT_EQ(dev_reopened->get_context_id(), ctx_first);
     ASSERT_EQ(dev_reopened, dev_first);
     EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
 

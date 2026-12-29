@@ -122,13 +122,13 @@ public:
 namespace {
 
 // Python wrappers of submeshes created or listed through the parent, each holding a reference to the parent so the
-// parent mesh (and through it the MetalEnv) outlives them. Stored in the child's __dict__ (MeshDevice is bound with
-// nb::dynamic_attr) because nb::keep_alive only reaches arguments and the return value, not list elements.
+// parent mesh (and through it the MetalEnv) outlives them. Registered with nb::detail::keep_alive per element so the
+// parent is released after the child's C++ destructor runs (unlike dynamic attributes, which nanobind clears first).
 nb::list wrap_submeshes(nb::handle parent, std::vector<std::shared_ptr<MeshDevice>> submeshes) {
     nb::list result;
     for (auto& submesh : submeshes) {
         nb::object child = nb::cast(std::move(submesh));
-        nb::setattr(child, "_parent_mesh", parent);
+        nb::detail::keep_alive(child.ptr(), parent.ptr());
         result.append(std::move(child));
     }
     return result;

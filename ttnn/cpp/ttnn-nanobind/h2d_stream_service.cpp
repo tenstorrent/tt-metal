@@ -90,6 +90,8 @@ void py_module_types(nb::module_& mod) {
             nb::arg("metadata_size_bytes") = 0u,
             nb::arg("parallel_host_push") = false,
             nb::arg("host_push_thread_count") = 0u,
+            // Keep the Python MeshDevice wrapper (and through it its MetalEnv) alive as long as the service is alive.
+            nb::keep_alive<1, 2>(),
             R"doc(
                 Construct a persistent H2DStreamService on the given mesh.
 
