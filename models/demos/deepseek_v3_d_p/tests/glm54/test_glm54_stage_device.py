@@ -36,6 +36,7 @@ This is the looped stack's owner of determinism and trace replay; pass 2 across 
 
 import gc
 import time
+from dataclasses import replace
 
 import pytest
 import torch
@@ -136,8 +137,10 @@ def _token_rows(mesh_device, per_dev: list) -> torch.Tensor:
 class _AckSink:
     def __init__(self):
         self.layers = []
+        self.records = []
 
-    def layers_completed(self, start, end, *_):
+    def layers_completed(self, start, end, *key):
+        self.records.extend((layer, *key) for layer in range(start, end))
         self.layers += list(range(start, end))
 
 
@@ -155,13 +158,20 @@ class _Rig:
         use_trace: bool,
         names: list,
         num_users: int = 1,
+        plan=None,
+        model_cfg=GLM54ReducedConfig,
     ):
         self.mesh, self.config, self.use_trace = mesh_device, config, use_trace
         schedule = pass_schedule(config)
         self.rt, self.caches, self.sinks, self.taps = {}, {}, {}, {}
         for name in names:
-            first_pos, n_pos = (0, len(schedule)) if name == "U" else STAGES[name]
-            rs = schedule.rank_slice(first_pos, n_pos)
+            if isinstance(name, int):
+                rs = plan.rank_slice(name)
+                first, last = name == 0, name + 1 == plan.num_stages
+            else:
+                first_pos, n_pos = (0, len(schedule)) if name == "U" else STAGES[name]
+                rs = schedule.rank_slice(first_pos, n_pos)
+                first, last = first_pos == 0, first_pos + n_pos == len(schedule)
             loop_passes = None if name == "U" else rs.loop_passes
             rt_config = TtGlm54RuntimeConfig(
                 num_layers=rs.num_layers,
@@ -175,15 +185,16 @@ class _Rig:
                 topology=per_axis_topology(device_params["fabric_config"]),
                 capacity_factor=8,
                 gate_fallback_mode=GateComputeMode.DEVICE_FP32,
-                model_cfg=GLM54ReducedConfig,
+                model_cfg=model_cfg,
                 moe_impl=glm54_moe_impl(),
                 routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
                 sparse_kv_cache_format=FORMAT,
                 use_trace=use_trace,
                 tp_shard_kv=True,
                 first_layer_idx=rs.first_layer,
-                is_first_rank=first_pos == 0,
-                is_last_rank=first_pos + n_pos == len(schedule),
+                is_first_rank=first,
+                is_last_rank=last,
+                visit_plan=plan if isinstance(name, int) else None,
                 loop_passes=loop_passes,
                 loop_gates=weights.gates,
             )
@@ -236,7 +247,8 @@ class _Rig:
                 rt.capture_trace(self.caches[name])
             elif "U" in names:
                 taps = self.taps[name] = []
-                rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
+                for view in rt._visits.values() or [rt]:
+                    view._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
             self.rt[name] = rt
 
     def release(self):
@@ -704,3 +716,131 @@ def test_glm54_media_stages(mesh_device, device_params, num_links):
                 feeds[trace] = run_stage(name, rig, feeds[trace], expected)
             finally:
                 rig.release()
+
+
+class _VisitConfig(GLM54ReducedConfig):
+    NUM_LAYERS = 8
+    LOOP_FIRST_LAYER = 2
+    LOOP_LAST_LAYER = 5
+    INDEX_TOPK_PATTERN = "FSFFSFFS"  # The second stage starts inside the loop's second top-k group.
+
+
+@_stage_mesh
+@pytest.mark.timeout(0)
+@pytest.mark.parametrize("cuts", [pytest.param((4,), id="pp2"), pytest.param((2, 4, 6), id="pp4")])
+def test_glm54_visits_on_device(mesh_device, device_params, num_links, cuts):
+    """Every eager block matches U. Replay both visits on one model after another lane used the same scratch."""
+    from models.demos.common.prefill.runners.visit_plan import owner_visits
+    from models.demos.deepseek_v3_d_p.tests.glm54_weights import Glm54Weights
+    from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+
+    if not is_blackhole():
+        pytest.skip("GLM DSA ops are Blackhole-only")
+    cfg = _VisitConfig
+    t0 = time.perf_counter()
+    mesh_device.enable_program_cache()
+    config = glm54_reduced_config(SEQ)
+    config.num_hidden_layers = cfg.NUM_LAYERS
+    config.loop_first_layer, config.loop_last_layer = cfg.LOOP_FIRST_LAYER, cfg.LOOP_LAST_LAYER
+    config.indexer_types = cfg.indexer_types()
+    plan = replace(owner_visits(pass_schedule(config), config.indexer_types, cuts), depth=2)
+    stages = plan.num_stages
+    weights = Glm54Weights(
+        glm_random_transformer_state_dict(config, cfg, 8, seed=TOKEN_SEED, share_experts=True),
+        GLM54Adapter().loop_gate_weights(config),
+    )
+    _stage("visit weights ready", t0)
+    chunks = [(0, 0, CHUNK), (1, 0, CHUNK), (0, CHUNK, 2 * CHUNK), (0, 2 * CHUNK, 2 * CHUNK + 3008), (0, 0, CHUNK)]
+    gen = torch.Generator().manual_seed(TOKEN_SEED)
+    tokens = [
+        torch.randint(0, config.vocab_size, (end - start,), generator=gen).tolist() + [0] * (CHUNK - end + start)
+        for _, start, end in chunks
+    ]
+    # Two chunks at a time take turns at every visit.
+    operations = [
+        (i, c % 2, c)
+        for base in range(0, len(chunks), 2)
+        for i in range(len(plan.visits))
+        for c in range(base, min(base + 2, len(chunks)))
+    ]
+    args = (mesh_device, device_params, num_links, config, weights)
+    opts = dict(plan=plan, num_users=2, model_cfg=cfg)
+    feeds, expected, caches = {}, {}, {}
+
+    def inputs(rt, i, c):
+        if not i:
+            return [rt.make_chunk_input(tokens[c])]
+        return [_upload(mesh_device, x) for x in feeds[i - 1, c]]
+
+    # U runs its normal pre-sends. Every cut must preserve its attention grid.
+    rig = _Rig(*args, use_trace=False, names=["U", *range(stages)], **opts)
+    try:
+        _stage("eager visit owners compiled", t0, mesh_device)
+        undivided = rig.rt["U"]
+        for c, key in enumerate(chunks):
+            undivided.prefill_chunk(undivided.make_chunk_input(tokens[c]), rig.caches["U"], *key)
+            expected[c] = list(rig.taps["U"])
+            rig.taps["U"].clear()
+        for i, lane, c in operations:
+            v = plan.visits[i]
+            s = v.stage
+            rt = rig.rt[s]
+            out = rt.run_visit(i, lane, inputs(rt, i, c), rig.caches[s], *chunks[c])
+            feeds[i, c] = [ttnn.from_device(t) for t in out]
+            taps = rig.taps[s]
+            assert len(taps) == v.stop - v.start
+            for pos, (layer, h) in enumerate(taps, v.start):
+                ref_layer, ref = expected[c][pos]
+                assert layer == ref_layer
+                for chip, (got, want) in enumerate(zip(h, ref, strict=True)):
+                    assert_equal(
+                        want, got, name=f"visit {i} chunk {c} pos {pos} layer {layer} chip {chip}", bitwise=True
+                    )
+                assert all(torch.isfinite(t.float()).all() for t in h), (i, c, pos)
+            taps.clear()
+        for s in range(stages):
+            assert all(x is None for x in rig.rt[s]._live)
+            caches[s] = _cache_bits(rig.caches[s], rig.rt[s].model)
+    finally:
+        rig.release()
+    del rig, rt, undivided, out
+    expected.clear()
+    gc.collect()
+    _stage("eager visits match every block", t0)
+    # Give one traced owner the mesh at a time. Feed it the actual eager wire tensors in schedule order.
+    for s in range(stages):
+        rig = _Rig(*args, use_trace=True, names=[s], **opts)
+        try:
+            rt = rig.rt[s]
+            _stage(f"stage {s} visits captured", t0, mesh_device)
+            rig.sinks[s].records.clear()
+            acks = []
+            own = [op for op in operations if plan.visits[op[0]].stage == s]
+            waiting = {}
+            for n, (i, lane, c) in enumerate(own):
+                v = plan.visits[i]
+                # The next chunk of the stage's other visit waits in that visit's input buffers meanwhile.
+                for j, _, d in own[n + 1 :]:
+                    if j != i and j not in waiting:
+                        waiting[j] = d
+                        for src, dst in zip(inputs(rt, j, d), rt.visit_inputs(j), strict=True):
+                            ttnn.copy(src, dst)
+                acks.extend((pos, *chunks[c]) for pos in range(v.start, v.stop))
+                arrived = waiting.pop(i, None) == c
+                out = rt.run_visit(
+                    i, lane, rt.visit_inputs(i) if arrived else inputs(rt, i, c), rig.caches[s], *chunks[c]
+                )
+                assert len(out) == len(feeds[i, c])
+                for j, (got, ref) in enumerate(zip(out, feeds[i, c])):
+                    want = _upload(mesh_device, ref)
+                    assert _same(_raw(got), _raw(want)), (i, c, j)
+                    del want
+                for j, d in waiting.items():
+                    for k, (got, want) in enumerate(zip(rt.visit_inputs(j), inputs(rt, j, d), strict=True)):
+                        assert _same(_raw(got), _raw(want)), f"visit {i} changed input {k} of visit {j}, chunk {d}"
+            assert rig.sinks[s].records == acks
+            assert _same(caches[s], _cache_bits(rig.caches[s], rt.model)), s
+            del rt, out
+        finally:
+            rig.release()
+        gc.collect()

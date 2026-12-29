@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from transformers.configuration_utils import PretrainedConfig
 
     import ttnn
+    from models.demos.common.prefill.runners.visit_plan import VisitPlan
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,7 @@ class PrefillRunParams:
     rope_offset: bool = False
     # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
     indexer_cache_dtype: Optional[ttnn.DataType] = None
+    visit_plan: Optional[VisitPlan] = None
 
     @property
     def sp_factor(self) -> int:
