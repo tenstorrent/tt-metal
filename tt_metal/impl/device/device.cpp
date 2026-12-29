@@ -445,6 +445,9 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
     }
 
     const auto workers = this->dispatch_mode_worker_cores();
+    if (workers.empty()) {
+        return;
+    }
     std::optional<std::unique_lock<std::mutex>> watcher_lock;
     if (env_impl.get_rtoptions().get_watcher_enabled() && context_->watcher_server()) {
         watcher_lock = context_->watcher_server()->get_lock();
@@ -460,7 +463,12 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
             go_messages_done.size() * sizeof(uint32_t),
             core,
             hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG));
-        cluster.l1_barrier(id_);
+    }
+
+    // Flush the cleared GO rows for all workers before publishing any new GO index.
+    cluster.l1_barrier(id_);
+    for (const CoreCoord& virtual_core : workers) {
+        const tt_cxy_pair core(id_, virtual_core);
         const uint32_t& go_message_index = outside_worker_grid.contains(virtual_core) ? unused_go_index : zero;
         cluster.write_core(
             &go_message_index,
