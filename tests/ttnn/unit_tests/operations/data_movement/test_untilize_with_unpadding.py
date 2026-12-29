@@ -1872,3 +1872,129 @@ def test_untilize_with_unpadding_height_sharded_leading_dim_crop_raises(
 
     with expect_error(RuntimeError, "must equal output shape"):
         ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end), **kwargs)
+
+
+# Sharded input to a sharded output of the same layout. Each core untilizes its own input shard and
+# writes the result into its own output shard.
+def _l1_sharded_config(layout, shard_shape, last_core):
+    """An L1 memory config of `layout`, sharded in row-major order over the cores from (0, 0) to `last_core`."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*last_core))})
+    return ttnn.MemoryConfig(
+        layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def _tilized_bfloat16_on_device(torch_input, device, memory_config):
+    """`torch_input` as a bfloat16 TILE_LAYOUT device tensor, tilized on host so it is the only buffer allocated."""
+    host_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_device(host_tensor, device, memory_config=memory_config)
+
+
+def test_untilize_with_unpadding_width_16_writes_only_inside_output_shard(device):
+    """A width-16 crop of a height-sharded tensor leaves the L1 right above its output shards untouched."""
+    memory_config = _l1_sharded_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 32), last_core=(0, 1))
+    tilized = _tilized_bfloat16_on_device(torch.rand([1, 1, 128, 32], dtype=torch.bfloat16), device, memory_config)
+    # L1 allocates top down, so the output is placed right below this sentinel. Each holds 32 rows of
+    # 16 bfloat16 values (1024 B) per core.
+    torch_sentinel = torch.full([1, 1, 64, 16], -1.0, dtype=torch.bfloat16)
+    sentinel_config = _l1_sharded_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (32, 16), last_core=(0, 1))
+    host_sentinel = ttnn.from_torch(torch_sentinel, dtype=ttnn.bfloat16)
+    sentinel = ttnn.to_device(host_sentinel, device, memory_config=sentinel_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=[0, 0, 31, 15], memory_config=memory_config)
+
+    assert sentinel.buffer_address() == untilized.buffer_address() + 32 * 16 * 2, "sentinel is not right above output"
+    assert_equal(torch_sentinel, ttnn.to_torch(sentinel))
+
+
+@pytest.mark.parametrize(
+    "layout, shape, shard_shape, last_core, output_end",
+    [
+        # 64-row input shards, 32-row output shards: output row 32 is on the second core.
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 128, 64], (64, 64), (0, 1), [0, 0, 32, 63]),
+        # The same with an output width of 16, which takes the width-16 writer.
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 256, 32], (128, 32), (0, 1), [0, 0, 63, 15]),
+        # 64x64 input shards, 32x64 output shards: output row 32 is on the second row of cores.
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, [1, 1, 128, 128], (64, 64), (1, 1), [0, 0, 32, 127]),
+        # 64x64 input shards, 64x32 output shards: output column 32 is on the second column of cores.
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, [1, 1, 128, 128], (64, 64), (1, 1), [0, 0, 127, 32]),
+    ],
+    ids=["height", "height_width_16", "block_height", "block_width"],
+)
+def test_untilize_with_unpadding_sharded_output_shard_smaller_than_input_shard(
+    device, layout, shape, shard_shape, last_core, output_end
+):
+    """A crop that gives smaller output shards than input shards keeps each row and column at its place."""
+    torch.manual_seed(0)
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(layout, shard_shape, last_core)
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=output_end, memory_config=memory_config)
+
+    assert_equal(torch_input[..., : output_end[-2] + 1, : output_end[-1] + 1], ttnn.to_torch(untilized))
+
+
+def test_untilize_with_unpadding_height_sharded_partial_last_output_shard(device):
+    """A height-sharded tensor whose rows end inside the last output shard untilizes to its logical rows."""
+    torch.manual_seed(0)
+    # 100 rows in two 64-row shards: the last output shard holds 36 rows.
+    torch_input = torch.rand([1, 1, 100, 64], dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 64), last_core=(0, 1))
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=[0, 0, 99, 63], memory_config=memory_config)
+
+    assert_equal(torch_input, ttnn.to_torch(untilized))
+
+
+def test_untilize_with_unpadding_height_sharded_last_core_holds_fewer_matrices(device):
+    """A batch of height-sharded matrices whose last core holds fewer of them untilizes to the logical batch."""
+    torch.manual_seed(0)
+    # Three 30-row matrices, padded to 32 rows, two per 64-row shard: the last core holds one.
+    torch_input = torch.rand([3, 1, 30, 64], dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 64), last_core=(0, 1))
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=[2, 0, 29, 63], memory_config=memory_config)
+
+    assert_equal(torch_input, ttnn.to_torch(untilized))
+
+
+def test_untilize_with_unpadding_block_sharded_partial_last_output_shards(device):
+    """A block-sharded tensor whose rows and columns end inside its last shards untilizes to its logical shape."""
+    torch.manual_seed(0)
+    # 100x100 in 64x64 shards on a 2x2 grid: the last shard row and column each hold 36 of 64.
+    torch_input = torch.rand([1, 1, 100, 100], dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (64, 64), last_core=(1, 1))
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=[0, 0, 99, 99], memory_config=memory_config)
+
+    assert_equal(torch_input, ttnn.to_torch(untilized))
+
+
+@pytest.mark.parametrize(
+    "layout, shape, shard_shape, last_core, output_end",
+    [
+        # Four 32-row input shards; the 64-row output fills two 32-row shards on the four cores.
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 128, 64], (32, 64), (0, 3), [0, 0, 63, 63]),
+        # Two 32-row input shards on four cores; the output keeps the same two shards.
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 64, 64], (32, 64), (0, 3), [0, 0, 63, 63]),
+        # Two rows of 64x64 shards on a grid with three rows of cores.
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, [1, 1, 128, 128], (64, 64), (1, 2), [0, 0, 127, 127]),
+    ],
+    ids=["height_crop", "height_no_crop", "block"],
+)
+def test_untilize_with_unpadding_sharded_grid_has_cores_without_output_shard(
+    device, layout, shape, shard_shape, last_core, output_end
+):
+    """A sharded output on a grid with more cores than output shards untilizes to the logical rows."""
+    torch.manual_seed(0)
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(layout, shard_shape, last_core)
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=output_end, memory_config=memory_config)
+
+    assert_equal(torch_input[..., : output_end[-2] + 1, : output_end[-1] + 1], ttnn.to_torch(untilized))

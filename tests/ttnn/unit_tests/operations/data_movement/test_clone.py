@@ -619,3 +619,101 @@ def test_clone_dram_sharded(
             assert device.cache_entries_counter.total == first_count
     logger.info(f"cache_entries_counter.total={device.cache_entries_counter.total}")
     assert device.cache_entries_counter.total > 0
+
+
+def _l1_sharded_memory_config(memory_layout, grid_end, shard_shape):
+    """L1 sharded MemoryConfig over the core rectangle (0, 0)..grid_end, row-major shard orientation."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    shard_spec = ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
+
+
+@pytest.mark.parametrize(
+    "shape, memory_layout, grid_end, shard_shape",
+    [
+        ([1, 1, 96, 64], ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), [64, 64]),
+        ([1, 1, 64, 96], ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), [64, 64]),
+        ([1, 1, 96, 96], ttnn.TensorMemoryLayout.BLOCK_SHARDED, (1, 1), [64, 64]),
+    ],
+    ids=["height", "width", "block"],
+)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [(ttnn.bfloat16, ttnn.bfloat16), (ttnn.bfloat8_b, ttnn.bfloat8_b), (ttnn.bfloat16, ttnn.float32)],
+    ids=["bfloat16", "bfloat8_b", "bfloat16_to_float32"],
+)
+def test_clone_l1_sharded_tile_partial_last_shard(
+    device, shape, memory_layout, grid_end, shard_shape, input_dtype, output_dtype
+):
+    """Clone of a tiled L1-sharded tensor whose last shard is partial returns the input values exactly."""
+    memory_config = _l1_sharded_memory_config(memory_layout, grid_end, shard_shape)
+    torch_input = torch.randn(shape, generator=torch.Generator().manual_seed(0))
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    expected = ttnn.to_torch(input_tensor).to(torch.float32)
+
+    output = ttnn.clone(input_tensor, dtype=output_dtype, memory_config=memory_config)
+
+    assert torch.equal(ttnn.to_torch(output).to(torch.float32), expected)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, grid_end, shard_shape",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (3, 0), [32, 64]),
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (2, 2), [32, 32]),
+    ],
+    ids=["height_2_shards_on_4_cores", "block_2x2_shards_on_3x3_cores"],
+)
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
+def test_clone_l1_sharded_grid_has_cores_without_shard(device, memory_layout, grid_end, shard_shape, layout):
+    """Clone of an L1-sharded tensor whose shard grid has more cores than shards returns the input exactly."""
+    memory_config = _l1_sharded_memory_config(memory_layout, grid_end, shard_shape)
+    torch_input = torch.randn([1, 1, 64, 64], generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.clone(input_tensor, memory_config=memory_config)
+
+    assert torch.equal(ttnn.to_torch(output), torch_input)
+
+
+@pytest.mark.parametrize(
+    "shape, memory_layout, grid_end, shard_shape",
+    [
+        ([1, 1, 48, 32], ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), [32, 32]),
+        ([1, 1, 48, 64], ttnn.TensorMemoryLayout.BLOCK_SHARDED, (1, 1), [32, 32]),
+    ],
+    ids=["height", "block"],
+)
+def test_clone_l1_sharded_row_major_partial_last_shard(device, shape, memory_layout, grid_end, shard_shape):
+    """Clone of a row-major L1-sharded tensor whose last shard is partial in height returns the input exactly."""
+    memory_config = _l1_sharded_memory_config(memory_layout, grid_end, shard_shape)
+    torch_input = torch.randn(shape, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.clone(input_tensor, memory_config=memory_config)
+
+    assert torch.equal(ttnn.to_torch(output), torch_input)
+
+
+@pytest.mark.parametrize(
+    "torch_dtype, dtype, shard_width",
+    [(torch.bfloat16, ttnn.bfloat16, 4), (torch.float32, ttnn.float32, 6)],
+    ids=["bfloat16_8_byte_sticks", "float32_24_byte_sticks"],
+)
+def test_clone_l1_height_sharded_row_major_unaligned_stick(device, torch_dtype, dtype, shard_width):
+    """Clone of a row-major L1-sharded tensor with sticks not a multiple of L1 alignment returns the input exactly."""
+    memory_config = _l1_sharded_memory_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), [32, shard_width])
+    torch_input = torch.randn([1, 1, 64, shard_width], generator=torch.Generator().manual_seed(0)).to(torch_dtype)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.clone(input_tensor, memory_config=memory_config)
+
+    assert torch.equal(ttnn.to_torch(output), torch_input)
