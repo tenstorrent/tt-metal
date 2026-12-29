@@ -1458,6 +1458,7 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
         }
         named_args["VC2_DOMAIN_ROUTERS"] = routers;
         named_args["VC2_DOMAIN_TRANSLATES"] = vc2_domain_->translates ? 1 : 0;
+        named_args["INTER_DOMAIN_CTRL_ADDR"] = static_cast<uint32_t>(config.inter_domain_ctrl_address);
     }
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
@@ -1478,7 +1479,6 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["HANDSHAKE_ADDR"] = static_cast<uint32_t>(this->handshake_address);
     if (inter_domain_) {
         named_args["INTER_DOMAIN_ROUTER"] = 1;
-        named_args["INTER_DOMAIN_CTRL_ADDR"] = static_cast<uint32_t>(config.inter_domain_ctrl_address);
     } else if (on_domain_edge_) {
         using Control = fabric_telemetry::InterDomainRouterControl;
         const auto& layout =
@@ -2372,12 +2372,17 @@ tt::tt_metal::KernelBuildOptLevel FabricEriscDatamoverBuilder::get_kernel_opt_le
         return opt_level_override.value();
     }
     // Os (optimize for size) where the router would not fit in code space at O3, with VC1 and VC2 both active; O3
-    // (optimize for performance) otherwise.
+    // (optimize for performance) otherwise, but for the two below.
     // An inter-domain router that scatters (a second VC2 forward path, its scatter bank) is Os too.
+    // One that splits and takes a receive relay barely fits at O3, and is smallest at O2.
     const bool vc1_active = this->config.num_used_receiver_channels_per_vc[1] > 0;
     const bool vc2_active = this->config.num_used_receiver_channels_per_vc[2] > 0;
-    return (vc1_active && vc2_active) || inter_domain_scatter_ ? tt::tt_metal::KernelBuildOptLevel::Os
-                                                               : tt::tt_metal::KernelBuildOptLevel::O3;
+    if ((vc1_active && vc2_active) || inter_domain_scatter_) {
+        return tt::tt_metal::KernelBuildOptLevel::Os;
+    }
+    // a router with a receive relay relays outward only to split (get_compile_time_args)
+    return inter_domain_receive_relayed_ && inter_domain_relay_ ? tt::tt_metal::KernelBuildOptLevel::O2
+                                                                : tt::tt_metal::KernelBuildOptLevel::O3;
 }
 
 void FabricEriscDatamoverBuilder::teardown_from_host(

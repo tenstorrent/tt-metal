@@ -684,6 +684,39 @@ protected:
         }
     }
 
+    // Each domain drops all the other sends in one connection, between two connections that deliver everything. Every
+    // rank of a domain takes part in its drop.
+    void run_source_drop() {
+        run(Mode::AllPairs, 1);
+
+        protocol_.begin_attempt();
+        exchange_with_peer();
+        clear_local_rx_buffers(false);
+        ASSERT_NO_FATAL_FAILURE(connect_peer_domain(1));
+        drop_inter_domain_source(*mesh_, peer_domain_, protocol_.timeout);
+        const uint32_t refused = refused_packets();
+        protocol_.world->barrier();
+        const auto sent = enqueue_sends(Mode::AllPairs, 1, plan_sends(Mode::AllPairs));
+        const auto peer_sent = protocol_.all_gather_by_domain<SentRecord>(RecordKind::Sent, sent).second;
+        ASSERT_FALSE(peer_sent.empty());
+        distributed::Finish(mesh_->mesh_command_queue(0));
+        protocol_.announce(Lifecycle::Finished);
+        // a peer's packet larger than ours arrives in pieces
+        const uint32_t pieces = (peer_payload_ + payload_ - 1) / payload_;
+        const auto expected = refused + static_cast<uint32_t>(peer_sent.size()) * kNumPackets * pieces;
+        EXPECT_EQ(refused_packets(expected), expected);
+        ASSERT_NO_FATAL_FAILURE(wait_outstanding(1, idle_.value(), protocol_.timeout));
+        end_inter_domain_source_drop(*mesh_, peer_domain_, protocol_.timeout);
+        for (const auto& [asic, chip] : chips_) {
+            const auto got = read_worker_l1(chip.id, kCore, local_rx_.at(asic).addr, rejected_offset(peer_rx_.size()));
+            EXPECT_TRUE(std::all_of(got.begin(), got.end(), [](uint32_t w) { return w == 0; }))
+                << "a dropped packet landed on " << chip.node;
+        }
+        ASSERT_NO_FATAL_FAILURE(disconnect_peer_domain(1));
+
+        run(Mode::AllPairs, 1);
+    }
+
     // Wait for one invalid batch per cable and peer mesh. The valid traffic uses the same links.
     void send_invalid_packets(uint32_t round, PacketFault fault) {
         std::map<uint32_t, uint64_t> chip_of_mesh;
@@ -2564,6 +2597,8 @@ TEST_F(InterDomain, PeerDropsALandingOutsideTheDomain) { run(Mode::AllPairs, 1, 
 TEST_F(InterDomain, PeerDropsAMalformedPacket) {
     run(Mode::AllPairs, 1, {PacketFault::SendType, PacketFault::ScatterSize});
 }
+
+TEST_F(InterDomain, DropsAFailedSource) { run_source_drop(); }
 
 TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }
 

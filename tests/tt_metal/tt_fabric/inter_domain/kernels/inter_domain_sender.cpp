@@ -13,6 +13,10 @@
 #ifndef MALFORMED
 #define MALFORMED 0
 #endif
+// How often the whole list of destinations is sent.
+#ifndef REPEATS
+#define REPEATS 1
+#endif
 
 // To each destination in turn over one connection, its own data, by the route to the target chip:
 //   0: the cable's own connection, on the exit chip
@@ -74,8 +78,9 @@ void kernel_main() {
     }
     uint32_t holds = 0;
     uint32_t published = 0;
-    for (uint32_t d = 0; d < num_dsts; d++) {
-        if (d != 0 && hold != nullptr) {
+    for (uint32_t n = 0; n < REPEATS * num_dsts; n++) {
+        const uint32_t d = n % num_dsts;
+        if (n != 0 && hold != nullptr) {
             hold[0] = ++holds;
             noc_semaphore_wait_min(&hold[1], holds);
         }

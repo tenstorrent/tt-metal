@@ -1262,6 +1262,9 @@ struct HybridMeshPacketHeaderT : PacketHeaderBase<HybridMeshPacketHeaderT<RouteB
     union {
         LowLatencyMeshRoutingFields routing_fields;  // reserved in 2D, 0
         InterDomainExit inter_domain_exit;
+        // on VC2 inside the domain a packet landed in, where no exit is read: the domain it came from, as the
+        // inter-domain router that landed it knows its peer
+        uint32_t source_domain_id;
     };
     uint8_t route_buffer[RouteBufferSize];
     union {

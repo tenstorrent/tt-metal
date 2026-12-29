@@ -401,6 +401,7 @@ struct ReceiveRelayTarget {
     uint32_t first_slot_addr;
     uint32_t next_slot_addr;
     uint32_t free_slots;  // known free there: a lower bound of the local copy, re-read only at zero
+    uint32_t filled;      // packets relayed since the last source drop request (Downstreams::filled)
 };
 inline ReceiveRelayTarget receive_relay_target{};
 
@@ -495,6 +496,7 @@ FORCE_INLINE bool relay_to_owner(ReceiverChannelProgress& progress, SlotSourcesO
     t.next_slot_addr = dst == t.first_slot_addr + ReceiveRelayTarget::last_slot_offset ? t.first_slot_addr
                                                                                        : dst + channel_buffer_size;
     t.free_slots--;
+    t.filled++;
     increment_local_update_ptr_val<inter_domain_rx_relay_credit_stream>(-1);
     retire<VC>(progress, sources, source_channel(packet.src_ch_id));
     return true;
@@ -522,6 +524,83 @@ __attribute__((noinline)) bool scatters_to_partner_plane(tt_l1_ptr Header* heade
     return (volatile_header->dst_start_chip_id & 1u) != 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Dropping a failed source domain
+// ---------------------------------------------------------------------------------------------------------------------
+// The host has every router of the domain drop the VC2 packets of one source domain (source_drop_request). A router
+// drops them as it takes them off a ring, so from then on it fills no slot with one. It answers once the slots it
+// filled before have been credited back, which each is after the next router has retired its packet. So once every
+// router has answered, none of those packets is left between two of them, whatever order they saw the request in.
+
+// The last source_drop_request this router saw.
+inline uint32_t source_drop_request = 0;
+
+// Whether the packet in the slot at `slot_addr` is one to drop.
+template <size_t VC>
+FORCE_INLINE bool from_dropped_source(uint32_t slot_addr) {
+    if constexpr (vc2_domain && ReceiverChannel<VC>::vc == 2) {
+        const auto* header = reinterpret_cast<const tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
+        return inter_domain_command_of(source_drop_request) == InterDomainCommand::DROP_SOURCE &&
+               ReceiverChannel<VC>::Routing::source_domain(header) == inter_domain_control()->source_drop_domain;
+    } else {
+        return false;
+    }
+}
+
+// Whether every slot this router filled with a VC2 packet before the request has been credited back.
+template <typename Connections>
+FORCE_INLINE bool earlier_forwards_freed(const Connections& downstreams) {
+    // This ERISC's own takes from the credit registers come before the reads below: a store and a load of different
+    // registers can be reordered, and a missed take reads as a slot credited back, a false answer. It must be this
+    // fence. router_invalidate_l1_cache is none: the routers run without the data cache, where it compiles to nothing.
+    invalidate_l1_cache();
+    if constexpr (is_inter_domain_rx_relay) {
+        return inter_domain_earlier_slots_freed(
+            read_stream_count<inter_domain_rx_relay_credit_stream>(),
+            receive_relay_target.filled,
+            inter_domain_rx_relay_num_slots);
+    } else if constexpr (is_inter_domain_scatter) {
+        return downstreams.vc2.earlier_slots_freed() && downstreams.vc2_scatter.earlier_slots_freed();
+    } else if constexpr (any_forwards_on_vc(2)) {
+        return downstreams.vc2.earlier_slots_freed();
+    } else {
+        return true;
+    }
+}
+
+// Starts or ends the drop on a request not seen before, and answers it when it is finished.
+template <typename Connections>
+__attribute__((noinline, cold)) void serve_source_drop(Connections& downstreams, uint32_t request) {
+    if (request != source_drop_request) {
+        source_drop_request = request;
+        if constexpr (is_inter_domain_rx_relay) {
+            receive_relay_target.filled = 0;
+        }
+        if constexpr (any_forwards_on_vc(2)) {
+            downstreams.vc2.restart_filled();
+        }
+        if constexpr (is_inter_domain_scatter) {
+            downstreams.vc2_scatter.restart_filled();
+        }
+    }
+    if (inter_domain_command_of(request) != InterDomainCommand::DROP_SOURCE || earlier_forwards_freed(downstreams)) {
+        inter_domain_control()->source_drop_ack = request;
+    }
+}
+
+// Between rounds, and while an inter-domain router drains.
+template <typename Connections>
+FORCE_INLINE void poll_source_drop(Connections& downstreams) {
+    if constexpr (vc2_domain && is_receiver_role) {
+        router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
+        const auto* c = inter_domain_control();
+        const uint32_t request = c->source_drop_request;
+        if (inter_domain_request_pending(request, c->source_drop_ack)) [[unlikely]] {
+            serve_source_drop(downstreams, request);
+        }
+    }
+}
+
 // Admits, forwards and/or delivers, then retires the next slot's packet. Returns false when a downstream had no room;
 // the packet stays for a later pass.
 template <size_t VC, typename Connections>
@@ -532,7 +611,8 @@ FORCE_INLINE bool handle(
     uint32_t header_word,
     uint32_t route_word) {
     const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
-    if (malformed<VC>(packet.payload_size_bytes, packet.noc_send_type, progress.next_slot_addr)) {
+    if (malformed<VC>(packet.payload_size_bytes, packet.noc_send_type, progress.next_slot_addr) ||
+        (is_inter_domain_rx_relay && from_dropped_source<VC>(progress.next_slot_addr))) {
         inter_domain_control()->refused_packets++;
         retire<VC>(progress, sources, source_channel(packet.src_ch_id));
         return true;
@@ -545,7 +625,7 @@ FORCE_INLINE bool handle(
     if constexpr (ReceiverChannel<VC>::forwards) {
         auto& routers = downstreams.template of<ReceiverChannel<VC>::forwards_on_vc>();
         const typename Routing::Route route(route_word);
-        if constexpr (is_inter_domain_router && ReceiverChannel<VC>::vc == 2) {
+        if constexpr (vc2_domain && ReceiverChannel<VC>::vc == 2) {
             if (!route.forwards() && !route.delivers()) {
                 inter_domain_control()->refused_packets++;
             }
@@ -704,10 +784,16 @@ FORCE_INLINE bool receive(
                 return false;
             }
         }
+        if constexpr (vc2_domain) {
+            ReceiverChannel<VC>::Routing::set_source_domain(header, inter_domain_control()->peer_domain_id);
+        }
     }
     uint32_t route_word = 0;
     if constexpr (ReceiverChannel<VC>::forwards && !(VC == 2 && is_inter_domain_rx_relay)) {
-        route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
+        // a route word of 0 drops the packet, as a refused landing's does
+        if (!from_dropped_source<VC>(progress.next_slot_addr)) {
+            route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
+        }
     }
     return handle<VC>(progress, sources, downstreams, header_word, route_word);
 }
@@ -989,6 +1075,23 @@ FORCE_INLINE void step_channel(
     }
 }
 
+// Scenario 4: the aux router's arrivals, landed and forwarded as VC2's; credited to the aux over the NoC. Out of line:
+// one copy for the loop and for an owner that drains.
+template <typename Connections>
+__attribute__((noinline)) void step_receive_relay(Connections& downstreams) {
+    ReceiveRelayCredits relay_credits;
+    bool no_frame = false;  // nothing of the receive relay goes in the credit frame
+    auto& relay = receive_relay_state_of<Connections>().channel;
+    step<kReceiveRelayKey>(
+        relay.progress,
+        relay.sources,
+        downstreams,
+        relay_credits,
+        no_frame,
+        read_stream_raw<ReceiverChannel<kReceiveRelayKey>::packets_received_stream>(),
+        ChipCoordinates{});  // VC2 over the domain's mesh reads its place there from the compile-time args
+}
+
 // One pass: the grouped reads first (raw, each tested where it is used), a step per serviced channel, then the credit
 // frame when the counts changed. Also the receiver half of a single-ERISC router's pass.
 static_assert(MAX_NUM_VCS == 3, "pass() steps the receiver channels of VCs 0, 1 and 2");
@@ -1010,18 +1113,7 @@ FORCE_INLINE void pass(
     step_channel<1>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[1], my_chip);
     step_channel<2>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[2], my_chip);
     if constexpr (runs_receive_relay) {
-        // scenario 4: the aux router's arrivals, landed and forwarded as VC2's; credited to the aux over the NoC
-        ReceiveRelayCredits relay_credits;
-        bool no_frame = false;  // nothing of the receive relay goes in the credit frame
-        auto& relay = receive_relay_state_of<LoopCopy>().channel;
-        step<kReceiveRelayKey>(
-            relay.progress,
-            relay.sources,
-            downstreams,
-            relay_credits,
-            no_frame,
-            read_stream_raw<ReceiverChannel<kReceiveRelayKey>::packets_received_stream>(),
-            my_chip);
+        step_receive_relay(downstreams);
     }
     if (credit_frame_due) {
         credit_frame_due = !send_credit_frame(credits, txq_status);
@@ -1168,6 +1260,7 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
 #endif
         }
         end_round(round, true);
+        poll_source_drop(downstreams);
         if constexpr (telemetry::any_option) {
             telemetry::round_end</*SENDER=*/false, /*RECEIVER=*/true>(
                 [] { return false; }, [] { return vc0_register_empty(); });

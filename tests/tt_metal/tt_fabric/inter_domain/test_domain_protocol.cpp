@@ -206,6 +206,44 @@ TEST(InterDomainProtocol, RecheckConnectionIdAfterQueueCommit) {
     }));
 }
 
+TEST(InterDomainProtocol, SourceDropStaysOpenUntilItsEndIsFinished) {
+    const uint32_t drop = next_inter_domain_request(0, InterDomainCommand::DROP_SOURCE);
+    const uint32_t again = next_inter_domain_request(drop, InterDomainCommand::DROP_SOURCE);
+    const uint32_t end = next_inter_domain_request(again, InterDomainCommand::NONE);
+    EXPECT_FALSE(inter_domain_source_drop_open(0, 0)) << "a launched router drops nothing";
+    EXPECT_TRUE(inter_domain_source_drop_open(drop, 0));
+    EXPECT_TRUE(inter_domain_source_drop_open(drop, drop)) << "it drops until it is told to end";
+    EXPECT_TRUE(inter_domain_request_pending(again, drop)) << "the first answer counted for the second call";
+    EXPECT_TRUE(inter_domain_source_drop_open(end, again)) << "the router has not seen the end";
+    EXPECT_FALSE(inter_domain_source_drop_open(end, end));
+}
+
+// A ring filled and freed in every order of up to 14 steps, from every starting fill, against a list of its slots.
+TEST(InterDomainProtocol, EarlierSlotsAreFreedExactlyWhenNoneIsLeft) {
+    constexpr uint32_t slots = 3;
+    constexpr uint32_t steps = 14;
+    for (uint32_t earlier = 0; earlier <= slots; ++earlier) {
+        for (uint32_t order = 0; order < (1u << steps); ++order) {
+            uint32_t old_taken = earlier, new_taken = 0, filled = 0;
+            for (uint32_t step = 0; step < steps; ++step) {
+                const uint32_t free_slots = slots - old_taken - new_taken;
+                ASSERT_EQ(inter_domain_earlier_slots_freed(free_slots, filled, slots), old_taken == 0)
+                    << earlier << " earlier, order " << order << ", step " << step;
+                if (((order >> step) & 1u) != 0 && free_slots != 0) {
+                    ++new_taken;
+                    ++filled;
+                } else if (old_taken != 0) {
+                    --old_taken;
+                } else if (new_taken != 0) {
+                    --new_taken;
+                }
+            }
+        }
+    }
+    // a count that wraps can only delay the answer
+    EXPECT_FALSE(inter_domain_earlier_slots_freed(1, std::numeric_limits<uint32_t>::max(), slots));
+}
+
 TEST(InterDomainProtocol, RejectReplayedPayload) {
     DomainProtocol sender{.epoch = 2};
     sender.begin_attempt();

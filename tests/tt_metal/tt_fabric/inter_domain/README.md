@@ -31,7 +31,8 @@ A missed peer deadline stops the job. MPI can still own a send or receive buffer
 retry or unwind safely. The job timeout also bounds local collectives.
 
 The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
-and the seven MPI exchange tests skip. The link tests cover stale IDs and delayed write completion.
+and the seven MPI exchange tests skip. The link tests cover stale IDs and delayed write completion. The source drop
+tests cover its request numbering and check the ring test the routers answer by against a list of slots.
 
 Both hosts pass the same nonzero 32-bit `connection_id` to `connect_inter_domain` for a link. The fixture
 uses the sequence shared by the participating ranks. Allocate a fresh ID on every attempt, including retries
@@ -101,6 +102,7 @@ knobs below is set.
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
 | `ConnectTimeoutRestoresPeer` | Zero is rejected without changing the port. After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
+| `DropsAFailedSource` | Between two connections that deliver everything, each domain drops all the other sends (`drop_inter_domain_source`): its senders finish, nothing lands, and `refused_packets` rises by the exact number of packets or pieces. Every rank of a domain takes part. Run it with several meshes (`0:1 2:3`), several host ranks (`0/1 2/3`) and unequal packet sizes (`PAYLOAD_B=1088`). |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
@@ -175,7 +177,7 @@ done
 | `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. A worker blocked in `NOTIFY_HOST` closes after force. With a parked peer, blocked exit and forwarding workers also close. |
 | `CallsInDrainChangeNothing` | Cleanup ignores an unknown peer before and during service. Cleanup and disconnect leave never-connected and gracefully disconnected ports unchanged. |
 | `CleanupIdle` | Idle cleanup preserves drop counts. A coordinated drain checks the full target, rejects stale or foreign claims and preserves issued claims across a retry. |
-| `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `CleanupRefusesASubmesh` | A submesh, or a source drop with a bad timeout, changes no port. Idle routers answer a drop and two ends. |
 | `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
 | `InvalidSourceInALaterPieceStopsLink` | The host corrupts the source of a later piece of a 1,024-byte fused write split across three 352-byte slots of a paused receiver, once at the start of the ring and once in a packet that wraps it. The link must stop with every header as sent and nothing delivered or credited. |
 | `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
@@ -183,6 +185,27 @@ done
 | `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
 | `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
 | `DisconnectWaitsForTheNewSessionsPeer` | After reconnect, the host injects the previous nonzero disconnect marker. The router times out while the peer withholds its current marker. |
+
+### InterDomainSourceDrop
+
+The healthy domain drops what the failed one (`TT_INTER_DOMAIN_FAILED_ID`) sends. Run one case at a time, as
+`TEST=InterDomainSourceDrop.StartsMidStream`: a case skips on a layout without its path, and the launcher rejects a
+skip. The `WaitsForPacketsHeld*` cases pause the routers past the held slots, so they do not depend on timing.
+"Forwarding": a healthy domain of 2+ chips with a cable into a chip other than its first.
+
+| Case | What it proves | Layout |
+| --- | --- | --- |
+| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Another domain's stream does not delay a drop or lose a packet. | Forwarding |
+| `StartsMidStream` | Nothing lands or stays between routers after the return; no packet is lost or counted twice. | Forwarding |
+| `WaitsForPacketsHeldInside` | The landing router waits for the next router. | Forwarding |
+| `WaitsForPacketsHeldPastTheFirstHop` | So does a router without an inter-domain link. | 1x3, or 2x2 with a far-corner cable |
+| `WaitsForPacketsHeldInTheReceiveRelay` | So does an aux router, for its plane's owner. | 2+ chips, `TT_INTER_DOMAIN_ROUTING_PLANES_<n>` below the cables a side |
+| `WaitsForPacketsHeldInTheScatterBank` | So does a scattering router, for its partner plane. | 2+ chips, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` leaving a live cable |
+| `ReplacesAFailedDomain` | A port in `DRAIN` waits too, refuses the ID until the drop ends, then reconnects without loss. | Forwarding |
+| `SparesAnotherDomain` | A second domain ID loses nothing, and its drop is refused. | Two forwarding cables |
+| `ConnectRefusesWhileAnotherRouterDrops` | A connect sees another router's unfinished end. | 2+ chips |
+
+### Drains and faults
 
 `BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
 markers while the exit worker holds its connection open with all credits returned.
@@ -199,8 +222,8 @@ count on the same NoC and static VC as earlier forwards to that port. Only after
 it deliver the marker, with the sampled count in the first payload word. The read orders both posted data
 and stream doorbells before the increment. The exit router can still be consuming the committed slots.
 
-Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
-Wait for separate evidence of completion before reusing those buffers or completion counters.
+Drain confirmation covers outbound traffic; `drop_inter_domain_source` covers what the failed domain sent. Wait for
+separate evidence of completion before reusing incoming buffers or completion counters.
 
 ### Environment
 
@@ -213,12 +236,12 @@ Wait for separate evidence of completion before reusing those buffers or complet
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per `InterDomain` wait for data, idle routers or a peer exchange, including mesh reopen. |
 | `TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS` | `30000` | Router sync timeout (the fabric's default is 10000). Ranks compile their router kernels independently, so on a cold JIT cache a larger mesh's routers can start 12-20 s after its neighbours'. |
-| `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup`: the domain (1 or 2) that plays the failed one. |
+| `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup` and `InterDomainSourceDrop`: the domain (1 or 2) that plays the failed one. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
 | `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
-| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
+| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case, the cleanup and source drop suites included: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
 | `PAYLOAD_A`, `PAYLOAD_B` | unset | Set `TT_INTER_DOMAIN_PAYLOAD_BYTES_0` and `_1`. |
 | `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | For the traffic and recovery suites, domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
 | `FUSED` | `0` | Value of `TT_INTER_DOMAIN_FUSED`. |

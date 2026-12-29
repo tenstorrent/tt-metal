@@ -77,6 +77,10 @@ uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 // Connect, disconnect and cleanup calls on the same port must not overlap.
 // Both hosts must confirm success before sending. If only one connects, clean up that end.
 // Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
+// After drop_inter_domain_source for the peer's ID, end_inter_domain_source_drop must have returned on every rank of
+// this domain: a router that still drops that ID loses the new peer's packets with no error. The call throws if one on
+// this process's chips does; it cannot see the other ranks'. To check, every connect reads 12 bytes from each router on
+// those chips, one read a router, over Ethernet for a remote chip.
 // A failed precondition throws std::runtime_error without modifying the port.
 // Both routers must finish initialization before either host calls. The application supplies the same nonzero
 // connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
@@ -114,6 +118,9 @@ void connect_inter_domain(
 // Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
 // packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
 // Stop producers before a graceful disconnect.
+//
+// A router in DRAIN, after this call or a forced disconnect, still lands and forwards what an auxiliary router relays
+// to it, as in service: that router's own connection can be up. Disconnect the auxiliary port too to stop its packets.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // Use a root mesh device whose local chips cover the entire fabric domain. A submesh or incomplete membership
@@ -213,6 +220,50 @@ private:
     std::vector<InterDomainDrainWave> waves_;
     std::set<std::tuple<FabricNodeId, chan_id_t, FabricNodeId>> marker_claims_;
 };
+
+// Has every router of this domain drop the packets that came from `source_domain_id`, and returns once none is left
+// moving between them. For a failed peer that was sending. Needs nothing from that peer.
+//
+// Collective across the healthy fabric domain, with the root mesh, membership and serialization rules of
+// InterDomainPeerDrain; one rank can hold the whole domain. Serialize it with end_inter_domain_source_drop and with
+// connection changes. Traffic may keep running: packets from other domains are delivered in order throughout and do not
+// delay the return.
+//
+// Once it has returned, and until end_inter_domain_source_drop is called, no packet from that domain is in a slot or on
+// a link between two routers of this domain, nor in an auxiliary router's relay, and no router delivers one. What can
+// remain is in the inter-domain router it arrived at, which drops it, and NoC writes and atomic increments a router had
+// already issued to its own chip, which can still land. A packet that was partly forwarded or a multicast can have
+// reached some of its destinations. Dropped packets return their credits and count in refused_packets on the router
+// that dropped them.
+//
+// Every router of the domain must answer. One that is paused does not until it runs, nor does an inter-domain router
+// while it ends a session (DISCONNECT, WAIT_PEER_MARKER, NOTIFY_HOST and the link reset that follows) or, in CONNECT,
+// from meeting the peer until its credit exchange is over. `timeout`, 1 to 2^32 - 1 ms, bounds this rank's wait for all
+// its routers, not host collectives. Past it, or on any other failure, every rank throws std::runtime_error, and the
+// message on the rank that owns them names the routers without an answer. The routers that saw the request keep
+// dropping: call again to wait again, or end the drop. A call never takes an answer to an earlier one, also from
+// another process.
+//
+// One domain at a time: while a drop of another domain has not ended, throws std::runtime_error before any router
+// changes.
+//
+// For a failed domain: stop submissions to it, force and drain its ports (force_disconnect_inter_domain_peer or
+// InterDomainPeerDrain), call this, call end_inter_domain_source_drop, then reconnect. Ending the drop while a
+// port still serves the failed domain lets its packets in again. Called before the ports are forced it holds just as
+// well, but a port left waiting for the peer's marker makes it throw.
+void drop_inter_domain_source(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30));
+
+// Ends drop_inter_domain_source for `source_domain_id`, whether or not that call succeeded, and in any process. Once it
+// has returned no router drops that domain's packets, so a domain connected with the same ID loses none. Collective,
+// with the same rules, timeout and errors; after a failure some routers can still be dropping, so call it again.
+// Does nothing where no drop was started.
+void end_inter_domain_source_drop(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // Read on device with WorkerToFabricEdmSender::build_from_args.
 void append_inter_domain_connection_rt_args(

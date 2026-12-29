@@ -135,7 +135,7 @@ void InterDomainMesh::validate_drain_membership(ttsl::Span<const FabricNodeId> n
     TT_FATAL(
         !domain_chip.empty() && nodes.size() == domain_chip.size() && supplied.size() == nodes.size() &&
             missing.empty(),
-        "inter-domain: drain towards domain {} requires one owner per chip, supplied {} nodes ({} distinct), "
+        "inter-domain: cleanup after domain {} requires one owner per chip, supplied {} nodes ({} distinct), "
         "required {}, missing nodes [{}]",
         peer,
         nodes.size(),

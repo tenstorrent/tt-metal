@@ -1252,6 +1252,17 @@ constexpr std::uint32_t next_inter_domain_request(std::uint32_t previous_request
 constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t command_ack) {
     return command != command_ack;
 }
+// Whether a router can still drop packets from its source_drop_domain: from the DROP_SOURCE until a NONE is finished.
+constexpr bool inter_domain_source_drop_open(std::uint32_t request, std::uint32_t request_ack) {
+    return inter_domain_command_of(request) == InterDomainCommand::DROP_SOURCE ||
+           inter_domain_request_pending(request, request_ack);
+}
+// Whether a ring has freed every slot filled before the count `filled` restarted at 0. A ring frees its slots in the
+// order they were filled, so with no more slots taken than were filled since, no earlier one is.
+constexpr bool inter_domain_earlier_slots_freed(
+    std::uint32_t free_slots, std::uint32_t filled, std::uint32_t num_slots) {
+    return free_slots + filled >= num_slots;
+}
 
 // Checks the live mailbox for the nonzero connection ID before and after committed() checks its RX queue.
 template <typename Mailbox, typename Committed>
@@ -1259,11 +1270,12 @@ inline bool inter_domain_connection_id_landed(Mailbox* mailbox, std::uint32_t co
     return connection_id != 0 && *mailbox == connection_id && committed() && *mailbox == connection_id;
 }
 
-static_assert(sizeof(InterDomainRouterControl) == 160);
+static_assert(sizeof(InterDomainRouterControl) == 176);
 static_assert(offsetof(InterDomainRouterControl, refused_packets) == 144);
 static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 148);
 static_assert(offsetof(InterDomainRouterControl, invalid_source_fault) == 152);
 static_assert(offsetof(InterDomainRouterControl, connection_id) == 156);
+static_assert(offsetof(InterDomainRouterControl, source_drop_request) == 160);
 static_assert(offsetof(InterDomainRouterControl, command) == 0);
 static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);

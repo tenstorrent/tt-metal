@@ -45,7 +45,7 @@ std::vector<FabricNodeId> local_drain_chips(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t peer_domain_id) {
     TT_FATAL(
         mesh_device.is_parent_mesh(),
-        "inter-domain: drain towards domain {} needs a root mesh device, not a submesh of {} chips; nothing was "
+        "inter-domain: cleanup after domain {} needs a root mesh device, not a submesh of {} chips; nothing was "
         "changed",
         peer_domain_id,
         mesh_device.num_devices());
@@ -63,7 +63,7 @@ std::vector<FabricNodeId> local_drain_chips(
 void check_drain_timeout(uint32_t peer_domain_id, std::chrono::milliseconds timeout) {
     TT_FATAL(
         timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
-        "inter-domain: drain towards domain {}: timeout {} ms is not in 1..{} ms; nothing was changed",
+        "inter-domain: cleanup after domain {}: timeout {} ms is not in 1..{} ms; nothing was changed",
         peer_domain_id,
         timeout.count(),
         std::numeric_limits<uint32_t>::max());
@@ -288,7 +288,7 @@ InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port
 
 namespace {
 
-enum class DrainPhase : uint32_t { Begin, Resume, ReuseDescriptors, Confirm };
+enum class DrainPhase : uint32_t { Begin, Resume, ReuseDescriptors, Confirm, DropSource, EndSourceDrop };
 
 // Match the peer and host operation on every healthy rank before branching into further collectives.
 void agree_drain_phase(
@@ -305,7 +305,7 @@ void agree_drain_phase(
     domain.all_gather(ttsl::as_writable_bytes(ttsl::make_span(local)), ttsl::as_writable_bytes(ttsl::Span(all)));
     TT_FATAL(
         std::ranges::all_of(all, [&](const auto& other) { return other == local; }),
-        "inter-domain: healthy ranks disagree on the drain peer, operation or wave (peer {}, phase {})",
+        "inter-domain: healthy ranks disagree on the cleanup's peer, operation or wave (peer {}, phase {})",
         peer,
         static_cast<uint32_t>(phase));
 }
@@ -325,7 +325,7 @@ void drain_collective(const DistributedContext& domain, std::string_view operati
     if (error) {
         std::rethrow_exception(error);
     }
-    TT_FATAL(all_ok, "inter-domain: another rank failed drain {}", operation);
+    TT_FATAL(all_ok, "inter-domain: another rank failed the {}", operation);
 }
 
 // Collective on the healthy domain. Gather counts and padded records, then flatten each rank's actual contribution.
@@ -367,6 +367,38 @@ struct DrainParticipant {
     uint32_t mesh;
     uint32_t chip;
 };
+
+// Collective across the healthy fabric domain. This rank's chips. Throws on every rank unless the ranks' root meshes
+// together hold each of the domain's chips once.
+std::vector<FabricNodeId> agree_drain_membership(
+    const DistributedContext& context, const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t peer) {
+    const InterDomainMesh* domain = nullptr;
+    std::vector<FabricNodeId> local_chips;
+    std::vector<DrainParticipant> mine;
+    drain_collective(context, "membership", [&] {
+        domain = &mesh_device.impl().metal_env().get_control_plane().get_fabric_context().get_inter_domain_mesh();
+        local_chips = local_drain_chips(mesh_device, peer);
+        TT_FATAL(
+            !local_chips.empty() && local_chips.size() <= domain->domain_chip.size(),
+            "inter-domain: cleanup after domain {} has {} local chips, expected between 1 and {}",
+            peer,
+            local_chips.size(),
+            domain->domain_chip.size());
+        for (const auto& node : local_chips) {
+            mine.push_back({*node.mesh_id, node.chip_id});
+        }
+    });
+    const auto participants = gather_drain_records<DrainParticipant>(context, mine);
+    drain_collective(context, "membership", [&] {
+        std::vector<FabricNodeId> nodes;
+        nodes.reserve(participants.size());
+        for (const auto& participant : participants) {
+            nodes.emplace_back(MeshId{participant.mesh}, participant.chip);
+        }
+        domain->validate_drain_membership(nodes, peer);
+    });
+    return local_chips;
+}
 
 struct DrainWaveRecord {
     uint32_t mesh;
@@ -471,31 +503,11 @@ const std::vector<InterDomainDrainWave>& InterDomainPeerDrain::begin(std::chrono
         return waves_;
     }
 
-    const InterDomainMesh* domain = nullptr;
-    std::vector<DrainParticipant> mine;
-    drain_collective(context, "membership", [&] {
-        domain = &env.get_control_plane().get_fabric_context().get_inter_domain_mesh();
-        local_chips_ = local_drain_chips(mesh_device_, peer_domain_id_);
-        TT_FATAL(
-            !local_chips_.empty() && local_chips_.size() <= domain->domain_chip.size(),
-            "inter-domain: drain towards domain {} has {} local chips, expected between 1 and {}",
-            peer_domain_id_,
-            local_chips_.size(),
-            domain->domain_chip.size());
-        for (const auto& node : local_chips_) {
-            mine.push_back({*node.mesh_id, node.chip_id});
-        }
-    });
-    const auto participants = gather_drain_records<DrainParticipant>(context, mine);
+    local_chips_ = agree_drain_membership(context, mesh_device_, peer_domain_id_);
     std::vector<LocalDrain> drains;
     drain_collective(context, "preflight", [&] {
-        std::vector<FabricNodeId> nodes;
-        nodes.reserve(participants.size());
-        for (const auto& participant : participants) {
-            nodes.emplace_back(MeshId{participant.mesh}, participant.chip);
-        }
-        domain->validate_drain_membership(nodes, peer_domain_id_);
-        target_ = static_cast<uint32_t>(domain->domain_chip.size());
+        target_ = static_cast<uint32_t>(
+            env.get_control_plane().get_fabric_context().get_inter_domain_mesh().domain_chip.size());
         if (state_ == State::Prepared) {
             drains = resume_local_drains(local_ports_, local_waves_, target_);
         } else {
@@ -589,6 +601,79 @@ std::vector<InterDomainPort> InterDomainPeerDrain::confirm(std::chrono::millisec
     });
     state_ = State::Confirmed;
     return local_ports_;
+}
+
+namespace {
+
+// Collective across the healthy fabric domain. Has every router finish `command` for `source_domain_id`, each with a
+// request number of its own, so an answer to an earlier call never counts.
+void request_source_drop(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    InterDomainCommand command,
+    std::chrono::milliseconds timeout) {
+    using Field = ControlBlock::Field;
+    const auto& context = mesh_device.impl().metal_env().full_world_distributed_context();
+    const bool drop = command == InterDomainCommand::DROP_SOURCE;
+    agree_drain_phase(context, source_domain_id, drop ? DrainPhase::DropSource : DrainPhase::EndSourceDrop, {});
+    const auto chips = agree_drain_membership(context, mesh_device, source_domain_id);
+
+    std::vector<InterDomainPort> routers;
+    std::vector<uint32_t> requests;
+    drain_collective(context, "preflight", [&] {
+        check_drain_timeout(source_domain_id, timeout);
+        routers = source_drop_routers(mesh_device.impl().get_context_id().get(), chips);
+        for (const auto& router : routers) {
+            const auto control = get_inter_domain_control(router);
+            // a router compares every packet with the domain while it drops, so it changes only once no drop is open
+            TT_FATAL(
+                control.source_drop_domain == source_domain_id ||
+                    !inter_domain_source_drop_open(control.source_drop_request, control.source_drop_ack),
+                "inter-domain: {} eth channel {} still drops packets from domain {}, not {}: end that drop first",
+                router.node,
+                router.eth_chan,
+                control.source_drop_domain,
+                source_domain_id);
+            requests.push_back(control.source_drop_request);
+        }
+    });
+    drain_collective(context, "source drop", [&] {
+        for (size_t i = 0; i < routers.size(); ++i) {
+            write_word(routers[i], control_offset(routers[i], Field::source_drop_domain), source_domain_id);
+            requests[i] = send_command(routers[i], command, requests[i], Field::source_drop_request);
+        }
+        const auto deadline = Clock::now() + timeout;
+        std::string missing;
+        for (size_t i = 0; i < routers.size(); ++i) {
+            const auto answered = [&](const auto& control) { return control.source_drop_ack == requests[i]; };
+            if (!wait_for(routers[i], deadline, answered)) {
+                missing += fmt::format(" {} eth channel {};", routers[i].node, routers[i].eth_chan);
+            }
+        }
+        TT_FATAL(
+            missing.empty(),
+            "inter-domain: {} domain {}'s packets not finished within {} ms by routers:{}",
+            drop ? "dropping" : "no longer dropping",
+            source_domain_id,
+            timeout.count(),
+            missing);
+    });
+}
+
+}  // namespace
+
+void drop_inter_domain_source(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout) {
+    request_source_drop(mesh_device, source_domain_id, InterDomainCommand::DROP_SOURCE, timeout);
+}
+
+void end_inter_domain_source_drop(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout) {
+    request_source_drop(mesh_device, source_domain_id, InterDomainCommand::NONE, timeout);
 }
 
 }  // namespace tt::tt_fabric::internal

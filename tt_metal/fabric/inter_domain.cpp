@@ -5,16 +5,19 @@
 #include <internal/fabric/inter_domain.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
+#include <tt_stl/span.hpp>
 
 #include "erisc_datamover_builder.hpp"
 #include "fabric_builder_context.hpp"
@@ -101,10 +104,10 @@ void set_split(const InterDomainPort& port, bool enabled) {
         port.eth_chan);
 }
 
-// Request numbering relies on a single host writer per port.
-uint32_t send_command(const InterDomainPort& port, InterDomainCommand command, uint32_t previous_request) {
+uint32_t send_command(
+    const InterDomainPort& port, InterDomainCommand command, uint32_t previous_request, ControlBlock::Field word) {
     const uint32_t request = next_inter_domain_request(previous_request, command);
-    write_word(port, control_offset(port, ControlBlock::Field::command), request);
+    write_word(port, control_offset(port, word), request);
     return request;
 }
 
@@ -175,6 +178,26 @@ void write_wave(const InterDomainPort& port, uint32_t count, uint32_t target, ui
 
 bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
 
+std::vector<InterDomainPort> source_drop_routers(int context, ttsl::Span<const FabricNodeId> chips) {
+    const auto& fabric = fabric_context(InterDomainPort{.context = context});
+    const auto& builder = fabric.get_builder_context();
+    std::vector<InterDomainPort> routers;
+    for (const auto& node : chips) {
+        const auto chip = fabric.get_control_plane().get_physical_chip_id_from_fabric_node_id(node);
+        const auto channels = fabric.get_cluster().get_soc_desc(chip).get_num_eth_channels();
+        for (uint32_t chan = 0; chan < channels; ++chan) {
+            const auto eth_chan = static_cast<chan_id_t>(chan);
+            const bool link_down = std::ranges::any_of(builder.get_inter_domain_ports(), [&](const auto& port) {
+                return port.node == node && port.eth_chan == eth_chan && !port.link_trained;
+            });
+            if (!link_down && builder.find_router_channel_layout(node, eth_chan) != nullptr) {
+                routers.push_back({.node = node, .eth_chan = eth_chan, .context = context});
+            }
+        }
+    }
+    return routers;
+}
+
 // Logs the packets too large for the peer's slots that the router dropped since its last connect, if any.
 void warn_oversized_drops(const InterDomainPort& port, uint32_t drops) {
     if (drops != 0) {
@@ -239,6 +262,40 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
     }
     return h;
+}
+
+// Throws if a router on this process's chips can still drop packets from `domain_id`. Reads three words of each.
+void check_not_dropped(const InterDomainPort& port, uint32_t domain_id) {
+    const auto& control_plane = metal(port).get_control_plane();
+    const auto& mesh_graph = control_plane.get_mesh_graph();
+    std::vector<FabricNodeId> chips;
+    for (const auto& mesh : control_plane.get_local_mesh_id_bindings()) {
+        for (const auto& coord : control_plane.get_coord_range(mesh, MeshScope::LOCAL)) {
+            chips.emplace_back(mesh, mesh_graph.coordinate_to_chip(mesh, coord));
+        }
+    }
+    constexpr size_t first = offsetof(InterDomainRouterControl, source_drop_request);
+    static_assert(offsetof(InterDomainRouterControl, source_drop_domain) == first + 4);
+    static_assert(offsetof(InterDomainRouterControl, source_drop_ack) == first + 8);
+    const auto& cluster = fabric_context(port).get_cluster();
+    for (const auto& router : source_drop_routers(port.context, chips)) {
+        std::array<uint32_t, 3> words{};
+        cluster.read_core(
+            words.data(),
+            sizeof(words),
+            router_core(router),
+            ctrl_addr(router) + control_offset(router, ControlBlock::Field::source_drop_request));
+        const auto [request, dropped, ack] = words;
+        TT_FATAL(
+            dropped != domain_id || !inter_domain_source_drop_open(request, ack),
+            "inter-domain: {} eth channel {}: can't connect, {} eth channel {} still drops packets from domain {}: "
+            "end_inter_domain_source_drop first",
+            port.node,
+            port.eth_chan,
+            router.node,
+            router.eth_chan,
+            domain_id);
+    }
 }
 
 }  // namespace
@@ -333,6 +390,7 @@ void connect_inter_domain(
         port.eth_chan,
         before.command,
         before.command_ack);
+    check_not_dropped(port, peer.domain_id);
     const WaveStatus status = wave_status(port, before);
     TT_FATAL(
         status != WaveStatus::Pending,

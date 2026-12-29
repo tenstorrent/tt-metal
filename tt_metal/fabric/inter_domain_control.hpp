@@ -10,8 +10,10 @@
 #include <initializer_list>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include <internal/fabric/inter_domain.hpp>
+#include <tt_stl/span.hpp>
 
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -35,8 +37,13 @@ void write_word(const InterDomainPort& port, size_t offset, uint32_t value);
 // The router owning a plane that splits onto aux router `port` (scenario 3): its splits on or off.
 void set_split(const InterDomainPort& port, bool enabled);
 
-// Request numbering relies on a single host writer per port.
-uint32_t send_command(const InterDomainPort& port, InterDomainCommand command, uint32_t previous_request);
+// Writes the request after `previous_request` into `word` and returns it. Numbering relies on a single host writer per
+// port and word.
+uint32_t send_command(
+    const InterDomainPort& port,
+    InterDomainCommand command,
+    uint32_t previous_request,
+    ControlBlock::Field word = ControlBlock::Field::command);
 
 template <typename Done>
 std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Clock::time_point deadline, Done done) {
@@ -85,6 +92,10 @@ void check_wave_target(const InterDomainPort& port, const InterDomainRouterContr
 void write_wave(const InterDomainPort& port, uint32_t count, uint32_t target, uint32_t generation);
 
 bool drained(const InterDomainRouterControl& c);
+
+// Every router on `chips`, local to this process, that can hold a packet from another domain, named as a port: all but
+// an inter-domain router whose link is down, which receives nothing and answers no source drop. Reads no device memory.
+std::vector<InterDomainPort> source_drop_routers(int context, ttsl::Span<const FabricNodeId> chips);
 
 // Logs the packets too large for the peer's slots that the router dropped since its last connect, if any.
 void warn_oversized_drops(const InterDomainPort& port, uint32_t drops);
