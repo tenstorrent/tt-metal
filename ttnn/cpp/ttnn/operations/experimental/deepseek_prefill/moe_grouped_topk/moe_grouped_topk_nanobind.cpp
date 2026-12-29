@@ -56,7 +56,8 @@ void bind_moe_grouped_topk(nb::module_& mod) {
                     ambiguity. Defaults to None (no debug output, zero overhead).
                 weights_layout (ttnn.Layout, optional): Layout of the BFLOAT16 weights. Defaults to TILE.
                     ROW_MAJOR supports interleaved L1/DRAM output and at most 32 activated experts.
-                    Indices remain TILE in either case.
+                indices_layout (ttnn.Layout, optional): Layout of the UINT16 indices. Defaults to TILE.
+                    ROW_MAJOR supports interleaved L1/DRAM output and at most 32 activated experts.
                 expert_labels (ttnn.Tensor, optional): Interleaved ROW_MAJOR UINT32 label table [rows, E]. When
                     given, expert id e selected for token row t (row within the sequence) is output as
                     ``expert_labels[labels_row + t % label_slices, e]``; selection, the score gather and the
@@ -86,6 +87,7 @@ void bind_moe_grouped_topk(nb::module_& mod) {
         nb::arg("padding_config") = nb::none(),
         nb::arg("biased_scores") = nb::none(),
         nb::arg("weights_layout") = tt::tt_metal::Layout::TILE,
+        nb::arg("indices_layout") = tt::tt_metal::Layout::TILE,
         nb::arg("expert_labels") = nb::none(),
         nb::arg("labels_row") = 0,
         nb::arg("label_slices") = 1,

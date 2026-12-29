@@ -52,7 +52,8 @@ FORCE_INLINE void generate_index_tile_transposed(
                 p[r * columns_per_face + c] = v;
             }
         }
-        noc_async_read(get_noc_addr(face_addr), face_addr + index32_tile::face_size_bytes, index32_tile::face_size_bytes);
+        noc_async_read(
+            get_noc_addr(face_addr), face_addr + index32_tile::face_size_bytes, index32_tile::face_size_bytes);
     }
     noc_async_read_barrier();
     cb.push_back(1);
@@ -281,12 +282,32 @@ FORCE_INLINE void generate_winning_group_tiles(uint32_t tokens_per_tile) {
     winning_indices_cb.push_back(topk_groups);
 }
 
+// Writes a 16-bit tile's rows to row-major pages.
+// Host caps k at 32: at most two faces.
+template <uint32_t n_activated_experts, typename Accessor>
+FORCE_INLINE void write_tile_rows_row_major(
+    const uint32_t tile_addr, const Accessor& accessor, const uint32_t first_row, const uint32_t rows) {
+    constexpr uint32_t face_bytes = rows_per_face * columns_per_face * sizeof(uint16_t);
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint64_t row_noc_addr = accessor.get_noc_addr(first_row + row);
+        for (uint32_t col = 0; col < n_activated_experts; col += columns_per_face) {
+            const uint32_t face = (row / rows_per_face) * 2 + col / columns_per_face;
+            const uint32_t source =
+                tile_addr + face * face_bytes + (row % rows_per_face) * columns_per_face * sizeof(uint16_t);
+            const uint32_t count =
+                n_activated_experts - col < columns_per_face ? n_activated_experts - col : columns_per_face;
+            noc_async_write(source, row_noc_addr + col * sizeof(uint16_t), count * sizeof(uint16_t));
+        }
+    }
+}
+
 void kernel_main() {
     constexpr uint32_t cb_out_weights = get_named_compile_time_arg_val("cb_out_weights");
     constexpr uint32_t cb_out_indices = get_named_compile_time_arg_val("cb_out_indices");
     constexpr uint32_t scores_page_size = get_named_compile_time_arg_val("scores_page_size");
     constexpr uint32_t weights_page_size = get_named_compile_time_arg_val("weights_page_size");
     constexpr bool row_major_weights = get_named_compile_time_arg_val("row_major_weights") != 0;
+    constexpr bool row_major_indices = get_named_compile_time_arg_val("row_major_indices") != 0;
     constexpr uint32_t indices_page_size = get_named_compile_time_arg_val("indices_page_size");
     constexpr uint32_t cb_expert_index_template = get_named_compile_time_arg_val("cb_expert_index_template");
     constexpr uint32_t cb_in_scores = get_named_compile_time_arg_val("cb_in_scores");
@@ -395,9 +416,13 @@ void kernel_main() {
         generate_group_indices_tiles(cb_group_index_template, width_tiles, n_groups);
     }
 
+    constexpr uint32_t seq_len = (seq_len_tiles - 1) * tile_height + remainder_tokens_per_tile;
+
     for (uint32_t height_tile = start_height_tile; height_tile < end_height_tile; height_tile++) {
         // Use remainder_tokens_per_tile only for the LAST tile of the sequence, otherwise use full tile_height
         uint32_t tokens_per_tile = ((height_tile + 1) % seq_len_tiles == 0) ? remainder_tokens_per_tile : tile_height;
+        const uint32_t first_row =
+            (height_tile / seq_len_tiles) * seq_len + (height_tile % seq_len_tiles) * tile_height;
         if constexpr (n_groups == 1) {
             // Single expert group: no grouping. The compute kernel's plain top-k consumes (pops) the
             // expert-index template, so it must be regenerated every iteration.
@@ -461,30 +486,16 @@ void kernel_main() {
             }
         }
 
-        noc.async_write(out_indices_cb, indices_accessor, indices_page_size, {}, {.page_id = height_tile});
+        if constexpr (row_major_indices) {
+            write_tile_rows_row_major<n_activated_experts>(
+                out_indices_cb.get_read_ptr(), indices_accessor, first_row, tokens_per_tile);
+        } else {
+            noc.async_write(out_indices_cb, indices_accessor, indices_page_size, {}, {.page_id = height_tile});
+        }
         out_weights_cb.wait_front(1);
         if constexpr (row_major_weights) {
-            // Compute still packs a BF16 tile. Write each row's one or two face segments
-            // directly to the row-major output; no extra conversion program or scratch CB.
-            // A BF16 tile stores four 16x16 faces in a 2x2 grid, each with contiguous rows.
-            // Select the face by (row / 16, col / 16), then the row within that face.
-            // Host validation limits n_activated_experts to 32, so each output row spans at most two faces.
-            constexpr uint32_t seq_len = (seq_len_tiles - 1) * tile_height + remainder_tokens_per_tile;
-            const uint32_t first_row =
-                (height_tile / seq_len_tiles) * seq_len + (height_tile % seq_len_tiles) * tile_height;
-            const uint32_t tile_addr = out_weights_cb.get_read_ptr();
-            for (uint32_t row = 0; row < tokens_per_tile; ++row) {
-                const uint64_t row_noc_addr = weights_accessor.get_noc_addr(first_row + row);
-                for (uint32_t col = 0; col < n_activated_experts; col += columns_per_face) {
-                    constexpr uint32_t face_bytes = rows_per_face * columns_per_face * sizeof(uint16_t);
-                    const uint32_t face = (row / rows_per_face) * 2 + col / columns_per_face;
-                    const uint32_t source =
-                        tile_addr + face * face_bytes + (row % rows_per_face) * columns_per_face * sizeof(uint16_t);
-                    const uint32_t count =
-                        n_activated_experts - col < columns_per_face ? n_activated_experts - col : columns_per_face;
-                    noc_async_write(source, row_noc_addr + col * sizeof(uint16_t), count * sizeof(uint16_t));
-                }
-            }
+            write_tile_rows_row_major<n_activated_experts>(
+                out_weights_cb.get_read_ptr(), weights_accessor, first_row, tokens_per_tile);
         } else {
             noc.async_write(out_weights_cb, weights_accessor, weights_page_size, {}, {.page_id = height_tile});
         }

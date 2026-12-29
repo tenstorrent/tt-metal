@@ -49,7 +49,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     TT_FATAL(output_weights.dtype() == DataType::BFLOAT16, "Output weights tensor must be BFLOAT16");
     const bool row_major_weights = output_weights.layout() == Layout::ROW_MAJOR;
     TT_FATAL(output_indices.dtype() == DataType::UINT16, "Output indices tensor must be UINT16");
-    TT_FATAL(output_indices.layout() == Layout::TILE, "Output indices tensor must be TILE layout");
+    const bool row_major_indices = output_indices.layout() == Layout::ROW_MAJOR;
 
     auto* device = scores.device();
     TT_FATAL(device != nullptr, "Device must be non-null");
@@ -108,6 +108,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     const uint32_t bias_page_size = bias_buffer->page_size();
     const uint32_t weights_page_size = weights_buffer->page_size();
     const uint32_t indices_page_size = indices_buffer->page_size();
+    const uint32_t indices_tile_size = tt::tile_size(indices_data_format);
 
     auto add_cb = [&](uint32_t cb_idx, uint32_t page_size, uint32_t num_pages, tt::DataFormat data_format) {
         desc.cbs.push_back(CBDescriptor{
@@ -127,7 +128,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     // The compute kernel reads the raw inputs straight into DEST (bf16 is exact through SrcA, fp32 inputs
     // unpack to DEST), so there are no fp32 upcast CBs.
     add_cb(cb_out_weights, tt::tile_size(weights_data_format), 2 * n_activated_expert_tiles, weights_data_format);
-    add_cb(cb_out_indices, indices_page_size, 2 * n_activated_expert_tiles, indices_data_format);
+    add_cb(cb_out_indices, indices_tile_size, 2 * n_activated_expert_tiles, indices_data_format);
 
     auto cb_sigmoid_scores = tt::CBIndex::c_4;
     auto cb_biased_scores = tt::CBIndex::c_5;
@@ -163,7 +164,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
         operation_attributes.summed_experts_per_group,
         compute_data_format);
     add_cb(cb_group_summed_scores, compute_page_size, num_group_tiles, compute_data_format);
-    add_cb(cb_sorted_group_order, indices_page_size, num_group_tiles, tt::DataFormat::UInt16);
+    add_cb(cb_sorted_group_order, indices_tile_size, num_group_tiles, tt::DataFormat::UInt16);
 
     auto cb_winning_group_scores = tt::CBIndex::c_13;
     auto cb_winning_group_indices = tt::CBIndex::c_14;
@@ -173,7 +174,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     auto cb_reduce_intermediate = tt::CBIndex::c_15;
     auto cb_final_indices_transposed = tt::CBIndex::c_16;
     add_cb(cb_reduce_intermediate, compute_page_size, 2 * n_activated_expert_tiles, compute_data_format);
-    add_cb(cb_final_indices_transposed, indices_page_size, 2 * n_activated_expert_tiles, tt::DataFormat::UInt16);
+    add_cb(cb_final_indices_transposed, indices_tile_size, 2 * n_activated_expert_tiles, tt::DataFormat::UInt16);
 
     auto cb_reduce_ones_scalar = tt::CBIndex::c_17;
     add_cb(cb_reduce_ones_scalar, compute_page_size, 1, compute_data_format);
@@ -297,6 +298,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
 
     KernelDescriptor::NamedCompileTimeArgs writer_named_compile_time_args = {
         {"row_major_weights", static_cast<uint32_t>(row_major_weights)},
+        {"row_major_indices", static_cast<uint32_t>(row_major_indices)},
         {"cb_out_weights", cb_out_weights},
         {"cb_out_indices", cb_out_indices},
         {"cb_expert_index_template", cb_expert_index_template},

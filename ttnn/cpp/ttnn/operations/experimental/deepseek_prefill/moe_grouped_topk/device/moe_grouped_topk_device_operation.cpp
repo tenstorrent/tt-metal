@@ -50,6 +50,14 @@ void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(!attributes.output_mem_config.is_sharded(), "ROW_MAJOR weights require interleaved output memory");
         TT_FATAL(attributes.n_activated_experts <= 32, "ROW_MAJOR weights support at most 32 activated experts");
     }
+    TT_FATAL(
+        attributes.indices_layout == tt::tt_metal::Layout::TILE ||
+            attributes.indices_layout == tt::tt_metal::Layout::ROW_MAJOR,
+        "indices_layout must be TILE or ROW_MAJOR");
+    if (attributes.indices_layout == tt::tt_metal::Layout::ROW_MAJOR) {
+        TT_FATAL(!attributes.output_mem_config.is_sharded(), "ROW_MAJOR indices require interleaved output memory");
+        TT_FATAL(attributes.n_activated_experts <= 32, "ROW_MAJOR indices support at most 32 activated experts");
+    }
 
     TT_FATAL(scores.storage_type() == ttnn::StorageType::DEVICE, "Scores tensor must be on device");
     TT_FATAL(bias.storage_type() == ttnn::StorageType::DEVICE, "Bias tensor must be on device");
@@ -180,7 +188,7 @@ MoeGroupedTopkDeviceOperation::spec_return_value_t MoeGroupedTopkDeviceOperation
             output_shape,
             tt::tt_metal::TensorLayout(
                 tt::tt_metal::DataType::UINT16,
-                tt::tt_metal::PageConfig(scores.layout()),
+                tt::tt_metal::PageConfig(attributes.indices_layout),
                 attributes.output_mem_config))};
 }
 
@@ -227,6 +235,7 @@ moe_grouped_topk(
     const std::optional<Tensor>& padding_config,
     const std::optional<Tensor>& biased_scores,
     tt::tt_metal::Layout weights_layout,
+    tt::tt_metal::Layout indices_layout,
     const std::optional<Tensor>& expert_labels,
     uint32_t labels_row,
     uint32_t label_slices,
@@ -245,6 +254,7 @@ moe_grouped_topk(
         score_func,
         output_mem_config.value_or(scores.memory_config()),
         weights_layout,
+        indices_layout,
         label_slices,
         sentinel.value_or(scores.logical_shape()[-1]),
         labels_row};

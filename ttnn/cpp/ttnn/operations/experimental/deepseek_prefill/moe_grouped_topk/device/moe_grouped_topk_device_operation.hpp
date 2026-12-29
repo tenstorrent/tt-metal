@@ -33,6 +33,7 @@ struct MoeGroupedTopkDeviceOperation {
         ScoreFunc score_func;
         tt::tt_metal::MemoryConfig output_mem_config;
         tt::tt_metal::Layout weights_layout = tt::tt_metal::Layout::TILE;
+        tt::tt_metal::Layout indices_layout = tt::tt_metal::Layout::TILE;
         // Label rows dealt over token rows.
         uint32_t label_slices = 1;
         // Index written to pad rows.
@@ -51,6 +52,7 @@ struct MoeGroupedTopkDeviceOperation {
             "score_func",
             "output_mem_config",
             "weights_layout",
+            "indices_layout",
             "label_slices",
             "sentinel");
         auto attribute_values() const {
@@ -65,6 +67,7 @@ struct MoeGroupedTopkDeviceOperation {
                 score_func,
                 output_mem_config,
                 weights_layout,
+                indices_layout,
                 label_slices,
                 sentinel);
         }
@@ -136,6 +139,7 @@ moe_grouped_topk(
     const std::optional<Tensor>& padding_config = std::nullopt,
     const std::optional<Tensor>& biased_scores = std::nullopt,
     tt::tt_metal::Layout weights_layout = tt::tt_metal::Layout::TILE,
+    tt::tt_metal::Layout indices_layout = tt::tt_metal::Layout::TILE,
     const std::optional<Tensor>& expert_labels = std::nullopt,
     uint32_t labels_row = 0,
     uint32_t label_slices = 1,

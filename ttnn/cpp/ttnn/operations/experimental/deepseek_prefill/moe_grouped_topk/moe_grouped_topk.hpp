@@ -32,6 +32,7 @@ std::array<Tensor, 2> moe_grouped_topk(
     const std::optional<Tensor>& padding_config = std::nullopt,
     const std::optional<Tensor>& biased_scores = std::nullopt,
     tt::tt_metal::Layout weights_layout = tt::tt_metal::Layout::TILE,
+    tt::tt_metal::Layout indices_layout = tt::tt_metal::Layout::TILE,
     const std::optional<Tensor>& expert_labels = std::nullopt,
     uint32_t labels_row = 0,
     uint32_t label_slices = 1,
