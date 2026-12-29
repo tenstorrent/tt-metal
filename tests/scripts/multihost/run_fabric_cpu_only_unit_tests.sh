@@ -379,6 +379,8 @@ run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Maste
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/wormhole/t3k_cluster_desc/t3k_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*"
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/p100_cluster_desc/p100_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*"
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricSlotAllocatorTest.*:FabricTridAllocatorTest.*"
+# Memory ordering of the router's intermesh landing, on a model of the cores (host-only; needs runtime/sfpi).
+run_test python3 tests/tt_metal/tt_fabric/fabric_router/landing_route_order/test_landing_route_order.py
 # Per-router channel layouts and the fabric graph (host-only; the mock builds are in fabric-builder).
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterChannelLayoutsTest.*:FabricLaunchGateTest.*:FabricGraph*"
 # Multi-host pre-router-sync barrier (host-only).
