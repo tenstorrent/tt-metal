@@ -18,13 +18,22 @@ case_configs = collect_fuser_cases(yaml_files)
 # The ops with no op type. A build with SFPU_OP_TYPES does not run a named kernel in place of an op type
 # (sfpu_operations_quasar.h), so a case with one of these ops does not build.
 OPS_WITHOUT_OP_TYPE = {
+    MathOperation.AddRsqrt,
+    MathOperation.AddRsqrtScaled,
     MathOperation.AltComplexRotate90,
+    MathOperation.CsaIndexRemap,
+    MathOperation.CsaIndexRemapOffset,
+    MathOperation.Cumprod,
     MathOperation.Ema,
+    MathOperation.FillRows,
+    MathOperation.FillRowsCt,
     MathOperation.GeluDerivative,
     MathOperation.GeluTanh,
     MathOperation.QuickGelu,
     MathOperation.Rand,
     MathOperation.RemainderUint32,
+    MathOperation.SfpuCopyDestRow,
+    MathOperation.SfpuCopyDestRows,
     MathOperation.SfpuGegluTanh,
     MathOperation.SfpuIntSumAdd,
     MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
@@ -36,6 +45,12 @@ OPS_WITHOUT_OP_TYPE = {
     MathOperation.SumIntCol,
     MathOperation.SumIntRow,
     MathOperation.TiledProd,
+    # The fused backward kernels (<op>_bw_tile).
+    *(
+        op
+        for op in MathOperation
+        if op.name.startswith("Sfpu") and op.name.endswith("Bw")
+    ),
 }
 
 
