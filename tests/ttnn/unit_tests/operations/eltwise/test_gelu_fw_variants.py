@@ -44,7 +44,7 @@ _VARIANTS = {
 #
 # Tanh negative tail:
 #   Held to the same ULP bound as every other input. Below x = -10.06 the exact
-#   result is subnormal, which the device flushes, so it must be zero there.
+#   result is subnormal. For those outputs, check at most the smallest normal magnitude.
 #   Architectures taking the original bfloat16 path use an absolute-error bound.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
@@ -136,11 +136,11 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     # Reference: compute in FP32 from the dtype-quantised input, then round to the
     # input dtype. For both BF16 and FP32 we use torch's FP32 path as the reference.
     expected = torch.nn.functional.gelu(input_tensor.float(), approximate=torch_approximate).to(torch_dtype)
-    new_bf16_tail = (variant_name, dtype_name) == ("tanh", "bf16") and is_wormhole_b0()
-    if new_bf16_tail:
+    scaled_bf16_tail = (variant_name, dtype_name) == ("tanh", "bf16") and is_wormhole_b0()
+    if scaled_bf16_tail:
         ulp_threshold, tolerated_inputs = 1, []
-    short_tanh_tail = variant_name == "tanh" and dtype_name == "bf16" and not (is_blackhole() or new_bf16_tail)
-    if variant_name == "tanh" and not short_tanh_tail:
+    legacy_bf16_tail = variant_name == "tanh" and dtype_name == "bf16" and not (is_blackhole() or scaled_bf16_tail)
+    if variant_name == "tanh" and not legacy_bf16_tail:
         # torch's float32 0.5 * x * (1 + tanh(u)) cancels for x < -3, so use the cancellation-free
         # x / (1 + exp(-2u)) in float64 as the reference.
         x64 = input_tensor.double()
@@ -173,11 +173,11 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     FTZ_INPUT_THRESHOLD = 2.0**-125  # ~2.35e-38
     ftz_safe = input_tensor.abs() >= FTZ_INPUT_THRESHOLD
     assertable = valid & ftz_safe
-    if variant_name == "tanh" and not short_tanh_tail:
+    if variant_name == "tanh" and not legacy_bf16_tail:
         subnormal_output = assertable & (expected.abs().float() < 2.0**-126)
         assert (actual.float()[subnormal_output].abs() <= 2.0**-126).all()
         assertable = assertable & ~subnormal_output
-    if short_tanh_tail:
+    if legacy_bf16_tail:
         tail = assertable & (input_tensor < 0) & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
         assert (actual.float() - expected.float()).abs()[tail].max() <= _TANH_TAIL_ABS_TOLERANCE
         assertable = assertable & ~tail
@@ -450,18 +450,17 @@ def test_gelu_tanh_fast_param_inf_nan_and_saturation(device):
     ids=["fp32", "bf16"],
 )
 def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
-    """GELU tanh on x in [-9.5, -1], where 0.5 * x * (1 + tanh(u)) cancels as tanh(u) rounds to -1.
+    """Check GELU tanh near the end of the normal-output negative tail.
 
     The kernel used to return exactly 0 below x = -6 and up to 200% off in [-6, -4]. The reference is the
-    cancellation-free x / (1 + exp(-2u)) in float64 (a float64 1 + tanh(u) cancels too below x = -6.5).
-    The float32 bound is the rounding of u, which the exponent amplifies by 2 * |u| (up to ~76 here).
-    Below x = -10.06 the exact result is subnormal, so there is nothing left to compare.
+    cancellation-free x / (1 + exp(-2u)) in float64. The rounded float32 result
+    is checked through the final normal-output samples.
 
     bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
 
     | dtype | check                                    |
     |-------|------------------------------------------|
-    | fp32  | relative error <= 2e-5                   |
+    | fp32  | relative error <= 2e-5 and <= 161 ULP on Wormhole and Blackhole |
     | bf16  | <= 1 ULP from the correctly rounded value |
     """
     if torch_dtype == torch.bfloat16 and not (is_blackhole() or is_wormhole_b0()):
