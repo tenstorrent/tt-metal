@@ -12,7 +12,7 @@ import torch
 import ttnn
 from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar, run_for_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,

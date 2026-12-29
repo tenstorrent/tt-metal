@@ -14,8 +14,8 @@ from models.demos.blackhole.qwen36.tt.model import Qwen36Model
 from models.demos.strands_agent.tests.common import ids_sha256, load_example_state
 from models.demos.strands_agent.tt.answers import build_answer
 from models.demos.strands_agent.tt.head import load_config
-from models.demos.strands_agent.tt.model import plan_batches
-from models.demos.strands_agent.tt.prompting import encode_request
+from models.demos.strands_agent.tt.model import TRACED_P, plan_batches
+from models.demos.strands_agent.tt.prompting import encode_request, validate_questions
 from models.demos.strands_agent.tt.weight_mapping import resolve_checkpoint
 
 TESTS_DIR = Path(__file__).parent
@@ -85,3 +85,50 @@ def test_plan_batches(lengths):
             [393, 407, 417, 458],
             [2787, 2801],
         ]
+
+
+def test_plan_batches_counts_trace_padding():
+    assert sorted(map(len, plan_batches([128] * 17, traced=True))) == [1, 16]
+    assert sorted(map(len, plan_batches([128] * 17, traced=False))) == [17]
+    assert sorted(map(len, plan_batches([128] * 32, traced=True))) == [32]
+
+
+def test_plan_batches_bucket_override():
+    assert plan_batches([3000], bucket=lambda n: 4096) == [[0]]
+    # Two 3000-token prompts fit 7000 padded tokens at bucket 3072 but not at the overridden bucket 4096.
+    assert len(plan_batches([3000, 3000], max_tokens=7000)) == 1
+    assert len(plan_batches([3000, 3000], max_tokens=7000, bucket=lambda n: 4096)) == 2
+
+
+def test_plan_batches_eager_groups_skip_trace_padding():
+    # Three traced prompts pad to four rows, so two forwards (2 + 1) cost less ...
+    assert sorted(map(len, plan_batches([1024] * 3, traced=True, counts=[TRACED_P] * 3))) == [1, 2]
+    # ... but a group with more than TRACED_P selected positions runs eagerly, unpadded: one forward is cheapest.
+    assert plan_batches([1024] * 3, traced=True, counts=[TRACED_P + 1] * 3) == [[0, 1, 2]]
+
+
+@pytest.mark.parametrize(
+    "spec, message",
+    [
+        ({"type": [], "instructions": "x"}, "unknown type"),
+        ({"type": {"a": 1}, "instructions": "x"}, "unknown type"),
+        ({"type": "score", "instructions": "x", "criteria": [1, 2]}, "score levels must be strings"),
+        ({"type": "noul", "instructions": "x", "criteria": [["true"]]}, "noul criteria"),
+        ({"type": "noul", "instructions": "x", "criteria": 5}, "noul criteria"),
+        ("not an object", "must be an object"),
+    ],
+)
+def test_validate_rejects_malformed_nested_fields(spec, message, expect_error):
+    # A ValueError is what the server turns into a 422; these used to raise TypeError / AttributeError (a 500).
+    with expect_error(ValueError, message):
+        validate_questions({"q": spec})
+
+
+def test_validate_keeps_inference_and_structured_content():
+    validate_questions(
+        {
+            "choice": {"instructions": {"rule": "pick one"}, "criteria": {"a": {"detail": 1}, "b": None}},
+            "score": {"instructions": ["rate", "it"], "criteria": ["low", None, "high"]},
+            "noul": {"instructions": "x", "criteria": {"true": {"why": "wet"}}},
+        }
+    )

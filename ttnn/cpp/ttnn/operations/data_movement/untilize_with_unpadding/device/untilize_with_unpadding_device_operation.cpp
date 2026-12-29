@@ -269,6 +269,24 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         operation_attributes.output_mem_config.buffer_type() == tt::tt_metal::BufferType::L1,
                         "HEIGHT_SHARDED -> HEIGHT_SHARDED output must be in L1; got buffer_type={}",
                         operation_attributes.output_mem_config.buffer_type());
+                    // compute_output_specs and the sharded writer handle whole padded matrices per shard,
+                    // or one matrix split across shards. Several matrices whose height padding falls
+                    // inside a shard would keep their pad rows and shift every later row.
+                    if (input_tensor_a.logical_volume() > 0) {
+                        const uint32_t padded_h = input_tensor_a.padded_shape()[-2];
+                        const uint32_t shard_h = input_tensor_a.shard_spec().value().shape[0];
+                        const uint64_t num_matrices =
+                            input_tensor_a.physical_volume() / (uint64_t{padded_h} * input_tensor_a.padded_shape()[-1]);
+                        TT_FATAL(
+                            num_matrices == 1 || shard_h % padded_h == 0 ||
+                                operation_attributes.output_tensor_end[-2] + 1 == padded_h,
+                            "HEIGHT_SHARDED -> HEIGHT_SHARDED untilize_with_unpadding of {} matrices needs each shard "
+                            "to hold whole padded matrices (shard height {}, padded matrix height {}); use an "
+                            "interleaved output",
+                            num_matrices,
+                            shard_h,
+                            padded_h);
+                    }
                 } else {
                     TT_FATAL(
                         operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,

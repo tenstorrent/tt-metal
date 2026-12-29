@@ -111,15 +111,12 @@ class DeepSeekPrefillConfig:
         self.global_expert_idx_table = global_expert_idx_tt
 
         self.dispatch_module = TtDispatchModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
             experts_per_chip=experts_per_chip,
             num_routed_experts=config.num_experts,
             num_experts_per_tok=config.num_experts_per_tok,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=config.hidden_size,
             cluster_axis=0,
             num_links=num_links,
             topology=topology,
@@ -127,9 +124,7 @@ class DeepSeekPrefillConfig:
         )
 
         self.combine_module = TtCombineModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
-            num_dispatch_groups=num_dispatch_groups,
             experts_per_chip=experts_per_chip,
             num_experts_per_tok=config.num_experts_per_tok,
             seq_len_per_chip=seq_len_per_chip,
@@ -322,7 +317,7 @@ def _forward_prefill_deepseek_chunk(
         idx_for_routing = ttnn.to_layout(idx_u16, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(idx_u16)
 
-    tt_offsets, tt_counts, expert_region_offsets, _, _ = pc.routing_setup(
+    tt_offsets, tt_counts, expert_region_offsets, _ = pc.routing_setup(
         ttnn_top_k_experts_indices=idx_for_routing,
         num_routed_experts=config.num_experts,
         num_experts_per_tok=config.num_experts_per_tok,
@@ -337,11 +332,10 @@ def _forward_prefill_deepseek_chunk(
 
     # Step 4: Reshape to 3D for dispatch (reshape is a view; dispatch consumes)
     x_3d = ttnn.reshape(x_full, (1, pc.seq_len_per_chip, config.hidden_size))
-    w_3d = ttnn.reshape(scores_rm, (1, pc.seq_len_per_chip, config.num_experts_per_tok))
     i_3d = ttnn.reshape(indices_rm, (1, pc.seq_len_per_chip, config.num_experts_per_tok))
 
     # Step 5: Dispatch
-    dispatched, metadata = pc.dispatch_module(x_3d, w_3d, i_3d, tt_offsets, pc.tt_dispatch_table)
+    dispatched, metadata = pc.dispatch_module(x_3d, i_3d, tt_offsets, pc.tt_dispatch_table)
     # Dispatch done — x/scores/indices no longer needed
     if x_full_is_new:
         ttnn.deallocate(x_full)

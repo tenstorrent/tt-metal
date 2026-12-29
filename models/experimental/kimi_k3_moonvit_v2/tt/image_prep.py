@@ -67,12 +67,14 @@ def resize_image(image: Image.Image, config: MoonViTConfig) -> np.ndarray:
     return _resize_and_pad(image, image.width, image.height, config)
 
 
-def resize_array(media: np.ndarray, config: MoonViTConfig) -> np.ndarray:
+def resize_array(media: np.ndarray, config: MoonViTConfig, out: np.ndarray | None = None) -> np.ndarray:
     """`resize_image` for uint8 RGB pixels [height, width, 3]. An image that needs no resize never goes through PIL
-    (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array."""
+    (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array.
+    With `out`, a uint8 array of the padded size, the result is written there and `out` is returned: a video chunk
+    takes each frame straight into its own array."""
     if media.dtype != np.uint8 or media.ndim != 3 or media.shape[2] != 3 or 0 in media.shape:
         raise ValueError(f"expected a non-empty uint8 RGB [height, width, 3] array, got {media.dtype} {media.shape}")
-    return _resize_and_pad(media, media.shape[1], media.shape[0], config)
+    return _resize_and_pad(media, media.shape[1], media.shape[0], config, out)
 
 
 def chessboard(height: int, width: int) -> np.ndarray:
@@ -100,7 +102,9 @@ def _to_rgb(image: Image.Image | np.ndarray) -> np.ndarray:
     return np.asarray(image.convert("RGB"))
 
 
-def _resize_and_pad(image: Image.Image | np.ndarray, width: int, height: int, config: MoonViTConfig) -> np.ndarray:
+def _resize_and_pad(
+    image: Image.Image | np.ndarray, width: int, height: int, config: MoonViTConfig, out: np.ndarray | None = None
+) -> np.ndarray:
     """The steps `resize_image` and `resize_array` share, for an image of width x height: check the grid, resize
     with Pillow only if the size changes, make it RGB, and pad."""
     plan = resize_plan(width, height, config)
@@ -112,42 +116,52 @@ def _resize_and_pad(image: Image.Image | np.ndarray, width: int, height: int, co
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)
         image = image.resize((plan.new_w, plan.new_h), resample=Image.Resampling.BICUBIC)
-    return _pad(_to_rgb(image), plan)
+    return _pad(_to_rgb(image), plan, out)
 
 
-def _pad(pixels: np.ndarray, plan: ResizePlan) -> np.ndarray:
-    """`np.pad` with black on the bottom and right, zeroing only the pad."""
+def _pad(pixels: np.ndarray, plan: ResizePlan, out: np.ndarray | None = None) -> np.ndarray:
+    """`np.pad` with black on the bottom and right, zeroing only the pad; into `out` when given, else a new array."""
     height, width = pixels.shape[:2]
-    out = np.empty((height + plan.pad_h, width + plan.pad_w, 3), np.uint8)
+    shape = (height + plan.pad_h, width + plan.pad_w, 3)
+    if out is None:
+        out = np.empty(shape, np.uint8)
+    elif out.shape != shape or out.dtype != np.uint8:
+        raise ValueError(f"out must be uint8 {shape}, got {out.dtype} {out.shape}")
     out[:height, :width] = pixels
     out[:height, width:] = 0
     out[height:] = 0
     return out
 
 
-def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int]:
-    """The patch grid (h, w) of `resize_image`'s output; ValueError unless it is uint8 [H, W, 3] with H and W multiples
-    of one merge window, and the grid is within the config's limits (`check_grid`)."""
+def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int, int]:
+    """The grid (t, h, w) of `resize_image`'s output, uint8 [H, W, 3] (t = 1), or of a video chunk of t such frames,
+    uint8 [t, H, W, 3]. ValueError unless H and W are multiples of one merge window and the grid is within the
+    config's limits (`check_grid`)."""
     fh, fw = (k * config.patch_size for k in config.merge_kernel_size)
     shape = pixels.shape
-    if pixels.dtype != np.uint8 or len(shape) != 3 or shape[2] != 3 or shape[0] % fh or shape[1] % fw:
-        raise ValueError(f"expected uint8 [H, W, 3], H a multiple of {fh} and W of {fw}; got {pixels.dtype} {shape}")
-    h, w = shape[0] // config.patch_size, shape[1] // config.patch_size
-    check_grid(torch.tensor([[1, h, w]]), config)
-    return h, w
+    frame = shape[-3:] if len(shape) in (3, 4) else shape
+    if pixels.dtype != np.uint8 or len(frame) != 3 or frame[2] != 3 or frame[0] % fh or frame[1] % fw:
+        raise ValueError(
+            f"expected uint8 [H, W, 3] or [t, H, W, 3], H a multiple of {fh} and W of {fw}; got {pixels.dtype} {shape}"
+        )
+    t = shape[0] if len(shape) == 4 else 1
+    h, w = frame[0] // config.patch_size, frame[1] // config.patch_size
+    check_grid(torch.tensor([[t, h, w]]), config)
+    return t, h, w
 
 
 def pixels_to_patches(pixels: np.ndarray, config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor]:
-    """`resize_image`'s uint8 [H, W, 3] -> `pixel_values` (h*w, 3, p, p) float32 in raster order and `grid_thws`
-    [[1, h, w]] int64: normalized and cut into patches as HF's processor does."""
-    h, w = check_pixels(pixels, config)
-    grid_thws = torch.tensor([[1, h, w]], dtype=torch.int64)
+    """`resize_image`'s uint8 [H, W, 3], or a chunk of t such frames [t, H, W, 3] -> `pixel_values` (t*h*w, 3, p, p)
+    float32, frame by frame, each in raster order, and `grid_thws` [[t, h, w]] int64: normalized and cut into patches
+    as HF's processor does."""
+    t, h, w = check_pixels(pixels, config)
+    grid_thws = torch.tensor([[t, h, w]], dtype=torch.int64)
     p = config.patch_size
 
     x = (pixels / 255.0).astype(np.float32)
     x -= IMAGE_MEAN
     x *= 1.0 / IMAGE_STD
-    x = x.reshape(h, p, w, p, 3).transpose(0, 2, 4, 1, 3).reshape(-1, 3, p, p)
+    x = x.reshape(t, h, p, w, p, 3).transpose(0, 1, 3, 5, 2, 4).reshape(-1, 3, p, p)
     return torch.from_numpy(x), grid_thws
 
 

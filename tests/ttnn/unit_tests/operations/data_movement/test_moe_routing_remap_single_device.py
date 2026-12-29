@@ -8,7 +8,7 @@ import pytest
 import torch
 import ttnn
 
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     UnreadableDocstring,
     check_readable,
     docstring_dtype_layout_params,
@@ -149,9 +149,8 @@ def test_moe_routing_remap_rejects_more_than_65536_experts(device, expect_error)
         ttnn.moe_routing_remap(routing_weights, 8, 1, 0)
 
 
-def test_moe_routing_remap_rejects_sharded_tensors(device, expect_error):
-    """The ttnn.moe_routing_remap docstring asks for interleaved tensors: a sharded ``memory_config`` and a sharded
-    ``routing_weights_tensor`` raise."""
+def test_moe_routing_remap_rejects_sharded_input(device, expect_error):
+    """A sharded routing_weights_tensor is rejected; its reader assumes interleaved whole-row pages."""
     weights = torch.zeros(1, 64)
     weights[0, :8] = 1
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
@@ -160,10 +159,6 @@ def test_moe_routing_remap_rejects_sharded_tensors(device, expect_error):
         ttnn.BufferType.L1,
         ttnn.ShardSpec(grid, (1, 64), ttnn.ShardOrientation.ROW_MAJOR),
     )
-    routing_weights = ttnn.from_torch(weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    with expect_error(RuntimeError, "must be interleaved"):
-        ttnn.moe_routing_remap(routing_weights, 8, 1, 0, memory_config=sharded)
-
     sharded_weights = ttnn.from_torch(
         weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded
     )

@@ -20,6 +20,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks import (
     DataTransferBlocks,
+    Geometry,
     WormholeArch,
 )
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units import Fpu
@@ -31,9 +32,11 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     WORMHOLE,
     DataCopyGolden,
+    Dest,
     EltwiseBinaryGolden,
     In,
     OpConfig,
+    PackEffects,
     Reg,
 )
 from helpers.golden_generator.heavyweight.operations import golden as golden_module
@@ -94,7 +97,7 @@ def _stochastic_rounding():
         torch.rand(N),
         DataFormat.Float16_b,
         DataFormat.Float16_b,
-        stoch_rnd=StochasticRounding.All,
+        pack=PackEffects(stoch_rnd=StochasticRounding.All),
     )
 
 
@@ -189,11 +192,11 @@ def test_both_src_registers_dispatch(arch):
         in_formats=[DataFormat.Float16_b, DataFormat.Float16_b],
         out_format=DataFormat.Float16_b,
         dest_format=DataFormat.Float16_b,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
     )
     for from_l1, from_dest, register, index in (
         (golden.l1_to_srcA, golden.dest_to_srcA, Reg.SRC_A, 0),
         (golden.l1_to_srcB, golden.dest_to_srcB, Reg.SRC_B, 1),
     ):
         assert from_l1(cfg, source=In(0), into=register, index=index)
-        assert from_dest(cfg, source=Reg.DEST, into=register)
+        assert from_dest(cfg, source=Dest(), into=register)
