@@ -20,11 +20,33 @@ import pytest
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
+from jobs_test_helpers import job_config as _config, provider as _provider, run_job as _run, sft_block as _sft
 from llama_safetensors_helpers import assert_same_tensors, hf_llama, read_safetensors_dir
 from lora_test_helpers import assert_same_adapter_dir
-from test_jobs import _config, _provider, _run, _sft, _write_minimal_dcp_state
 from ttml.jobs import JobCallback, TrainingJob, export_training_checkpoint, read_config
 from ttml.jobs.export import main
+
+
+def _write_minimal_dcp_state(state_dir, user_header: dict) -> None:
+    """Write a real minimal DCP index.json + header.json on disk (host-only, no mocks)."""
+    from ttml.distributed_checkpointing import _index
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _index.write_index(
+        str(state_dir),
+        dcp.Index(checkpoint_id=state_dir.name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
+    )
+    _index.write_header(
+        str(state_dir),
+        {
+            "format": _index.FORMAT,
+            "version": _index.VERSION,
+            "checkpoint_id": state_dir.name,
+            "user": user_header,
+            "train_state": {},
+        },
+    )
+
 
 pytest.importorskip("safetensors.numpy")
 torch = pytest.importorskip("torch")
