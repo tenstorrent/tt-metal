@@ -33,7 +33,7 @@ _MIN_LAYER_ACK_GAP_S = 0.5e-3
 _RANK_SETUP = re.compile(
     r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=(?P<stage>\d+)/(?P<stages>\d+) host_rank=\d+ )?"
     r"mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
-    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\) loop_passes=\([\d, ]*\) )?"
+    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\)(?P<returns>(?:\+\[\d+, \d+\))*) loop_passes=\([\d, ]*\) )?"
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"
@@ -375,7 +375,8 @@ class Stage(NamedTuple):
 
 def _stage_ranges(root):
     """Each pipeline stage (Stage: its ack-id runs and label), in stage order, once per stage; [] unless every runner
-    rank logged its layers, and a looped rank its ack ids (acks=, which runners before it did not log).
+    rank logged its layers, and a looped rank its ack ids (acks=, which runners before it did not log). A stage that a
+    chunk visits twice (passes=[a, b)+[c, d)) gives one entry per visit, in the chunk's order.
 
     A stage run by several ranks (a [RING,RING] seam stage: two hosts, one rank each) is one stage: its ranks log the
     same layers, and timing it once per rank would count its work twice. The rank line's stage= groups them; without
@@ -395,7 +396,10 @@ def _stage_ranges(root):
                 passes = [p.strip() for p in loop[1].split(",") if p.strip()]
                 if passes:
                     label += f" loop {'+'.join(passes)}"
-            ranks[int(m[1])] = (stage, Stage(runs, label))
+            visits = (Stage(runs, label),)
+            if ")+[" in line.split("loop_passes=")[0]:
+                visits = tuple(Stage((run,), f"{label} pass {i}") for i, run in enumerate(runs, 1))
+            ranks[int(m[1])] = (stage, visits)
             num_ranks = int(m[2])
     if sorted(ranks) != list(range(num_ranks)):
         return []
@@ -409,10 +413,11 @@ def _stage_ranges(root):
                 return []  # (a stage's ranks disagree on its layers)
         if len(declared) != 1 or sorted(seen) != list(range(declared.pop())):
             return []  # (the ranks disagree on the stage count, or a declared stage has no rank)
-        return [seen[k] for k in sorted(seen)]
+        visits = [visit for k in sorted(seen) for visit in seen[k]]
+        return sorted(visits, key=lambda visit: visit.runs[0]) if len(visits) > len(seen) else visits
     out = []
     for r in range(num_ranks):
-        _stage, owned = ranks[r]
+        _stage, (owned, *_) = ranks[r]
         if not out or out[-1] != owned:
             out.append(owned)
     return out
@@ -512,7 +517,8 @@ def _setup_from_logs(root):
     for _, r in sorted(ranks.items()):
         lo, hi = (int(r["plo"]), int(r["phi"])) if r["plo"] is not None else (int(r["lo"]), int(r["hi"]))
         key = int(r["stage"]) if r["stage"] is not None else (lo, hi)
-        per_stage.setdefault(key, hi - lo)
+        extra = sum(int(b) - int(a) for a, b in _ACK_RUN.findall(r["returns"] or ""))
+        per_stage.setdefault(key, hi - lo + extra)
     counts = list(per_stage.values())
     num_stages = int(g["stages"]) if g.get("stages") is not None else len(per_stage)
     on_ranks = f" on {g['ranks']} ranks" if str(num_stages) != g["ranks"] else ""  # (seam stages: more ranks)

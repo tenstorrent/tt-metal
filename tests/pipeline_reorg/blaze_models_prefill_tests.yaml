@@ -1034,6 +1034,7 @@
 # Media coverage adds ~4 min at warm JIT (four stages ~130 s, scaled_fp8 ~85 s, rotations and mesh opens ~15 s).
 # The MTP section after them is GLM-5.3's (glm_components_suite) on GLM-5.4's released weights and the MTP cache its
 # runner serves.
+# The two visit placements (test_glm54_visits_on_device) add 15 min.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement, loop handoff and MTP accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1042,7 +1043,7 @@
     # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
     # directory computes the reference and writes nothing.
     export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
-    timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 55m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4]" \
@@ -1060,6 +1061,8 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_media_stages[blackhole-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_visits_on_device[blackhole-pp2-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_visits_on_device[blackhole-pp4-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache_perf.py::test_read_padded_kv_cache_handoff_performance[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
@@ -1083,9 +1086,9 @@
   test_tags: [glm_5_4, mla, block, transformer, determinism, mtp, glm_mtp]
   test_group: module
   skus:
-    # The two sections' timeouts (40 + 25) plus 2 min of kill grace each and 3 min of slack.
+    # The two sections' timeouts (55 + 25) plus 2 min of kill grace each and 3 min of slack.
     bh_sc1:
-      timeout: 72
+      timeout: 87
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
@@ -1587,6 +1590,7 @@
 # per-stage chunk times and each boundary's D2D transfer (PREFILL_D2D_TIMING) next to tok/s and TTFT. The timing stays
 # on, so every reported period, tok/s and TTFT includes its cost: each rank dispatches a chunk's forward only once the
 # host sees the D2D lease fence pass, one trace replay's dispatch latency per chunk (prefill_runner._D2DStageClock).
+# [2/2] runs the same request on 4x4 stages that visit the loop twice (tt/glm54/visits.md), as does the SC1 job below.
 - name: "(GLM-5.4-744B) disaggregated prefill perf 1M@5k, SC4"
   cmd: |
     set -euo pipefail
@@ -1595,7 +1599,13 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 70 * 60 ))  # the timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
+    echo "===== [1/2] (GLM-5.4-744B) perf 1M@5k, 4x[8,4] ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 || exit $?
+    echo "===== [2/2] (GLM-5.4-744B) perf 1M@2.5k, 8x[4,4] [RING,RING], loop stages visited twice ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc4_rr || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
   test_type: prefill_runner_perf
   test_tags: [glm_5_4, runner, mtp]
   test_group: disagg_prefill
@@ -1607,9 +1617,9 @@
       # covers the slowest failing run, a stall right after the longest bring-up, through its last diagnostic: the
       # launcher's 25 min readiness wait (3.6x the expected ~415 s), <=1 min of request, 10.5 min for the stall
       # watchdog to see the silence (600 s plus its 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
-      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. 62 min
-      # leaves 8 min (15%) over it.
-      timeout: 62
+      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. When
+      # [2/2] is the one that stalls, [1/2] took about 8 min before it. 70 min leaves 8 min over both.
+      timeout: 70
       tier: 1
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
@@ -1619,7 +1629,7 @@
 
 # Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
 # above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary). The launcher overrides the SC4
-# slot count for SC1. Both legs check finite output and gate throughput and TTFT at @1020k.
+# slot count for SC1. Every launch checks finite output. The 8x4 ones gate throughput and TTFT at @1020k.
 - name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
   cmd: |
     set -euo pipefail
@@ -1628,7 +1638,13 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 70 * 60 ))  # the timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
+    echo "===== [1/2] (GLM-5.4-744B) perf 1M@5k, 1x[8,4] ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1 || exit $?
+    echo "===== [2/2] (GLM-5.4-744B) 1M@2.5k, 2x[4,4], each visited twice, no perf target ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1_4x4 || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
   test_type: prefill_runner_perf
   test_tags: [glm_5_4, runner, mtp, glm54_sc1]
   test_group: disagg_prefill
@@ -1638,8 +1654,9 @@
       # launch, the 204-chunk request 77 s, the step over ~25 s after that. The bound is the SC4 leg's, for the
       # slowest failing run: the launcher's 25 min readiness wait, <=2 min of request, 10.5 min for the stall
       # watchdog, 10.25 min of stacks and tt-triage, then the exit trap's Inspector collection (<=2 min) and summary
-      # and Gantt (<=5 min): ~55 min. 62 min leaves 7 min over it.
-      timeout: 62
+      # and Gantt (<=5 min): ~55 min. When [2/2] stalls, [1/2] took 8 min before it. 70 min leaves
+      # 7 min over both.
+      timeout: 70
       tier: 1
       release_ready: false
   owner_id: U04S2UV6L8N # Sofija Jovic

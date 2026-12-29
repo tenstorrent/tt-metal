@@ -30,7 +30,7 @@ case "${MODEL}" in
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_4x4 sc4_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -295,6 +295,38 @@ case "${MODEL}" in
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
+    case "${CONFIG}" in
+      sc1_4x4|sc4_rr)
+        # The loop on 4x4 stages (tt/glm54/visits.md): two on one Galaxy, or eight on four.
+        PP_4X4_HOSTS=1
+        [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
+        PP_RANKS=$((2 * PP_4X4_HOSTS))
+        VISITS=" export PREFILL_VISIT_PLAN=glm54_pp${PP_RANKS};"
+        if [ "${CONFIG}" = sc4_rr ]; then
+          sc4_rr_layout
+          RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
+        fi
+        READY_RANKS=${PP_RANKS}
+        LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
+        CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
+        for k in PREFILL_SP PREFILL_TP PREFILL_TP_SHARD_KV; do
+          VISITS+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
+        done
+        CACHE=GLM-5.4-BF16 CACHE_KEY=glm_5_4
+        # The legacy benchmark: GLM-5.3 weights with synthetic loop gates.
+        [ -n "${GLM54_HF_MODEL:-}" ] || CACHE=GLM-5.3 CACHE_KEY=glm_5_3
+        GLM_CACHE="/mnt/weka/model-cache/scratch/zai-org/${CACHE}-Cache/${CACHE}-Cache-prefill"
+        GLM_CACHE="${PREFILL_TTNN_CACHE:-${TT_GLM54_PREFILL_TTNN_CACHE:-${GLM_CACHE}}}"
+        PP_CACHE_DIR="${GLM_CACHE}/${CACHE_KEY}_bh_16dev/4x4"
+        PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
+        SC1_NUM_USERS=${PREFILL_NUM_USERS}
+        # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
+        # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
+        RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+        RUNNER_ENV+=" export TT_PREFILL_STAGE_HANG_DETECTION_ENABLED=${TT_PREFILL_STAGE_HANG_DETECTION_ENABLED:-1};"
+        PRODUCER_ENV+="${VISITS}"
+        ;;
+    esac
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -900,18 +932,20 @@ PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=1;"
 # A perf-only leg runs no validators: its one producer process lands on HOSTS' first host, runner rank 0's. It checks
 # no PCC but drains every rank's layer acks, which time its chunks, and fails unless all of them arrived.
 if [ "${PERF_ONLY}" = 1 ]; then
+  # Name that host alone: mpirun fills its own host first, and an RR launch can start on another one.
+  HOSTS=${HOSTS%%,*}
   PRODUCER_PLACEMENT=(-np 1 --map-by slot)
   PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=0; export PREFILL_PRODUCER_DRAIN_ACKS=1;"
 fi
 # Producer rank r must share a host with runner rank r, which --map-by slot over HOSTS gives only
 # when each host's ranks are contiguous -- as tt-run binds a host's two 4x4 meshes.
-if [ "${PP_RR}" = 1 ]; then
+if [ "${PP_RR}" = 1 ] && [ "${PERF_ONLY}" != 1 ]; then
   # A seam stage's second rank sits on the next host, so a host's ranks are not contiguous: place each producer
   # rank with its runner rank from tt-run's rankfile.
   mkdir -p "${TT_METAL_HOME}/generated/ttrun"
   cp "${RANKFILE}" "${TT_METAL_HOME}/generated/ttrun/producer_rankfile"
   PRODUCER_PLACEMENT=(--map-by rankfile:file=generated/ttrun/producer_rankfile --wdir "${TT_METAL_HOME}")
-elif [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
+elif [ "${PP_RR}" != 1 ] && [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
   echo "tt-run discovery interleaved hosts across ranks: ${RANK_HOSTS//$'\n'/ }"; exit 1
 fi
 if [ "${DFLASH}" = 1 ]; then
@@ -1090,9 +1124,12 @@ fi
 PCC_GATE_RC=0
 if [ "${PERF_ONLY}" = 1 ]; then
   echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden, no KV table)" | tee -a "${GATE_LOG}"
-  # Instead, the last rank's output must be finite: its verdict line, from the rank logs by content.
-  python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
-    --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+  # Every host of the terminal stage checks its own local cache rows.
+  TERMINAL_HOSTS=${GATE_STAGE_HOSTS##*,}
+  for ((r=EXPECTED_RANKS-${TERMINAL_HOSTS:-1}; r<EXPECTED_RANKS; ++r)); do
+    python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+      --ranklogs "${RANKLOGS}" --output-check "${r}" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+  done
 else
 python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" "${KV_ERROR_BARS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
