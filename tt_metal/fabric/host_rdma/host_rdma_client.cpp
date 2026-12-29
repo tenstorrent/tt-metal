@@ -286,6 +286,7 @@ std::vector<sabi::Request> HostRdmaClient::encode_all(std::span<const WriteReque
     std::vector<sabi::Request> encoded;
     encoded.reserve(requests.size());
     for (const auto& request : requests) {
+        channel_entry(request);  // throws here, before anything is posted, if there is none
         encoded.push_back(encode(request));
     }
     return encoded;

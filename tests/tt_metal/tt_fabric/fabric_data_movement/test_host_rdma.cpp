@@ -843,6 +843,21 @@ TEST(HostRdmaClient, CountsEachRunOnce) {
     }
 }
 
+// A batch with a write to a chip that has no channel posts nothing, so no run is left without its last write's count.
+TEST(HostRdmaClient, MissingChannelPostsNothing) {
+    const FabricNodeId a{MeshId{0}, 1}, b{MeshId{0}, 2}, missing{MeshId{0}, 3};
+    auto memory = std::make_unique<HostMemoryServiceL1>(kHostMemoryLayout);
+    const auto& header = memory->layout().header;
+    HostRdmaClient client(std::move(memory), host_memory_service({{a, {0}}, {b, {1}}}));
+    std::vector<WriteRequest> writes;
+    for (const FabricNodeId dst : {a, b, missing}) {
+        writes.push_back({.src = {{1, 2}, 0x10000}, .dst = dst, .dst_at = {{1, 2}, 0x20000}, .size = 1024});
+    }
+    EXPECT_ANY_THROW(client.write_batch(writes));
+    EXPECT_EQ(header.posted[0], 0);
+    EXPECT_EQ(header.posted[1], 0);
+}
+
 // A client that attaches works out the full count from the channel's posted byte, however often that has wrapped, and
 // writes no other channel's byte.
 TEST(HostRdmaClient, PostedCountIsOneByte) {

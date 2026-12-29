@@ -46,8 +46,8 @@ struct WriteRequest {
     // Unset: the service's own domain.
     std::optional<DomainId> dst_domain;
     // Once every packet has landed, the write adds one to this flow's completion counter for the service's domain on
-    // the destination chip. Consecutive writes posted together to one chip, domain and flow add their count at once,
-    // when the last of them lands. The flow also keeps the write on one router.
+    // the destination chip. Consecutive writes of a batch to one chip, domain and flow add their count at once, when
+    // the last of them lands. The flow also keeps the write on one router.
     uint32_t flow = 0;
 };
 
@@ -128,8 +128,8 @@ public:
 
     // Posts requests in order until one finds its channel's queue full, without waiting; returns how many were
     // posted. A request's flow picks among the channels toward its destination, so a caller can keep one transfer on
-    // one router. Runs of writes to one counter (see WriteRequest::flow) are counted within what this call posts, so
-    // every posted write counts even when the call stops part way.
+    // one router. A run of writes to one counter (see WriteRequest::flow) may count in parts, where a queue wraps or
+    // fills, so every posted write counts even when the call stops part way.
     size_t try_write_batch(std::span<const WriteRequest> requests);
     // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow). Throws after 10 s in
     // which the service took nothing, and writes it had posted may then never count: a caller that must account for
