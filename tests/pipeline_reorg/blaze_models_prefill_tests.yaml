@@ -1647,6 +1647,35 @@
   budget_type: demo
   sp_config: sc1
 
+# GLM-5.4 prefill runner with images on one Galaxy, traced with MTP and D2H layer acks (glm54_mtp_kv_share_media.json):
+# three stub images in a 10k prompt, one across the chunk boundary. The launcher checks that the runner spliced every
+# image and staged each chunk's M-RoPE positions from the producer's offset and the stored grids. No KV golden, no perf.
+- name: "(GLM-5.4-744B) prefill runner with images and M-RoPE positions 10k@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export PREFILL_STALL_SECS=300
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1_media
+  test_type: glm54_prefill_runner_media
+  test_tags: [glm_5_4, runner, mtp, media]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      # The bound is the slowest failing run: the launcher's 25 min readiness wait, <=1 min of request, 5.5 min for the
+      # stall watchdog (PREFILL_STALL_SECS=300, 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min) and summary (<=5 min): ~49 min. 55 min leaves 6 min over it.
+      timeout: 55
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 # GLM-5.4 MTP accuracy on one Galaxy (8x4, torus XY), no perf: the MTP1 predictor over 8 multi-turn schedules, as
 # GLM-5.3's glm_mtp_accuracy (released weights; the schedules share one mesh open, weight load and predictor build).
 # GLM-5.3's packed section has no GLM-5.4 counterpart: GLM-5.4 runs no packed forward. The job fails unless its cases

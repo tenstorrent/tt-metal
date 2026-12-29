@@ -250,6 +250,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
                 self.model.rope_setup, self.config.chunk_size, self.model.indexed_rope
             )
         self._media_tables.stage(actual_start, positions)
+        grids = [(g.start, g.height, g.width) for g in positions.grids]
+        logger.info(f"[glm54] mrope [{actual_start}, {actual_end}) offset {positions.offset} grids {grids}")
 
     def prefill_chunk(
         self,
@@ -297,6 +299,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
                 raise ValueError("media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)")
             chunk = PrefillChunk(slot_id, actual_start, actual_end)
             media_refs, rows_of, media_grids = self.model.fetch_images([chunk], media_refs)
+            logger.info(f"[glm54] splicing {len(media_refs)} media ref(s)")
         if rope_offset is not None:
             if media_positions is not None:
                 raise ValueError("pass rope_offset or media_positions, not both")

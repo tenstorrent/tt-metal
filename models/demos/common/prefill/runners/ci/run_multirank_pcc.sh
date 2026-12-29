@@ -22,15 +22,16 @@ RUN_NAME="${MODEL}${VARIANT}"
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
-# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
-# galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank; sc1_media runs it on a 10k prompt with images.
+# Mistral-Large-4 runs only as two 4x4 stages on one galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy,
+# sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
   mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_media" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -146,6 +147,8 @@ EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
 EXPECTED_MEDIA_REFS=""
+# The M-RoPE positions the runner must stage, one "mrope [start, end) offset O grids [...]" line per chunk with any.
+EXPECTED_MROPE=""
 # A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
 KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
@@ -294,6 +297,23 @@ case "${MODEL}" in
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
+    fi
+    if [ "${CONFIG}" = sc1_media ]; then
+      # The media manifest with stub images, perf not gated: two 5,120-token chunks, the second image across their
+      # boundary. The stub grids are 16x24, 16x32 and 24x25 (stub_token_grid), so the second chunk is shifted by the
+      # first image's max(16, 24) - 16 * 24 = -360.
+      MANIFEST="${MANIFEST_DIR}/glm54_mtp_kv_share_media.json"
+      RUNNER_ENV+=" export PREFILL_MEDIA_STUB_EMBEDDINGS=1;"
+      SC1_REQUEST_LEN=10240
+      EXPECTED_MEDIA_REFS=4
+      EXPECTED_MROPE="mrope [0, 5120) offset 0 grids [(2048, 16, 24), (4864, 16, 32)]
+mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
+      WARMUP_CHUNKS=0
+      PROBE_CHUNKS=0
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-0}"
+      # PREFILL_MEDIA_MAX_REFS is read when the producer is imported, before it applies the manifest.
+      PRODUCER_ENV+=" export PREFILL_MEDIA_MAX_REFS=$(manifest_env PREFILL_MEDIA_MAX_REFS);"
+      PRODUCER_ENV+=" export PREFILL_PRODUCER_MEDIA=2048:384,4864:512,6144:600;"
     fi
     ;;
   kimi_k3)
@@ -1054,10 +1074,17 @@ fi
 
 MEDIA_GATE_RC=0
 if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
-  SPLICED_REFS=$( (grep -rhoE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
+  SPLICED_REFS=$( (grep -rhoaE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
   MEDIA_GATE=PASS
   [ "${SPLICED_REFS}" -eq "${EXPECTED_MEDIA_REFS}" ] || { MEDIA_GATE=FAIL; MEDIA_GATE_RC=1; }
   echo "MEDIA GATE ${MEDIA_GATE}: the runner spliced ${SPLICED_REFS} media refs, expected ${EXPECTED_MEDIA_REFS}" | tee -a "${GATE_LOG}"
+fi
+if [ -n "${EXPECTED_MROPE}" ] && [ "${PROD_RC}" -eq 0 ]; then
+  STAGED_MROPE=$( (grep -rhoaE 'mrope \[[0-9]+, [0-9]+\) offset .*' "${RANKLOGS}" || true) | sort)
+  MROPE_GATE=PASS
+  [ "${STAGED_MROPE}" = "$(sort <<< "${EXPECTED_MROPE}")" ] || { MROPE_GATE=FAIL; MEDIA_GATE_RC=1; }
+  printf 'MROPE GATE %s: the runner staged\n%s\nexpected\n%s\n' "${MROPE_GATE}" "${STAGED_MROPE:-nothing}" "${EXPECTED_MROPE}" |
+    tee -a "${GATE_LOG}"
 fi
 
 PERF_GATE_RC=0
