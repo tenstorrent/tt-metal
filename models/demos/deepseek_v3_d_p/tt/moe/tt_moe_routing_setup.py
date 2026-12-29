@@ -11,14 +11,14 @@ indices) and the dispatch module (TtDispatchModule) which physically moves token
 This is a TTNN wrapper around two device operations executed in sequence:
 
   1. masked_bincount — Builds a per-expert histogram counting how many tokens each expert
-     receives from the local chip. It consumes the gate's expert-index output directly (TILE,
-     interleaved) and untiles in-kernel; internally it assigns each of a fixed 8x8 core grid
+     receives from the local chip. It consumes the gate's expert-index output directly (TILE or
+     ROW_MAJOR, interleaved) and untiles TILE pages in-kernel; internally it assigns each of a fixed 8x8 core grid
      (64 cores) a contiguous range of token rows, where BRISC and NCRISC cooperatively count,
      followed by a binary-tree reduction across cores. The expert_dispatch_table acts as a
      mask: experts with mask[e] < 0 are not present on this device and are skipped.
 
      Input:  ttnn_top_k_experts_indices
-               Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16, TILE,
+               Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16, TILE or ROW_MAJOR,
                interleaved (the gate emits L1-interleaved). seq_len_per_chip must be a multiple
                of 64. The op reads only columns [0, num_experts_per_tok); the TILE width padding
                (up to 32) is ignored, so no explicit width padding is needed.
@@ -207,8 +207,8 @@ class TtMoERoutingSetup(LightweightModule):
         Args:
             ttnn_top_k_experts_indices: Top-k expert indices from the gate.
                 Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16
-                Passed to masked_bincount as-is: a UINT16, TILE, interleaved ttnn.Tensor (the gate's
-                direct output; no untilize/reshard). A torch.Tensor is also accepted and converted to
+                Passed to masked_bincount as-is: a UINT16, TILE or ROW_MAJOR, interleaved ttnn.Tensor (the
+                gate's direct output; no untilize/reshard). A torch.Tensor is also accepted and converted to
                 the same TILE, interleaved layout.
             num_routed_experts: Total number of routed experts across all chips (e.g. 64 or 256)
             num_experts_per_tok: Number of experts each token is routed to (e.g. 2 for top-2 routing)
@@ -250,12 +250,6 @@ class TtMoERoutingSetup(LightweightModule):
                 layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=mesh_mapper,
             )
-
-        # The device gate (DEVICE_FP32 / HASH_DEVICE) emits TILE indices, so this is a no-op
-        # on the perf-critical path. The host-fallback gates (HOST_ALL / HASH_HOST) emit ROW_MAJOR
-        # indices; the tilize only ever runs on the (non-perf) host path.
-        if ttnn_top_k_experts_indices.layout != ttnn.TILE_LAYOUT:
-            ttnn_top_k_experts_indices = ttnn.to_layout(ttnn_top_k_experts_indices, ttnn.TILE_LAYOUT)
 
         if len(ttnn_top_k_experts_indices.shape) == 3:
             ttnn_top_k_experts_indices = ttnn.squeeze(ttnn_top_k_experts_indices, 0)
