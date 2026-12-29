@@ -70,7 +70,7 @@ def test_record_build_replay(device, builder, command_lists, blocking):
     for _ in range(3):
         torch_input = torch.randn(SHAPE, dtype=torch.bfloat16)
         write_input(torch_input, device_input)
-        command_list.enqueue(blocking=blocking, check_dram_overlap=True)
+        command_list.enqueue(blocking=blocking, check_memory_hazards=True)
         assert_with_pcc(torch_op_chain(torch_input), ttnn.to_torch(out).float(), pcc=0.99)
 
 
@@ -91,7 +91,7 @@ def test_same_op_recorded_twice_with_different_inputs(device, builder, command_l
     torch_b = torch.randn(SHAPE, dtype=torch.bfloat16)
     write_input(torch_a, input_a)
     write_input(torch_b, input_b)
-    command_list.enqueue(check_dram_overlap=True)
+    command_list.enqueue(check_memory_hazards=True)
     assert_with_pcc(torch.relu(torch_a.float()), ttnn.to_torch(out_a).float(), pcc=0.99)
     assert_with_pcc(torch.relu(torch_b.float()), ttnn.to_torch(out_b).float(), pcc=0.99)
 
@@ -109,7 +109,7 @@ def test_dram_overlap_check_rejects_partial_overlap(device, builder, command_lis
     ttnn.deallocate(out)
     smaller = allocate_input(device, shape=(1, 1, 128, 256))
     with expect_error(RuntimeError, "overlaps a live allocation"):
-        command_list.enqueue(check_dram_overlap=True)
+        command_list.enqueue(check_memory_hazards=True)
 
 
 @skip_for_slow_dispatch()

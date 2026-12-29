@@ -116,6 +116,12 @@ DeviceAddr allocate_dfb(
             }
         }
     }
+    if (size > 0) {
+        for (const CoreRange& core_range : cores.ranges()) {
+            metadata.allocated_regions.push_back(
+                {.core_range = core_range, .begin = computed_addr, .end = computed_addr + size});
+        }
+    }
     return computed_addr;
 }
 
@@ -156,6 +162,11 @@ DeviceAddr allocate_scratchpad(
     for (auto* region : touched) {
         region->mark_address(addr, size);
     }
+    if (size > 0) {
+        for (const CoreRange& core_range : cores.ranges()) {
+            metadata.allocated_regions.push_back({.core_range = core_range, .begin = addr, .end = addr + size});
+        }
+    }
     return addr;
 }
 
@@ -163,6 +174,7 @@ void invalidate_ephemeral_allocation_metadata(EphemeralAllocationMetadata& metad
     for (auto& region : metadata.regions) {
         region.reset_available_addresses();
     }
+    metadata.allocated_regions.clear();
 }
 
 }  // namespace tt::tt_metal::detail

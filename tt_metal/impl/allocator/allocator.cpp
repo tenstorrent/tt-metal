@@ -18,6 +18,7 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/span.hpp>
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/bank_layout.hpp"
@@ -190,7 +191,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);
-        if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
+        if (tracking_enabled_ && (!unsafe_tracked_ids_by_manager_and_trace_.empty() ||
+                                  this->in_corruptible_allocation_scope())) [[unlikely]] {
             this->record_allocation_if_unsafe(buffer);
         }
         return buffer->impl().per_core_addresses_.at(cores[0]);
@@ -287,7 +289,13 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
-    if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
+    if (buffer_type == BufferType::L1_SMALL) {
+        l1_small_allocation_count_.fetch_add(1, std::memory_order_release);
+    } else if (buffer_type == BufferType::L1) {
+        owned_lockstep_l1_count_.fetch_add(1, std::memory_order_release);
+    }
+    if (tracking_enabled_ &&
+        (!unsafe_tracked_ids_by_manager_and_trace_.empty() || this->in_corruptible_allocation_scope())) [[unlikely]] {
         this->record_allocation_if_unsafe(buffer);
     }
     return address;
@@ -309,15 +317,23 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
             region(BufferType::L1).manager->deallocate_buffer(addr, AllocatorID{bank_id + 1});
         }
         allocated_buffers_.erase(buffer);
-        if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
+        if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty()))
+            [[unlikely]] {
             this->record_deallocation(buffer->unique_id());
         }
         return;
     }
 
     region(buffer_type).manager->deallocate_buffer(address);
-    allocated_buffers_.erase(buffer);
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
+    const size_t erased = allocated_buffers_.erase(buffer);
+    if (erased > 0) {
+        if (buffer_type == BufferType::L1_SMALL) {
+            l1_small_allocation_count_.fetch_sub(1, std::memory_order_release);
+        } else if (buffer_type == BufferType::L1) {
+            owned_lockstep_l1_count_.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
     }
 }
@@ -329,7 +345,9 @@ void AllocatorImpl::deallocate_buffers() {
             banked_region.manager->deallocate_all();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
+    l1_small_allocation_count_.store(0, std::memory_order_release);
+    owned_lockstep_l1_count_.store(0, std::memory_order_release);
+    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
         this->record_all_deallocations();
     }
 }
@@ -397,15 +415,126 @@ size_t AllocatorImpl::get_num_allocated_buffers() const {
     return allocated_buffers_.size();
 }
 
-std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_ranges(
+    BufferType buffer_type, bool exclude_corruptible) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return region(BufferType::DRAM).manager->get_allocated_ranges();
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> ranges;
+    switch (buffer_type) {
+        case BufferType::DRAM:
+        case BufferType::L1:
+        case BufferType::L1_SMALL: ranges = region(buffer_type).manager->get_allocated_ranges(); break;
+        default: TT_THROW("get_allocated_ranges only supports DRAM, L1, and L1_SMALL buffer types");
+    }
+    if (!exclude_corruptible || corruptible_buffer_ids_.empty()) {
+        return ranges;
+    }
+    std::unordered_set<DeviceAddr> corruptible_addrs;
+    for (const Buffer* buffer : allocated_buffers_) {
+        if (buffer->buffer_type() == buffer_type && !buffer->impl().per_core_allocation_ &&
+            corruptible_buffer_ids_.contains(buffer->unique_id())) {
+            corruptible_addrs.insert(buffer->address());
+        }
+    }
+    if (!corruptible_addrs.empty()) {
+        std::erase_if(ranges, [&](const auto& range) { return corruptible_addrs.contains(range.first); });
+    }
+    return ranges;
+}
+
+std::vector<ScopedL1Allocation> AllocatorImpl::get_lockstep_l1_allocations(
+    bool include_unowned, bool exclude_corruptible) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto ranges = region(BufferType::L1).manager->get_allocated_ranges();
+    std::unordered_map<DeviceAddr, std::optional<CoreRangeSet>> owned_lockstep_cores;
+    std::unordered_set<DeviceAddr> corruptible_addrs;
+    const bool filter_corruptible = exclude_corruptible && !corruptible_buffer_ids_.empty();
+    for (const Buffer* buffer : allocated_buffers_) {
+        if (buffer->buffer_type() != BufferType::L1 || buffer->impl().per_core_allocation_) {
+            continue;
+        }
+        if (filter_corruptible && corruptible_buffer_ids_.contains(buffer->unique_id())) {
+            corruptible_addrs.insert(buffer->address());
+            continue;
+        }
+        std::optional<CoreRangeSet> cores;
+        if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(*buffer)) {
+            const std::vector<CoreCoord> nodes = allocator::range_lockstep_allocation_nodes(
+                buffer->buffer_distribution_spec(), buffer->impl().shard_spec_);
+            cores = CoreRangeSet(ttsl::Span<const CoreCoord>(nodes));
+        }
+        owned_lockstep_cores.emplace(buffer->address(), std::move(cores));
+    }
+    std::vector<ScopedL1Allocation> result;
+    result.reserve(ranges.size());
+    for (const auto& [begin, end] : ranges) {
+        if (corruptible_addrs.contains(begin)) {
+            continue;
+        }
+        const auto it = owned_lockstep_cores.find(begin);
+        if (it == owned_lockstep_cores.end()) {
+            if (!include_unowned) {
+                continue;
+            }
+            result.push_back(ScopedL1Allocation{.begin = begin, .end = end, .cores = std::nullopt});
+            continue;
+        }
+        result.push_back(ScopedL1Allocation{.begin = begin, .end = end, .cores = it->second});
+    }
+    return result;
+}
+
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
+    return get_allocated_ranges(BufferType::DRAM);
+}
+
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_per_core_allocations(
+    uint32_t bank_id, bool exclude_corruptible) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (config_->allocator_mode != AllocatorMode::HYBRID) {
+        return {};
+    }
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    auto ranges = region(BufferType::L1).manager->get_allocated_ranges(AllocatorID{bank_id + 1});
+    if (!exclude_corruptible || corruptible_buffer_ids_.empty()) {
+        return ranges;
+    }
+    std::unordered_set<DeviceAddr> corruptible_addrs;
+    for (const Buffer* buffer : allocated_buffers_) {
+        if (buffer->buffer_type() != BufferType::L1 || !buffer->impl().per_core_allocation_ ||
+            !corruptible_buffer_ids_.contains(buffer->unique_id())) {
+            continue;
+        }
+        for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
+            const auto* bank_ids = region(BufferType::L1).layout.bank_ids(core);
+            if (bank_ids != nullptr && !bank_ids->empty() && bank_ids->front() == bank_id) {
+                corruptible_addrs.insert(addr);
+            }
+        }
+    }
+    if (!corruptible_addrs.empty()) {
+        std::erase_if(ranges, [&](const auto& range) { return corruptible_addrs.contains(range.first); });
+    }
+    return ranges;
 }
 
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
         return buffer->unique_id() == unique_id && buffer->address() == address;
+    });
+}
+
+bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, CoreCoord core, DeviceAddr address) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
+        if (buffer->unique_id() != unique_id) {
+            return false;
+        }
+        if (buffer->impl().per_core_allocation_) {
+            const auto it = buffer->impl().per_core_addresses_.find(core);
+            return it != buffer->impl().per_core_addresses_.end() && it->second == address;
+        }
+        return buffer->address() == address;
     });
 }
 
@@ -580,7 +709,9 @@ void AllocatorImpl::clear() {
             banked_region.manager->clear();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
+    l1_small_allocation_count_.store(0, std::memory_order_release);
+    owned_lockstep_l1_count_.store(0, std::memory_order_release);
+    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
         this->record_all_deallocations();
     }
 }
@@ -639,10 +770,12 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             banked_region.manager->deallocate_all();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
+    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
         this->record_all_deallocations();
     }
     allocated_buffers_.clear();
+    l1_small_allocation_count_.store(0, std::memory_order_release);
+    owned_lockstep_l1_count_.store(0, std::memory_order_release);
 
     // Apply state for each buffer type
     for (const auto& [buffer_type, type_state] : state.get_states_per_buffer_type()) {
@@ -650,6 +783,10 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             TT_THROW("Unsupported buffer type: {}", enchantum::to_string(buffer_type));
         }
         region(buffer_type).manager->override_state(type_state, BankManager::AllocatorDependencies::AllocatorID{0});
+        if (buffer_type == BufferType::L1_SMALL) {
+            l1_small_allocation_count_.store(
+                region(BufferType::L1_SMALL).manager->get_allocated_ranges().size(), std::memory_order_release);
+        }
     }
 }
 

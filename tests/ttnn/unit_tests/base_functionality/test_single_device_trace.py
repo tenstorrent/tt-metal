@@ -108,6 +108,17 @@ def test_single_device_multi_trace(device, shape, blocking):
     output_tensor_1 = run_op_chain_1(input_0_dev, input_1_dev, weight_dev)
     ttnn.end_trace_capture(device, tid_1, cq_id=0)
 
+    if trace_allocation_tracker.TRACE_ALLOC_TRACKING:
+        output_tensor_1_id = output_tensor_1.buffer_unique_id()
+        assert output_tensor_1_id in ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, tid)
+        assert output_tensor_1_id not in ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, tid_1)
+
+    # Trace 0 may overwrite this buffer; trace 1 regenerates it on the same CQ before readback.
+    trace_allocation_tracker.acknowledge_corruptible(output_tensor_1)
+
+    if trace_allocation_tracker.TRACE_ALLOC_TRACKING:
+        assert not ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, tid)
+
     # Execute and verify trace against pytorch
     torch_silu = torch.nn.SiLU()
     for i in range(50):

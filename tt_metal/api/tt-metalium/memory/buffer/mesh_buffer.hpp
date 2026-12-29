@@ -108,6 +108,10 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
     const tt::tt_metal::distributed::MeshCoordinate& coord);
 }  // namespace tt::tt_metal::experimental::per_core_allocation
 
+namespace tt::tt_metal::detail {
+struct MeshBufferAccess;
+}  // namespace tt::tt_metal::detail
+
 namespace tt::tt_metal::distributed {
 
 // MeshBuffer allocates a buffer across a mesh of devices according to the specified configuration: either full
@@ -317,6 +321,8 @@ private:
         const tt::tt_metal::distributed::DeviceLocalBufferConfig&,
         tt::tt_metal::distributed::MeshDevice*,
         const tt::tt_metal::distributed::MeshCoordinate&);
+
+    friend struct tt::tt_metal::detail::MeshBufferAccess;
 #pragma GCC diagnostic pop
 };
 

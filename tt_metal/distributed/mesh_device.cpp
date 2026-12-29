@@ -1934,13 +1934,13 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
         *trace_id,
         this->mesh_id_,
         *(active_sub_device_manager->id()));
-    // Re-send any Tensor prefetcher requests captured during this trace's capture, before
-    // dispatching the trace so the host worker can begin filling the pipes as the consuming
-    // program is dispatched. No-op (and no manager created) when the prefetcher is unused.
+    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
+}
+
+void MeshDeviceImpl::replay_tensor_prefetcher_trace(const MeshTraceId& trace_id) {
     if (tensor_prefetcher_) {
         tensor_prefetcher_->replay_trace(trace_id);
     }
-    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
 }
 
 uint32_t MeshDeviceImpl::get_trace_buffers_size() const { return trace_buffers_size_; }
@@ -2251,6 +2251,11 @@ const std::unique_ptr<Allocator>& MeshDeviceImpl::allocator() const { return thi
 const std::unique_ptr<AllocatorImpl>& MeshDeviceImpl::allocator_impl(SubDeviceId sub_device_id) const {
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->get_active_sub_device_manager()->allocator(sub_device_id);
+}
+
+const AllocatorImpl* MeshDeviceImpl::find_allocator_impl(SubDeviceId sub_device_id) const {
+    validate_sub_device_manager_tracker();
+    return sub_device_manager_tracker_->get_active_sub_device_manager()->sub_device_allocator(sub_device_id).get();
 }
 
 const std::unique_ptr<Allocator>& MeshDeviceImpl::allocator(SubDeviceId sub_device_id) const {

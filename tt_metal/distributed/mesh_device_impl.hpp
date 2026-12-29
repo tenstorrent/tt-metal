@@ -382,6 +382,7 @@ public:
     const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const override;
     const std::unique_ptr<AllocatorImpl>& allocator_impl() const override;
     const std::unique_ptr<AllocatorImpl>& allocator_impl(SubDeviceId sub_device_id) const override;
+    const AllocatorImpl* find_allocator_impl(SubDeviceId sub_device_id) const;
     CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const override;
     uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const override;
     uint32_t dram_channel_from_virtual_core(const CoreCoord& virtual_core) const override;
@@ -440,6 +441,8 @@ public:
     // WaitForCqOnTensorPrefetcher(cq) if a Tensor prefetcher is running on this mesh, deciding
     // under the API lock. Returns false, having done nothing, if none is. Does not create the manager.
     bool wait_for_cq_on_tensor_prefetcher_if_active(MeshCommandQueue& cq) const;
+    // Re-send any Tensor prefetcher requests captured under `trace_id`. No-op if the prefetcher is unused.
+    void replay_tensor_prefetcher_trace(const MeshTraceId& trace_id);
     // Created on first use. One per mesh: the region is provisioned against this device's
     // PCIe endpoint, so two meshes cannot share one. A handle, so a holder that may outlive
     // this mesh (RingAlias) keeps the object valid; see host_region_. After close() it

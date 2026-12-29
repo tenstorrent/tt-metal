@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +58,14 @@ public:
 
     uint32_t data_address() const { return data_address_; }
     uint32_t config_address() const { return config_address_; }
+    uint64_t data_allocation_id() const { return data_allocation_id_; }
+    uint64_t config_allocation_id() const { return config_allocation_id_; }
+    DeviceAddr data_allocation_size() const { return data_allocation_size_; }
+    DeviceAddr config_allocation_size() const { return config_allocation_size_; }
+    std::optional<size_t> data_buffer_id() const;
+    std::optional<size_t> config_buffer_id() const;
+    DeviceAddr data_buffer_address() const;
+    DeviceAddr config_buffer_address() const;
 
     // The queue the spaces were created on. Allocator-source config writes and the DRAM-sender fence
     // go through it.
@@ -79,6 +88,8 @@ private:
     // PersistentArena source.
     uint64_t data_allocation_id_ = 0;
     uint64_t config_allocation_id_ = 0;
+    DeviceAddr data_allocation_size_ = 0;
+    DeviceAddr config_allocation_size_ = 0;
     // Allocator source.
     std::shared_ptr<distributed::MeshBuffer> data_buffer_;
     std::shared_ptr<distributed::MeshBuffer> config_buffer_;
@@ -122,6 +133,14 @@ public:
     uint32_t buffer_address() const { return l1().data_address(); }
     uint32_t config_address() const { return l1().config_address(); }
     PrefetcherPipeL1Source l1_source() const { return config_.l1_source; }
+    uint64_t data_allocation_id() const { return l1().data_allocation_id(); }
+    uint64_t config_allocation_id() const { return l1().config_allocation_id(); }
+    DeviceAddr data_allocation_size() const { return l1().data_allocation_size(); }
+    DeviceAddr config_allocation_size() const { return l1().config_allocation_size(); }
+    std::optional<size_t> data_buffer_id() const { return l1().data_buffer_id(); }
+    std::optional<size_t> config_buffer_id() const { return l1().config_buffer_id(); }
+    DeviceAddr data_buffer_address() const { return l1().data_buffer_address(); }
+    DeviceAddr config_buffer_address() const { return l1().config_buffer_address(); }
     uint32_t ring_size() const { return config_.ring_size; }
     uint32_t config_page_size() const { return layout_.page_size; }
     uint32_t max_receivers_per_pipe() const { return config_.max_receivers_per_pipe; }
@@ -257,6 +276,7 @@ public:
     SenderCoreType sender_core_type() const;
     uint32_t initial_entry_size() const { return initial_entry_size_; }
     PrefetcherPipeIdentity identity() const { return identity_; }
+    std::weak_ptr<const PrefetcherPipeIdentity> liveness_token() const { return liveness_; }
     uint64_t tensor_prefetcher_factory_id() const { return tensor_prefetcher_factory_id_; }
     // How many pipes the CreatePrefetcherPipesForTensorPrefetcher call that made this one returned.
     uint32_t tensor_prefetcher_factory_num_pipes() const { return tensor_prefetcher_factory_num_pipes_; }
@@ -279,6 +299,9 @@ private:
 
     PrefetcherPipeSpaceImpl* space_ = nullptr;
     PrefetcherPipeIdentity identity_{0};
+    // Dropped when the pipe is destroyed or detached from its space so replay checks can detect a dead pipe
+    // without owning it.
+    std::shared_ptr<const PrefetcherPipeIdentity> liveness_;
     CoreCoord sender_core_;
     CoreRangeSet sender_cores_;
     CoreRangeSet receiver_cores_;
@@ -293,6 +316,31 @@ private:
     uint32_t tensor_prefetcher_factory_num_pipes_ = 0;
     std::shared_ptr<DriscL1Allocation> drisc_config_page_;
 };
+
+// Non-owning liveness record for a PrefetcherPipe whose state a command list reads on replay.
+struct PrefetcherPipeLivenessRecord {
+    PrefetcherPipeIdentity identity{0};
+    std::weak_ptr<const PrefetcherPipeIdentity> pipe_liveness;
+    PrefetcherPipeL1Source l1_source = PrefetcherPipeL1Source::PersistentArena;
+    // PersistentArena source.
+    uint64_t data_allocation_id = 0;
+    DeviceAddr data_address = 0;
+    DeviceAddr data_size = 0;
+    uint64_t config_allocation_id = 0;
+    DeviceAddr config_address = 0;
+    DeviceAddr config_size = 0;
+    // Allocator source.
+    std::optional<size_t> data_buffer_id;
+    DeviceAddr data_buffer_address = 0;
+    std::optional<size_t> config_buffer_id;
+    DeviceAddr config_buffer_address = 0;
+    // DRAM-sender pipes only: non-owning reference to the DRISC L1 sender-state range.
+    bool has_drisc_allocation = false;
+    DeviceAddr drisc_address = 0;
+    std::weak_ptr<const DriscL1Allocation> drisc_allocation;
+};
+
+PrefetcherPipeLivenessRecord make_prefetcher_pipe_liveness_record(const PrefetcherPipeImpl& pipe);
 
 }  // namespace experimental
 }  // namespace tt::tt_metal

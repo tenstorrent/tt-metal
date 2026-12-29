@@ -441,6 +441,15 @@ void BindSRAMArenaArgs(
             }
         }
     }
+    for (const auto& [name, argument] : args) {
+        const auto& impl = argument.get().impl();
+        program.set_bound_sram_arena(
+            name.get(),
+            detail::BoundSRAMArenaBinding{
+                .address = impl.address(),
+                .size_per_bank = impl.backing.get_reference_buffer()->aligned_size_per_bank(),
+                .buffer_id = impl.backing.unique_id()});
+    }
 }
 
 // Validates a GlobalSemaphoreArgument list against the Program's GlobalSemaphoreParameters.
@@ -1573,7 +1582,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
     // Install arena addresses after DFB, tensor, and pipe checks succeed.
     BindSRAMArenaArgs(program_impl, params.advanced_options.sram_arena_args);
     for (const auto& [param_name, tensor] : tensor_by_param) {
-        program_impl.set_bound_tensor_footprint(param_name, tt_metal::detail::make_bound_tensor_footprint(*tensor));
+        program_impl.set_bound_tensor_binding(param_name, tt_metal::detail::make_bound_tensor_binding(*tensor));
     }
     program_impl.mark_program_run_args_initialized();
     // Every arg was just set for the whole program: per-device values are dropped (see
@@ -1654,7 +1663,7 @@ void Program::update_tensor_args(
     // Process DFB runtime parameters to update borrowed-memory DFB backing L1 Buffer*s.
     AttachBorrowedDFBBuffers(program_impl, tensor_by_param);
     for (const auto& [param_name, tensor] : tensor_by_param) {
-        program_impl.set_bound_tensor_footprint(param_name, tt_metal::detail::make_bound_tensor_footprint(*tensor));
+        program_impl.set_bound_tensor_binding(param_name, tt_metal::detail::make_bound_tensor_binding(*tensor));
     }
 }
 
@@ -2077,7 +2086,7 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
         // Re-attach borrowed-memory DFBs for the supplied tensors (skip omitted ones).
         AttachBorrowedDFBBuffers(program_impl, tensor_by_param, /*require_all=*/false);
         for (const auto& [param_name, tensor] : tensor_by_param) {
-            program_impl.set_bound_tensor_footprint(param_name, tt_metal::detail::make_bound_tensor_footprint(*tensor));
+            program_impl.set_bound_tensor_binding(param_name, tt_metal::detail::make_bound_tensor_binding(*tensor));
         }
     }
 

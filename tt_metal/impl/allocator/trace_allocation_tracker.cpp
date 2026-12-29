@@ -95,6 +95,7 @@ void AllocatorImpl::clear_trace_allocation_state() {
         erase_pending_traceback_ids(unsafe_allocation_contexts_);
     }
     unsafe_allocation_contexts_.clear();
+    corruptible_buffer_ids_.clear();
     unsafe_tracked_ids_by_manager_and_trace_.clear();
     active_traces_by_manager_.clear();
     allocations_unsafe_ = false;
@@ -181,14 +182,21 @@ void AllocatorImpl::retire_buffer_if_unreferenced(size_t buffer_unique_id) {
 }
 
 void AllocatorImpl::record_allocation_if_unsafe(Buffer* buffer) {
-    if (buffer->buffer_type() == BufferType::TRACE || unsafe_tracked_ids_by_manager_and_trace_.empty() ||
-        allocation_context_contains("trace_storage")) {
+    if (buffer->buffer_type() == BufferType::TRACE || allocation_context_contains("trace_storage")) {
+        return;
+    }
+
+    if (this->in_corruptible_allocation_scope()) {
+        corruptible_buffer_ids_.insert(buffer->unique_id());
+        return;
+    }
+
+    if (unsafe_tracked_ids_by_manager_and_trace_.empty()) {
         return;
     }
 
     const auto& allocation_context = current_allocation_context();
-    if (this->in_corruptible_allocation_scope() ||
-        (skip_program_cache_ && allocation_context.starts_with(kProgramCacheAllocationContextPrefix))) {
+    if (skip_program_cache_ && allocation_context.starts_with(kProgramCacheAllocationContextPrefix)) {
         return;
     }
 
@@ -209,6 +217,7 @@ void AllocatorImpl::record_deallocation(size_t buffer_unique_id) {
             trace_buffers.second.erase(buffer_unique_id);
         }
     }
+    corruptible_buffer_ids_.erase(buffer_unique_id);
     const bool was_tracked = unsafe_allocation_contexts_.erase(buffer_unique_id) > 0;
     if (was_tracked && traceback_capture_enabled_) {
         erase_pending_traceback_id(buffer_unique_id);
@@ -221,6 +230,7 @@ void AllocatorImpl::record_all_deallocations() {
             trace_buffers.second.clear();
         }
     }
+    corruptible_buffer_ids_.clear();
     if (traceback_capture_enabled_) {
         erase_pending_traceback_ids(unsafe_allocation_contexts_);
     }
@@ -251,6 +261,12 @@ std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ids(
 void AllocatorImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     this->record_deallocation(buffer_unique_id);
+    const bool is_live = std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buf) {
+        return buf->unique_id() == buffer_unique_id;
+    });
+    if (is_live) {
+        corruptible_buffer_ids_.insert(buffer_unique_id);
+    }
 }
 
 std::vector<size_t> drain_pending_traceback_ids() {
