@@ -6,7 +6,7 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 

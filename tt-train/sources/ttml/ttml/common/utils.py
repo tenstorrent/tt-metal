@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 import os
 import random
@@ -256,6 +257,17 @@ def get_tt_metal_runtime_root() -> str:
     )
 
 
+def tt_metal_version() -> str:
+    """Return the installed ``ttnn`` package version (``X.Y.Z.devN`` on clean builds, with ``+g<hash>`` on dirty
+    trees), or ``"unknown"`` when package metadata is unavailable."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("ttnn")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def round_up_to_tile(value: int, tile: int = 32) -> int:
     """Round up value to nearest multiple of tile size.
 
@@ -338,6 +350,69 @@ def validate_int_arg(value, name: str) -> int:
         return operator.index(value)
     except TypeError:
         raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
+
+
+def validate_positive_int(value: Any, *, what: str) -> int:
+    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
+    num = validate_int_arg(value, what)
+    if num <= 0:
+        raise ValueError(f"{what} must be positive, got {num}")
+    return num
+
+
+def is_positive_finite(value: object) -> bool:
+    """Return True iff *value* is a finite positive real scalar (excluding ``bool`` / ``np.bool_``)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
+        return False
+    try:
+        fval = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(fval) and fval > 0
+
+
+def validate_finite_float(value: Any, *, name: str) -> float:
+    """Validate that *value* is a finite real scalar (rejecting ``bool`` / ``np.bool_``) and return Python ``float``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
+        raise TypeError(f"{name} must be a finite real number, got {type(value).__name__}")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be finite, got {value!r}") from None
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def validate_lora_dropout_and_rslora(lora_dropout: Any, use_rslora: Any, *, prefix: str = "") -> float:
+    """Validate LoRA ``lora_dropout`` (finite float in ``[0, 1)``) and ``use_rslora`` (``bool``)."""
+    if not isinstance(use_rslora, bool):
+        raise TypeError(f"{prefix}use_rslora must be bool, got {type(use_rslora).__name__}")
+    dropout = validate_finite_float(lora_dropout, name=f"{prefix}lora_dropout")
+    if not 0.0 <= dropout < 1.0:
+        raise ValueError(f"{prefix}lora_dropout must be in [0, 1), got {dropout!r}")
+    return dropout
+
+
+def validate_non_empty_str(value: Any, *, name: str) -> str:
+    """Validate that *value* is a non-empty, non-whitespace ``str``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def resolve_str_path(value: Any, name: str = "path") -> str:
+    """Return ``os.fspath(value)`` as a ``str``, rejecting ``bytes`` and ``os.PathLike[bytes]``."""
+    resolved = os.fspath(value)
+    if not isinstance(resolved, str):
+        raise TypeError(f"{name} must be str or os.PathLike[str], got {type(resolved).__name__}")
+    return resolved
 
 
 def validate_rope_shape(

@@ -84,3 +84,24 @@ def test_validate_names_and_classify_canonical_shape(expect_error):
     assert common_utils.classify_canonical_shape((1, 6, 4), (1, 1, 8, 4), allow_row_padding=True) == "pad_rows"
     assert common_utils.classify_canonical_shape((8, 4), (1, 1, 8, 4), allow_row_padding=True) == "exact"
     assert common_utils.classify_canonical_shape((2, 6, 4), (1, 1, 8, 4), allow_row_padding=True) == "mismatch"
+
+
+def test_validate_finite_float_and_non_empty_str(expect_error):
+    assert common_utils.validate_finite_float(2, name="x") == 2.0
+    assert type(common_utils.validate_finite_float(np.float32(1.5), name="x")) is float
+    assert common_utils.validate_finite_float(np.int64(-3), name="x") == -3.0
+    assert common_utils.validate_finite_float(ml_dtypes.bfloat16(0.5), name="x") == 0.5
+    for bad_type in (True, False, np.bool_(True), "1.0", None):
+        with expect_error(TypeError, "must be a finite real number"):
+            common_utils.validate_finite_float(bad_type, name="x")
+    for bad_val in (float("nan"), float("inf"), float("-inf"), 10**400):
+        with expect_error(ValueError, "must be finite"):
+            common_utils.validate_finite_float(bad_val, name="x")
+
+    assert common_utils.validate_non_empty_str("ok", name="s") == "ok"
+    for bad_type in (123, None, ["a"]):
+        with expect_error(TypeError, "must be a str"):
+            common_utils.validate_non_empty_str(bad_type, name="s")
+    for bad_val in ("", "   "):
+        with expect_error(ValueError, "must be a non-empty string"):
+            common_utils.validate_non_empty_str(bad_val, name="s")
