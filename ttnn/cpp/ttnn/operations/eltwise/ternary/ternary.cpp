@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <utility>
 #include <variant>
@@ -184,18 +185,20 @@ WhereScalar to_where_scalar(std::int32_t scalar, DataType value_dtype) {
     return static_cast<float>(scalar);
 }
 
-// Only an integer above INT32_MAX binds as uint32, so against INT32 it is out of range.
 WhereScalar to_where_scalar(std::uint32_t scalar, DataType value_dtype) {
     if (value_dtype == DataType::UINT32) {
         return scalar;
     }
-    TT_FATAL(
-        value_dtype != DataType::INT32,
-        "ttnn.where with a {} tensor cannot represent the scalar {}: only an integer within the range of {} is "
-        "accepted.",
-        value_dtype,
-        scalar,
-        value_dtype);
+    if (value_dtype == DataType::INT32) {
+        TT_FATAL(
+            scalar <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()),
+            "ttnn.where with a {} tensor cannot represent the scalar {}: only an integer within the range of {} is "
+            "accepted.",
+            value_dtype,
+            scalar,
+            value_dtype);
+        return static_cast<std::int32_t>(scalar);
+    }
     return static_cast<float>(scalar);
 }
 
@@ -476,12 +479,14 @@ Tensor where(
     const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
     if (!true_is_tensor && !false_is_tensor) {
         // where_tss selects both scalars as one type and returns the predicate's dtype, so the integers are kept
-        // only when both fit that dtype and the output, if given, has it. An integer scalar an integer predicate's
-        // dtype cannot hold is rejected rather than turning the result into float32. A float scalar, or an output
-        // of another dtype, is selected in float, as a float scalar always was.
+        // only when both fit that dtype and the output, if given, has it. When both scalars are integers, one an
+        // integer predicate's dtype cannot hold is rejected rather than turning the result into float32. A float
+        // scalar, or an output of another dtype, makes both be selected in float, as a float scalar always did.
         const auto int_true = integer_scalar_for(value_true, predicate.dtype());
         const auto int_false = integer_scalar_for(value_false, predicate.dtype());
-        if (predicate.dtype() == DataType::INT32 || predicate.dtype() == DataType::UINT32) {
+        const bool has_float_scalar =
+            std::holds_alternative<float>(value_true) || std::holds_alternative<float>(value_false);
+        if (!has_float_scalar && (predicate.dtype() == DataType::INT32 || predicate.dtype() == DataType::UINT32)) {
             const auto check_fits = [&](const TensorScalarVariant& value, const std::optional<WhereScalar>& as_int) {
                 const auto* int_scalar = std::get_if<std::int32_t>(&value);
                 const auto* uint_scalar = std::get_if<std::uint32_t>(&value);

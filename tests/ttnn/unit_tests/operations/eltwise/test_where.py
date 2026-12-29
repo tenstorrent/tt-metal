@@ -674,8 +674,18 @@ def test_where_TSS_rejects_int_scalar_out_of_mask_range(
         ttnn.where(ttnn_condition, scalar_true, scalar_false)
 
 
-# An int and a float scalar are both selected in float, whichever comes first.
-@pytest.mark.parametrize("mask_dtype, scalar_true, scalar_false", [(ttnn.int32, 5, 7.5), (ttnn.int32, 2.5, 7)])
+# An int and a float scalar are both selected in float, whichever comes first, even an int the mask's dtype
+# cannot hold.
+@pytest.mark.parametrize(
+    "mask_dtype, scalar_true, scalar_false",
+    [
+        (ttnn.int32, 5, 7.5),
+        (ttnn.int32, 2.5, 7),
+        (ttnn.uint32, -5, 7.5),
+        (ttnn.uint32, 7.5, -5),
+        (ttnn.int32, 2147483648, 7.5),
+    ],
+)
 def test_where_TSS_scalars_selected_in_float(device, mask_dtype, scalar_true, scalar_false):
     condition = torch.tensor([[0, 1] * 16] * 32, dtype=torch.int32)
     ttnn_condition = ttnn.from_torch(condition, dtype=mask_dtype, layout=ttnn.TILE_LAYOUT, device=device)
@@ -749,6 +759,19 @@ def test_where_int32_rejects_scalar_above_int32_max(device, expect_error):
 
     with expect_error(RuntimeError, "cannot represent the scalar 2147483648"):
         ttnn.where(ttnn_condition, ttnn_condition, 2147483648)
+
+
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_uint32_rejects_negative_scalar(device, expect_error, variant):
+    condition = torch.ones((32, 32), dtype=torch.int32)
+    ttnn_condition = ttnn.from_torch(condition, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_values = ttnn.from_torch(condition, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    with expect_error(RuntimeError, "cannot represent the scalar -1"):
+        if variant == "TTS":
+            ttnn.where(ttnn_condition, ttnn_values, -1)
+        else:
+            ttnn.where(ttnn_condition, -1, ttnn_values)
 
 
 @pytest.mark.parametrize(
