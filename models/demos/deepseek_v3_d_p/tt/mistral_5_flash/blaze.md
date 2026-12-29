@@ -37,19 +37,21 @@ and exports on private storage.
 ## Shared launcher
 
 Use [run_multirank_pcc.sh](../../../common/prefill/runners/ci/run_multirank_pcc.sh)
-on one Galaxy with the standard Blaze hostfile and summary directory. Set
-`PREFILL_HF_MODEL` to the native checkpoint and
-`PREFILL_TTNN_CACHE` to a populated cache root. Set `PREFILL_TRACE_DIR` on the launcher
-to a recording available on the host.
+on one Galaxy with the standard Blaze hostfile and a writable summary directory. Leave
+`PREFILL_TTNN_CACHE`, `PREFILL_HF_MODEL` and `PREFILL_TRACE_DIR` unset to select the
+[shared inputs](README.md#shared-weights-and-golden-traces). Only the workers need the
+weights. The producer selects the recording for the requested job.
 
-| Configuration | Recording | Check |
+| Configuration | Shared recording under `golden_traces/` | Check |
 | --- | --- | --- |
-| `sc1_4x4` | 7,680-token Flash reference, or the exact whole-chunk prefix set by `PREFILL_REQUEST_LEN` | All four state types on both ranks. Each must reach PCC 0.99 and NRMSE at most 0.10. |
-| `sc1_4x4_perf` | Flash token IDs for 1,044,480 tokens | One request. Drain layer acknowledgements, require a throughput measurement and check finite outputs. |
+| `sc1_4x4` | `book_model_card_7680` | Compare 116 fields across all 52 layers against the final reference chunk. Each must reach PCC 0.99 and NRMSE at most 0.10. |
+| `sc1_4x4_perf` | `code_debug_1044480` | Time all 408 chunks, drain layer acknowledgements and check finite outputs. |
 
-For performance, retokenize the GLM 5.3 `code_debug` prompt with the Flash
-tokenizer. Save exactly 1,044,480 Flash IDs in the `token_ids` array of
-`$PREFILL_TRACE_DIR/metadata.json` and keep the source hashes alongside it.
+For a custom accuracy recording, the token IDs in `metadata.json` must match `manifest.json`
+and the requested length exactly. The producer reads the final chunk's layer states
+(`5120-L0.safetensors` through `5120-L51.safetensors` for the default length). A custom performance
+recording needs only `metadata.json` with the full `token_ids` array. The published IDs come
+from retokenizing the GLM 5.3 `code_debug` text with the Flash tokenizer.
 
 Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
@@ -91,13 +93,15 @@ with matching checkpoint, token IDs, layer records and exact length.
 
 ## Worker, producer and latency
 
-In both shells set `shared` to an absolute shared directory, `run_id` to a fresh ID
-and `PREFILL_TTNN_CACHE` to the persistent weight cache. Apply the same settings
-below, changing the budget to 10,240 for F4.
+In both shells set `shared` to a writable working directory and `run_id` to a fresh ID.
+Use the shared inputs below or supply overrides. Change the budget to 10,240 for F4.
 
 ```bash
 umask 077
 mkdir -p "$shared/$run_id"
+root=/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache
+export PREFILL_TTNN_CACHE="${PREFILL_TTNN_CACHE:-$root/prefill}"
+export PREFILL_TRACE_DIR="${PREFILL_TRACE_DIR:-$root/golden_traces/book_model_card_7680}"
 export PREFILL_MODEL=mistral_5_flash PREFILL_HF_MODEL
 export PREFILL_SP=4 PREFILL_TP=4 PREFILL_CHUNK_SIZE=2560 PREFILL_MAX_SEQ_LEN=1064960
 export PREFILL_FORWARD_TOKENS_BUDGET=2560 PREFILL_USE_TRACE=1 PREFILL_LAYER_ACK_D2H=1

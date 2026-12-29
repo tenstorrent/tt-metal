@@ -28,8 +28,7 @@ class FlashRuntime(TtPrefillRuntime):
         return 3
 
     def _resolve_trunk_weights(self, state_dict):
-        # The native checkpoint exposes weights one layer at a time. Every cache miss
-        # has real source data, including routed experts loaded by the shared block.
+        # The shared tensorbins still need the native checkpoint for uncached parameters.
         self.weights = FlashWeights(self.config.hf_model_path)
         return self.weights, False
 

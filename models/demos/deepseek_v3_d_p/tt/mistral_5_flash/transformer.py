@@ -11,7 +11,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbe
 
 from .moe import moe_forward_kwargs
 from .stage import FlashStage
-from .weight_cache import claim_routed_cache
+from .weight_cache import open_weight_cache
 
 
 class FlashDecoderStage:
@@ -28,19 +28,19 @@ class FlashDecoderStage:
         self.mesh = mesh
         self.stage = FlashStage.build(weights.cfg, rank, forward_chunks=forward_chunks, users=users)
         # Reject stale shards before materializing either the embedding or any layer.
-        cache = None if cache_path is None else claim_routed_cache(cache_path, weights.ckpt, mesh.arch())
-        self.embedding = None
-        if rank == 0:
-            self.embedding = TtParallelEmbedding(
-                mesh,
-                vocab_size=weights.cfg["vocab_size"],
-                emb_dim=weights.H,
-                torch_weight=weights.embed_weight(),
-                weight_cache_path=cache,
-                sp_axis=0,
-                tp_axis=1,
-            )
-        self.layers = self._load_layers(weights, self.stage.layout.layers, cache)
+        with open_weight_cache(cache_path, weights.ckpt, mesh.arch()) as cache:
+            self.embedding = None
+            if rank == 0:
+                self.embedding = TtParallelEmbedding(
+                    mesh,
+                    vocab_size=weights.cfg["vocab_size"],
+                    emb_dim=weights.H,
+                    torch_weight=weights.embed_weight(),
+                    weight_cache_path=cache,
+                    sp_axis=0,
+                    tp_axis=1,
+                )
+            self.layers = self._load_layers(weights, self.stage.layout.layers, cache)
 
     def embed(self, token_ids):
         """Keep one plane per stream from the embedding through the Blaze socket."""

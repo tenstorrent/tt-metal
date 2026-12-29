@@ -28,11 +28,34 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 | Feed-forward | [Shared dense FFN](../tt_ffn.py), [Flash MoE](moe.py) and the shared [MoE block](../moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
 | State | [Shared storage](../runners/kv_caches.py), [geometry](kv_layout.py), [migration](migration.py) and [Blaze handoff](blaze.md) |
 
+## Shared weights and golden traces
+
+The adapter and [Blaze launcher](../../../common/prefill/runners/ci/run_multirank_pcc.sh) use
+`/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache` by default. Mount it read-only.
+Both stages and both widths use the same 2,861 TTNN tensorbins. No private copy or conversion is
+needed. The native checkpoint at revision `9f04c09b0444936bcae65aff4709310582a5650a` must also
+be readable for the parameters outside the tensorbin cache and for identity checks.
+
+| Input relative to the shared root | Consumer |
+| --- | --- |
+| `prefill/mistral_5_flash/4x4_sp0/` | Both workers validate `identity.json` before loading weights. A missing or unreadable tensor stops startup. |
+| `golden_traces/book_model_card_7680/` | Accuracy and the default producer prompt. The exact 7,680 IDs and three native reference chunks are shared by F1 and F4. |
+| `golden_traces/code_debug_1044480/` | Performance only. The launcher reads 1,044,480 Flash token IDs from `metadata.json`. |
+
+Leave `PREFILL_TTNN_CACHE` and `PREFILL_TRACE_DIR` unset for the standard jobs.
+To use another cache, set `PREFILL_TTNN_CACHE` to the **prefill** directory above
+`mistral_5_flash/`. Set `PREFILL_TRACE_DIR` to a single recording directory.
+Use `PREFILL_HF_MODEL` for another mount of the same checkpoint. The identity follows
+checkpoint contents across mounts. A separate writable cache root can build missing weights
+for a new checkpoint. The shared root is load-only even for its owner. New identities are
+published atomically with mode `0644`. A publisher must also grant readers directory traversal
+and read access to the tensorbins.
+
 ## Local checks
 
-Use a built tt-metal checkout with its Python environment active. Set `PREFILL_HF_MODEL` to the
-local checkpoint and `TT_D_GEN_HOME` to a compatible tt-d-gen checkout. Use private storage for
-intermediate tensors and prompt data. Run commands from the repository root.
+Use a built tt-metal checkout with its Python environment active. For standalone checkpoint tests,
+set `PREFILL_HF_MODEL` to the native checkpoint. Point `TT_D_GEN_HOME` at a compatible tt-d-gen
+checkout. Keep writable summaries, kernel builds and test results outside the shared root. Run commands from the repository root.
 
 ```bash
 pkg=models/demos/deepseek_v3_d_p
@@ -46,15 +69,6 @@ env -u PREFILL_HF_MODEL -u PREFILL_TRACE_DIR python -m pytest -q "$flash" --igno
     --ignore="$flash/test_dsa_reference.py" "$pkg/tests/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table"
 python -m pytest -q "$flash/test_dsa_reference.py"  # Requires PREFILL_HF_MODEL
 ```
-
-For repeat runs, point `PREFILL_TTNN_CACHE` at the same private, writable
-directory for both stages and widths. Keep it separate from the temporary results
-and kernel caches. The embedding, dense FFN, multi-update KDA, direct attention
-and indexer reuse TTNN caches. Routed weights use about 5.91 GiB of BFP4_B per
-MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint,
-mesh, expert order and conversion version. The cache key uses the contents
-of the checkpoint shards. A change in mount path or modification time alone keeps a cache valid. Keep the original checkpoint available
-for the remaining parameters. Use a separate directory for a new checkpoint.
 
 For iteration, [select one affected test](blocks.md#local-iteration).
 Use `run_4x4_stage_tests.sh --half top` or `--half bottom` for stage tests.
