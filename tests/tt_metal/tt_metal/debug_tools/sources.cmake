@@ -46,7 +46,6 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
 )
 
 set(UNIT_TESTS_INSPECTOR_SRC
-    inspector/test_get_programs.cpp
     inspector/test_rpc_startup.cpp
     inspector/test_session_per_context.cpp
 )

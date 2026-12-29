@@ -257,11 +257,8 @@ struct SystemMeshData {
 }
 
 interface Inspector {
-    # Get programs currently alive, one page at a time: Cap'n Proto refuses messages over 64 MiB, and all programs
-    # together can take more. Pages are in program id order. Start with firstProgramId 0, and go on with the
-    # nextProgramId of each page until that is 0. ProgramData and KernelData have to stay small enough for any one
-    # program to fit in a message.
-    getPrograms @0 (firstProgramId :UInt64) -> (programs :List(ProgramData), nextProgramId :UInt64);
+    # Get programs currently alive
+    getPrograms @0 () -> (programs :List(ProgramData));
 
     # Get mesh devices currently alive
     getMeshDevices @1 () -> (meshDevices :List(MeshDeviceData));

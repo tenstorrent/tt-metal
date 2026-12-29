@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <kj/async-io.h>
+#include <capnp/ez-rpc.h>
 #include <capnp/rpc-twoparty.h>
 #include <gtest/gtest.h>
 #include <impl/debug/inspector/rpc_server_controller.hpp>
@@ -58,8 +59,9 @@ class InspectorFixture : public ::testing::Test {
     }
 
     void start(tt::tt_metal::inspector::RpcServerController& controller, const std::string& address) {
-        controller.get_rpc_server().setGetProgramsCallback(
-            [](auto /*params*/, auto result) { result.initPrograms(0); });
+        controller.get_rpc_server().setGetProgramsCallback([](auto result) {
+            result.initPrograms(0);
+        });
         controller.start(address);
     }
 };
@@ -91,6 +93,21 @@ TEST_F(InspectorFixture, SecondServerDoesntStart) {
     tt::tt_metal::inspector::RpcServerController controller_fail;
     EXPECT_ANY_THROW(start(controller_fail, address));
     EXPECT_NO_THROW(try_connect(address));
+}
+
+// The list of all programs can be larger than 64 MiB, Cap'n Proto's default limit for a message.
+TEST_F(InspectorFixture, SendsLargeMessages) {
+    constexpr size_t SIZE = 100 * 1024 * 1024;
+    tt::tt_metal::inspector::RpcServerController controller;
+    controller.get_rpc_server().setGetProgramsCallback(
+        [](auto result) { result.initPrograms(1)[0].initKernels(1)[0].initName(SIZE); });
+    std::string address = find_free_port_address();
+    ASSERT_NO_THROW(controller.start(address));
+
+    capnp::EzRpcClient client(address, /*defaultPort=*/0, capnp::ReaderOptions{.traversalLimitInWords = kj::maxValue});
+    auto request = client.getMain<tt::tt_metal::inspector::rpc::Inspector>().getProgramsRequest();
+    auto response = request.send().wait(client.getWaitScope());
+    EXPECT_EQ(response.getPrograms()[0].getKernels()[0].getName().size(), SIZE);
 }
 
 TEST_F(InspectorFixture, StartTwoServersOnDifferentPorts) {

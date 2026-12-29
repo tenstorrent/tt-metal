@@ -32,7 +32,6 @@ import capnp
 import os
 import threading
 import inspector_capnp
-from collections import namedtuple
 from collections.abc import Iterable
 from typing import Any
 from inspector_capnp import KernelArgs, LogicalCoreRange
@@ -43,9 +42,10 @@ script_config = ScriptConfig(
 
 InspectorData = inspector_capnp.Inspector
 
-# By default Cap'n Proto reads at most 64 MiB of a message, to protect against malicious ones. It counts data that is
-# read again, so even a small message can exceed the limit when its data is read for thousands of cores.
-NO_TRAVERSAL_LIMIT = 2**64 - 1
+# Cap'n Proto's limit, in words of 8 bytes. It refuses larger messages, and also stops when that much has been read from
+# one. Data that is read again counts again.
+DEFAULT_LIMIT = 64 * 1024 * 1024 // 8
+NO_LIMIT = 2**64 - 1
 
 
 class InspectorException(TTTriageError):
@@ -56,35 +56,24 @@ class InspectorRpcRemoteException(InspectorException):
     pass
 
 
-GetProgramsResults = namedtuple("GetProgramsResults", ["programs"])
-
-
-def join_program_pages(pages: list) -> GetProgramsResults:
-    """Joins the pages of getPrograms (see rpc.capnp). Raises InspectorException if the last page is missing."""
-    if pages[-1].nextProgramId != 0:
-        raise InspectorException("Inspector's list of programs is incomplete: its last pages are missing")
-    return GetProgramsResults([program for page in pages for program in page.programs])
-
-
-def read_messages(message_type: Any, path: str) -> list:
-    """All Cap'n Proto messages in a file. Raises InspectorException if they can't be read."""
+def read_message(message_type: Any, path: str) -> Any:
+    """The Cap'n Proto message in a file. Raises InspectorException if it can't be read."""
     try:
         with open(path, "rb") as f:
             # From memory, because pycapnp can abort the process when it reads a file that is cut short.
-            messages = list(message_type.read_multiple_bytes(f.read(), traversal_limit_in_words=NO_TRAVERSAL_LIMIT))
+            return next(message_type.read_multiple_bytes(f.read(), traversal_limit_in_words=NO_LIMIT))
+    except StopIteration:
+        raise InspectorException(f"{path} is empty")
     except OSError as e:
         raise InspectorException(f"Cannot read {path}: {e.strerror}")
     except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
         raise InspectorException(f"{path} is incomplete or damaged: {e.description}")
-    if not messages:
-        raise InspectorException(f"{path} is empty")
-    return messages
 
 
 def read_kernel_args(kernel_path: str) -> KernelArgs:
     """The compile-time args of a kernel and the names of its runtime args, from the file that Inspector writes to the
     kernel's directory. kernel_path is KernelData.path. Raises InspectorException if the file can't be read."""
-    args: KernelArgs = read_messages(KernelArgs, os.path.join(kernel_path, inspector_capnp.kernelArgsFileName))[0]
+    args: KernelArgs = read_message(KernelArgs, os.path.join(kernel_path, inspector_capnp.kernelArgsFileName))
     return args
 
 
@@ -97,6 +86,7 @@ class InspectorRpcController(InspectorData):
         self.host = host
         self.port = port
         self.running = None
+        self.message_limit = DEFAULT_LIMIT
         self.queue: asyncio.Queue[object | None] = asyncio.Queue()
         self.loop = asyncio.new_event_loop()
         self.task = self.loop.create_task(self.__connect_client())
@@ -131,9 +121,7 @@ class InspectorRpcController(InspectorData):
             # `capnp_scheme` are invisible to static checkers but exist at runtime.
             async with capnp.kj_loop():  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                 try:
-                    connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
-                    client = capnp.TwoPartyClient(connection, traversal_limit_in_words=NO_TRAVERSAL_LIMIT)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                    self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                    await self.__connect()
                     self.running = True
                 except:
                     self.loop.stop()
@@ -149,12 +137,28 @@ class InspectorRpcController(InspectorData):
         finally:
             self.loop.stop()
 
+    async def __connect(self):
+        self.connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
+        client = capnp.TwoPartyClient(self.connection, traversal_limit_in_words=self.message_limit)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+        self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+
     async def __call_rpc(self, method_name: str, *args, **kwargs):
         if not self.running:
             raise RuntimeError("RPC client is not running")
 
-        method = getattr(self.inspector_rpc, method_name)
-        return await method(*args, **kwargs)
+        while True:
+            try:
+                results = await getattr(self.inspector_rpc, method_name)(*args, **kwargs)
+                # Scripts can read the results many times. Give them a copy, because reading that has no limit.
+                fields = {name: getattr(results, name) for name in results.schema.fieldnames}
+                return capnp.lib.capnp._StructModule(results.schema, "Results").new_message(**fields).as_reader()  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+            except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                if "incoming RPC message exceeds size limit" not in e.description:
+                    raise
+            # Try again on a new connection, with twice the limit. Inspector keeps the refused reply until this one is closed.
+            self.connection.close()
+            self.message_limit *= 2
+            await self.__connect()
 
     REMOTE_EXCEPTION_TEXT_START = "remote exception: e.what() = "
 
@@ -169,13 +173,6 @@ class InspectorRpcController(InspectorData):
                 raise InspectorException(e.description)
 
         return method
-
-    def getPrograms(self) -> Any:
-        get_page = self.__getattr__("getPrograms")  # the RPC method
-        pages = [get_page()]
-        while pages[-1].nextProgramId != 0:
-            pages.append(get_page(pages[-1].nextProgramId))
-        return join_program_pages(pages)
 
     async def __async_stop(self):
         await self.queue.put(None)
@@ -208,8 +205,7 @@ class InspectorRpcSerialized(InspectorData):
             results_schema = self.__methods[method_name].result_type
             results_name = f"{method_name_cap}Results"
             results_struct = capnp.lib.capnp._StructModule(results_schema, results_name)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-            messages = read_messages(results_struct, serialized_path)
-            results = join_program_pages(messages) if method_name == "getPrograms" else messages[0]
+            results = read_message(results_struct, serialized_path)
             method = lambda: results
             setattr(self, method_name, method)
             return method

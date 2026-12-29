@@ -11,7 +11,6 @@
 #include <map>
 #include <stdexcept>
 #include <capnp/message.h>
-#include <capnp/orphan.h>
 #include <capnp/serialize.h>
 #include <kj/std/iostream.h>
 #include "rpc_server_controller.hpp"
@@ -33,10 +32,6 @@
 #include <fmt/format.h>
 
 namespace tt::tt_metal::inspector {
-
-// 16 MiB, well below the 64 MiB that Cap'n Proto allows in a message: pointers between its segments can add half of a
-// page's size, and a reader with the default limit counts data again each time it reads it.
-static constexpr uint64_t PROGRAMS_PAGE_WORDS = 16 * 1024 * 1024 / sizeof(::capnp::word);
 
 std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
     if (tensor_specs.empty()) {
@@ -76,8 +71,7 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
             rpc_server_controller.start(address);
 
             // Connect callbacks that we want to respond to
-            get_rpc_server().setGetProgramsCallback(
-                [this](auto params, auto result) { this->rpc_get_programs(params, result); });
+            get_rpc_server().setGetProgramsCallback([this](auto result) { this->rpc_get_programs(result); });
             get_rpc_server().setGetMeshDevicesCallback([this](auto result) { this->rpc_get_mesh_devices(result); });
             get_rpc_server().setGetSocketsCallback([this](auto result) { this->rpc_get_sockets(result); });
             get_rpc_server().setGetGlobalSemaphoresCallback(
@@ -120,76 +114,50 @@ void Data::serialize_rpc() {
     rpc_server_controller.get_rpc_server().serialize(logger.get_logging_path());
 }
 
-void Data::rpc_get_programs(
-    rpc::Inspector::GetProgramsParams::Reader params, rpc::Inspector::GetProgramsResults::Builder results) {
+void Data::rpc_get_programs(rpc::Inspector::GetProgramsResults::Builder& results) {
     std::lock_guard<std::mutex> lock(programs_mutex);
-    populate_programs_page(results, programs_data, params.getFirstProgramId(), PROGRAMS_PAGE_WORDS);
-}
-
-void Data::populate_programs_page(
-    rpc::Inspector::GetProgramsResults::Builder results,
-    const std::map<uint64_t, ProgramData>& programs_data,
-    uint64_t first_program_id,
-    uint64_t page_words) {
-    // A list needs its length up front, and only a finished program shows if it still fits. Programs are built in a
-    // message of their own, because one that doesn't fit would leave a hole of its size in the results.
-    ::capnp::MallocMessageBuilder scratch;
-    std::vector<::capnp::Orphan<rpc::ProgramData>> page;
-    uint64_t words = 0;
-    auto it = programs_data.lower_bound(first_program_id);
-    for (; it != programs_data.end(); ++it) {
-        auto program = scratch.getOrphanage().newOrphan<rpc::ProgramData>();
-        populate_program(program.get(), it->second, it->first);
-        words += program.getReader().totalSize().wordCount;
-        if (words > page_words && !page.empty()) {
-            break;  // it starts the next page
-        }
-        page.push_back(std::move(program));
-    }
-
-    auto programs = results.initPrograms(page.size());
-    for (size_t i = 0; i < page.size(); ++i) {
-        programs.setWithCaveats(i, page[i].getReader());
-    }
-    // Program ids start at 0, so 0 never comes after another one.
-    results.setNextProgramId(it == programs_data.end() ? 0 : it->first);
-}
-
-void Data::populate_program(rpc::ProgramData::Builder out, const ProgramData& program_data, uint64_t program_id) {
-    // Set basic program info
-    out.setProgramId(program_id);
-
-    // Check if program is compiled (has finished compilation)
-    bool compiled = program_data.compile_finished_timestamp != inspector::time_point{};
-    out.setCompiled(compiled);
-
-    // Set binary status per device
-    auto binary_status_list = out.initBinaryStatusPerDevice(program_data.binary_status_per_device.size());
+    auto programs = results.initPrograms(programs_data.size());
     uint32_t i = 0;
-    for (const auto& [device_id, status] : program_data.binary_status_per_device) {
-        auto device_status = binary_status_list[i++];
-        device_status.setMetalDeviceId(static_cast<uint64_t>(device_id));
-        device_status.setStatus(convert_binary_status(status));
-    }
 
-    // Set kernels
-    auto kernels_list = out.initKernels(program_data.kernels.size());
-    i = 0;
-    for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
-        populate_kernel(kernels_list[i++], kernel_data, program_id);
-    }
+    for (const auto& [program_id, program_data] : programs_data) {
+        auto program = programs[i++];
 
-    auto semaphores_list = out.initSemaphores(program_data.semaphores.size());
-    i = 0;
-    for (const auto& semaphore_data : program_data.semaphores) {
-        auto semaphore = semaphores_list[i++];
-        semaphore.setId(semaphore_data.id());
-        semaphore.setCoreType(
-            semaphore_data.core_type() == CoreType::ETH ? rpc::SemaphoreCoreType::ETH : rpc::SemaphoreCoreType::TENSIX);
-        semaphore.setInitialValue(semaphore_data.initial_value());
-        semaphore.setOffset(semaphore_data.offset());
-        const auto core_ranges = semaphore_data.core_range_set();
-        populate_core_ranges(semaphore.initCoreRanges(core_ranges.ranges().size()), core_ranges);
+        // Set basic program info
+        program.setProgramId(program_id);
+
+        // Check if program is compiled (has finished compilation)
+        bool compiled = program_data.compile_finished_timestamp != inspector::time_point{};
+        program.setCompiled(compiled);
+
+        // Set binary status per device
+        auto binary_status_list = program.initBinaryStatusPerDevice(program_data.binary_status_per_device.size());
+        uint32_t j = 0;
+        for (const auto& [device_id, status] : program_data.binary_status_per_device) {
+            auto device_status = binary_status_list[j++];
+            device_status.setMetalDeviceId(static_cast<uint64_t>(device_id));
+            device_status.setStatus(convert_binary_status(status));
+        }
+
+        // Set kernels
+        auto kernels_list = program.initKernels(program_data.kernels.size());
+        j = 0;
+        for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
+            populate_kernel(kernels_list[j++], kernel_data, program_id);
+        }
+
+        auto semaphores_list = program.initSemaphores(program_data.semaphores.size());
+        j = 0;
+        for (const auto& semaphore_data : program_data.semaphores) {
+            auto semaphore = semaphores_list[j++];
+            semaphore.setId(semaphore_data.id());
+            semaphore.setCoreType(
+                semaphore_data.core_type() == CoreType::ETH ? rpc::SemaphoreCoreType::ETH
+                                                            : rpc::SemaphoreCoreType::TENSIX);
+            semaphore.setInitialValue(semaphore_data.initial_value());
+            semaphore.setOffset(semaphore_data.offset());
+            const auto core_ranges = semaphore_data.core_range_set();
+            populate_core_ranges(semaphore.initCoreRanges(core_ranges.ranges().size()), core_ranges);
+        }
     }
 }
 

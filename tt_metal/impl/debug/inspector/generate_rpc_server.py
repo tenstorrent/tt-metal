@@ -243,28 +243,6 @@ namespace tt::tt_metal::inspector {
     # The messages are not packed: triage reads them with pycapnp, which can abort the process when a packed message is
     # cut short.
     for method in methods:
-        if method.name == "getPrograms":
-            # One message per page, one after another
-            source += """
-    if (getPrograms_callback) {
-        auto file_path = directory / "getPrograms.capnp.bin";
-        std::fstream file(file_path, std::ios::out | std::ios::binary);
-        if (file) {
-            ::kj::std::StdOutputStream ostream(file);
-            ::kj::BufferedOutputStreamWrapper buffered_output(ostream);
-            ::capnp::MallocMessageBuilder params_message;
-            auto params = params_message.initRoot<rpc::Inspector::GetProgramsParams>();
-            do {
-                ::capnp::MallocMessageBuilder message;
-                auto results = message.initRoot<rpc::Inspector::GetProgramsResults>();
-                getPrograms_callback(params.asReader(), results);
-                ::capnp::writeMessage(buffered_output, message);
-                params.setFirstProgramId(results.getNextProgramId());
-            } while (params.getFirstProgramId() != 0);
-        }
-    }
-"""
-            continue
         if method.params:
             continue
         method_name_cap = method.name[0].upper() + method.name[1:]
