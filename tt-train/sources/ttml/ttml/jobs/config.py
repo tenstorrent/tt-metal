@@ -527,13 +527,15 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     return device
 
 
-def read_config(yaml_config: Mapping[str, Any], *, has_dataset: bool = False) -> Any:
+def read_config(yaml_config: Mapping[str, Any], *, has_dataset: bool = False, _load_plugins: bool = True) -> Any:
     """The settings of the run *yaml_config* describes, fully validated with no I/O and no device (schema, mesh batch
     divisibility, optimizer, loss, model options, and dataset options unless *has_dataset* is ``True``). Its
     ``training_config`` selects a registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key``
-    (``sft_config`` is built in)."""
+    (``sft_config`` is built in). Plug-ins are loaded once before dispatching so plug-in strategies and components work
+    in standalone calls."""
     import inspect
 
+    from .plugins import load_plugins
     from .strategies import strategy_config_keys, strategy_for_block
 
     if not isinstance(yaml_config, Mapping):
@@ -541,6 +543,8 @@ def read_config(yaml_config: Mapping[str, Any], *, has_dataset: bool = False) ->
     yaml_config = dict(yaml_config)
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
+    if block and _load_plugins:
+        load_plugins()
     if "grpo_config" in block and "grpo_config" not in strategy_config_keys():
         raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
     strategy = strategy_for_block(block)

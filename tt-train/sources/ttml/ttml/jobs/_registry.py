@@ -77,7 +77,10 @@ class Registry(Generic[Factory]):
             if isinstance(name, str) and name in self._factories:
                 return self._factories[name]
             registered = sorted(self._factories)
-        raise ValueError(f"no {self.kind} named {name!r}; registered: {registered} ({self.key})")
+        raise ValueError(
+            f"no {self.kind} named {name!r}; registered: {registered}. {self.key} names one a plug-in "
+            "registers (see ttml.jobs.plugins)"
+        )
 
     def options_schema(self, name: str) -> type[BaseModel]:
         """The strict Pydantic ``Options`` model declared by *name*'s factory."""

@@ -41,6 +41,7 @@ from .model import (
     ModelSettings,
     register_model_provider,
 )
+from .plugins import PluginError, load_plugins, registered_components
 from .strategies import JobStrategy, PreparedRun, register_strategy
 from .strategies.sft import LossSettings, SFTSettings, register_loss
 
@@ -58,14 +59,17 @@ __all__ = [
     "MeshPlan",
     "ModelProvider",
     "ModelSettings",
+    "PluginError",
     "PreparedRun",
     "RunSettings",
     "SFTSettings",
     "TrainingJob",
     "dataset_provider_names",
+    "load_plugins",
     "read_config",
     "register_dataset_provider",
     "register_loss",
     "register_model_provider",
     "register_strategy",
+    "registered_components",
 ]
