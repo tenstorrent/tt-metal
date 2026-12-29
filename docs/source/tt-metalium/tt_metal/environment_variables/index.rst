@@ -55,8 +55,9 @@ When running Python applications with ttnn, the runtime root is automatically de
 The library uses the following fallback order to locate runtime artifacts:
 
 1. ``TT_METAL_RUNTIME_ROOT`` environment variable (if set)
-2. Installation directory (for prebuilt packages)
-3. Repository root (for development builds)
+2. ``RunTimeOptions::set_root_dir()`` (C++ API). The ``RunTimeOptions`` constructor reads this path, so call it before the first ``RunTimeOptions`` is created; only the first call takes effect
+3. Package installation directory (default for prebuilt packages)
+4. Current working directory, only if it contains a ``tt_metal/`` directory (i.e. running from the repository root)
 
 **Example scenarios:**
 
