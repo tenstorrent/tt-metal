@@ -1059,7 +1059,9 @@ TEST_F(HostRdmaFabric2DFixture, TensixServiceOpensChannelsAndShutsDown) {
         }
     }
     ASSERT_NE(near, nullptr);
-    ASSERT_NE(other, nullptr);
+    if (other == nullptr) {
+        GTEST_SKIP() << "Needs a second chip to write to from chip " << src.chip;
+    }
     std::map<ChipId, std::shared_ptr<tt::tt_fabric::host_rdma::HostRdmaService>> tensix;
     for (const Chip* chip : {static_cast<const Chip*>(&src), near, other}) {
         tensix[chip->chip] = tt::tt_fabric::host_rdma::HostRdmaService::create(

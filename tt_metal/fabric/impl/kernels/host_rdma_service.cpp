@@ -134,6 +134,7 @@ FORCE_INLINE void start_read(
 // Waits until nothing of this core's is in flight, which needs no router to make room, and sets the NoC's software
 // counts, which packets do not keep, from the hardware's. Needed before a connection opens or closes, whose barriers
 // compare the two, and before the kernel ends: the firmware then checks the counts, and that the transaction IDs are 0.
+// The hardware count behind the read check also holds the writes not yet acknowledged.
 void settle() {
     for (const uint8_t cmd_buf : {READ_BUF, PACKET_BUF, CREDIT_BUF}) {
         ncrisc_noc_set_transaction_id(noc_index, cmd_buf, 0);  // waits until the buffer has accepted its last command
