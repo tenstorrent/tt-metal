@@ -100,6 +100,7 @@ class TtDeviceResetTests(unittest.TestCase):
             "TT_VISIBLE_DEVICES",
             "TT_DEVICE_RESET_TIMEOUT",
             "TT_DEVICE_RESET_SCOPE",
+            "TT_DEVICE_LINKED_CHIPS",
             "TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS",
             "TT_METAL_SIMULATOR",
             "TT_DEVICE_TIMING_LOG",
@@ -397,9 +398,12 @@ class TtDeviceResetTests(unittest.TestCase):
 
     CLEAR = 'rm -f "$TT_DEVICE_DIRTY_FLAG"'
 
-    def test_own_scope_resets_only_its_boards_and_waits_for_nobody(self):
-        self.host(LADDER, LADDER_PCI)
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+    def own_scope(self, linked="none"):
+        self.env.update(TT_DEVICE_RESET_SCOPE="chips", TT_DEVICE_LINKED_CHIPS=linked)
+
+    def test_own_scope_resets_only_its_boards_while_unlinked_runs_go_on(self):
+        self.host(TWO_SQUARES, OTHER_PCI)
+        self.own_scope()
         other = self.run_lock("4,5,6,7", then=f"echo other-done >> {self.events}", hold_s=2, reset=False)
         time.sleep(0.5)
         self.assertIn("rc=0", self.reset("0,1,2,3", then=self.CLEAR))
@@ -407,9 +411,56 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertEqual(self.read(self.events), ["tt-smi -r 0 1 2 3 TT_VISIBLE_DEVICES=unset", "other-done"])
         self.assertEqual(self.read(self.base / "umd_calls"), [])  # no discovery next to a running test
 
-    def test_after_an_own_scope_reset_only_runs_across_its_edge_are_dirty(self):
+    def test_own_scope_waits_for_a_run_on_linked_chips_and_keeps_new_ones_off(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        first = self.run_lock("4,5,6,7", then=f"echo first-done >> {self.events}", hold_s=1.5, reset=False)
+        time.sleep(0.5)
+        resetting = self.run_lock("0,1,2,3")
+        time.sleep(0.3)
+        after = self.run_lock("4,5,6,7", then=f"echo after-runs >> {self.events}", reset=False)
+        for run in (first, resetting, after):
+            run.communicate(timeout=30)
+        got = self.read(self.events)
+        self.assertEqual(sorted(got), ["after-runs", "first-done", "tt-smi -r 0 1 2 3 TT_VISIBLE_DEVICES=unset"])
+        self.assertEqual(got[0], "first-done")
+
+    def test_linked_chips_are_free_again_after_the_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        lock = f"{self.base}/locks/tt-device.lock.chip"
+        show = f"for c in 0 3 4 5; do flock -n {lock}$c true && echo $c-free || echo $c-held; done"
+        self.assertEqual(self.reset("0,1,2,3", then=show).split(), ["rc=0", "0-held", "3-held", "4-free", "5-free"])
+
+    def test_linked_runs_that_reset_together_do_not_deadlock(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        first = self.run_lock("0,1,2,3", hold_s=0.5)
+        self.own_scope("2,3")
+        second = self.run_lock("4,5,6,7", hold_s=0.5)
+        self.assertEqual([r.communicate(timeout=30)[0] for r in (first, second)], ["rc=0\n", "rc=0\n"])
+        self.assertEqual(len(self.resets()), 2)
+
+    def test_own_scope_gives_up_on_a_long_linked_run(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        self.env["TT_DEVICE_RESET_TIMEOUT"] = "1"
+        other = self.run_lock("4,5,6,7", hold_s=3, reset=False)
+        time.sleep(0.5)
+        self.assertIn("rc=1", self.reset("0,1,2,3"))
+        self.assertEqual(self.resets(), [])
+        self.assertTrue(self.flag("0-1-2-3").exists())
+        other.communicate(timeout=30)
+
+    def test_without_the_linked_chips_the_scope_is_the_host(self):
         self.host(LADDER, LADDER_PCI)
         self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+        self.reset("0,1,2,3")
+        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
+
+    def test_after_an_own_scope_reset_only_runs_across_its_edge_are_dirty(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope()
         self.reset("0,1,2,3", then=self.CLEAR)
         for visible, found in (
             ("0,1,2,3", "clean"),
@@ -423,7 +474,7 @@ class TtDeviceResetTests(unittest.TestCase):
 
     def test_a_run_across_the_edge_resets_every_board_whatever_its_scope(self):
         self.host(LADDER, LADDER_PCI)
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+        self.own_scope()
         self.reset("0,1,2,3", then=self.CLEAR)
         self.events.unlink()
         self.assertIn("rc=0", self.reset("2,3,4,5", then=self.CLEAR))
@@ -433,7 +484,7 @@ class TtDeviceResetTests(unittest.TestCase):
 
     def test_down_links_are_not_mistaken_for_no_links(self):
         self.host(TWO_SQUARES, OTHER_PCI)  # what UMD reports while the links between the squares are down
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+        self.own_scope()
         self.reset("0,1", then=self.CLEAR)
         self.events.unlink()
         self.env["TT_DEVICE_RESET_SCOPE"] = "host"
@@ -442,7 +493,7 @@ class TtDeviceResetTests(unittest.TestCase):
 
     def test_own_scope_resets_run_one_at_a_time(self):
         self.host(LADDER, LADDER_PCI)
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+        self.own_scope()
         tt_smi = self.base / "bin/tt-smi"
         tt_smi.write_text(f"#!/bin/bash\necho start >> {self.events}\nsleep 0.4\necho end >> {self.events}\n")
         runs = [self.run_lock(v, hold_s=0.3) for v in ("0,1,2,3", "4,5,6,7")]
@@ -452,28 +503,34 @@ class TtDeviceResetTests(unittest.TestCase):
 
     def test_a_failed_own_scope_reset_leaves_the_chips_dirty(self):
         self.host(LADDER, LADDER_PCI)
-        self.env.update(TT_DEVICE_RESET_SCOPE="chips", FAKE_TT_SMI_RC="1")
+        self.own_scope()
+        self.env["FAKE_TT_SMI_RC"] = "1"
         self.assertIn("rc=1", self.reset("0,1,2,3"))
         self.assertEqual(self.starts("0,1,2,3"), "dirty")
         self.assertEqual(self.starts("4,5,6,7"), "clean")
 
     def test_scope_needs_visible_devices(self):
         self.host(LADDER, LADDER_PCI)
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
+        self.own_scope()
         self.reset(None)
         self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
 
     def test_which_resets_hit_other_runs(self):
         self.host(LADDER, LADDER_PCI)
-        for scope, visible, hits in (
-            ("host", "0,1,2,3", "yes"),
-            ("chips", "0,1,2,3", "no"),
-            ("host", "0,1,2,3,4,5,6,7", "no"),
-            ("host", None, "no"),
-        ):
-            self.env["TT_DEVICE_RESET_SCOPE"] = scope
+
+        def hits(scope, visible):
+            self.env.update(TT_DEVICE_RESET_SCOPE=scope, TT_DEVICE_LINKED_CHIPS="4,5")
             run = self.run_lock(visible, then="tt_device_reset_hits_others && echo yes || echo no", reset=False)
-            self.assertEqual(run.communicate(timeout=30)[0].strip(), hits, (scope, visible))
+            return run.communicate(timeout=30)[0].strip()
+
+        self.assertEqual(hits("host", "0,1,2,3"), "yes")
+        self.assertEqual(hits("host", "0,1,2,3,4,5,6,7"), "no")
+        self.assertEqual(hits("host", None), "no")
+        self.assertEqual(hits("chips", "0,1,2,3"), "no")
+        linked = self.run_lock("4,5,6,7", hold_s=1.5, reset=False)
+        time.sleep(0.5)
+        self.assertEqual(hits("chips", "0,1,2,3"), "yes")  # a run is on the linked chips now
+        linked.communicate(timeout=30)
 
     # --- one Inspector port per run ---
 
