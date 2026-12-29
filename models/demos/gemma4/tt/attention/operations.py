@@ -323,7 +323,7 @@ def _fit(grid, device_grid):
 # unset = this rule, "1" = always the fixed configs, "0" = always the op defaults (diagnostics).
 
 
-def prefill_sdpa_program_config(head_dim, seq_len, sliding_window=None, num_heads=None, device_grid=None):
+def prefill_sdpa_program_config(head_dim, seq_len, sliding_window=None, num_heads=None, device_grid=None, masked=False):
     """Tuned SDPAProgramConfig for the non-chunked prefill path (seq <= 32768).
 
     The op defaults to ``q_chunk=k_chunk=32`` when ``program_config`` is omitted
@@ -339,6 +339,9 @@ def prefill_sdpa_program_config(head_dim, seq_len, sliding_window=None, num_head
     Overridable via ``GEMMA4_PREFILL_SDPA_QCHUNK`` / ``_KCHUNK`` / ``_GRID``. With ``num_heads`` (q heads on this
     chip) >= 8 on Blackhole the wide (12,10) / q 128 config applies (``GEMMA4_PREFILL_SDPA_WIDE=0`` opts out);
     every grid is clamped to ``device_grid`` (the device's compute grid; unknown = the 8x8 class).
+    ``masked`` (an explicit ``attn_mask``: the single-chunk prefill of a prompt with images or video) takes k=64 at
+    head_dim=512. With q=k=128 the static CBs end at 1,501,120 B, and a 26B-A4B 4-chip engine can hold an L1 buffer
+    from 1,499,776 B (``Statically allocated circular buffers ... clash with L1 buffers``).
     """
     seq_len = max(32, int(seq_len))
     progcfg = os.environ.get("GEMMA4_PREFILL_SDPA_PROGCFG", "")
@@ -387,10 +390,13 @@ def prefill_sdpa_program_config(head_dim, seq_len, sliding_window=None, num_head
         # chunk on 32 cores; the whole Blackhole grid, measured 2026-11-10 on a Galaxy chip (12x10; 4 Q / 1 KV heads,
         # bfp8 paged K/V, one 4096-token chunk): 3.3 -> 1.7 ms at position 0, 101 -> 51 ms after a 64K cached prefix,
         # 199 -> 101 ms after 128K, PCC unchanged. k stays 128: the chunked op needs every chunk start on a k-chunk
-        # multiple (chunk_start % k_chunk) and served cache hits are 128-aligned (SDPA_CHUNK_ALIGN).
+        # multiple (chunk_start % k_chunk) and served cache hits are 128-aligned (SDPA_CHUNK_ALIGN). A masked call runs
+        # the unchunked op and takes k 64 (``masked``).
         wide = is_blackhole() and device_grid is not None and os.environ.get("GEMMA4_PREFILL_SDPA_WIDE", "1") != "0"
         grid = ttnn.CoreCoord(*(_fit(device_grid, device_grid) if wide else _fit((8, 4), device_grid)))
         dq, dk = 128, 128
+        if masked:
+            dk = 64
     else:
         # head_dim<=256: q=k=512 (~3.5 MB) and even q=k=256 (~1.58 MB) overflow
         # L1 (max 1.57 MB); q=256/k=128 keeps the static CBs in budget while

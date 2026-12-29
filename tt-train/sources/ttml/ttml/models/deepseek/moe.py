@@ -36,7 +36,6 @@ from ttml.modules import AbstractModuleBase, Buffer, LinearLayer, ModuleList, Pa
 
 from .transformer import DeepSeekMLP
 from .autograd_ops import (
-    autograd_slice,
     autograd_sigmoid,
     autograd_softmax,
     moe_routing_normalize,
@@ -146,6 +145,13 @@ class MoE(AbstractModuleBase):
         self.n_limited_groups = config.n_limited_groups
         self.score_func = config.score_func
         self.route_scale = config.route_scale
+        self.expert_activation = str(getattr(config, "routed_expert_activation", "silu")).lower()
+        if self.expert_activation not in ("silu", "swigluoai"):
+            raise ValueError(
+                f"routed_expert_activation={self.expert_activation!r} is not supported: use 'silu' or 'swigluoai'."
+            )
+        self.swiglu_alpha = float(getattr(config, "swiglu_alpha", 1.702))
+        self.swiglu_limit = float(getattr(config, "swiglu_limit", 7.0))
 
         # Router gate
         self.gate = LinearLayer(config.dim, config.n_routed_experts, has_bias=False)
@@ -198,6 +204,11 @@ class MoE(AbstractModuleBase):
                 self.w_down.append(down)
             self.experts = ModuleList([])
         else:
+            if self.expert_activation != "silu":
+                raise ValueError(
+                    f"routed_expert_activation={self.expert_activation!r} needs moe_type 'sparse_ep': the dense "
+                    "experts run SiLU only."
+                )
             self.w_gate = []
             self.w_up = []
             self.w_down = []
@@ -403,17 +414,13 @@ class MoE(AbstractModuleBase):
             if self.score_func == "sigmoid":
                 # routing_weights is already mask-zero'd for unselected
                 # experts, so no separate mask multiply needed.
-                rw_i = autograd_slice(
-                    routing_weights,
-                    [0, 0, 0, expert_idx],
-                    [B, 1, S, expert_idx + 1],
-                )
+                rw_i = ttml.ops.reshape.slice(routing_weights, 3, expert_idx, expert_idx + 1)
                 weighted = ttml.ops.binary.mul(expert_out, rw_i)
             else:
                 mask_narrow = ttnn.slice(expert_mask_all, [0, 0, 0, expert_idx], [B, 1, S, expert_idx + 1])
                 expert_mask = ttnn.repeat(mask_narrow, ttnn.Shape([1, 1, 1, dim]))
                 mask_tt = ttml.autograd.Tensor(expert_mask, False)
-                routing_weight = autograd_slice(routing_weights, [0, 0, 0, expert_idx], [B, 1, S, expert_idx + 1])
+                routing_weight = ttml.ops.reshape.slice(routing_weights, 3, expert_idx, expert_idx + 1)
                 weighted = ttml.ops.binary.mul(expert_out, routing_weight)
                 weighted = ttml.ops.binary.mul(weighted, mask_tt)
 

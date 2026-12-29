@@ -6,6 +6,7 @@
 #include <array>
 #include <algorithm>
 #include <map>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
@@ -137,6 +138,15 @@ const auto has_nd_provenance = [](const std::string& args) {
 const auto find_create_device_tensor = [](const auto& operations) {
     return std::find_if(operations.begin(), operations.end(), [](const auto& op) {
         return op.operation_name == "tt::tt_metal::create_device_tensor";
+    });
+};
+
+// For an input that is first copied to interleaved memory, the first create_device_tensor is that copy, so the
+// output is found by its shape.
+const auto find_create_device_tensor_with_shape = [](const auto& operations, const std::string& shape) {
+    return std::find_if(operations.begin(), operations.end(), [&shape](const auto& op) {
+        return op.operation_name == "tt::tt_metal::create_device_tensor" && !op.arguments.empty() &&
+               op.arguments[0] == shape;
     });
 };
 
@@ -426,7 +436,9 @@ TEST_F(TestGraphCaptureArgumentsTranspose, TransposeCnReindexesNdShardShape) {
 TEST_F(TestGraphCaptureArgumentsTranspose, TransposeHcRowMajorReindexesNdShardShape) {
     // HC only reindexes on ROW_MAJOR (the TILE padded-shape contract is asymmetric), so this is the
     // only shape of input that reaches that branch. Shard indices 1 and 2 swap: [1, 2, 1, 32] ->
-    // [1, 1, 2, 32], 4 shards over 4 DRAM banks either way.
+    // [1, 1, 2, 32], 4 shards over 4 DRAM banks either way. The input's page grid squeezes to [4, 2] / [2, 1],
+    // which noc_async_*_sharded can't address, so the input is copied to interleaved memory before the launch;
+    // the output spec is still derived from the sharded input.
     auto tt_input = create_device_tensor(
         make_nd_sharded_dram_rm_tensor_spec(
             ttnn::Shape({1, 4, 2, 32}), ttnn::Shape({1, 2, 1, 32}), tt::tt_metal::CoreCoord{3, 0}),
@@ -437,9 +449,8 @@ TEST_F(TestGraphCaptureArgumentsTranspose, TransposeHcRowMajorReindexesNdShardSh
     auto trace = ttnn::graph::GraphProcessor::end_graph_capture();
     auto operations = ttnn::graph::extract_arguments(trace);
 
-    auto create_tensor_it = find_create_device_tensor(operations);
-    ASSERT_NE(create_tensor_it, operations.end()) << "create_device_tensor operation not found";
-    EXPECT_EQ(create_tensor_it->arguments[0], "Shape([1, 2, 4, 32])");
+    auto create_tensor_it = find_create_device_tensor_with_shape(operations, "Shape([1, 2, 4, 32])");
+    ASSERT_NE(create_tensor_it, operations.end()) << "create_device_tensor for the output not found";
     ASSERT_EQ(create_tensor_it->arguments.size(), 5);
     EXPECT_TRUE(has_nd_provenance(create_tensor_it->arguments[4])) << create_tensor_it->arguments[4];
     EXPECT_NE(create_tensor_it->arguments[4].find("\"shard_shape\":[1, 1, 2, 32]"), std::string::npos)

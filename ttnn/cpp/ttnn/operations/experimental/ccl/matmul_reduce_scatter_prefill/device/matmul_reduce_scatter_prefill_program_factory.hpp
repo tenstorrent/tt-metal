@@ -23,7 +23,7 @@ struct MatmulReduceScatterPrefillProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const MatmulReduceScatterPrefillParams& attrs,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output,
+        std::vector<Tensor>& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
 };
 
@@ -45,15 +45,15 @@ struct MatmulReduceScatterPrefillMeshWorkloadFactory {
         const MatmulReduceScatterPrefillParams& attrs,
         const ttnn::MeshCoordinateRangeSet& tensor_coords,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output);
+        std::vector<Tensor>& outputs);
 
-    // A, W and the output on every hit; the per-mesh semaphores and mailbox never (they keep create_descriptor's values
+    // A, W and outputs on every hit; the per-mesh semaphores and mailbox never (they keep create_descriptor's values
     // for the mesh's life).
     static void override_runtime_arguments(
         cached_mesh_workload_t& cached,
         const MatmulReduceScatterPrefillParams& attrs,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output);
+        std::vector<Tensor>& outputs);
 };
 
 // Per-mesh persistent state: 4 global semaphores (arr_fwd, arr_bwd, ready, credit) on the full grid and the replicated

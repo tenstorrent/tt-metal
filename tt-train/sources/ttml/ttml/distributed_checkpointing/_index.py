@@ -30,15 +30,35 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
-from ._layouts import Transform, transform_from_json
+from ._layouts import FusedSegments, Transform, fused_from_json, transform_from_json
+from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
+
+_T = TypeVar("_T")
+
+
+def alias_map(items: Iterable[tuple[str, Iterable[str], _T]], prefix: str = "") -> dict[str, _T]:
+    """Map every primary key and any tied alias from ``live_keys`` (matching and stripped of ``prefix``) to its value.
+    A primary key wins over an alias; among aliases, the first seen wins."""
+    mapping: dict[str, _T] = {}
+    cut = len(prefix)
+    for key, live_keys, value in items:
+        if key.startswith(prefix):
+            mapping[key[cut:]] = value
+        for alias in live_keys:
+            if alias.startswith(prefix):
+                mapping.setdefault(alias[cut:], value)
+    return mapping
+
 
 FORMAT = "ttml-dcp"
 VERSION = 1
@@ -77,6 +97,10 @@ class Entry:
     # Per dim, how many shards the mesh axes other than the tensor's FSDP axis split it into at save: the TP split,
     # which decides the row order of a fused weight (FSDP splits rows already in canonical order).
     tp_split: tuple[int, ...] = field(kw_only=True)
+    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None unless the tensor is a
+    # declared fused weight or one of its optimizer moments.
+    # Load refuses a live tensor whose declaration differs (``check_fused_segments_match``).
+    fused: FusedSegments | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -99,15 +123,11 @@ class Index:
     writer_software: dict = field(default_factory=dict)
     format: str = FORMAT
     version: int = VERSION
+    trainable_only: bool = False
 
     def live_key_map(self) -> dict[str, str]:
         """Every live name any entry was seen under, mapped to its entry key."""
-        mapping: dict[str, str] = {}
-        for key, entry in self.entries.items():
-            mapping[key] = key
-            for live in entry.live_keys:
-                mapping.setdefault(live, key)
-        return mapping
+        return alias_map((key, entry.live_keys, key) for key, entry in self.entries.items())
 
     def to_json(self) -> dict:
         label_ids: dict[Label, int] = {}
@@ -121,6 +141,7 @@ class Index:
             "checkpoint_id": self.checkpoint_id,
             "created": self.created,
             "writer_software": self.writer_software,
+            "trainable_only": bool(self.trainable_only),
             "world": self.world,
             "files": [
                 {
@@ -160,10 +181,13 @@ class Index:
                     raise CheckpointError(
                         f"index entry {key!r}: chunk file {chunk.file} is not one of the index's {len(files)} files"
                     )
+        trainable_only = value.get("trainable_only", False)
+        if type(trainable_only) is not bool:
+            raise CheckpointError(f"index trainable_only {trainable_only!r} is not a bool")
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),
-            world=dict(value["world"]),
+            world=_checked_world(value["world"]),
             files=files,
             entries=entries,
             scalars=scalars,
@@ -171,6 +195,7 @@ class Index:
             writer_software=dict(value["writer_software"]),
             format=FORMAT,
             version=version,
+            trainable_only=trainable_only,
         )
 
 
@@ -213,6 +238,8 @@ def _entry_to_json(entry: Entry, label_id: int) -> dict:
     if entry.state_path:
         value["state_path"] = list(entry.state_path)
     value["tp_split"] = list(entry.tp_split)
+    if entry.fused is not None:
+        value["fused"] = entry.fused.to_json()
     return value
 
 
@@ -250,6 +277,20 @@ def _transform(key: str, value: Any, global_shape: tuple[int, ...], canonical_sh
     return transform
 
 
+def _fused(key: str, value: Any, global_shape: tuple[int, ...]) -> FusedSegments:
+    """An entry's fused segments, checked against its global shape: the dim within its rank, the sizes summing to
+    that dim's extent."""
+    try:
+        fused = fused_from_json(value)
+    except LayoutError as err:
+        raise CheckpointError(f"index entry {key!r}: {err}") from None
+    if fused.dim >= len(global_shape) or sum(fused.sizes) != global_shape[fused.dim]:
+        raise CheckpointError(
+            f"index entry {key!r}: fused segments {fused.describe()} do not fit its global shape {list(global_shape)}"
+        )
+    return fused
+
+
 def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
     # Boxes are built unchecked (``Box``), so every shape and box an index holds is checked here.
     global_shape = _shape(key, "global_shape", value["global_shape"])
@@ -269,16 +310,33 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         crc_values = [int(c, 16) for c in crcs]
     except (TypeError, ValueError):
         raise CheckpointError(f"index entry {key!r}: malformed crc32 column") from None
-    chunks = [
-        ChunkRecord(
-            box=Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i]),
-            file=files[i],
-            data_offset=int(data_offsets[i]),
-            nbytes=int(nbytes[i]),
-            crc32=crc_values[i],
+    dtype = str(value["dtype"])
+    itemsize = ITEMSIZE.get(dtype)
+    chunks = []
+    for i in range(n):
+        box = Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i])
+        offset = int(data_offsets[i])
+        if offset < 0:
+            raise IncompleteCheckpointError(
+                f"index entry {key!r}: chunk at {list(box.offsets)} has negative data_offset {offset}"
+            )
+        chunk_nbytes = int(nbytes[i])
+        if itemsize is not None:
+            expected_nbytes = box.volume * itemsize
+            if chunk_nbytes != expected_nbytes:
+                raise CheckpointError(
+                    f"index entry {key!r}: chunk at {list(box.offsets)} records {chunk_nbytes} bytes, expected "
+                    f"{expected_nbytes} for shape {list(box.sizes)} of {dtype}"
+                )
+        chunks.append(
+            ChunkRecord(
+                box=box,
+                file=files[i],
+                data_offset=offset,
+                nbytes=chunk_nbytes,
+                crc32=crc_values[i],
+            )
         )
-        for i in range(n)
-    ]
     tp_split = value["tp_split"]
     if (
         not isinstance(tp_split, list)
@@ -293,10 +351,11 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         )
     canonical_shape = _shape(key, "canonical_shape", value["canonical_shape"], ndim)
     transform = _transform(key, value["transform"], global_shape, canonical_shape)
+    fused = _fused(key, value["fused"], global_shape) if "fused" in value else None
     return Entry(
         key=key,
         role=str(value["role"]),
-        dtype=str(value["dtype"]),
+        dtype=dtype,
         layout=str(value["layout"]),
         global_shape=global_shape,
         canonical_shape=canonical_shape,
@@ -307,6 +366,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         param_ref=value.get("param_ref"),
         state_path=tuple(value.get("state_path", [])),
         tp_split=tuple(tp_split),
+        fused=fused,
     )
 
 
@@ -332,11 +392,28 @@ def _scalar_from_json(value: dict) -> Any:
 _DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
 
 
+def validate_prefix(prefix: str) -> str:
+    """Validate a checkpoint directory *prefix*: must be a ``str`` without path separators, control characters, or DCP
+    staging markers."""
+    if not isinstance(prefix, str):
+        raise TypeError(f"prefix must be str, got {type(prefix).__name__}")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in prefix):
+        raise ValueError(f"prefix must not contain control characters, got {prefix!r}")
+    if os.sep in prefix or (os.altsep and os.altsep in prefix):
+        raise ValueError(f"prefix must not contain path separators, got {prefix!r}")
+    if PARTIAL_MARK in prefix or REPLACED_MARK in prefix:
+        raise ValueError(
+            f"prefix must not contain reserved markers {PARTIAL_MARK!r} or {REPLACED_MARK!r}, got {prefix!r}"
+        )
+    return prefix
+
+
 def step_dir_name(step: int, prefix: str = "") -> str:
     """``step_0001000``, or ``<prefix>_step_0001000``. ``step`` must not be negative: ``parse_dir_name`` and
     ``find_latest`` would not recognize the name."""
     if int(step) < 0:
         raise ValueError(f"step_dir_name: step must not be negative, got {step}")
+    validate_prefix(prefix)
     name = f"step_{int(step):07d}"
     return f"{prefix}_{name}" if prefix else name
 
@@ -437,21 +514,46 @@ def begin_staging(final_dir: str, nonce: int) -> str:
     return staging
 
 
+def check_target_dir(final_dir: str, overwrite: bool) -> None:
+    """Verify *final_dir* can be committed by a save.
+
+    Without *overwrite*, any existing entry (including a dangling symlink) is refused. With *overwrite*, only a
+    complete checkpoint (``is_complete``) or an empty directory may be replaced — symlinks, regular files, and
+    non-empty non-checkpoint directories are refused so a misdirected path cannot be wiped.
+    """
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    if not os.path.lexists(final_dir):
+        return
+    if not overwrite:
+        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    if os.path.islink(final_dir) or not os.path.isdir(final_dir):
+        raise CheckpointError(
+            f"{final_dir} exists and is not a checkpoint directory; refusing to overwrite a file or symlink"
+        )
+    if is_complete(final_dir):
+        return
+    with os.scandir(final_dir) as entries:
+        if any(entries):
+            raise CheckpointError(
+                f"{final_dir} is a non-empty directory that is not a complete checkpoint; refusing to overwrite it"
+            )
+
+
 def finalize_staging(staging: str, final_dir: str, overwrite: bool = False) -> None:
     """Rename the staging directory to its final name after fsyncing it, then fsync the parent.
 
-    Without ``overwrite``, a final directory that exists is refused, and the rename that commits the checkpoint is
+    Without ``overwrite``, an existing destination is refused, and the rename that commits the checkpoint is
     itself the last check: renaming onto a directory that is not empty fails, so a checkpoint another save commits
-    meanwhile is refused here rather than replaced. With ``overwrite`` an existing final directory is first moved aside
-    to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; if it cannot be deleted (busy files on
-    NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error is raised, so
-    a failed overwrite leaves the previous checkpoint where it was."""
-    final_dir = final_dir.rstrip("/")
-    if os.path.exists(final_dir) and not overwrite:
-        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    meanwhile is refused here rather than replaced. With ``overwrite`` an existing complete checkpoint (or empty
+    directory) is first moved aside to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; symlinks,
+    regular files, and non-empty non-checkpoint directories are refused. If the replaced directory cannot be deleted
+    (busy files on NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error
+    is raised, so a failed overwrite leaves the previous checkpoint where it was."""
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    check_target_dir(final_dir, overwrite)
     _fsync_dir(staging)
     replaced = None
-    if overwrite and os.path.exists(final_dir):
+    if overwrite and os.path.lexists(final_dir):
         replaced = f"{final_dir}{REPLACED_MARK}{secrets.randbits(31)}"
         os.rename(final_dir, replaced)
     try:
@@ -506,7 +608,7 @@ def check_json(name: str, value: Any) -> Any:
             if not math.isfinite(node):
                 raise CheckpointError(f"{name} at {where}: {node} is not finite and has no JSON form")
             return float(node)
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             out = {}
             for key, child in node.items():
                 if not isinstance(key, str):
@@ -560,6 +662,14 @@ def _refuse_staging(directory: str) -> None:
         raise IncompleteCheckpointError(
             f"{directory} is a staging directory; it becomes a checkpoint only when its save is finalized"
         )
+
+
+def _checked_world(world) -> dict:
+    """The index's record of the saving group, which ``load`` reads the group size of."""
+    size = world["group_size"]
+    if type(size) is not int or size < 1:
+        raise ValueError(f"the saving group's size is {size!r}, not a positive int")
+    return dict(world)
 
 
 def read_index(directory: str) -> Index:
@@ -637,3 +747,30 @@ def read_user_header(directory: str) -> dict:
 def data_file_name(world_rank: int, mesh_id: int, coord: Sequence[int]) -> str:
     """``data/w000_m0_d1-2.safetensors`` for world rank 0, mesh 0, coordinate (1, 2)."""
     return f"{DATA_DIR}/w{int(world_rank):03d}_m{int(mesh_id)}_d{'-'.join(str(int(c)) for c in coord)}.safetensors"
+
+
+def open_data_file(ckpt_dir: str, record: FileRecord) -> tuple[int, int, str]:
+    """Open one safetensors data file, verify its size and header length, and return ``(fd, data_start, path)``."""
+    path = os.path.join(ckpt_dir, record.path)
+    if not os.path.isfile(path):
+        raise CheckpointError(f"data file {path} listed in the index is missing")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        if size != record.nbytes:
+            raise IncompleteCheckpointError(
+                f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
+                "truncated or corrupt"
+            )
+        if size < 8:
+            raise IncompleteCheckpointError(f"data file {path} is {size} bytes; too short for a safetensors header")
+        # The data section starts after the 8-byte header length and the header, which readers do not need to parse.
+        (length,) = struct.unpack("<Q", pread_all(fd, 8, 0))
+        if 8 + length > size:
+            raise IncompleteCheckpointError(
+                f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
+            )
+        return fd, 8 + length, path
+    except BaseException:
+        os.close(fd)
+        raise

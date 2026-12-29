@@ -271,7 +271,7 @@ provision_ttsim() {
         quasar)
             architecture=quasar
             so_name=libttsim_qsr.so
-            soc_src="${REPO_ROOT}/tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml"
+            soc_src="${REPO_ROOT}/tt_metal/soc_descriptors/quasar_32_arch.yaml"
             ;;
         *)
             echo "ERROR: unknown --architecture '$architecture' (expected 'blackhole', 'wormhole', or 'quasar')" >&2

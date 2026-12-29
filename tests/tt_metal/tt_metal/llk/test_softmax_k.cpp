@@ -61,7 +61,7 @@ std::vector<float> run_softmax_k(
     }
 
     Program program = CreateProgram(mesh);
-    auto& cq = mesh.mesh_command_queue();
+    auto& cq = mesh.mesh_command_queue(0);
     auto make_buffer = [&](std::uint32_t bytes) {
         return distributed::MeshBuffer::create(
             distributed::ReplicatedBufferConfig{.size = bytes},

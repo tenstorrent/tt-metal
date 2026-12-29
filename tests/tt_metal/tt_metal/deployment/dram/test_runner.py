@@ -27,7 +27,17 @@ testmismatch = re.compile(
     f"({timeregex}).*Test \| \[bdf=(.*)\]\[device_id=(.*)\]"
     + " Mismatch on dram_controller=(.*) core (.*) pattern=(.*) repeat=(.*)"
     + " pass=(.*): failures=(.*), first_fail_classified_as=(.*),"
-    + " write_failures=(.*), read_failures=(.*), words_checked=(.*) .*"
+    + " write_failures=(\d+), read_failures=(\d+)(?:, words_checked=(\d+))?"
+)
+# Per-bank NCRISC DRAM bandwidth line emitted by log_bandwidth_summary() in test_dram.cpp.
+testdrambw = re.compile(
+    f"({timeregex}).*Test \| DRAM_BW bdf=(\S+) device_id=(\S+) bank=(\S+) bytes=(\S+) "
+    + "write_gbps=(\S+) read_gbps=(\S+) write_bpc=(\S+) read_bpc=(\S+)"
+)
+# Per-GDDR-module EDC telemetry line emitted by log_edc_counter_summary() in test_dram.cpp.
+testgddredc = re.compile(
+    f"({timeregex}).*Test \| GDDR_EDC bdf=(\S+) device_id=(\S+) module=(\S+) "
+    + "temp_top=(\S+) temp_bottom=(\S+) corr_rd=(\S+) corr_wr=(\S+) uncorr_rd=(\S+) uncorr_wr=(\S+)"
 )
 
 print_logs = True
@@ -38,6 +48,10 @@ class TestedBank:
     checked_bytes: int
     write_errors: int
     read_errors: int
+    write_gbps: float = 0.0
+    read_gbps: float = 0.0
+    write_bpc: float = 0.0
+    read_bpc: float = 0.0
 
     def to_dict(self):
         return self.__dict__
@@ -71,13 +85,18 @@ class TestRun:
         }
 
 
-def runs_to_json(runs: list[TestRun], **kwargs) -> str:
-    return json.dumps([r.to_dict() for r in runs], **kwargs)
+def results_to_dict(runs: list[TestRun], edc: list[dict]) -> dict:
+    """`edc` is the suite-level GDDR EDC read taken once after all tests (DRAM_TEST_EDC_CHECK=1)."""
+    return {"runs": [r.to_dict() for r in runs], "edc": edc}
 
 
-def runs_to_jsonf(fname: str, runs: list[TestRun], **kwargs) -> None:
+def runs_to_json(runs: list[TestRun], edc: list[dict], **kwargs) -> str:
+    return json.dumps(results_to_dict(runs, edc), **kwargs)
+
+
+def runs_to_jsonf(fname: str, runs: list[TestRun], edc: list[dict], **kwargs) -> None:
     with open(fname, "w") as f:
-        json.dump([r.to_dict() for r in runs], f, **kwargs)
+        json.dump(results_to_dict(runs, edc), f, **kwargs)
 
 
 class EventType(Enum):
@@ -86,6 +105,8 @@ class EventType(Enum):
     MISMATCH = auto()
     BDF = auto()
     BANKERROR = auto()
+    DRAMBW = auto()
+    GDDREDC = auto()
 
 
 @dataclass
@@ -137,7 +158,8 @@ def parse_mismatch(l: str) -> Optional[Event]:
         "first_fail_classified_as": m.group(10),
         "write_failures": int(m.group(11)),
         "read_failures": int(m.group(12)),
-        "words_checked": int(m.group(13)),
+        # log_dram_failure() in dram_base.cpp does not print words_checked; keep None when absent.
+        "words_checked": int(m.group(13)) if m.group(13) is not None else None,
     }
     # print(f"\tMISMATCH '{extra}'")
 
@@ -176,6 +198,47 @@ def parse_bankerror(l: str) -> Optional[Event]:
     return Event(EventType.BANKERROR, extra)
 
 
+def parse_drambw(l: str) -> Optional[Event]:
+    m = testdrambw.match(l)
+    if m is None:
+        return None
+
+    extra = {
+        "bdf": m.group(2),
+        "dev_id": m.group(3),
+        "bank": int(m.group(4)),
+        "bytes": int(m.group(5)),
+        "write_gbps": float(m.group(6)),
+        "read_gbps": float(m.group(7)),
+        "write_bpc": float(m.group(8)),
+        "read_bpc": float(m.group(9)),
+    }
+    # print(f"\tDRAMBW '{extra}'")
+
+    return Event(EventType.DRAMBW, extra)
+
+
+def parse_gddredc(l: str) -> Optional[Event]:
+    m = testgddredc.match(l)
+    if m is None:
+        return None
+
+    extra = {
+        "bdf": m.group(2),
+        "dev_id": m.group(3),
+        "module": int(m.group(4)),
+        "temp_top": float(m.group(5)),
+        "temp_bottom": float(m.group(6)),
+        "corr_rd": int(m.group(7)),
+        "corr_wr": int(m.group(8)),
+        "uncorr_rd": int(m.group(9)),
+        "uncorr_wr": int(m.group(10)),
+    }
+    # print(f"\tGDDREDC '{extra}'")
+
+    return Event(EventType.GDDREDC, extra)
+
+
 def parse_line(l: str, outf: Optional[TextIO]) -> Optional[Event]:
     if print_logs:
         print(f"l: {l}")
@@ -186,6 +249,8 @@ def parse_line(l: str, outf: Optional[TextIO]) -> Optional[Event]:
     parsers = [
         parse_teststart,
         parse_bankerror,
+        parse_drambw,
+        parse_gddredc,
         parse_mismatch,
         parse_testend,
         parse_bdf,
@@ -217,11 +282,14 @@ async def parse_logs(inf: asyncio.StreamReader, outf: Optional[TextIO]) -> list[
     return evs
 
 
-def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
+def parse_evs(evs: list[Event], bdfs: dict[str, str], edc: list[dict]) -> Iterator[TestRun]:
+    """Yields one TestRun per gtest test. GDDR EDC lines are suite-level (printed once after the
+    last test), so they are appended to `edc` instead of being attached to a test."""
     test: str = ""
     runs: list[TestRun] = []
     errors: list[dict] = []
     chips: dict[str, TestedChips] = {}
+    bank_error_banks: set[tuple[str, int]] = set()
 
     stresstest = "MeshDispatchFixture.TensixDeploymentEthernet05StressTest"
     drambidir = "MeshDispatchFixture.TensixDeploymentEthernet04DataIntegrityDramBidir"
@@ -241,15 +309,39 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
             runs.append(TestRun(test, errors, chips, e.extra["status"]))
             errors = []
             chips = {}
+            bank_error_banks = set()
         elif e.typ == EventType.MISMATCH:
             errors.append(e.extra)
+            # A failing bank must show up even when no DRAM_BW line follows. checked_bytes is
+            # unknown here, so DRAM_BW fills it in later. Mismatch counts are uint32 words.
+            ensure_chip(e.extra)
+            banks = chips[e.extra["dev_id"]].banks
+            if (e.extra["dev_id"], e.extra["bank"]) not in bank_error_banks:
+                bank = banks.setdefault(e.extra["bank"], TestedBank(0, 0, 0))
+                bank.write_errors += 4 * e.extra["write_failures"]
+                bank.read_errors += 4 * e.extra["read_failures"]
         elif e.typ == EventType.BDF:
             bdfs[e.extra["dev_id"]] = e.extra["bdf"]
         elif e.typ == EventType.BANKERROR:
             ensure_chip(e.extra)
             b = TestedBank(e.extra["checked_bytes"], e.extra["write_err"], e.extra["read_err"])
             chips[e.extra["dev_id"]].banks[e.extra["bank"]] = b
+            # A BANKERROR record is authoritative: later mismatches do not add to it.
+            bank_error_banks.add((e.extra["dev_id"], e.extra["bank"]))
             # print(chips)
+        elif e.typ == EventType.DRAMBW:
+            ensure_chip(e.extra)
+            banks = chips[e.extra["dev_id"]].banks
+            bank = banks.setdefault(e.extra["bank"], TestedBank(0, 0, 0))
+            if bank.checked_bytes == 0:
+                bank.checked_bytes = e.extra["bytes"]
+            bank.write_gbps = e.extra["write_gbps"]
+            bank.read_gbps = e.extra["read_gbps"]
+            bank.write_bpc = e.extra["write_bpc"]
+            bank.read_bpc = e.extra["read_bpc"]
+        elif e.typ == EventType.GDDREDC:
+            bdfs[e.extra["dev_id"]] = e.extra["bdf"]
+            edc.append(e.extra)
 
     yield from runs
 
@@ -313,8 +405,75 @@ def print_test_summaries(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO
         print_test_summary(r, bdfs, outf)
 
 
-def print_results(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO = stdout):
+def print_test_bandwidth_summary(r: TestRun, bdfs: dict[str, str], outf: TextIO = stdout):
+    """Per-controller NCRISC DRAM bandwidth as read/write GB/s (from the DRAM_BW log lines).
+
+    Separate from the PASS/FAIL summary; cells show "<read>/<write>" GB/s, or "-" when no
+    bandwidth was reported for that controller.
+    """
+    header = ["chip id", "bdf"]
+    for i in range(8):
+        header.append(f"D{i}")
+
+    rows = []
+    for d in range(32):
+        if not str(d) in bdfs:
+            continue
+        chip = r.chips.get(str(d))
+        row = [d, bdfs[str(d)]]
+        for i in range(8):
+            bank = chip.banks.get(i) if chip else None
+            if bank is not None and (bank.read_gbps or bank.write_gbps):
+                row.append(f"{bank.read_gbps:.1f}/{bank.write_gbps:.1f}")
+            else:
+                row.append("-")
+        rows.append(row)
+
+    rows.sort(key=lambda x: x[1])
+
+    print(table(f"{shortname(r.name)} bandwidth GB/s (read/write)", header, rows), file=outf)
+
+
+def print_test_bandwidth_summaries(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO = stdout):
+    for r in runs:
+        print_test_bandwidth_summary(r, bdfs, outf)
+
+
+def print_edc_summary(edc: list[dict], outf: TextIO = stdout):
+    """Per-GDDR-module EDC telemetry as a bordered table, one metric per cell.
+
+    Read once at the end of the suite, only when run with DRAM_TEST_EDC_CHECK=1 (Blackhole
+    firmware telemetry). Counters are cumulative since reset; corrected saturates at 255.
+    """
+    if not edc:
+        return
+
+    header = ["chip id", "bdf", "GDDR", "TempTop", "TempBot", "CorrRd", "CorrWr", "UncorrRd", "UncorrWr"]
+    rows = []
+    for e in edc:
+        rows.append(
+            [
+                e["dev_id"],
+                e["bdf"],
+                e["module"],
+                f'{e["temp_top"]:.1f}C',
+                f'{e["temp_bottom"]:.1f}C',
+                e["corr_rd"],
+                e["corr_wr"],
+                e["uncorr_rd"],
+                e["uncorr_wr"],
+            ]
+        )
+
+    rows.sort(key=lambda x: (x[1], int(x[2])))
+
+    print(table("GDDR EDC telemetry (end of suite)", header, rows), file=outf)
+
+
+def print_results(runs: list[TestRun], bdfs: dict[str, str], edc: list[dict], outf: TextIO = stdout):
     print_test_summaries(runs, bdfs, outf)
+    print_test_bandwidth_summaries(runs, bdfs, outf)
+    print_edc_summary(edc, outf)
     print_summary(runs, outf)
 
 
@@ -365,7 +524,7 @@ async def main():
         print(f"Writing logs to '{logpath}'")
 
     if opts.i:
-        evs = await parse_file(opts.i)
+        evs = await parse_file(opts.i, logf)
     else:
         program = "build/test/tt_metal/unit_tests_deployment"
         args = ["--gtest_filter=*DramDeployment_*"]
@@ -382,18 +541,19 @@ async def main():
 
     # pprint.pp(evs)
     bdfs = {}
-    runs = list(parse_evs(evs, bdfs))
+    edc: list[dict] = []
+    runs = list(parse_evs(evs, bdfs, edc))
     # pprint.pp(runs)
     # pprint.pp(bdfs)
-    # print(runs_to_json(runs, sort_keys=True, indent=4))
+    # print(runs_to_json(runs, edc, sort_keys=True, indent=4))
 
     if not opts.n:
-        print_results(runs, bdfs)
+        print_results(runs, bdfs, edc)
 
     if logf:
-        print_results(runs, bdfs, logf)
+        print_results(runs, bdfs, edc, logf)
 
-    runs_to_jsonf(logfile, runs, sort_keys=True, indent=4)
+    runs_to_jsonf(logfile, runs, edc, sort_keys=True, indent=4)
 
     # gtest exits 0 on skipped or unmatched tests, so every selected test must have actually passed.
     if not opts.i:

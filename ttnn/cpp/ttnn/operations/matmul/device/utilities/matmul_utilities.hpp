@@ -37,6 +37,14 @@ inline bool fused_matmul_bias_row_broadcastable(const std::optional<const Tensor
     return shape[-2] == 1;
 }
 
+// True when a fused bias is DRAM WIDTH_SHARDED exactly like a DRAM WIDTH_SHARDED in1: same bank grid, orientation and
+// shard width, with tiles of the same width. Each bank then holds, from offset 0, the bias tiles of the in1 columns
+// stored in that bank, so the in1 readers of the DRAM-sharded and 2D mcast factories can fetch the bias bank by bank at
+// in1's offsets. Any other bias (DRAM interleaved, the ttnn.from_torch default; L1; another sharding) has to be read by
+// page id.
+bool fused_bias_sharded_like_dram_width_sharded_in1(
+    const tt::tt_metal::TensorSpec& bias_spec, const tt::tt_metal::TensorSpec& in1_spec);
+
 // Sharded out CB is the shard buffer, which holds the output of one batch. With B>1 the compute kernel would wait
 // forever for space for the second batch.
 inline void validate_block_sharded_output_batch(

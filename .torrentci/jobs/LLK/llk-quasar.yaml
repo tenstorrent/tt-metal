@@ -4,6 +4,7 @@ jobs:
   - id: llk-quasar-g1
     name: LLK Quasar on ttsim (1/2)
     description: Run PR Gate LLK Quasar tests group 1/2 on the ttsim simulator (no card)
+    needs: [ttsim-lib-qsr]
     runs-on:
       kubernetes:
         os: linux
@@ -20,12 +21,25 @@ jobs:
           limits:
             memory: 80Gi
             ephemeral-storage: 30Gi
+    artifacts:
+      restore:
+        - from-job: ttsim-lib-qsr
+          name: ttsim-sim-qsr
+          path: sim.tar
     env:
       CHIP_ARCH: quasar
+      # The restored library and its SoC descriptor; with this set the regression
+      # script skips its own release download and digest lookup on api.github.com.
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
       TT_METAL_SLOW_DISPATCH_MODE: '1'
       TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
+      - id: install-ttsim
+        kind: shell
+        shell:
+          run:
+            - tar -xf sim.tar
       - id: setup
         kind: shell
         shell:
@@ -42,6 +56,7 @@ jobs:
   - id: llk-quasar-g2
     name: LLK Quasar on ttsim (2/2)
     description: Run PR Gate LLK Quasar tests group 2/2 on the ttsim simulator (no card)
+    needs: [ttsim-lib-qsr]
     runs-on:
       kubernetes:
         os: linux
@@ -58,12 +73,25 @@ jobs:
           limits:
             memory: 80Gi
             ephemeral-storage: 30Gi
+    artifacts:
+      restore:
+        - from-job: ttsim-lib-qsr
+          name: ttsim-sim-qsr
+          path: sim.tar
     env:
       CHIP_ARCH: quasar
+      # The restored library and its SoC descriptor; with this set the regression
+      # script skips its own release download and digest lookup on api.github.com.
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
       TT_METAL_SLOW_DISPATCH_MODE: '1'
       TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
+      - id: install-ttsim
+        kind: shell
+        shell:
+          run:
+            - tar -xf sim.tar
       - id: setup
         kind: shell
         shell:

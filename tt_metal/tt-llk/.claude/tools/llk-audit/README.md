@@ -188,7 +188,7 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    consuming-instruction direction (Confluence "Every Conceivable TTSync Detail",
    1340276980), so mmio-race reports those as `AUTOTTSYNC_ORDERED` rather than
    race candidates — it does NOT cover an MMIO *read* awaiting a multi-cycle
-   result (`wait_*_idle`), nor the `EN_SUBDIVIDED` cross-unpacker corner.
+   result (`wait_*_idle`).
 
 ## Validated against ground truth
 

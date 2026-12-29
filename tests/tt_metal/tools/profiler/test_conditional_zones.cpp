@@ -67,7 +67,7 @@ void RunConditionalZones(const std::shared_ptr<distributed::MeshDevice>& mesh_de
         tt_metal::ComputeConfig{.defines = kernel_defines});
 
     workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 }
 
 int main() {

@@ -705,6 +705,7 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         if requested_k < k:
             return SpecReject(reason=f"requested_k={requested_k} < engine K={k}", supported_k=(k,))
         try:
+            from models.demos.blackhole.qwen36.tt.kv_cache_spec import paged_kv_dtype_bytes
             from models.demos.blackhole.qwen36.tt.spec_engine import spec_memory_costs
             from models.demos.blackhole.qwen36.tt.spec_step import rope_table_rows
 
@@ -729,6 +730,7 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
                 max_seq_len=mc.max_model_len,
                 gdn_state_in_blocks=True,
                 rope_table_rows=rope_table_rows(mc.max_model_len),
+                kv_dtype_bytes=paged_kv_dtype_bytes(),
             )
             # costs are for the whole batch: per_seq scales with B, fixed is shared
             per_seq = math.ceil((costs["per_seq"]["total"] + costs["fixed"]["total"]) / max_num_seqs)

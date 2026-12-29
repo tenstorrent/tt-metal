@@ -14,6 +14,7 @@ from helpers.llk_params import (
     MathOperation,
     PerfRunType,
     Transpose,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import input_output_formats, parametrize
@@ -42,8 +43,10 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+    VECTOR_MODE,
     fp32_bits,
 )
+from helpers.tile_constants import MAX_FACE_ELEMENTS, MAX_TILE_ELEMENTS
 
 # The scalar is a swept axis: zero, unity, a sign flip, a large multiplier, and a value
 # small enough to matter against the tolerance. Kept deliberately small -- inputs are
@@ -81,6 +84,20 @@ def _scalar_bits_for(mathop, scalar):
 # ops (add/sub/mul/div/rsub) and both dest-accumulation modes.
 _DEFAULT_TENSOR_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
+# The faces each VectorMode makes the SFPU dispatch process. The other faces keep
+# the datacopied input.
+_PROCESSED_FACES = {
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.RC: (0, 1, 2, 3),
+}
+
+
+def _processed_mask(vector_mode, num_elements):
+    """Bool mask over the flat, tile- and face-ordered operand: True where the op ran."""
+    face = (torch.arange(num_elements) % MAX_TILE_ELEMENTS) // MAX_FACE_ELEMENTS
+    return torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+
 
 def _run_sfpu_binop_scalar(
     formats,
@@ -89,6 +106,7 @@ def _run_sfpu_binop_scalar(
     scalar=_PRESUBMIT_SCALAR,
     input_dimensions=[32, 32],
     spec_A=None,
+    vector_mode=VectorMode.RC,
     *,
     is_perf=False,
     perf_report=None,
@@ -102,8 +120,9 @@ def _run_sfpu_binop_scalar(
     and check the full result. Perf runs require ``perf_report`` and skip stimuli,
     golden generation, and result checks, so ``spec_A`` is ignored.
 
-    ``input_dimensions`` and ``loop_factor`` set the shared kernel's tile and outer
-    loops. ``run_types`` selects measured perf paths. ``iterations`` is a catalog
+    ``vector_mode`` selects the faces the op runs on; the other faces must come back
+    as the datacopied input. ``input_dimensions`` and ``loop_factor`` set the shared
+    kernel's tile and outer loops. ``run_types`` selects measured perf paths. ``iterations`` is a catalog
     placeholder; the SFPU operation itself uses eight iterations per face.
     """
     if is_perf and perf_report is None:
@@ -137,6 +156,7 @@ def _run_sfpu_binop_scalar(
     templates = [
         SFPU_BINOP_MODE(mathop),
         SFPU_UNARY_SCALAR(scalar_bits),
+        VECTOR_MODE(vector_mode),
         APPROX_MODE(_APPROX_MODE),
         ITERATIONS(iterations),
         TILE_COUNT(tile_cnt_A),
@@ -186,6 +206,11 @@ def _run_sfpu_binop_scalar(
     torch_format = format_dict[formats.output_format]
     golden_tensor = torch.tensor(golden, dtype=torch_format).flatten()
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format).flatten()
+    # Faces the vector mode skips hold the datacopied input, which is exact in both formats.
+    skipped = ~_processed_mask(vector_mode, golden_tensor.numel())
+    golden_tensor[skipped] = src_A.flatten()[: golden_tensor.numel()].to(torch_format)[
+        skipped
+    ]
 
     # The whole contract, step budget included, as the binary and ternary drivers gate:
     # every Scalar* row was measured over this driver's own variants. The mode the
@@ -216,10 +241,28 @@ _SCALAR_OPS = [
     MathOperation.ScalarRsub,
 ]
 
-SFPU_BINOP_SCALAR_SWEEP = dict(
+_SFPU_BINOP_SCALAR_BASE_SWEEP = dict(
     formats=_SCALAR_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     mathop=_SCALAR_OPS,
+)
+
+# Production passes VectorMode.C / R only to add_unary_tile and mul_unary_tile
+# (sdpa LSE sigmoid_sub, bge_m3 encoder sdpa); the other ops run RC only.
+_PARTIAL_VECTOR_MODE_OPS = (MathOperation.ScalarAdd, MathOperation.ScalarMul)
+
+
+def _vector_modes(mathop):
+    if mathop in _PARTIAL_VECTOR_MODE_OPS:
+        return [VectorMode.RC, VectorMode.R, VectorMode.C]
+    return [VectorMode.RC]
+
+
+# Shared with perf_sfpu_binop_scalar.py. The nightly variants below keep the base
+# sweep: they vary the scalar or the tensor stimuli, not the face selection.
+SFPU_BINOP_SCALAR_SWEEP = dict(
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
+    vector_mode=_vector_modes,
 )
 
 
@@ -235,14 +278,20 @@ def _skip_unsupported(formats, dest_acc, mathop, scalar):
 
 
 @parametrize(**SFPU_BINOP_SCALAR_SWEEP)
-def test_sfpu_binop_scalar(formats, dest_acc, mathop):
+def test_sfpu_binop_scalar(formats, dest_acc, mathop, vector_mode):
     _skip_unsupported(formats, dest_acc, mathop, _PRESUBMIT_SCALAR)
-    _run_sfpu_binop_scalar(formats, dest_acc, mathop, scalar=_PRESUBMIT_SCALAR)
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc,
+        mathop,
+        scalar=_PRESUBMIT_SCALAR,
+        vector_mode=vector_mode,
+    )
 
 
 @pytest.mark.nightly
 @parametrize(
-    **SFPU_BINOP_SCALAR_SWEEP,
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
     input_dimensions=[[96, 96]],
     loop_factor=[4],
 )
@@ -263,7 +312,7 @@ def test_sfpu_binop_scalar_multi_tile(
 
 @pytest.mark.nightly
 @parametrize(
-    **SFPU_BINOP_SCALAR_SWEEP,
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
     scalar=list(_NIGHTLY_SCALARS),
 )
 def test_sfpu_binop_scalar_values(formats, dest_acc, mathop, scalar):
@@ -290,7 +339,7 @@ def test_sfpu_binop_scalar_values(formats, dest_acc, mathop, scalar):
 # only meaningful while the result stays in range: |scalar| > 8, and +/-tiny / +/-large on the
 # tensor operand. That is the pattern sfpu_accuracy_budget_*.yaml uses for pow and xlogy.
 @pytest.mark.nightly
-@parametrize(**SFPU_BINOP_SCALAR_SWEEP)
+@parametrize(**_SFPU_BINOP_SCALAR_BASE_SWEEP)
 def test_sfpu_binop_scalar_edges(formats, dest_acc, mathop):
     """Drive IEEE specials through the tensor operand of each scalar binop."""
     _skip_unsupported(formats, dest_acc, mathop, _PRESUBMIT_SCALAR)

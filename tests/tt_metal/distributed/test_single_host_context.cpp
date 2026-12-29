@@ -4,9 +4,12 @@
 
 #include "tt_metal/distributed/multihost/single_host_context.hpp"
 
+#include <tt-metalium/experimental/distributed_context.hpp>
+
 #include <array>
 #include <cstddef>
 #include <stdexcept>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -98,6 +101,19 @@ TEST(SingleHostContextTest, AllToAllCopiesAndRejectsMismatchedSizes) {
         std::runtime_error);
 }
 
+// A string tag is a string: a literal 0, which would convert to a null std::string_view, does not compile. (Templates,
+// so that the calls are checked as requirements rather than compiled.)
+template <typename Context>
+concept TakesStringTag = requires(const Context& context, ttsl::Span<int> ranks) {
+    experimental::DistributedContext::create_sub_context(context, ranks, "tag");
+};
+template <typename Context>
+concept TakesLiteralZeroTag = requires(const Context& context, ttsl::Span<int> ranks) {
+    experimental::DistributedContext::create_sub_context(context, ranks, 0);
+};
+static_assert(TakesStringTag<DistributedContext>);
+static_assert(!TakesLiteralZeroTag<DistributedContext>);
+
 TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     const SingleHostContext single_host_context;
 
@@ -111,7 +127,25 @@ TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     ASSERT_NE(sub_context, nullptr);
     EXPECT_EQ(*sub_context->size(), 1);
     std::array<int, 2> two_ranks = {0, 1};
-    EXPECT_THROW((void)single_host_context.create_sub_context(two_ranks), std::runtime_error);
+    EXPECT_THROW((void)single_host_context.create_sub_context(two_ranks), std::invalid_argument);
+    std::array<int, 2> repeated = {0, 0};
+    EXPECT_THROW((void)single_host_context.create_sub_context(repeated), std::invalid_argument);
+    EXPECT_THROW((void)single_host_context.create_sub_context(ttsl::Span<int>{}), std::invalid_argument);
+    EXPECT_TRUE(experimental::DistributedContext::supports_tagged_sub_context(single_host_context));
+    const ContextPtr tagged =
+        experimental::DistributedContext::create_sub_context(single_host_context, self, "tt-metal.test.tag");
+    ASSERT_NE(tagged, nullptr);
+    EXPECT_EQ(*tagged->size(), 1);
+    EXPECT_THROW(
+        (void)experimental::DistributedContext::create_sub_context(single_host_context, two_ranks, "tt-metal.test.tag"),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)experimental::DistributedContext::create_sub_context(single_host_context, self, std::string_view{}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)experimental::DistributedContext::create_sub_context(
+            single_host_context, self, std::string_view("a\0b", 3)),
+        std::invalid_argument);
 
     std::array<int, 1> translated = {-1};
     single_host_context.translate_ranks_to_other_ctx(self, duplicate, translated);

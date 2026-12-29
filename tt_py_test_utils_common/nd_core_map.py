@@ -14,13 +14,15 @@ Two kinds of map, chosen by what the test declares to OpTestBase:
                        (1D matmul with interleaved output), instead of block (r, c) -> core (c, r)
     nd_core_transpose  optional: block (r, c) -> core (r, c), for ops that put M on cores_x
                        (2D matmul with transpose_mcast)
-  per-tile owner tables, built from the op's own work split (SDPA, binary_ng, sharded outputs):
+  per-tile owner tables, built from the op's own work split (SDPA, binary_ng, sharded and sliced conv2d outputs):
     see "Per-tile owner tables" below
 
 Reading the pattern: in a 2D multicast matmul one input is forwarded core to core along each row
 and the other down each column. So a single failing core points at that core, while a run of
 cores along one row or column can also be a bad forwarding hop into the run on that axis.
 """
+
+import re
 
 import torch
 
@@ -273,7 +275,7 @@ def classify(cores, grid=None):
 # --- Per-tile owner tables ------------------------------------------------------------------------------------------
 #
 # For outputs whose core assignment is not one rectangular block per core (SDPA's (batch, head, q-chunk) split,
-# contiguous tile ranges that wrap across rows, sharded outputs), the mapping is an explicit table:
+# contiguous tile ranges that wrap across rows, sharded and sliced conv outputs), the mapping is an explicit table:
 #
 #   owner[tr, tc] = index into `cores` of the core that computed and wrote output tile (tr, tc), or -1 for none
 #
@@ -408,13 +410,132 @@ def shard_owner_index(rows, cols, layout, shard_shape, grid, orientation_row_maj
     return idx, cores
 
 
+def tile_owner(owner_at, shape):
+    """Per-tile owner table from an element-level owner function, for layouts whose edges need not be tile aligned.
+    owner_at(rows, cols) -> core index per element (-1: none), on the physical 2D view of a [1, 1, rows, cols] tensor.
+    A tile is credited to a core only if every row of it, at both its first and last column, has that owner; a tile
+    that straddles two owners (an unaligned shard or slice edge) gets -1, so its mismatches count as unowned instead
+    of being credited to a guess."""
+    rows_t, cols_t, lead, _, _ = physical_tile_grid(shape)
+    if lead != 1:
+        raise ValueError(f"tile_owner takes a [1, 1, rows, cols] view, got {tuple(shape)}")
+    n_rows, n_cols = shape[-2], shape[-1]
+    r = torch.arange(rows_t * TILE, dtype=torch.int64).clamp(max=n_rows - 1)
+    start = torch.arange(cols_t, dtype=torch.int64) * TILE
+    c = torch.stack([start, (start + TILE - 1).clamp(max=n_cols - 1)], 1).reshape(-1)
+    idx = owner_at(r.unsqueeze(1).expand(len(r), len(c)), c.unsqueeze(0).expand(len(r), len(c)))
+    idx = idx.reshape(rows_t, TILE, cols_t, 2)
+    lo, hi = idx.amin(dim=(1, 3)), idx.amax(dim=(1, 3))
+    return torch.where(lo == hi, lo, torch.full_like(lo, -1)).contiguous()
+
+
 def owner_sharded(shape, layout, shard_shape, grid, orientation_row_major):
     """Sharded output whose shards are computed and written by the core holding them (true for matmul and conv2d
-    sharded outputs). The table is in whole tiles, so shard edges must be tile aligned."""
-    if shard_shape[0] % TILE or shard_shape[1] % TILE:
-        raise ValueError(f"shard shape {shard_shape} is not tile aligned")
+    sharded outputs). Shard edges that are not tile aligned leave the straddling tiles unowned (tile_owner)."""
     rows_t, cols_t, *_ = physical_tile_grid(shape)
-    rows = (torch.arange(rows_t, dtype=torch.int64) * TILE).unsqueeze(1).expand(rows_t, cols_t)
-    cols = (torch.arange(cols_t, dtype=torch.int64) * TILE).unsqueeze(0).expand(rows_t, cols_t)
-    idx, cores = shard_owner_index(rows, cols, layout, shard_shape, grid, orientation_row_major)
-    return idx.contiguous(), cores
+    if shard_shape[0] % TILE == 0 and shard_shape[1] % TILE == 0:
+        rows = (torch.arange(rows_t, dtype=torch.int64) * TILE).unsqueeze(1).expand(rows_t, cols_t)
+        cols = (torch.arange(cols_t, dtype=torch.int64) * TILE).unsqueeze(0).expand(rows_t, cols_t)
+        idx, cores = shard_owner_index(rows, cols, layout, shard_shape, grid, orientation_row_major)
+        return idx.contiguous(), cores
+    _, cores = shard_owner_index(
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        layout,
+        shard_shape,
+        grid,
+        orientation_row_major,
+    )
+    # tile_owner reads the [1, 1, rows, cols] view; leading dims > 1 pad each block separately and are refused there
+    owner = tile_owner(
+        lambda r, c: shard_owner_index(r, c, layout, shard_shape, grid, orientation_row_major)[0],
+        list(shape) if len(shape) >= 2 else [1, shape[-1]],
+    )
+    return owner, cores
+
+
+def _rows(shape):
+    rows = 1
+    for d in shape[:-1]:
+        rows *= d
+    return rows
+
+
+def owner_conv_slices(shape, out_h, out_w, slices):
+    """conv2d run in DRAM slices (op_slicing.cpp): each slice computes the output box n in [n0, n1), h in [h0, h1),
+    w in [w0, w1) into its own sharded L1 tensor (local row = ((n - n0) * (h1 - h0) + (h - h0)) * (w1 - w0) + (w - w0)),
+    which slice_write copies from the same cores into the DRAM output.
+    `slices` = [(n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major)], as recorded from that call's graph
+    capture. The output's rows are (n * out_h + h) * out_w + w. Tiles that straddle two slices, two image rows or two
+    shards (widths or shard shapes not multiples of 32) are left unowned (tile_owner)."""
+    image = out_h * out_w
+    index = {}
+    for *_, layout, shard_shape, grid, row_major in slices:
+        for c in shard_owner_index(
+            torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), layout, shard_shape, grid, row_major
+        )[1]:
+            index.setdefault(c, len(index))
+
+    def owner_at(rows, cols):
+        n, rem = rows // image, rows % image
+        h, w = rem // out_w, rem % out_w
+        owner = torch.full_like(rows, -1)
+        for n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major in slices:
+            inside = (n >= n0) & (n < n1) & (h >= h0) & (h < h1) & (w >= w0) & (w < w1)
+            if not inside.any():
+                continue
+            local = ((n - n0) * (h1 - h0) + (h - h0)) * (w1 - w0) + (w - w0)
+            idx, cores = shard_owner_index(local, cols, layout, shard_shape, grid, row_major)
+            remap = torch.tensor([index[c] for c in cores] + [-1], dtype=torch.int64)
+            owner[inside] = remap[idx[inside]]
+        return owner
+
+    owner = tile_owner(owner_at, [1, 1, _rows(shape), shape[-1]])
+    all_cores = [None] * len(index)
+    for c, i in index.items():
+        all_cores[i] = c
+    return owner, all_cores
+
+
+_SHARD_RE = re.compile(
+    r"memory_layout=TensorMemoryLayout::(HEIGHT|WIDTH|BLOCK)_SHARDED[^)]*?shard_spec=ShardSpec\{grid=(\[.*?\]), "
+    r"shape=\[(\d+), (\d+)\], orientation=ShardOrientation::(ROW_MAJOR|COL_MAJOR)\}"
+)
+# One core range as the capture prints it: {"start":{"x":0,"y":0},"end":{"x":7,"y":9}. The printed list is not
+# valid JSON (a closing brace short per range), so the ranges are read with this pattern instead of a JSON parser.
+_RANGE_RE = re.compile(r'"start":\{"x":(\d+),"y":(\d+)\},"end":\{"x":(\d+),"y":(\d+)\}')
+_SHAPE_RE = re.compile(r"Shape\(\[([0-9, ]+)\]\)")
+
+
+def _shard_from_text(text):
+    """(layout, (shard h, shard w), [((x0, y0), (x1, y1))], row_major) of the first sharded memory config in text."""
+    m = _SHARD_RE.search(text)
+    if m is None:
+        raise ValueError("no sharded memory config in the captured arguments")
+    grid = [((int(a), int(b)), (int(c), int(d))) for a, b, c, d in _RANGE_RE.findall(m.group(2))]
+    if not grid:
+        raise ValueError(f"no core range in shard grid {m.group(2)!r}")
+    return m.group(1), (int(m.group(3)), int(m.group(4))), grid, m.group(5) == "ROW_MAJOR"
+
+
+def conv_slices_from_graph(graph):
+    """One conv2d call's output layout from its RunMode.NORMAL graph capture: (slices, whole).
+    slices: in run order, [(n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major)] with n/h/w the NHWC output
+    range each slice writes (SliceWriteDeviceOperation after the conv: begins/ends) and the shard spec of that slice's
+    conv output (slice_write's input, written from the cores holding it).
+    whole: (layout, shard_shape, grid, row_major) of a conv run in one piece and moved to DRAM by ShardedToInterleaved
+    after it, or None. Both empty when neither appears (the output stayed sharded: read its own shard spec)."""
+    starts = sorted((n for n in graph if n.get("node_type") == "function_start"), key=lambda n: n.get("counter", 0))
+    slices, whole, after_conv = [], None, False
+    for n in starts:
+        name = (n.get("params") or {}).get("name", "")
+        args = [str(a) for a in (n.get("arguments") or [])]
+        if name == "Conv2dDeviceOperation":
+            after_conv = True
+        elif name == "SliceWriteDeviceOperation" and after_conv and len(args) >= 2:
+            begins, ends = ([int(v) for v in m.split(",")] for m in _SHAPE_RE.findall(args[0])[:2])
+            layout, shard, grid, row_major = _shard_from_text(args[1])
+            slices.append((begins[0], ends[0], begins[1], ends[1], begins[2], ends[2], layout, shard, grid, row_major))
+        elif name == "ShardedToInterleavedDeviceOperation" and after_conv and len(args) >= 2 and whole is None:
+            whole = _shard_from_text(args[1])
+    return (slices, None) if slices else ([], whole)

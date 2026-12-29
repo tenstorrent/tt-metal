@@ -14,7 +14,7 @@
 // Id-free (2.0) block matmul kernel, classic circular buffers. Mirrors matmul_block_legacy.cpp exactly (same
 // compile args {ct_dim, rt_dim, kt_dim}, same single-block structure) but drives the block matmul with the
 // id-free ops: one LLKOperand per input (in0 -> SrcB, in1 -> SrcA), format+geometry as compile-time NTTPs,
-// with the L1 base address + the runtime block dims as the only runtime state. hw_startup + pack are legacy
+// with the block dims as template args and the L1 base address as the only runtime state. hw_startup + pack are legacy
 // CB-id in BOTH kernels; only the matmul_block_init / matmul_block calls differ, isolating them. Output must be
 // bit-identical to matmul_block_legacy.cpp.
 void kernel_main() {
@@ -38,14 +38,13 @@ void kernel_main() {
 
     // hw_startup + pack stay legacy CB-id in both kernels; only matmul_block(_init) is id-free here.
     compute_kernel_hw_startup<SrcOrder::Reverse>(tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16);
-    experimental::matmul_block_init(
-        In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()), false, ct_dim, rt_dim, kt_dim);
+    experimental::matmul_block_init<ct_dim, rt_dim, kt_dim>(In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()));
 
     tile_regs_acquire();
     cb0.wait_front(in0_block_tile_cnt);
     cb1.wait_front(in1_block_tile_cnt);
-    experimental::matmul_block(
-        In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()), 0, 0, 0, ct_dim, rt_dim, kt_dim);
+    experimental::matmul_block<ct_dim, rt_dim, kt_dim>(
+        In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()), 0, 0, 0);
     cb0.pop_front(in0_block_tile_cnt);
     cb1.pop_front(in1_block_tile_cnt);
     tile_regs_commit();

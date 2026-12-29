@@ -6,6 +6,7 @@
 #include <random>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -14,9 +15,9 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 /*
- * 1. Host creates one vector of data.
+ * 1. Host creates one vector of data and converts it to the tiled layout.
  * 2. Device eltwise performs a unary SFPU operation on the data.
- * 3. Read result back and compare to golden.
+ * 3. Read result back, convert it back to row-major and compare to golden.
  * */
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
@@ -31,7 +32,7 @@ int main() {
 
         // In Metalium, submitting operations to the device is done through a command queue. This includes
         // uploading/downloading data to/from the device, and executing programs.
-        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
         // A program is a collection of kernels. Note that unlike OpenCL/CUDA where every core must run the
         // same kernel at a given time. Metalium allows you to run different kernels on different cores
         // simultaneously.
@@ -45,6 +46,9 @@ int main() {
         constexpr uint32_t n_tiles = 64;
         constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
         constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
+        // The input is a row-major matrix that is one tile high and n_tiles tiles wide.
+        constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+        constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
 
         // Allocate DRAM buffers for the input and output data.
         distributed::DeviceLocalBufferConfig dram_config{
@@ -113,10 +117,14 @@ int main() {
             v = bfloat16(dist(rng));
         }
 
+        // The device works on 32x32 tiles, each stored as four 16x16 faces, so convert the row-major data to that
+        // tiled layout before the upload. src0_vec stays row-major for the golden check below.
+        std::vector<bfloat16> src0_tiled = tilize_nfaces(src0_vec, n_rows, n_cols);
+
         // Write the data on host to the input buffer on the device.
         // setting blocking to false allows us to overlap the data movement and following host operations (
         // setting kerenel args) in this case
-        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/false);
+        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_tiled, /*blocking=*/false);
 
         // Set up the runtime arguments for the kernels.
         SetRuntimeArgs(program, eltwise_sfpu_kernel_id, core, {n_tiles});
@@ -139,6 +147,8 @@ int main() {
         // Read the result (from shard at mesh coordinate {0,0} on a unit mesh) and compare to our expected result.
         std::vector<bfloat16> result_vec;
         distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+        // The result comes back in the tiled layout. Convert it back to row-major to compare it with src0_vec.
+        result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
         // Compute the same thing on CPU for comparison
 

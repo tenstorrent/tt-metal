@@ -9,6 +9,8 @@
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -69,7 +71,8 @@ public:
     virtual void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const = 0;
     // Fills the relay block of the router's runtime args (UDM). Not present when no relay is connected.
     virtual void fill_relay_block(RouterRelay& relay) const = 0;
-    virtual void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const = 0;
+    // Each VC's downstream sender channel slot count, as VC{v}_DOWNSTREAM_SENDER_NUM_BUFFERS named CT args.
+    virtual void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const = 0;
 
     // Add connection to local tensix (relay in UDM mode)
     virtual void add_local_tensix_connection(const SenderWorkerAdapterSpec&, eth_chan_directions, tt::tt_metal::CoreCoord) = 0;
@@ -168,7 +171,7 @@ private:
         uint32_t vc_idx,
         const std::function<uint32_t(tt::tt_metal::CoreCoord)>& get_noc_ord) const;
 
-    void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const override;
+    void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const override;
 
     std::unordered_set<uint32_t> downstream_edms_connected_by_vc_set;
 

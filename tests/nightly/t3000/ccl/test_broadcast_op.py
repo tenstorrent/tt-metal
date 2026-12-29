@@ -242,9 +242,11 @@ def run_broadcast_impl(
                 passed = False
                 assert eq, f"{i} FAILED: {output}"
 
+    # Every iteration uses a different input and output buffer, so one entry means that
+    # calls 2..num_iters hit the cache and still produced the right outputs (checked above).
     assert (
-        mesh_device.num_program_cache_entries() == 1 or mesh_device.num_program_cache_entries() == num_iters
-    ), f"Device has {mesh_device.num_program_cache_entries()} program cache entries"
+        mesh_device.num_program_cache_entries() == 1
+    ), f"Expected 1 program cache entry over {num_iters} iterations, got {mesh_device.num_program_cache_entries()}"
     mesh_device.reset_sub_device_stall_group()
     mesh_device.clear_loaded_sub_device_manager()
     if not passed:

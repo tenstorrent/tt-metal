@@ -289,6 +289,19 @@ def _synthetic_column_sets(source):
     )
 
 
+def test_compile_only_params_add_no_columns():
+    groups = _synthetic_column_sets(
+        """
+def _run():
+    return PerfConfig(
+        "sources/a.cpp",
+        templates=[LOOP_FACTOR(1), compile_only(NUM_FACES())],
+    )
+"""
+    )
+    assert list(groups) == [frozenset({"loop_factor"})]
+
+
 def test_nested_helper_folds_into_its_parent():
     groups = _synthetic_column_sets(
         """
@@ -513,7 +526,7 @@ def test_runner_selection_skips_blaze_and_follows_real_helper(tmp_path, monkeypa
 
 
 # Run mode, not a sweep parameter: published, deliberately never in the catalog.
-NOT_A_SWEEP_COLUMN = {"speed_of_light"}
+NOT_A_SWEEP_COLUMN = {"speed_of_light", "accounting_version"}
 
 
 def _published_test_columns(module_filename: str) -> set:
@@ -752,6 +765,14 @@ def _configs_with_duplicate_param_types():
                     for elt in kw.value.elts:
                         if not isinstance(elt, ast.Call):
                             continue
+                        # compile_only(X(...)) is the parameter X
+                        if (
+                            isinstance(elt.func, ast.Name)
+                            and elt.func.id == "compile_only"
+                            and len(elt.args) == 1
+                            and isinstance(elt.args[0], ast.Call)
+                        ):
+                            elt = elt.args[0]
                         # X(...) -> "X";  module.X(...) -> "X"
                         if isinstance(elt.func, ast.Name):
                             names.append(elt.func.id)

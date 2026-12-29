@@ -2,43 +2,38 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tuple>
+#include <type_traits>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t compute_output_cb_id = get_compile_time_arg_val(0);
-constexpr uint32_t page_size = get_compile_time_arg_val(1);
-constexpr uint32_t num_cores_to_be_used = get_compile_time_arg_val(2);
-constexpr uint32_t input_tensor_Wt = get_compile_time_arg_val(3);
-constexpr uint32_t slice_Wt = get_compile_time_arg_val(4);
-constexpr uint32_t num_output_tensors = get_compile_time_arg_val(5);
-
-constexpr uint32_t initial_ct_idx = 6;
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t num_cores_to_be_used = get_arg(args::num_cores_to_be_used);
+constexpr uint32_t input_tensor_Wt = get_arg(args::input_tensor_Wt);
+constexpr uint32_t slice_Wt = get_arg(args::slice_Wt);
+constexpr uint32_t num_output_tensors = std::tuple_size_v<std::remove_cv_t<decltype(tensor::outputs)>>;
 
 void kernel_main() {
     Noc noc;
 
-    CircularBuffer cb_compute_output(compute_output_cb_id);
+    DataflowBuffer cb_compute_output(dfb::out);
 
-    uint32_t arg_idx = 0;
-
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_slice_row_offset = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_pages_read_in_row = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
+    const uint32_t start_slice_row_offset = get_arg(args::start_slice_row_offset);
+    const uint32_t start_pages_read_in_row = get_arg(args::start_pages_read_in_row);
 
     constexpr uint32_t one_tile = 1;
 
     // TensorAccessors
-    constexpr auto output_slice_tensor_accessor_args_tuple =
-        make_tensor_accessor_args_tuple<num_output_tensors, initial_ct_idx + num_output_tensors>();
-    const auto output_slice_tensor_accessor_tuple =
-        make_tensor_accessor_tuple(output_slice_tensor_accessor_args_tuple, arg_idx);
+    const auto output_slice_tensor_accessor_tuple = make_tensor_accessors(tensor::outputs);
     const auto output_slice_tensor_accessors =
         make_abstract_tensor_accessor_wrappers(output_slice_tensor_accessor_tuple);
-    arg_idx += num_output_tensors;
 
     uint32_t slice_row_offset = start_slice_row_offset;
     uint32_t pages_read_in_row = start_pages_read_in_row;

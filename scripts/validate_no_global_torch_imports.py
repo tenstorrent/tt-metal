@@ -4,16 +4,21 @@
 
 """Reject a module-level torch import under ttnn/ttnn.
 
+Function, class, and lambda bodies may import torch. examples/ and two files stay exempt.
 With filenames, only those files are checked. This is what pre-commit passes.
-With no filenames, or when this script is among them, the whole ttnn/ttnn tree is scanned.
+With no filenames, or when this script or the shared loader is among them, the whole ttnn/ttnn tree is scanned.
 """
 
 import ast
 import sys
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve()
-TTNN_DIR = SCRIPT.parent.parent / "ttnn" / "ttnn"
+from python_imports import SCRIPT as _SHARED_LOADER
+from python_imports import parse_failure, parse_python, read_python_bytes, requests_full_audit, select_python_files
+
+_SCRIPT = Path(__file__).resolve()
+_REPO_ROOT = _SCRIPT.parents[1]
+TTNN_DIR = _REPO_ROOT / "ttnn" / "ttnn"
 # Allowed to import torch at module scope, relative to TTNN_DIR.
 EXCEPTION_DIRS = ("examples",)
 EXCEPTION_FILES = (
@@ -71,34 +76,51 @@ def is_exception(rel):
     return rel.as_posix() in EXCEPTION_FILES
 
 
-def check_file(filepath):
-    with open(filepath, "r", encoding="utf-8") as file:
-        try:
-            code = file.read()
-            tree = ast.parse(code)
-            visitor = TorchImportVisitor()
-            visitor.visit(tree)
-            return visitor.global_torch_imports
-        except SyntaxError:
-            return [(0, f"Failed to parse {filepath}")]
+def violations_in_tree(tree):
+    visitor = TorchImportVisitor()
+    visitor.visit(tree)
+    return visitor.global_torch_imports
 
 
-def iter_files(filenames):
-    if filenames:
-        for name in filenames:
-            path = Path(name)
-            if not path.is_absolute():
-                path = Path.cwd() / path
-            if path.suffix != ".py" or not path.is_file():
-                continue
-            rel = ttnn_relative(path)
-            if rel is not None and not is_exception(rel):
-                yield path
-        return
-    for path in TTNN_DIR.rglob("*.py"):
+def violations_in(path):
+    path = path.resolve()
+    rel = path.relative_to(_REPO_ROOT).as_posix()
+    try:
+        tree = parse_python(read_python_bytes(path), path)
+    except SyntaxError as exc:
+        return [parse_failure(rel, exc)]
+    return [f"{rel}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
+
+
+def _audit_triggers():
+    return (_SCRIPT, _SHARED_LOADER)
+
+
+def _arguments_from_cwd(argv):
+    # A relative CLI path is the caller's file, not a path from the repo root.
+    converted = []
+    for arg in argv:
+        path = Path(arg)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        converted.append(str(path))
+    return converted
+
+
+def checks_whole_tree(argv):
+    # No paths, or this script or the shared loader, selects the whole tree.
+    argv = _arguments_from_cwd(argv)
+    return not argv or requests_full_audit(argv, _REPO_ROOT, _audit_triggers())
+
+
+def paths_to_check(argv):
+    selected = []
+    argv = _arguments_from_cwd(argv)
+    for path in select_python_files(argv, _REPO_ROOT, TTNN_DIR, _audit_triggers()):
         rel = ttnn_relative(path)
         if path.is_file() and rel is not None and not is_exception(rel):
-            yield path
+            selected.append(path)
+    return selected
 
 
 def main(argv=None):
@@ -106,13 +128,10 @@ def main(argv=None):
         print(f"Error: ttnn directory not found at {TTNN_DIR}")
         return 1
 
-    filenames = sys.argv[1:] if argv is None else argv
-    if any(Path(name).resolve() == SCRIPT for name in filenames):
-        filenames = []
+    argv = sys.argv[1:] if argv is None else argv
     violations = []
-    for filepath in iter_files(filenames):
-        for line, import_stmt in check_file(filepath):
-            violations.append(f"{filepath}:{line}: {import_stmt}")
+    for path in paths_to_check(argv):
+        violations.extend(violations_in(path))
 
     if violations:
         print("Global torch imports found:")
@@ -120,10 +139,10 @@ def main(argv=None):
             print(violation)
         return 1
 
-    if filenames:
-        print("No global torch imports found in the given files.")
-    else:
+    if checks_whole_tree(argv):
         print("No global torch imports found in ttnn/ directory.")
+    else:
+        print("No global torch imports found in the given files.")
     return 0
 
 

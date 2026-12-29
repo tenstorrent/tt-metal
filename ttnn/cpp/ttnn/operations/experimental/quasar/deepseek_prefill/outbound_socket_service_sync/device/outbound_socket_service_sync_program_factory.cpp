@@ -96,7 +96,7 @@ ProgramDescriptor OutboundSocketServiceSyncProgramFactory::create_descriptor(
     TensorAccessorArgs(input_buffer).append_to(ct_args);
     ct_args.push_back(static_cast<uint32_t>(num_extra));
     if (num_extra > 0) {
-        TensorAccessorArgs(tensor_args.extra_inputs[0].buffer()).append_to(ct_args);
+        TensorAccessorArgs(tensor_args.extra_inputs[0].mesh_tensor()).append_to(ct_args);
     }
     if (has_metadata) {
         TensorAccessorArgs(metadata_buffer).append_to(ct_args);
@@ -147,7 +147,7 @@ ProgramDescriptor OutboundSocketServiceSyncProgramFactory::create_descriptor(
         for (size_t s = 0; s < num_extra; ++s) {
             const auto [seg_start, seg_end] = worker_slice(args.extra_num_pages[s], i);
             Buffer* seg_backing = tensor_args.extra_backings[s].buffer();
-            rt_args.push_back(tensor_args.extra_inputs[s].buffer());
+            rt_args.push_back(tensor_args.extra_inputs[s].mesh_tensor());
             rt_args.push_back(seg_backing);
             rt_args.push_back(args.extra_page_sizes[s]);
             rt_args.push_back(static_cast<uint32_t>(seg_backing->aligned_page_size()));
