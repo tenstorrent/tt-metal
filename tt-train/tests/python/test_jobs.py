@@ -1473,10 +1473,19 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
     from ttml.distributed_checkpointing import canonical_parameters
 
     # 3 steps so step 2's partial-gradient all-reduce on lora_A feeds into step 3's forward pass.
+    # Use fp32 master weights so 1-chip vs 2-chip TP weight deltas measure TP parity instead of 1-ULP bf16 rounding
+    # on lora_A (at |w| ~ 0.1, one bf16 ULP is ~1e-3 == lr).
+    tp_base_cfg = job_config(
+        tied_hf_dir,
+        max_steps=3,
+        precision={"master_dtype": "float32"},
+        eval_on_start=False,
+        eval_on_end=False,
+    )
     one_record = Record()
     one_job = TrainingJob([one_record], dataset=provider())
     try:
-        one_job.setup(job_config(tied_hf_dir, max_steps=3, eval_on_start=False, eval_on_end=False))
+        one_job.setup(tp_base_cfg)
         trainable_names = [n for n, p in one_job.built.model.parameters().items() if p.get_requires_grad()]
         one_init = {k: v.astype(np.float32) for k, v in canonical_parameters(one_job.built.model, trainable_names)}
         one_job.train()
@@ -1528,7 +1537,7 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
     record = Record()
     tp_check = _TpCheck()
     cfg = {
-        **job_config(tied_hf_dir, max_steps=3, eval_on_start=False, eval_on_end=False),
+        **tp_base_cfg,
         "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
     }
     with fresh_metal_env((1, 2), what="a tensor-parallel run"):
