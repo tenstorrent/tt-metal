@@ -1044,15 +1044,16 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
 }
 
 void ProgramImpl::register_socket_parameter(
-    const SocketParamName& name,
+    const SocketParameter& parameter,
     const distributed::MeshDevice& device,
     const distributed::MeshCoordinateRange& devices) {
     if (!metal2_registry_) {
         metal2_registry_ = Metal2NameRegistry{};
     }
     const auto [it, inserted] = metal2_registry_->socket_parameters.try_emplace(
-        name, RegisteredSocketParameter{.device = &device, .devices = devices});
-    TT_FATAL(inserted, "Duplicate {} parameter name: {}", SocketTypeName(name), SocketParamString(name));
+        parameter.name, RegisteredSocketParameter{.parameter = parameter, .device = &device, .devices = devices});
+    TT_FATAL(
+        inserted, "Duplicate {} parameter name: {}", SocketTypeName(parameter.name), SocketParamString(parameter.name));
 }
 
 const std::unordered_map<SocketParamName, ProgramImpl::RegisteredSocketParameter>& ProgramImpl::get_socket_parameters()

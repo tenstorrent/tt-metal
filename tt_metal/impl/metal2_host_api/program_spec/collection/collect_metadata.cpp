@@ -71,12 +71,13 @@ void CollectNameLookups(const ProgramSpec& spec, CollectedSpecData& collected) {
         TT_FATAL(inserted, "Duplicate PrefetcherPipeParameter name '{}'", pipe_parameter.unique_id);
     }
 
-    for (const SocketParamName& name : SocketParameterNames(spec)) {
+    for (const SocketParameter& parameter : SocketParameters(spec)) {
+        auto [it, inserted] = collected.socket_parameter_by_name.try_emplace(parameter.name, parameter);
         TT_FATAL(
-            collected.socket_parameter_names.insert(name).second,
+            inserted,
             "Duplicate {}Parameter name '{}'",
-            SocketTypeName(name),
-            SocketParamString(name));
+            SocketTypeName(parameter.name),
+            SocketParamString(parameter.name));
     }
 }
 
@@ -197,7 +198,7 @@ void CollectResourceUsers(const ProgramSpec& spec, CollectedSpecData& collected)
         }
         for (const SocketBinding& binding : SocketBindings(kernel)) {
             TT_FATAL(
-                collected.socket_parameter_names.contains(binding.parameter_name),
+                collected.socket_parameter_by_name.contains(binding.parameter_name),
                 "Kernel '{}' references unknown {}Parameter '{}'",
                 kernel.unique_id,
                 SocketTypeName(binding.parameter_name),

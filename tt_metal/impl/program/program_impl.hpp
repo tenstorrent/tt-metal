@@ -763,13 +763,14 @@ public:
     // was built for (a bound socket must live on that mesh and have an endpoint core on each device of the range).
     // A socket parameter as the Program was built for it.
     struct RegisteredSocketParameter {
+        SocketParameter parameter;
         const distributed::MeshDevice* device = nullptr;
         distributed::MeshCoordinateRange devices;
     };
-    // Records the socket parameter `name` with the mesh and the device range that the Program was built for.
+    // Records `parameter` with the mesh and the device range that the Program was built for.
     // side-effect: get_socket_parameters() holds this record.
     void register_socket_parameter(
-        const SocketParamName& name,
+        const SocketParameter& parameter,
         const distributed::MeshDevice& device,
         const distributed::MeshCoordinateRange& devices);
     const std::unordered_map<SocketParamName, RegisteredSocketParameter>& get_socket_parameters() const;

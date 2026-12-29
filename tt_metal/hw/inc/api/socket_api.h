@@ -267,15 +267,13 @@ SocketReceiverInterface create_receiver_socket_interface(const MeshSocketBinding
     return create_receiver_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }
 
-// Builds the sender interface of the host-device socket bound as `token` (Metal 2.0 kernels).
-// precondition: the socket supplied for the binding is a D2HSocket.
-SocketSenderInterface create_sender_socket_interface(const HostDeviceSocketBindingToken& token) {
+// Builds the sender interface of the D2HSocket bound as `token` (Metal 2.0 kernels).
+SocketSenderInterface create_sender_socket_interface(const D2HSocketBindingToken& token) {
     return create_sender_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }
 
-// Builds the receiver interface of the host-device socket bound as `token` (Metal 2.0 kernels).
-// precondition: the socket supplied for the binding is an H2DSocket.
-SocketReceiverInterface create_receiver_socket_interface(const HostDeviceSocketBindingToken& token) {
+// Builds the receiver interface of the H2DSocket bound as `token` (Metal 2.0 kernels).
+SocketReceiverInterface create_receiver_socket_interface(const H2DSocketBindingToken& token) {
     return create_receiver_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }
 #endif

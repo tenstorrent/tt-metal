@@ -227,8 +227,9 @@ struct GlobalSemaphoreBindingHandle {
 // Program::set_program_run_args writes the bound socket's config buffer address into the word at addr_crta_word.
 struct SocketBindingHandle {
     std::string accessor_name;       // user-facing identifier (kernel symbol in `mesh_socket::` or
-                                     // `host_device_socket::`, after the type of the parameter)
+                                     // `host_device_socket::`, after the token type)
     SocketParamName parameter_name;  // refers back to the program-level socket parameter
+    SocketTokenType token_type = SocketTokenType::MESH_SOCKET;  // type of the kernel symbol
     uint32_t addr_crta_word = 0;     // word index of the address slot within the kernel's CRTA buffer
 };
 
@@ -466,7 +467,7 @@ public:
     void process_mesh_socket_binding_handles(
         std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
     void process_host_device_socket_binding_handles(
-        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word, bool is_h2d)>) const override;
     const std::vector<SocketBindingHandle>& socket_binding_handles() const { return socket_binding_handles_; }
     void set_socket_binding_handles(std::vector<SocketBindingHandle> handles) {
         socket_binding_handles_ = std::move(handles);

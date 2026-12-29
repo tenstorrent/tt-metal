@@ -420,6 +420,7 @@ LoweredKernel LowerKernel(
         socket_handles.push_back(SocketBindingHandle{
             .accessor_name = binding.accessor_name,
             .parameter_name = binding.parameter_name,
+            .token_type = TokenTypeOf(collected.socket_parameter_by_name.at(binding.parameter_name)),
             .addr_crta_word = ta_bindings.crta_layout.vararg_section_offset});
         ++ta_bindings.crta_layout.vararg_section_offset;
     }

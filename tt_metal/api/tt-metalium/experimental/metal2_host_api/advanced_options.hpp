@@ -130,7 +130,7 @@ struct ProgramAdvancedOptions {
     // Host-device socket parameters (experimental)
     ////////////////////////////////////////////////////////////////////////////////
 
-    // HostDeviceSocketParameters name each H2DSocket or D2HSocket the Program's kernels use.
+    // HostDeviceSocketParameters name each H2DSocket or D2HSocket the Program's kernels use, and declare its type.
     // The actual socket objects are supplied via AdvancedProgramRunArgs::host_device_socket_args.
     // Each parameter must be bound by one kernel, on one node (KernelAdvancedOptions::host_device_socket_bindings).
     // See host_device_socket_parameter.hpp.
@@ -696,11 +696,12 @@ struct AdvancedProgramRunArgs {
     //  For EVERY HostDeviceSocketParameter in the ProgramSpec, when calling Program::set_program_run_args.
     //  For any SUBSET of HostDeviceSocketParameters, when calling Program::update_program_run_args.
     //
-    // The supplied socket MUST live on the MeshDevice the Program was built for. Its endpoint core MUST be a
-    // Tensix core, and it MUST be the node of the kernel that binds the parameter, on the device of the Program.
+    // The supplied socket MUST be of the type that the parameter declares (HostDeviceSocketParameter::type), and it
+    // MUST live on the MeshDevice the Program was built for. Its endpoint core MUST be a Tensix core, and it MUST be
+    // the node of the kernel that binds the parameter, on the device of the Program.
     // A connector (H2DSocket::connect or D2HSocket::connect) is not accepted, because it has no MeshDevice.
     //
-    // A different socket may be supplied for each Program execution.
+    // A different socket of the declared type may be supplied for each Program execution.
     //
     // CAUTION: H2DSocket and D2HSocket are RAII objects. The user is responsible for keeping the socket alive
     //          until the last Program execution that uses it has completed on the device. A stale binding

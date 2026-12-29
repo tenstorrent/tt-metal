@@ -127,8 +127,11 @@ ProgramSpec MakeEchoSpecForTest() {
         .work_units = {
             WorkUnitSpec{.name = "echo", .kernels = {KernelSpecName{"echo"}}, .target_nodes = kEndpoint.core_coord}}};
     spec.advanced_options.host_device_socket_parameters = {
-        HostDeviceSocketParameter{.unique_id = HostDeviceSocketParamName{"from_host"}},
-        HostDeviceSocketParameter{.unique_id = HostDeviceSocketParamName{"to_host"}}};
+        HostDeviceSocketParameter{
+            .unique_id = HostDeviceSocketParamName{"from_host"},
+            .type = HostDeviceSocketParameter::H2D{H2DMode::HOST_PUSH}},
+        HostDeviceSocketParameter{
+            .unique_id = HostDeviceSocketParamName{"to_host"}, .type = HostDeviceSocketParameter::D2H{}}};
     return spec;
 }
 

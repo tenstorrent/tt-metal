@@ -415,17 +415,17 @@ void Kernel::process_global_semaphore_binding_handles(
 void Kernel::process_mesh_socket_binding_handles(
     std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)> callback) const {
     for (const auto& handle : this->socket_binding_handles_) {
-        if (std::holds_alternative<experimental::MeshSocketParamName>(handle.parameter_name)) {
+        if (handle.token_type == SocketTokenType::MESH_SOCKET) {
             callback(handle.accessor_name, handle.addr_crta_word);
         }
     }
 }
 
 void Kernel::process_host_device_socket_binding_handles(
-    std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)> callback) const {
+    std::function<void(const std::string& accessor_name, uint32_t addr_crta_word, bool is_h2d)> callback) const {
     for (const auto& handle : this->socket_binding_handles_) {
-        if (std::holds_alternative<experimental::HostDeviceSocketParamName>(handle.parameter_name)) {
-            callback(handle.accessor_name, handle.addr_crta_word);
+        if (handle.token_type != SocketTokenType::MESH_SOCKET) {
+            callback(handle.accessor_name, handle.addr_crta_word, handle.token_type == SocketTokenType::H2D_SOCKET);
         }
     }
 }
@@ -873,11 +873,11 @@ uint64_t Kernel::compute_hash() const {
         hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
     }
     // Socket binding handles: the address word index is baked into the generated `mesh_socket::` or
-    // `host_device_socket::` token, and the type of the parameter selects the namespace. The parameter name is omitted,
-    // as it does not appear in the generated headers.
+    // `host_device_socket::` token, and the token type selects the namespace and the C++ type of the token. The
+    // parameter name and the H2DMode are omitted, as they do not appear in the generated headers.
     hasher.update(static_cast<uint64_t>(this->socket_binding_handles_.size()));
     for (const auto& handle : this->socket_binding_handles_) {
-        hasher.update(static_cast<uint64_t>(handle.parameter_name.index()));
+        hasher.update(static_cast<uint64_t>(handle.token_type));
         hasher.update(handle.accessor_name);
         hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
     }

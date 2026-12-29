@@ -323,9 +323,10 @@ public:
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `host_device_socket::` namespace
     //  - addr_crta_word: word index, within the kernel's CRTA buffer, of the word holding the
     //    bound H2DSocket's or D2HSocket's config buffer address
+    //  - is_h2d: true when the binding is for an H2DSocket, false when it is for a D2HSocket
     virtual void process_host_device_socket_binding_handles(
         // NOLINTNEXTLINE(performance-unnecessary-value-param)
-        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const {}
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word, bool is_h2d)>) const {}
 
     // Fabric connection binding callback (Metal 2.0):
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `fabric::` namespace

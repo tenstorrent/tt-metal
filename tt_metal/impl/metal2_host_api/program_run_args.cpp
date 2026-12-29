@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
@@ -539,6 +540,30 @@ void ValidateSocketEndpoint(const SocketParamName& param_name, const HostDeviceS
         SocketParamString(param_name));
 }
 
+// Checks that the socket supplied for `parameter` is of the type that `parameter` declares.
+void ValidateSocketType(const SocketParameter& /*parameter*/, const distributed::MeshSocket& /*socket*/) {
+    // A MeshSocketParameter declares no type.
+}
+void ValidateSocketType(const SocketParameter& parameter, const distributed::H2DSocket& socket) {
+    const auto* declared = std::get_if<experimental::HostDeviceSocketParameter::H2D>(&*parameter.host_device_type);
+    TT_FATAL(
+        declared != nullptr,
+        "HostDeviceSocketArgument for '{}' supplies an H2DSocket, but the parameter declares a D2HSocket.",
+        SocketParamString(parameter.name));
+    TT_FATAL(
+        declared->mode == socket.get_h2d_mode(),
+        "HostDeviceSocketArgument for '{}' supplies an H2DSocket in mode {}, but the parameter declares mode {}.",
+        SocketParamString(parameter.name),
+        enchantum::to_string(socket.get_h2d_mode()),
+        enchantum::to_string(declared->mode));
+}
+void ValidateSocketType(const SocketParameter& parameter, const distributed::D2HSocket& /*socket*/) {
+    TT_FATAL(
+        std::holds_alternative<experimental::HostDeviceSocketParameter::D2H>(*parameter.host_device_type),
+        "HostDeviceSocketArgument for '{}' supplies a D2HSocket, but the parameter declares an H2DSocket.",
+        SocketParamString(parameter.name));
+}
+
 // Checks that `endpoint_cores`, the endpoint cores of the socket supplied for parameter `param_name`, include every
 // node of every kernel that binds the parameter, on every device of the Program.
 void ValidateSocketEndpointCores(
@@ -587,6 +612,7 @@ void ValidateSocketArgs(const Program& program, const SuppliedSockets& sockets, 
         std::visit(
             [&](const auto& ref) {
                 ValidateSocketEndpoint(param_name, ref.get());
+                ValidateSocketType(parameter->second.parameter, ref.get());
                 TT_FATAL(
                     ref.get().get_mesh_device() == parameter->second.device,
                     "{}Argument for '{}' supplies a {} created on a different MeshDevice than the one this "

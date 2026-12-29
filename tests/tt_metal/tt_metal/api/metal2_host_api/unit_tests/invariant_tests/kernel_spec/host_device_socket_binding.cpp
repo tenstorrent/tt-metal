@@ -32,8 +32,9 @@ using test_helpers::ProgramSpecTestQuasar;
 constexpr size_t kDmKernel = 0;
 constexpr size_t kComputeKernel = 1;
 
-HostDeviceSocketParameter MakeParameterForTest(const std::string& name) {
-    return HostDeviceSocketParameter{.unique_id = HostDeviceSocketParamName{name}};
+HostDeviceSocketParameter MakeD2HParameterForTest(const std::string& name) {
+    return HostDeviceSocketParameter{
+        .unique_id = HostDeviceSocketParamName{name}, .type = HostDeviceSocketParameter::D2H{}};
 }
 
 HostDeviceSocketBinding MakeBindingForTest(const std::string& parameter, const std::string& accessor) {
@@ -53,7 +54,7 @@ ProgramSpec MakeGen1SpecWithDMKernelsOnTwoNodesForTest() {
 TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingIsAccepted) {
     // A data-movement kernel that binds a declared HostDeviceSocketParameter builds a Program.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
@@ -61,7 +62,7 @@ TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingIsAccepted) {
 TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBoundOnTwoNodesFails) {
     // Kernels on two nodes cannot bind the same host-device socket, because it has one endpoint core.
     ProgramSpec spec = MakeGen1SpecWithDMKernelsOnTwoNodesForTest();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     spec.kernels.back().advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_THAT(
@@ -77,7 +78,7 @@ TEST(HostDeviceSocketBindingTwoDevices, CPU_HostDeviceSocketInProgramOnTwoDevice
     std::shared_ptr<distributed::MeshDevice> mesh_device =
         distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(distributed::MeshShape{1, 2}));
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_THAT(
         [&] { Program(*mesh_device, spec); },
@@ -88,7 +89,7 @@ TEST(HostDeviceSocketBindingTwoDevices, CPU_HostDeviceSocketInProgramOnTwoDevice
 TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBoundTwiceByOneKernelFails) {
     // One kernel cannot bind the same socket through two accessors.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {
         MakeBindingForTest("out", "a"), MakeBindingForTest("out", "b")};
     EXPECT_THAT(
@@ -110,7 +111,7 @@ TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingToUnknownParameterFails) 
 TEST_F(ProgramSpecTestGen1, CPU_UnboundHostDeviceSocketParameterFails) {
     // Every HostDeviceSocketParameter must be bound by a kernel.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("unused")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("unused")};
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::runtime_error>(
@@ -120,7 +121,8 @@ TEST_F(ProgramSpecTestGen1, CPU_UnboundHostDeviceSocketParameterFails) {
 TEST_F(ProgramSpecTestGen1, CPU_DuplicateHostDeviceSocketParameterFails) {
     // Two HostDeviceSocketParameters cannot have the same name.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out"), MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {
+        MakeD2HParameterForTest("out"), MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
@@ -131,7 +133,7 @@ TEST_F(ProgramSpecTestGen1, CPU_DuplicateHostDeviceSocketParameterFails) {
 TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingOnComputeKernelFails) {
     // Only data-movement kernels can bind a socket.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kComputeKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
@@ -142,9 +144,10 @@ TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingOnComputeKernelFails) {
 TEST_F(ProgramSpecTestGen1, CPU_DuplicateHostDeviceSocketAccessorNameFails) {
     // The accessor names of one kernel's socket bindings must be unique.
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("in"), MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {
+        MakeD2HParameterForTest("first"), MakeD2HParameterForTest("second")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {
-        MakeBindingForTest("in", "dup"), MakeBindingForTest("out", "dup")};
+        MakeBindingForTest("first", "dup"), MakeBindingForTest("second", "dup")};
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::runtime_error>(
@@ -154,7 +157,7 @@ TEST_F(ProgramSpecTestGen1, CPU_DuplicateHostDeviceSocketAccessorNameFails) {
 TEST_F(ProgramSpecTestQuasar, CPU_HostDeviceSocketBindingOnQuasarFails) {
     // A Quasar kernel cannot bind a host-device socket.
     ProgramSpec spec = MakeMinimalValidProgramSpec();
-    spec.advanced_options.host_device_socket_parameters = {MakeParameterForTest("out")};
+    spec.advanced_options.host_device_socket_parameters = {MakeD2HParameterForTest("out")};
     spec.kernels[kDmKernel].advanced_options.host_device_socket_bindings = {MakeBindingForTest("out", "out")};
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },

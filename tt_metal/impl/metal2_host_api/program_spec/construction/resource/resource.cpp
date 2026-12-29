@@ -88,14 +88,15 @@ ProgramResources RegisterResources(
     for (const auto& parameter : spec.global_semaphore_parameters) {
         program_impl.register_global_semaphore_parameter(parameter.unique_id.get(), mesh_device);
     }
-    for (const SocketParamName& name : SocketParameterNames(spec)) {
+    for (const SocketParameter& parameter : SocketParameters(spec)) {
         TT_FATAL(
-            std::holds_alternative<experimental::MeshSocketParamName>(name) || devices.shape().mesh_size() == 1,
+            std::holds_alternative<experimental::MeshSocketParamName>(parameter.name) ||
+                devices.shape().mesh_size() == 1,
             "HostDeviceSocketParameter '{}' is in a Program that runs on {} devices, but a host-device socket has one "
             "endpoint core, on one device. Build the Program for the device of the socket.",
-            SocketParamString(name),
+            SocketParamString(parameter.name),
             devices.shape().mesh_size());
-        program_impl.register_socket_parameter(name, mesh_device, devices);
+        program_impl.register_socket_parameter(parameter, mesh_device, devices);
     }
     resources.dfbs = RegisterDataflowBuffers(spec, collected, risc_masks, mesh_device.arch(), program_impl);
 

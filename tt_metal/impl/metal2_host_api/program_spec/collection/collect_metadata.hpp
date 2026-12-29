@@ -5,7 +5,6 @@
 #pragma once
 
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
@@ -42,7 +41,7 @@ struct CollectedSpecData {
     std::unordered_map<experimental::PrefetcherPipeParamName, const experimental::PrefetcherPipeParameter*>
         prefetcher_pipe_by_name;
     // The MeshSocketParameters and the HostDeviceSocketParameters.
-    std::unordered_set<SocketParamName> socket_parameter_names;
+    std::unordered_map<SocketParamName, SocketParameter> socket_parameter_by_name;
 
     // ------------------------------------------------------------------------
     // Resource -> Users lookups.
@@ -87,7 +86,7 @@ struct CollectedSpecData {
     // Tracks which kernels bind a given socket parameter.
     //
     // Invariants:
-    // - Every key is in socket_parameter_names.
+    // - Every key is a key in socket_parameter_by_name.
     // - Every vector is non-empty.
     // - Every pointer is non-nullptr.
     // - Every pointer k is the registered kernel: kernel_by_name[k->unique_id] == k.

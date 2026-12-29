@@ -66,7 +66,8 @@ void ValidateSocketBindings(const KernelSpec& kernel, tt::ARCH arch) {
 }
 
 void ValidateSocketParametersUsed(const ValidationContext& ctx) {
-    for (const SocketParamName& name : SocketParameterNames(ctx.spec)) {
+    for (const SocketParameter& parameter : SocketParameters(ctx.spec)) {
+        const SocketParamName& name = parameter.name;
         const auto binders = ctx.collected.socket_binders.find(name);
         TT_FATAL(
             binders != ctx.collected.socket_binders.end(),

@@ -17,15 +17,24 @@ const std::string& SocketParamString(const SocketParamName& name) {
     return std::visit([](const auto& typed_name) -> const std::string& { return typed_name.get(); }, name);
 }
 
-std::vector<SocketParamName> SocketParameterNames(const ProgramSpec& spec) {
-    std::vector<SocketParamName> names;
+SocketTokenType TokenTypeOf(const SocketParameter& parameter) {
+    if (!parameter.host_device_type.has_value()) {
+        return SocketTokenType::MESH_SOCKET;
+    }
+    return std::holds_alternative<experimental::HostDeviceSocketParameter::H2D>(*parameter.host_device_type)
+               ? SocketTokenType::H2D_SOCKET
+               : SocketTokenType::D2H_SOCKET;
+}
+
+std::vector<SocketParameter> SocketParameters(const ProgramSpec& spec) {
+    std::vector<SocketParameter> parameters;
     for (const auto& parameter : spec.advanced_options.mesh_socket_parameters) {
-        names.emplace_back(parameter.unique_id);
+        parameters.push_back({.name = parameter.unique_id, .host_device_type = std::nullopt});
     }
     for (const auto& parameter : spec.advanced_options.host_device_socket_parameters) {
-        names.emplace_back(parameter.unique_id);
+        parameters.push_back({.name = parameter.unique_id, .host_device_type = parameter.type});
     }
-    return names;
+    return parameters;
 }
 
 std::vector<SocketBinding> SocketBindings(const KernelSpec& kernel) {

@@ -9,6 +9,7 @@
 #include <gmock/gmock.h>
 #include <vector>
 
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
@@ -20,6 +21,7 @@ namespace tt::tt_metal::experimental {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
+using distributed::H2DMode;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::ProgramSpecTestGen1;
@@ -51,6 +53,40 @@ void kernel_main() {
 }
 )";
 
+constexpr const char* kReceiveSource = R"(
+#include "api/dataflow/dataflow_api.h"
+#include "api/socket_api.h"
+
+void kernel_main() {
+    SocketReceiverInterface socket = create_receiver_socket_interface(host_device_socket::socket);
+    update_socket_config(socket);
+}
+)";
+
+constexpr const char* kSendSource = R"(
+#include "api/dataflow/dataflow_api.h"
+#include "api/socket_api.h"
+
+void kernel_main() {
+    SocketSenderInterface socket = create_sender_socket_interface(host_device_socket::socket);
+    update_socket_config(socket);
+}
+)";
+
+// A data-movement kernel with the code `source` that binds a host-device socket of type `type` as
+// host_device_socket::socket.
+ProgramSpec MakeSpecWithSocketKernelForTest(const char* source, decltype(HostDeviceSocketParameter::type) type) {
+    KernelSpec kernel = MakeMinimalGen1DMKernel("kernel");
+    kernel.source = KernelSpec::SourceCode{source};
+    kernel.advanced_options.host_device_socket_bindings = {
+        {.host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
+    ProgramSpec spec{.name = "host_device_socket_type", .kernels = {kernel}};
+    spec.advanced_options.host_device_socket_parameters = {
+        {.unique_id = HostDeviceSocketParamName{"socket"}, .type = type}};
+    spec.work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"kernel"})};
+    return spec;
+}
+
 TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingJITSmoke) {
     // A kernel that builds its socket interfaces from host_device_socket:: tokens compiles.
     KernelSpec echo = MakeMinimalGen1DMKernel("echo");
@@ -60,7 +96,8 @@ TEST_F(ProgramSpecTestGen1, CPU_HostDeviceSocketBindingJITSmoke) {
         {.host_device_socket_parameter_name = HostDeviceSocketParamName{"out"}, .accessor_name = "out"}};
     ProgramSpec spec{.name = "host_device_socket_smoke", .kernels = {echo}};
     spec.advanced_options.host_device_socket_parameters = {
-        {.unique_id = HostDeviceSocketParamName{"in"}}, {.unique_id = HostDeviceSocketParamName{"out"}}};
+        {.unique_id = HostDeviceSocketParamName{"in"}, .type = HostDeviceSocketParameter::H2D{H2DMode::HOST_PUSH}},
+        {.unique_id = HostDeviceSocketParamName{"out"}, .type = HostDeviceSocketParameter::D2H{}}};
     spec.work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"echo"})};
     Program program(*mesh_device_, spec);
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
@@ -76,10 +113,29 @@ TEST_F(ProgramSpecTestGen1, CPU_MeshSocketAndHostDeviceSocketInOneKernelJITSmoke
         {.host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
     ProgramSpec spec{.name = "mesh_to_host_smoke", .kernels = {bridge}};
     spec.advanced_options.mesh_socket_parameters = {{.unique_id = MeshSocketParamName{"socket"}}};
-    spec.advanced_options.host_device_socket_parameters = {{.unique_id = HostDeviceSocketParamName{"socket"}}};
+    spec.advanced_options.host_device_socket_parameters = {
+        {.unique_id = HostDeviceSocketParamName{"socket"}, .type = HostDeviceSocketParameter::D2H{}}};
     spec.work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"bridge"})};
     Program program(*mesh_device_, spec);
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_ReceiverKernelCompilesOnlyForAnH2DSocket) {
+    // A kernel that receives from a host-device socket compiles for an H2DSocket, and does not compile for a D2HSocket.
+    const ProgramSpec h2d =
+        MakeSpecWithSocketKernelForTest(kReceiveSource, HostDeviceSocketParameter::H2D{H2DMode::HOST_PUSH});
+    const ProgramSpec d2h = MakeSpecWithSocketKernelForTest(kReceiveSource, HostDeviceSocketParameter::D2H{});
+    EXPECT_NO_THROW(Program(*mesh_device_, h2d));
+    EXPECT_ANY_THROW(Program(*mesh_device_, d2h));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_SenderKernelCompilesOnlyForAD2HSocket) {
+    // A kernel that sends to a host-device socket compiles for a D2HSocket, and does not compile for an H2DSocket.
+    const ProgramSpec d2h = MakeSpecWithSocketKernelForTest(kSendSource, HostDeviceSocketParameter::D2H{});
+    const ProgramSpec h2d =
+        MakeSpecWithSocketKernelForTest(kSendSource, HostDeviceSocketParameter::H2D{H2DMode::HOST_PUSH});
+    EXPECT_NO_THROW(Program(*mesh_device_, d2h));
+    EXPECT_ANY_THROW(Program(*mesh_device_, h2d));
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
