@@ -155,6 +155,33 @@ def test_tool_arguments_follow_the_schema_types() -> None:
     assert guessed == {"id": 42, "count": 3, "tags": [1], "other": True, "weight": "NaN"}
 
 
+_WHITESPACE_VALUES = ("    return total\n", "\tx = 1", "\n\nfirst\n\n", "trailing space ", "   ", "", "plain")
+
+
+def _write_tool(declared: str | None) -> list[dict]:
+    properties = {"text": {"type": declared}} if declared else {}
+    function = {"name": "write", "description": "d", "parameters": {"type": "object", "properties": properties}}
+    return [{"type": "function", "function": function}]
+
+
+@pytest.mark.parametrize("declared", ("string", None))
+@pytest.mark.parametrize("value", _WHITESPACE_VALUES)
+def test_string_arguments_keep_their_whitespace(value: str, declared: str | None) -> None:
+    reply = f"<tool_call>\n<function=write>\n<parameter=text>\n{value}\n</parameter>\n</function>\n</tool_call>"
+    completion = parse_assistant_completion(reply, enable_thinking=False, tools=_write_tool(declared))
+    assert completion.tool_calls == (Qwen38ToolCall("write", {"text": value}),)
+
+
+@pytest.mark.parametrize("value", _WHITESPACE_VALUES)
+def test_string_arguments_survive_the_template(chat_template: Qwen38OfficialChatTemplate, value: str) -> None:
+    call = Qwen38ToolCall("write", {"text": value})
+    history = [{"role": "user", "content": "q"}, Qwen38AssistantCompletion("", "", (call,)).as_template_message()]
+    rendered = chat_template.render(history, tools=_write_tool("string")).text
+    reply = rendered[rendered.rindex("<tool_call>") : rendered.rindex("</tool_call>") + len("</tool_call>")]
+    completion = parse_assistant_completion(reply, enable_thinking=False, tools=_write_tool("string"))
+    assert completion.tool_calls == (call,)
+
+
 def test_nonthinking_parser_has_no_reasoning(expect_error) -> None:
     completion = parse_assistant_completion("visible answer<|im_end|>", enable_thinking=False)
     assert completion == Qwen38AssistantCompletion("", "visible answer", ())
