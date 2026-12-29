@@ -118,11 +118,11 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
 }
 
 // CFGSHIFTMASK shrinks the streamed-operand address step from 5 Tensix ops (RDCFG+ADDDMAREG+STALLWAIT+WRCFG+NOP) to 2
-// (CFGSHIFTMASK+NOP). It always shortens the unpack, but a shorter unpack is not always a shorter matmul: for some shapes
-// the thread hand-offs then line up worse and the whole block takes 1-2% longer. The choice therefore follows the measured
-// unpack-to-pack time. Both sequences step the address correctly for every format.
+// (CFGSHIFTMASK+NOP). A faster unpack is not always a faster matmul: some shapes take 1-2% longer from unpack to
+// pack with it. The choice follows that measured end-to-end time. Both sequences step the address correctly for every
+// format.
 // - SyncHalf: formats of at most 1 byte (Bfp8/4/2, Int8/UInt8, Fp8) and partial-face tiles.
-// - SyncFull streaming in0 (SrcB): same formats.
+// - SyncFull streaming in0 (SrcB): same formats, but full-height tiles only with kt_dim > 1.
 // - SyncFull streaming in1 (SrcA): see matmul_stream_in1_syncfull_uses_cfgshiftmask.
 // src_format is the streamed operand's L1 format, passed by the caller. Its low two bits give the width: 0 is 32b, 1 is
 // 16b, 2 and 3 are <=1 byte. Written without branches so a run-time format is checked in line with the init: a jump to an
@@ -132,8 +132,8 @@ __attribute__((always_inline)) inline bool matmul_stream_uses_cfgshiftmask(const
     return partial_face | ((src_format & 0x2u) != 0);
 }
 
-// SyncFull, streaming in1 (SrcA) while in0 is reused. in0_rows is the in0 tile height: a short in0 shortens the math and
-// moves the point where the faster step stops paying off.
+// SyncFull, streaming in1 (SrcA) while in0 is reused. in0_rows is the in0 tile height; short in0 tiles measured
+// differently from full-height ones, so they have their own limits.
 __attribute__((always_inline)) inline bool matmul_stream_in1_syncfull_uses_cfgshiftmask(
     const bool partial_face, const std::uint32_t src_format, const std::uint32_t in0_rows, const std::uint32_t ct_dim)
 {
@@ -317,7 +317,8 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         bool use_cfgshiftmask = false;
         if constexpr (Dst == DstSync::SyncFull)
         {
-            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask(unpB_partial_face, in0_src_format);
+            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && (unpB_partial_face | (kt_dim != 1)) &&
+                               hal_lib::matmul_stream_uses_cfgshiftmask(unpB_partial_face, in0_src_format);
         }
         if (!use_cfgshiftmask)
         {
