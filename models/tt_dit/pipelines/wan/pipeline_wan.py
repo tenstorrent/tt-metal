@@ -1175,9 +1175,10 @@ class WanPipeline(PipelineAPIMixin):
                         if rope_slots is None:
                             rope_slots = (ttnn.clone(rope_cos_1HND), ttnn.clone(rope_sin_1HND))
                             self._rope_slots[padded_sequence_length] = rope_slots
-                        else:
-                            ttnn.copy(rope_cos_1HND, rope_slots[0])
-                            ttnn.copy(rope_sin_1HND, rope_slots[1])
+                        # Also on the call that made the slots, so that the warm-up, which calls
+                        # once per size, compiles the copy that later calls run.
+                        ttnn.copy(rope_cos_1HND, rope_slots[0])
+                        ttnn.copy(rope_sin_1HND, rope_slots[1])
                         rope_args = {
                             "rope_cos_1HND": rope_slots[0],
                             "rope_sin_1HND": rope_slots[1],
