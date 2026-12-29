@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/experimental/kda/relay_chunk_scan/device/relay_chunk_scan_program_factory.hpp"
+#include "kernels/relay_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,56 +25,8 @@ namespace ttnn::experimental::prim {
 
 namespace {
 
-constexpr uint32_t cb_e = 0;
-constexpr uint32_t cb_b = 1;
-constexpr uint32_t cb_ein = 2;
-constexpr uint32_t cb_eout = 3;
-constexpr uint32_t cb_chron = 4;
-constexpr uint32_t cb_stage = 5;
-// cb_ein's landing slot again, which compute unpacks straight to DST to add the entry state exactly.
-constexpr uint32_t cb_ein_exact = 6;
-// One BF16 identity tile: compute adds B as I @ B in the matmul, exactly (B in srcA, 1.0 in srcB).
-constexpr uint32_t cb_identity = 7;
-// The final carry, on the relay cores: the final transition's FP32 E and B, the relayed final states (the landing
-// buffer's final slots) in their matmul and exact views, and the reader's flags for compute.
-constexpr uint32_t cb_fe = 8;
-constexpr uint32_t cb_fb = 9;
-constexpr uint32_t cb_p = 10;
-constexpr uint32_t cb_p_exact = 11;
-constexpr uint32_t cb_ctl = 12;
-// The entry correction, on every correction core of a head: the seeds its chunks start from (the entry state, and P for
-// a separated tail), the chunk terms F(0) and F(I), their differences and the chunk outputs.
-constexpr uint32_t cb_seed = 13;
-constexpr uint32_t cb_tail = 14;
-constexpr uint32_t cb_terms = 15;
-constexpr uint32_t cb_diff = 16;
-constexpr uint32_t cb_out = 17;
-// The gated output norm, on every core of a head: the squares of a chunk row, the mean's scaler, 1 / rms, the gate
-// rows, the weight and its rows broadcast down a tile, and the normalized rows the writer writes.
-constexpr uint32_t cb_square = 18;
-constexpr uint32_t cb_scaler = 19;
-constexpr uint32_t cb_inv_rms = 20;
-constexpr uint32_t cb_gate = 21;
-constexpr uint32_t cb_weight = 22;
-constexpr uint32_t cb_weight_rows = 23;
-constexpr uint32_t cb_norm = 24;
-constexpr uint32_t cb_gate_factor = 25;
-// The output gate's operands, a K block each of x and of W, on the cores that form it.
-constexpr uint32_t cb_gin0 = 26;
-constexpr uint32_t cb_gin1 = 27;
-// Each receiver's count of the K block slots it has taken, on its leader (gate_matmul_dataflow.hpp): x's words, then
-// W's.
-constexpr uint32_t cb_progress = 28;
-constexpr uint32_t gate_progress_words = 32;
-// On the relay cores, ids 0, 1, ...: per head slot, the senders' releases of the head.
-constexpr uint32_t first_ack_semaphore_id = 0;
-// On the sender cores, ids 0, 1, ...: per head the sender serves, the head's finished columns.
-constexpr uint32_t first_notify_semaphore_id = 0;
-// On the correction cores: the seeds the head's relay core has written there, then the output gate's x and W blocks
-// their leaders have sent there (gate_matmul_dataflow.hpp).
-constexpr uint32_t landed_semaphore_id = 0;
-constexpr uint32_t x_valid_semaphore_id = 1;
-constexpr uint32_t w_valid_semaphore_id = 2;
+using namespace kda_relay::config;
+
 constexpr const char* kernel_dir = "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/";
 
 uint32_t xy(const tt::tt_metal::CoreCoord& noc) {
@@ -363,10 +316,12 @@ tt::tt_metal::ProgramDescriptor build_program(
         }
         return cb;
     };
-    const bool raw = attrs.raw_output_width != 0;
-    const uint32_t output_tiles = raw ? attrs.raw_output_width / tt::constants::TILE_WIDTH : kt;
+    const auto* raw = std::get_if<RelayRawOutput>(&attrs.output);
+    const auto* gate = std::get_if<RelayGate>(&attrs.output);
+    const uint32_t updates = raw ? raw->updates_per_token : 1;
+    const uint32_t output_tiles = raw ? raw->value_dim / tt::constants::TILE_WIDTH : kt;
     uint32_t gate_k = 0;
-    uint32_t gate_kb = 1;
+    uint32_t gate_kb = 0;
     const auto add_gate_buffers = [&](const tt::tt_metal::CoreRangeSet& correction_set) {
         const auto tile_cb = [&](uint32_t index, uint32_t tiles, tt::tt_metal::DataType dtype) {
             const auto format = tt::tt_metal::datatype_to_dataformat_converter(dtype);
@@ -447,14 +402,14 @@ tt::tt_metal::ProgramDescriptor build_program(
                 tile_cb(cb_norm, kt, attrs.output_dtype),
             });
     };
-    const uint32_t batches = batch_heads / attrs.num_heads;
+    const uint32_t batches = gate ? gate->batches(batch_heads) : 0;
     const uint32_t gate_x_groups = batches * cores_per_head;
     std::vector<std::vector<GateSet>> gate_groups;
-    if (!raw) {
+    if (gate) {
         for (uint32_t b = 0; b < batches; ++b) {
             for (uint32_t place = 0; place < cores_per_head; ++place) {
                 std::vector<CoreCoord> members;
-                for (uint32_t h = b * attrs.num_heads; h < (b + 1) * attrs.num_heads; ++h) {
+                for (uint32_t h = b * gate->num_heads; h < (b + 1) * gate->num_heads; ++h) {
                     members.push_back(correction_cores[h * cores_per_head + place]);
                 }
                 auto& sets = gate_groups.emplace_back();
@@ -504,7 +459,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     }
 
     // Overlap the selected row writes with the next correction. Full tiles use a single page transfer.
-    const uint32_t output_depth = attrs.updates_per_token > 1 ? 2 : 1;
+    const uint32_t output_depth = updates > 1 ? 2 : 1;
     const auto control_set = correction_set.merge(relay_set);
     desc.cbs = {
         // First the buffers both roles take at one address: the seeds, which a head's relay core writes into its
@@ -539,15 +494,16 @@ tt::tt_metal::ProgramDescriptor build_program(
         landing_cb(cb_p, relay_heads),
         landing_cb(cb_p_exact, relay_heads),
     };
-    if (raw) {
+    if (gate) {
+        add_gate_buffers(correction_set);
+        for (const uint32_t id : {x_valid_semaphore_id, w_valid_semaphore_id}) {
+            desc.semaphores.push_back(
+                tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = correction_set, .initial_value = 0});
+        }
+    }
+    if (raw || streamed) {
         desc.cbs.push_back(kda_factory_detail::cb_descriptor(
             cb_diff, (streamed ? 1 : core_chunks) * kt, state_tile, tt::DataFormat::Float32, correction_set));
-    } else {
-        add_gate_buffers(correction_set);
-        if (streamed) {
-            desc.cbs.push_back(
-                kda_factory_detail::cb_descriptor(cb_diff, kt, state_tile, tt::DataFormat::Float32, correction_set));
-        }
     }
     for (uint32_t slot = 0; slot < relay_heads; ++slot) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
@@ -555,10 +511,6 @@ tt::tt_metal::ProgramDescriptor build_program(
     }
     desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
         .id = landed_semaphore_id, .core_ranges = correction_set, .initial_value = 0});
-    for (const uint32_t id : {x_valid_semaphore_id, w_valid_semaphore_id}) {
-        desc.semaphores.push_back(
-            tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = correction_set, .initial_value = 0});
-    }
     for (uint32_t k = 0; k < heads_per_link; ++k) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
             .id = first_notify_semaphore_id + k, .core_ranges = sender_set, .initial_value = 0});
@@ -566,26 +518,8 @@ tt::tt_metal::ProgramDescriptor build_program(
 
     // sp_rank and the per-chip routing are runtime args, so a range's per-chip programs merge into one.
     const std::vector<uint32_t> chronology = {sp_size, attrs.local_rows};
-    // The output gate's operand args (kda_gate::Operands), the same in each kernel that moves them: compile-time, then
-    // where its common args start, which append_gate_args appends, the group table last.
-    const auto append_gate_ct = [&](std::vector<uint32_t>& ct, uint32_t common) {
-        ct.insert(
-            ct.end(),
-            {cb_gin0,
-             cb_gin1,
-             cb_progress,
-             core_chunks,
-             kt,
-             gate_kb,
-             gate_k,
-             local_k,
-             gate_columns,
-             attrs.num_heads,
-             gate_x_groups,
-             common,
-             x_valid_semaphore_id,
-             w_valid_semaphore_id,
-             gate_progress_words});
+    // Both gate movers read the same three tensor accessors (kda_gate::Operands).
+    const auto append_gate_ct = [&](std::vector<uint32_t>& ct) {
         tt::tt_metal::TensorAccessorArgs(in.gate_input->mesh_tensor()).append_to(ct);
         tt::tt_metal::TensorAccessorArgs((in.gate_local ? *in.gate_local : *in.gate_input).mesh_tensor()).append_to(ct);
         tt::tt_metal::TensorAccessorArgs(in.gate_weight->mesh_tensor()).append_to(ct);
@@ -609,39 +543,17 @@ tt::tt_metal::ProgramDescriptor build_program(
     };
     std::vector<uint32_t> reader_ct;
     append_chronology_ct(reader_ct);
-    reader_ct.insert(
-        reader_ct.end(),
-        {kt,
-         cb_seed,
-         cb_tail,
-         cb_terms,
-         core_chunks,
-         uint32_t(streamed),
-         landed_semaphore_id,
-         cores_per_head,
-         heads_per_column,
-         first_row});
     tt::tt_metal::TensorAccessorArgs(in.terms.mesh_tensor()).append_to(reader_ct);
-    if (!raw) {
-        reader_ct.insert(reader_ct.end(), {cb_scaler, cb_gate, cb_weight, attrs.num_heads});
+    if (gate) {
         tt::tt_metal::TensorAccessorArgs(in.norm_weight->mesh_tensor()).append_to(reader_ct);
         // The output gate's operands, whose common args follow the norm weight.
-        append_gate_ct(reader_ct, 6);
+        append_gate_ct(reader_ct);
     }
-    std::vector<uint32_t> writer_ct = {
-        cb_chron,
-        raw ? cb_out : cb_norm,
-        output_tiles,
-        num_chunks,
-        cores_per_head,
-        heads_per_column,
-        core_chunks,
-        first_row,
-        attrs.num_heads};
+    std::vector<uint32_t> writer_ct;
     tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct);
     // The output gate's operands, whose common args follow the output.
-    if (!raw) {
-        append_gate_ct(writer_ct, 1);
+    if (gate) {
+        append_gate_ct(writer_ct);
     }
     std::vector<uint32_t> relay_reader_ct;
     append_chronology_ct(relay_reader_ct);
@@ -701,7 +613,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (const uint32_t exact : {cb_ein_exact, cb_p_exact, cb_fb}) {
         relay_compute_config.unpack_to_dest_mode[exact] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
-    if (!raw) {
+    if (gate) {
         // The FP32 gate rows, and an FP32 output's g, reach DST exactly.
         compute_config.unpack_to_dest_mode[cb_gate] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         if (attrs.output_dtype == tt::tt_metal::DataType::FLOAT32) {
@@ -711,37 +623,43 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelDescriptor compute{
         .kernel_source = std::string(kernel_dir) + "compute/relay_chunk_scan.cpp",
         .core_ranges = correction_set,
-        .compile_time_args =
-            {cb_ctl,
-             kt,
-             cb_seed,
-             cb_tail,
-             cb_terms,
-             cb_diff,
-             cb_out,
-             core_chunks,
-             uint32_t(streamed),
-             cb_square,
-             cb_scaler,
-             cb_inv_rms,
-             cb_gate,
-             cb_weight,
-             cb_weight_rows,
-             cb_norm,
-             cb_gate_factor,
-             std::bit_cast<uint32_t>(attrs.norm_epsilon),
-             uint32_t(attrs.output_dtype == tt::tt_metal::DataType::FLOAT32),
-             cb_gin0,
-             cb_gin1,
-             gate_kb,
-             gate_k / gate_kb,
-             static_cast<uint32_t>(attrs.gate_math_fidelity)},
         .config = std::move(compute_config),
     };
     for (auto* kernel : {&reader, &writer, &compute}) {
-        kernel->named_compile_time_args.emplace_back("raw_output_tiles", raw ? output_tiles : 0u);
+        auto& args = kernel->named_compile_time_args;
+        args.emplace_back("raw_output", uint32_t(raw != nullptr));
+        args.emplace_back("core_chunks", core_chunks);
+        if (gate) {
+            args.emplace_back("gate_k_block", gate_kb);
+            args.emplace_back("gate_k", gate_k);
+        }
     }
-    writer.named_compile_time_args.emplace_back("updates_per_token", attrs.updates_per_token);
+    for (auto* kernel : {&reader, &writer}) {
+        auto& args = kernel->named_compile_time_args;
+        args.emplace_back("cores_per_head", cores_per_head);
+        args.emplace_back("heads_per_column", heads_per_column);
+        args.emplace_back("first_row", first_row);
+        if (gate) {
+            args.emplace_back("gate_heads", gate->num_heads);
+            args.emplace_back("gate_local_k", local_k);
+            args.emplace_back("gate_columns", gate_columns);
+            args.emplace_back("gate_x_groups", gate_x_groups);
+        }
+    }
+    for (auto* kernel : {&reader, &compute}) {
+        kernel->named_compile_time_args.emplace_back("streamed", uint32_t(streamed));
+    }
+    for (auto* kernel : {&writer, &compute}) {
+        kernel->named_compile_time_args.emplace_back("output_tiles", output_tiles);
+    }
+    if (gate) {
+        compute.named_compile_time_args.emplace_back("norm_epsilon", std::bit_cast<uint32_t>(gate->epsilon));
+        compute.named_compile_time_args.emplace_back(
+            "fp32_output", uint32_t(attrs.output_dtype == tt::tt_metal::DataType::FLOAT32));
+        compute.named_compile_time_args.emplace_back("gate_fidelity", static_cast<uint32_t>(gate->math_fidelity));
+    }
+    writer.named_compile_time_args.emplace_back("num_chunks", num_chunks);
+    writer.named_compile_time_args.emplace_back("updates_per_token", updates);
     tt::tt_metal::KernelDescriptor relay_reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_core.cpp",
         .core_ranges = relay_set,
@@ -804,14 +722,14 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelDescriptor::RTArgList reader_args;
     append_chronology_args(reader_args);
     reader_args.push_back(in.terms.mesh_tensor());
-    if (!raw) {
+    if (gate) {
         reader_args.push_back(in.norm_weight->mesh_tensor());
         append_gate_args(reader_args);
     }
     reader.emplace_common_runtime_args(reader_args);
     tt::tt_metal::KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(output.mesh_tensor());
-    if (!raw) {
+    if (gate) {
         append_gate_args(writer_args);
     }
     writer.emplace_common_runtime_args(writer_args);
@@ -855,6 +773,7 @@ tt::tt_metal::ProgramDescriptor build_program(
         std::move(relay_writer),
         std::move(relay_compute)};
     for (auto& kernel : desc.kernels) {
+        kernel.named_compile_time_args.emplace_back("key_tiles", kt);
         kernel.named_compile_time_args.emplace_back("state_value_tiles", vt);
     }
     tt::tt_metal::KernelHandle sender_kernel = 3;

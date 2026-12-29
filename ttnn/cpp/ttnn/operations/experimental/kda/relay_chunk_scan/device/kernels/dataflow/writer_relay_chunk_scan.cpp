@@ -3,26 +3,24 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/correction_core.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/gate_matmul_dataflow.hpp"
 
-constexpr uint32_t cb_chron = get_compile_time_arg_val(0);
-constexpr uint32_t cb_norm = get_compile_time_arg_val(1);
-constexpr uint32_t columns = get_compile_time_arg_val(2);
-constexpr uint32_t num_chunks = get_compile_time_arg_val(3);
-// The cores' layout (correction_core.hpp).
-constexpr uint32_t cores_per_head = get_compile_time_arg_val(4);
-constexpr uint32_t heads_per_column = get_compile_time_arg_val(5);
-constexpr uint32_t core_chunks = get_compile_time_arg_val(6);
-constexpr uint32_t first_row = get_compile_time_arg_val(7);
-// The normalized outputs are token-major [B, T, H*V]: head h's tiles of chunk c at tile row (h / heads) * num_chunks +
-// c, from tile column (h % heads) * columns.
-constexpr uint32_t heads = get_compile_time_arg_val(8);
-constexpr auto output_args = TensorAccessorArgs<9>();
-constexpr bool raw = get_named_compile_time_arg_val("raw_output_tiles") != 0;
+using namespace kda_relay::config;
+constexpr bool raw = get_named_compile_time_arg_val("raw_output");
+constexpr uint32_t cores_per_head = get_named_compile_time_arg_val("cores_per_head");
+constexpr uint32_t heads_per_column = get_named_compile_time_arg_val("heads_per_column");
+constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
+constexpr uint32_t first_row = get_named_compile_time_arg_val("first_row");
+constexpr uint32_t columns = get_named_compile_time_arg_val("output_tiles");
+constexpr uint32_t num_chunks = get_named_compile_time_arg_val("num_chunks");
+constexpr uint32_t heads = raw ? 1 : get_named_compile_time_arg_val("gate_heads");
+constexpr auto output_args = TensorAccessorArgs<0>();
 constexpr uint32_t updates = get_named_compile_time_arg_val("updates_per_token");
 static_assert(updates == 1 || (raw && num_chunks % updates == 0));
 
@@ -48,7 +46,7 @@ inline void write_token_rows(uint32_t src, uint64_t dst, uint32_t chunk) {
 // Only the normalized path binds the gate operands following the output.
 template <uint32_t offset>
 inline void move_gate_x(uint32_t head, uint32_t place, uint32_t first_chunk) {
-    kda_gate::Operands<offset>::move_x(
+    kda_gate::Operands<offset, 1>::move_x(
         (head / heads) * cores_per_head + place, (head / heads) * num_chunks + first_chunk);
 }
 
@@ -70,7 +68,7 @@ void kernel_main() {
     cb_pop_front(cb_chron, 1);
 
     const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(0));
-    DataflowBuffer rows(cb_norm);
+    DataflowBuffer rows(raw ? cb_out : cb_norm);
     const uint32_t out_tile = rows.get_tile_size();
     for (uint32_t c = 0; c < (raw ? core_chunks : chunks); ++c) {
         const bool pad = raw && c >= chunks;

@@ -22,12 +22,12 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan(
     const ttnn::Tensor& initial_state,
     const ttnn::Tensor& final_e,
     const ttnn::Tensor& final_b,
-    const std::optional<ttnn::Tensor>& gate_input,
-    const std::optional<ttnn::Tensor>& gate_weight,
-    const std::optional<ttnn::Tensor>& norm_weight,
+    const ttnn::Tensor& gate_input,
+    const ttnn::Tensor& gate_weight,
+    const ttnn::Tensor& norm_weight,
     const ttnn::Tensor& actual_start,
     const ttnn::Tensor& landing,
-    const std::optional<ttnn::Tensor>& gate_workspace,
+    const ttnn::Tensor& gate_workspace,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores,
     uint32_t local_rows,
     uint32_t num_links,
@@ -43,8 +43,28 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     const std::optional<ttnn::Tensor>& slab_index = std::nullopt,
     uint32_t slab_index_scale = 1,
-    uint32_t slab_index_offset = 0,
-    uint32_t raw_output_width = 0,
-    uint32_t updates_per_token = 1);
+    uint32_t slab_index_offset = 0);
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan_raw(
+    const ttnn::Tensor& packed,
+    const ttnn::Tensor& terms,
+    const ttnn::Tensor& initial_state,
+    const ttnn::Tensor& final_e,
+    const ttnn::Tensor& final_b,
+    const ttnn::Tensor& actual_start,
+    const ttnn::Tensor& landing,
+    const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores,
+    uint32_t local_rows,
+    uint32_t num_links,
+    const std::vector<tt::tt_metal::CoreCoord>& cores,
+    uint32_t value_dim,
+    uint32_t updates_per_token = 1,
+    const std::optional<ttnn::Tensor>& actual_end = std::nullopt,
+    uint32_t sequence_parallel_axis = 0,
+    const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
+    const std::optional<ttnn::Tensor>& slab_index = std::nullopt,
+    uint32_t slab_index_scale = 1,
+    uint32_t slab_index_offset = 0);
 
 }  // namespace ttnn::experimental::kda

@@ -269,7 +269,7 @@ class TtMultiUpdateKDA:
             # One entry and final state per core leaves room for a packed residual during preparation.
             heads_per_relay_core=1 if keep_terms else 2,
         )
-        self.raw = RawOutput(heads, value, ttnn.L1_MEMORY_CONFIG, updates_per_token=updates)
+        self.raw = RawOutput(value, ttnn.L1_MEMORY_CONFIG, updates_per_token=updates)
 
     def _extract_gate(self, main):
         if self.gate_groups is None:

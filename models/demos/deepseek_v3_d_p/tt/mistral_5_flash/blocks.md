@@ -97,6 +97,15 @@ The [expert placement](moe.py) uses positive cosine similarity between router ro
 to separate experts likely to receive the same tokens. The weight cache must match
 this permutation because it determines which chip owns each expert.
 
+### GDP relay precision
+
+The relay applies all three updates, writes the corrected FP32 row for the last
+update of each token and leaves gating to the dense normalization op. The raw
+path still computes `E @ state` at each hop and `(FI - F0) @ seed` in the
+correction. On the 4×4 split-tail reference case (seed 992, updates 992–3295,
+64 output channels), maximum output NRMSE was 1.495% at HiFi2, 0.296% at HiFi3
+and 0.273% at HiFi4. HiFi3 is the lowest fidelity that passed the 1% limit.
+
 ### QKV reduction order
 
 F1 and F4 both project one 2,560-token chunk at a time. Each chip multiplies
