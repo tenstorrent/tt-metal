@@ -26,7 +26,8 @@ Deprecated: runs the health check's install tier, which is now the deployment te
 Every per-boot test (GDDR full, GDDR retention, GDDR ACT, Ethernet link-up and bandwidth,
 PCIe read and write on every MMIO chip) runs on 5 boots, each after tt-smi -glx_reset and a
 snapshot, stopping at the first failure. DIDT (tests/didt/didt_runner.py, install config,
-NOC data integrity included) runs once. Every chip must have 10 Ethernet links up.
+NOC data integrity included) runs once, after the last boot. Every chip must have 10 Ethernet
+links up.
 
 Options, and what they become:
     --output <logdir>       Each run gets <logdir>/deployment_<host>_<date>/ (the --output

@@ -759,7 +759,32 @@ def run_diag(
             if aer:
                 aer.rebase()
 
-    # Phase 3: the tests, in the tier's order: gtests and pytests, then the DIDT runner. Inside the AER window.
+    didt_tests = [t for t in plan.tests if t in DIDT_RUNNERS]
+
+    def run_didt(phase: Phase, error_check: str) -> None:
+        # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
+        # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
+        def body() -> None:
+            run_tests(tt_metal_path, didt_tests, phase, dry_run, logs_dir, skip_reset=skip_reset, mgd=mgd)
+
+        _guarded(phase, error_check, FAIL, body if skip_reset else lambda: aer_reset(body))
+
+    # Around the tests (and a didt_last DIDT run): the tray HSCs' input-voltage flags are read before and after, and
+    # the chips are recounted after, with a fresh snapshot that runs even under --skip-reset (a weak bus bar often
+    # drops a chip or latches a flag without failing the test that sagged it). Not on an input snapshot or a dry run:
+    # no live hardware to read.
+    live = not (input_snapshot or dry_run)
+
+    def around_tests(phase: Phase, label: str, body: Callable[[], None]) -> None:
+        hsc_before = read_hsc_status(bmc) if live else None
+        body()
+        if live:
+            _guarded(phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(bmc), phase))
+            after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_{label}.json")
+            phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
+
+    # Phase 3: the tests, in the tier's order: gtests and pytests, then the DIDT runner (after the retest instead with
+    # Tier.didt_last). Inside the AER window.
     test_phase = Phase(name="tests")
 
     t0 = _begin("tests")
@@ -771,36 +796,20 @@ def run_diag(
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
         _start("tests")
-        # Around the tests: the tray HSCs' input-voltage flags are read before and
-        # after, and the chips are recounted after, with a fresh snapshot that
-        # runs even under --skip-reset (a weak bus bar often drops a chip or
-        # latches a flag without failing the test that sagged it). Not on an
-        # input snapshot or a dry run: no live hardware to read.
-        live = not (input_snapshot or dry_run)
-        hsc_before = read_hsc_status(bmc) if live else None
         device_tests = [t for t in plan.tests if t not in DIDT_RUNNERS]
-        didt = [t for t in plan.tests if t in DIDT_RUNNERS]
-        if device_tests:  # none when --stage-order picks only the DIDT runner
-            _guarded(
-                test_phase,
-                "tests",
-                FAIL,
-                lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir, **test_settings),
-            )
-        if didt:
-            # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
-            # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
-            def run_didt() -> None:
-                run_tests(tt_metal_path, didt, test_phase, dry_run, logs_dir, skip_reset=skip_reset, mgd=mgd)
 
-            _guarded(test_phase, "tests", FAIL, run_didt if skip_reset else lambda: aer_reset(run_didt))
-        if live:
-            _guarded(
-                test_phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(bmc), test_phase)
-            )
+        def _tests() -> None:
+            if device_tests:  # none when --stage-order picks only the DIDT runner
+                _guarded(
+                    test_phase,
+                    "tests",
+                    FAIL,
+                    lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir, **test_settings),
+                )
+            if didt_tests and not plan.didt_last:
+                run_didt(test_phase, "tests")
 
-            after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_tests.json")
-            test_phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
+        around_tests(test_phase, "tests", _tests)
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
     _end("tests", test_phase)
@@ -822,9 +831,7 @@ def run_diag(
                 for c in (
                     *reset_phase.checks,
                     *(post_reset_phases[-1][1].checks if post_reset_phases else ()),
-                    # DIDT runs once and is no per-boot test: the old runner ran it once, after all iterations, so a
-                    # DIDT finding never cut the GDDR, ETH and PCIe boots. Its FAIL still fails the run.
-                    *(c for c in test_phase.checks if c.name not in DIDT_RUNNERS),
+                    *test_phase.checks,
                 )
                 if c.status == FAIL or (plan.incomplete_fails and c.data.get(SETUP_ERROR))
             ]
@@ -857,6 +864,30 @@ def run_diag(
 
             _guarded(retest_phase, "retest", FAIL, _retest)
         _finish(report, retest_phase, t0, summary=False)
+
+    # Phase 3b, last: DIDT after the last boot (Tier.didt_last), whatever the boots found, as the deployment test ran it
+    # once after all its iterations. The runner resets before each of its attempts.
+    if plan.didt_last and didt_tests:
+        didt_phase = Phase(name="didt")
+        t0 = _begin("didt")
+        # The DIDT runner resets on its own, outside the reset gate: once the gate refused a reset, it does not run.
+        refused = [
+            c["name"]
+            for name in ("reset_loop", "retest")
+            for c in report["phases"].get(name, {}).get("checks", [])
+            if c["status"] == SKIP and REFUSED in c["details"]
+        ]
+        if skip_tests:
+            didt_phase.add(Check(name="didt", status=SKIP, details="--skip-tests", ip="other"))
+        elif refused:
+            why = f"not run: the reset gate refused {', '.join(refused)}, and the DIDT runner resets"
+            data = {SETUP_ERROR: why} if plan.incomplete_fails else {}
+            didt_phase.add(Check(name="didt", status=SKIP, details=why, data=data, ip="other"))
+        else:
+            _start("didt")
+            around_tests(didt_phase, "didt", lambda: run_didt(didt_phase, "didt"))
+        _finish(report, didt_phase, t0, summary=False)
+        _end("didt", didt_phase)
 
     # Phase 3b': the bus-bar stage (diag/busbar.py): the tier's load steps with the trays' HSCs polled.
     busbar_phase = None
@@ -1195,7 +1226,7 @@ def run_diag(
         # A qualification that did not run every test is no pass, whatever the unit did: its setup errors fail it.
         incomplete = [
             c["name"]
-            for name in ("reset_loop", "tests", "retest")
+            for name in ("reset_loop", "tests", "retest", "didt")
             for c in report["phases"].get(name, {}).get("checks", [])
             if (c.get("data") or {}).get(SETUP_ERROR)
         ]

@@ -89,8 +89,9 @@ class TestInstallTier(unittest.TestCase):
         self.assertEqual(dict(tier.retest_boots), {t: INSTALL_BOOTS for t in self.PER_BOOT})
         self.assertEqual(INSTALL_BOOTS, 5)
 
-    def test_didt_runs_once(self):
+    def test_didt_runs_once_after_the_boots(self):
         self.assertNotIn("didt_runner_install", TIERS["install"].retest)
+        self.assertTrue(TIERS["install"].didt_last)
 
     def test_skipped_testcases_fail_install_only(self):
         self.assertEqual({name for name, tier in TIERS.items() if tier.skipped_fails}, {"install"})
@@ -250,7 +251,7 @@ class TestDiagRunnerCli(unittest.TestCase):
 
     def _boots_run(self, report: dict) -> dict[str, int]:
         """Boots each test ran on: the first run plus its retest rounds."""
-        runs = {c["name"]: 1 for c in report["phases"]["tests"]["checks"]}
+        runs = {c["name"]: 1 for p in ("tests", "didt") for c in report["phases"][p]["checks"]}
         for c in report["phases"].get("retest", {}).get("checks", []):
             base = c["name"].split("_after_reset")[0]
             if base in runs and "_after_reset" in c["name"]:
@@ -264,6 +265,9 @@ class TestDiagRunnerCli(unittest.TestCase):
         for name in TIERS["install"].retest:
             self.assertEqual(runs[name], 5, name)
         self.assertEqual(runs["didt_runner_install"], 1)
+        self.assertNotIn("didt_runner_install", {c["name"] for c in report["phases"]["tests"]["checks"]})
+        phases = list(report["phases"])
+        self.assertGreater(phases.index("didt"), phases.index("retest"))
         self.assertEqual(report["retest_boots"], {n: 5 for n in TIERS["install"].retest})
         self.assertEqual(report["eth_expected_links"], 10)
 

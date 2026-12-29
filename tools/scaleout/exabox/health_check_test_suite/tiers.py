@@ -137,8 +137,12 @@ class Tier:
 
     # Any FAIL on the first boot (its pre-test resets or tests) ends the boots: no retest round runs, as the deployment
     # test stops at its first failing iteration. Otherwise the tests that passed still rerun. A failing round ends them
-    # either way. A DIDT runner check is the exception: it runs once, as the old runner ran it after all iterations.
+    # either way.
     stop_at_failure: bool = False
+
+    # Run the DIDT runner once after the last boot (its own didt phase, after the retest rounds), whatever the boots
+    # found, as the deployment test ran it after all its iterations. Otherwise it runs last on the first boot.
+    didt_last: bool = False
 
     # A test that could not run (a setup error: a missing binary, a DIDT step that does not collect) fails the run and,
     # with stop_at_failure, ends the boots: a qualification must run every test. The check stays a setup error, not a
@@ -235,10 +239,10 @@ TIERS: dict[str, Tier] = {
     # The deployment qualification, run by hand: it replaces tests/tt_metal/tt_metal/deployment/test_runner.sh, now a
     # shim onto it. Tests only: no load, links, post-test reset, triage, ETH status, QSFP, firmware, AER or ERISC debug
     # steps. Every per-boot test runs on INSTALL_BOOTS boots (the first run, then a retest round per boot, each after
-    # -glx_reset and a snapshot); a failure ends the rounds. DIDT runs once, on the first boot, and goes last
-    # because it resets before each of its attempts; its install config carries the NOC data integrity screens
-    # (nd:noc-from-*, tools/diagnostics/noc_integrity), which replaced the deployment C++ NOC test. PCIe is measured
-    # on every MMIO chip, and every chip must have its 10 ETH links up.
+    # -glx_reset and a snapshot); a failure ends the rounds. DIDT runs once, after the last boot (didt_last), as the
+    # deployment test ran it, and resets before each of its attempts; its install config carries the NOC data
+    # integrity screens (nd:noc-from-*, tools/diagnostics/noc_integrity), which replaced the deployment C++ NOC test.
+    # PCIe is measured on every MMIO chip, and every chip must have its 10 ETH links up.
     "install": Tier(
         resets=("-glx_reset",),
         tests=(*_INSTALL_BOOT_TESTS, "didt_runner_install"),
@@ -247,6 +251,7 @@ TIERS: dict[str, Tier] = {
         eth_expected_links=10,
         skipped_fails=True,
         stop_at_failure=True,
+        didt_last=True,
         incomplete_fails=True,
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
@@ -331,6 +336,9 @@ def _validate() -> None:
         if didt and tier.tests[-len(didt) :] != didt:
             problems.append(f"{name}: the DIDT runner follows the other device tests")
         problems += [f"{name}: retest {t!r} is not in its tests" for t in tier.retest if t not in tier.tests]
+        if tier.didt_last and not didt:
+            problems.append(f"{name}: didt_last needs a DIDT runner in its tests")
+        problems += [f"{name}: DIDT runner {t!r} is in its retest" for t in tier.retest if t in DIDT_RUNNERS]
         problems += [
             f"{name}: retest_boots {t!r} is not in its retest" for t, _ in tier.retest_boots if t not in tier.retest
         ]
