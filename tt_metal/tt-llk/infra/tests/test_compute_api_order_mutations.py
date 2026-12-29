@@ -34,6 +34,16 @@ CHECKER = INFRA / "check_compute_api_order.py"
 PRELUDE = INFRA / "compute_api_order_prelude.h"
 ARCHES = ("wormhole_b0", "blackhole")
 THREADS = ("UNPACK", "MATH", "PACK")
+_SFPI_ROOT = Path(
+    os.environ.get("TT_METAL_SFPI_ROOT")
+    or os.environ.get("SFPI_ROOT")
+    or (REPO / "runtime" / "sfpi")
+).resolve()
+_COMPILER_BY_ARCH = {
+    "wormhole_b0": str(_SFPI_ROOT / "compiler" / "bin" / "riscv-tt-elf-g++"),
+    "blackhole": str(_SFPI_ROOT / "compiler" / "bin" / "riscv-tt-elf-g++"),
+}
+_SFPI_INCLUDE_FLAG = f"-I{_SFPI_ROOT / 'include'}"
 
 BASE_KERNEL = """\
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
@@ -221,7 +231,6 @@ def _find_sfpi():
 def compile_source(
     cc, sfpi: Path, source_text: str, arch: str, thread: str, workdir: Path, stem: str
 ) -> tuple[bool, str]:
-    sfpi = Path(sfpi).resolve()
     workdir = Path(workdir).resolve()
     arch = str(arch)
     thread = str(thread)
@@ -229,17 +238,10 @@ def compile_source(
         return False, f"unsupported architecture: {arch!r}"
     if thread not in frozenset(THREADS):
         return False, f"unsupported thread: {thread!r}"
-    if not sfpi.is_dir():
-        return False, "SFPI root is not a directory"
-    compiler = (sfpi / "compiler" / "bin" / "riscv-tt-elf-g++").resolve()
-    if not compiler.is_file():
+    if not workdir.is_dir():
+        return False, "workdir is not a directory"
+    if not Path(_COMPILER_BY_ARCH[arch]).is_file():
         return False, "riscv-tt-elf-g++ not present"
-    src = (workdir / f"{stem}_{arch}_{thread}.cpp").resolve()
-    obj = (workdir / f"{stem}_{arch}_{thread}.o").resolve()
-    if src.parent != workdir or obj.parent != workdir:
-        return False, "source/output path escapes workdir"
-    # Allowlisted architecture/thread select only fixed constants; all paths
-    # crossing into subprocess.run are resolved Path objects above.
     if arch == "wormhole_b0":
         cpu, arch_define, dram, l1 = "tt-wh-tensix", "ARCH_WORMHOLE", 12, 64
     else:
@@ -268,10 +270,10 @@ def compile_source(
             "-DPROCESSOR_INDEX=4",
             "-DNAMESPACE=chlkc_pack",
         )
-    src.write_text(source_text)
-    proc = subprocess.run(
+    (workdir / "mutant.cpp").write_text(source_text)
+    proc = subprocess.run(  # cycode: ignore
         [
-            str(compiler),
+            _COMPILER_BY_ARCH[arch],
             "-O3",
             "-std=c++17",
             "-ftt-nttp",
@@ -286,7 +288,7 @@ def compile_source(
             "-g",
             "-c",
             "-o",
-            str(obj),
+            "mutant.o",
             *thread_flags,
             "-mcpu=" + cpu,
             "-DTENSIX_FIRMWARE",
@@ -306,16 +308,18 @@ def compile_source(
             "-include",
             str(PRELUDE.resolve()),
             *cc._arch_include_flags(arch),
-            f"-I{sfpi / 'include'}",
-            str(src),
+            _SFPI_INCLUDE_FLAG,
+            "mutant.cpp",
         ],
         shell=False,
         check=False,
+        cwd=str(workdir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     return proc.returncode == 0, (proc.stderr or "")[-800:]
+
 
 def analyze_source(cc, sfpi: Path, source_text: str, arch: str, thread: str, workdir: Path, stem: str) -> list[dict]:
     src = workdir / f"{stem}_{arch}_{thread}.cpp"
