@@ -190,14 +190,19 @@ def eltwise_binary_tile_dimensions(
         return [(32, 32)]
     # 16x32 reduces to the same 2-face, 16-row path as 32x16 on this kernel.
     tile_sizes = [dims for dims in SUPPORTED_TILE_SIZES if dims != (16, 32)]
-    if is_perf:
-        tile_sizes = select_perf_tile_sizes(tile_sizes)
-    elif mathop != MathOperation.Elwadd or enable_direct_indexing:
-        # 2/4/8x32 differ from 1x32 only in unpack/pack face stride and descriptor y_dim; their math
-        # matches 1x32, so they run on one math combo (Elwadd, no direct indexing) per format and dest_acc.
+    # 2/4/8x32 differ from 1x32 only in unpack/pack face stride and descriptor y_dim; their math
+    # matches 1x32, so they run on one math combo (Elwadd, no direct indexing) per format and dest_acc.
+    # Perf keeps the same filter; the mixed perf-only pairs are checked at 32x32 only.
+    if (
+        mathop != MathOperation.Elwadd
+        or enable_direct_indexing
+        or formats not in ELTWISE_FORMATS
+    ):
         tile_sizes = [
             dims for dims in tile_sizes if dims not in ((2, 32), (4, 32), (8, 32))
         ]
+    if is_perf:
+        tile_sizes = select_perf_tile_sizes(tile_sizes)
     return [
         dims
         for dims in tile_sizes

@@ -46,6 +46,7 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_mtp = False
     supports_media = True
     supports_traced_media = True
+    supports_rope_offset = True
 
     def __init__(self):
         self._release_path = os.environ.get("GLM54_HF_MODEL")
@@ -217,7 +218,7 @@ def _open_media_reader(hf_config, params):
         from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
         from models.demos.glm53_flash.multimodal import format as media_format
 
-        return StubEmbeddingReader(media_format, hf_config.hidden_size)
+        return StubEmbeddingReader(media_format, hf_config.hidden_size, token_grid=True)
     raise ValueError(
         "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
         "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"

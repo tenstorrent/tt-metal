@@ -23,7 +23,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
-from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key, stub_token_grid
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
     MediaRef,
@@ -138,7 +138,7 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE, ROPE_OFFSET
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
@@ -154,6 +154,7 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+    ROPE_OFFSET = False
     H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
@@ -174,6 +175,13 @@ def _load_env_config(check_budget: bool = True) -> None:
         NUM_LAYERS = NUM_ACK_LAYERS = 0
         return
     ADAPTER = selected_adapter()
+    # As the runner: an M-RoPE model with media gets each chunk's offset, the engine's (_rope_offset).
+    ROPE_OFFSET = bool(MEDIA_MAX_REFS and ADAPTER.supports_rope_offset)
+    assert not ROPE_OFFSET or FORWARD_CHUNKS == 1, (
+        f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: {ADAPTER.name!r} positions media by M-RoPE at one chunk per "
+        f"forward, not PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget}"
+    )
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
@@ -199,9 +207,17 @@ def _media_refs(chunks, prompt_lens) -> list:
     ]
 
 
+def _rope_offset(chunk) -> int:
+    """The engine's M-RoPE offset of ``chunk``: max(h, w) - h*w summed over the images (MEDIA) that end at or before
+    the chunk."""
+    grids = [stub_token_grid(n) for start, n in MEDIA if start + n <= chunk.actual_start]
+    return sum(max(h, w) - h * w for h, w in grids)
+
+
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
-    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS)
+    rope_offset = _rope_offset(chunks[0]) if ROPE_OFFSET else None
+    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, rope_offset)
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -306,7 +322,7 @@ def _shutdown_payload() -> tuple:
     mtp = _mtp_rows([], 0)
     if mtp is not None:
         mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
-    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):
