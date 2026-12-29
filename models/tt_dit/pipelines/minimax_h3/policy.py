@@ -2,7 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MiniMax-H3 serving policy: the envelope of requests a deployment commits to serving."""
+"""MiniMax-H3 serving policy: the envelope of requests a deployment commits to serving.
+
+Enforced at two points: `admit_request` checks a request from metadata before it is queued, and
+`references.check_references` checks the decoded references when the pipeline prepares them.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +17,9 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-# MINIMAX_H3_SHORT_EDGE, MINIMAX_H3_MAX_REFERENCE_AUDIOS and MINIMAX_H3_MAX_REFERENCES are unused here:
-# they are re-exported for the server, which imports every H3 value from this module.
+# MINIMAX_H3_SHORT_EDGE, MINIMAX_H3_MAX_REFERENCE_AUDIOS, MINIMAX_H3_MAX_REFERENCES and the
+# MINIMAX_H3_REFERENCE_CLIP* limits are unused here: they are re-exported for the server, which imports
+# every H3 value from this module.
 from .packing import MINIMAX_H3_SHORT_EDGE  # noqa: F401
 from .packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -25,6 +30,7 @@ from .packing import (
     MINIMAX_H3_MAX_ASPECT_RATIO,
     MINIMAX_H3_MAX_PIXELS,
     MINIMAX_H3_MIN_ASPECT_RATIO,
+    align_num_frames,
     resolve_canvas_size,
 )
 from .packing_ref2va import (  # noqa: F401
@@ -32,8 +38,14 @@ from .packing_ref2va import (  # noqa: F401
     MINIMAX_H3_MAX_REFERENCE_IMAGES,
     MINIMAX_H3_MAX_REFERENCE_VIDEOS,
     MINIMAX_H3_MAX_REFERENCES,
+    MINIMAX_H3_REFERENCE_CLIP_MAX_S,
+    MINIMAX_H3_REFERENCE_CLIP_MIN_S,
+    MINIMAX_H3_REFERENCE_CLIPS_MAX_S,
     MiniMaxH3Reference,
+    MiniMaxH3ReferenceClip,
     check_reference_aspect_ratio,
+    check_reference_clip,
+    check_reference_clips,
     check_reference_kinds,
     resolve_reference_image_size,
     sample_reference_video_frames,
@@ -41,15 +53,6 @@ from .packing_ref2va import (  # noqa: F401
 
 MINIMAX_H3_ASPECT_RATIOS = ((21, 9), (16, 9), (4, 3), (1, 1), (3, 4), (9, 16))
 MINIMAX_H3_DEFAULT_ASPECT_RATIO = (16, 9)
-
-
-def align_num_frames(num_frames: int) -> int:
-    """Snap a frame count up to the next ``17n + 5`` the video VAE can encode."""
-    if num_frames < 1:
-        raise ValueError(f"num_frames must be positive, got {num_frames}")
-    while num_frames % MINIMAX_H3_FRAMES_PER_CHUNK != MINIMAX_H3_LATENTS_PER_CHUNK:
-        num_frames += 1
-    return num_frames
 
 
 def get_num_frames(duration_s: float) -> int:
@@ -92,7 +95,7 @@ MINIMAX_H3_MAX_REFERENCE_PATCHES = MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES * (
     * len(sample_reference_video_frames(np.zeros((MINIMAX_H3_MAX_NUM_FRAMES, 1, 1, 3), np.uint8))[1])
 )
 
-# MiniMax API limits on an fl2va keyframe (server-enforced).
+# MiniMax API limits on an fl2va keyframe, enforced by `admit_request` and `validate_fl2va`.
 MINIMAX_H3_KEYFRAME_MIN_SIDE = 256
 MINIMAX_H3_KEYFRAME_MAX_SIDE = 5760
 
@@ -113,6 +116,12 @@ def minimax_h3_parse_aspect_ratio(value: str) -> tuple[int, int]:
             + ", ".join(f"{w}:{h}" for w, h in MINIMAX_H3_ASPECT_RATIOS)
         )
     return pair
+
+
+def check_keyframe_aspect_ratio(aspect_ratio: tuple[int, int] | None, has_keyframe: bool) -> None:
+    """A keyframe decides the output's shape, so an explicit `aspect_ratio` next to one is refused, not ignored."""
+    if has_keyframe and aspect_ratio is not None:
+        raise ValueError("aspect_ratio must not be set with a keyframe; the output follows the keyframe's shape")
 
 
 def minimax_h3_frames_are_aligned(num_frames: int) -> bool:
@@ -151,7 +160,7 @@ def validate_request(
     image: Image.Image | None,
     last_image: Image.Image | None,
     references: Sequence[MiniMaxH3Reference] | None,
-    aspect_ratio: tuple[int, int],
+    aspect_ratio: tuple[int, int] | None,
     height: int | None,
     width: int | None,
     num_frames: int | None,
@@ -173,14 +182,19 @@ def validate_input(
     *,
     image: Image.Image | None,
     last_image: Image.Image | None,
-    aspect_ratio: tuple[int, int],
+    aspect_ratio: tuple[int, int] | None,
     height: int | None,
     width: int | None,
     references: Sequence[MiniMaxH3Reference] | None = None,
 ) -> None:
-    """Reject inputs outside the served envelope; references make it ref2va, any keyframe fl2va."""
+    """Reject inputs outside the served envelope; references make it ref2va, any keyframe fl2va.
+
+    A None `aspect_ratio` is `MINIMAX_H3_DEFAULT_ASPECT_RATIO` for t2va and ref2va.
+    """
     if (height is None) != (width is None):
         raise ValueError("pass both height and width, or neither")
+    check_keyframe_aspect_ratio(aspect_ratio, image is not None or last_image is not None)
+    aspect_ratio = aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO
     if references is not None:
         if image is not None or last_image is not None:
             raise ValueError("references (ref2va) and image/last_image (fl2va) are different tasks")
@@ -203,10 +217,10 @@ def validate_fl2va(
     height: int | None,
     width: int | None,
 ) -> None:
-    """Every keyframe must be within the aspect ratio limits, and an explicit canvas must be servable."""
+    """Every keyframe must be within the side and aspect ratio limits, and an explicit canvas must be servable."""
     for name, keyframe in (("image", image), ("last_image", last_image)):
         if keyframe is not None:
-            _validate_keyframe_aspect_ratio(name, *keyframe.size)
+            _validate_keyframe_size(name, *keyframe.size)
     if height is not None:
         _validate_explicit_canvas(height, width)
 
@@ -214,6 +228,15 @@ def validate_fl2va(
 def _validate_keyframe_aspect_ratio(name: str, width: int, height: int) -> None:
     if not MINIMAX_H3_MIN_ASPECT_RATIO <= width / height <= MINIMAX_H3_MAX_ASPECT_RATIO:
         raise ValueError(f"{name} is {width}x{height}; its aspect ratio must be from 1:4 to 4:1")
+
+
+def _validate_keyframe_size(name: str, width: int, height: int) -> None:
+    _validate_keyframe_aspect_ratio(name, width, height)
+    if not (MINIMAX_H3_KEYFRAME_MIN_SIDE <= min(width, height) and max(width, height) <= MINIMAX_H3_KEYFRAME_MAX_SIDE):
+        raise ValueError(
+            f"{name} is {width}×{height}; each side must be from {MINIMAX_H3_KEYFRAME_MIN_SIDE} to "
+            f"{MINIMAX_H3_KEYFRAME_MAX_SIDE} px"
+        )
 
 
 def validate_ref2va(*, aspect_ratio: tuple[int, int], height: int | None, width: int | None) -> None:
@@ -250,6 +273,7 @@ class MiniMaxH3ReferenceInfo:
     size: tuple[int, int] | None = None
     fps: float | None = None
     audio_channels: int | None = None
+    duration_s: float | None = None
 
 
 class MiniMaxH3AdmissionError(ValueError):
@@ -264,11 +288,13 @@ class MiniMaxH3AdmissionError(ValueError):
         self.errors = errors
 
 
-def _collect(errors: list[tuple[str | None, str]], name: str | None, check, *args) -> None:
+def _collect(errors: list[tuple[str | None, str]], name: str | None, check, *args):
+    """Run `check`, returning its result, or None after recording its error."""
     try:
-        check(*args)
+        return check(*args)
     except ValueError as error:
         errors.append((name, str(error)))
+        return None
 
 
 def _check_reference_media(reference: MiniMaxH3ReferenceInfo) -> None:
@@ -278,6 +304,9 @@ def _check_reference_media(reference: MiniMaxH3ReferenceInfo) -> None:
         raise ValueError(f"{reference.name} has no audio stream")
     if reference.audio_channels is not None and reference.audio_channels not in (1, MINIMAX_H3_AUDIO_CHANNELS):
         raise ValueError(f"{reference.name} has {reference.audio_channels} audio channels; must be mono or stereo")
+    if reference.kind == "video" and reference.size is None:
+        raise ValueError(f"{reference.name} has no video stream")
+    check_reference_clip(reference.name, reference.kind, reference.duration_s)
 
 
 def admit_request(
@@ -291,23 +320,34 @@ def admit_request(
 ) -> None:
     """Reject an unserved request from metadata alone, before queueing; `validate_request` checks decoded inputs.
 
-    Raises `MiniMaxH3AdmissionError` listing every problem found, not only the first.
+    Covers the canvas, the duration, keyframe sizes and no `aspect_ratio` beside a keyframe, and per reference
+    its shape, streams and clip length; across references, the per-kind counts and the combined video and audio
+    durations, a video's soundtrack counting as an audio reference. Raises `MiniMaxH3AdmissionError` listing
+    every problem found, not only the first.
     """
     errors: list[tuple[str | None, str]] = []
+    parsed_aspect_ratio = None
     if aspect_ratio is not None:
-        _collect(errors, None, minimax_h3_parse_aspect_ratio, aspect_ratio)
+        parsed_aspect_ratio = _collect(errors, None, minimax_h3_parse_aspect_ratio, aspect_ratio)
     if duration_s is not None:
         _collect(errors, None, validate_duration, duration_s)
     if (height is None) != (width is None):
         errors.append((None, "pass both height and width, or neither"))
     elif height is not None:
         _collect(errors, None, _validate_explicit_canvas, height, width)
+    if keyframe_sizes:
+        _collect(errors, None, check_keyframe_aspect_ratio, parsed_aspect_ratio, True)
     for name, size in (keyframe_sizes or {}).items():
-        _collect(errors, name, _validate_keyframe_aspect_ratio, name, *size)
+        _collect(errors, name, _validate_keyframe_size, name, *size)
     if references is not None:
         if keyframe_sizes:
             errors.append((None, "references (ref2va) and keyframes (fl2va) are different tasks"))
         _collect(errors, None, check_reference_kinds, [reference.kind for reference in references])
+        clips = [
+            MiniMaxH3ReferenceClip(reference.kind, reference.duration_s, reference.audio_channels is not None)
+            for reference in references
+        ]
+        _collect(errors, None, check_reference_clips, clips)
     for reference in references or ():
         if reference.size is not None:
             _collect(errors, reference.name, check_reference_aspect_ratio, reference.name, *reference.size)

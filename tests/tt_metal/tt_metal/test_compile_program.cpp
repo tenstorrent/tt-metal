@@ -10,11 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "jit_build/build.hpp"
 #include "tt_metal/jit_build/build_env_manager.hpp"
 #include <tt-umd/types/arch.hpp>
@@ -29,7 +31,7 @@ using std::vector;
 using namespace tt;
 using namespace tt::tt_metal;
 
-namespace {
+namespace test_compile_program_ns {
 
 struct KernelCacheStatus {
     std::unordered_map<std::string, std::string> kernel_name_to_hash_str;
@@ -75,16 +77,38 @@ std::unordered_map<std::string, std::string> get_last_program_binary_path(
     return kernel_name_to_last_compiled_dir;
 }
 
-KernelCacheStatus CompileProgramTestWrapper(
-    distributed::MeshDevice& device, Program& program, bool /*profile_kernel*/ = false) {
-    std::unordered_map<std::string, std::string> pre_compile_kernel_to_hash_str =
-        get_last_program_binary_path(program, get_kernel_root_path(device));
+// As above, for every kernel directory under kernel_root_path (whichever program the kernels belong to).
+std::unordered_map<std::string, std::string> get_last_binary_path_of_all_kernels(const std::string& kernel_root_path) {
+    std::unordered_map<std::string, std::string> kernel_name_to_last_compiled_dir;
+    if (not std::filesystem::exists(kernel_root_path)) {
+        return kernel_name_to_last_compiled_dir;
+    }
+    for (const auto& kernel_dir : std::filesystem::directory_iterator{kernel_root_path}) {
+        if (not kernel_dir.is_directory()) {
+            continue;
+        }
+        const std::filesystem::path& kernel_path = kernel_dir.path();
+        std::filesystem::file_time_type ftime = std::filesystem::last_write_time(*kernel_path.begin());
+        std::string latest_hash;
+        for (const auto& dir_entry : std::filesystem::directory_iterator{kernel_path}) {
+            auto kbtime = std::filesystem::last_write_time(dir_entry.path());
+            if (kbtime > ftime) {
+                ftime = kbtime;
+                latest_hash = dir_entry.path().filename().string();
+            }
+        }
+        if (not latest_hash.empty()) {
+            kernel_name_to_last_compiled_dir.insert({kernel_path.filename().string(), latest_hash});
+        }
+    }
+    return kernel_name_to_last_compiled_dir;
+}
 
-    program.impl().compile(&device);
-
-    std::unordered_map<std::string, std::string> post_compile_kernel_to_hash_str =
-        get_last_program_binary_path(program, get_kernel_root_path(device));
-
+// The cache status of each kernel of `program`, from the last compiled binary directory of each kernel before and
+// after the program was compiled.
+KernelCacheStatus make_kernel_cache_status(
+    const std::unordered_map<std::string, std::string>& pre_compile_kernel_to_hash_str,
+    const std::unordered_map<std::string, std::string>& post_compile_kernel_to_hash_str) {
     KernelCacheStatus kernel_cache_status;
     for (const auto& [kernel_name, hash_str] : post_compile_kernel_to_hash_str) {
         if (!pre_compile_kernel_to_hash_str.contains(kernel_name)) {
@@ -99,6 +123,20 @@ KernelCacheStatus CompileProgramTestWrapper(
     return kernel_cache_status;
 }
 
+// Compiles a program that already exists (again).
+KernelCacheStatus CompileProgramTestWrapper(
+    distributed::MeshDevice& device, Program& program, bool /*profile_kernel*/ = false) {
+    std::unordered_map<std::string, std::string> pre_compile_kernel_to_hash_str =
+        get_last_program_binary_path(program, get_kernel_root_path(device));
+
+    program.impl().compile(&device);
+
+    std::unordered_map<std::string, std::string> post_compile_kernel_to_hash_str =
+        get_last_program_binary_path(program, get_kernel_root_path(device));
+
+    return make_kernel_cache_status(pre_compile_kernel_to_hash_str, post_compile_kernel_to_hash_str);
+}
+
 struct ProgramAttributes {
     uint32_t num_tiles = 2048;
     MathFidelity math_fidelity = MathFidelity::HiFi4;
@@ -109,55 +147,124 @@ struct ProgramAttributes {
     NOC reader_noc = NOC::RISCV_1_default;
     NOC writer_noc = NOC::RISCV_0_default;
     tt::DataFormat data_format = tt::DataFormat::Float16_b;
-    uint32_t src_cb_index = tt::CBIndex::c_0;
-    uint32_t output_cb_index = tt::CBIndex::c_16;
+    // Declare the output DFB before the input DFB in the ProgramSpec. The framework numbers DFBs in declaration
+    // order, so this changes the DFB ids the kernels are compiled with.
+    bool output_dfb_first = false;
 };
 
+// A Metal 2.0 reader -> compute -> writer program on core (0, 0). The tests only compile it.
+// Constructing a Program from a ProgramSpec compiles the kernels of the program it makes (it calls
+// ProgramImpl::compile_and_allocate), so a test that checks whether that compile hit the kernel cache must use
+// create_and_compile_program below.
 Program create_program(distributed::MeshDevice& mesh_device, const ProgramAttributes& program_attributes) {
-    CoreCoord core = {0, 0};
-    Program program = CreateProgram(mesh_device);
+    const NodeCoord core{0, 0};
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName OUTPUT_DFB{"output"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
+    // The entry size stays the same whatever the data format, so that changing the format changes nothing else.
     uint32_t single_tile_size = 2 * 1024;
 
     uint32_t num_input_tiles = 8;
-    CircularBufferConfig cb_src0_config =
-        CircularBufferConfig(
-            num_input_tiles * single_tile_size, {{program_attributes.src_cb_index, program_attributes.data_format}})
-            .set_page_size(program_attributes.src_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_src0_config);
+    DataflowBufferSpec input_dfb_spec{
+        .unique_id = INPUT_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = program_attributes.data_format,
+    };
 
     uint32_t num_output_tiles = 1;
-    CircularBufferConfig cb_output_config =
-        CircularBufferConfig(
-            num_output_tiles * single_tile_size, {{program_attributes.output_cb_index, program_attributes.data_format}})
-            .set_page_size(program_attributes.output_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_output_config);
+    DataflowBufferSpec output_dfb_spec{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = program_attributes.data_format,
+    };
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_4.cpp",
-        core,
-        DataMovementConfig{.processor = program_attributes.reader_processor, .noc = program_attributes.reader_noc});
+    // The processor and NOC of a data-movement kernel are Wormhole/Blackhole settings; Quasar ignores them.
+    auto dm_config = [](DataMovementProcessor processor, NOC noc) {
+        return DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = processor,
+                    .noc = noc,
+                },
+        };
+    };
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        DataMovementConfig{.processor = program_attributes.writer_processor, .noc = program_attributes.writer_noc});
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_n_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ProducerOf(INPUT_DFB, "out")},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"src_addr", "src_dram_bank_id", "num_tiles", "ublock_size_tiles", "reader_only"}},
+        .hw_config = dm_config(program_attributes.reader_processor, program_attributes.reader_noc),
+    };
 
-    vector<uint32_t> compute_kernel_args = {uint(program_attributes.num_tiles), /*use_dfbs=*/false};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUTPUT_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
+        .hw_config = dm_config(program_attributes.writer_processor, program_attributes.writer_noc),
+    };
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_3m.cpp",
-        core,
-        ComputeConfig{
-            .math_fidelity = program_attributes.math_fidelity,
-            .fp32_dest_acc_en = program_attributes.fp32_dest_acc_en,
-            .math_approx_mode = program_attributes.math_approx_mode,
-            .compile_args = compute_kernel_args});
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_2_0.cpp",
+        .dfb_bindings = {ConsumerOf(INPUT_DFB, "in"), ProducerOf(OUTPUT_DFB, "out")},
+        .compile_time_args = {{"per_core_tile_cnt", program_attributes.num_tiles}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = program_attributes.math_fidelity,
+                .sfpu_precision_mode =
+                    program_attributes.math_approx_mode ? Precision::Approximate : Precision::Precise,
+                .enable_32_bit_dest = program_attributes.fp32_dest_acc_en,
+                // The default mode, stated explicitly: a ProgramSpec must do so for a Float32 DFB that is consumed
+                // with a 32-bit dest (the data format step of CompileProgramWithModifiedProgram on Quasar).
+                .unpack_modes = {{INPUT_DFB, UnpackMode::UnpackToSrc}},
+            },
+    };
 
-    return program;
+    ProgramSpec spec{
+        .name = "compile_program",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = program_attributes.output_dfb_first ? std::vector{output_dfb_spec, input_dfb_spec}
+                                                                : std::vector{input_dfb_spec, output_dfb_spec},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = core,
+        }},
+    };
+    return Program(mesh_device, spec);
+}
+
+struct CompiledProgram {
+    Program program;
+    KernelCacheStatus kernel_cache_status;
+};
+
+// Makes the program, which compiles its kernels, and reports whether each kernel hit the kernel cache.
+CompiledProgram create_and_compile_program(
+    distributed::MeshDevice& device, const ProgramAttributes& program_attributes) {
+    const std::string kernel_root_path = get_kernel_root_path(device);
+    const auto pre_compile_kernel_to_hash_str = get_last_binary_path_of_all_kernels(kernel_root_path);
+
+    Program program = create_program(device, program_attributes);
+    // Already done by the Program constructor, except on a mock device.
+    program.impl().compile(&device);
+
+    const auto post_compile_kernel_to_hash_str = get_last_program_binary_path(program, kernel_root_path);
+    return CompiledProgram{
+        .program = std::move(program),
+        .kernel_cache_status =
+            make_kernel_cache_status(pre_compile_kernel_to_hash_str, post_compile_kernel_to_hash_str),
+    };
 }
 
 void assert_kernel_binary_path_exists(
@@ -235,8 +342,7 @@ std::unordered_map<std::string, std::string> compile_program_with_modified_kerne
     const ProgramAttributes& attributes,
     const std::unordered_map<std::string, std::string>& prev_kernel_name_to_hash,
     const std::unordered_map<HalProcessorClassType, bool>& kernel_type_to_cache_hit_status) {
-    auto program = create_program(device, attributes);
-    auto kernel_cache_status = CompileProgramTestWrapper(device, program);
+    auto [program, kernel_cache_status] = create_and_compile_program(device, attributes);
     assert_kernel_binary_path_exists(program, get_kernel_root_path(device), kernel_cache_status);
     assert_cache_hit_status_for_kernel_type(program, kernel_type_to_cache_hit_status, kernel_cache_status);
     assert_hash_comparison_for_kernel_type(
@@ -245,25 +351,22 @@ std::unordered_map<std::string, std::string> compile_program_with_modified_kerne
     return kernel_name_to_hash;
 }
 
-}  // namespace
-
 TEST_F(UnitMeshAnyDispatchFixture, CompileProgramInLoop) {
     ClearKernelCache(get_kernel_root_path(this->device()));
     ProgramAttributes default_attributes;
-    auto program = create_program(this->device(), default_attributes);
+
+    // The first compile is the one that making the program does.
+    auto [program, first_kernel_cache_status] = create_and_compile_program(this->device(), default_attributes);
+    assert_kernel_binary_path_exists(program, get_kernel_root_path(this->device()), first_kernel_cache_status);
+    assert_program_cache_hit_status(program, /*hit_expected=*/false, first_kernel_cache_status);
+    const std::unordered_map<std::string, std::string> kernel_name_to_hash =
+        first_kernel_cache_status.kernel_name_to_hash_str;
 
     static constexpr int num_compiles = 10;
-    std::unordered_map<std::string, std::string> kernel_name_to_hash;
-    for (int compile_idx = 0; compile_idx < num_compiles; compile_idx++) {
+    for (int compile_idx = 1; compile_idx < num_compiles; compile_idx++) {
         auto kernel_cache_status = CompileProgramTestWrapper(this->device(), program);
-        if (compile_idx == 0) {
-            assert_kernel_binary_path_exists(program, get_kernel_root_path(this->device()), kernel_cache_status);
-            assert_program_cache_hit_status(program, /*hit_expected=*/false, kernel_cache_status);
-            kernel_name_to_hash = kernel_cache_status.kernel_name_to_hash_str;
-        } else {
-            assert_program_cache_hit_status(program, /*hit_expected=*/true, kernel_cache_status);
-            assert_kernel_hash_matches(kernel_name_to_hash, kernel_cache_status);
-        }
+        assert_program_cache_hit_status(program, /*hit_expected=*/true, kernel_cache_status);
+        assert_kernel_hash_matches(kernel_name_to_hash, kernel_cache_status);
     }
 }
 
@@ -271,17 +374,14 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramAfterCleanKernelBinaryDirectory
     ClearKernelCache(get_kernel_root_path(this->device()));
 
     ProgramAttributes default_attributes;
-    auto program = create_program(this->device(), default_attributes);
-
-    auto kernel_cache_status = CompileProgramTestWrapper(this->device(), program);
+    auto [program, kernel_cache_status] = create_and_compile_program(this->device(), default_attributes);
 
     assert_kernel_binary_path_exists(program, get_kernel_root_path(this->device()), kernel_cache_status);
     assert_program_cache_hit_status(program, /*hit_expected=*/false, kernel_cache_status);
     std::unordered_map<std::string, std::string> kernel_name_to_hash = kernel_cache_status.kernel_name_to_hash_str;
 
     ClearKernelCache(get_kernel_root_path(this->device()));
-    auto second_program = create_program(this->device(), default_attributes);
-    auto second_kernel_cache_status = CompileProgramTestWrapper(this->device(), second_program);
+    auto [second_program, second_kernel_cache_status] = create_and_compile_program(this->device(), default_attributes);
     assert_program_cache_hit_status(second_program, /*hit_expected=*/false, second_kernel_cache_status);
     assert_kernel_hash_matches(kernel_name_to_hash, second_kernel_cache_status);
 }
@@ -302,8 +402,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithModifiedProgram) {
     ClearKernelCache(get_kernel_root_path(this->device()));
 
     ProgramAttributes attributes;
-    auto program = create_program(this->device(), attributes);
-    auto kernel_cache_status = CompileProgramTestWrapper(this->device(), program);
+    auto [program, kernel_cache_status] = create_and_compile_program(this->device(), attributes);
     assert_kernel_binary_path_exists(program, get_kernel_root_path(this->device()), kernel_cache_status);
     assert_program_cache_hit_status(program, /*hit_expected=*/false, kernel_cache_status);
     std::unordered_map<std::string, std::string> kernel_name_to_hash = kernel_cache_status.kernel_name_to_hash_str;
@@ -328,11 +427,15 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithModifiedProgram) {
     kernel_name_to_hash = compile_program_with_modified_kernel(
         this->device(), attributes, kernel_name_to_hash, compute_miss_data_movement_hit);
 
-    // Modify data movement kernel noc - expect cache miss for data movement kernels
-    attributes.reader_noc = NOC::RISCV_0_default;
-    attributes.writer_noc = NOC::RISCV_1_default;
-    kernel_name_to_hash = compile_program_with_modified_kernel(
-        this->device(), attributes, kernel_name_to_hash, compute_hit_data_movement_miss);
+    // Modify data movement kernel noc - expect cache miss for data movement kernels.
+    // (Quasar has a single NOC and ignores this Wormhole/Blackhole setting, so there is nothing to modify.)
+    const bool is_quasar = this->device().arch() == tt::ARCH::QUASAR;
+    if (!is_quasar) {
+        attributes.reader_noc = NOC::RISCV_0_default;
+        attributes.writer_noc = NOC::RISCV_1_default;
+        kernel_name_to_hash = compile_program_with_modified_kernel(
+            this->device(), attributes, kernel_name_to_hash, compute_hit_data_movement_miss);
+    }
 
     // Modify data movement kernel processor - expect cache hit
     attributes.reader_processor = DataMovementProcessor::RISCV_1;
@@ -340,14 +443,17 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithModifiedProgram) {
     kernel_name_to_hash = compile_program_with_modified_kernel(
         this->device(), attributes, kernel_name_to_hash, compute_hit_data_movement_hit);
 
-    // Modify circular buffer data format - expect cache miss for all kernels
-    attributes.data_format = tt::DataFormat::Bfp8_b;
+    // Modify dataflow buffer data format - expect cache miss for all kernels.
+    // (Quasar does not support Bfp8_b, so it switches to Float32 instead.)
+    attributes.data_format = is_quasar ? tt::DataFormat::Float32 : tt::DataFormat::Bfp8_b;
     kernel_name_to_hash = compile_program_with_modified_kernel(
         this->device(), attributes, kernel_name_to_hash, compute_miss_data_movement_miss);
 
-    // Modify circular buffer index - expect cache miss for all kernels
-    attributes.src_cb_index = attributes.src_cb_index + 1;
-    attributes.output_cb_index = attributes.output_cb_index + 1;
+    // Modify dataflow buffer ids (a Metal 2.0 program does not choose buffer indices; the framework numbers the
+    // DFBs in declaration order) - expect cache miss for all kernels
+    attributes.output_dfb_first = true;
     kernel_name_to_hash = compile_program_with_modified_kernel(
         this->device(), attributes, kernel_name_to_hash, compute_miss_data_movement_miss);
 }
+
+}  // namespace test_compile_program_ns

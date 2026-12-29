@@ -15,6 +15,7 @@ mesh so the dense 128-head epilogue fits (TP=1 overflows L1).
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import call, patch
 
 import pytest
 import torch
@@ -22,17 +23,26 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
+from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import (
+    IndexerCacheDtype,
+    IndexerPrecision,
+    SparseMLAReference,
+    random_mla_weights,
+)
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import run_cpu_reference_chunked
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     IndexerSelectionState,
     ReuseIndexer,
     TtIndexer,
+    index_keys_hadamard_rotated,
     indexer_layer_is_reused,
     normalized_hadamard_matrix,
     resolve_has_indexer,
+    rotate_index_keys,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
@@ -52,6 +62,51 @@ from tt_py_test_utils_common.utils_for_testing import comp_pcc
 CACHE_DIR = Path("/tmp/DS_PREFILL_sparse_mla")
 SEQ_LEN = 256
 SP_AXIS, TP_AXIS = 0, 1
+
+
+def test_indexer_precision_rejects_bf16_compute_with_bfp_keys(expect_error):
+    with expect_error(ValueError, "Unsupported indexer precision"):
+        IndexerPrecision(compute_dtype=torch.bfloat16, cache_dtype=IndexerCacheDtype.BFP4)
+
+
+def test_chunked_reference_cache(tmp_path):
+    """A warm oracle must match the input, key precision and requested selections."""
+    config = glm_5_3_hf_config(max_seq=5)
+    config.hidden_size = config.q_lora_rank = config.kv_lora_rank = 32
+    config.num_attention_heads = config.index_n_heads = 2
+    config.index_topk = 3
+    weights = random_mla_weights(config)
+    hidden = torch.randn(1, 5, 32, generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16)
+
+    def run(precision, collect_topk):
+        return run_cpu_reference_chunked(
+            config,
+            weights,
+            hidden,
+            5,
+            2,
+            tmp_path,
+            "same_source",
+            indexer_precision=precision,
+            collect_topk=collect_topk,
+        )
+
+    bfp4 = IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP4)
+    bfp8 = IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP8)
+    assert run(bfp4, False).topk is None
+    selected = run(bfp4, True)
+    # First chunk has fewer than k keys. Later chunks must use absolute query positions.
+    assert selected.topk.shape == (5, 3)
+    assert selected.topk[:3].sort().values.tolist() == [[-1, -1, 0], [-1, 0, 1], [0, 1, 2]]
+    with patch.object(SparseMLAReference, "forward", side_effect=AssertionError("Expected a cache hit")):
+        assert torch.equal(run(bfp4, True).topk, selected.topk)
+    assert not torch.equal(run(bfp8, True).index, selected.index)
+    high = run(IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BF16), True)
+    assert high.index.dtype == torch.bfloat16
+    assert high.topk.shape == selected.topk.shape
+    assert not torch.equal(high.index, run(IndexerPrecision(), True).index)
+    hidden.zero_()
+    assert torch.count_nonzero(run(bfp4, True).index) == 0
 
 
 # --------------------------------------------------------------------------------------------------
@@ -74,10 +129,20 @@ def test_normalized_hadamard_rejects_non_power_of_two(expect_error):
         normalized_hadamard_matrix(96)
 
 
-# NOTE: test_sp1_kvpe_slice_materializes_only_multi_slot_cache used to live here. It asserted that
-# _gather_kvpe_prefix's sp==1 branch kept a single-slot slice as an alias and only materialised DRAM
-# for a real slot selection. That branch is gone: the sparse path now has one gather (the full-mesh
-# snake), so there is no host ttnn.slice to characterise.
+# The index cache's key basis is a model fact: GLM / DS-V3.2 decode store keys
+# Hadamard-rotated (absent field -> rotated), Kimi-K3.1's reference and decode do not.
+def test_index_key_basis_follows_the_model_config():
+    assert index_keys_hadamard_rotated(glm_5_3_hf_config())
+    assert index_keys_hadamard_rotated(SimpleNamespace())  # a DS-V3.2 HF config carries no index_hadamard
+    k31 = kimi_k3_1_hf_config()
+    assert not index_keys_hadamard_rotated(k31)
+
+    # H4 = [[1, 1, 1, 1], [1, -1, 1, -1], [1, 1, -1, -1], [1, -1, -1, 1]] / 2.
+    keys = torch.tensor([[1.0, 0.0, 0.0, 0.0], [2.0, 2.0, 2.0, 2.0]])
+    torch.testing.assert_close(rotate_index_keys(k31, keys), keys)
+    rotated = rotate_index_keys(glm_5_3_hf_config(), keys)
+    torch.testing.assert_close(rotated, torch.tensor([[0.5, 0.5, 0.5, 0.5], [4.0, 0.0, 0.0, 0.0]]))
+    torch.testing.assert_close(rotate_index_keys(glm_5_3_hf_config(), rotated), keys)  # its own inverse
 
 
 # --------------------------------------------------------------------------------------------------
@@ -180,6 +245,7 @@ def test_glm53_persistent_indexer_indices_are_replaced_without_deallocation(monk
         def __init__(self, layer_idx, mode):
             self.layer_idx = layer_idx
             self.mode = mode
+            self.mla = SimpleNamespace(is_kv_source=False)
 
         def __call__(self, hidden, *args, indexer_indices, **kwargs):
             nonlocal latest_full
@@ -198,6 +264,8 @@ def test_glm53_persistent_indexer_indices_are_replaced_without_deallocation(monk
     transformer._has_indexer = True
     transformer.is_first_rank = False
     transformer.indexer_types = modes
+    transformer._kv_consumer = [False] * len(modes)
+    transformer.num_layers = len(modes)
     transformer.first_layer_idx = 0
     transformer.layers = [FakeLayer(layer_idx, mode) for layer_idx, mode in enumerate(modes)]
     transformer.padding_side = "right"
@@ -284,7 +352,7 @@ def test_indexer_selection_stages_thread_runtime_metadata(monkeypatch, use_metad
         ),
         "subdevice_id": subdevice_id,
         "sub_core_grids": core_grid,
-        # Unset here; the overlap region is what passes NOC_1.
+        # Unset here; the overlap region is what passes NOC_0.
         "dram_read_noc": None,
     }
     assert indexer.finalize_distribution(selected, state) is local_indices
@@ -344,10 +412,11 @@ def _bare_tt_ccl(mesh):
     ccl = object.__new__(TT_CCL)
     ccl.mesh_device = mesh
     ccl.sparse_mla_overlap_resources = None
+    ccl.sparse_mla_overlap_semaphores = None
     return ccl
 
 
-def test_sparse_mla_overlap_qb2_profile_resources_and_teardown(monkeypatch):
+def test_sparse_mla_overlap_resources_and_teardown(monkeypatch):
     """The local proxy splits its 11x10 grid by worker row (top-k / KV gather), a mesh-initialized pair, and idempotent
     teardown."""
     mesh = _FakeOverlapMesh(11, 10)
@@ -375,12 +444,12 @@ def test_sparse_mla_overlap_qb2_profile_resources_and_teardown(monkeypatch):
         lambda semaphore, value: events.append(("reset", semaphore, value)),
     )
 
-    resources = ccl.get_sparse_mla_overlap_resources("qb2_rows1")
+    resources = ccl.get_sparse_mla_overlap_resources()
     assert resources.topk_core_grid.num_cores() == 11 * 10 - gather_cores
     assert resources.gather_core_grid.num_cores() == gather_cores
     assert resources.ready_semaphore == "ready"
     assert resources.data_valid_semaphore == "valid"
-    assert ccl.get_sparse_mla_overlap_resources("qb2_rows1") is resources
+    assert ccl.get_sparse_mla_overlap_resources() is resources
     assert mesh.calls[0][0] == "create" and mesh.calls[0][2] == 0
     assert events[:3] == [
         ("create_sem", gather_cores, 0, ttnn.BufferType.L1_SMALL),
@@ -398,33 +467,29 @@ def test_sparse_mla_overlap_qb2_profile_resources_and_teardown(monkeypatch):
         ("sync", mesh),
     ]
 
+    # The next model on the mesh registers a new manager over the same, reset pair: cached gather programs still hold
+    # the pair, so a new one would pin a second pair in L1_SMALL.
+    created = sum(event[0] == "create_sem" for event in events)
+    again = ccl.get_sparse_mla_overlap_resources()
+    assert again is not resources
+    assert (again.ready_semaphore, again.data_valid_semaphore) == ("ready", "valid")
+    assert sum(event[0] == "create_sem" for event in events) == created
+    assert sum(call[0] == "create" for call in mesh.calls if isinstance(call, tuple)) == 2
 
-@pytest.mark.parametrize(
-    "profile,grid",
-    [("galaxy_rows1", (11, 10)), ("loudbox_rows1", (12, 9)), ("qb2_rows1", (12, 10))],
-)
-def test_sparse_mla_overlap_profiles_fail_closed(profile, grid, expect_error):
+
+@pytest.mark.parametrize("grid", [(12, 9), (13, 10), (8, 8)])
+def test_sparse_mla_overlap_refuses_an_unknown_grid(grid, expect_error):
     ccl = _bare_tt_ccl(_FakeOverlapMesh(*grid))
-    with expect_error(ValueError, "requires a"):
-        ccl.get_sparse_mla_overlap_resources(profile)
+    with expect_error(ValueError, "needs a 12x10"):
+        ccl.get_sparse_mla_overlap_resources()
 
 
-@pytest.mark.parametrize(
-    "profile,grid,gather_rows",
-    [
-        ("auto", (12, 10), 1),
-        ("auto", (11, 10), 1),
-        ("loudbox_rows1", (12, 10), 1),
-        ("loudbox_rows2", (12, 10), 2),
-        ("galaxy_rows1", (12, 10), 1),
-        ("qb2_rows2", (11, 10), 2),
-    ],
-)
-def test_sparse_mla_overlap_profile_row_split(monkeypatch, profile, grid, gather_rows):
-    """The gather takes the top gather_rows worker rows at full width and top-k takes the rest.
+@pytest.mark.parametrize("grid", [(12, 10), (11, 10)])
+def test_sparse_mla_overlap_row_split(monkeypatch, grid):
+    """The gather takes the top worker row at full width and top-k takes the rest.
 
-    auto is what GLM 5.3 selects and must resolve to the one-row split. Full width matters on row 0: it is what
-    keeps a core under every Ethernet core, so the fabric CCL senders stay one NoC hop from their links.
+    Full width matters on row 0: it is what keeps a core under every Ethernet core, so the fabric CCL senders stay one
+    NoC hop from their links.
     """
     width, height = grid
     ccl = _bare_tt_ccl(_FakeOverlapMesh(width, height))
@@ -432,7 +497,7 @@ def test_sparse_mla_overlap_profile_row_split(monkeypatch, profile, grid, gather
     monkeypatch.setattr(ttnn, "create_global_semaphore", lambda *_: object())
     monkeypatch.setattr(ttnn, "synchronize_device", lambda *_: None)
 
-    resources = ccl.get_sparse_mla_overlap_resources(profile)
+    resources = ccl.get_sparse_mla_overlap_resources()
 
     def cells(core_range_set):
         return {
@@ -443,8 +508,8 @@ def test_sparse_mla_overlap_profile_row_split(monkeypatch, profile, grid, gather
         }
 
     gather, topk = cells(resources.gather_core_grid), cells(resources.topk_core_grid)
-    assert gather == {(x, y) for x in range(width) for y in range(gather_rows)}
-    assert topk == {(x, y) for x in range(width) for y in range(gather_rows, height)}
+    assert gather == {(x, y) for x in range(width) for y in range(1)}
+    assert topk == {(x, y) for x in range(width) for y in range(1, height)}
     assert gather | topk == {(x, y) for x in range(width) for y in range(height)}
 
 
@@ -482,7 +547,7 @@ def test_sparse_mla_overlap_region_orders_join_before_distribution(monkeypatch):
         def select_local(self, actual_state, **kwargs):
             assert mla.mesh_device.loaded
             assert actual_state is state
-            assert kwargs == {"subdevice_id": "topk_sd", "sub_core_grids": "topk_grid", "dram_read_noc": ttnn.NOC.NOC_1}
+            assert kwargs == {"subdevice_id": "topk_sd", "sub_core_grids": "topk_grid", "dram_read_noc": ttnn.NOC.NOC_0}
             events.append("topk")
             return local_indices
 
@@ -495,6 +560,7 @@ def test_sparse_mla_overlap_region_orders_join_before_distribution(monkeypatch):
     mla.mesh_device = FakeMesh()
     mla._indexer = FakeIndexer()
     mla._sparse_mla_overlap = resources
+    mla._beside_manager = mla._trace_controller = None
     mla.tt_ccl = SimpleNamespace(reset_sparse_mla_overlap_semaphores=lambda: events.append("reset"))
 
     def fake_gather(*args, **kwargs):
@@ -530,6 +596,7 @@ def test_sparse_mla_overlap_region_recovers_after_exception(monkeypatch, expect_
     """An enqueue failure cannot leave the manager loaded or caller-owned semaphore state reusable."""
     mla = object.__new__(ttMLA)
     events = []
+    mla._beside_manager = mla._trace_controller = None
     mla._sparse_mla_overlap = SimpleNamespace(manager_id="manager", topk_subdevice_id=0, topk_core_grid="grid")
     mla.mesh_device = SimpleNamespace(
         load_sub_device_manager=lambda manager: events.append(("load", manager)),
@@ -574,11 +641,14 @@ def test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources(monke
     mla.sp_axis = 0
     mla.tp_axis = 1
     monkeypatch.setattr(mla, "_declared_seq_shard_factor", lambda _: 4)
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda: fabric)
+    mla.mesh_device = object()
+    monkeypatch.setattr(
+        ttnn, "get_fabric_config", lambda mesh_device: fabric if mesh_device is mla.mesh_device else None
+    )
     mla.sp_factor = 2
     mla.tp_factor = 2
     mla.ccl_num_links = 2
-    mla._sparse_kv_gather_buffer = "persistent_output"
+    monkeypatch.setattr(ttMLA, "_sparse_kv_gather_buffer", "persistent_output")
     geometry = MlaKvCacheGeometry(latent_dim=512, rope_dim=64)
     storage = SimpleNamespace(shape=(1, 1, 64, 576), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     gathered_storage = SimpleNamespace(shape=(1, 1, 256, 576), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -612,6 +682,7 @@ def test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources(monke
         "output_tensor": "persistent_output",
         "num_links": 2,
         "cluster_axis": None,
+        "full_mesh_outer_axis": mla.sp_axis,
         "input_batch_index": 0,
         "gathered_dim_size": 128,
         "subdevice_id": "gather_sd",
@@ -714,7 +785,6 @@ def _build_mla(
     seq_len=SEQ_LEN,
     is_chunked=True,
     active_seq_len=None,
-    sparse_mla_overlap_profile=None,
     sparse_kv_cache_format=MlaKvCacheFormat.BF16_RM,
 ):
     return ttMLA(
@@ -726,7 +796,6 @@ def _build_mla(
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         weight_cache_path=weight_cache_path,
-        sparse_mla_overlap_profile=sparse_mla_overlap_profile,
         sparse_kv_cache_format=sparse_kv_cache_format,
         is_chunked=is_chunked,
         active_seq_len=seq_len if active_seq_len is None else active_seq_len,
@@ -752,36 +821,33 @@ def _overlap_integration_cases():
         pytest.param(
             (2, 2),
             fabric2d(),
-            "qb2_rows1",
             11 * _SPARSE_MLA_OVERLAP_GATHER_ROWS,
             256,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 2), topology="mesh-2x2"),
-            id="qb2_rows1-full-mesh-tp-sharded-2x2",
+            id="qb2-full-mesh-tp-sharded-2x2",
         ),
         pytest.param(
             (2, 4),
             fabric2d(),
-            "loudbox_rows1",
             12 * _SPARSE_MLA_OVERLAP_GATHER_ROWS,
             512,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
-            id="loudbox_rows1-fabric2d-2x4",
+            id="loudbox-fabric2d-2x4",
         ),
         pytest.param(
             (8, 4),
             fabric2d(),
-            "galaxy_rows1",
             12 * _SPARSE_MLA_OVERLAP_GATHER_ROWS,
             # 8*4*TILE_SIZE: the smallest seq_len whose per-chip SPxTP cache stripe holds whole tiles.
             1024,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="galaxy_rows1-fabric2d-8x4",
+            id="galaxy-fabric2d-8x4",
         ),
     ]
 
 
 @pytest.mark.parametrize(
-    "mesh_device,device_params,overlap_profile,expected_gather_cores,seq_len",
+    "mesh_device,device_params,expected_gather_cores,seq_len",
     _overlap_integration_cases(),
     indirect=["mesh_device", "device_params"],
 )
@@ -791,7 +857,6 @@ def _overlap_integration_cases():
 def test_glm53_sparse_mla_overlap_matches_serial(
     mesh_device,
     device_params,
-    overlap_profile,
     expected_gather_cores,
     seq_len,
     variant,
@@ -820,7 +885,6 @@ def test_glm53_sparse_mla_overlap_matches_serial(
         mesh_device,
         weight_cache_path=None,
         seq_len=seq_len,
-        sparse_mla_overlap_profile=overlap_profile,
     )
     resources = mla._sparse_mla_overlap
     assert resources is not None
@@ -865,12 +929,12 @@ def test_glm53_sparse_mla_overlap_matches_serial(
 
     for run, overlapped in (("cold", overlapped_cold), ("warm", overlapped_warm)):
         passed, pcc = comp_pcc(serial, overlapped, 0.999)
-        logger.info(f"[glm_5_3/{overlap_profile}] sparse MLA serial vs {run} overlap PCC: {pcc}")
+        logger.info(f"[glm_5_3] sparse MLA serial vs {run} overlap PCC: {pcc}")
         assert passed, f"GLM-5.3 {run} overlapped sparse MLA diverged from serial scheduling: PCC={pcc}"
 
 
 @pytest.mark.parametrize(
-    "mesh_device,device_params,overlap_profile,expected_gather_cores,unused_single_seq_len",
+    "mesh_device,device_params,expected_gather_cores,unused_single_seq_len",
     _overlap_integration_cases(),
     indirect=["mesh_device", "device_params"],
 )
@@ -885,7 +949,6 @@ def test_glm53_sparse_mla_overlap_matches_serial(
 def test_glm53_sparse_mla_overlap_growing_prefix_cache_and_lifetime(
     mesh_device,
     device_params,
-    overlap_profile,
     expected_gather_cores,
     unused_single_seq_len,
     variant,
@@ -922,7 +985,6 @@ def test_glm53_sparse_mla_overlap_growing_prefix_cache_and_lifetime(
         seq_len=seq_len,
         is_chunked=True,
         active_seq_len=chunk,
-        sparse_mla_overlap_profile=overlap_profile,
         sparse_kv_cache_format=cache_format,
     )
     resources = mla._sparse_mla_overlap
@@ -978,7 +1040,7 @@ def test_glm53_sparse_mla_overlap_growing_prefix_cache_and_lifetime(
         for chunk_idx, (expected, actual) in enumerate(zip(serial, actual_chunks)):
             passed, pcc = comp_pcc(expected, actual, 0.999)
             logger.info(
-                f"[glm_5_3/{cache_format.name}/{overlap_profile}] sparse MLA growing-prefix serial vs {run_name} "
+                f"[glm_5_3/{cache_format.name}] sparse MLA growing-prefix serial vs {run_name} "
                 f"chunk {chunk_idx} PCC: {pcc}"
             )
             assert passed, f"GLM-5.3/{cache_format.name} {run_name} overlap chunk {chunk_idx} diverged: PCC={pcc}"
@@ -1136,7 +1198,7 @@ def test_glm53_shared_layer_cache_skips_indexer(mesh_device, device_params, vari
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("variant", ["deepseek_v32"], indirect=True, ids=["deepseek_v32"])
+@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm_5_3"])
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_cache_only_without_cache_warns_stays_sparse(mesh_device, device_params, variant, config_only):
@@ -1155,3 +1217,49 @@ def test_sparse_cache_only_without_cache_warns_stays_sparse(mesh_device, device_
     assert any(
         "indexer has neither host weights nor a complete cache" in m for m in warnings
     ), f"expected a loud warning about the missing indexer weights/cache; got: {warnings}"
+
+
+def test_sparse_kv_gather_rows_bound_the_buffer():
+    """The gather buffer rows a layer reserves, in whole one-chunk slabs: the whole cache when it gathers whole
+    prefixes, else its compact buffer, and for a full layer with the cutoff the prefixes below it too."""
+    mla = object.__new__(ttMLA)
+    mla.max_seq_len, mla.active_seq_len = 1064960, 5120
+    mla._dispatch = None
+    assert mla._sparse_kv_gather_rows() == 1064960
+    mla._dispatch, mla._dispatch_geometry = object(), {"distinct_rows": 160 * 2048}
+    mla._dispatch_own_layer = True  # a shared layer
+    assert mla._sparse_kv_gather_rows() == 327680
+    mla._dispatch_own_layer, mla._full_layers_from = False, None  # a full layer before a shared one, no cutoff
+    assert mla._sparse_kv_gather_rows() == 1064960
+    mla._full_layers_from = 168960  # GLM-5.3: the compact buffer bounds it
+    assert mla._sparse_kv_gather_rows() == 327680
+    mla._full_layers_from = 512000  # a chunk starting below the cutoff gathers up to its end
+    assert mla._sparse_kv_gather_rows() == 517120
+    mla._full_layers_from = 1062400  # past the last whole chunk: every row
+    assert mla._sparse_kv_gather_rows() == 1064960
+
+
+def test_sparse_kv_gather_reservations_take_the_most_rows():
+    """TT_CCL allocates the gather buffer at the most rows any layer reserved; a larger reservation after the allocation
+    makes the next get allocate a larger buffer and keeps the outgrown one allocated (a trace may hold its address)."""
+    ccl = object.__new__(TT_CCL)
+    ccl.mesh_device = "mesh"
+    ccl.mla_sparse_kv_gather_buffers, ccl.mla_sparse_kv_gather_rows = {}, {}
+    ccl.mla_sparse_kv_gather_outgrown = []
+    spec = dict(seq_len=1024, row_width=8, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    first, larger = object(), object()
+
+    with patch.object(ttnn, "empty", side_effect=[first, larger]) as empty:
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=256)
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=128)
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is first
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is first
+
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=1024)
+        assert ccl.mla_sparse_kv_gather_outgrown == [first]
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is larger
+
+    config = dict(
+        device=ccl.mesh_device, dtype=spec["dtype"], layout=spec["layout"], memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    assert empty.call_args_list == [call((1, 1, 256, 8), **config), call((1, 1, 1024, 8), **config)]

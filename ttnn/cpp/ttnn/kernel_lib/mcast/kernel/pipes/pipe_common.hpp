@@ -12,6 +12,16 @@ namespace dataflow_kernel_lib {
 // protection; modes may still need completion barriers for data-before-ready ordering.
 enum class SourceL1Guard { Guard, CallerManaged };
 
+// Call between this RISC's stores to L1 and a NoC command that reads them (or signals that they are ready), passing
+// the last stored word as loaded back: the NoC can read L1 before earlier stores reach it, and a fence does not wait
+// for that. The load completes after every earlier L1 store of this RISC; consuming its value holds the next
+// instruction until it returns (Blackhole MemoryOrdering.md, "Instructing the NoC").
+FORCE_INLINE void value_landed(uint32_t loaded) { asm volatile("mv %0, %0" : "+r"(loaded)::"memory"); }
+// value_landed() for the last store to `last_store_l1`.
+FORCE_INLINE void l1_stores_landed(uint32_t last_store_l1) {
+    value_landed(*reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(last_store_l1));
+}
+
 namespace detail {
 
 // Returns once the NoC has read the L1 source of every untagged (trid 0) write this core issued,

@@ -63,12 +63,22 @@ REDUCE_KERNEL = ttnn.WormholeComputeKernelConfig(
 class ZImageTransformerTTNN(LightweightModule):
     """Optimized TTNN ZImageTransformer with all perf improvements baked in."""
 
-    def __init__(self, mesh_device):
+    def __init__(self, mesh_device, pt_model=None):
+        """
+        Args:
+            mesh_device: (1,4) MeshDevice, already opened.
+            pt_model: optional ZImageTransformer2DModel from ``model_pt.load_model()``,
+                already head-padded with ``model_pt.pad_heads``. It is only read.
+                If None, the checkpoint is loaded and padded here.
+        """
         self.mesh_device = mesh_device
 
-        # ── Load + pad the reference PyTorch model ─────────────────────────────
-        tr_pt = model_pt.load_model()
-        model_pt.pad_heads(tr_pt)
+        # ── Load + pad the reference PyTorch model (unless the caller has one) ─
+        if pt_model is None:
+            tr_pt = model_pt.load_model()
+            model_pt.pad_heads(tr_pt)
+        else:
+            tr_pt = pt_model
 
         # ── Load weights ───────────────────────────────────────────────────────
         print("  Loading params...")
@@ -114,7 +124,7 @@ class ZImageTransformerTTNN(LightweightModule):
         self._prep_parallel_weights()
 
         # ── Async CCL (reduce_scatter_minimal_async + all_gather_async) ────────
-        self._ccl = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Ring)
+        self._ccl = CCLManager(mesh_device, num_links=1)
         print("  Async CCL initialized.")
 
         # ── cap_feats persistent buffer (updated per-prompt) ───────────────────

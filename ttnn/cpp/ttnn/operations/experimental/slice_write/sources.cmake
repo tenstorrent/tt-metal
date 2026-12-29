@@ -6,6 +6,7 @@ set(TTNN_OP_EXPERIMENTAL_SLICE_WRITE_SRCS
     device/slice_write_device_operation.cpp
     device/slice_write_rm_sharded_input_program_factory.cpp
     device/slice_write_tiled_sharded_input_program_factory.cpp
+    device/slice_write_tiled_interleaved_program_factory.cpp
     device/slice_write_rm_interleaved_program_factory.cpp
 )
 

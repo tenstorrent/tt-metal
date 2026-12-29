@@ -4,55 +4,56 @@
 
 #pragma once
 
-#include "api/compile_time_args.h"
-#include "tt_metal/fabric/hw/inc/edm_fabric/compile_time_arg_tmp.hpp"
+#include <array>
+#include <cstddef>
+#include <string_view>
 
-// Per-channel buffer allocation data, read directly from compile-time args.
-// Each entry contains 4 args: base_address, num_slots, remote_address, remote_num_slots.
-template <size_t CT_ARG_IDX_BASE>
-struct ChannelBufferEntry {
-    static constexpr size_t base_address = get_compile_time_arg_val(CT_ARG_IDX_BASE);
-    static constexpr size_t num_slots = get_compile_time_arg_val(CT_ARG_IDX_BASE + 1);
-    static constexpr size_t remote_address = get_compile_time_arg_val(CT_ARG_IDX_BASE + 2);
-    static constexpr size_t remote_num_slots = get_compile_time_arg_val(CT_ARG_IDX_BASE + 3);
-    static constexpr size_t ARGS_PER_ENTRY = 4;
+#include "api/compile_time_args.h"
+#include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
+
+// The names of one block of channel allocations in the named compile-time args. The host emits, for a block whose
+// names are given by Names:
+//   <num_entries>                                    the number of entries
+//   <entry_prefix>{i}_BASE, <entry_prefix>{i}_SLOTS  each entry's first slot address and slot count
+//   <sender_prefix>{c}<channel_suffix>               the entry sender channel c uses, for each kernel sender channel
+//   <receiver_prefix>{c}<channel_suffix>             the entry receiver channel c uses, for each receiver channel
+// (FabricStaticSizedChannelsAllocator::emit_channel_allocations_ct_args, emit_peer_receiver_allocations_ct_args).
+struct LocalChannelAllocationNames {
+    static constexpr std::string_view num_entries = "LOCAL_ALLOC_NUM_ENTRIES";
+    static constexpr std::string_view entry_prefix = "LOCAL_ALLOC_ENTRY_";
+    static constexpr std::string_view sender_prefix = "SENDER_CH_";
+    static constexpr std::string_view receiver_prefix = "RECEIVER_CH_";
+    static constexpr std::string_view channel_suffix = "_ALLOC_ENTRY";
 };
 
-// Parses a block of channel allocation CT args emitted by the host.
-//
-// CT arg layout:
-//   [0xabcd1234]                                         <- alignment tag
-//   [num_entries]                                        <- total channel entries
-//   [entry_0: base, slots, remote_base, remote_slots]   <- 4 args per entry
-//   [entry_1: ...]
-//   ...
-//   [sender_channel_to_entry_idx[NumSenderChannels]]     <- index mapping
-//   [receiver_channel_to_entry_idx[NumReceiverChannels]] <- index mapping
-template <size_t CT_ARG_IDX_BASE, size_t NumSenderChannels, size_t NumReceiverChannels>
+// The link peer's receiver channels, which this router's senders write into. No sender channels.
+struct RemoteChannelAllocationNames {
+    static constexpr std::string_view num_entries = "REMOTE_ALLOC_NUM_ENTRIES";
+    static constexpr std::string_view entry_prefix = "REMOTE_ALLOC_ENTRY_";
+    static constexpr std::string_view sender_prefix = "REMOTE_SENDER_CH_";
+    static constexpr std::string_view receiver_prefix = "REMOTE_RECEIVER_CH_";
+    static constexpr std::string_view channel_suffix = "_ALLOC_ENTRY";
+};
+
+// One block of channel allocations, read by name. Entry<i> is entry i's base address and slot count; the channel maps
+// give each channel's entry.
+template <typename Names, size_t NumSenderChannels, size_t NumReceiverChannels>
 struct ChannelAllocations {
-    static constexpr size_t special_tag_idx = CT_ARG_IDX_BASE;
-    static constexpr size_t special_tag = get_compile_time_arg_val(special_tag_idx);
-    static_assert(
-        special_tag == 0xabcd1234,
-        "Special tag not found. This implies some arguments were misaligned between host and device. Double check the "
-        "CT args.");
+    static constexpr size_t num_entries = get_named_ct_arg(Names::num_entries);
+    static constexpr std::array<size_t, num_entries> base_addresses =
+        tt::tt_fabric::named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_BASE");
+    static constexpr std::array<size_t, num_entries> slot_counts =
+        tt::tt_fabric::named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_SLOTS");
 
-    static constexpr size_t num_entries = get_compile_time_arg_val(CT_ARG_IDX_BASE + 1);
-    static constexpr size_t ARGS_PER_ENTRY = 4;
-    static constexpr size_t entries_base_idx = CT_ARG_IDX_BASE + 2;
-
-    // Access a specific entry by index
     template <size_t EntryIdx>
-    using Entry = ChannelBufferEntry<entries_base_idx + EntryIdx * ARGS_PER_ENTRY>;
+    struct Entry {
+        static_assert(EntryIdx < num_entries, "Channel allocation entry index out of range");
+        static constexpr size_t base_address = base_addresses[EntryIdx];
+        static constexpr size_t num_slots = slot_counts[EntryIdx];
+    };
 
-    // Channel-to-entry index mappings
-    static constexpr size_t mappings_base_idx = entries_base_idx + num_entries * ARGS_PER_ENTRY;
     static constexpr std::array<size_t, NumSenderChannels> sender_channel_to_entry_index =
-        fill_array_with_next_n_args<size_t, mappings_base_idx, NumSenderChannels>();
+        tt::tt_fabric::named_ct_arg_array<size_t, NumSenderChannels>(Names::sender_prefix, Names::channel_suffix);
     static constexpr std::array<size_t, NumReceiverChannels> receiver_channel_to_entry_index =
-        fill_array_with_next_n_args<size_t, mappings_base_idx + NumSenderChannels, NumReceiverChannels>();
-
-    static constexpr size_t GET_NUM_ARGS_CONSUMED() {
-        return 2 + num_entries * ARGS_PER_ENTRY + NumSenderChannels + NumReceiverChannels;
-    }
+        tt::tt_fabric::named_ct_arg_array<size_t, NumReceiverChannels>(Names::receiver_prefix, Names::channel_suffix);
 };

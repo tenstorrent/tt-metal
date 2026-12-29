@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <random>
+#include <stdexcept>
+#include <string>
 
 #include "autograd/auto_context.hpp"
 #include "core/system_utils.hpp"
@@ -136,13 +138,13 @@ xt::xarray<float> cross_entropy_grad_reference_per_position(
 
 }  // namespace
 
-class ShardedCrossEntropyLossTest : public ttml::test_utils::Mesh1x2Fixture {
+class Mesh1x2ShardedCrossEntropyLossTest : public ttml::test_utils::Mesh1x2Fixture {
 protected:
-    ShardedCrossEntropyLossTest() : Mesh1x2Fixture(/*seed=*/42) {
+    Mesh1x2ShardedCrossEntropyLossTest() : Mesh1x2Fixture(/*seed=*/42) {
     }
 };
 
-TEST_F(ShardedCrossEntropyLossTest, ForwardSmall) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, ForwardSmall) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -182,7 +184,7 @@ TEST_F(ShardedCrossEntropyLossTest, ForwardSmall) {
     EXPECT_NEAR(loss_xt[1](0, 0, 0, 0), expected_loss, 5e-2F);
 }
 
-TEST_F(ShardedCrossEntropyLossTest, BackwardSmall) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, BackwardSmall) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -233,7 +235,7 @@ TEST_F(ShardedCrossEntropyLossTest, BackwardSmall) {
     EXPECT_TRUE(xt::allclose(grad_xtensors[1], expected_shard1, 3e-2F, 1e-2F));
 }
 
-TEST_F(ShardedCrossEntropyLossTest, BackwardBatch) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, BackwardBatch) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -293,7 +295,7 @@ TEST_F(ShardedCrossEntropyLossTest, BackwardBatch) {
     EXPECT_TRUE(xt::allclose(grad_xtensors[1], expected_shard1, 3e-2F, 1e-2F));
 }
 
-TEST_F(ShardedCrossEntropyLossTest, BackwardTargetOnSecondShard) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, BackwardTargetOnSecondShard) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -346,7 +348,7 @@ TEST_F(ShardedCrossEntropyLossTest, BackwardTargetOnSecondShard) {
     EXPECT_TRUE(xt::allclose(grad_xtensors[1], expected_shard1, 3e-2F, 1e-2F));
 }
 
-TEST_F(ShardedCrossEntropyLossTest, NonShardedBackwardMatchesReference) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, NonShardedBackwardMatchesReference) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -400,7 +402,7 @@ TEST_F(ShardedCrossEntropyLossTest, NonShardedBackwardMatchesReference) {
     EXPECT_TRUE(xt::allclose(grad_xtensors[0], expected_grad, 3e-2F, 1e-2F));
 }
 
-TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementation) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, MatchesNonShardedImplementation) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -488,8 +490,8 @@ TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementation) {
 // cluster_axis = 1.  This exercises the grouped-by-tp_rank branch in
 // {select,subtract}_at_target's create_mesh_workload (the implicit-nullopt tests above
 // hit the per-coord branch on this 1x2 mesh because every coord has a distinct flat
-// tp_rank).  cluster_axis=1 also matches the production call site in nano_gpt.
-TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementationExplicitClusterAxis) {
+// tp_rank).  cluster_axis=1 is also the TP axis of the 2D DDP+TP training configs.
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, MatchesNonShardedImplementationExplicitClusterAxis) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -586,7 +588,7 @@ TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementationExplicitClust
 // ReduceType::NONE forward: the op should return [B,1,S,1] with the same
 // per-position log_normalizer − target_logit value the SFT trainer's masked
 // cross-entropy path consumes when it calls cross_entropy_loss(NONE).
-TEST_F(ShardedCrossEntropyLossTest, ForwardNoneReductionMatchesPerPosition) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, ForwardNoneReductionMatchesPerPosition) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -638,7 +640,7 @@ TEST_F(ShardedCrossEntropyLossTest, ForwardNoneReductionMatchesPerPosition) {
 // the resulting logits gradient should match (softmax − onehot) * grad
 // elementwise — i.e. no implicit 1/N, and the per-position weighting
 // broadcasts across the local vocab shard.
-TEST_F(ShardedCrossEntropyLossTest, BackwardNoneReductionAppliesPerPositionGrad) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, BackwardNoneReductionAppliesPerPositionGrad) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -709,7 +711,7 @@ TEST_F(ShardedCrossEntropyLossTest, BackwardNoneReductionAppliesPerPositionGrad)
 // NONE-mode per-position output and dividing by N must match the MEAN-mode
 // scalar to within bf16 noise.  Catches accidental rescaling drift in either
 // branch.
-TEST_F(ShardedCrossEntropyLossTest, NoneReductionSummedMatchesMean) {
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, NoneReductionSummedMatchesMean) {
     SKIP_FOR_WATCHER();
 
     using namespace ttml;
@@ -759,4 +761,43 @@ TEST_F(ShardedCrossEntropyLossTest, NoneReductionSummedMatchesMean) {
     const float mean_val = mean_xt[0](0, 0, 0, 0);
     const float none_summed = static_cast<float>(xt::sum(none_xt[0])()) / static_cast<float>(B * S);
     EXPECT_NEAR(mean_val, none_summed, 5e-2F);
+}
+
+// The loss takes each device's columns as its own slice of the vocab, so it refuses logits laid out any other way
+// across the TP axis. Replicated logits (from a head that gathers its output) would count the vocab once per device and
+// put the loss log(tp) too high. Logits sharded along the sequence hold no slice of the vocab at all.
+TEST_F(Mesh1x2ShardedCrossEntropyLossTest, RefusesLogitsNotShardedAlongTheVocab) {
+    SKIP_FOR_WATCHER();
+
+    using namespace ttml;
+    using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+
+    auto* device = &autograd::ctx().get_device();
+    const uint32_t B = 1U, S = 64U, V = 64U;
+
+    // The targets are sharded like the logits' positions, so the shape checks pass and only the layout is refused.
+    auto expect_refused = [&](Placement logits_placement, Placement targets_placement, const std::string& layout) {
+        auto logits_mapper = ttnn::distributed::TensorToMesh::create(
+            *device, {.placements = ttsl::SmallVector<Placement>{Replicate{}, logits_placement}});
+        auto targets_mapper = ttnn::distributed::TensorToMesh::create(
+            *device, {.placements = ttsl::SmallVector<Placement>{Replicate{}, targets_placement}});
+        auto logits = autograd::create_tensor(
+            core::from_xtensor<float, ttnn::DataType::BFLOAT16>(
+                xt::xarray<float>(xt::zeros<float>({B, 1U, S, V})), device, ttnn::Layout::TILE, &logits_mapper),
+            true);
+        auto targets = autograd::create_tensor(
+            core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
+                xt::xarray<uint32_t>(xt::zeros<uint32_t>({B, S})), device, ttnn::Layout::ROW_MAJOR, &targets_mapper),
+            false);
+        try {
+            ops::distributed::vocab_parallel_cross_entropy_loss(logits, targets, /*cluster_axis=*/1U);
+            ADD_FAILURE() << "vocab_parallel_cross_entropy_loss took " << layout << " logits";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find("there they are " + layout), std::string::npos) << error.what();
+        }
+    };
+    expect_refused(Replicate{}, Replicate{}, "replicated");
+    expect_refused(Shard{2}, Shard{1}, "sharded along dim 2");
 }

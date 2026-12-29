@@ -10,13 +10,19 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <string>
 #include <utility>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_context.hpp"
+#include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
+#include "jit_build/build_env_manager.hpp"
+#include "llrt/hal.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 
@@ -31,12 +37,30 @@ using test_helpers::ProgramSpecTestBlackhole;
 using test_helpers::ProgramSpecTestGen1;
 using test_helpers::ProgramSpecTestQuasar;
 
-TEST_F(ProgramSpecTestQuasar, DFBCustomTileCompiles) {
+// MeshWorkload construction runs the full compile, including binary finalization. The checks
+// confirm the build really happened: every kernel has its binaries, and finalization placed them
+// in the kernel config buffer. Kernels link against the firmware ELFs, so this also shows the
+// firmware was built.
+TEST_F(ProgramSpecTestQuasar, CPU_DFBCustomTileCompiles) {
     ProgramSpec spec = MakeMinimalValidProgramSpec();
     spec.dataflow_buffers[0].tile_format_metadata = Tile{{8, 32}};
 
-    Program program = MakeProgramFromSpec(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    distributed::MeshWorkload workload(*mesh_device_, spec);
+    const Program& program = workload.get_programs().begin()->second;
+    MetalContext& metal_context = mesh_device_->impl().metal_context();
+    const uint64_t build_key =
+        metal_context.build_env_manager().get_device_build_env(mesh_device_->build_id()).build_key();
+
+    for (const std::string kernel_name : {"dm_kernel", "compute_kernel"}) {
+        SCOPED_TRACE(kernel_name);
+        const std::shared_ptr<Kernel> kernel = program.impl().get_kernel_by_spec_name(kernel_name);
+        for (const ll_api::memory* binary : kernel->binaries(build_key)) {
+            EXPECT_GT(binary->get_packed_size(), 0u);
+        }
+    }
+
+    const uint32_t tensix_index = metal_context.hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    EXPECT_GT(program.impl().get_program_config(tensix_index).kernel_text_size, 0u);
 }
 
 // LLKOperandFrom pulls experimental/2_0/llk_operand.h (Blackhole-only). Fold checks that name the
@@ -60,7 +84,7 @@ void kernel_main() {
 }
 )"};
     EXPECT_THAT(
-        [&] { MakeProgramFromSpec(*mesh_device_, spec); },
+        [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
 }
 
@@ -76,7 +100,7 @@ void kernel_main() {
 }
 )"};
     EXPECT_THAT(
-        [&] { MakeProgramFromSpec(*mesh_device_, spec); },
+        [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
 }
 
@@ -97,7 +121,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_ANY_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadFormatAloneSucceeds) {
@@ -129,7 +153,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadFormatAndTileSucceeds) {
@@ -162,7 +186,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadCustomFaceTileSucceeds) {
@@ -195,7 +219,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, DFBDefaultTileCompiles) {
@@ -221,7 +245,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, DFBFaceGeometryCompiles) {
@@ -248,7 +272,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 // An L1-sharded tensor whose page tile is exactly `tile_shape`, so LLKOperandFrom sees a
@@ -277,7 +301,7 @@ void kernel_main() {
 }
 )"};
     EXPECT_THAT(
-        [&] { MakeProgramFromSpec(*mesh_device_, spec); },
+        [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
 }
 
@@ -321,7 +345,7 @@ void kernel_main() {
     static_assert(get_num_faces_c_dim(tensor::b) == 1);
 }
 )"};
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1TensorDefaultCompiles) {
@@ -349,7 +373,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1Tensor16x32Compiles) {
@@ -377,7 +401,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1Tensor32x16Compiles) {
@@ -405,7 +429,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 // Tile getters remain usable without data-format metadata. A DFB bound to a compute kernel must
@@ -434,7 +458,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, MetadataGettersDistinguishBindings) {
@@ -483,7 +507,7 @@ void kernel_main() {
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 }  // namespace

@@ -15,14 +15,14 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import (
+from models.demos.deepseek_v3_d_p.reference.attention_ops import (
+    AttentionConfig,
     DeepseekV4Attention,
     DeepseekV4HCACache,
     DeepseekV4RotaryEmbedding,
 )
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tt.mla.sliding_window_attention import TtSWA
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -52,14 +52,14 @@ def _config(model_config, num_hidden_layers=4):
     ``compress_ratios=[0, ...]`` folds into ``layer_types``, and 0 means "sliding_attention".
     ``q_lora_rank`` / ``o_groups`` are explicit because their defaults are Flash's."""
     m = model_config
-    cfg = DeepseekV4Config(
+    cfg = AttentionConfig(
         hidden_size=m.EMB_SIZE,
         head_dim=m.HEAD_DIM,
         num_attention_heads=m.NUM_ATTENTION_HEADS,
         q_lora_rank=m.Q_LORA_RANK,
         o_groups=m.O_GROUPS,
         num_hidden_layers=num_hidden_layers,
-        compress_ratios=[0] * num_hidden_layers,
+        layer_types=["sliding_attention"] * num_hidden_layers,
         compress_rates=dict(m.COMPRESS_RATES),
         compress_rope_theta=m.COMPRESS_ROPE_THETA,
         rms_norm_eps=m.RMS_NORM_EPS,
@@ -72,7 +72,7 @@ def _config(model_config, num_hidden_layers=4):
 # because the only state crossing a chunk boundary is one window, so error does not accumulate with
 # depth and the softmax never widens.
 _VARIANTS = [
-    ("flash", DeepSeekV4FlashConfig, 0.998, 0.998, 0.998),
+    ("flash", FlashShape, 0.998, 0.998, 0.998),
 ]
 _MODEL_CONFIGS_CHUNKED = [pytest.param(cfg, chunked, id=name) for name, cfg, chunked, _, _ in _VARIANTS]
 _MODEL_CONFIGS_LONG = [pytest.param(cfg, long, id=name) for name, cfg, _, long, _ in _VARIANTS]

@@ -9,20 +9,21 @@
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
 #include "common/mesh_dispatch_fixture.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
@@ -35,7 +36,7 @@ protected:
     static constexpr uint32_t iterations{100};
     const std::string kernel_path_noc = "tests/tt_metal/tt_metal/test_kernels/dataflow/noc_self_atomic.cpp";
     const std::string kernel_path_amo32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_amo32.cpp";
-    const std::string kernel_path_cas32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_cas32.cpp";
+    const std::string kernel_path_amo_lock32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_amo_lock32.cpp";
     const std::string kernel_path_cacheline = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_cacheline_probe.cpp";
     const std::string kernel_path_cas_drain = "tests/tt_metal/tt_metal/test_kernels/dataflow/noc_self_cas_drain.cpp";
     uint32_t l1_unreserved_base{0};
@@ -124,8 +125,8 @@ protected:
             .kernels = kernel_specs,
             .work_units = {main_wu},
         };
-        program = experimental::MakeProgramFromSpec(*mesh_device_, spec);
-        experimental::SetProgramRunArgs(program, params);
+        program = Program(*mesh_device_, spec);
+        program.set_program_run_args(params);
 
         workload.add_program(device_range, std::move(program));
         RunProgram(mesh_device_, workload);
@@ -165,7 +166,7 @@ protected:
             .kernels = {kernel_spec},
             .work_units = {main_wu},
         };
-        program = experimental::MakeProgramFromSpec(*mesh_device_, spec);
+        program = Program(*mesh_device_, spec);
         ProgramRunArgs params;
         params.kernel_run_args = {
             ProgramRunArgs::KernelRunArgs{
@@ -174,7 +175,7 @@ protected:
                     core, {{"base_addr", base_addr}, {"report_addr", report_addr}, {"residency_addr", residency_addr}}),
             },
         };
-        experimental::SetProgramRunArgs(program, params);
+        program.set_program_run_args(params);
         workload.add_program(device_range, std::move(program));
         RunProgram(mesh_device_, workload);
     }
@@ -209,7 +210,7 @@ protected:
             .kernels = {kernel_spec},
             .work_units = {main_wu},
         };
-        program = experimental::MakeProgramFromSpec(*mesh_device_, spec);
+        program = Program(*mesh_device_, spec);
         ProgramRunArgs params;
         params.kernel_run_args = {
             ProgramRunArgs::KernelRunArgs{
@@ -224,7 +225,7 @@ protected:
                      {"pairs", pairs}}),
             },
         };
-        experimental::SetProgramRunArgs(program, params);
+        program.set_program_run_args(params);
         workload.add_program(device_range, std::move(program));
         RunProgram(mesh_device_, workload);
 
@@ -320,7 +321,7 @@ TEST_F(NocSelfAtomicFixture, TestSelfVsRemoteNodeNocAtomic) {
         .kernels = {self_spec, remote_spec},
         .work_units = {wu_0, wu_1},
     };
-    program = experimental::MakeProgramFromSpec(*mesh_device_, spec);
+    program = Program(*mesh_device_, spec);
 
     ProgramRunArgs params;
     params.kernel_run_args = {
@@ -339,7 +340,7 @@ TEST_F(NocSelfAtomicFixture, TestSelfVsRemoteNodeNocAtomic) {
                  {"remote_noc_y", static_cast<uint32_t>(node_0_virtual.y)}}),
         },
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     workload.add_program(device_range, std::move(program));
     RunProgram(mesh_device_, workload);
@@ -366,37 +367,32 @@ TEST_F(NocSelfAtomicFixture, TestDmCachedAmo32) {
     log_info(
         LogTest, "32-bit cached AMO count: {} (expected {} = {} DMs x {})", observed, expected, num_dms_, iterations);
     EXPECT_EQ(observed, expected)
-        << "32-bit RISC-V AMO (amoadd.w) on the cached L1 alias lost updates: the DM_LOCAL_CACHED fast "
-           "path needs a 32-bit CAS loop or a 64-bit word instead.";
+        << "32-bit RISC-V AMO (amoadd.w) on the cached L1 alias lost updates.";
 }
 
-// All user DM cores conditionally decrement one shared cached word using
-// down() (DM_LOCAL_CACHED). Draining exactly to 0 proves no decrement was
-// lost and no credit was consumed twice.
-TEST_F(NocSelfAtomicFixture, TestDmCachedCas32) {
+// All user DM cores conditionally decrement one shared cached word using an
+// AMOSWAP lock and a guarded AMO decrement.
+TEST_F(NocSelfAtomicFixture, TestDmCachedAmoLock32) {
     if (arch_ == tt::ARCH::WORMHOLE_B0) {
-        GTEST_SKIP() << "Wormhole lacks RISC-V AMOs (lr.w/sc.w)";
+        GTEST_SKIP() << "Wormhole lacks RISC-V AMOs (amoswap.w)";
     }
     if (!is_quasar) {
-        GTEST_SKIP() << "lr.w/sc.w needs Zalrsc; Blackhole DM cores are Zaamo-only";
+        GTEST_SKIP() << "cached semaphore AMO lock is Quasar-only";
     }
     const uint32_t start = num_dms_ * iterations;
     set_counter(core, l1_unreserved_base, start);
 
-    run_single_node(kernel_path_cas32, l1_unreserved_base);
+    run_single_node(kernel_path_amo_lock32, l1_unreserved_base);
 
     const uint32_t observed = read_counter(core, l1_unreserved_base);
     log_info(
         LogTest,
-        "32-bit cached CAS drain: {} (expected 0; started at {} = {} DMs x {})",
+        "32-bit cached AMO-lock drain: {} (expected 0; started at {} = {} DMs x {})",
         observed,
         start,
         num_dms_,
         iterations);
-    EXPECT_EQ(observed, 0u) << "lr.w/sc.w conditional decrement LOST updates on the cached L1 alias, the "
-                               "DM_LOCAL_CACHED multi-consumer down() keystone failed. (An over-committed decrement "
-                               "cannot show here: the guarded CAS never takes the word below 0, so that presents as "
-                               "a HANG with surplus threads spinning.)";
+    EXPECT_EQ(observed, 0u) << "AMOSWAP lock or guarded AMO decrement lost updates on the cached L1 alias.";
 }
 
 // Measures the DM write-back cache line width: the smallest separation at which a

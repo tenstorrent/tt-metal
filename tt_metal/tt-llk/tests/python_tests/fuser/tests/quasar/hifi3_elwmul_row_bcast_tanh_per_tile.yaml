@@ -1,0 +1,27 @@
+# One HiFi3 ROW broadcast Elwmul init and one tanh init, then for each of two tiles the multiply followed by tanh. This is functional
+# coverage of broadcast Elwmul HiFi followed by a tanh stage on the SFPU thread. The fuser runs that stage on the SFPU thread: tanh's replay
+# recording is in sfpu.elf, and math.elf holds only the broadcast schedule's own recording (replay slots 29 and 30), so the two
+# never share the math thread's replay buffer and this case does not reach the replay-slot overlap. That overlap, tanh recording into slots 0
+# to 2 on the math thread while the broadcast multiply replays its non-accumulating first phase, is covered by
+# test_eltwise_binary_broadcast_sfpu_tanh_quasar[broadcast_type:Row-*] (tanh after every multiply, two tiles) and by
+# test_eltwise_binary_sfpu_quant_after_bcast_hifi_init_quasar[mathop:SfpuQuant-bcast_hifi_init:Row-*] (the SFPU body recorded before the broadcast init).
+# Float32 on both operands gives the full HiFi schedule on the 32-bit Dest; acc_to_dest false makes the multiply replay a non-accumulating first phase.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 32], format: Float32}
+  - {name: b, dims: [64, 32], format: Float32}
+  - {name: out, dims: [64, 32], format: Float32, atol: 0.02, rtol: 0.02}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerAB, in0: a, in1: b, broadcast_type: ROW, math_fidelity: HiFi3, acc_to_dest: false, block_size: [32, 32]}
+      - type: UnarySfpu
+        operation: [Tanh]
+        approximation_mode: [false, true]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}

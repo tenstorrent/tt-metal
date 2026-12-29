@@ -27,6 +27,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #pragma GCC diagnostic push
@@ -107,10 +108,13 @@ const std::vector<UmdKvDramView>& umd_dram_views_for(tt::ChipId chip_id) {
     if (auto it = cache.find(chip_id); it != cache.end()) {
         return it->second;
     }
-    tt::umd::SocDescriptor soc = umd_read_cluster()->get_soc_descriptor(chip_id);
-    soc.device_descriptor_file_path = umd_metal_soc_yaml_path(soc.arch);
+    const tt::umd::SocDescriptor& soc = umd_read_cluster()->get_soc_descriptor(chip_id);
+    std::string dram_metadata_yaml_path = umd_metal_soc_yaml_path(soc.get_arch());
     metal_SocDescriptor metal_soc(
-        soc, tt::BoardType::UNKNOWN, read_mrisc_noc2axi_ports(umd_read_cluster()->get_tt_device(chip_id)));
+        soc,
+        tt::BoardType::UNKNOWN,
+        read_mrisc_noc2axi_ports(umd_read_cluster()->get_tt_device(chip_id)),
+        std::move(dram_metadata_yaml_path));
 
     std::vector<UmdKvDramView> views;
     const size_t num_views = metal_soc.get_num_dram_views();

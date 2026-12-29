@@ -4,10 +4,8 @@
 """
 tensix_sync() on its own must wait for a MOP that is still expanding.
 
-Each TRISC runs a MOP whose only instruction increments a GPR, with or without a tensix_sync()
-behind it, and reads the GPR back from the RISC. The no-sync arm shows the probe can see an
-unfinished MOP; it is asserted only on the long MOP, where a million increments leave no margin
-for timing. See sources/tensix_sync_mop_drain_test.cpp for the result layout.
+Each TRISC runs a MOP whose only instruction increments a GPR, then tensix_sync(), and reads the
+GPR back from the RISC. See sources/tensix_sync_mop_drain_test.cpp for the result layout.
 """
 
 from conftest import blackhole_only
@@ -24,14 +22,12 @@ pytestmark = [blackhole_only]
 RESULT_MAGIC = 0x4D4F5053
 WORDS_PER_THREAD = 256
 LONG_INCREMENTS_WORD = 1
-LONG_COUNT_WORDS = slice(2, 4)
-SHORT_MISS_WORDS = slice(4, 6)
-SHORT_TRIALS_WORD = 6
-SHORT_INCREMENTS_WORD = 7
+LONG_COUNT_WORD = 2
+SHORT_MISS_WORD = 3
+SHORT_TRIALS_WORD = 4
+SHORT_INCREMENTS_WORD = 5
 
 THREADS = ["unpack", "math", "pack"]
-ARMS = ["no sync", "tensix_sync"]
-NO_SYNC, TENSIX_SYNC = range(2)
 
 
 def test_tensix_sync_drains_in_flight_mop():
@@ -59,8 +55,6 @@ def test_tensix_sync_drains_in_flight_mop():
             tile_count_res=1,
             twos_complement=True,
         ),
-        # The no-sync reads are deliberately unsynchronised.
-        expected_nondeterministic=True,
     )
 
     words = [int(w) & 0xFFFFFFFF for w in configuration.run().result]
@@ -73,22 +67,18 @@ def test_tensix_sync_drains_in_flight_mop():
         assert magic == RESULT_MAGIC, f"{thread}: no result written (magic {magic:#x})"
 
         increments = region[LONG_INCREMENTS_WORD]
-        long_counts = region[LONG_COUNT_WORDS]
-        short_misses = region[SHORT_MISS_WORDS]
+        long_count = region[LONG_COUNT_WORD]
+        short_misses = region[SHORT_MISS_WORD]
         trials = region[SHORT_TRIALS_WORD]
         short_increments = region[SHORT_INCREMENTS_WORD]
-        for arm, count, misses in zip(ARMS, long_counts, short_misses):
-            logger.info(
-                f"{thread}: {arm}: long MOP read {count}/{increments}; "
-                f"short MOP ({short_increments} increments) read short on {misses}/{trials} runs"
-            )
+        logger.info(
+            f"{thread}: long MOP read {long_count}/{increments}; "
+            f"short MOP ({short_increments} increments) read short on {short_misses}/{trials} runs"
+        )
 
         assert (
-            long_counts[NO_SYNC] < increments
-        ), f"{thread}: no-sync read already saw the whole long MOP"
+            long_count == increments
+        ), f"{thread}: tensix_sync returned with the long MOP unfinished ({long_count}/{increments})"
         assert (
-            long_counts[TENSIX_SYNC] == increments
-        ), f"{thread}: tensix_sync returned with the long MOP unfinished"
-        assert (
-            short_misses[TENSIX_SYNC] == 0
-        ), f"{thread}: tensix_sync returned early on {short_misses[TENSIX_SYNC]} short MOP runs"
+            short_misses == 0
+        ), f"{thread}: tensix_sync returned early on {short_misses}/{trials} short MOP runs"

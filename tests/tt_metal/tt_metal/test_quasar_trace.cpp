@@ -6,16 +6,16 @@
 #include "context/metal_context.hpp"
 #include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include <cstdint>
 #include <vector>
@@ -29,9 +29,8 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -41,7 +40,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
     const uint32_t value = 0xcafe1234;
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     const KernelSpecName DM_KERNEL{"dm_kernel"};
@@ -56,7 +55,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
     ProgramSpec spec{.name = "trace_test", .kernels = {dm_kernel_spec}, .work_units = {main_wu}};
 
     distributed::MeshWorkload workload;
-    workload.add_program(device_range, tt_metal::experimental::MakeProgramFromSpec(*mesh_device, spec));
+    workload.add_program(device_range, tt_metal::Program(*mesh_device, spec));
     Program& prog = workload.get_programs().at(device_range);
 
     ProgramRunArgs params;
@@ -65,7 +64,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
         .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"address", address}}),
         .common_runtime_arg_values = {{"value", value}},
     }};
-    tt_metal::experimental::SetProgramRunArgs(prog, params);
+    prog.set_program_run_args(params);
 
     // Warm up
     std::vector<uint32_t> zeros(1, 0);
@@ -91,9 +90,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -103,7 +101,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
     const uint32_t value = 0x5a5a5a5a;
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     const KernelSpecName DM_KERNEL{"dm_kernel"};
@@ -118,7 +116,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
     ProgramSpec spec{.name = "trace_multi_replay_test", .kernels = {dm_kernel_spec}, .work_units = {main_wu}};
 
     distributed::MeshWorkload workload;
-    workload.add_program(device_range, tt_metal::experimental::MakeProgramFromSpec(*mesh_device, spec));
+    workload.add_program(device_range, tt_metal::Program(*mesh_device, spec));
     Program& prog = workload.get_programs().at(device_range);
 
     ProgramRunArgs params;
@@ -127,7 +125,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
         .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"address", address}}),
         .common_runtime_arg_values = {{"value", value}},
     }};
-    tt_metal::experimental::SetProgramRunArgs(prog, params);
+    prog.set_program_run_args(params);
 
     // Warm up
     std::vector<uint32_t> zeros(1, 0);
@@ -161,9 +159,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
 // Each trace must replay the DFB config that was current at its own capture. Change the DFB's
 // entry size between two captures and check each replay reports its own entry size.
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -179,7 +176,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
     const uint32_t producer_record_address = static_cast<uint32_t>(mesh_device->l1_size_per_core()) - records_bytes;
     const uint32_t consumer_record_address = producer_record_address + extent_record_bytes;
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     const DFBSpecName DFB{"dfb"};
@@ -237,7 +234,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
     };
 
     distributed::MeshWorkload workload;
-    workload.add_program(device_range, tt_metal::experimental::MakeProgramFromSpec(*mesh_device, spec));
+    workload.add_program(device_range, tt_metal::Program(*mesh_device, spec));
     Program& prog = workload.get_programs().at(device_range);
 
     ProgramRunArgs params;
@@ -251,7 +248,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
             .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", consumer_record_address}}),
         },
     };
-    tt_metal::experimental::SetProgramRunArgs(prog, params);
+    prog.set_program_run_args(params);
 
     std::vector<uint32_t> zeros(2 * extent_record_bytes / sizeof(uint32_t), 0);
     auto run_and_expect_entry_size = [&](auto run, uint32_t expected_entry_size) {
@@ -276,7 +273,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
 
     // No untraced run after the override, so trace B's capture is the first to serialize the new size.
     params.dfb_run_overrides.push_back({.dfb = DFB, .entry_size = capture_b_entry_size});
-    tt_metal::experimental::SetProgramRunArgs(prog, params);
+    prog.set_program_run_args(params);
     const distributed::MeshTraceId trace_id_b = capture_trace();
 
     run_and_expect_entry_size([&] { mesh_device->replay_mesh_trace(cq, trace_id_a, true); }, capture_a_entry_size);
@@ -287,9 +284,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
 }
 
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, QuasarTraceMultipleReplaysAcrossCQs) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -317,14 +313,14 @@ TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, QuasarTraceMultipleReplaysAcros
         WorkUnitSpec main_wu{.name = "main", .kernels = {DM_KERNEL}, .target_nodes = node};
         ProgramSpec spec{
             .name = std::string("trace_across_cqs_") + kernel_id, .kernels = {dm_kernel_spec}, .work_units = {main_wu}};
-        Program program = tt_metal::experimental::MakeProgramFromSpec(*mesh_device, spec);
+        Program program(*mesh_device, spec);
         ProgramRunArgs params;
         params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
             .kernel = DM_KERNEL,
             .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"address", address}}),
             .common_runtime_arg_values = {{"value", value}},
         }};
-        tt_metal::experimental::SetProgramRunArgs(program, params);
+        program.set_program_run_args(params);
         wl.add_program(device_range, std::move(program));
         return wl;
     };

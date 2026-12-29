@@ -9,12 +9,12 @@
 #include <ranges>
 #include <optional>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include "ttnn/operations/experimental/ccl/composite_common.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_common/reduce_scatter_program_utils.hpp"
@@ -28,11 +28,11 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/math.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
 
@@ -755,7 +755,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
             "contiguous-interm tile_granularity mismatch: {} vs {}",
             staging.tile_granularity,
             tile_granularity);
-        const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+        const uint32_t dram_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).dram_alignment();
         TT_FATAL(
             staging.page_bytes % dram_alignment == 0,
             "contiguous-interm page bytes ({}) must be a multiple of DRAM alignment ({}); otherwise the "
@@ -868,9 +869,9 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
 
     // Positional args: TensorAccessorArgs
     std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
     if (normalized_dim != 0) {
         TT_FATAL(
             !use_contiguous_interm || penult_intermediate_tensor.has_value(),
@@ -880,7 +881,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         // branches share one compile-time/runtime arg layout.
         const auto& penult_intermediate_accessor_source =
             use_contiguous_interm ? *penult_intermediate_tensor : output_tensor;
-        tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.buffer()).append_to(reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.mesh_tensor())
+            .append_to(reader_compile_args);
     }
 
     std::string reader_kernel_path = normalized_dim == 0
@@ -944,13 +946,14 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     writer_compile_args.insert(writer_compile_args.end(), mcast_forward_args.begin(), mcast_forward_args.end());
     writer_compile_args.insert(writer_compile_args.end(), unicast_backward_args.begin(), unicast_backward_args.end());
     writer_compile_args.insert(writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
-    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
     if (normalized_dim != 0) {
         // See the reader above: placeholder accessor args keep one arg layout for both branches.
         const auto& penult_intermediate_accessor_source =
             use_contiguous_interm ? *penult_intermediate_tensor : output_tensor;
-        tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.buffer()).append_to(writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.mesh_tensor())
+            .append_to(writer_compile_args);
     }
 
     std::string writer_kernel_path = normalized_dim == 0
@@ -1323,7 +1326,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
     auto [num_targets_forward, num_targets_backward] =
         ccl::get_forward_backward_line_mcast_distance(ring_size, ring_index, topology, true);
     const bool use_fabric_2d_neighbor_barrier =
-        topology == ccl::Topology::Linear && tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+        topology == ccl::Topology::Linear &&
+        tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
     // A logical line embedded in a 2D fabric can turn at an intermediate device. A single line
     // multicast range follows the physical direction selected by its first hop, so it cannot
     // represent such a turn. The reduce-scatter data path already relays through immediate logical
@@ -1555,17 +1559,17 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
     if (input_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(input_tensor, sender_reader_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(sender_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
     }
     if (intermediate_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(intermediate_tensor, sender_reader_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.buffer()).append_to(sender_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
     }
     if (output_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(output_tensor, sender_reader_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(sender_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
     }
 
     std::string sender_reader_kernel_path =
@@ -1629,12 +1633,12 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
     if (intermediate_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(intermediate_tensor, sender_writer_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.buffer()).append_to(sender_writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
     }
     if (output_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(output_tensor, sender_writer_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(sender_writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
     }
 
     std::string sender_writer_kernel_path =

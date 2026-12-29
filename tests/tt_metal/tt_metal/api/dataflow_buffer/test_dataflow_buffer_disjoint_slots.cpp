@@ -11,14 +11,14 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 #include "device_fixture.hpp"
 #include "dfb_test_common.hpp"
@@ -291,7 +291,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGrid3Plus3DFBsOnDevice) {
         {.name = "wu_b", .kernels = {KernelSpecName{"prod_b"}, KernelSpecName{"cons_b"}}, .target_nodes = node_b},
     };
 
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
     expect_half_grid_slots_packed(program, per_half, is_quasar);
     expect_no_slot_collision_on_core(program, CoreCoord{0, 0});
     expect_no_slot_collision_on_core(program, CoreCoord{1, 0});
@@ -315,7 +315,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGrid3Plus3DFBsOnDevice) {
         params.tensor_args.insert({TensorParamName{"in_" + std::to_string(i)}, std::cref(inputs[i])});
         params.tensor_args.insert({TensorParamName{"out_" + std::to_string(i)}, std::cref(outputs[i])});
     }
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     LaunchProgram(this->device(), std::move(program));
 
@@ -337,7 +337,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGrid16Plus16DFBsOnDevice) {
     ProgramSpec spec = make_split_touch_spec(this->device(), per_half);
     auto device_range = distributed::MeshCoordinateRange(this->device().shape());
     distributed::MeshWorkload workload;
-    workload.add_program(device_range, experimental::MakeProgramFromSpec(this->device(), spec));
+    workload.add_program(device_range, Program(this->device(), spec));
     Program& program = workload.get_programs().at(device_range);
 
     expect_half_grid_slots_packed(program, per_half, is_quasar);
@@ -355,8 +355,8 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGrid16Plus16DFBsOnDevice) {
         {.kernel = KernelSpecName{"prod_b"}},
         {.kernel = KernelSpecName{"cons_b"}, .runtime_arg_values = cons_rtas(NodeCoord{1, 0})},
     };
-    experimental::SetProgramRunArgs(program, params);
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, /*blocking=*/true);
+    program.set_program_run_args(params);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 
     std::vector<uint32_t> left_slots(per_half), right_slots(per_half);
     for (uint32_t i = 0; i < per_half; ++i) {
@@ -428,7 +428,7 @@ TEST_F(UnitMeshAnyDispatchFixture, Pack22DFBsUseSharedTCSlotPool) {
         MakeMinimalWorkUnit("wu", NodeCoord{0, 0}, {"pack", "dm_consumer"}),
     };
 
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
     LaunchProgram(this->device(), std::move(program));
 }
 
@@ -496,7 +496,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridOnDeviceDataflow1DFBEach) {
             },
     };
 
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
     EXPECT_EQ(program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_a"))->device_slot, 0u);
     EXPECT_EQ(program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_b"))->device_slot, 0u);
 
@@ -516,7 +516,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridOnDeviceDataflow1DFBEach) {
         {in_b_name, std::cref(in_b)},
         {out_b_name, std::cref(out_b)},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     const uint32_t words = num_entries * entry_size / sizeof(uint32_t);
     auto input_a = tt::test_utils::generate_uniform_random_vector<uint32_t>(0, 1000000, words);
@@ -533,6 +533,95 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridOnDeviceDataflow1DFBEach) {
     slow_dispatch::ReadFromBuffer(out_b.mesh_buffer(), result_b);
     EXPECT_EQ(result_a, input_a) << "left-half DFB round-trip mismatch";
     EXPECT_EQ(result_b, input_b) << "right-half DFB round-trip mismatch";
+}
+
+// A device slot repeats across DFBs on disjoint nodes, and the layout of an implicit-sync BLOCKED DM side must come
+// from its own DFB's kernels.
+TEST_F(UnitMeshAnyDispatchFixture, HalfGridSlotReuseKeepsBlockLayoutPerDFB) {
+    require_at_least_two_nodes(this->device());
+    if (this->device().arch() != ARCH::QUASAR) {
+        GTEST_SKIP() << "implicit sync is Quasar-only";
+    }
+    constexpr uint32_t entry_size = 1024;
+    constexpr uint32_t num_entries = 8;
+    constexpr uint32_t block_size = 4;
+    const NodeCoord node_a{0, 0};
+    const NodeCoord node_b{1, 0};
+
+    const auto dram_spec = make_flat_dram_tensor_spec(entry_size, num_entries, DataType::UINT32);
+    const auto shard_spec = make_l1_tensor_spec(entry_size, num_entries, CoreCoord(0, 0));
+    auto in_a = MeshTensor::allocate_on_device(this->device(), shard_spec);
+    auto out_a = MeshTensor::allocate_on_device(this->device(), dram_spec);
+    auto in_b = MeshTensor::allocate_on_device(this->device(), dram_spec);
+    auto out_b = MeshTensor::allocate_on_device(this->device(), dram_spec);
+
+    const DFBSpecName dfb_a{"dfb_a"};
+    const DFBSpecName dfb_b{"dfb_b"};
+    const KernelSpecName prod_a{"producer_a"};
+    const KernelSpecName cons_a{"consumer_a"};
+    const KernelSpecName prod_b{"producer_b"};
+    const KernelSpecName cons_b{"consumer_b"};
+    const TensorParamName in_a_name{"in_a"};
+    const TensorParamName out_a_name{"out_a"};
+    const TensorParamName in_b_name{"in_b"};
+    const TensorParamName out_b_name{"out_b"};
+
+    auto producer_a =
+        make_dm_kernel(prod_a, "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_blocked_producer.cpp", 1);
+    producer_a.dfb_bindings = {
+        {.dfb_spec_name = dfb_a,
+         .accessor_name = "out",
+         .endpoint_type = DFBEndpointType::PRODUCER,
+         .access_pattern = DFBAccessPattern::BLOCKED,
+         .block_size = block_size}};
+    producer_a.tensor_bindings = {{.tensor_parameter_name = in_a_name, .accessor_name = "src_tensor"}};
+    producer_a.compile_time_args = {
+        {"num_entries_per_producer", num_entries},
+        {"block_size", block_size},
+        {"entries_per_page", 1u},
+        {"implicit_sync", 1u}};
+    producer_a.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
+    auto consumer_a = make_dm_dfb_consumer(
+        cons_a, dfb_a, out_a_name, num_entries, /*blocked_consumer=*/false, /*implicit_sync=*/true);
+    auto producer_b = make_dm_dfb_producer(prod_b, dfb_b, in_b_name, num_entries, /*implicit_sync=*/true);
+    auto consumer_b = make_dm_dfb_consumer(
+        cons_b, dfb_b, out_b_name, num_entries, /*blocked_consumer=*/false, /*implicit_sync=*/true);
+
+    ProgramSpec spec{
+        .name = "half_grid_slot_reuse_layout",
+        .kernels = {producer_a, consumer_a, producer_b, consumer_b},
+        .dataflow_buffers =
+            {
+                {.unique_id = dfb_a,
+                 .entry_size = entry_size,
+                 .num_entries = num_entries,
+                 .data_format_metadata = tt::DataFormat::Float16_b},
+                {.unique_id = dfb_b,
+                 .entry_size = entry_size,
+                 .num_entries = num_entries,
+                 .data_format_metadata = tt::DataFormat::Float16_b},
+            },
+        .tensor_parameters =
+            {
+                {.unique_id = in_a_name, .spec = in_a.tensor_spec()},
+                {.unique_id = out_a_name, .spec = out_a.tensor_spec()},
+                {.unique_id = in_b_name, .spec = in_b.tensor_spec()},
+                {.unique_id = out_b_name, .spec = out_b.tensor_spec()},
+            },
+        .work_units =
+            {
+                {.name = "wu_a", .kernels = {prod_a, cons_a}, .target_nodes = node_a},
+                {.name = "wu_b", .kernels = {prod_b, cons_b}, .target_nodes = node_b},
+            },
+    };
+
+    Program program(this->device(), spec);
+    program.impl().finalize_dataflow_buffer_configs();
+    const auto dfb_a_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_a"));
+    const auto dfb_b_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_b"));
+    ASSERT_EQ(dfb_a_impl->device_slot, dfb_b_impl->device_slot);
+    EXPECT_EQ(dfb_a_impl->block_banks, 1u);
+    EXPECT_FALSE(dfb_a_impl->producer_entry_transfers);
 }
 
 TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerSlotReuseOnDevice) {
@@ -579,7 +668,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerSlotReuseOnDevice) {
         MakeMinimalWorkUnit("wu_workers", NodeRange{worker_start, worker_end}, {"worker_prod", "worker_cons"}),
     };
 
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
     const auto& impl = program.impl();
     EXPECT_EQ(impl.get_dataflow_buffer(impl.get_dfb_handle("dfb_coord"))->id, 4u);
     EXPECT_EQ(impl.get_dataflow_buffer(impl.get_dfb_handle("dfb_wide"))->device_slot, 0u);
@@ -604,10 +693,10 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerSlotReuseOnDevice) {
         {.kernel = KernelSpecName{"worker_prod"}},
         {.kernel = KernelSpecName{"worker_cons"}, .runtime_arg_values = std::move(worker_cons_rtas)},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     distributed::MeshWorkload coord_worker_workload;
     coord_worker_workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), coord_worker_workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), coord_worker_workload, /*blocking=*/true);
 
     expect_touch_results(
         this->device(),
@@ -676,7 +765,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerGappedSlotsOnDevice) {
         MakeMinimalWorkUnit("wu_workers", NodeRange{worker_start, worker_end}, {"worker_prod", "worker_cons"}),
     };
 
-    Program program = experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
     const auto& impl = program.impl();
     EXPECT_EQ(impl.get_dataflow_buffer(impl.get_dfb_handle("dfb_worker_0"))->device_slot, 0u);
     EXPECT_EQ(impl.get_dataflow_buffer(impl.get_dfb_handle("dfb_worker_1"))->device_slot, 1u);
@@ -700,10 +789,10 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerGappedSlotsOnDevice) {
         {.kernel = KernelSpecName{"worker_prod"}},
         {.kernel = KernelSpecName{"worker_cons"}, .runtime_arg_values = std::move(worker_cons_rtas)},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     distributed::MeshWorkload coord_worker_workload;
     coord_worker_workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), coord_worker_workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), coord_worker_workload, /*blocking=*/true);
 
     // Coordinator: slots 0 (coord-only) and 3 (wide); 1 and 2 unused.
     expect_touch_results(
