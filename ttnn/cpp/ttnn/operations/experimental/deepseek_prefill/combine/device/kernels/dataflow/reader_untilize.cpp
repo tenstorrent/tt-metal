@@ -11,7 +11,7 @@
 // Expert range: every untilizer group now handles EVERY expert [expert_start_idx, expert_end_idx) =
 // [0, experts_per_chip).  The work is split across ALL untilizer cores by DATA via one global
 // round-robin: each core has a global interleaved position (rank-major, sender-minor:
-// [S0.U0, S1.U0, S0.U1, S1.U1, …]) and processes batches global_pos, +G, +2G, … of every expert,
+// [S0.U0, S1.U0, S0.U1, S1.U1, …]) and processes tile rows global_pos, +G, +2G, … of the buffer,
 // where G = total untilizer cores.  Consecutive batches of an expert thus fan out across senders,
 // so neither sender's forwarder gets a monopoly of local (or remote) rows however dispatch
 // clustered them; a sender's batch share is proportional to its untilizer-core count.
@@ -34,6 +34,10 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/debug/dprint.h"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/untilizer_batches.hpp"
+#if NORM
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#endif
 
 #define ENABLE_COMBINE_DEBUG 0
 #if ENABLE_COMBINE_DEBUG
@@ -61,12 +65,12 @@ void kernel_main() {
     //  14: cb_metadata_batch_id                  - CB this kernel pushes per-batch metadata pages into
     //                                              (consumed by writer_untilize on the same core)
     //  15: aligned_dispatched_metadata_page_size - aligned page size of dispatched_metadata tensor
-    //  16: block_ct_dim                          - tiles per chunk pushed to cb_dispatched_buffer_id;
-    //                                              matches the compute kernel's per-block consumption
-    //                                              size so producer/consumer line up 1:1
+    //  16: block_ct_dim                          - tiles per chunk pushed to cb_dispatched_buffer_id,
+    //                                              a whole number of the compute kernel's blocks
     //  17: cb_counter_total_pages                - full page capacity of c_1 (counter + trailer)
     //                                              used for cb_reserve_back / cb_push_back / cb_wait_front
-    //  18+: TensorAccessorArgs for dispatched_buffer, then TensorAccessorArgs for dispatched_metadata
+    //  18+: TensorAccessorArgs for dispatched_buffer, then TensorAccessorArgs for dispatched_metadata,
+    //       then (NORM) TensorAccessorArgs for the experts' norm scales
     constexpr uint32_t cb_experts_tok_counter_id = get_compile_time_arg_val(0);
     CircularBuffer cb_experts_tok_counter(cb_experts_tok_counter_id);
     constexpr uint32_t experts_tok_counter_pages = get_compile_time_arg_val(1);
@@ -106,7 +110,7 @@ void kernel_main() {
     //                                    reads it locally so the sender no longer has to unicast
     //                                    per-batch metadata to this core
     //   5: untilizer_global_pos        - this core's position in the global interleaved untilizer
-    //                                    ordering; its batches are global_pos, +G, +2G, … per expert
+    //                                    ordering; its tile rows are global_pos, +G, +2G, …
     //   6: total_untilizers            - G, total untilizer cores across all senders (global stride)
     // (sender NOC coords, data_ready and start semaphores are now consumed by the
     //  writer_untilize kernel on the same core — they no longer belong here.)
@@ -118,6 +122,19 @@ void kernel_main() {
     uint32_t dispatched_metadata_addr = get_arg_val<uint32_t>(rt_idx++);
     uint32_t untilizer_global_pos = get_arg_val<uint32_t>(rt_idx++);
     uint32_t total_untilizers = get_arg_val<uint32_t>(rt_idx++);
+    // Then per-expert done semaphores, if fused.
+    constexpr uint32_t num_expert_writers = get_named_compile_time_arg_val("num_expert_writers");
+    const uint32_t expert_done_rt = rt_idx;
+#if NORM
+    // Then the norm scale's address per local expert.
+    const uint32_t norm_scales_rt = expert_done_rt + (num_expert_writers > 0 ? experts_per_chip : 0);
+    constexpr auto norm_scale_args = TensorAccessorArgs<dispatched_metadata_args.next_compile_time_args_offset()>();
+    CircularBuffer cb_norm_scale(get_named_compile_time_arg_val("cb_norm_scale"));
+    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+        get_named_compile_time_arg_val("cb_reduce_scaler"),
+        ckernel::PoolType::SUM,
+        ckernel::ReduceDim::REDUCE_ROW>();
+#endif
 
     // ===== Step 1: Wait for the owning sender to multicast expert token counts + receive_buf_addr =====
     // Note: don't reset counter_ready_sem — writer_untilize on this same core also waits on it
@@ -184,12 +201,22 @@ void kernel_main() {
         DPRINT_COMBINE("Expert {}: tokens={}\n", local_expert, expert_tokens);
 
         uint32_t actual_batches = (expert_tokens + read_batch_size - 1) / read_batch_size;
+        if constexpr (num_expert_writers > 0) {
+            Semaphore<>(get_arg_val<uint32_t>(expert_done_rt + local_expert)).wait_min(num_expert_writers);
+        }
+#if NORM
+        const auto norm_scale_addr_gen =
+            TensorAccessor(norm_scale_args, get_arg_val<uint32_t>(norm_scales_rt + local_expert));
+#endif
 
-        // Global round-robin: this core handles batches untilizer_global_pos, +G, +2G, … of every
-        // expert (G = total_untilizers across all senders) — disjoint across cores, covering
+        // Global round-robin over the buffer's tile rows, continued from expert to expert
+        // (G = total_untilizers across all senders) — disjoint across cores, covering
         // [0, actual_batches) exactly.  Must match writer_untilize / compute exactly so the
         // c_0 / c_2 producer-consumer protocol stays in lockstep.
-        for (uint32_t batch_idx = untilizer_global_pos; batch_idx < actual_batches; batch_idx += total_untilizers) {
+        for (uint32_t batch_idx =
+                 first_untilizer_batch(start_page_tiled / tiles_per_batch, untilizer_global_pos, total_untilizers);
+             batch_idx < actual_batches;
+             batch_idx += total_untilizers) {
             uint32_t batch_tile_start = start_page_tiled + batch_idx * tiles_per_batch;
             uint32_t batch_token_start = batch_idx * read_batch_size;
             uint32_t batch_count = ((batch_token_start + read_batch_size) <= expert_tokens)
@@ -235,24 +262,41 @@ void kernel_main() {
             //    the same slot and leaves the other slot uninitialized.  The paired compute
             //    kernel untilizes cb_dispatched_buffer_id (c_0) -> cb_untilize_id (c_2).
             {
-                constexpr uint32_t num_blocks = tiles_per_batch / block_ct_dim;
-                for (uint32_t cnt = 0; cnt < num_blocks; cnt++) {
-                    uint32_t batch_tile = batch_tile_start + cnt * block_ct_dim;
-                    cb_dispatched_buffer.reserve_back(block_ct_dim);
-                    {
-                        // DeviceZoneScopedN("DISPATCHED-BUFFER-read");
-                        for (uint32_t t = 0; t < block_ct_dim; t++) {
+                auto read_tile_row = [&](CircularBuffer& cb,
+                                         const auto& addr_gen,
+                                         uint32_t first_tile,
+                                         uint32_t read_tiles,
+                                         uint32_t read_bytes) {
+                    const uint32_t tile_bytes = cb.get_tile_size();
+                    for (uint32_t tile = 0; tile < tiles_per_batch; tile += read_tiles) {
+                        cb.reserve_back(read_tiles);
+                        for (uint32_t t = 0; t < read_tiles; t++) {
                             noc.async_read(
-                                dispatched_buffer_addr_gen,
-                                cb_dispatched_buffer,
-                                aligned_dispatched_buffer_page_size,
-                                {.page_id = batch_tile + t},
-                                {.offset_bytes = t * aligned_dispatched_buffer_page_size});
+                                addr_gen,
+                                cb,
+                                read_bytes,
+                                {.page_id = first_tile + tile + t},
+                                {.offset_bytes = t * tile_bytes});
                         }
                         noc.async_read_barrier();
+                        cb.push_back(read_tiles);
                     }
-                    cb_dispatched_buffer.push_back(block_ct_dim);
-                }
+                };
+                read_tile_row(
+                    cb_dispatched_buffer,
+                    dispatched_buffer_addr_gen,
+                    batch_tile_start,
+                    block_ct_dim,
+                    cb_dispatched_buffer.get_tile_size());
+#if NORM
+                // The row broadcast reads only the top two faces.
+                read_tile_row(
+                    cb_norm_scale,
+                    norm_scale_addr_gen,
+                    0,
+                    get_named_compile_time_arg_val("scale_read_tiles"),
+                    cb_norm_scale.get_tile_size() / 2);
+#endif
                 // Steps 3-7 (wait for untilize, wait for sender's send signal, NOC-write to
                 // sender, signal sender, pop untilize CB) now run on writer_untilize.
             }

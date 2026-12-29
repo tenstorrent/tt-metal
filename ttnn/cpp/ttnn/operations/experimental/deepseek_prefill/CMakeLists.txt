@@ -20,6 +20,7 @@ add_subdirectory(moe_fused_swiglu)
 add_subdirectory(moe_grouped_topk)
 add_subdirectory(moe_hash_gate)
 add_subdirectory(moe_padding_config)
+add_subdirectory(copy_expert_slots)
 add_subdirectory(move_expert_slot)
 add_subdirectory(offset_cumsum)
 add_subdirectory(outbound_socket_service_sync)
@@ -28,6 +29,7 @@ add_subdirectory(per_token_cast_back)
 add_subdirectory(per_token_cast_to_fp8)
 add_subdirectory(post_combine_reduce)
 add_subdirectory(rotary_embedding_indexed)
+add_subdirectory(routed_expert_combine)
 add_subdirectory(routed_expert_rms_norm)
 add_subdirectory(unified_routed_expert_ffn)
 add_subdirectory(update_padded_kv_cache)
@@ -61,6 +63,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeekPrefill::MoeGroupedTopk
         TTNN::Ops::Experimental::DeepSeekPrefill::MoeHashGate
         TTNN::Ops::Experimental::DeepSeekPrefill::MoePaddingConfig
+        TTNN::Ops::Experimental::DeepSeekPrefill::CopyExpertSlots
         TTNN::Ops::Experimental::DeepSeekPrefill::MoveExpertSlot
         TTNN::Ops::Experimental::DeepSeekPrefill::OffsetCumsum
         TTNN::Ops::Experimental::DeepSeekPrefill::D2dSocketSync
@@ -69,6 +72,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeekPrefill::PerTokenCastToFp8
         TTNN::Ops::Experimental::DeepSeekPrefill::PostCombineReduce
         TTNN::Ops::Experimental::DeepSeekPrefill::RotaryEmbeddingIndexed
+        TTNN::Ops::Experimental::DeepSeekPrefill::RoutedExpertCombine
         TTNN::Ops::Experimental::DeepSeekPrefill::RoutedExpertRmsNorm
         TTNN::Ops::Experimental::DeepSeekPrefill::UnifiedRoutedExpertFfn
         TTNN::Ops::Experimental::DeepSeekPrefill::UpdatePaddedKvCache
@@ -109,6 +113,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::MoeGroupedTopk>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::MoeHashGate>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::MoePaddingConfig>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::CopyExpertSlots>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::MoveExpertSlot>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::OffsetCumsum>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::D2dSocketSync>
@@ -117,6 +122,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::PerTokenCastToFp8>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::PostCombineReduce>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::RotaryEmbeddingIndexed>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::RoutedExpertCombine>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::RoutedExpertRmsNorm>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::UnifiedRoutedExpertFfn>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::UpdatePaddedKvCache>

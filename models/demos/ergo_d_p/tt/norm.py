@@ -22,7 +22,7 @@ import ttnn
 
 def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config, *, gate):
     """RMSNorm of a TP-sharded ``x`` [.., hidden/TP] with its TP-sharded gamma ``weight``; ``gate`` marks a
-    residual-gate norm."""
+    residual-gate norm. The output sits in L1, as the next op consumes it."""
     semaphores, stats = ccl.get_fused_rmsnorm_resources(x, mesh_config.tp_axis)[int(gate)]
     return ttnn.experimental.dit_fused_distributed_rmsnorm(
         x,
@@ -35,7 +35,7 @@ def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config, *, 
         dtype=ttnn.bfloat16,
         persistent_output_buffer=stats,
         num_preferred_links=ccl.num_links,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
         compute_kernel_config=compute_kernel_config,
     )
 

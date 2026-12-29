@@ -26,7 +26,8 @@ struct CombineProgramFactory {
         const CombineParams& operation_attributes,
         const CombineInputs& tensor_args,
         ttnn::Tensor& tensor_return_value,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords,
+        ExpertDoneTargets* expert_done_targets = nullptr);
 };
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine

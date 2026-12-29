@@ -153,6 +153,7 @@ class TtMoERoutingSetup(LightweightModule):
         experts_per_chip: int = 32,
         use_l1_small_for_semaphores: bool = False,
         sp_axis: int = 0,
+        subdevice_id: ttnn.SubDeviceId | None = None,
     ):
         """
         Initialize routing setup with the expert-to-chip mapping.
@@ -174,6 +175,7 @@ class TtMoERoutingSetup(LightweightModule):
             num_links: Number of fabric links to use for cross-chip communication in offset_cumsum
             experts_per_chip: Number of experts per chip (for expert region offset grouping in offset_cumsum)
             sp_axis: Mesh axis the dispatch groups run along (the axis offset_cumsum gathers over).
+            subdevice_id: Sub-device the setup runs on. It must hold cores (0, 0) to (7, 0).
         """
         assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
         self.mesh_device = mesh_device
@@ -181,6 +183,7 @@ class TtMoERoutingSetup(LightweightModule):
         self.num_links = num_links
         self.experts_per_chip = experts_per_chip
         self.use_l1_small_for_semaphores = use_l1_small_for_semaphores
+        self.subdevice_id = subdevice_id
 
         self.experts_in_dispatch_group = ttnn.from_torch(
             expert_dispatch_table,
@@ -278,6 +281,7 @@ class TtMoERoutingSetup(LightweightModule):
             # floor and clash with the next layer's MLA static CBs. Off by default; enabled only where the
             # device is opened with l1_small_size > 0 (e.g. the Kimi chunked test).
             use_l1_small_for_semaphores=self.use_l1_small_for_semaphores,
+            subdevice_id=self.subdevice_id,
         )
 
         return MoERoutingOutputs(

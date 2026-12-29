@@ -8,10 +8,10 @@
 over TP into the hidden slice of the sharded residual stream, fused with ``down`` in one op.
 
 The shared expert runs on its own sub-device beside the MoE dispatch, as DeepSeek prefill's TtMoe runs its shared
-expert, so every op is confined to that sub-device: ``up`` takes a 2D config sized to its grid, ReLU and the square
-run on its cores, and the fused ``down`` and reduce-scatter on its grid, Linear because a ring reduce-scatter beside
-dispatch deadlocks the fabric routers (DeepSeek TtMoe). The ``up`` config is ttnn's all-DRAM auto config for the grid
-it runs on. Its K block depends only on the grid's column count, and the sub-device keeps every column, so each
+expert, so every op is confined to that sub-device: ``up`` takes a 2D config sized to its grid, ReLU and the square run
+as one op on its cores, and the fused ``down`` and reduce-scatter on its grid, Linear because a ring reduce-scatter
+beside dispatch deadlocks the fabric routers (DeepSeek TtMoe). The ``up`` config is ttnn's all-DRAM auto config for the
+grid it runs on. Its K block depends only on the grid's column count, and the sub-device keeps every column, so each
 output tile of ``up`` sums its K products in the order the full grid does.
 """
 
@@ -20,6 +20,7 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 # Half-sync DST holds 4 fp32 tiles.
 FP32_DST_TILES = 4
+RELU_SQUARED = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU), ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)]
 
 
 def _program_config(
@@ -101,7 +102,7 @@ class ReluSquaredMLP:
         self.down_compute = ttnn.ComputeConfigDescriptor(math_fidelity=self.compute.math_fidelity)
 
     def _linear(self, x: ttnn.Tensor, w: ttnn.Tensor) -> ttnn.Tensor:
-        """``x @ w`` in bf16 on this MLP's grid."""
+        """``x @ w`` in bf16 on this MLP's grid, in DRAM: an L1 output could land on running dispatch CBs."""
         m_tiles = x.padded_shape[-2] // ttnn.TILE_SIZE
         k_tiles = w.padded_shape[-2] // ttnn.TILE_SIZE
         n_tiles = w.padded_shape[-1] // ttnn.TILE_SIZE
@@ -114,22 +115,37 @@ class ReluSquaredMLP:
             sub_device_id=self.sub_device_id,
         )
 
-    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def project_up(self, x: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """``x @ up`` and the two buffers ``finish`` fills, the first half of the MLP: the caller may launch other work
+        before ``finish``, which allocates nothing, so it cannot write into a buffer that work has freed but still reads.
+        """
         h = self._linear(x, self.up)
-        relu = ttnn.relu(h, sub_core_grids=self.sub_device_cores)
+        out_shape = (*tuple(h.shape)[:-1], x.shape[-1] // self.mesh_config.tp)
+        squared, out = (
+            ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, x.device(), ttnn.DRAM_MEMORY_CONFIG)
+            for shape in (h.shape, out_shape)
+        )
+        return h, squared, out
+
+    def finish(self, projected: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]) -> ttnn.Tensor:
+        """``down(relu(h)^2)`` reduce-scattered over TP, from ``project_up``'s tensors. Frees all but the output."""
+        h, squared, out = projected
+        ttnn.unary_chain(h, RELU_SQUARED, output_tensor=squared, sub_core_grids=self.sub_device_cores)
         h.deallocate(True)
-        h2 = ttnn.square(relu, sub_core_grids=self.sub_device_cores)
-        relu.deallocate(True)
-        out = ttnn.experimental.matmul_reduce_scatter_prefill(
-            h2,
+        ttnn.experimental.matmul_reduce_scatter_prefill(
+            squared,
             self.down,
             cluster_axis=self.mesh_config.tp_axis,
             scatter_dim=-1,
             topology=self.ccl.topology if self.sub_device_id is None else ttnn.Topology.Linear,
             num_links=self.ccl.num_links,
             compute_kernel_config=self.down_compute,
+            output_tensor=out,
             use_column_major_ccl=True,
             subdevice_id=self.sub_device_id,
         )
-        h2.deallocate(True)
+        squared.deallocate(True)
         return out
+
+    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        return self.finish(self.project_up(x))

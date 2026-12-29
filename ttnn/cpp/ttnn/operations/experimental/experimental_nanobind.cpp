@@ -102,6 +102,7 @@
 #include "ttnn/operations/experimental/moe_block/moe_block_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/moe_padding_config/moe_padding_config_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/copy_expert_slots/copy_expert_slots_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/move_expert_slot/move_expert_slot_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/mhc_split_sinkhorn_nanobind.hpp"
@@ -121,6 +122,7 @@
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/routed_expert_combine/routed_expert_combine_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/routed_expert_rms_norm/routed_expert_rms_norm_nanobind.hpp"
 
 namespace ttnn::operations::experimental {
@@ -193,6 +195,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::dispatch_fabric2d::detail::bind_experimental_dispatch_fabric2d_operation(mod);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(mod);
     deepseek_prefill::moe_padding_config::detail::bind_moe_padding_config(mod);
+    deepseek_prefill::copy_expert_slots::detail::bind_copy_expert_slots(mod);
     deepseek_prefill::move_expert_slot::detail::bind_move_expert_slot(mod);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(mod);
     deepseek_prefill::mhc_split_sinkhorn::detail::bind_experimental_mhc_split_sinkhorn_operation(mod);
@@ -261,6 +264,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::detail::bind_combine(mod);
     deepseek_prefill::detail::bind_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_unified_routed_expert_ffn(mod);
+    deepseek_prefill::routed_expert_combine::detail::bind_routed_expert_combine(mod);
     deepseek_prefill::detail::bind_moe_fused_swiglu(mod);
     deepseek_prefill::detail::bind_hybrid_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_extract(mod);

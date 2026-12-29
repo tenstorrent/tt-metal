@@ -482,6 +482,67 @@ void kernel_main() {
     uint32_t sk_invites = 0;
     uint32_t sk_landed = 0;
 
+    // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
+    // are left UNWRITTEN: their gate output lands on a down K position the down
+    // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
+    // is dropped. Mirrors the down-weight K-OOB skip below.
+    const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
+    const uint32_t gate_col_end =
+        (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
+    // Tokens a local expert serves. Hybrid dispatch: experts outside this op's band belong to the other
+    // routed-expert op and are dropped here exactly like a zero count.
+    const auto count_of = [&](uint32_t local_expert_id) {
+        const uint32_t global_expert_id = idx_ptr[local_expert_id];
+        return adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
+    };
+    const auto tiles_of = [&](uint32_t count_value) { return (count_value + TILE_HEIGHT - 1) / TILE_HEIGHT; };
+    // Issues split-K `up` block kb; rows rotated per grid row.
+    const auto issue_sk_up_block = [&](uint32_t local_expert_id, uint32_t kb, uint32_t l1) {
+        const auto acc =
+            TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id), up_tile_bytes);
+        const uint32_t first_k = (my_mt * (num_blocks_gu / adaptive_chunk::kGridY) + kb) * in0_block_w_gu;
+        for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
+            const uint32_t k = (i + my_mt) % in0_block_w_gu;
+            GuRuns::read(
+                noc_read,
+                acc,
+                first_k + k,
+                N_gate_tiles_full,
+                gate_col0,
+                gate_col_end,
+                l1 + k * per_core_N_gu * up_tile_bytes,
+                up_tile_bytes);
+        }
+    };
+    // Every expert pushes whole rings (host-checked), so slot 0 is next.
+    constexpr uint32_t kUpSlots = 2;
+    // `up` blocks of the next expert already issued.
+    uint32_t up_ahead = 0;
+    const auto issue_next_up = [&](uint32_t next) {
+        if constexpr (split_k) {
+            while (next < experts_per_chip && count_of(next) == 0) {
+                ++next;
+            }
+            if (next == experts_per_chip || !adaptive_chunk::split_k(tiles_of(count_of(next)), per_core_M_max)) {
+                return;
+            }
+            if constexpr (writer_mcasts_in1) {
+                // Writer may still multicast from cb_in1_up.
+                if (is_in1_sender) {
+                    mcast_done_sem.wait_min(mc_seq);
+                }
+            }
+            cb_in1_up_obj.reserve_back(kUpSlots * g_in1_block_num_tiles);
+            for (; up_ahead < kUpSlots; ++up_ahead) {
+                issue_sk_up_block(
+                    next, up_ahead, cb_in1_up_obj.get_write_ptr() + up_ahead * g_in1_block_num_tiles * up_tile_bytes);
+            }
+        }
+    };
+
     // ======================= per-local-expert loop =======================
     // Per expert we resolve its global id (idx_table[e]), token count
     // (counts[global_id]), region offset (start[global_id]) and per-expert
@@ -499,12 +560,7 @@ void kernel_main() {
         const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
 
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
-        // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
-        // op and are dropped here exactly like a zero count.
-        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
-            start_ptr[global_expert_id],
-            buffer_rows);
+        const uint32_t count_value = count_of(local_expert_id);
         // counts[] is device-produced and unvalidated: bound it by the capacity
         // this program was built for (num_chunks_max * chunk_M_max tile-rows)
         // BEFORE deriving anything from it. The clamp is arithmetic so it also
@@ -512,7 +568,7 @@ void kernel_main() {
         // hard-fails a mismatch in watcher builds. Compute and writer clamp
         // identically, so all three keep the same row mapping (see
         // adaptive_chunk::clamp_count_tiles).
-        const uint32_t count_tiles_raw = (count_value + TILE_HEIGHT - 1) / TILE_HEIGHT;
+        const uint32_t count_tiles_raw = tiles_of(count_value);
         const uint32_t count_tiles =
             adaptive_chunk::clamp_count_tiles(count_tiles_raw, chunk_M_max, num_chunks_max, M_tiles_full);
         ASSERT(count_tiles == count_tiles_raw);
@@ -725,13 +781,6 @@ void kernel_main() {
             }
         }
 
-        // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
-        // are left UNWRITTEN: their gate output lands on a down K position the down
-        // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
-        // is dropped. Mirrors the down-weight K-OOB skip below.
-        const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
-        const uint32_t gate_col_end =
-            (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
         if constexpr (writer_mcasts_in1) {
             // Writer may still multicast from cb_in1_up.
             if (sk && is_in1_sender) {
@@ -888,19 +937,8 @@ void kernel_main() {
             }
 
             if (sk) {
-                // Own K-slice; rows rotated per grid row.
-                const uint32_t l1_w_up = cb_in1_up_obj.get_write_ptr();
-                for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
-                    const uint32_t k = (i + my_mt) % in0_block_w_gu;
-                    GuRuns::read(
-                        noc_read,
-                        up_acc,
-                        (up_block0 + kb) * in0_block_w_gu + k,
-                        N_gate_tiles_full,
-                        gate_col0,
-                        gate_col_end,
-                        l1_w_up + k * per_core_N_gu * up_tile_bytes,
-                        up_tile_bytes);
+                if (kb >= up_ahead) {
+                    issue_sk_up_block(local_expert_id, kb, cb_in1_up_obj.get_write_ptr());
                 }
                 noc_read.async_read_barrier();
                 cb_in1_up_obj.push_back(g_in1_block_num_tiles);
@@ -1064,6 +1102,7 @@ void kernel_main() {
 
         // Row m's fp32 partials go to row m.
         if (sk) {
+            up_ahead = 0;
             Semaphore<> sk_invite_sem(get_arg_val<uint32_t>(SK_RT));
             Semaphore<> sk_landed_sem(get_arg_val<uint32_t>(SK_RT + 1));
             const uint32_t slice_bytes = per_core_N_gu * cb_partials_up_obj.get_tile_size();
@@ -1094,6 +1133,7 @@ void kernel_main() {
                      .noc_y = get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
                      .addr = dst});
             }
+            issue_next_up(local_expert_id + 1);
             // Slices land before their arrival counts.
             noc.async_write_barrier();
             for (uint32_t m = 0; m < count_tiles; ++m) {
@@ -1394,6 +1434,9 @@ void kernel_main() {
                 in1_valid_sem.wait(IN1_VALID);
             }
             cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+        }
+        if (chunk + 1 == effective_chunks) {
+            issue_next_up(local_expert_id + 1);
         }
     }  // end chunk loop
     }  // end per-local-expert loop

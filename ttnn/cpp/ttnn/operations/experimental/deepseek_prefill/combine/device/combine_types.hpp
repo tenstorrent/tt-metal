@@ -5,6 +5,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -25,6 +26,10 @@ struct CombineParams {
     bool init_zeros;
     bool use_l1_small_for_semaphores = false;
     bool use_fp8_combine = false;
+    // RMSNorm each expert's rows while untilizing them (CombineInputs::norm_scales).
+    std::optional<float> norm_epsilon;
+    // Expert writers in this program; 0: none.
+    uint32_t num_expert_writers = 0;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "dispatch_group_size",
@@ -38,7 +43,9 @@ struct CombineParams {
         "worker_core_range_set",
         "init_zeros",
         "use_l1_small_for_semaphores",
-        "use_fp8_combine");
+        "use_fp8_combine",
+        "norm_epsilon",
+        "num_expert_writers");
 
     auto attribute_values() const {
         return std::forward_as_tuple(
@@ -53,7 +60,9 @@ struct CombineParams {
             worker_core_range_set,
             init_zeros,
             use_l1_small_for_semaphores,
-            use_fp8_combine);
+            use_fp8_combine,
+            norm_epsilon,
+            num_expert_writers);
     };
 };
 
@@ -62,6 +71,14 @@ struct CombineInputs {
     ttnn::Tensor dispatched_metadata;
     ttnn::Tensor expert_token_counts;
     ttnn::Tensor expert_region_offsets;
+    // Per-expert norm scales; empty without a norm.
+    std::vector<ttnn::Tensor> norm_scales;
+};
+
+// Per-expert done semaphores on combine's cores.
+struct ExpertDoneTargets {
+    std::vector<CoreCoord> cores;
+    std::vector<uint32_t> semaphore_ids;
 };
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine
