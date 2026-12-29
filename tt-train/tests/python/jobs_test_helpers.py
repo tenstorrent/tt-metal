@@ -132,23 +132,21 @@ def refused_before_device(
     return record
 
 
-def snapshot_registries(*, include_plugins: bool = True) -> list[tuple[dict, dict]]:
+def snapshot_registries() -> list[tuple[dict, dict]]:
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")
     sft = importlib.import_module("ttml.jobs.strategies.sft")
     strategy = importlib.import_module("ttml.jobs.strategies")
-    saved = [
+    plugins = importlib.import_module("ttml.jobs.plugins")
+    return [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
         (sft._LOSSES._factories, dict(sft._LOSSES._factories)),
         (strategy._STRATEGIES, dict(strategy._STRATEGIES)),
         (strategy._BY_CONFIG_KEY, dict(strategy._BY_CONFIG_KEY)),
         (ttml.optimizers._py_optimizer_registry, dict(ttml.optimizers._py_optimizer_registry)),
+        (plugins._loaded, dict(plugins._loaded)),
     ]
-    if include_plugins:
-        plugins = importlib.import_module("ttml.jobs.plugins")
-        saved.append((plugins._loaded, dict(plugins._loaded)))
-    return saved
 
 
 def restore_registries(saved: list[tuple[dict, dict]]) -> None:

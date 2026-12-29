@@ -78,8 +78,8 @@ class Registry(Generic[Factory]):
                 return self._factories[name]
             registered = sorted(self._factories)
         raise ValueError(
-            f"no {self.kind} named {name!r}; registered: {registered}. {self.key} names one a plug-in "
-            "registers (see ttml.jobs.plugins)"
+            f"no {self.kind} named {name!r}; registered: {registered}. {self.key} names one of the registered "
+            "entries; a plug-in can register more (see ttml.jobs.plugins)"
         )
 
     def options_schema(self, name: str) -> type[BaseModel]:

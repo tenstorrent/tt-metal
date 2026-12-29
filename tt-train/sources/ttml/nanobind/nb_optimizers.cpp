@@ -21,6 +21,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 #include "nanobind/nb_export_enum.hpp"
@@ -242,7 +243,26 @@ void py_module(nb::module_& m) {
 
     m.def(
         "register_optimizer",
-        [py_registry](const std::string& type, nb::object creator) { py_registry[type.c_str()] = creator; },
+        [py_registry](const std::string& type, nb::object creator) {
+            const bool non_blank = std::ranges::any_of(type, [](unsigned char ch) { return !std::isspace(ch); });
+            if (!non_blank) {
+                throw std::invalid_argument("an optimizer needs a non-empty name");
+            }
+            if (!PyCallable_Check(creator.ptr())) {
+                throw nb::type_error(("the optimizer '" + type + "' needs a callable creator").c_str());
+            }
+            const auto cpp_types = OptimizerRegistry::instance().types();
+            if (std::ranges::find(cpp_types, type) != cpp_types.end()) {
+                throw std::invalid_argument("an optimizer named '" + type + "' is already registered");
+            }
+            if (py_registry.contains(type.c_str())) {
+                if (py_registry[type.c_str()].is(creator)) {
+                    return;
+                }
+                throw std::invalid_argument("an optimizer named '" + type + "' is already registered");
+            }
+            py_registry[type.c_str()] = creator;
+        },
         nb::arg("type"),
         nb::arg("creator"),
         "Register a custom optimizer creator function");

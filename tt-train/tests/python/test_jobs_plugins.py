@@ -46,10 +46,19 @@ def _no_open_device(release_metal_env):
     release_metal_env()
 
 
+_REAL_ENTRY_POINTS = metadata.entry_points
+
+
 @pytest.fixture(autouse=True)
 def _isolate_plugin_env(monkeypatch):
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
-    monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [])
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *args, **kwargs: []
+        if kwargs.get("group") == "ttml.jobs.plugins"
+        else _REAL_ENTRY_POINTS(*args, **kwargs),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -63,7 +72,7 @@ def hf_dir(tmp_path_factory):
 
 @pytest.fixture
 def registries():
-    saved = snapshot_registries(include_plugins=True)
+    saved = snapshot_registries()
     yield
     restore_registries(saved)
 
@@ -94,113 +103,145 @@ def _registers(name: str) -> str:
         "def _factory(options, tokenizer, max_len):\n"
         "    return InMemoryProvider([{}])\n"
         "_factory.Options = EmptyOptions\n"
-        "def register():\n"
-        f"    register_dataset_provider({name!r}, _factory)\n"
+        f"register_dataset_provider({name!r}, _factory)\n"
     )
 
 
-def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(plugin, monkeypatch, expect_error):
-    by_caller = plugin(_registers("by_caller") + "register()\n")
+def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(tmp_path, plugin, monkeypatch, expect_error):
+    by_caller = plugin(_registers("by_caller"))
     by_env = plugin(_registers("by_environment"))
+    ep_order: list[str] = []
     installed_a = plugin(_registers("installed_a"))
     installed_b = plugin(_registers("installed_b"))
-    dotted = plugin(
-        "from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider\n"
-        "def _dot_factory(*a):\n"
-        "    return InMemoryProvider([{}])\n"
-        "_dot_factory.Options = EmptyOptions\n"
-        "class Holder:\n"
-        "    @staticmethod\n"
-        "    def register():\n"
-        "        register_dataset_provider('by_dotted', _dot_factory)\n"
-    )
-    not_callable = plugin("CONST = 42\n")
-    ep_order: list[str] = []
+    real_eps = metadata.entry_points
 
-    def fake_entry_points(*, group):
-        if group != "ttml.jobs.plugins":
-            return []
+    def fake_entry_points(*args, **kwargs):
+        if kwargs.get("group") != "ttml.jobs.plugins":
+            return real_eps(*args, **kwargs)
         # Return unsorted to verify deterministic (name, value) sorting.
         return [
-            SimpleNamespace(
-                name="z_plug",
-                value=f"{installed_b}:register",
-                dist=SimpleNamespace(name="my-bringup"),
-                load=lambda: (ep_order.append("z_plug"), importlib.import_module(installed_b).register)[1],
-            ),
-            SimpleNamespace(
-                name="a_plug",
-                value=f"{installed_a}:register [extra]",
-                dist=SimpleNamespace(name="my-bringup"),
-                load=lambda: (ep_order.append("a_plug"), importlib.import_module(installed_a).register)[1],
-            ),
+            SimpleNamespace(name="z_plug", value=installed_b, dist=SimpleNamespace(name="my-bringup")),
+            SimpleNamespace(name="a_plug", value=f"{installed_a} [extra]", dist=SimpleNamespace(name="my-bringup")),
         ]
 
-    monkeypatch.setattr(metadata, "entry_points", fake_entry_points)
-    # Also list the same spec without [extra] in $TTML_JOBS_PLUGINS to verify PEP 508 extras dedup (no double register).
-    monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{by_env}:register, {installed_a}:register")
+    real_import = importlib.import_module
 
-    loaded = load_plugins([by_caller, f"{dotted}:Holder.register"])
-    assert ep_order == ["a_plug", "z_plug"]
-    assert {by_caller, f"{dotted}:Holder.register", f"{by_env}:register", f"{installed_a}:register"} <= set(loaded)
-    assert {"by_caller", "by_dotted", "by_environment", "installed_a", "installed_b"} <= set(dataset_provider_names())
+    def _recording_import(name, *a, **kw):
+        if name in (installed_a, installed_b):
+            ep_order.append(name)
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(metadata, "entry_points", fake_entry_points)
+    monkeypatch.setattr(importlib, "import_module", _recording_import)
+    # Also list the same module without [extra] in $TTML_JOBS_PLUGINS to verify PEP 508 extras dedup.
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{by_env}, {installed_a}")
+
+    loaded = load_plugins([by_caller])
+    assert ep_order == [installed_a, installed_b]
+    assert {by_caller, by_env, installed_a, installed_b} <= set(loaded)
+    assert {"by_caller", "by_environment", "installed_a", "installed_b"} <= set(dataset_provider_names())
     # Idempotent reload does not re-execute registrations.
     assert load_plugins([by_caller]) == loaded
 
     components = registered_components()
     assert {"strategies", "model_providers", "dataset_providers", "losses", "optimizers"} <= set(components)
     assert "sft" in components["strategies"] and "hf" in components["model_providers"]
-    assert {"by_caller", "by_dotted", "by_environment", "installed_a", "installed_b"} <= set(
-        components["dataset_providers"]
-    )
+    assert {"by_caller", "by_environment", "installed_a", "installed_b"} <= set(components["dataset_providers"])
     assert "cross_entropy" in components["losses"] and "AdamW" in components["optimizers"]
 
-    with expect_error(PluginError, r"neither a module nor a function"):
-        load_plugins([f"{not_callable}:CONST"])
-    with expect_error(TypeError, "iterable of plug-in specs"):
-        load_plugins("not_a_list")  # type: ignore[arg-type]
+    for bad_iterable in ("not_a_list", {"a": 1}, b"abc", 42):
+        with expect_error(TypeError, "iterable of plug-in module names"):
+            load_plugins(bad_iterable)  # type: ignore[arg-type]
 
-    # Malformed specs are refused with PluginError across caller, env, and entry-point sources.
+    # Real importlib.metadata.entry_points discovery from an on-disk *.dist-info/entry_points.txt on sys.path.
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
-    monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [])
-    for bad_spec in ("", "   ", ":fn", "mod:", "mod:a:b", "mod:a..b", "mod:.a", "mod:a.", 123):
+    monkeypatch.setattr(importlib, "import_module", real_import)
+    dist_site = tmp_path / "dist_site"
+    dist_site.mkdir()
+    real_mod = f"dist_plug_{uuid.uuid4().hex[:8]}"
+    (dist_site / f"{real_mod}.py").write_text(_registers("from_real_dist_info"))
+    dist_info = dist_site / "my_real_pkg-0.1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: my-real-pkg\nVersion: 0.1.0\n")
+    (dist_info / "entry_points.txt").write_text(f"[ttml.jobs.plugins]\nreal_ep = {real_mod} [extra]\n")
+    monkeypatch.syspath_prepend(str(dist_site))
+    importlib.invalidate_caches()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(metadata, "entry_points", _REAL_ENTRY_POINTS)
+            assert real_mod in load_plugins()
+            assert "from_real_dist_info" in dataset_provider_names()
+    finally:
+        sys.modules.pop(real_mod, None)
+        sys.path_importer_cache.pop(str(dist_site), None)
+
+    # Malformed specs (including module:function, relative, trailing/double dots, non-strings) are refused across
+    # caller, env, and entry-point sources WITHOUT importing parent packages.
+    monkeypatch.setattr(metadata, "entry_points", lambda *a, **kw: [])
+    sidefx_pkg = f"sidefx_pkg_{uuid.uuid4().hex[:8]}"
+    pkg_dir = tmp_path / "plugins" / sidefx_pkg
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("raise AssertionError('parent __init__ must not run on malformed spec')\n")
+    importlib.invalidate_caches()
+    for bad_spec in ("", "   ", "mod:register", ":fn", "mod:", ".foo", f"{sidefx_pkg}.", "a..b", "a b", 123):
         with expect_error(PluginError, "failed to load"):
             load_plugins([bad_spec])  # type: ignore[list-item]
-    monkeypatch.setenv("TTML_JOBS_PLUGINS", "bad:spec:extra")
-    with expect_error(PluginError, r"\$TTML_JOBS_PLUGINS"):
+    assert sidefx_pkg not in sys.modules
+    with expect_error(PluginError, r"no_such_plugin_xyz.*No module named"):
+        load_plugins(["no_such_plugin_xyz"])
+
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", "bad:register")
+    with expect_error(PluginError, r"\$TTML_JOBS_PLUGINS.*not 'module:function'"):
         load_plugins()
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
 
-    # Entry-point failures format cleanly when dist is None or dist.name is None.
+    # Malformed entry-point spec with non-None dist.name formats "of <dist_name>".
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *a, **kw: [SimpleNamespace(name="bad_ep", value="bad:register", dist=SimpleNamespace(name="my-bringup"))]
+        if kw.get("group") == "ttml.jobs.plugins"
+        else [],
+    )
+    with expect_error(PluginError, r"entry point 'bad_ep' of my-bringup.*not 'module:function'"):
+        load_plugins()
+
+    # Entry-point import failures format cleanly when dist is None or dist.name is None.
+    broken_ep_mod = plugin("raise RuntimeError('ep load fail')\n")
     for dist_obj in (None, SimpleNamespace(name=None)):
+        sys.modules.pop(broken_ep_mod, None)
         monkeypatch.setattr(
             metadata,
             "entry_points",
-            lambda *, group=None, _d=dist_obj: [
-                SimpleNamespace(
-                    name="bad_ep",
-                    value="broken_ep:register",
-                    dist=_d,
-                    load=lambda: (_ for _ in ()).throw(RuntimeError("ep load fail")),
-                )
-            ],
+            lambda *a, _d=dist_obj, **kw: [SimpleNamespace(name="bad_ep", value=broken_ep_mod, dist=_d)]
+            if kw.get("group") == "ttml.jobs.plugins"
+            else [],
         )
         with expect_error(PluginError, r"entry point 'bad_ep'\) failed to load: ep load fail"):
             load_plugins()
-    monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [])
+    monkeypatch.setattr(metadata, "entry_points", lambda *a, **kw: [])
 
     # Partial-load retention: [good, failing] keeps good loaded and failing unloaded; duplicate registration wraps in PluginError.
     good = plugin(_registers("partial_good"))
     failing = plugin("raise RuntimeError('mid-batch boom')\n")
     with expect_error(PluginError, rf"{failing}.*mid-batch boom"):
-        load_plugins([f"{good}:register", failing])
+        load_plugins([good, failing])
     loaded_after = load_plugins()
-    assert f"{good}:register" in loaded_after and failing not in loaded_after
+    assert good in loaded_after and failing not in loaded_after
     assert "partial_good" in dataset_provider_names()
 
     dup_second = plugin(_registers("partial_good"))
     with expect_error(PluginError, r"already registered"):
-        load_plugins([f"{dup_second}:register"])
+        load_plugins([dup_second])
+
+    # Registry and strategy lookup errors mention ttml.jobs.plugins cleanly.
+    from ttml.jobs.model import _MODEL_PROVIDERS
+    from ttml.jobs.strategies import get_strategy
+
+    with expect_error(ValueError, r"a plug-in can register more \(see ttml\.jobs\.plugins\)"):
+        _MODEL_PROVIDERS.get("missing_provider_xyz")
+    with expect_error(ValueError, r"ttml\.jobs\.plugins"):
+        get_strategy("missing_strategy_xyz")
 
 
 def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once(plugin, monkeypatch, expect_error):
@@ -208,32 +249,43 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
     monkeypatch.setenv("TTML_JOBS_PLUGINS", broken)
     refused_before_device(job_config(), PluginError, rf"{broken}.*boom on import", expect_error)
 
-    # Re-entrant plug-in calling read_config() inside register() does not recurse or double-register.
+    # Re-entrant plug-in calling read_config() on import does not recurse or double-register.
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
     reentrant = plugin(
         "from types import SimpleNamespace\n"
         "from ttml.jobs import read_config, register_strategy\n"
         "calls = 0\n"
-        "def register():\n"
-        "    global calls\n"
-        "    calls += 1\n"
-        "    read_config({'training_config': {'max_steps': 1, 'optimizer': {'type': 'AdamW', 'lr': 1e-3}, "
+        "calls += 1\n"
+        "read_config({'training_config': {'max_steps': 1, 'optimizer': {'type': 'AdamW', 'lr': 1e-3}, "
         "'sft_config': {'data': {'provider': 'x'}, 'model': {'provider': 'custom'}}}})\n"
-        "    register_strategy(SimpleNamespace(\n"
-        "        name='reentrant_strat', config_key='reentrant_config',\n"
-        "        read_config=lambda c: SimpleNamespace(strategy='reentrant_strat'),\n"
-        "        resume_identity=lambda c: {}, prepare=lambda c, dataset=None: None, build_trainer=lambda *a: None,\n"
-        "    ))\n"
+        "register_strategy(SimpleNamespace(\n"
+        "    name='reentrant_strat', config_key='reentrant_config',\n"
+        "    read_config=lambda c: SimpleNamespace(strategy='reentrant_strat'),\n"
+        "    resume_identity=lambda c: {}, prepare=lambda c, dataset=None: None, build_trainer=lambda *a: None,\n"
+        "))\n"
     )
-    monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{reentrant}:register")
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", reentrant)
     # Empty training_config still triggers load_plugins() so plug-in strategy keys appear in the error message.
     with expect_error(ValueError, "reentrant_config"):
         read_config({"training_config": {}})
     assert read_config({"training_config": {"reentrant_config": {}}}).strategy == "reentrant_strat"
     assert sys.modules[reentrant].calls == 1
 
-    # TrainingJob.setup(pre_parsed_settings) loads plug-ins before looking up the strategy.
-    preparsed_plug = plugin(
+    # Plug-in registering grpo_config overrides the unregistered-GRPO refusal in standalone read_config().
+    grpo_plug = plugin(
+        "from types import SimpleNamespace\n"
+        "from ttml.jobs import register_strategy\n"
+        "register_strategy(SimpleNamespace(\n"
+        "    name='custom_grpo', config_key='grpo_config',\n"
+        "    read_config=lambda c: SimpleNamespace(strategy='custom_grpo'),\n"
+        "    resume_identity=lambda c: {}, prepare=lambda c, dataset=None: None, build_trainer=lambda *a: None,\n"
+        "))\n"
+    )
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", grpo_plug)
+    assert read_config({"training_config": {"grpo_config": {}}}).strategy == "custom_grpo"
+
+    # TrainingJob.setup(config) loads plug-ins before resolving and preparing a plug-in strategy.
+    strategy_plug = plugin(
         "from types import SimpleNamespace\n"
         "from ttml.jobs import register_strategy\n"
         "prepared_called = []\n"
@@ -241,40 +293,54 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
         "    prepared_called.append(cfg)\n"
         "    raise ValueError('reached plugin strategy prepare')\n"
         "register_strategy(SimpleNamespace(\n"
-        "    name='preparsed_strat', config_key='preparsed_config',\n"
-        "    read_config=lambda c: SimpleNamespace(strategy='preparsed_strat'),\n"
+        "    name='plugin_strat', config_key='plugin_config',\n"
+        "    read_config=lambda c: SimpleNamespace(strategy='plugin_strat'),\n"
         "    resume_identity=lambda c: {}, prepare=_prepare, build_trainer=lambda *a: None,\n"
         "))\n"
     )
-    monkeypatch.setenv("TTML_JOBS_PLUGINS", preparsed_plug)
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", strategy_plug)
     refused_before_device(
-        {"training_config": {"preparsed_config": {}}}, ValueError, "reached plugin strategy prepare", expect_error
+        {"training_config": {"plugin_config": {}}}, ValueError, "reached plugin strategy prepare", expect_error
     )
-    assert len(sys.modules[preparsed_plug].prepared_called) == 1
+    assert len(sys.modules[strategy_plug].prepared_called) == 1
 
-    # Concurrent loading of independent plug-ins does not deadlock when a plug-in spawns a worker calling load_plugins.
+    # Direct import re-entering load_plugins() racing with concurrent load_plugins() does not deadlock (CPython
+    # per-module import lock handles synchronization without an external Event cycle).
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
-    helper_plug = plugin(_registers("from_worker_thread"))
-    spawner_plug = plugin(
-        "import threading\n"
+    raced_direct = plugin(
+        "import time\n"
         "from ttml.jobs import load_plugins\n"
-        "worker_errors = []\n"
-        "def register():\n"
-        "    def _work():\n"
-        "        try:\n"
-        f"            load_plugins([{helper_plug + ':register'!r}])\n"
-        "        except BaseException as exc:\n"
-        "            worker_errors.append(exc)\n"
-        "    t = threading.Thread(target=_work)\n"
-        "    t.start()\n"
-        "    t.join(timeout=5.0)\n"
-        "    assert not t.is_alive(), 'deadlock waiting on plugins._lock across thread boundary'\n"
+        "time.sleep(0.02)\n"
+        "load_plugins([__name__])\n"
+        "ran = True\n"
     )
-    load_plugins([f"{spawner_plug}:register"])
-    assert not sys.modules[spawner_plug].worker_errors
-    assert "from_worker_thread" in dataset_provider_names()
+    barrier = threading.Barrier(2)
+    race_errors: list[BaseException] = []
 
-    # Two threads racing to load the same spec wait on its completion event and execute it once.
+    def _direct_import():
+        try:
+            barrier.wait(timeout=5.0)
+            importlib.import_module(raced_direct)
+        except BaseException as exc:
+            race_errors.append(exc)
+
+    def _via_load_plugins():
+        try:
+            barrier.wait(timeout=5.0)
+            load_plugins([raced_direct])
+        except BaseException as exc:
+            race_errors.append(exc)
+
+    t_imp = threading.Thread(target=_direct_import)
+    t_load = threading.Thread(target=_via_load_plugins)
+    t_imp.start()
+    t_load.start()
+    t_imp.join(timeout=5.0)
+    t_load.join(timeout=5.0)
+    assert not t_imp.is_alive() and not t_load.is_alive(), "import/load_plugins AB-BA deadlock"
+    assert not race_errors and sys.modules[raced_direct].ran is True
+
+    # Two threads racing to load the same slow plug-in module execute it once.
     slow_plug = plugin(
         "import time\n"
         "from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider\n"
@@ -282,18 +348,16 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
         "def _raced(*a):\n"
         "    return InMemoryProvider([{}])\n"
         "_raced.Options = EmptyOptions\n"
-        "def register():\n"
-        "    global calls\n"
-        "    time.sleep(0.02)\n"
-        "    calls += 1\n"
-        "    register_dataset_provider('raced_ds', _raced)\n"
+        "time.sleep(0.02)\n"
+        "calls += 1\n"
+        "register_dataset_provider('raced_ds', _raced)\n"
     )
     results: list[list[str]] = []
     errors: list[BaseException] = []
 
     def _race():
         try:
-            results.append(load_plugins([f"{slow_plug}:register"]))
+            results.append(load_plugins([slow_plug]))
         except BaseException as exc:
             errors.append(exc)
 
@@ -304,7 +368,7 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
         t.join(timeout=5.0)
         assert not t.is_alive()
     assert not errors and len(results) == 2 and sys.modules[slow_plug].calls == 1
-    assert all(f"{slow_plug}:register" in r for r in results)
+    assert all(slow_plug in r for r in results)
 
 
 PLUGIN = '''
