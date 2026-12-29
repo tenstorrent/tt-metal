@@ -243,6 +243,28 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.outputs.grad_gate || !tensor_args.preallocated_grad_gate.has_value(),
         "SDPABackwardQ: preallocated_grad_gate given but outputs.grad_gate is false");
 
+    // Even a partial launch writes to the original query rows, not a compact range-sized buffer.
+    if (tensor_args.preallocated_grad_query) {
+        const auto& dq = *tensor_args.preallocated_grad_query;
+        check_device_tensor(dq, "SDPABackwardQ", "preallocated_grad_query", any_memory_layout);
+        check_same_device(dq, query, "SDPABackwardQ", "preallocated_grad_query", "query");
+        check_shape(dq, "SDPABackwardQ", "preallocated_grad_query", query_shape);
+    }
+    if (tensor_args.preallocated_u_scaler) {
+        const auto& scaler = *tensor_args.preallocated_u_scaler;
+        check_device_tensor(
+            scaler,
+            "SDPABackwardQ",
+            "preallocated_u_scaler",
+            {.dtypes = {DataType::FLOAT32}, .memory_layout = std::nullopt});
+        check_same_device(scaler, query, "SDPABackwardQ", "preallocated_u_scaler", "query");
+        check_shape(
+            scaler,
+            "SDPABackwardQ",
+            "preallocated_u_scaler",
+            ttnn::Shape{1, 1, qB * qH * qS, tt::constants::TILE_WIDTH});
+    }
+
     // The writer fills grad_gate with (B, H, S, vE) BFLOAT16 tiles, so a caller-provided buffer of another shape
     // or dtype would be overrun or misread.
     if (tensor_args.preallocated_grad_gate.has_value()) {

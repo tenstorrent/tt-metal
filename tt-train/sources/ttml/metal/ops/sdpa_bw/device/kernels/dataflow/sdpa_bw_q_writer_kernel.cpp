@@ -54,7 +54,7 @@ void kernel_main() {
     constexpr uint32_t qWt = get_compile_time_arg_val(0);            // query width in tiles
     constexpr uint32_t Ht = get_compile_time_arg_val(1);             // active query sequence length in tiles
     constexpr uint32_t vWt = get_compile_time_arg_val(2);            // V/dO width in tiles (grad_gate / gated dO rows)
-    constexpr uint32_t Ht_stride = get_compile_time_arg_val(3);      // full query tensor sequence length in tiles
+    constexpr uint32_t Ht_full = get_compile_time_arg_val(3);        // full query tensor sequence length in tiles
     constexpr uint32_t q_tile_offset = get_compile_time_arg_val(4);  // starting Q tile-row
 
     // Generate helper tiles once at the start. The row-reduce tile is only consumed by the u reduction.
@@ -159,7 +159,7 @@ void kernel_main() {
 #else
     const uint32_t end_row = start_row + num_rows_to_process;
     for (uint32_t r = start_row; r < end_row; ++r) {
-        const uint32_t dram_row_idx = (r / Ht) * Ht_stride + q_tile_offset + (r % Ht);
+        const uint32_t dram_row_idx = full_sequence_tile_row(r, Ht, Ht_full, q_tile_offset);
         // Write grad_query row
         write_grad_query_for_row(dram_row_idx);
 

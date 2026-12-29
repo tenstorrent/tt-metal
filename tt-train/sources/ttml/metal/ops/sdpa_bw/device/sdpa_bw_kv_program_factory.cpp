@@ -416,10 +416,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         kWt,                     // 0: key width in tiles (grad_K)
         vWt,                     // 1: value width in tiles (grad_V)
         Kt,                      // 2: active key/value sequence length in tiles (the rows this op writes)
-        qNH,                     // 3: number of query heads
-        heads_per_group,         // 4: heads per group
-        resolved.Kt_full,        // 5: full key/value tensor sequence length in tiles (DRAM stride)
-        resolved.k_tile_offset,  // 6: starting K/V tile-row inside the full tensor
+        resolved.Kt_full,        // 3: full key/value tensor sequence length in tiles (DRAM stride)
+        resolved.k_tile_offset,  // 4: starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(grad_key_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(grad_value_buffer).append_to(writer_compile_args);

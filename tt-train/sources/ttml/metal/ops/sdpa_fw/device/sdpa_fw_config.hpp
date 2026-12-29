@@ -25,9 +25,9 @@ struct SDPAForwardShape {
     uint32_t kv_heads;
     uint32_t St;             // active query sequence tiles
     uint32_t Kt;             // active key/value sequence tiles; equals St when the mask is causal
-    uint32_t St_stride;      // full query tensor sequence tiles (DRAM stride per head)
+    uint32_t St_full;        // full query tensor sequence tiles (DRAM stride per head)
     uint32_t q_tile_offset;  // starting Q tile-row inside the full tensor
-    uint32_t Kt_stride;      // full key/value tensor sequence tiles (DRAM stride per kv head)
+    uint32_t Kt_full;        // full key/value tensor sequence tiles (DRAM stride per kv head)
     uint32_t k_tile_offset;  // starting K/V tile-row inside the full tensor
     uint32_t qWt;            // Q/K inner-dim tiles
     uint32_t vWt;            // V inner-dim tiles

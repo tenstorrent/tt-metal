@@ -328,9 +328,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         Sq_chunk_t,           // query tile-rows per Q chunk
         heads_per_item,       // Q heads stacked in one item
         shape.Kt,             // active key/value seq len in tiles
-        shape.St_stride,      // full query tensor seq len in tiles (DRAM stride)
+        shape.St_full,        // full query tensor seq len in tiles (DRAM stride)
         shape.q_tile_offset,  // starting Q tile-row inside the full tensor
-        shape.Kt_stride,      // full key/value tensor seq len in tiles (DRAM stride)
+        shape.Kt_full,        // full key/value tensor seq len in tiles (DRAM stride)
         shape.k_tile_offset,  // starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -349,7 +349,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         shape.q_heads,        // number of heads in query
         Sq_chunk_t,           // query tile-rows per Q chunk
         heads_per_item,       // Q heads stacked in one item
-        shape.St_stride,      // full query tensor seq len in tiles (DRAM stride)
+        shape.St_full,        // full query tensor seq len in tiles (DRAM stride)
         shape.q_tile_offset,  // starting Q tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);

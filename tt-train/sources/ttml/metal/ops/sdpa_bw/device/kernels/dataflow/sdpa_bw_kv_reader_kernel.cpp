@@ -39,13 +39,13 @@ void kernel_main() {
     constexpr uint32_t qWt = get_compile_time_arg_val(0);              // Q/K width in tiles
     constexpr uint32_t kWt = get_compile_time_arg_val(1);              // key width in tiles (K read)
     constexpr uint32_t vWt = get_compile_time_arg_val(2);              // V/dO/O width in tiles
-    constexpr uint32_t Ht = get_compile_time_arg_val(3);               // sequence length in tiles
+    constexpr uint32_t Ht = get_compile_time_arg_val(3);               // active query sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(4);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(5);  // heads per group
     constexpr uint32_t Kt = get_compile_time_arg_val(6);               // active key/value sequence length in tiles
-    constexpr uint32_t Ht_stride = get_compile_time_arg_val(7);        // full query tensor sequence length in tiles
+    constexpr uint32_t Ht_full = get_compile_time_arg_val(7);          // full query tensor sequence length in tiles
     constexpr uint32_t q_tile_offset = get_compile_time_arg_val(8);    // starting Q tile-row
-    constexpr uint32_t Kt_stride = get_compile_time_arg_val(9);        // full key/value tensor sequence length in tiles
+    constexpr uint32_t Kt_full = get_compile_time_arg_val(9);          // full key/value tensor sequence length in tiles
     constexpr uint32_t k_tile_offset = get_compile_time_arg_val(10);   // starting K/V tile-row
 
     constexpr auto grad_output_args = TensorAccessorArgs<11>();
@@ -150,8 +150,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {
         const uint32_t active_row_idx = start_row + i;
         const uint32_t bg_idx = active_row_idx / Kt;
-        const uint32_t k_row_tile = active_row_idx % Kt;
-        const uint32_t dram_k_row = bg_idx * Kt_stride + k_tile_offset + k_row_tile;
+        [[maybe_unused]] const uint32_t k_row_tile = active_row_idx % Kt;
+        const uint32_t dram_k_row = full_sequence_tile_row(active_row_idx, Kt, Kt_full, k_tile_offset);
         const uint32_t k_start_idx = dram_k_row * kWt;
         const uint32_t v_start_idx = dram_k_row * vWt;
 
@@ -164,8 +164,8 @@ void kernel_main() {
         const uint32_t batch_idx = bg_idx / num_of_groups;
 
         const uint32_t first_q_head_idx = group_idx * heads_per_group;
-        const uint32_t q_offset = ((batch_idx * q_heads + first_q_head_idx) * Ht_stride + q_tile_offset) * qWt;
-        const uint32_t vo_offset = ((batch_idx * q_heads + first_q_head_idx) * Ht_stride + q_tile_offset) * vWt;
+        const uint32_t q_offset = ((batch_idx * q_heads + first_q_head_idx) * Ht_full + q_tile_offset) * qWt;
+        const uint32_t vo_offset = ((batch_idx * q_heads + first_q_head_idx) * Ht_full + q_tile_offset) * vWt;
 
 #ifdef CAUSAL_MASK
         const uint32_t q_start_tile = k_row_tile;
@@ -180,16 +180,16 @@ void kernel_main() {
 #endif
 
         uint32_t intermediates_offset =
-            ((batch_idx * q_heads + first_q_head_idx) * Ht_stride + q_tile_offset) * num_of_interm_tiles;
+            ((batch_idx * q_heads + first_q_head_idx) * Ht_full + q_tile_offset) * num_of_interm_tiles;
 
         for (uint32_t q_head_idx = 0; q_head_idx < heads_per_group; ++q_head_idx) {
             const uint32_t u_scaler_head_offset =
-                (batch_idx * q_heads + first_q_head_idx + q_head_idx) * Ht_stride + q_tile_offset;
+                (batch_idx * q_heads + first_q_head_idx + q_head_idx) * Ht_full + q_tile_offset;
 
             for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_read; ++q_idx) {
                 const uint32_t h = q_start_tile + q_idx;
 
-                const uint32_t q_start_idx = q_offset + (q_head_idx * Ht_stride + h) * qWt;
+                const uint32_t q_start_idx = q_offset + (q_head_idx * Ht_full + h) * qWt;
                 read_tiles_by_row(cb_query, query_address_generator, q_start_idx, qWt, tile_bytes, qWt);
 
 #ifdef USE_ATTN_MASK
@@ -205,14 +205,14 @@ void kernel_main() {
                     interm_tile_bytes,
                     num_of_interm_tiles);
 
-                const uint32_t vo_start_idx = vo_offset + (q_head_idx * Ht_stride + h) * vWt;
+                const uint32_t vo_start_idx = vo_offset + (q_head_idx * Ht_full + h) * vWt;
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
                 if constexpr (compute_grad_key) {
                     read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
                 }
             }
-            intermediates_offset += Ht_stride * num_of_interm_tiles;
+            intermediates_offset += Ht_full * num_of_interm_tiles;
         }
     }
 #endif

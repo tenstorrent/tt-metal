@@ -64,9 +64,9 @@ void kernel_main() {
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
     constexpr uint32_t Kt = get_compile_time_arg_val(5);               // active key/value sequence length in tiles
-    constexpr uint32_t Ht_stride = get_compile_time_arg_val(6);        // full query tensor sequence length in tiles
+    constexpr uint32_t Ht_full = get_compile_time_arg_val(6);          // full query tensor sequence length in tiles
     constexpr uint32_t q_tile_offset = get_compile_time_arg_val(7);    // starting Q tile-row
-    constexpr uint32_t Kt_stride = get_compile_time_arg_val(8);        // full key/value tensor sequence length in tiles
+    constexpr uint32_t Kt_full = get_compile_time_arg_val(8);          // full key/value tensor sequence length in tiles
     constexpr uint32_t k_tile_offset = get_compile_time_arg_val(9);    // starting K/V tile-row
 
     // TensorAccessor definitions with chained offsets
@@ -164,8 +164,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {
         const uint32_t active_row_idx = start_row + i;
         const uint32_t bh_idx = active_row_idx / Ht;
-        const uint32_t q_row_tile = active_row_idx % Ht;
-        const uint32_t dram_row_idx = bh_idx * Ht_stride + q_tile_offset + q_row_tile;
+        [[maybe_unused]] const uint32_t q_row_tile = active_row_idx % Ht;
+        const uint32_t dram_row_idx = full_sequence_tile_row(active_row_idx, Ht, Ht_full, q_tile_offset);
 
         // Read attn_output and grad_output rows (V-dim width)
         const uint32_t vo_start_idx = dram_row_idx * vWt;
@@ -199,8 +199,8 @@ void kernel_main() {
         const uint32_t kv_group_idx = q_head_idx / heads_per_group;
 
         // calculate the starting index of K and V to read (separate offsets due to different inner dims)
-        const uint32_t key_offset = ((batch_idx * num_of_groups + kv_group_idx) * Kt_stride + k_tile_offset) * qWt;
-        const uint32_t value_offset = ((batch_idx * num_of_groups + kv_group_idx) * Kt_stride + k_tile_offset) * vWt;
+        const uint32_t key_offset = ((batch_idx * num_of_groups + kv_group_idx) * Kt_full + k_tile_offset) * qWt;
+        const uint32_t value_offset = ((batch_idx * num_of_groups + kv_group_idx) * Kt_full + k_tile_offset) * vWt;
 
 #ifdef CAUSAL_MASK
         // For causal mask: only read K/V tiles up to and including the diagonal

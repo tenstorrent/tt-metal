@@ -4,6 +4,7 @@
 
 #include "metal/common/sdpa_seq_range.hpp"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -162,6 +163,47 @@ void check_range(const Inputs& in, const Outputs& out, uint32_t q0, uint32_t q1,
 }
 
 class SDPASequenceRangeDeviceTest : public test_utils::ProgramCacheSuiteTest {};
+
+TEST_F(SDPASequenceRangeDeviceTest, RejectsCompactBackwardBuffers) {
+    using namespace ttml::metal::ops::sdpa_bw::device;
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const auto in = make_inputs(41, false);
+    auto* device = &autograd::ctx().get_device();
+    constexpr SDPASequenceRange range{.q_tile_offset = 1, .q_num_tiles = 2, .k_tile_offset = 2, .k_num_tiles = 1};
+    const auto lse = core::zeros(ttnn::Shape{B, Hq, Sq, tile}, device, ttnn::DataType::FLOAT32);
+    const auto scaler = core::zeros(ttnn::Shape{1, 1, B * Hq * Sq, tile}, device, ttnn::DataType::FLOAT32);
+    const auto short_dq = core::zeros(ttnn::Shape{B, Hq, range.q_num_tiles * tile, D}, device);
+    const auto short_u =
+        core::zeros(ttnn::Shape{1, 1, B * Hq * range.q_num_tiles * tile, tile}, device, ttnn::DataType::FLOAT32);
+    const auto short_dk = core::zeros(ttnn::Shape{B, Hkv, range.k_num_tiles * tile, D}, device);
+    const auto short_dv = core::zeros(ttnn::Shape{B, Hkv, range.k_num_tiles * tile, Dv}, device);
+
+    // Call the validators directly so a missing check cannot launch an out-of-bounds write.
+    const std::optional<ttnn::Tensor> none;
+    const auto validate_q = [&](const auto& dq, const auto& u) {
+        SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
+            {.mask_type = AttentionMaskType::None, .seq_range = range},
+            {in.grad, in.grad, in.q, in.k, in.v, none, lse, dq, u, none, none});
+    };
+    const auto validate_kv = [&](const auto& dk, const auto& dv) {
+        SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
+            {.mask_type = AttentionMaskType::None, .seq_range = range},
+            {in.grad, in.q, in.k, in.v, none, lse, scaler, dk, dv});
+    };
+    EXPECT_THAT(
+        [&] { validate_q(short_dq, none); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("preallocated_grad_query shape")));
+    EXPECT_THAT(
+        [&] { validate_q(none, short_u); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("preallocated_u_scaler shape")));
+    EXPECT_THAT(
+        [&] { validate_kv(short_dk, none); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("preallocated_grad_key shape")));
+    EXPECT_THAT(
+        [&] { validate_kv(none, short_dv); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("preallocated_grad_value shape")));
+}
 
 TEST_F(SDPASequenceRangeDeviceTest, InteriorRangesMatchSlicesOnMissAndHit) {
     const auto first = make_inputs(11, false);
