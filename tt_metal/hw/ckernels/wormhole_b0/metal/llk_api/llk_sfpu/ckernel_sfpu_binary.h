@@ -216,6 +216,10 @@ inline void calculate_sfpu_binary(
                 in1, 0 /*log_base_scale_factor*/);
             sfpi::vFloat in0_r = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
             result = result * in0_r;
+            if constexpr (!is_fp32_dest_acc_en) {
+                // Round the product once to bf16 (RNE), like calculate_log; a raw store truncates.
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            }
             sfpi::vFloat in1_r = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
             // calculate_log_body already returns NaN for negative and NaN in1. It maps -0.0 and negative
             // denormals to -inf (its normalisation makes them +0); this keeps those lanes at NaN.
