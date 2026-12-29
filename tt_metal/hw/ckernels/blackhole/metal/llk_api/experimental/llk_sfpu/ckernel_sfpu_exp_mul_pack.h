@@ -39,8 +39,9 @@ constexpr float kExp21fC2 = 4.791750143340323e-15F;
 
 }  // namespace exp_mul_pack_detail
 
-template <uint32_t ScaleBits>
+template <uint32_t ScaleBits, bool Fp32DestAccEn>
 ALWI void llk_pack_exp_mul_21f_init() {
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(Fp32DestAccEn);
     static_assert((ScaleBits & 0x7F800000U) != 0x7F800000U, "ScaleBits must be a finite IEEE-754 float32");
     constexpr float kScale = __builtin_bit_cast(float, ScaleBits);
     constexpr float kScaledInvLn2 = kScale * exp_mul_pack_detail::kInvLn2;
@@ -61,19 +62,20 @@ ALWI void llk_pack_exp_mul_21f_init() {
     });
 }
 
+template <bool Fp32DestAccEn>
 ALWI void llk_pack_exp_mul_21f_tiles(uint32_t dst_exp_start, uint32_t dst_mul_start, uint32_t num_tiles) {
     if (num_tiles == 0U) {
         return;
     }
 
-    constexpr uint32_t kMaxDestTiles = get_dest_max_tiles<DST_SYNC_MODE, true, DstTileShape::Tile32x32>();
-    LLK_ASSERT(llk_assert_fp32_dest_acc_en, "exp_mul_21f_pack requires runtime FP32 DEST accumulation");
+    constexpr uint32_t kMaxDestTiles = get_dest_max_tiles<DST_SYNC_MODE, Fp32DestAccEn, DstTileShape::Tile32x32>();
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(Fp32DestAccEn);
     LLK_ASSERT(
         dst_exp_start < kMaxDestTiles && num_tiles <= kMaxDestTiles - dst_exp_start,
-        "dst_exp tile range exceeds active FP32 DEST");
+        "dst_exp tile range exceeds active DEST");
     LLK_ASSERT(
         dst_mul_start < kMaxDestTiles && num_tiles <= kMaxDestTiles - dst_mul_start,
-        "dst_mul tile range exceeds active FP32 DEST");
+        "dst_mul tile range exceeds active DEST");
     LLK_ASSERT(
         (dst_exp_start + num_tiles <= dst_mul_start) || (dst_mul_start + num_tiles <= dst_exp_start),
         "dst_exp and dst_mul tile ranges must not overlap");
@@ -100,18 +102,24 @@ ALWI void llk_pack_exp_mul_21f_tiles(uint32_t dst_exp_start, uint32_t dst_mul_st
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, sfpu::Converter::lo16(exp_mul_pack_detail::kExp21fC0));
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, sfpu::Converter::hi16(exp_mul_pack_detail::kExp21fC0));
 
-    // Record the 16-instruction zero-NOP body while executing vector 0, then
-    // replay it for the remaining vectors. Every 2-cycle SFPMAD/SFPMUL latency
-    // is covered by an independent 1-cycle op.
-    auto replay_body = [exp_dest_offset, mul_dest_offset] {
+    constexpr auto kDestFormat = Fp32DestAccEn ? InstrModLoadStore::DEFAULT : InstrModLoadStore::FP16B;
+    // Pack startup sets ADDR_MOD_7 to hold DEST and ADDR_MOD_6 to advance one vector.
+    auto store = [exp_dest_offset, mul_dest_offset] {
+        TT_SFPSTORE(p_sfpu::LREG0, kDestFormat, ADDR_MOD_7, exp_dest_offset);
+        TT_SFPSTORE(p_sfpu::LREG4, kDestFormat, ADDR_MOD_6, mul_dest_offset);
+    };
+
+    // The last two replay slots hold the FP32 stores or the BF16 rounds.
+    // For BF16, issue both stores inline after each execution, including vector 0.
+    auto replay_body = [=] {
         constexpr unsigned kSfpCastSm32ToFp32Rne = 0U;
         constexpr unsigned kSfpGtSetVd = 8U;
         constexpr unsigned kSfpAndUseVb = 1U;
         constexpr unsigned kSfpSetExpArgExponent = 2U;
 
-        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, exp_dest_offset);
+        TT_SFPLOAD(p_sfpu::LREG0, kDestFormat, ADDR_MOD_7, exp_dest_offset);
         TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG5, p_sfpu::LREG3, 0 /*instr_mod1*/);
-        TT_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, mul_dest_offset);
+        TT_SFPLOAD(p_sfpu::LREG4, kDestFormat, ADDR_MOD_7, mul_dest_offset);
         TTI_SFPEXEXP(0 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG1, 0 /*instr_mod1*/);
         TTI_SFPEXMAN(0 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG0, 0 /*instr_mod1*/);
         TTI_SFPSHFT(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, 0 /*instr_mod1*/);
@@ -123,10 +131,21 @@ ALWI void llk_pack_exp_mul_21f_tiles(uint32_t dst_exp_start, uint32_t dst_mul_st
         TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG0, kSfpAndUseVb);
         TTI_SFPSETEXP(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, kSfpSetExpArgExponent);
         TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG4, 0 /*instr_mod1*/);
-        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, exp_dest_offset);
-        TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_6, mul_dest_offset);
+        if constexpr (Fp32DestAccEn) {
+            store();
+        } else {
+            // SFPSTORE truncates to BF16. Round P only after SFPMUL consumes it,
+            // covering the multiply latency before rounding the product.
+            constexpr auto kNearest = sfpi::SFPSTOCHRND_RND_NEAREST;
+            constexpr auto kToBf16 = sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B;
+            TTI_SFP_STOCH_RND(kNearest, 0 /*imm8_math*/, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, kToBf16);
+            TTI_SFP_STOCH_RND(kNearest, 0 /*imm8_math*/, p_sfpu::LCONST_0, p_sfpu::LREG4, p_sfpu::LREG4, kToBf16);
+        }
     };
     load_replay_buf<Exec>(exp_mul_pack_detail::kReplayStart, exp_mul_pack_detail::kReplayLen, replay_body);
+    if constexpr (!Fp32DestAccEn) {
+        store();
+    }
 
     const uint32_t remaining_vectors = num_tiles * exp_mul_pack_detail::kVectorsPerTile - 1U;
 #pragma GCC unroll 8
@@ -136,6 +155,9 @@ ALWI void llk_pack_exp_mul_21f_tiles(uint32_t dst_exp_start, uint32_t dst_mul_st
             exp_mul_pack_detail::kReplayLen,
             0 /*execute_while_loading*/,
             0 /*load_mode*/);
+        if constexpr (!Fp32DestAccEn) {
+            store();
+        }
     }
 
     // Hold subsequent PACR (pack_tile), ZEROACC, and SEMGET (tile_regs_release)

@@ -158,6 +158,7 @@ struct ExpMulRunConfig {
     float scale = 1.0f;
     bool use_single_tile_api = false;
     bool dst_full_sync = false;
+    bool fp32_dest_acc_en = true;
     uint32_t guard_dst = kNoGuardSlot;
     tt::DataFormat out_df = tt::DataFormat::Float32;
 };
@@ -176,7 +177,8 @@ ExpMulOutputs run_exp_mul_pack(
     const bool has_guard = cfg.guard_dst < kNoGuardSlot;
     const uint32_t out_per_batch = cfg.batch_pairs + (has_guard ? 1U : 0U);
     const uint32_t out_tiles = cfg.num_batches * out_per_batch;
-    const uint32_t in_tile_bytes = kTileHW * sizeof(float);
+    const auto in_df = cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const uint32_t in_tile_bytes = kTileHW * elem_bytes(in_df);
     const uint32_t out_tile_bytes = kTileHW * elem_bytes(cfg.out_df);
 
     auto& cq = mesh_device->mesh_command_queue(0);
@@ -194,21 +196,23 @@ ExpMulOutputs run_exp_mul_pack(
 
     const uint32_t in_cb_tiles = std::max(2U * cfg.batch_pairs, 2U);
     const uint32_t out_cb_tiles = std::max(2U * out_per_batch, 2U);
-    create_cb(program, core, CBIndex::c_0, in_cb_tiles, in_tile_bytes, tt::DataFormat::Float32);
-    create_cb(program, core, CBIndex::c_1, in_cb_tiles, in_tile_bytes, tt::DataFormat::Float32);
+    create_cb(program, core, CBIndex::c_0, in_cb_tiles, in_tile_bytes, in_df);
+    create_cb(program, core, CBIndex::c_1, in_cb_tiles, in_tile_bytes, in_df);
     create_cb(program, core, CBIndex::c_16, out_cb_tiles, out_tile_bytes, cfg.out_df);
     create_cb(program, core, CBIndex::c_17, out_cb_tiles, out_tile_bytes, cfg.out_df);
 
     const auto [reader, writer] = create_binary_io_kernels(program, core);
     std::vector<UnpackToDestMode> utd(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    utd[CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
-    utd[CBIndex::c_1] = UnpackToDestMode::UnpackToDestFp32;
+    if (cfg.fp32_dest_acc_en) {
+        utd[CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
+        utd[CBIndex::c_1] = UnpackToDestMode::UnpackToDestFp32;
+    }
     CreateKernel(
         program,
         "tests/tt_metal/tt_metal/test_kernels/compute/exp_mul_pack.cpp",
         core,
         ComputeConfig{
-            .fp32_dest_acc_en = true,
+            .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
             .dst_full_sync_en = cfg.dst_full_sync,
             .unpack_to_dest_mode = utd,
             .math_approx_mode = false,
@@ -221,8 +225,8 @@ ExpMulOutputs run_exp_mul_pack(
                 cfg.use_single_tile_api ? 1U : 0U,
                 cfg.guard_dst}});
 
-    auto x_words = encode_tiles_raw(x_vals, tt::DataFormat::Float32);
-    auto y_words = encode_tiles_raw(y_vals, tt::DataFormat::Float32);
+    auto x_words = encode_tiles_raw(x_vals, in_df);
+    auto y_words = encode_tiles_raw(y_vals, in_df);
     distributed::WriteShard(cq, x_buf, x_words, zero_coord);
     distributed::WriteShard(cq, y_buf, y_words, zero_coord);
     set_binary_io_runtime_args(
@@ -337,10 +341,8 @@ void verify_exp_mul_pair(
         bool ok = false;
 
         if (sx < kUnderflowThreshold) {
-            // FP32 DEST holds a non-negative subnormal (< min_normal); BF16 RNE packing
-            // may round subnormals near 0x007F8xxx up to min_normal. SFPMUL is DAZ -> m == 0.
-            const bool p_underflow = out_df == tt::DataFormat::Float32 ? (p < min_normal) : (p <= min_normal);
-            ok = std::isfinite(p) && !std::signbit(p) && p_underflow && m == 0.0f;
+            // SFPSTORE and SFPMUL flush the masked P to zero before either output is packed.
+            ok = p == 0.0f && !std::signbit(p) && m == 0.0f;
         } else if (sx < kNormalRangeMin) {
             // Narrow transition band [-87.34, -87.0) around xlog2 in [0, 1.5).
             const double max_p = 4.0 * static_cast<double>(min_normal);
@@ -349,8 +351,8 @@ void verify_exp_mul_pair(
         } else if (sx <= kNormalRangeMax) {
             const double ref_p = std::exp(sx);
             const double ref_m = ref_p * static_cast<double>(y[i]);
-            const bool p_ok = std::isfinite(p) && !std::signbit(p) &&
-                              std::fabs(static_cast<double>(p) - ref_p) <= rel_tol * ref_p;
+            const bool p_ok =
+                std::isfinite(p) && !std::signbit(p) && std::fabs(static_cast<double>(p) - ref_p) <= rel_tol * ref_p;
             bool m_ok = false;
             bool fused_ok = true;
             if (y[i] == 0.0f) {
@@ -591,6 +593,38 @@ TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackAccuracyAndScales) {
     for (size_t c = 0; c < kCases.size(); ++c) {
         SCOPED_TRACE(::testing::Message() << "case=" << c << " scale=" << kCases[c].scale);
         run_and_verify_config(this->devices_.at(0), kCases[c], /*seed=*/20261201U + static_cast<uint32_t>(c));
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackBf16DestRounding) {
+    using namespace unit_tests::compute::exp_mul_pack;
+    // The same eight tiles fill FP32 SyncFull and BF16 SyncHalf. Use exactly
+    // representable inputs so only the two final DEST stores differ.
+    ExpMulRunConfig cfg{
+        .num_batches = 2U, .batch_pairs = 4U, .dst_exp_start = 4U, .dst_mul_start = 0U, .dst_full_sync = true};
+    std::vector<float> x(cfg.num_batches * cfg.batch_pairs * kTileHW);
+    std::vector<float> y(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = static_cast<float>(static_cast<int>(i % 257) - 128) / 32.0f;
+        y[i] = (i % 2 == 0) ? 1.5f : -1.75f;
+    }
+    const auto fp32 = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
+    cfg.dst_full_sync = false;
+    cfg.fp32_dest_acc_en = false;
+    cfg.out_df = tt::DataFormat::Float16_b;
+    const auto bf16 = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
+    ASSERT_EQ(fp32.exp_out.size(), x.size());
+    ASSERT_EQ(fp32.mul_out.size(), x.size());
+    ASSERT_EQ(bf16.exp_out.size(), x.size());
+    ASSERT_EQ(bf16.mul_out.size(), x.size());
+
+    // Blackhole SFPSTOCHRND rounds ties away from zero, unlike host bfloat16.
+    auto round_bf16 = [](float v) {
+        return std::bit_cast<float>((std::bit_cast<uint32_t>(v) + 0x8000U) & 0xFFFF0000U);
+    };
+    for (size_t i = 0; i < x.size(); ++i) {
+        ASSERT_EQ(bf16.exp_out[i], round_bf16(fp32.exp_out[i])) << "exp at " << i;
+        ASSERT_EQ(bf16.mul_out[i], round_bf16(fp32.mul_out[i])) << "mul at " << i;
     }
 }
 
