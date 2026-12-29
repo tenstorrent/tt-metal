@@ -655,6 +655,49 @@ def test_where_TSS_int_types(scalars, input_shapes, device):
     assert torch.equal(tt_result, torch_result.to(torch.int32))
 
 
+@pytest.mark.parametrize(
+    "mask_dtype, scalar_true, scalar_false, expected_message",
+    [
+        (ttnn.uint32, -1, 1, "cannot represent the scalar -1 for given dtype UINT32"),
+        (ttnn.uint32, 1, -1, "cannot represent the scalar -1 for given dtype UINT32"),
+        (ttnn.int32, 3000000000, 0, "cannot represent the scalar 3000000000 for given dtype INT32"),
+        (ttnn.int32, 0, 3000000000, "cannot represent the scalar 3000000000 for given dtype INT32"),
+    ],
+)
+def test_where_TSS_rejects_int_scalar_out_of_mask_range(
+    device, expect_error, mask_dtype, scalar_true, scalar_false, expected_message
+):
+    condition = torch.tensor([[0, 1] * 16] * 32, dtype=torch.int32)
+    ttnn_condition = ttnn.from_torch(condition, dtype=mask_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    with expect_error(RuntimeError, expected_message):
+        ttnn.where(ttnn_condition, scalar_true, scalar_false)
+
+
+# An int and a float scalar are both selected in float, whichever comes first.
+@pytest.mark.parametrize("mask_dtype, scalar_true, scalar_false", [(ttnn.int32, 5, 7.5), (ttnn.int32, 2.5, 7)])
+def test_where_TSS_scalars_selected_in_float(device, mask_dtype, scalar_true, scalar_false):
+    condition = torch.tensor([[0, 1] * 16] * 32, dtype=torch.int32)
+    ttnn_condition = ttnn.from_torch(condition, dtype=mask_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    tt_result = ttnn.to_torch(ttnn.where(ttnn_condition, scalar_true, scalar_false))
+
+    golden = torch.where(condition.bool(), float(scalar_true), float(scalar_false)).to(torch.float32)
+    assert tt_result.dtype == torch.float32, f"expected a float32 result, got {tt_result.dtype}"
+    assert torch.equal(tt_result, golden)
+
+
+def test_where_TSS_int_scalars_float32_output_tensor(device):
+    condition = torch.tensor([[0, 1] * 16] * 32, dtype=torch.int32)
+    ttnn_condition = ttnn.from_torch(condition, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.from_torch(torch.zeros(32, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ttnn.where(ttnn_condition, 5, 7, output_tensor=output)
+
+    golden = torch.where(condition.bool(), 5.0, 7.0).to(torch.float32)
+    assert torch.equal(ttnn.to_torch(output), golden)
+
+
 @pytest.mark.parametrize("scalar", [16777217, -16777217, 123456789, 2147483647, -2147483648])
 @pytest.mark.parametrize("variant", ["TTS", "TST"])
 def test_where_int32_scalar_branch_not_rounded_to_float32(device, variant, scalar):
