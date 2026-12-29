@@ -86,7 +86,8 @@ that calls `xrun` when `xrun mode` says `login`, so the usual commands also work
   `eval_test_runner.sh` lock each chip, so overlapping chip sets wait for each other, and hold the whole-box lock
   shared, so a run without `TT_VISIBLE_DEVICES` (and its reset) waits for every split run (`scripts/tt-device-lock.sh`).
   A reset on a linked box takes every board down, so it waits for the other jobs' tests; with
-  `TT_DEVICE_RESET_SCOPE=chips` it resets only the job's own chips (for jobs that keep to separate rings).
+  `TT_DEVICE_RESET_SCOPE=chips` and `TT_DEVICE_LINKED_CHIPS=<chips cabled to the job's>` it resets only the job's own
+  chips, and waits only for tests on the linked ones.
 - If `on-node` says there is no running reservation, stop and tell the user; do not reserve nodes yourself.
 
 ## Limits
