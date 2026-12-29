@@ -252,19 +252,19 @@ case "${MODEL}" in
     # GLM-5.4 (GLM-5.3 with layers 27-54 run twice) on its production placement: four 8x4 stages, one per galaxy, over
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
-    # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
+    # with MTP on G3 (glm54_mtp_kv_share.json).
     # Use the released BF16 checkpoint and learned loop gates on both scales. The adapter verifies the
     # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
     if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
       GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
     fi
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
-    MANIFEST="${MANIFEST_DIR}/glm54.json"
+    MANIFEST="${MANIFEST_DIR}/glm54_mtp_kv_share.json"
     PERF_ONLY=1
     READY_RANKS=4
     MTP_ENV=""
     for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
-      MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
+      MTP_ENV+=" export ${k}=$(manifest_env "${k}");"
     done
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
@@ -352,7 +352,7 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
-    elif [ "${VARIANT}" = _dflash ]; then
+    elif [[ "${VARIANT}" =~ ^_dflash(_packed4?)?$ ]]; then
       # Only the ring/ring layout has a measured DFlash2 baseline. Keep sc4 available for calibration.
       case "${CONFIG}" in
         sc4_rr) ;;
@@ -364,11 +364,16 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       DFLASH=1
-      MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_1${VARIANT}.json"
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
-      # Keep the captured prompt's final window in a spare slot through the 1M timing run.
-      PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;"
+      # Keep each probe window in a spare slot through the 1M run. With ten warmup chunks,
+      # 3 + 1 + 1 + 4 probe chunks put all four users in one forward and leave one empty tail.
+      case "${VARIANT}" in
+        _dflash_packed4) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,1024,1536,8192;" ;;
+        _dflash_packed) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,8192;" ;;
+        *) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;" ;;
+      esac
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not

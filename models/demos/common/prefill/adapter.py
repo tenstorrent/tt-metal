@@ -181,6 +181,8 @@ class PrefillModelAdapter(ABC):
     # Whether prefill_forward runs MTP over a packed forward (one lookahead block and one provided-levels count per
     # chunk). Otherwise the runner refuses PREFILL_MTP_LEVELS > 0 at F > 1.
     supports_packed_forward_mtp: bool = False
+    # A traced packed forward carries the DFlash FC partial as a separate segment and writes each chunk by slot.
+    supports_packed_forward_dflash: bool = False
     # Whether a pipeline split can hand indexer indices from one rank to the next (cross-layer indexer reuse).
     passes_indexer_indices: bool = False
     # Fail PCC verification unless the producer drained exactly one completion per layer per chunk.

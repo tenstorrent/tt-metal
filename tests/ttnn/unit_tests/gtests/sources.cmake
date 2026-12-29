@@ -77,6 +77,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_runtime_length.cpp
     test_hash_without_rows.cpp
     test_unary_program_hash.cpp
+    test_unary_quasar_sfpu_op_types.cpp
     test_unary_dram_read_plan.cpp
     test_stale_program_hash.cpp
 )
@@ -105,6 +106,7 @@ set(UNIT_TESTS_TTNN_CCL_SOURCES
 )
 
 set(UNIT_TESTS_TTNN_CCL_OPS_SOURCES
+    ccl/test_dit_fused_rmsnorm_programs.cpp
     ccl/test_minimal_matmul_strided_reduce_scatter_programs.cpp
     ccl/test_persistent_fabric_ccl_ops.cpp
     ccl/test_send_recv_ops.cpp

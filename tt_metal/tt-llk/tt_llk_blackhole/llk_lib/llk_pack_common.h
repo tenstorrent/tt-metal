@@ -148,7 +148,7 @@ inline void _llk_pack_dest_section_done_()
  * Programs the low/high dest-offset GPRs for row-major order and selects the packer destination
  * registers for the chosen sync mode.
  *
- * @note Wormhole's face_r_dim/narrow_tile arguments split face rows across four packers. Blackhole
+ * @note Wormhole's tensor_shape argument splits face rows across four packers. Blackhole
  *       has one packer and addresses faces through its MOP's PACK_INTF_SEL and ADC counters instead;
  *       these two fixed offsets therefore have no tile-geometry dependence.
  *

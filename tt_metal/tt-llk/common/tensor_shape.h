@@ -259,16 +259,52 @@ constexpr bool matmul_supports_tensor_shapes(const TensorShape& in0_tensor_shape
     return k_dims_match && in1_full_faces && !in1_is_16x16 && in0_faces_ok;
 }
 
+// Out of line because C++17 allows no asm (the assert) in a constexpr body.
+inline void assert_invalid_legacy_num_faces_()
+{
+    LLK_ASSERT(false, "num_faces must be one of the valid values: 1, 2, or 4");
+}
+
 /**
  * @brief Construct a TensorShape from the legacy (face_r_dim, num_faces) pair.
  *
  * Same argument order, mapping, and limitations as @ref tensor_shape_from_num_faces: num_faces == 2
  * becomes 1x2 (16x32-class), not 2x1 (32x16). Prefer @ref make_tensor_shape for narrow tiles.
+ * @note constexpr so a shape built from constants folds away instead of being reloaded per tile.
  */
-inline TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_dim, const std::uint8_t num_faces)
+constexpr TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_dim, const std::uint8_t num_faces)
 {
-    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be one of the valid values: 1, 2, or 4");
+    if (!(num_faces == 1 || num_faces == 2 || num_faces == 4))
+    {
+        assert_invalid_legacy_num_faces_();
+    }
     return tensor_shape_from_num_faces(face_r_dim, num_faces);
+}
+
+/**
+ * @brief @ref make_tensor_shape_from_legacy with a narrow_tile flag: a narrow tile is one face wide (32x16 or 16x16).
+ */
+constexpr TensorShape make_tensor_shape_from_legacy_narrow(const std::uint8_t face_r_dim, const std::uint8_t num_faces, const bool narrow_tile)
+{
+    return narrow_tile ? make_tensor_shape(face_r_dim, MAX_FACE_C_DIM, num_faces, 1 /*num_faces_c_dim*/) : make_tensor_shape_from_legacy(face_r_dim, num_faces);
+}
+
+/**
+ * @brief Build a TensorShape from the legacy (face_r_dim, tile_c_dim, num_faces) pack geometry; one face stays 1x1.
+ * @note Asserts num_faces is 1/2/4 and fits the tile width, tile_c_dim is 16 or 32, and face_r_dim is 1/2/4/8/16.
+ */
+inline TensorShape tensor_shape_from_legacy_pack_geometry(const std::uint32_t face_r_dim, const std::uint32_t tile_c_dim, const std::uint32_t num_faces)
+{
+    // Checked first: either one would make num_faces_c_dim zero below.
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(tile_c_dim == MAX_FACE_C_DIM || tile_c_dim == MAX_TILE_C_DIM, "tile_c_dim must be 16 or 32");
+    const std::uint32_t tile_face_cols  = tile_c_dim / MAX_FACE_C_DIM;
+    const std::uint32_t num_faces_c_dim = tile_face_cols < num_faces ? tile_face_cols : num_faces;
+    // A 16-wide tile has one face column, so 4 faces would stack into a 4x1 grid no tile has.
+    LLK_ASSERT(num_faces / num_faces_c_dim <= MAX_NUM_FACES_R_DIM, "num_faces does not fit the tile width: at most 2 face rows");
+    // Range-checked before make_tensor_shape narrows it to uint8_t.
+    LLK_ASSERT(face_r_dim <= MAX_FACE_R_DIM && is_valid_face_r_dim(static_cast<std::uint8_t>(face_r_dim)), "face_r_dim must be 1, 2, 4, 8, or 16");
+    return make_tensor_shape(face_r_dim, MAX_FACE_C_DIM, num_faces / num_faces_c_dim, num_faces_c_dim);
 }
 
 /**

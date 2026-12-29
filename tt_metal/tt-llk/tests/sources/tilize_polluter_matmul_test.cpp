@@ -64,7 +64,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t pol_ct_dim   = POLLUTER_CT_DIM;
     int run                              = 0;
     const std::uint32_t pol_block_ct_dim = _llk_unpack_tilize_block_ct_dim_wrapper_(pol_ct_dim);
-    const std::uint32_t pol_tilize_nf    = pol_num_faces;
+    // Regular polluter is 32x32 (4 faces), tiny is face_r_dim x 32 (2 faces).
+    const ckernel::TensorShape pol_tensor_shape = ckernel::make_tensor_shape_from_legacy(pol_face_r_dim, pol_num_faces);
 
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats_array[run].unpack_A_src,
@@ -73,17 +74,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].unpack_B_dst,
         ckernel::make_tensor_shape_from_legacy(pol_face_r_dim, pol_num_faces),
         ckernel::make_tensor_shape_from_legacy(pol_face_r_dim, pol_num_faces));
-    _llk_unpack_tilize_init_wrapper_(
-        formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, pol_ct_dim, pol_face_r_dim, false /* narrow_tile */, pol_tilize_nf);
+    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, pol_ct_dim, pol_tensor_shape);
     _llk_unpack_tilize_wrapper_(
         L1_ADDRESS(params.buffer_A[0]),
         0 /* tile_index */,
         formats_array[run].unpack_A_src,
         formats_array[run].unpack_A_dst,
         pol_block_ct_dim,
-        pol_face_r_dim,
-        pol_tilize_nf,
-        false /* narrow_tile */);
+        pol_tensor_shape);
 
     // Wait until the run-0 packer has drained before touching unpacker state.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);
@@ -108,7 +106,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // idiomatic full reconfigure for a geometry change is `_llk_unpack_hw_configure_`
         // (configure_unpack_AB), which reprograms both descriptors to the regular baseline.
         // (For a geometry-matched polluter, face_r_dim==16, uninit alone already suffices.)
-        _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, pol_num_faces, pol_face_r_dim);
+        _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, pol_tensor_shape);
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats_array[run].unpack_A_src,
             formats_array[run].unpack_B_src,
@@ -194,11 +192,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].pack_src,
         formats_array[run].pack_dst,
         pol_face_r_dim * params.TEST_FACE_C_DIM * pol_num_faces /* tile_size */,
-        pol_face_r_dim,
-        TILE_C_DIM,
-        pol_num_faces);
+        ckernel::make_tensor_shape_from_legacy(pol_face_r_dim, pol_num_faces));
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[run].pack_dst, pol_face_r_dim, TILE_C_DIM, pol_num_faces);
+        formats_array[run].pack_dst, ckernel::make_tensor_shape_from_legacy(pol_face_r_dim, pol_num_faces));
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
 
     _llk_packer_wait_for_math_done_();
@@ -214,12 +210,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // reconfig would pack the regular result with a tiny face layout. Re-run the full pack
     // hw_configure + init for the regular geometry (Default mode). NOTE: deliberately NO
     // `_llk_pack_dest_init_` here -- the SyncHalf dest-bank counter is initialised once in run-0.
-    run                                   = 1;
-    constexpr std::uint32_t mm_num_faces  = 4;
-    const std::uint32_t mm_pack_tile_size = FACE_R_DIM * TILE_C_DIM * mm_num_faces;
+    run                                            = 1;
+    constexpr std::uint32_t mm_num_faces           = 4;
+    const std::uint32_t mm_pack_tile_size          = FACE_R_DIM * TILE_C_DIM * mm_num_faces;
+    constexpr ckernel::TensorShape mm_tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, mm_num_faces);
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, mm_pack_tile_size, FACE_R_DIM, TILE_C_DIM, mm_num_faces);
-    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, FACE_R_DIM, TILE_C_DIM, mm_num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, mm_pack_tile_size, mm_tensor_shape);
+    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, mm_tensor_shape);
 
     _llk_packer_wait_for_math_done_();
     _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(res_dst_idx, L1_ADDRESS(params.buffer_Res[0]));
