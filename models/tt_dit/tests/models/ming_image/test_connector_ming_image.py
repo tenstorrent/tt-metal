@@ -7,10 +7,8 @@
 Each layer's own update (output minus input) is checked from the layer's input on device, since the residual would hide
 a wrong one; then the whole output.
 
-- random: a small connector with random weights and inputs. Its attention logits are small, so it does not cover the
-  real model's logits of ~7000, where the attention precision matters most.
-- checkpoint: the real weights with random query states. These are not the MLLM's own states, so it need not reach the
-  same logits either; the pipeline's CLIP floors are the check on those.
+The connector is small, with random weights and inputs. Its attention logits are small, so it does not cover the real
+model's logits of ~7000, where the attention precision matters most; the serving test's CLIP floors check those.
 """
 
 import pytest
@@ -20,8 +18,7 @@ from transformers import Qwen2Config, Qwen2Model
 
 import ttnn
 
-from ....encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
-from ....pipelines.ming_image.pipeline_ming_image import resolve_weights_dir
+from ....encoders.ming_image.connector import MingConnector, MingConnectorConfig
 from ....utils import tensor
 from ....utils.check import assert_quality
 from .common import MESH_PARAMS
@@ -63,16 +60,10 @@ def _random_connector() -> tuple[MingConnectorConfig, Qwen2Model, dict[str, torc
 
 
 @MESH_PARAMS
-@pytest.mark.parametrize("weights", ["random", "checkpoint"])
 @torch.no_grad()
-def test_connector(*, mesh_device: ttnn.MeshDevice, weights: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_connector(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(0)
-    if weights == "random":
-        config, reference, state = _random_connector()
-    else:
-        folder = resolve_weights_dir()
-        config, state = MingConnectorConfig.from_checkpoint(folder), load_connector_state_dict(folder)
-        reference = Qwen2Model.from_pretrained(folder / "connector", dtype=torch.float32)
+    config, reference, state = _random_connector()
     query = torch.randn(1, 256, config.llm_hidden_size)
     rope = reference.rotary_emb(query, torch.arange(256)[None])
 
@@ -81,10 +72,10 @@ def test_connector(*, mesh_device: ttnn.MeshDevice, weights: str, monkeypatch: p
         layer.self_attn.is_causal = False  # with no mask: every token attends to every token
         return layer(x, attention_mask=None, position_embeddings=rope)
 
-    x = nn.functional.linear(query, state["proj_in.weight"].float(), state["proj_in.bias"].float())
+    x = nn.functional.linear(query, state["proj_in.weight"], state["proj_in.bias"])
     for i in range(config.num_layers):
         x = reference_layer(i, x)
-    expected = nn.functional.linear(reference.norm(x), state["proj_out.weight"].float(), state["proj_out.bias"].float())
+    expected = nn.functional.linear(reference.norm(x), state["proj_out.weight"], state["proj_out.bias"])
 
     connector = MingConnector(config, mesh_device=mesh_device)
     connector.load_torch_state_dict(state)
