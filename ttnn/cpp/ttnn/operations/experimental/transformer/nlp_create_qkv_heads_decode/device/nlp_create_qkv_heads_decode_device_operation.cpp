@@ -65,6 +65,21 @@ void NLPCreateQKVHeadsDecodeDeviceOperation::validate_on_program_cache_miss(
             input_tensor.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR,
             "Shard orientation must be ROW_MAJOR");
 
+        // The reader walks the shards assuming each holds an equal part of the fused width. A single shard core is
+        // read front to back, so any shard width works there.
+        {
+            const auto& in_shard_spec = input_tensor.shard_spec().value();
+            const uint32_t fused_width = input_tensor.padded_shape()[-1];
+            const uint32_t num_shard_cores = in_shard_spec.grid.num_cores();
+            TT_FATAL(
+                num_shard_cores == 1 || in_shard_spec.shape[1] * num_shard_cores == fused_width,
+                "Width sharded input must be covered exactly by its shards (no partial or empty shards): fused width "
+                "is {}, shard width is {}, number of shard cores is {}",
+                fused_width,
+                in_shard_spec.shape[1],
+                num_shard_cores);
+        }
+
         if (!operation_attributes.overlap_qk_coregrid) {
             // Validate if each shard is a multiple of head_dim and doesn't contain partial heads
             TT_FATAL(
@@ -76,6 +91,14 @@ void NLPCreateQKVHeadsDecodeDeviceOperation::validate_on_program_cache_miss(
             "Both batch_offset and slice_size must be provided or neither");
         if (batch_offset.has_value() && operation_attributes.slice_size.has_value()) {
             TT_FATAL(batch_offset.value().logical_shape()[0] == 1, "batch_offset must be unary tensor");
+            // The reader takes the first 32-bit word of the first page as an unsigned row offset, so a
+            // floating point offset would be bit-reinterpreted into a garbage row index.
+            const auto offset_dtype = batch_offset.value().dtype();
+            TT_FATAL(
+                offset_dtype == tt::tt_metal::DataType::INT32 || offset_dtype == tt::tt_metal::DataType::UINT32 ||
+                    offset_dtype == tt::tt_metal::DataType::UINT16 || offset_dtype == tt::tt_metal::DataType::UINT8,
+                "batch_offset must be an integer tensor, got {}",
+                offset_dtype);
             num_users = operation_attributes.slice_size.value();
         }
 
