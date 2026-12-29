@@ -53,12 +53,12 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     tp_axis_is_wrapped,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, _block_sites
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.timing import free
+from tt_py_test_utils_common.measure.trace import measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 pytestmark = [run_for_blackhole(), pytest.mark.perf, pytest.mark.timeout(1800)]

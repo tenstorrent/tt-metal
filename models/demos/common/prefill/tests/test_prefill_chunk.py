@@ -25,7 +25,9 @@ from models.demos.common.prefill.prefill_chunk import (
     pack_forward_metadata,
     packed_forward_capabilities,
     packed_forward_refusals,
+    packed_warmup_plan,
     pad_chunks,
+    partial_chunk_counts,
     sentinel_metadata,
     validate_chunks,
     validate_media_refs,
@@ -401,3 +403,36 @@ def test_glm_adapter_packs_on_a_pipeline():
     assert GLM53Adapter.passes_indexer_indices
     caps = packed_forward_capabilities(GLM53Adapter)
     assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+
+
+@pytest.mark.parametrize(
+    "capacity, users, per_slot, top", [(1, 1, 1, 1), (8, 1, 1, 1), (8, 2, 2, 4), (3, 2, 2, 3), (4, 1, 8, 4)]
+)
+def test_reachable_warmup_counts(capacity, users, per_slot, top):
+    cfg = SimpleNamespace(forward_chunks=capacity, num_users=users, chunk_size=C, max_seq_len=per_slot * C)
+    assert list(partial_chunk_counts(cfg)) == list(range(1, min(top + 1, capacity)))
+    for specialize in (True, False):
+        plan = packed_warmup_plan(cfg, specialize=specialize)
+        assert len(plan) == len(set(map(tuple, plan)))
+        for chunks in plan:
+            validate_chunks(chunks, **vars(cfg))
+        counts = {sum(not c.is_empty for c in chunks) for chunks in plan}
+        assert counts == (set(range(1, top + 1)) if specialize else {1, top})
+        assert any(chunks[0].actual_end - chunks[0].actual_start == C // 2 for chunks in plan)
+        if per_slot >= 2:
+            assert any(chunks[0].actual_start == C for chunks in plan)
+
+
+def test_packed_residual_can_keep_more_rows_than_the_live_prefix(expect_error):
+    from models.demos.common.prefill.packed_activations import PackedLayout
+
+    chunks = [PrefillChunk(0, 0, C), PrefillChunk(1, 0, 1), EMPTY_CHUNK]
+    eager = PackedLayout.for_forward(3, chunks=chunks)
+    assert eager == PackedLayout.for_forward(3, chunks=None, active_chunks=2)
+    assert eager.compact and eager.retained == 2
+    assert PackedLayout.for_forward(3, chunks=chunks, compact=False) == PackedLayout(3, 2, 3)
+    assert PackedLayout.for_forward(3, chunks=None) == PackedLayout(3, 3, 3)
+    with expect_error(ValueError, "live prefix"):
+        PackedLayout.for_forward(3, chunks=[chunks[0], EMPTY_CHUNK, chunks[1]])
+    with expect_error(ValueError, "active_chunks=4 outside"):
+        PackedLayout.for_forward(3, chunks=None, active_chunks=4)

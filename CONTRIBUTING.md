@@ -314,7 +314,7 @@ On slow dispatch, to run another specific test, the equivalent would be:
 2. Run with the slow dispatch mode:
    ```
    export TT_METAL_SLOW_DISPATCH_MODE=1
-   ./build/test/tt_metal/unit_tests/unit_tests_api --gtest_filter="MeshDeviceSingleCardBufferFixture.TestL1BuffersAllocatedTopDown"
+   ./build/test/tt_metal/unit_tests_api --gtest_filter="UnitMeshFixture.TestL1BuffersAllocatedTopDown"
    ```
 
 We have split our tests into the two dispatch modes for less pollution of state
@@ -495,9 +495,9 @@ TTNN tutorials in this documentation are written as Jupyter notebooks (`.ipynb`)
 
 This hook performs the following actions:
 
-- Detects all staged Jupyter notebook files under the notebooks/ directory.
+- Detects all staged Jupyter notebook files under the `ttnn/tutorials/` directory.
 - Converts each notebook to a Python script using jupyter nbconvert with a custom template.
-- Writes the output to the python/ directory only if there are changes.
+- Writes the output to the `ttnn/tutorials/basic_python/` directory only if there are changes.
 - Automatically stages new or updated Python scripts for commit.
 - Exits with a non-zero status code if any files were modified, alerting Git to re-check the commit.
 
@@ -519,14 +519,7 @@ make clean
 make html
 ```
 
-You can optionally build and view the ttnn sweeps results with:
-
-```
-make ttnn_sweeps/check_directory
-make ttnn_sweeps
-```
-
-then turn on the server to view.
+Then turn on the server to view.
 
 ```
 make server

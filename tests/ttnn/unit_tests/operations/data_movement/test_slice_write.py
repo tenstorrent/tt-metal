@@ -6,7 +6,10 @@ import pytest
 
 import torch
 
-import random
+import math
+import os
+
+import numpy as np
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
@@ -20,15 +23,19 @@ def random_torch_tensor(dtype, shape):
     return torch.rand(shape).bfloat16().float()
 
 
-def _rand_shape(dim_size, choices=(8, 16, 32, 64, 128, 256)):
-    # Choose a reasonable size per dim (keeps DRAM/L1 happy)
-    ret = [random.choice(choices) for _ in range(dim_size)]
-    if dim_size > 5:
-        ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # rank 6+ tensors are too big
-    return ret
+def _rand_shape(rng, dim_size, choices=(8, 16, 32, 64, 128, 256), max_numel=1 << 22):
+    # Choose a reasonable size per dim (keeps DRAM/L1 happy), at most max_numel elements in all
+    while True:
+        ret = [int(rng.choice(choices)) for _ in range(dim_size)]
+        if dim_size > 5:
+            ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # keep leading dims at 1 (keeps rank 6 shape stable)
+        # <= not <: the rank 5 and 6 shapes are exactly max_numel
+        if math.prod(ret) <= max_numel:
+            return ret
 
 
 def _rand_slice_params(
+    rng,
     shape,
     *,
     max_stride_per_dim=None,  # e.g. [8, 4, 4, 1] or None -> clamp to dim size
@@ -43,24 +50,24 @@ def _rand_slice_params(
 
         # ----- begin & end (positive stride case) -----
         # choose a start < size
-        b = random.randint(0, size - 1)
+        b = int(rng.integers(0, size))
 
         if always_nonempty:
             # ensure at least one element: need e > b
-            e = random.randint(b + 1, size)
+            e = int(rng.integers(b + 1, size + 1))
         else:
             # allow empty slices too (rare); still keep e in [0..size]
             # bias toward non-empty
-            if random.random() < 0.9 and b + 1 <= size:
-                e = random.randint(b + 1, size)
+            if rng.random() < 0.9 and b + 1 <= size:
+                e = int(rng.integers(b + 1, size + 1))
             else:
-                e = random.randint(0, size)
+                e = int(rng.integers(0, size + 1))
 
         # ----- stride -----
         if (dim == ndim - 1) and not allow_last_dim_stride:
             s = 1
         else:
-            s = random.randint(1, e - b)
+            s = int(rng.integers(1, e - b + 1))
 
         begins.append(b)
         ends.append(e)
@@ -94,12 +101,13 @@ def offset_increment_tensor(shape, offset=0, dtype=torch.int32, step=1):
 @pytest.mark.parametrize("rank", range(1, 9))  # 1D … 8D
 @pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
 def test_slice_write_nd(rank, layout, device):
-    base_seed = 2005
-    random.seed(base_seed)
-    torch.manual_seed(base_seed)
-
-    shape = _rand_shape(rank)
-    begins, ends, strides = _rand_slice_params(shape)
+    # Deterministic by default; set SLICE_WRITE_ND_SEED=<seed> to explore other shapes and slices locally.
+    # The printed line below is enough to replay a failing case.
+    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", 14))
+    rng = np.random.default_rng([seed, rank])  # per-rank stream, so each rank gets its own shape and slice
+    shape = _rand_shape(rng, rank)
+    begins, ends, strides = _rand_slice_params(rng, shape)
+    print(f"SLICE_WRITE_ND_SEED={seed} shape={shape} begins={begins} ends={ends} strides={strides}")
     # Build PyTorch reference slice
     slices = tuple(slice(b, e, s) for b, e, s in zip(begins, ends, strides))
 
@@ -553,3 +561,41 @@ def test_slice_write_tiled_interleaved_multi_burst(device):
     assert tt_out.buffer_address() == out_addr
     torch_out[begins[0] : ends[0], begins[1] : ends[1]] = torch_src
     assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_slice_write_last_dim_strided_keeps_gaps(layout, device):
+    """The elements between strided last-dim elements must keep their previous values.
+
+    The writer reads each 16-byte output row back into L1 before filling it. With rows packed 16 bytes apart, every
+    second row was read to an L1 address that did not match the 32-byte alignment of its DRAM page, and garbage was
+    written into the gaps (issue #69346).
+    """
+    torch.manual_seed(0)
+    out_shape = [256, 16, 8, 16, 8]
+    begins = [84, 7, 4, 0, 0]
+    ends = [226, 16, 6, 6, 7]
+    strides = [40, 3, 2, 1, 6]
+    slices = tuple(slice(b, e, s) for b, e, s in zip(begins, ends, strides))
+    torch_out = torch.randn(out_shape, dtype=torch.bfloat16)
+    torch_src = torch.randn(torch_out[slices].shape, dtype=torch.bfloat16)
+    torch_ref = torch_out.clone()
+    torch_ref[slices] = torch_src
+
+    def allocate():
+        tt_out = ttnn.from_torch(torch_out, device=device, layout=layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tt_in = ttnn.from_torch(torch_src, device=device, layout=layout, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return tt_in, tt_out
+
+    tt_in_a, tt_out_a = allocate()
+    ttnn.experimental.slice_write(tt_in_a, tt_out_a, begins, ends, strides)
+    assert_equal(torch_ref, ttnn.to_torch(tt_out_a))
+
+    # A second allocation of the same spec must hit the cached program and still write the new buffers.
+    tt_in_b, tt_out_b = allocate()
+    assert tt_in_b.buffer_address() != tt_in_a.buffer_address(), "second input must land at a new address"
+    assert tt_out_b.buffer_address() != tt_out_a.buffer_address(), "second output must land at a new address"
+    entries = device.num_program_cache_entries()
+    ttnn.experimental.slice_write(tt_in_b, tt_out_b, begins, ends, strides)
+    assert device.num_program_cache_entries() == entries
+    assert_equal(torch_ref, ttnn.to_torch(tt_out_b))

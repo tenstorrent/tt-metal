@@ -48,9 +48,9 @@ inline void calculate_hardshrink(uint32_t param0) {
         sfpi::vFloat abs_v0 = sfpi::setsgn(v0, 0);
         sfpi::vFloat abs_v1 = sfpi::setsgn(v1, 0);
         v_if(abs_v0 <= lambda) { sfpi::dst_reg[0] = 0.0f; }
-        v_endif;
+        v_endif
         v_if(abs_v1 <= lambda) { sfpi::dst_reg[1].mode(ADDR_MOD_6) = 0.0f; }
-        v_endif;
+        v_endif
     }
 }
 

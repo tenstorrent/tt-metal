@@ -9,7 +9,7 @@ Set `PREFILL_MODEL` on every runner and producer or use a [manifest](tt/runners/
 that supplies it. Explicit and manifest selections must agree. A missing or retired selection
 fails before device startup. There is no default checkpoint.
 
-The supported keys are `glm_5_3`, `glm_5_4`, `kimi_k3`, `kimi_k3_1`, `mistral_small_4`,
+The supported keys are `glm_5_3`, `glm_5_4`, `kimi_k3`, `kimi_k3_1`,
 `mistral_large_4`, `llama_3p1_8b`, `gpt_oss_d_p` and `minimax_m3`.
 
 For example, set `PREFILL_MANIFEST=$TT_METAL_HOME/models/demos/deepseek_v3_d_p/tt/runners/manifests/glm53.json`

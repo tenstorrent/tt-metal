@@ -62,6 +62,19 @@ GradMode AutoContext::get_gradient_mode() const {
     return m_grads_mode;
 }
 
+void AutoContext::enter_backward() {
+    ++m_backward_depth;
+}
+
+void AutoContext::exit_backward() {
+    TT_FATAL(m_backward_depth > 0U, "AutoContext::exit_backward called without a matching enter_backward");
+    --m_backward_depth;
+}
+
+bool AutoContext::is_backward_in_progress() const {
+    return m_backward_depth > 0U;
+}
+
 void AutoContext::reset_graph() {
     m_graph.reset();
 }
@@ -84,7 +97,7 @@ void AutoContext::close_profiler() {
 void AutoContext::close_device() {
     // The CCL semaphores are L1 buffers of the mesh being closed; the next mesh allocates its own, and a set kept
     // from this one would point at addresses the next mesh hands out to other buffers.
-    m_ccl_resources.reset();
+    m_ccl_resources.clear();
     // The intra-mesh sockets hold buffers of the mesh being closed too.
     if (m_socket_manager) {
         m_socket_manager->clear_intra_mesh_sockets();
@@ -158,11 +171,8 @@ core::TTProfiler& AutoContext::get_profiler() {
     return *m_profiler;
 }
 
-[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources() {
-    if (!m_ccl_resources) {
-        m_ccl_resources = std::make_unique<core::distributed::CCLResources>();
-    }
-    return *m_ccl_resources;
+[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources(std::optional<uint32_t> cluster_axis) {
+    return m_ccl_resources.try_emplace(cluster_axis).first->second;
 }
 
 [[nodiscard]] const ttnn::Tensor& AutoContext::get_device_constant(

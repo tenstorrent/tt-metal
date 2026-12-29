@@ -6,6 +6,7 @@
 // Expectations follow the stock builder's wiring (builder/router_wiring_rules.cpp) and channel
 // indexing (builder/fabric_builder_helpers.hpp).
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -18,10 +19,12 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 
+#include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/graph/channel_graph_lowering.hpp"
@@ -30,9 +33,14 @@
 #include "tt_metal/fabric/graph/logical_graph_lowering.hpp"
 #include "tt_metal/fabric/graph/logical_graph_validation.hpp"
 #include "tt_metal/fabric/graph/physical_graph_lowering.hpp"
+#include "tt_metal/fabric/graph/ring_lowering.hpp"
 
 namespace tt::tt_fabric::graph {
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 std::filesystem::path metal_path(const std::string& rel) {
     const char* home = std::getenv("TT_METAL_HOME");
@@ -168,8 +176,48 @@ struct Lowered {
     std::shared_ptr<WiringRules> rules;
 };
 
+uint32_t planes(const std::vector<Port>& ports) {
+    uint32_t n = 0;
+    for (const auto& p : ports) {
+        n = std::max(n, p.plane + 1);
+    }
+    return n;
+}
+
+// MeshGraph puts an express chord on plane 0 only. Put it on the first `n`, as with_live_planes does on a Galaxy cabled
+// for express.
+std::vector<Port> with_chord_planes(std::vector<Port> ports, uint32_t n) {
+    const size_t declared = ports.size();
+    for (size_t i = 0; i < declared; ++i) {
+        if (ports[i].capability != EdgeCapability::INTRAMESH_EXPRESS) {
+            continue;
+        }
+        for (uint32_t plane = 1; plane < n; ++plane) {
+            Port copy = ports[i];
+            copy.plane = plane;
+            ports.push_back(copy);
+        }
+    }
+    std::sort(ports.begin(), ports.end(), [](const Port& a, const Port& b) {
+        return std::tie(a.node, a.direction, a.plane) < std::tie(b.node, b.direction, b.plane);
+    });
+    return ports;
+}
+
+// The mesh graph's axis layouts, as RoutingTableGenerator derives them for ControlPlane::axis_topology.
+AxisTopology axis_topology_of(const MeshGraph& mesh_graph) {
+    auto topologies = std::make_shared<std::map<std::pair<MeshId, int>, AxisRouteTopology>>();
+    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
+        for (const int axis : {0, 1}) {
+            topologies->emplace(std::pair{mesh, axis}, derive_axis_topology(mesh_graph, mesh, axis));
+        }
+    }
+    return [topologies](MeshId mesh, int axis) { return &topologies->at({mesh, axis}); };
+}
+
 Lowered lower_mesh_graph(const MeshGraph& mesh_graph, const WiringOptions& options, bool narrow = false) {
     auto ports = ports_from_mesh_graph(mesh_graph, options.express_axis);
+    ports = with_chord_planes(ports, planes(ports));
     std::shared_ptr<WiringRules> rules = stock_wiring_rules(ports, options);
     if (narrow) {
         rules = narrowed_to_routes(
@@ -177,6 +225,7 @@ Lowered lower_mesh_graph(const MeshGraph& mesh_graph, const WiringOptions& optio
     }
     auto graph = lower_to_logical(ports, *rules);
     validate(graph, *rules, ValidationLimits{});
+    add_rings(graph, mesh_graph, axis_topology_of(mesh_graph));
     return Lowered{std::move(ports), std::move(graph), std::move(rules)};
 }
 
@@ -191,20 +240,22 @@ Lowered lower(
 
 const WiringOptions k2D{.topology = Topology::Mesh};
 const WiringOptions k1D{.topology = Topology::Linear};
+// the express descriptors' chords run along Y
+const WiringOptions kExpress{.topology = Topology::Torus, .express_axis = {{MeshId{0}, ExpressAxis::Y}}};
 const WiringOptions kInterMesh{.topology = Topology::Mesh, .vc_config = IntermeshVCConfig::full_mesh()};
+
+std::filesystem::path express_mgd(const std::string& name) {
+    return metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/" + name + "_mesh_graph_descriptor.textproto");
+}
+
+MeshGraph express_mesh_graph(const std::string& name) {
+    return MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, express_mgd(name).string());
+}
 
 IntermeshVCConfig vc2_only() {
     auto config = IntermeshVCConfig::disabled();
     config.requires_vc2 = true;
     return config;
-}
-
-uint32_t planes(const std::vector<Port>& ports) {
-    uint32_t n = 0;
-    for (const auto& p : ports) {
-        n = std::max(n, p.plane + 1);
-    }
-    return n;
 }
 
 std::set<std::string> forwarding(const LogicalGraph& g, const std::string& router, uint32_t vc = 0) {
@@ -238,10 +289,14 @@ TEST(FabricGraphLowering, Galaxy8x4TorusXY) {
     const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
     const uint32_t p = planes(ports);
     EXPECT_EQ(g.routers.size(), 32u * 4 * p);  // every chip has N, E, S and W ports
-    EXPECT_EQ(g.rings.size(), (8u + 4u) * p);  // a ring per row (X) and per column (Y), per plane
+    EXPECT_EQ(g.rings.size(), 2 * (8u + 4u) * p);  // a ring per row (X) and per column (Y), each way, per plane
     for (const auto& ring : g.rings) {
-        const auto direction = g.routers[ring.members.front()].port.direction;
-        EXPECT_EQ(ring.members.size(), direction == kE ? 4u : 8u) << ring.id;
+        const auto direction = *g.routers[ring.members.front()].port.direction;
+        const bool x = direction == RoutingDirection::E || direction == RoutingDirection::W;
+        EXPECT_EQ(ring.members.size(), x ? 4u : 8u) << ring.id;
+        for (const auto member : ring.members) {
+            EXPECT_EQ(*g.routers[member].port.direction, direction) << ring.id;  // straight on
+        }
     }
 }
 
@@ -289,10 +344,11 @@ TEST(FabricGraphLowering, QuietBox1DFoldsEveryChip) {
 TEST(FabricGraphLowering, Galaxy2x16TorusXY) {
     const auto [ports, g, rules] = lower(metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"), k2D);
     const uint32_t p = planes(ports);
-    // X: a 16-chip ring per row. Y: 2 rows is not a genuine torus axis, so no Y ring.
-    EXPECT_EQ(g.rings.size(), 2u * p);
+    // X: a 16-chip ring per row, each way. Y: 2 rows is not a genuine torus axis, so no Y ring.
+    EXPECT_EQ(g.rings.size(), 2u * 2u * p);
     for (const auto& ring : g.rings) {
-        EXPECT_EQ(g.routers[ring.members.front()].port.direction, kE);
+        const auto direction = *g.routers[ring.members.front()].port.direction;
+        EXPECT_TRUE(direction == RoutingDirection::E || direction == RoutingDirection::W) << ring.id;
         EXPECT_EQ(ring.members.size(), 16u);
     }
     EXPECT_FALSE(g.find_router("m0.c3.N.p0").has_value());
@@ -593,6 +649,61 @@ TEST(FabricGraphLowering, ExpressChordsAlongY) {
     EXPECT_FALSE(g.find_router("m0.c13.Z.p0").has_value());  // row 3: no chord
 }
 
+// The VC0 ring `router` sends on, as router ids starting from it; empty if it is on none.
+std::vector<std::string> ring_from(const LogicalGraph& g, const std::string& router) {
+    const auto r = *g.find_router(router);
+    for (const auto& ring : g.rings) {
+        auto members = ring.members;
+        const auto at = std::find(members.begin(), members.end(), r);
+        if (ring.vc != 0 || at == members.end()) {
+            continue;
+        }
+        std::rotate(members.begin(), at, members.end());
+        std::vector<std::string> ids;
+        ids.reserve(members.size());
+        for (const auto member : members) {
+            ids.push_back(g.routers[member].id);
+        }
+        return ids;
+    }
+    return {};
+}
+
+// Rows 0-7 with a chord 2 <-> 5: the Y ring takes the chord. No route crosses rows 3 and 4 end to end, so the links
+// between rows 2 and 5 are on no ring.
+TEST(FabricGraphLowering, ExpressRingsFollowTheChord) {
+    const auto [ports, g, rules] = lower(express_mgd("express_links_8x4"), kExpress);
+    EXPECT_EQ(g.rings.size(), 2 * (8u + 4u) * planes(ports));  // each row and each column, each way
+    // column 1, southbound and northbound
+    EXPECT_THAT(
+        ring_from(g, "m0.c1.S.p0"),
+        ElementsAre("m0.c1.S.p0", "m0.c5.S.p0", "m0.c9.Z.p0", "m0.c21.S.p0", "m0.c25.S.p0", "m0.c29.S.p0"));
+    EXPECT_THAT(
+        ring_from(g, "m0.c29.N.p0"),
+        ElementsAre("m0.c29.N.p0", "m0.c25.N.p0", "m0.c21.Z.p0", "m0.c9.N.p0", "m0.c5.N.p0", "m0.c1.N.p0"));
+    for (const auto* router :
+         {"m0.c9.S.p0", "m0.c13.S.p0", "m0.c13.N.p0", "m0.c17.S.p0", "m0.c17.N.p0", "m0.c21.N.p0"}) {
+        EXPECT_THAT(ring_from(g, router), IsEmpty()) << router;
+    }
+}
+
+// Chords and cardinal links can have different plane counts: only the cardinal links are trimmed to a common one. The
+// column rings close on the planes that have both.
+TEST(FabricGraphLowering, ExpressRingsWithUnequalPlanes) {
+    const auto mesh_graph = express_mesh_graph("express_links_8x4");
+    const auto one_chord_plane = ports_from_mesh_graph(mesh_graph, kExpress.express_axis);
+    ASSERT_EQ(planes(one_chord_plane), 2u);
+    const auto rings_with = [&](const std::vector<Port>& ports) {
+        auto g = lower_to_logical(ports, *stock_wiring_rules(ports, kExpress));
+        add_rings(g, mesh_graph, axis_topology_of(mesh_graph));
+        return g.rings.size();
+    };
+    const size_t rows = 2 * 8;
+    const size_t columns = 2 * 4;
+    EXPECT_EQ(rings_with(one_chord_plane), 2 * rows + columns);
+    EXPECT_EQ(rings_with(with_chord_planes(one_chord_plane, 3)), 2 * rows + 2 * columns);
+}
+
 TEST(FabricGraphLowering, Vc2IsOneHop) {
     const auto [ports, g, rules] = lower(
         metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"),
@@ -890,6 +1001,161 @@ TEST(FabricGraphValidation, MultiMeshTorusVc1RingsNeedBubbleFlowControl) {
     mark_ring_entries(cg, options, kNoRingQueries);
     const auto problems = bubble_flow_control_problems(cg.logical, cg.enters_ring, [](uint32_t vc) { return vc == 1; });
     EXPECT_TRUE(problems.empty()) << problems.size() << " problems, first: " << (problems.empty() ? "" : problems[0]);
+}
+
+const VcPredicate kProtectedVcs = [](uint32_t vc) { return vc <= 1; };
+
+// The sender enters a ring, and the validator reports it, and only it, once its bubble check is gone.
+void expect_guarded_entry(const ChannelGraph& cg, const std::string& router, const std::string& name, uint32_t vc = 0) {
+    SCOPED_TRACE(router + " " + name);
+    const auto c = channel_of(cg, router, vc, name);
+    ASSERT_NE(c, kNone);
+    ASSERT_TRUE(cg.enters_ring[c]);
+    auto enters_ring = cg.enters_ring;
+    enters_ring[c] = false;
+    EXPECT_THAT(
+        bubble_flow_control_problems(cg.logical, enters_ring, kProtectedVcs),
+        ElementsAre(HasSubstr(router + " VC" + std::to_string(vc) + " " + name + " enters a ring")));
+}
+
+TEST(FabricGraphValidation, TorusRingsAreCheckedBothWays) {
+    const WiringOptions torus{.topology = Topology::Torus};
+    auto cg = lower_to_channels(
+        lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), torus).graph, Topology::Torus);
+    mark_ring_entries(cg, torus, kNoRingQueries);
+    ASSERT_THAT(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs), IsEmpty());
+    expect_guarded_entry(cg, "m0.c5.N.p0", "E");
+    expect_guarded_entry(cg, "m0.c5.S.p0", "W");
+    expect_guarded_entry(cg, "m0.c5.E.p0", "N");
+    expect_guarded_entry(cg, "m0.c5.W.p0", "worker");
+}
+
+// The channels of an express fabric, with their ring entries marked. Every mesh has its chords along `axis`.
+ChannelGraph express_channels(
+    const MeshGraph& mesh_graph, ExpressAxis axis = ExpressAxis::Y, const IntermeshVCConfig& vc_config = {}) {
+    WiringOptions options{.topology = Topology::Torus, .vc_config = vc_config};
+    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
+        options.express_axis.emplace(mesh, axis);
+    }
+    auto cg = lower_to_channels(lower_mesh_graph(mesh_graph, options).graph, Topology::Torus);
+    const auto axis_topology = axis_topology_of(mesh_graph);
+    const int express_dim = axis == ExpressAxis::Y ? 0 : 1;
+    mark_ring_entries(cg, options, [&](const FabricNodeId& node) {
+        const auto* other = axis_topology(node.mesh_id, 1 - express_dim);
+        const ExpressMeshRings rings(
+            mesh_graph, node.mesh_id, axis_topology(node.mesh_id, express_dim), other->wraps ? other : nullptr);
+        return make_protected_ring_queries(rings, node.chip_id);
+    });
+    return cg;
+}
+
+TEST(FabricGraphValidation, ExpressRingsAreGuarded) {
+    const auto on_vc0 = [](RouterIndex, uint32_t vc) { return vc == 0; };
+    for (const auto& [name, axis] : std::vector<std::pair<std::string, ExpressAxis>>{
+             {"express_links_8x4", ExpressAxis::Y},
+             {"express_links_16x4", ExpressAxis::Y},  // no wrap: two chord patterns close one ring
+             {"express_links_32x4", ExpressAxis::Y},  // two rings that cross over
+             {"express_links_4x32", ExpressAxis::X}}) {
+        SCOPED_TRACE(name);
+        auto cg = express_channels(express_mesh_graph(name), axis);
+        EXPECT_THAT(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs), IsEmpty());
+        mark_first_level_acks(cg.logical, on_vc0);
+        EXPECT_THAT(first_level_ack_problems(cg.logical, cg.enters_ring, on_vc0, kProtectedVcs), IsEmpty());
+    }
+}
+
+// Traffic from another mesh lands on VC1 and enters the express rings there. Mesh 0's south edge is cabled to mesh 1's
+// north edge, and column 1's ring there is rows 0, 1, 2, 5, 6, 7 with chords 2 <-> 5 and 0 <-> 7.
+TEST(FabricGraphValidation, ExpressLandingsFromAnotherMeshAreGuarded) {
+    auto mesh_graph = express_mesh_graph("subtorus/express_links_quad_8x4");
+    AnnotatedIntermeshConnections cables;
+    for (uint32_t k = 0; k < 8; ++k) {
+        const std::pair south{MeshId{0}, port_id_t{RoutingDirection::S, k}};
+        const std::pair north{MeshId{1}, port_id_t{RoutingDirection::N, k}};
+        cables.emplace_back(south, north, k);
+        cables.emplace_back(north, south, k);
+    }
+    mesh_graph.load_intermesh_connections(cables);
+    const auto cg = express_channels(mesh_graph, ExpressAxis::Y, IntermeshVCConfig::full_mesh());
+    EXPECT_THAT(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs), IsEmpty());
+    expect_guarded_entry(cg, "m1.c1.S.p0", "N", /*vc=*/1);
+    expect_guarded_entry(cg, "m1.c1.Z.p0", "N", /*vc=*/1);
+}
+
+// 8x4, column 1: chip 9 is row 2 and chip 21 row 5, the chord's ends.
+TEST(FabricGraphValidation, ExpressRingEntries) {
+    const auto cg = express_channels(express_mesh_graph("express_links_8x4"));
+    expect_guarded_entry(cg, "m0.c9.Z.p0", "worker");
+    expect_guarded_entry(cg, "m0.c9.Z.p0", "S");  // row 3 -> 2 -> chord
+    expect_guarded_entry(cg, "m0.c21.S.p0", "worker");
+    expect_guarded_entry(cg, "m0.c21.S.p0", "N");  // row 4 -> 5 -> 6
+    for (const auto& [router, name] : std::vector<std::pair<std::string, std::string>>{
+             {"m0.c9.Z.p0", "N"},       // row 1 -> 2 -> chord: along the ring
+             {"m0.c21.S.p0", "Z"},      // chord -> 5 -> 6: along the ring
+             {"m0.c9.S.p0", "Z"},       // chord -> 2 -> 3: leaves the ring
+             {"m0.c9.S.p0", "worker"},  // rows 2 -> 3 -> 4 -> 5: on no ring
+             {"m0.c13.S.p0", "worker"},
+             {"m0.c17.S.p0", "worker"},
+         }) {
+        const auto c = channel_of(cg, router, 0, name);
+        ASSERT_NE(c, kNone) << router << " " << name;
+        EXPECT_FALSE(cg.enters_ring[c]) << router << " " << name;
+    }
+}
+
+// Every turn some route takes along `axis` of mesh 0: the chip, where the route comes in and where it goes out.
+using Turn = std::tuple<ChipId, RoutingDirection, RoutingDirection>;
+std::set<Turn> turns_on_routes(const MeshGraph& mesh_graph, int axis) {
+    const MeshId mesh{0};
+    const auto rows = derive_axis_topology(mesh_graph, mesh, axis);
+    const int lines = mesh_graph.get_mesh_shape(mesh)[1 - axis];
+    std::set<Turn> turns;
+    for (int line = 0; line < lines; ++line) {
+        const auto direction = [&](int from, int to) {
+            return axis_edge_direction(mesh_graph, mesh, axis, line, from, to).value();
+        };
+        for (int src = 0; src < rows.axis_len; ++src) {
+            for (int dst = 0; dst < rows.axis_len; ++dst) {
+                for (int prev = src, at = src; at != dst;) {
+                    const int next = rows.next_row(at, dst);
+                    if (at != src) {
+                        const auto coord = axis == 0 ? MeshCoordinate(at, line) : MeshCoordinate(line, at);
+                        turns.emplace(
+                            mesh_graph.coordinate_to_chip(mesh, coord), direction(at, prev), direction(at, next));
+                    }
+                    prev = std::exchange(at, next);
+                }
+            }
+        }
+    }
+    return turns;
+}
+
+// A 32-long axis has two rings per line, and some turns between them are wired but on no route. Those carry no bubble
+// check, so the validator has to tell them from a missing one.
+TEST(FabricGraphValidation, ExpressTurnsOnNoRouteNeedNoCheck) {
+    const auto on_no_route = [](const ChannelGraph& cg) {
+        return std::ranges::count_if(cg.logical.channels, [](const LogicalChannel& ch) { return ch.on_no_route; });
+    };
+    EXPECT_EQ(on_no_route(express_channels(express_mesh_graph("express_links_8x4"))), 0);
+    for (const auto& [name, axis] : std::vector<std::pair<std::string, ExpressAxis>>{
+             {"express_links_32x4", ExpressAxis::Y}, {"express_links_4x32", ExpressAxis::X}}) {
+        SCOPED_TRACE(name);
+        const auto mesh_graph = express_mesh_graph(name);
+        auto cg = express_channels(mesh_graph, axis);
+        const auto n = on_no_route(cg);
+        ASSERT_GT(n, 0);
+        const auto routed = turns_on_routes(mesh_graph, axis == ExpressAxis::Y ? 0 : 1);
+        for (auto& ch : cg.logical.channels) {
+            if (ch.on_no_route) {
+                const auto& port = cg.logical.routers[ch.router].port;
+                EXPECT_FALSE(routed.contains({port.node.chip_id, **ch.from, *port.direction}))
+                    << cg.logical.routers[ch.router].id << " from " << channel_name(ch);
+            }
+            ch.on_no_route = false;
+        }
+        EXPECT_EQ(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs).size(), n);
+    }
 }
 
 // fake live eth channels: direction d, plane p on chip c is channel 4 * d + p
@@ -1345,10 +1611,8 @@ TEST(FabricGraphRelay, WithVc1OtherEdgesIntoALowerVcAreStillProblems) {
     const auto [ports, g, rules] = lower_with_perimeter({unused(0, 8, 7), down(0, 9, 7)}, /*with_vc1=*/true);
     const auto live = *g.find_router("m0.c0.N.p0");
     const auto lower_vc = [](const LogicalGraph& graph) {
-        const auto problems =
-            bubble_flow_control_problems(graph, std::vector<bool>(graph.channels.size(), false), [](uint32_t) {
-                return false;
-            });
+        const auto problems = bubble_flow_control_problems(
+            graph, std::vector<bool>(graph.channels.size(), false), [](uint32_t) { return false; });
         return std::count_if(problems.begin(), problems.end(), [](const std::string& p) {
             return p.find("a lower VC") != std::string::npos;
         });

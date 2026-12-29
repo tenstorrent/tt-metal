@@ -59,10 +59,6 @@ on:
         type: boolean
         default: false
         description: "MiniMax-M3: every MiniMax leg"
-      mistral4:
-        type: boolean
-        default: false
-        description: "Mistral4: every Mistral4 leg (also pulls kv_cache_table)"
       mistral_large_4:
         type: boolean
         default: false
@@ -83,10 +79,6 @@ on:
         type: boolean
         default: false
         description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
-      moe_gate:
-        type: boolean
-        default: false
-        description: "Cross-model: moe_gate"
       dflash:
         type: boolean
         default: false
