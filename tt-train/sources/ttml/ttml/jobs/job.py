@@ -104,7 +104,7 @@ class TrainingJob:
         strategy settings object. Any failure goes to ``on_setup_error`` and is re-raised."""
         try:
             if self.config is not None:
-                self.cleanup()
+                self._cleanup(suppress_close_error=False)
             self._failed_exc = None
             if isinstance(config, Mapping):
                 config = read_config(config)
@@ -156,18 +156,23 @@ class TrainingJob:
     def cleanup(self) -> None:
         """Free the run and close the device. Safe to call more than once, and after a failure anywhere in ``setup``
         or ``train``; the callbacks are kept for the next run."""
+        self._cleanup(suppress_close_error=sys.exc_info()[0] is not None)
+
+    def _cleanup(self, *, suppress_close_error: bool) -> None:
         mesh, mesh_open = self._mesh, self._mesh_open
         failed_exc = self._failed_exc
         prev_grad_mode = self._prev_grad_mode
-        unwinding = sys.exc_info()[0] is not None
         if mesh_open:
+            ctx = ttml.autograd.AutoContext.get_instance()
             try:
-                ctx = ttml.autograd.AutoContext.get_instance()
                 ctx.reset_graph()
-                if prev_grad_mode is not None:
-                    ctx.set_gradient_mode(prev_grad_mode)
             except Exception:  # noqa: BLE001 -- nothing to reset without a device
                 pass
+            if prev_grad_mode is not None:
+                try:
+                    ctx.set_gradient_mode(prev_grad_mode)
+                except Exception:  # noqa: BLE001 -- best-effort restore
+                    pass
         self._reset()
         try:
             if failed_exc is not None:
@@ -179,6 +184,6 @@ class TrainingJob:
                 try:
                     mesh.close()
                 except Exception:  # noqa: BLE001 -- never mask an actively unwinding exception
-                    if not unwinding:
+                    if not suppress_close_error:
                         raise
                     logger.error("mesh.close() failed during cleanup\n%s", traceback.format_exc().rstrip())

@@ -13,6 +13,7 @@ import subprocess
 import sys
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -879,6 +880,16 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     job.setup(SimpleNamespace(strategy="fake"))
     with expect_error(OSError, "wedged device on close"):
         job.cleanup()
+
+    # Auto-cleanup inside setup() called from an except handler must NOT swallow a mesh.close() failure.
+    events.clear()
+    job.setup(SimpleNamespace(strategy="fake"))
+    with expect_error(OSError, "wedged device on close"):
+        try:
+            raise RuntimeError("outer failure")
+        except RuntimeError:
+            job.setup(SimpleNamespace(strategy="fake"))
+    assert events == ["open", "close", "runtime_err_cb", "sysexit_cb"]
     fail_close = False
 
     # KeyboardInterrupt in an error hook still propagates out of _fire() so Ctrl+C aborts promptly.
@@ -1110,7 +1121,7 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
     assert all(math.isfinite(x) and x > 0 for x in losses["default"] + losses["memory_efficient"])
     assert losses["memory_efficient"] == pytest.approx(losses["default"], rel=1e-2)
     for name, ref in final_params["default"].items():
-        np.testing.assert_allclose(final_params["memory_efficient"][name], ref, rtol=2e-2, atol=1e-2)
+        np.testing.assert_allclose(final_params["memory_efficient"][name], ref, rtol=2e-2, atol=1e-3)
 
 
 @pytest.mark.requires_device
@@ -1218,7 +1229,7 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
     assert two.checked_params > 0 and two.shard_counts == {2} and not two.replica_mismatches
     assert any(np.max(np.abs(v)) > 0 for k, v in two.final_trainable.items() if "lora_B" in k)
     for name, ref in one.final_trainable.items():
-        np.testing.assert_allclose(two.final_trainable[name], ref, rtol=5e-2, atol=1e-2)
+        np.testing.assert_allclose(two.final_trainable[name], ref, rtol=5e-2, atol=1e-3)
     assert len(two.train) == 3 and len(two.val) == 2
     assert all(math.isfinite(x) and x > 0 for x in one.train + two.train + one.val + two.val)
     # All-reduce gradient averaging across 2 bf16 replicas accumulates ~1-2% relative drift over 3 steps.
@@ -1252,7 +1263,6 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
         def __init__(self) -> None:
             self.sharded_checked = 0
             self.replicated_checked = 0
-            self.vocab_sharded = False
             self.mismatches: list[str] = []
             self.final_trainable: dict[str, np.ndarray] = {}
 
@@ -1260,12 +1270,10 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
             tp_axis = ttml.mesh().axis_index("tp")
             tp_trainable: list[str] = []
             for name, param in trainer.model.parameters().items():
-                shards = ttnn.get_device_tensors(param.get_value())
-                sdim = ttml.sharding.shard_dim(param, tp_axis)
-                if "tok_emb" in name and sdim == 2 and len(shards) == 2:
-                    self.vocab_sharded = True
                 if not param.get_requires_grad():
                     continue
+                shards = ttnn.get_device_tensors(param.get_value())
+                sdim = ttml.sharding.shard_dim(param, tp_axis)
                 tp_trainable.append(name)
                 if len(shards) != 2:
                     self.mismatches.append(f"{name}: expected 2 TP shards, got {len(shards)}")
@@ -1296,18 +1304,24 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
         job = TrainingJob([record, tp_check], dataset=provider())
         try:
             job.setup(cfg)
-            assert job.built.base.config.embedding_placement == ttml.models.EmbeddingPlacement.VocabParallel
+            base = job.built.base
+            assert base.config.embedding_placement == ttml.models.EmbeddingPlacement.VocabParallel
+            assert isinstance(base.tok_emb, ttml.modules.VocabParallelEmbedding)
+            assert base.tok_emb.weight is base.fc.weight
+            tp_axis = ttml.mesh().axis_index("tp")
+            assert ttml.sharding.shard_dim(base.tok_emb.weight.tensor, tp_axis) == 2
+            assert len(ttnn.get_device_tensors(base.tok_emb.weight.tensor.get_value())) == 2
             job.train()
         finally:
             job.cleanup()
     tp_losses = [record.step_losses[step] for step, _ in record.of("step")]
     assert len(tp_losses) == 3 and all(math.isfinite(x) and x > 0 for x in one_losses + tp_losses)
-    assert tp_check.vocab_sharded and tp_check.sharded_checked > 0 and tp_check.replicated_checked > 0
+    assert tp_check.sharded_checked > 0 and tp_check.replicated_checked > 0
     assert not tp_check.mismatches, tp_check.mismatches
     # Verify both lora_B and partial-gradient-synced lora_A actually moved from initialization and match 1-chip.
     assert any(not np.array_equal(one_init[k], tp_check.final_trainable[k]) for k in one_init if "lora_A" in k)
     assert any(np.max(np.abs(v)) > 0 for k, v in tp_check.final_trainable.items() if "lora_B" in k)
     for name, ref in one_final.items():
-        np.testing.assert_allclose(tp_check.final_trainable[name], ref, rtol=5e-2, atol=1e-2)
+        np.testing.assert_allclose(tp_check.final_trainable[name], ref, rtol=5e-2, atol=1e-3)
     assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]
