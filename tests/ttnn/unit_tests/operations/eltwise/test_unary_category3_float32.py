@@ -264,7 +264,7 @@ def test_erf_accurate(device):
     input_tensor = generate_float32_bits_in_range(-10.0, 10.0)
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = torch.erf(input_tensor.float()).to(torch.float32)
+    golden = torch.erf(input_tensor.double()).to(torch.float32)
     result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=False)).to(torch.float32)
 
     ulp_threshold = 4 if is_blackhole() else 3
@@ -286,7 +286,7 @@ def test_erf_fast(device):
     input_tensor = generate_float32_bits_in_range(-10.0, 10.0)
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = torch.erf(input_tensor.float()).to(torch.float32)
+    golden = torch.erf(input_tensor.double()).to(torch.float32)
     result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=True)).to(torch.float32)
 
     rtol = 5.4e-3 if is_blackhole() else 1.1e-4

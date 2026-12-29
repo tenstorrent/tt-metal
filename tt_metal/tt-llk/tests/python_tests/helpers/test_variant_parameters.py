@@ -63,6 +63,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
 )
+from .tile_shape import construct_tile_shape
 
 
 def fp32_bits(value: float) -> int:
@@ -134,6 +135,19 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool MATMUL_ROW_MOP = {str(self.row_mop).lower()};"
+
+
+@dataclass
+class MATMUL_IN0_OWN_SLOT(TemplateParameter):
+    """matmul_test.cpp: in0 and in1 differ in format, so in0 tiles are strided by in0's own L1 slot.
+
+    False builds the single-stride unpack loop every same-format row runs.
+    """
+
+    in0_own_slot: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_IN0_OWN_SLOT = {str(self.in0_own_slot).lower()};"
 
 
 @dataclass
@@ -813,6 +827,44 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
         if not self.compute_api_kernels:
             return ""
         return "#define SFPU_COMPUTE_API_KERNELS 1"
+
+
+@dataclass
+class SFPU_OP_TYPES(TemplateParameter):
+    """Quasar: run every op through its op type, with an explicit layout, not through its named kernel
+    (``calculate_*``). An op with no op type does not build. Never together with SFPU_COMPUTE_API_KERNELS.
+
+    A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
+    """
+
+    op_types: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.op_types:
+            return ""
+        return "#define SFPU_OP_TYPES 1"
+
+
+@dataclass
+class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32).
+    ``zero_comp_casts`` picks, of the two op types that compare a sign-magnitude Int32 with zero, the one that
+    casts to two's complement first (op::CompIntZero) over the one that reads the sign-magnitude word
+    (op::ZeroComp).
+
+    Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
+    """
+
+    unary_sign_magnitude: bool = False
+    zero_comp_casts: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.unary_sign_magnitude:
+            return ""
+        lines = ["#define SFPU_UNARY_SIGN_MAGNITUDE 1"]
+        if self.zero_comp_casts:
+            lines.append("#define SFPU_UNARY_ZERO_COMP_CASTS 1")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -1594,6 +1646,18 @@ class ENABLE_DIRECT_INDEXING(TemplateParameter):
 
 
 @dataclass
+class MATMUL_TILE_MODE(TemplateParameter):
+    """Run matmul one output tile per call at its own Dest index, as matmul_tiles does, instead of one block per call."""
+
+    matmul_tile_mode: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool MATMUL_TILE_MODE = {str(self.matmul_tile_mode).lower()};"
+        )
+
+
+@dataclass
 class UNPACKER_ENGINE_SEL(TemplateParameter):
     unpacker_engine_sel: UnpackerEngine = UnpackerEngine.UnpA
 
@@ -1617,6 +1681,16 @@ class VECTOR_MODE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto VECTOR_MODE = {self.vector_mode.cpp_enum_value};"
+
+
+@dataclass
+class SFPU_DST_TILE_SHAPE(TemplateParameter):
+    """Dest tile shape a Quasar SFPU call addresses its operand tiles by (``ckernel::trisc::DstTileShape``)."""
+
+    sfpu_dst_tile_dims: tuple = (32, 32)
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = {construct_tile_shape(self.sfpu_dst_tile_dims).dst_tile_shape};"
 
 
 @dataclass
@@ -2486,7 +2560,9 @@ class MAX_POOL_CHUNK(RuntimeParameter):
 
 @dataclass
 class SIGN_MAGNITUDE_FORMAT(TemplateParameter):
-    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM."""
+    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM,
+    and with SFPU_OP_TYPES (Quasar) also by bitwise, DIV_INT32, DIV_INT32_FLOOR, FMOD_INT32 and REMAINDER_INT32.
+    """
 
     sign_magnitude: bool = False
 

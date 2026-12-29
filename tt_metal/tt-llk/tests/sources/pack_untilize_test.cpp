@@ -256,7 +256,8 @@ inline void untilize_block(std::uint32_t output_address, std::uint32_t output_fo
         TILE_C_DIM,
         TILE_DST_CT_OFFSET,
         false /* dense */,
-        is_fp32_dest_acc_en>(output_address, output_format, tensor_shape, 0 /*tile_dst_rt_offset*/);
+        is_fp32_dest_acc_en,
+        unpack_to_dest>(output_address, output_format, tensor_shape, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -279,7 +280,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
             formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, tensor_shape);
+        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false, false, TILE_C_DIM, false, unpack_to_dest>(
+            formats.pack_src, formats.pack_dst, tensor_shape);
         PROFILER_SYNC();
     }
 
