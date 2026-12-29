@@ -878,6 +878,93 @@ def test_quasar_pad_rm_interleaved_default_factory(device, shape, padding, dtype
     assert torch.equal(ttnn.to_torch(tt_output), torch.nn.functional.pad(torch_input, torch_padding, value=3.0))
 
 
+# An INT32 or UINT32 pad value is truncated toward zero and saturated, and NaN gives 0, as in the non-Quasar ops.
+# A plain float-to-integer cast is undefined for these values, so the padding depended on the host.
+_SKIP_UINT32_ON_QUASAR = pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt32 data format")
+
+
+def _uint32(*values):
+    return pytest.param(ttnn.uint32, *values, marks=_SKIP_UINT32_ON_QUASAR)
+
+
+def _int_pad_values(tensor, dtype):
+    values = tensor.to(torch.int64)
+    if dtype == ttnn.uint32:
+        values &= 0xFFFFFFFF
+    return sorted(set(values.flatten().tolist()))
+
+
+@pytest.mark.parametrize("use_multicore", [True, False], ids=["multicore", "single_core"])
+@pytest.mark.parametrize(
+    "dtype, value, expected",
+    [(ttnn.int32, -1.0, -1), _uint32(-1.0, 0), _uint32(5.0e9, 2**32 - 1)],
+    ids=["int32_minus_1", "uint32_minus_1", "uint32_5e9"],
+)
+def test_quasar_pad_tile_int_pad_value(device, use_multicore, dtype, value, expected):
+    torch_input = torch.arange(32 * 32, dtype=torch.int32).reshape(1, 1, 32, 32)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.pad(
+        tt_input, [(0, 0), (0, 0), (0, 32), (0, 0)], value, use_multicore=use_multicore
+    )
+
+    output = ttnn.to_torch(tt_output)
+    assert _int_pad_values(output[..., :32, :], dtype) == list(range(32 * 32))
+    assert _int_pad_values(output[..., 32:, :], dtype) == [expected]
+
+
+@pytest.mark.parametrize(
+    "dtype, value, expected", [(ttnn.int32, -1.0, -1), _uint32(-1.0, 0)], ids=["int32_minus_1", "uint32_minus_1"]
+)
+def test_quasar_pad_rm_sharded_width_only_int_pad_value(device, dtype, value, expected):
+    torch_input = torch.arange(64 * 16, dtype=torch.int32).reshape(1, 1, 64, 16)
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, (32, 16), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    tt_output = ttnn.experimental.quasar.pad(tt_input, padding=((0, 0), (0, 0), (0, 0), (0, 16)), value=value)
+
+    output = ttnn.to_torch(tt_output)
+    assert _int_pad_values(output[..., :16], dtype) == list(range(64 * 16))
+    assert _int_pad_values(output[..., 16:], dtype) == [expected]
+
+
+@pytest.mark.parametrize(
+    "dtype, value, expected",
+    [_uint32(-1.0, 0), (ttnn.int32, float("nan"), 0), (ttnn.int32, 3.0e9, 2**31 - 1)],
+    ids=["uint32_minus_1", "int32_nan", "int32_3e9"],
+)
+def test_quasar_tilize_with_val_padding_int_pad_value(device, dtype, value, expected):
+    torch_input = torch.arange(30 * 16, dtype=torch.int32).reshape(1, 1, 30, 16)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.tilize_with_val_padding(tt_input, [1, 1, 32, 32], value)
+
+    output = ttnn.from_device(tt_output).to_torch_with_padded_shape()
+    assert _int_pad_values(output[..., :30, :16], dtype) == list(range(30 * 16))
+    assert _int_pad_values(output[..., 30:, :], dtype) == [expected]
+    assert _int_pad_values(output[..., 16:], dtype) == [expected]
+
+
+# An HC transpose of a TILE tensor whose C isn't a multiple of 32 fills the new H padding with pad_value.
+@_SKIP_UINT32_ON_QUASAR
+def test_quasar_transpose_hc_tile_uint32_pad_value(device):
+    torch_input = torch.arange(30 * 32 * 32, dtype=torch.int32).reshape(1, 30, 32, 32)
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.transpose(tt_input, 1, 2, pad_value=-1.0)
+
+    output = ttnn.from_device(tt_output).to_torch_with_padded_shape()
+    assert torch.equal(output[..., :30, :].to(torch.int64), torch_input.transpose(1, 2).to(torch.int64))
+    assert _int_pad_values(output[..., 30:, :], ttnn.uint32) == [0]
+
+
 def test_quasar_tilize_l1_output_reserved_in_budget(device):
     tile_dim, tile_bytes = 32, 2048  # bfloat16 in and out
     info = ttnn._ttnn.reports.get_device_info(device)
