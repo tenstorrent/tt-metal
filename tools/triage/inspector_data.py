@@ -56,6 +56,10 @@ class InspectorRpcRemoteException(InspectorException):
     pass
 
 
+class InspectorRpcDisconnectedException(InspectorException):
+    """The connection to Inspector is lost. Cap'n Proto also drops it to refuse a reply that is over the limit."""
+
+
 def read_message(message_type: Any, path: str) -> Any:
     """The Cap'n Proto message in a file. Raises InspectorException if it can't be read."""
     try:
@@ -142,23 +146,35 @@ class InspectorRpcController(InspectorData):
         client = capnp.TwoPartyClient(self.connection, traversal_limit_in_words=self.message_limit)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
         self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
 
+    async def __call_once(self, method_name: str, *args, **kwargs):
+        try:
+            results = await getattr(self.inspector_rpc, method_name)(*args, **kwargs)
+            # Scripts can read the results many times. Give them a copy, because reading that has no limit.
+            fields = {name: getattr(results, name) for name in results.schema.fieldnames}
+            return capnp.lib.capnp._StructModule(results.schema, "Results").new_message(**fields).as_reader()  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+        except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+            if e.type == capnp.lib.capnp.KjException.Type.DISCONNECTED:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                raise InspectorRpcDisconnectedException(e.description)
+            raise
+
     async def __call_rpc(self, method_name: str, *args, **kwargs):
         if not self.running:
             raise RuntimeError("RPC client is not running")
 
         while True:
             try:
-                results = await getattr(self.inspector_rpc, method_name)(*args, **kwargs)
-                # Scripts can read the results many times. Give them a copy, because reading that has no limit.
-                fields = {name: getattr(results, name) for name in results.schema.fieldnames}
-                return capnp.lib.capnp._StructModule(results.schema, "Results").new_message(**fields).as_reader()  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-            except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                if "incoming RPC message exceeds size limit" not in e.description:
+                return await self.__call_once(method_name, *args, **kwargs)
+            except InspectorRpcDisconnectedException as disconnected:
+                if self.message_limit == NO_LIMIT:
                     raise
-            # Try again on a new connection, with twice the limit. Inspector keeps the refused reply until this one is closed.
-            self.connection.close()
-            self.message_limit *= 2
-            await self.__connect()
+                # The reply may have been over the limit. Try again on a new connection, with twice the limit. Close this
+                # one first, because Inspector keeps a refused reply until then.
+                self.connection.close()
+                self.message_limit = min(2 * self.message_limit, NO_LIMIT)
+                try:
+                    await self.__connect()
+                except OSError:
+                    raise disconnected  # Inspector is gone
 
     REMOTE_EXCEPTION_TEXT_START = "remote exception: e.what() = "
 
