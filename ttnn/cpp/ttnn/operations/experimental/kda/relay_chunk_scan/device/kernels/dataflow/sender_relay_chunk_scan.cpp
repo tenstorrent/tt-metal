@@ -3,52 +3,34 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
+#include "api/tile_constants.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/chronology.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_slab.hpp"
+
+using namespace kda_relay;
+using namespace kda_relay::config;
 
 using namespace tt::tt_fabric;
 using namespace tt::tt_fabric::linear::experimental;
 
-constexpr uint32_t cb_stage = get_compile_time_arg_val(0);
-constexpr uint32_t cb_eout = get_compile_time_arg_val(1);  // at the same address on the relay cores
-constexpr uint32_t sp_size = get_compile_time_arg_val(2);
-constexpr uint32_t local_rows = get_compile_time_arg_val(3);
-constexpr uint32_t unit_bytes = get_compile_time_arg_val(4);   // one tile column of a head's state
-constexpr uint32_t chunk_bytes = get_compile_time_arg_val(5);  // one fabric packet
-constexpr uint32_t kt = get_compile_time_arg_val(6);           // tile rows per state
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
-constexpr uint32_t slots = get_compile_time_arg_val(7);        // unit buffers
-// On the relay cores, per head slot: the releases of the head.
-constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(8);
-constexpr uint32_t relay_heads = get_compile_time_arg_val(9);  // a relay core's head slots
-constexpr auto start_args = TensorAccessorArgs<10>();
-// On a 2D fabric whose SP axis turns, a multicast cannot follow the axis: the carry goes to each rank this sender
-// serves as a 2D unicast along its route (runtime args), carry_range ranks in all.
-constexpr bool unicast_peers = get_compile_time_arg_val(start_args.next_compile_time_args_offset());
-// Slab (slab_kernel_args, then its entry's tiles and the word of the stage the slab index lands at, a DRAM-aligned
-// offset): the state is an SP-sharded slab, whose entry on this rank holds
-// heads [sp_rank * stored_heads, +stored_heads). Before the relay, a rank other than the first sends the first rank its
-// heads of the entry; on the first rank the final carry of each head goes to the rank holding it only. Both go as
-// unicasts along this sender's routes (runtime args).
-constexpr uint32_t slab_ct = start_args.next_compile_time_args_offset() + 1;
-constexpr bool slab = get_compile_time_arg_val(slab_ct);
-constexpr uint32_t slab_index_limit = get_compile_time_arg_val(slab_ct + 1);
-constexpr uint32_t slab_scale = get_compile_time_arg_val(slab_ct + 2);
-constexpr uint32_t slab_offset = get_compile_time_arg_val(slab_ct + 3);
-constexpr uint32_t entry_tiles = get_compile_time_arg_val(slab_ct + 4);
-constexpr uint32_t slab_index_word = get_compile_time_arg_val(slab_ct + 5);
-constexpr auto slab_index_args = TensorAccessorArgs<slab_ct + 6>();
+constexpr uint32_t sp_size = get_named_compile_time_arg_val("sp_size");
+constexpr uint32_t local_rows = get_named_compile_time_arg_val("local_rows");
+constexpr uint32_t unit_bytes = kt * tt::constants::TILE_HW * sizeof(float);
+constexpr uint32_t chunk_bytes = get_named_compile_time_arg_val("packet_bytes");
+constexpr uint32_t slots = get_named_compile_time_arg_val("sender_slots");
+constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
+// A multicast cannot follow an SP axis that turns. Send a unicast to each peer on its own route.
+constexpr bool unicast_peers = get_named_compile_time_arg_val("unicast_peers");
+constexpr auto start_args = TensorAccessorArgs<0>();
+constexpr auto slab_index_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
 constexpr auto entry_args = TensorAccessorArgs<slab_index_args.next_compile_time_args_offset()>();
 constexpr uint32_t chunks = (unit_bytes + chunk_bytes - 1) / chunk_bytes;
-constexpr uint32_t stored_heads = entry_tiles / State::tiles;
 // One packet header per packet of each slot, out of this RISC's share of the pool.
 static_assert(
     slots * chunks <= MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE,
@@ -101,22 +83,22 @@ void kernel_main() {
 
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage = get_write_ptr(cb_stage);
-    auto* stage_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+    auto* stage_words = dataflow_kernel_lib::addr_to_l1_ptr(stage);
     noc_async_read(TensorAccessor(start_args, start_address).get_noc_addr(0), stage, sizeof(uint32_t));
-    if constexpr (slab) {
+    if constexpr (Slab::enabled) {
         noc_async_read(
             TensorAccessor(slab_index_args, get_common_arg_val<uint32_t>(2)).get_noc_addr(0),
-            stage + slab_index_word * sizeof(uint32_t),
+            stage + Slab::index_word * sizeof(uint32_t),
             sizeof(uint32_t));
     }
     noc_async_read_barrier();
     const uint32_t actual_start = stage_words[0];
-    const uint32_t index = slab ? stage_words[slab_index_word] : 0;
+    const uint32_t index = Slab::index(stage);
     const auto topology = kda_chronology::derive(actual_start, sp_rank, sp_size, local_rows);
     const uint32_t position = (topology.rank + sp_size - topology.first_rank) % sp_size;
     const bool last = position == sp_size - 1;
     // A request's head (or no slab entry): every rank starts from zeros and no entry state moves.
-    const bool zero_entry = slab && (actual_start == 0 || index >= slab_index_limit);
+    const bool zero_entry = Slab::zero_entry(actual_start, index);
 
     RoutingPlaneConnectionManager fabric;
     open_connections(fabric, connections, arg);
@@ -183,8 +165,8 @@ void kernel_main() {
         // Blackhole's data-movement RISCs cache L1: invalidate before each poll, as noc_semaphore_wait_min does.
         const auto ready = [&](uint32_t u) {
             invalidate_l1_cache();
-            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                       get_semaphore(get_arg_val<uint32_t>(notify_args + u / vt)))[0] >= counted + u % vt + 1;
+            return dataflow_kernel_lib::addr_to_l1_ptr(get_semaphore(get_arg_val<uint32_t>(notify_args + u / vt)))[0] >=
+                   counted + u % vt + 1;
         };
         uint32_t fetched = 0;
         for (uint32_t k = 0; k < units; ++k) {
@@ -241,7 +223,7 @@ void kernel_main() {
         };
     const auto head_index = [&](uint32_t u) { return get_arg_val<uint32_t>(index_args + u / vt); };
 
-    if constexpr (slab) {
+    if constexpr (Slab::enabled) {
         // This rank's heads of the slot's entry state, straight from the slab into their slots of the first rank's
         // landing buffer, a tile column per unit, counted in the arrival counter of the head's relay core there (the
         // first rank's reader waits for them as for a predecessor's columns). Nothing here waits on another rank; the
@@ -249,12 +231,12 @@ void kernel_main() {
         const uint32_t route = position != 0 && !zero_entry ? find_route(sp_size - position) : routes;
         if (route < routes) {
             const auto entry = TensorAccessor(entry_args, get_common_arg_val<uint32_t>(3));
-            const uint32_t entry_base = (index * slab_scale + slab_offset) * entry_tiles;
+            const uint32_t entry_base = Slab::entry_base(index);
             constexpr uint32_t tile_bytes = unit_bytes / kt;
             uint32_t sent = 0;
             for (uint32_t u = 0; u < num_heads * vt; ++u) {
                 const uint32_t head = head_index(u);
-                if (head / stored_heads != sp_rank) {
+                if (Slab::owner(head) != sp_rank) {
                     continue;
                 }
                 const uint32_t slot = sent % slots;
@@ -265,7 +247,7 @@ void kernel_main() {
                 const uint32_t buffer = stage + slot * unit_bytes;
                 for (uint32_t r = 0; r < kt; ++r) {
                     noc_async_read_page(
-                        entry_base + State::slab_tile(head % stored_heads, r, u % vt), entry, buffer + r * tile_bytes);
+                        entry_base + State::slab_tile(Slab::stored(head), r, u % vt), entry, buffer + r * tile_bytes);
                 }
                 noc_async_read_barrier();
                 for (uint32_t c = 0; c < chunks; ++c) {
@@ -312,7 +294,7 @@ void kernel_main() {
     }
 
     const auto carries = [&](uint32_t h) { return get_arg_val<uint32_t>(carries_args + h) != 0; };
-    if (position == 0 && (slab ? routes != 0 : carry_range != 0)) {
+    if (position == 0 && (Slab::enabled ? routes != 0 : carry_range != 0)) {
         // The final carry, a head's columns after its relay's on the relay's sender: each column into the head's
         // final-state slot of its relay core on every rank this sender reaches (the same core everywhere), counted
         // there in the final semaphore with the column's last packet.
@@ -324,11 +306,11 @@ void kernel_main() {
                 1,
                 true};
         };
-        if constexpr (slab) {
+        if constexpr (Slab::enabled) {
             // Each head's carry to the rank holding it only (the heads this sender carries are another rank's, on its
             // routes), one column per unit, along that rank's route.
             stream(relay ? vt : 0, carries, [&](uint32_t u, uint32_t slot, uint32_t buffer) {
-                const uint32_t route = find_route((head_index(u) / stored_heads + sp_size - sp_rank) % sp_size);
+                const uint32_t route = find_route((Slab::owner(head_index(u)) + sp_size - sp_rank) % sp_size);
                 ASSERT(route < routes);
                 for (uint32_t c = 0; c < chunks; ++c) {
                     set_route(hdrs[slot][c], route);

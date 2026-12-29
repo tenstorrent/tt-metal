@@ -3,10 +3,6 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
-
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
@@ -26,13 +22,13 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/activations.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/compute/gate_matmul.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
+using namespace kda_relay;
+using namespace kda_relay::config;
 
 namespace ckl = compute_kernel_lib;
 
-using namespace kda_relay::config;
-constexpr uint32_t kt = get_named_compile_time_arg_val("key_tiles");
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
 constexpr bool raw = get_named_compile_time_arg_val("raw_output");
 constexpr uint32_t output_tiles = get_named_compile_time_arg_val("output_tiles");
 static_assert(output_tiles <= vt && (raw || vt == kt));
@@ -45,7 +41,6 @@ constexpr uint32_t gate_kb = raw ? 0 : get_named_compile_time_arg_val("gate_k_bl
 constexpr uint32_t gate_blocks = raw ? 0 : get_named_compile_time_arg_val("gate_k") / gate_kb;
 constexpr auto gate_fidelity =
     static_cast<ckernel::MathFidelity>(raw ? 0 : get_named_compile_time_arg_val("gate_fidelity"));
-constexpr uint32_t state_tiles = State::tiles;
 // A chunk row of the outputs is formed in one DST pass (the op checks K against the DST).
 static_assert(kt <= compute_kernel_lib::DEST_AUTO_LIMIT);
 // The terms buffer holds a chunk row of F(0) at tile row, and of F(I) at fi_offset further: in place, the core's whole

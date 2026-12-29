@@ -3,8 +3,6 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -15,28 +13,12 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/copy_exact.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/matmul_subblock.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
 
-constexpr uint32_t cb_e = get_compile_time_arg_val(0);
-constexpr uint32_t cb_b = get_compile_time_arg_val(1);
-constexpr uint32_t cb_ein = get_compile_time_arg_val(2);
-constexpr uint32_t cb_eout = get_compile_time_arg_val(3);
-constexpr uint32_t kt = get_compile_time_arg_val(4);
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
-// The same landed entry state as cb_ein, unpacked straight to DST (FP32, exact).
-constexpr uint32_t cb_ein_exact = get_compile_time_arg_val(5);
-// One BF16 identity tile: B enters the sum as I @ B.
-constexpr uint32_t cb_identity = get_compile_time_arg_val(6);
-// The final carry (see the reader): FP32 E and B of the final transition, and the relayed final state P in its matmul
-// and exact views.
-constexpr uint32_t cb_fe = get_compile_time_arg_val(7);
-constexpr uint32_t cb_fb = get_compile_time_arg_val(8);
-constexpr uint32_t cb_p = get_compile_time_arg_val(9);
-constexpr uint32_t cb_p_exact = get_compile_time_arg_val(10);
-// The reader's {holder, split, heads}.
-constexpr uint32_t cb_ctl = get_compile_time_arg_val(11);
-constexpr uint32_t relay_heads = get_compile_time_arg_val(12);  // cb_eout's head slots
-constexpr uint32_t state_tiles = State::tiles;
+using namespace kda_relay;
+using namespace kda_relay::config;
+
+constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
 constexpr uint32_t dst_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 // A tile column of the next state is formed in one DST pass (the op checks K against the DST).
 static_assert(kt <= dst_tiles);

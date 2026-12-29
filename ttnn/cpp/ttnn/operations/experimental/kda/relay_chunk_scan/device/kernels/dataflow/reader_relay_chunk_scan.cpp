@@ -3,31 +3,24 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
-
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/correction_core.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/gate_matmul_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_chronology.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
 
-// The chronology (relay_chronology.hpp), from common arg 0.
-using Chronology = kda_relay::Chronology<0, 0>;
+using namespace kda_relay;
 using namespace kda_relay::config;
+
 constexpr bool raw = get_named_compile_time_arg_val("raw_output");
 constexpr uint32_t cores_per_head = get_named_compile_time_arg_val("cores_per_head");
 constexpr uint32_t heads_per_column = get_named_compile_time_arg_val("heads_per_column");
 constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
 constexpr uint32_t first_row = get_named_compile_time_arg_val("first_row");
-constexpr uint32_t kt = get_named_compile_time_arg_val("key_tiles");
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
 constexpr bool streamed = get_named_compile_time_arg_val("streamed");
 constexpr auto terms_args = TensorAccessorArgs<Chronology::next_ct>();
-constexpr uint32_t state_tiles = State::tiles;
 constexpr uint32_t num_chunks = Chronology::local_rows / tt::constants::TILE_HEIGHT;
 // The common args after the chronology's: the terms, then the norm weight.
 constexpr uint32_t terms_arg = Chronology::next_common;
@@ -79,13 +72,13 @@ void kernel_main() {
         group_chunks = reset <= first_chunk ? 0 : (reset - first_chunk < chunks ? reset - first_chunk : chunks);
     }
     // The writer's chronology: this core's chunk count; compute's: its chunk count and how many start from the entry.
-    auto* chron_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(Chronology::cb_chron));
-    auto* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(Chronology::cb_ctl));
+    auto* chron_words = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_chron));
+    auto* ctl = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_ctl));
     chron_words[0] = chunks;
-    cb_push_back(Chronology::cb_chron, 1);
+    cb_push_back(cb_chron, 1);
     ctl[0] = chunks;
     ctl[1] = group_chunks;
-    cb_push_back(Chronology::cb_ctl, 1);
+    cb_push_back(cb_ctl, 1);
 
     if constexpr (!raw) {
         load_gate<terms_args.next_compile_time_args_offset()>(head, chunks);
