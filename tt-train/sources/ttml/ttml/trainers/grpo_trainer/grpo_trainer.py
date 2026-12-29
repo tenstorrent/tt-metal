@@ -1232,12 +1232,14 @@ def clipping_stats(
 
     ``old_np`` / ``new_np`` are ``[B, Tp]`` negative log-probs, ``mask_np`` the completion mask, ``adv_np`` ``[B]``.
     """
-    log_ratio = old_np - new_np
-    ratio = np.exp(log_ratio)
-    adv = adv_np[:, None]
-    clipped = ((ratio > 1.0 + eps) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
     tokens = mask_np > 0
-    return np.abs(log_ratio[tokens]), clipped[tokens]
+    if not np.any(tokens):
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
+    log_ratio = old_np[tokens] - new_np[tokens]
+    ratio = np.exp(log_ratio)
+    adv = np.broadcast_to(adv_np[:, None], mask_np.shape)[tokens]
+    clipped = ((ratio > 1.0 + eps) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
+    return np.abs(log_ratio), clipped
 
 
 def save_checkpoint(
@@ -1997,6 +1999,9 @@ class GRPOTrainer:
             loss_mask_rows = batch.loss_mask[rows] if batch.loss_mask is not None else None
             inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows=loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
+            # Zero masked-out positions so sentinel logprobs (e.g. NaN/-inf on tool output tokens)
+            # cannot poison BF16 autograd (0 * NaN == NaN) or clipping_stats.
+            old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
             new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
@@ -2185,7 +2190,18 @@ class GRPOTrainer:
             if self.config.backend.weight_push_before_training:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
-                advantages_np = self._compute_advantages(scored.rewards)
+                if scored.advantages is not None:
+                    advantages_np = np.asarray(scored.advantages, dtype=np.float32)
+                    expected_shape = (len(scored.rollout.completions),)
+                    if advantages_np.shape != expected_shape or advantages_np.shape != scored.rewards.shape:
+                        raise ValueError(
+                            f"Precomputed advantages shape {advantages_np.shape} does not match "
+                            f"completions {expected_shape} / rewards {scored.rewards.shape}"
+                        )
+                    if not np.all(np.isfinite(advantages_np)):
+                        raise ValueError("Precomputed advantages must be finite")
+                else:
+                    advantages_np = self._compute_advantages(scored.rewards)
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:
