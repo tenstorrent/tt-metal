@@ -49,7 +49,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         in0_tensor_shape,
         TILE_SIZE_UNPACK_B,
         TILE_SIZE_UNPACK_B);
-    _llk_unpack_AB_matmul_init_<KERNEL_BROADCAST_A, KERNEL_BROADCAST_B, dest_sync>(0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+    _llk_unpack_AB_matmul_init_<KERNEL_BROADCAST_A, KERNEL_BROADCAST_B, dest_sync>(
+        0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape, formats.unpack_B_src, formats.unpack_A_src);
     if (CT_DIM < RT_DIM)
     {
         // in1 is not streamed here, so its column stride must leave the in0 step alone. KT_DIM + 1 differs from that step.

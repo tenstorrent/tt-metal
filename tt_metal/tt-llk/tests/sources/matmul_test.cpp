@@ -34,11 +34,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
 
-    const std::uint32_t CT_DIM        = params.CT_DIM;
-    const std::uint32_t RT_DIM        = params.RT_DIM;
-    const std::uint32_t KT_DIM        = params.KT_DIM;
-    const Operand& buffer_A           = params.buffer_A;
-    const Operand& buffer_B           = params.buffer_B;
+    const std::uint32_t CT_DIM = params.CT_DIM;
+    const std::uint32_t RT_DIM = params.RT_DIM;
+    const std::uint32_t KT_DIM = params.KT_DIM;
+    const Operand& buffer_A    = params.buffer_A;
+    const Operand& buffer_B    = params.buffer_B;
 #endif
 
     constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
@@ -55,7 +55,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             in0_tensor_shape,
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
-        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
+            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape, formats.unpack_B_src, formats.unpack_A_src);
         PROFILER_SYNC();
     }
     {
@@ -117,9 +118,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
 
-    const std::uint32_t CT_DIM        = params.CT_DIM;
-    const std::uint32_t RT_DIM        = params.RT_DIM;
-    const std::uint32_t KT_DIM        = params.KT_DIM;
+    const std::uint32_t CT_DIM = params.CT_DIM;
+    const std::uint32_t RT_DIM = params.RT_DIM;
+    const std::uint32_t KT_DIM = params.KT_DIM;
 #endif
 
     constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);

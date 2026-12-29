@@ -38,7 +38,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         params.TILE_SIZE_UNPACK_A);
     _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
     _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
-        params.UNPACK_TRANSPOSE_FACES, params.CT_DIM, params.RT_DIM, params.KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        params.UNPACK_TRANSPOSE_FACES,
+        params.CT_DIM,
+        params.RT_DIM,
+        params.KT_DIM,
+        in0_tensor_shape,
+        in1_tensor_shape,
+        formats.unpack_B_src,
+        formats.unpack_A_src);
     for (std::uint32_t j = 0; j < params.KT_DIM; j++)
     {
         _llk_unpack_AB_matmul_<0, 0, dest_sync>(

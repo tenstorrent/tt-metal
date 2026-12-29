@@ -123,24 +123,15 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
 // formats keep the GPR add hidden behind UNPACR and avoid L1/Dest contention with concurrent PACR writes. On
 // DstSync::SyncFull there is no concurrent Packer contention, so reuse_a enables <=2-byte formats (including
 // Float16/Float16_b) and !reuse_a enables <=1-byte formats.
+// src_format is the streamed operand's L1 format, passed by the caller. It only selects the faster sequence: both step the
+// address correctly for every format. Written without branches so a run-time format is checked in line with the init: a jump
+// to an out-of-line check costs ~30 cycles.
 template <DstSync Dst, bool ReuseA>
-inline bool matmul_stream_uses_cfgshiftmask(const bool partial_face)
+__attribute__((always_inline)) inline bool matmul_stream_uses_cfgshiftmask(const bool partial_face, const std::uint32_t src_format)
 {
-    namespace cfg = hal::cfg;
-    if (partial_face)
-    {
-        return true;
-    }
-    constexpr cfg::Sec sec     = ReuseA ? cfg::Sec::S0 : cfg::Sec::S1;
-    const std::uint32_t in_fmt = cfg::read<cfg::Access::MMIO, cfg::Thcon[cfg::Reg0].TileDescriptor.InDataFormat, sec>();
-    if constexpr (Dst == DstSync::SyncFull && ReuseA)
-    {
-        return (in_fmt & 0x3u) >= 1u;
-    }
-    else
-    {
-        return (in_fmt & 0x3u) >= 2u;
-    }
+    // Low two format bits: 0 is 32b, 1 is 16b, 2 and 3 are <=1 byte.
+    constexpr std::uint32_t fast_formats = (Dst == DstSync::SyncFull && ReuseA) ? 0x3u : 0x2u;
+    return partial_face | ((src_format & fast_formats) != 0);
 }
 
 // True while the last matmul init streams in1 (SrcA) with CFGSHIFTMASK, so Scratch::val holds the SrcA step. Without
@@ -191,6 +182,8 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  * @param set_kt_dim: True to load kt_dim into p_gpr_unpack::KT_DIM (init path).
  * @param unpA_partial_face: True when in1 (loaded to SrcA) is unpacked face by face.
  * @param unpB_partial_face: True when in0 (loaded to SrcB) is unpacked face by face.
+ * @param in0_src_format: L1 data format of in0; selects the address-step sequence.
+ * @param in1_src_format: L1 data format of in1; selects the address-step sequence.
  */
 template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
 inline void _llk_unpack_AB_matmul_mop_config_impl_(
@@ -199,7 +192,9 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
     const std::uint32_t kt_dim,
     const bool set_kt_dim,
     const bool unpA_partial_face,
-    const bool unpB_partial_face)
+    const bool unpB_partial_face,
+    const std::uint32_t in0_src_format,
+    const std::uint32_t in1_src_format)
 {
     const bool reuse_a = ct_dim >= rt_dim;
     // Emit MOP programming inside each branch so replay_buf_run_len stays a compile-time constant when partial_face is
@@ -219,10 +214,11 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         // Stream in1 (SrcA): one step per configuration context, each advancing that context's base address.
         constexpr std::uint32_t min_ct_cfgshiftmask = (Dst == DstSync::SyncFull) ? 2 : 3;
-        const bool use_cfgshiftmask =
-            (kernel_broadcast_b != 1) && (ct_dim >= min_ct_cfgshiftmask) && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face);
+        const bool use_cfgshiftmask                 = (kernel_broadcast_b != 1) & (ct_dim >= min_ct_cfgshiftmask) &
+                                      hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face, in1_src_format);
         hal_lib::matmul_scratch_holds_srca_step = use_cfgshiftmask;
-        if (!use_cfgshiftmask)
+        // Keep the GPR step in line: it serves every ct_dim below the minimum and the wider formats.
+        if (__builtin_expect(!use_cfgshiftmask, 1))
         {
             const std::uint32_t replay_buf_prog_len = (kernel_broadcast_b == 1) ? (unpA_partial_face ? 8 : 2) : (unpA_partial_face ? 18 : 12);
             const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
@@ -296,7 +292,8 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         bool use_cfgshiftmask = false;
         if constexpr (Dst == DstSync::SyncFull)
         {
-            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, false>(unpB_partial_face);
+            use_cfgshiftmask =
+                (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, false>(unpB_partial_face, in0_src_format);
         }
         if (!use_cfgshiftmask)
         {
@@ -378,7 +375,14 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
     _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, 0 /*kt_dim*/, false /*set_kt_dim*/, unpA_partial_face, unpB_partial_face);
+        ct_dim,
+        rt_dim,
+        0 /*kt_dim*/,
+        false /*set_kt_dim*/,
+        unpA_partial_face,
+        unpB_partial_face,
+        to_underlying(DataFormat::Float32),
+        to_underlying(DataFormat::Float32));
 }
 
 /**
@@ -397,6 +401,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). A tile shorter than 32 rows is unpacked face by face.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA). A tile shorter than 32 rows is unpacked face by face.
+ * @param in0_src_format: L1 data format of in0. Selects the faster address step; the default selects the GPR step, which suits every format.
+ * @param in1_src_format: L1 data format of in1. Selects the faster address step; the default selects the GPR step, which suits every format.
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
@@ -408,7 +414,9 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     const std::uint32_t rt_dim                  = 1,
     const std::uint32_t kt_dim                  = 1,
     const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
-    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
+    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const std::uint32_t in0_src_format          = to_underlying(DataFormat::Float32),
+    const std::uint32_t in1_src_format          = to_underlying(DataFormat::Float32))
 {
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in1_tensor_shape);
@@ -464,7 +472,7 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     }
 
     _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face);
+        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, in0_src_format, in1_src_format);
 }
 
 /**

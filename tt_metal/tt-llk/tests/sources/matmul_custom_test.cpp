@@ -66,7 +66,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
         _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
-            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+            UNPACK_TRANSPOSE_FACES,
+            CT_DIM,
+            RT_DIM,
+            KT_DIM,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            formats.unpack_B_src,
+            formats.unpack_A_src);
         PROFILER_SYNC();
     }
     // Out of line so the REINIT zone cannot change register allocation of the TILE_LOOP below.
@@ -75,7 +82,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
         START_PERF_MEASURE("REINIT")
         _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
-            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+            UNPACK_TRANSPOSE_FACES,
+            CT_DIM,
+            RT_DIM,
+            KT_DIM,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            formats.unpack_B_src,
+            formats.unpack_A_src);
         PROFILER_SYNC();
         sync_reinit_zone<PERF_RUN_TYPE>();
     }();
@@ -129,9 +143,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t KT_DIM      = params.KT_DIM;
+    const std::uint32_t CT_DIM = params.CT_DIM;
+    const std::uint32_t RT_DIM = params.RT_DIM;
+    const std::uint32_t KT_DIM = params.KT_DIM;
 #endif
 
     {

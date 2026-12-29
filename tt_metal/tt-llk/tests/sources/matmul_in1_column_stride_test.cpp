@@ -54,7 +54,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces_B),
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<>(
+            0 /* transpose */,
+            CT_DIM,
+            RT_DIM,
+            KT_DIM,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            formats.unpack_B_src,
+            formats.unpack_A_src);
         PROFILER_SYNC();
     }
     {
@@ -111,9 +119,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t KT_DIM      = params.KT_DIM;
+    const std::uint32_t CT_DIM = params.CT_DIM;
+    const std::uint32_t RT_DIM = params.RT_DIM;
+    const std::uint32_t KT_DIM = params.KT_DIM;
 #endif
     {
         START_PERF_MEASURE("INIT")
