@@ -3474,15 +3474,64 @@ void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& o
         }
     }
 
-    for (const auto& o : overrides) {
-        auto dfb = get_dataflow_buffer(o.dfb_id);
-        if (dfb->configs_finalized) {
-            // The block layout depends on entry_size: choose it for the new size before update_size checks the size
-            // and recomputes the txn descriptors with it.
-            dfb_choose_block_layout(
-                kernels_, *this, *dfb, dfb_num_dram_banks(context_id_), o.entry_size.value_or(dfb->config.entry_size));
+    // update_size writes the new size before the checks that can reject it. Keep what each DFB held, so that a
+    // rejected override leaves every DFB as it was, including the ones this call already resized.
+    struct PreviousSize {
+        std::shared_ptr<experimental::dfb::detail::DataflowBufferImpl> dfb;
+        uint32_t entry_size;
+        uint32_t num_entries;
+        uint16_t capacity;
+        uint32_t stride_in_entries;
+        dfb_txn_id_descriptor_t producer_txn_descriptor;
+        dfb_txn_id_descriptor_t consumer_txn_descriptor;
+        uint8_t block_banks;
+        bool producer_entry_transfers;
+        bool consumer_entry_transfers;
+    };
+    std::vector<PreviousSize> previous;
+    previous.reserve(overrides.size());
+
+    try {
+        for (const auto& o : overrides) {
+            auto dfb = get_dataflow_buffer(o.dfb_id);
+            previous.push_back(
+                {dfb,
+                 dfb->config.entry_size,
+                 dfb->config.num_entries,
+                 dfb->capacity,
+                 dfb->stride_in_entries,
+                 dfb->producer_txn_descriptor,
+                 dfb->consumer_txn_descriptor,
+                 dfb->block_banks,
+                 dfb->producer_entry_transfers,
+                 dfb->consumer_entry_transfers});
+            if (dfb->configs_finalized) {
+                // The block layout depends on entry_size: choose it for the new size before update_size checks the
+                // size and recomputes the txn descriptors with it.
+                dfb_choose_block_layout(
+                    kernels_,
+                    *this,
+                    *dfb,
+                    dfb_num_dram_banks(context_id_),
+                    o.entry_size.value_or(dfb->config.entry_size));
+            }
+            dfb->update_size(o.entry_size, o.num_entries);
         }
-        dfb->update_size(o.entry_size, o.num_entries);
+    } catch (...) {
+        // Newest first, so a DFB overridden twice ends with its oldest values.
+        for (auto it = previous.rbegin(); it != previous.rend(); ++it) {
+            auto& dfb = *it->dfb;
+            dfb.config.entry_size = it->entry_size;
+            dfb.config.num_entries = it->num_entries;
+            dfb.capacity = it->capacity;
+            dfb.stride_in_entries = it->stride_in_entries;
+            dfb.producer_txn_descriptor = it->producer_txn_descriptor;
+            dfb.consumer_txn_descriptor = it->consumer_txn_descriptor;
+            dfb.block_banks = it->block_banks;
+            dfb.producer_entry_transfers = it->producer_entry_transfers;
+            dfb.consumer_entry_transfers = it->consumer_entry_transfers;
+        }
+        throw;
     }
 
     invalidate_dataflow_buffer_allocation();

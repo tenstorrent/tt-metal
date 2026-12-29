@@ -4,6 +4,8 @@
 
 // DFB re-entry / entry-size / num-entries override runtime tests (legacy-only).
 
+#include <gmock/gmock.h>
+
 #include "dfb_test_common.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "impl/program/program_impl.hpp"
@@ -389,6 +391,124 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowBufferSizeOverrideReenqueue) {
         {.dfb = DFB_NAME, .entry_size = override_entry_size, .num_entries = override_num_entries});
     program.set_program_run_args(run_params);
     enqueue_and_expect_extent(override_entry_size, override_num_entries);
+}
+
+// A DFB size override that Metal rejects must leave every DFB as it was, including a DFB that the same call had
+// already resized. dfb_b sits right after dfb_a, so a ring that grows without a new layout runs into dfb_b.
+TEST_F(UnitMeshAnyDispatchFixture, DataflowBufferRejectedSizeOverrideLeavesDfbUnchanged) {
+    constexpr uint32_t extent_record_bytes = 8 * sizeof(uint32_t);
+    constexpr uint32_t entry_size = 1024;
+    constexpr uint32_t num_entries = 4;
+    // A BLOCKED producer with block_size 2 feeding a STRIDED consumer needs an even num_entries.
+    constexpr uint32_t rejected_num_entries = 5;
+
+    distributed::MeshDevice& mesh_device = this->device();
+    const NodeCoord node{0, 0};
+    const CoreCoord core{0, 0};
+    const DFBSpecName DFB_A{"dfb_a"};
+    const DFBSpecName DFB_B{"dfb_b"};
+    const KernelSpecName PRODUCER{"producer"};
+    const KernelSpecName CONSUMER{"consumer"};
+
+    DataMovementHardwareConfig producer_hw;
+    if (mesh_device.arch() == ARCH::QUASAR) {
+        producer_hw.config_2xx =
+            DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = {DFB_A, DFB_B}};
+    } else {
+        producer_hw.config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{.processor = DataMovementProcessor::RISCV_0};
+    }
+
+    KernelSpec producer_spec{
+        .unique_id = PRODUCER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_extent_probe_dm.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {BlockedProducerOf(DFB_A, "out", /*block_size=*/2), ProducerOf(DFB_B, "b_out")},
+        .compile_time_args = {{"num_tc_snapshots", 1u}, {"rotate_tc", 0u}, {"credits_to_post", 0u}},
+        .runtime_arg_schema = {.runtime_arg_names = {"result_l1_addr"}},
+        .hw_config = producer_hw,
+    };
+    KernelSpec consumer_spec{
+        .unique_id = CONSUMER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/dfb_extent_probe_compute.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {StridedConsumerOf(DFB_A, "in"), ConsumerOf(DFB_B, "b_in")},
+        .compile_time_args =
+            {{"num_tc_snapshots", 1u},
+             {"rotate_tc", 0u},
+             {"drain_producer_rotate_credits", 0u},
+             {"drain_last_tc_credit", 0u},
+             {"num_producers", 1u}},
+        .runtime_arg_schema = {.runtime_arg_names = {"result_l1_addr"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    ProgramSpec spec{
+        .name = "dfb_rejected_size_override",
+        .kernels = {producer_spec, consumer_spec},
+        .dataflow_buffers =
+            {{.unique_id = DFB_A,
+              .entry_size = entry_size,
+              .num_entries = num_entries,
+              .data_format_metadata = tt::DataFormat::Float16_b},
+             {.unique_id = DFB_B,
+              .entry_size = entry_size,
+              .num_entries = num_entries,
+              .data_format_metadata = tt::DataFormat::Float16_b}},
+        .work_units = {{.name = "main", .kernels = {PRODUCER, CONSUMER}, .target_nodes = node}},
+    };
+
+    const distributed::MeshCoordinateRange device_range(mesh_device.shape());
+    distributed::MeshWorkload mesh_workload;
+    mesh_workload.add_program(device_range, Program(mesh_device, spec));
+    Program& program = mesh_workload.get_programs().at(device_range);
+
+    const uint32_t producer_result_l1 = top_of_l1_scratch_addr(mesh_device, 2 * extent_record_bytes);
+    const uint32_t consumer_result_l1 = producer_result_l1 + extent_record_bytes;
+
+    ProgramRunArgs run_params;
+    run_params.kernel_run_args = {
+        {.kernel = PRODUCER,
+         .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", producer_result_l1}})},
+        {.kernel = CONSUMER,
+         .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", consumer_result_l1}})},
+    };
+    program.set_program_run_args(run_params);
+
+    // Enqueues the program and returns dfb_a's {total_num_entries, total_size_bytes} as the device sees them.
+    auto enqueue_and_read_dfb_a_size = [&]() {
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), mesh_workload, /*blocking=*/true);
+        std::vector<uint32_t> record;
+        slow_dispatch::ReadFromL1(mesh_device, core, producer_result_l1, extent_record_bytes, record);
+        return std::make_pair(record[2], record[3]);
+    };
+    const auto declared = std::make_pair(num_entries, num_entries * entry_size);
+    EXPECT_EQ(enqueue_and_read_dfb_a_size(), declared);
+
+    auto dfb_a = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(*DFB_A));
+    auto dfb_b = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(*DFB_B));
+    const uint32_t dfb_a_addr = dfb_a->uniform_alloc_addr();
+    ASSERT_EQ(dfb_b->uniform_alloc_addr(), dfb_a_addr + num_entries * entry_size) << "dfb_b must follow dfb_a";
+
+    auto expect_rejected_and_unchanged = [&](const ProgramRunArgs& rejected) {
+        EXPECT_THAT(
+            [&] { program.update_program_run_args(rejected); },
+            ::testing::ThrowsMessage<std::runtime_error>(
+                ::testing::HasSubstr("must be divisible by block_size * num_producers")));
+        EXPECT_EQ(dfb_a->config.num_entries, num_entries);
+        EXPECT_EQ(dfb_b->config.num_entries, num_entries);
+        EXPECT_EQ(enqueue_and_read_dfb_a_size(), declared);
+        EXPECT_EQ(dfb_a->uniform_alloc_addr(), dfb_a_addr);
+    };
+
+    ProgramRunArgs rejected;
+    rejected.dfb_run_overrides.push_back({.dfb = DFB_A, .num_entries = rejected_num_entries});
+    expect_rejected_and_unchanged(rejected);
+
+    // The valid override of dfb_b comes first in the same call, so it must be undone too.
+    rejected.dfb_run_overrides = {
+        {.dfb = DFB_B, .num_entries = 2 * num_entries}, {.dfb = DFB_A, .num_entries = rejected_num_entries}};
+    expect_rejected_and_unchanged(rejected);
 }
 
 }  // namespace tt::tt_metal
