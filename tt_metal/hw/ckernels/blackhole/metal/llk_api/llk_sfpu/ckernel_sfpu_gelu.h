@@ -413,9 +413,15 @@ sfpi_inline sfpi::vFloat _sfpu_gelu_tanh_u_() {
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_tanh() {
     if constexpr (!is_fp32_dest_acc_en) {
-        // 16-bit DEST holds BF16 here, as this body's own BF16 store assumes: the fitted kernel
-        // (ckernel_sfpu_gelu_tanh_bf16.h) runs on every thread. FP32 DEST keeps this body.
-        calculate_gelu_tanh_bf16<ITERATIONS>();
+        // The fitted BF16 kernel multiplies a negative input by an exponential
+        // that can be zero. Feed GELU's limiting value to avoid -inf * 0.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            v_if(sfpi::as<sfpi::vUInt>(x) == 0xFF800000u) { sfpi::dst_reg[0] = sfpi::vFloat(-0.0f); }
+            v_endif;
+            calculate_gelu_tanh_bf16<1>();
+        }
         return;
     }
 #pragma GCC unroll 8
