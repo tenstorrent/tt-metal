@@ -359,15 +359,7 @@ inline void calculate_gelu() {
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_tanh() {
     if constexpr (!is_fp32_dest_acc_en) {
-        // The fitted BF16 kernel multiplies a negative input by an exponential
-        // that can be zero. Feed GELU's limiting value to avoid -inf * 0.
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat x = sfpi::dst_reg[0];
-            v_if(sfpi::as<sfpi::vUInt>(x) == 0xFF800000u) { sfpi::dst_reg[0] = sfpi::vFloat(-0.0f); }
-            v_endif;
-            calculate_gelu_tanh_bf16<1>();
-        }
+        calculate_gelu_tanh_bf16<ITERATIONS>();
         return;
     }
 #pragma GCC unroll 8
@@ -426,12 +418,14 @@ inline void calculate_gelu_tanh() {
     }
 }
 
-// Only the FP32 path uses the programmable reciprocal constants.
+// FP32 uses reciprocal constants, while BF16 uses an exact infinity encoding.
 template <bool is_fp32_dest_acc_en = true>
 inline void gelu_tanh_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     if constexpr (is_fp32_dest_acc_en) {
         sfpu_reciprocal_init<false>();
+    } else {
+        sfpi::vConstIntPrgm0 = -8388608;  // Negative infinity bits as int32.
     }
 }
 
