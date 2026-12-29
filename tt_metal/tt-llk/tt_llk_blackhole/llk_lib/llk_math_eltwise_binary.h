@@ -359,9 +359,21 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
         }
         else
         {
-            // NONE/ROW/SCALAR: MOP handles all faces, fidelity requires one run per source bank
-            const std::uint32_t num_banks     = is_whole_tile_bank<src_b_bcast_type, src_dvalid>(tensor_shape) ? 1 : tensor_shape.total_num_faces();
-            const std::uint32_t fidelity_loop = high_fidelity ? num_banks : 1;
+            if constexpr (high_fidelity && src_dvalid == SrcDvalid::PerTile)
+            {
+                // The MOP runs every fidelity phase over the whole tile. Kept apart from the loop below, which is
+                // TRISC-bound for short faces.
+                if (is_whole_tile_bank<src_b_bcast_type, src_dvalid>(tensor_shape))
+                {
+                    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+                    clear_dst_reg_addr();
+                    return;
+                }
+            }
+
+            // NONE/ROW/SCALAR: MOP handles all faces, fidelity requires multiple runs
+            const std::uint32_t num_faces     = tensor_shape.total_num_faces();
+            const std::uint32_t fidelity_loop = high_fidelity ? num_faces : 1;
 #pragma GCC unroll 0
             for (std::uint32_t i = 0; i < fidelity_loop; i++)
             {
