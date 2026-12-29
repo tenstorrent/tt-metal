@@ -142,8 +142,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res              = params.buffer_Res;
 #endif
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-        formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM * TEST_FACE_C_DIM * num_faces /*tile_size*/, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
-    _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(formats.pack_dst, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
+        formats.pack_src,
+        formats.pack_dst,
+        TEST_FACE_R_DIM * TEST_FACE_C_DIM * num_faces /*tile_size*/,
+        ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
+    _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(formats.pack_dst, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
     _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>();
 
     for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(NUM_BLOCKS); ++block)
