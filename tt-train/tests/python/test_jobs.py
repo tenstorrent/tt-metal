@@ -1535,51 +1535,14 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
 
 
 @pytest.mark.requires_device
-def test_a_non_hf_model_and_qwen3_train_through_training_job(qwen3_hf_dir, registries):
-    """Built-in Qwen3 and a custom non-HF ModelProvider (no model_source, exports_hf=False) train through TrainingJob."""
+def test_qwen3_trains_through_training_job(qwen3_hf_dir):
+    """Built-in Qwen3 trains through TrainingJob (non-HF ModelProvider is covered in test_jobs_checkpoint.py)."""
     from hf_io_test_helpers import QWEN3_VOCAB
-    from sft_test_helpers import tiny_llama
 
     qwen_rec = Record()
     run_job(TrainingJob([qwen_rec], dataset=provider(vocab=QWEN3_VOCAB)), job_config(qwen3_hf_dir, max_steps=2))
     qwen_losses = [qwen_rec.step_losses[s] for s, _ in qwen_rec.of("step")]
-    assert len(qwen_losses) == 2 and all(math.isfinite(x) and x > 0 for x in qwen_losses)
-
-    class RandomLlamaProvider:
-        Options = EmptyOptions
-        tokenizer = None
-        base_model = None
-        exports_hf = False
-
-        def __init__(self, settings, mesh):
-            self.seq = settings.max_sequence_length
-
-        def build(self):
-            model = tiny_llama(num_hidden_layers=1, vocab_size=128, seq_len=self.seq)
-            return BuiltModel(model=model, base=model, hf_spec=None, hf_source_dir=None)
-
-    register_model_provider("random_llama", RandomLlamaProvider)
-    non_hf = {
-        "training_config": {
-            "seed": 0,
-            "batch_size": 2,
-            "validation_batch_size": 2,
-            "max_steps": 2,
-            "eval_every": 0,
-            "optimizer": {"type": "AdamW", "lr": 1e-3},
-            "sft_config": {
-                "model": {"provider": "random_llama"},
-                "data": {"provider": "in_memory"},
-                "eval_on_start": False,
-                "eval_on_end": False,
-            },
-        },
-        "transformer_config": {"max_sequence_length": SEQ},
-    }
-    rec = Record()
-    run_job(TrainingJob([rec], dataset=provider()), non_hf)
-    losses = [rec.step_losses[step] for step, _ in rec.of("step")]
-    assert len(losses) == 2 and all(math.isfinite(x) and x > 0 for x in losses) and rec.of("end") == [()]
+    assert len(qwen_losses) == 2 and all(math.isfinite(x) and x > 0 for x in qwen_losses) and qwen_rec.of("end") == [()]
 
 
 @pytest.mark.timeout(600)
