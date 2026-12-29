@@ -899,6 +899,15 @@ SparseMatmulDeviceOperation::tensor_return_value_t sparse_matmul(
         // request whose matmul is then rejected leaves the prefetcher blocked on a pipe ring nothing
         // drains, and stop_tensor_prefetcher hangs behind it.
         SparseMatmulDeviceOperation::validate_on_program_cache_miss(params, inputs);
+        std::optional<Tensor>& output = inputs.optional_output_tensors.at(0);
+        if (!output.has_value()) {
+            // Launch zero-fills a supplied output, so only allocate it here.
+            output = create_device_tensor(
+                SparseMatmulDeviceOperation::compute_output_specs(params, inputs).at(0), input_tensor_a.device());
+        }
+        input_tensor_a.mesh_buffer().address();
+        (indices.has_value() ? *indices : sparsity).mesh_buffer().address();
+        output->mesh_buffer().address();
         queue_in1_tensor_prefetcher_request(params, inputs);
     }
     return ttnn::device_operation::launch<SparseMatmulDeviceOperation>(params, inputs);

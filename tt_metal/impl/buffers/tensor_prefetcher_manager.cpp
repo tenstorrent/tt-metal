@@ -631,7 +631,16 @@ SelectorLocation resolve_group_selector(
             const CoreCoord xy = cluster.get_soc_desc(device->id())
                                      .get_preferred_worker_core_for_dram_view(static_cast<int>(channel), /*noc=*/0);
             here.noc_xy = pack_virtual_xy(xy);
-            here.addr = static_cast<uint32_t>(mask.mesh_buffer().get_reference_buffer()->page_address(0, 0));
+            constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+            const Buffer* reference = mask.mesh_buffer().get_reference_buffer();
+            const DeviceAddr address = reference->page_address(0, 0);
+            const DeviceAddr size = reference->aligned_size_per_bank();
+            TT_FATAL(
+                address <= kMax32 && size <= (kMax32 + 1) - address,
+                "Tensor prefetcher input {}: DRAM selector end address {:#x} exceeds 4 GB",
+                tensor_idx,
+                static_cast<__uint128_t>(address) + size);
+            here.addr = static_cast<uint32_t>(address);
         } else if (memory_config.buffer_type() == BufferType::L1 && !memory_config.is_sharded()) {
             // Page 0 of an interleaved buffer sits in bank 0, here the L1 bank of one worker core.
             const Buffer* reference = mask.mesh_buffer().get_reference_buffer();

@@ -2717,6 +2717,11 @@ MatmulDeviceOperation::tensor_return_value_t matmul(
         }
         inputs.optional_output_tensors.at(0) = std::move(C);
         MatmulDeviceOperation::validate_on_program_cache_miss(normalized_attributes, inputs);
+        input_tensor_a.mesh_buffer().address();
+        inputs.optional_output_tensors.at(0)->mesh_buffer().address();
+        if (bias.has_value()) {
+            bias->mesh_buffer().address();
+        }
         queue_B_tensor_prefetcher_request(normalized_attributes, inputs);
     }
     return ttnn::device_operation::launch<MatmulDeviceOperation>(normalized_attributes, inputs);
