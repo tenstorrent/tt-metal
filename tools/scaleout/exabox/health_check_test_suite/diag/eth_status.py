@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Phase 6: the ETH status read (every on-host ETH link, read twice with tt-triage).
+"""Phase 6: the ETH status read (every ETH link, read twice with tt-triage).
 
 ``tools/triage/triage.py`` runs ``check_eth_status`` over every chip twice,
 ETH_STATUS_INTERVAL_S apart, and the two reads are judged against the BH Galaxy
@@ -18,7 +18,8 @@ UBB port map (``galaxy.UBB_ETH_PORTS``):
 The QSFP cabling is described, never judged: it differs from host to host, and a
 port linked on no UBB has no cable, a cable to another host or dead cables, which
 nothing here can tell apart. A port linked on some UBBs and not on the others is
-a WARN, since UBBs are normally cabled alike.
+a WARN, since UBBs are normally cabled alike. Links to other hosts are checked like
+the rest, but are not part of the cabling described.
 
 Nothing in this phase resets or writes to the unit; it reads the links as found.
 That is also why it reads the PCIe state from sysfs before opening any chip, and
@@ -87,6 +88,8 @@ RETRAIN_WARN_TOTAL = 3  # since the last reset
 IDLE_PORT_STATES = frozenset({"unused", "disabled", "not connected"})
 # Port states that leave the port itself unjudged.
 ODD_PORT_STATES = frozenset({"Unknown", "Invalid", "Unsupported FW"})
+# check_eth_status's Peer for a link that leads to another host.
+OUTSIDE = "outside"
 
 TT_PCI_VENDOR = "0x1e52"
 PCI_COMMAND_MEMORY = 0x2  # Command register bit: memory space decoding on
@@ -334,6 +337,7 @@ class EthLink:
     crc: int | None
     uncorr: int | None
     err_stat: int | None
+    peer: str | None  # where the link leads; None from older triage, which lists on-host links only
 
     @property
     def idle(self) -> bool:
@@ -350,6 +354,10 @@ def parse_eth_links(tables: Tables) -> dict[tuple[int, str], EthLink]:
         loc = ETH_LOC_RE.fullmatch(cell(row, "loc") or "")
         if dev is None or loc is None:
             continue
+        # Triage lists every port. No peer means no trained link when triage started: the port is unused or empty, or
+        # its link is dead, which the topology checks report where they know that a link belongs there.
+        if "peer" in col and cell(row, "peer") is None:
+            continue
         links[dev, loc.group(1)] = EthLink(
             dev=dev,
             noc=loc.group(1),
@@ -362,6 +370,7 @@ def parse_eth_links(tables: Tables) -> dict[tuple[int, str], EthLink]:
             crc=_int(cell(row, "crc errors")),
             uncorr=_int(cell(row, "uncorr cw")),
             err_stat=_int(cell(row, "err_stat")),
+            peer=cell(row, "peer"),
         )
     return links
 
@@ -721,7 +730,7 @@ def _counter_checks(
 def _topology_checks(
     now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, str], chips_on_pcie: int, cabled: frozenset | None = None
 ) -> list[Check]:
-    live = [l for l in now.values() if not l.idle]
+    live = [l for l in now.values() if not l.idle and l.peer != OUTSIDE]
     slot: dict[tuple[int, int], int] = {}
     for dev, bdf in chip_bdfs.items():
         pos = parse_bdf_physical(bdf)
@@ -742,6 +751,8 @@ def _topology_checks(
         ]
 
     linked = {(l.dev, l.channel) for l in live}
+    # A QSFP lane that leads to another host is not part of this host's cabling, but its cable works.
+    linked_qsfp = linked | {(l.dev, l.channel) for l in now.values() if not l.idle and l.peer == OUTSIDE}
     builtin_off: list[str] = []
     builtin_findings: list[str] = []
     half: list[str] = []
@@ -751,11 +762,12 @@ def _topology_checks(
     bi_have = bi_total = 0
     for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
         for tray in range(1, 5):
-            off = [(asic, ch) for asic, ch in lanes if (slot[tray, asic], ch) not in linked]
+            working = linked_qsfp if ptype == "QSFP_DD" else linked
+            off = [(asic, ch) for asic, ch in lanes if (slot[tray, asic], ch) not in working]
             lanes_txt = ", ".join(f"U{asic} ch{ch}" for asic, ch in off)
             port = f"UBB{tray} {format_port(ptype, pid)}"
             if ptype == "QSFP_DD":
-                qsfp_lanes.setdefault(pid, {})[tray] = len(lanes) - len(off)
+                qsfp_lanes.setdefault(pid, {})[tray] = sum((slot[tray, asic], ch) in linked for asic, ch in lanes)
                 hard = any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
                 if 0 < len(off) < len(lanes):
                     have = f"{len(lanes) - len(off)} of {len(lanes)} lanes"

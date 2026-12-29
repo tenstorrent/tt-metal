@@ -34,8 +34,7 @@ FW_FIELDS = (("fw_bundle_version", "FW bundle"), ("cm_fw", "CM FW"), ("eth_fw", 
 
 NOT_CHECKED = (
     "whether the cabling is the one this host is meant to have: only the people who cabled it know",
-    "a QSFP port linked on no UBB: no cable, a cable to another host and dead cables look the same from here",
-    "links to other hosts: check_eth_status lists on-host links only",
+    "a QSFP port with no link that no cabling descriptor names: no cable and a dead cable look the same from here",
     "where each cable goes: the far end of a link is not read, so cables in the wrong ports can look healthy",
     "traffic: a fabric router can wedge on a link that still reads healthy",
 )

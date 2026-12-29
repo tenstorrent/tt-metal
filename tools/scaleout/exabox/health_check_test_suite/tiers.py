@@ -83,7 +83,7 @@ class Tier:
     # First-step triage tools: names from TRIAGE_TOOLS.
     triage: tuple[str, ...] = ()
 
-    # Read every on-host ETH link twice with tt-triage's check_eth_status and
+    # Read every ETH link twice with tt-triage's check_eth_status and
     # judge the two reads (diag/eth_status.py). It opens every chip, so it sits
     # after the post-test reset like the triage tools; it never resets, and
     # stops before opening a chip if one has dropped off PCIe.

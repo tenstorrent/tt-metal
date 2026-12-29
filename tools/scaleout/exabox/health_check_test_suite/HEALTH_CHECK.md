@@ -8,7 +8,7 @@ invokes the `unit_tests_deployment` gtest binary, and on the longer tiers folds
 in the pytest stress tests, the first-step triage tools, the QSFP tests and the
 sys-triage bundle; `daily`, `weekly` and `full` end their tests with the galaxy
 load (the bus-bar and links tests), longer on each. The
-`flash` tier reads every on-host ETH link twice with tt-triage instead, with no
+`flash` tier reads every ETH link twice with tt-triage instead, with no
 resets and no tests, then collects the sys-triage bundle. Every tier ends with
 the ERISC debug dump of the ETH firmware on every ETH core. Emits a single JSON
 report with per-check PASS/WARN/FAIL/SKIP status grouped by IP.
@@ -618,7 +618,7 @@ in the container's PID namespace — the holder count is right, the names are no
 
 ## ETH status phase
 
-`flash` and `full` read every on-host ETH link twice with tt-triage's `check_eth_status`,
+`flash` and `full` read every ETH link twice with tt-triage's `check_eth_status`,
 30 s apart, and judge the two reads against the BH Galaxy UBB port map. It is
 `diag/eth_status.py`; whether a tier runs it is `eth_status` in `tiers.py`.
 
@@ -672,10 +672,13 @@ judged, since the links to it cannot come up.
 ### What is judged and what is described
 
 The link checks read `Port Status`, the live `Link` state and `Heartbeat` of
-every eth core triage lists. The counter checks compare the two reads: the FEC,
-CRC and retrain counters only go up until the chips are reset, so what they did
-in 30 s is the reading, not their totals. A counter that went down means that
-chip was reset between the reads, and its link is not rated.
+every link, inside this host or to another one. Triage lists every port; one
+with no `Peer` had no trained link when triage started. It is unused, empty or
+its link is dead, and only the topology checks judge it, where they know that a
+link belongs there. The counter checks compare the two reads: the FEC, CRC and
+retrain counters only go up until the chips are reset, so what they did in 30 s
+is the reading, not their totals. A counter that went down means that chip was
+reset between the reads, and its link is not rated.
 
 The topology checks use `UBB_ETH_PORTS` in `diag/galaxy.py`, the UBB_BLACKHOLE
 port map from tt-metal's `tools/scaleout/board/board.cpp`. Its **built-in**
@@ -724,7 +727,8 @@ cabled alike.
 
 - Whether the cabling is the one the host is meant to have; only the people who
   cabled it know.
-- Links to other hosts: `check_eth_status` lists on-host links only.
+- A QSFP port with no link that no cabling descriptor names: no cable and a
+  dead cable look the same from here.
 - Where each cable goes: the far end of a link is not read, so cables in the
   wrong ports can look healthy. The [QSFP tests](#qsfp-tests-phase) compare
   partners.
