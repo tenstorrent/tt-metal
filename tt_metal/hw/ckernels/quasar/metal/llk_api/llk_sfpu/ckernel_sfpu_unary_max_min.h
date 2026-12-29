@@ -20,6 +20,9 @@ namespace sfpu {
 // Sign-magnitude has no encoding for INT32_MIN (0x80000000 is -0 there).
 constexpr std::uint32_t UNARY_MAX_MIN_INT32_MIN_BITS = 0x80000000u;
 
+// The compute API (unary_max*_tile, unary_min*_tile) calls this kernel once per face on this architecture.
+inline constexpr bool unary_max_min_whole_tile = false;
+
 /**
  * @brief out = max(x, value) or min(x, value), one SFPSWAP per row.
  *

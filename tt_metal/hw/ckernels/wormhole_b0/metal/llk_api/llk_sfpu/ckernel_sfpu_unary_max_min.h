@@ -11,6 +11,10 @@
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
+
+// The compute API (unary_max*_tile, unary_min*_tile) calls these kernels once per face on this architecture.
+inline constexpr bool unary_max_min_whole_tile = false;
+
 sfpi_inline void load_value_param_float(uint value) { sfpi::vConstIntPrgm0 = value; }
 
 template <bool IS_MAX_OP>
