@@ -2091,6 +2091,23 @@ bool same_inputs(const PlanInputs& a, const PlanInputs& b) {
 }
 
 // make_plan: the plan, or the folded / stacked plan where the fold rule takes it, then the full-packet rule
+std::vector<uint64_t> resource_key_of(const Plan& plan, const PlanInputs& in) {
+    std::vector<CoreCoord> cells;
+    for (const auto& per_d : plan.ports) {
+        for (const auto& pc : per_d) {
+            cells.push_back(pc.cell);
+        }
+    }
+    std::sort(cells.begin(), cells.end());
+    std::vector<uint64_t> key{in.mesh_rows, in.mesh_cols};
+    for (const auto& c : cells) {
+        key.push_back(c.x);
+        key.push_back(c.y);
+    }
+    key.insert(key.end(), plan.rect.begin(), plan.rect.end());
+    return key;
+}
+
 Plan make_plan(const PlanInputs& in) {
     const PlanOverrides& ov = in.overrides;
     Built built = make_plan_s1(in, ov);
@@ -2114,6 +2131,7 @@ Plan make_plan(const PlanInputs& in) {
     }
     built = full_packets(std::move(built), in, ov);
     derive_tables(built.plan, in.max_payload_bytes);
+    built.plan.resource_key = resource_key_of(built.plan, in);
     return std::move(built.plan);
 }
 
@@ -2293,10 +2311,9 @@ std::shared_ptr<const StripPlan> solve_strip(tt::tt_metal::distributed::MeshDevi
                         tt::CoreType::WORKER);
                     TT_FATAL(!args.empty(), "matmul_reduce_scatter: the fabric connection appended no args");
                     const uint32_t chan = args[0];
-                    eth[{flat(coord), d, l}] =
-                        known && chan < maps.arch_eth.size()
-                            ? std::optional<std::pair<uint32_t, uint32_t>>(maps.arch_eth[chan])
-                            : std::nullopt;
+                    eth[{flat(coord), d, l}] = known && chan < maps.arch_eth.size()
+                                                   ? std::optional<std::pair<uint32_t, uint32_t>>(maps.arch_eth[chan])
+                                                   : std::nullopt;
                 }
             }
         }

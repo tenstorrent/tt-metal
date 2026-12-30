@@ -4,6 +4,7 @@
 #include "matmul_reduce_scatter_program_factory.hpp"
 
 #include <algorithm>
+#include <list>
 #include <map>
 #include <memory>
 #include <string>
@@ -241,7 +242,25 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> mrs_units_of(
 // ---------------------------------------------------------------------------------------------------- per-mesh state
 
 const PieceMeshResources& piece_mesh_resources(MeshDevice& mesh, const planner::Plan& plan) {
-    static ttsl::Indestructible<std::map<std::vector<uint64_t>, PieceMeshResources>> cache;
+    // A list: the references handed out stay valid when an entry is added. Few entries (port and rect layouts).
+    struct Entry {
+        int mesh_id;
+        std::vector<uint64_t> key;
+        PieceMeshResources resources;
+    };
+    static ttsl::Indestructible<std::list<Entry>> cache;
+    const int mesh_id = mesh.id();
+    auto& entries = cache.get();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->mesh_id == mesh_id && it->key == plan.resource_key) {
+            if (it->resources.mailbox.is_allocated()) {
+                return it->resources;
+            }
+            // a caller deallocated the cached mailbox: rebuild (the Python's check)
+            entries.erase(it);
+            break;
+        }
+    }
     std::vector<CoreCoord> port_cells;
     for (const auto& per_d : plan.ports) {
         for (const auto& pc : per_d) {
@@ -249,23 +268,6 @@ const PieceMeshResources& piece_mesh_resources(MeshDevice& mesh, const planner::
         }
     }
     std::sort(port_cells.begin(), port_cells.end());
-    std::vector<uint64_t> key{static_cast<uint64_t>(mesh.id()), mesh.shape()[0], mesh.shape()[1]};
-    for (const auto& c : port_cells) {
-        key.push_back(c.x);
-        key.push_back(c.y);
-    }
-    key.insert(key.end(), plan.rect.begin(), plan.rect.end());
-
-    auto& map = cache.get();
-    auto it = map.find(key);
-    // a caller may have deallocated the cached mailbox: rebuild (the Python's check)
-    if (it != map.end() && !it->second.mailbox.is_allocated()) {
-        map.erase(it);
-        it = map.end();
-    }
-    if (it != map.end()) {
-        return it->second;
-    }
     const CoreRangeSet port_crs = mrs_cells(port_cells);
     const auto n_ports = static_cast<uint32_t>(port_cells.size());
     constexpr uint32_t kMailboxWords = 4;
@@ -289,10 +291,12 @@ const PieceMeshResources& piece_mesh_resources(MeshDevice& mesh, const planner::
         ttnn::global_semaphore::create_global_semaphore(&mesh, rect_crs, 0)};
     // every chip's counters and mailboxes are zero before any chip's first call can increment a neighbour's
     tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
-    auto [pos, inserted] = map.emplace(
-        key,
-        PieceMeshResources{.mailbox = std::move(mailbox), .ready = std::move(ready), .arrived = std::move(arrived)});
-    return pos->second;
+    entries.push_back(Entry{
+        .mesh_id = mesh_id,
+        .key = plan.resource_key,
+        .resources = PieceMeshResources{
+            .mailbox = std::move(mailbox), .ready = std::move(ready), .arrived = std::move(arrived)}});
+    return entries.back().resources;
 }
 
 const StripMeshResources& strip_mesh_resources(MeshDevice& mesh, const planner::StripPlan& plan) {
@@ -371,28 +375,24 @@ std::shared_ptr<const planner::Plan> plan_of(
     in.l1_bank_bytes =
         static_cast<uint32_t>(mesh->allocator()->get_statistics(BufferType::L1).total_allocatable_size_bytes);
     // the outputs' shapes, as the entry allocates them: every L1-interleaved one takes its pages out of the budget
-    const uint32_t G = attrs.cluster_axis == 0 ? in.mesh_rows : in.mesh_cols;
-    const auto& logical = t.input_tensor.logical_shape();
-    std::vector<uint32_t> out_dims(logical.cbegin(), logical.cend());
-    out_dims.back() = t.weight.logical_shape()[-1];
-    out_dims[out_dims.size() + attrs.scatter_dim] /= G;
+    const auto& mc_hi = attrs.split_memory_config.has_value() ? *attrs.split_memory_config : attrs.output_memory_config;
+    const bool lo_l1 = attrs.output_memory_config.buffer_type() == BufferType::L1;
+    const bool hi_l1 = attrs.split_width.has_value() && mc_hi.buffer_type() == BufferType::L1;
     std::vector<ttnn::Shape> l1_shapes;
-    if (!attrs.split_width.has_value()) {
-        if (attrs.output_memory_config.buffer_type() == BufferType::L1) {
+    if (lo_l1 || hi_l1) {
+        const uint32_t G = attrs.cluster_axis == 0 ? in.mesh_rows : in.mesh_cols;
+        const auto& logical = t.input_tensor.logical_shape();
+        std::vector<uint32_t> out_dims(logical.cbegin(), logical.cend());
+        out_dims.back() = t.weight.logical_shape()[-1];
+        out_dims[out_dims.size() + attrs.scatter_dim] /= G;
+        const uint32_t width = out_dims.back();
+        if (lo_l1) {
+            out_dims.back() = attrs.split_width.value_or(width);
             l1_shapes.emplace_back(out_dims);
         }
-    } else {
-        auto lo = out_dims;
-        auto hi = out_dims;
-        lo.back() = *attrs.split_width;
-        hi.back() = out_dims.back() - *attrs.split_width;
-        if (attrs.output_memory_config.buffer_type() == BufferType::L1) {
-            l1_shapes.emplace_back(lo);
-        }
-        const auto& mc_hi =
-            attrs.split_memory_config.has_value() ? *attrs.split_memory_config : attrs.output_memory_config;
-        if (mc_hi.buffer_type() == BufferType::L1) {
-            l1_shapes.emplace_back(hi);
+        if (hi_l1) {
+            out_dims.back() = width - *attrs.split_width;
+            l1_shapes.emplace_back(out_dims);
         }
     }
     in.l1_out_bytes =

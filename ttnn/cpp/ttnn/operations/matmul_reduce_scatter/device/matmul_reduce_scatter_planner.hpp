@@ -104,6 +104,8 @@ struct Plan {
     std::array<std::array<PortCell, 2>, 2> ports{};     // [d][l] (port_layout), L == 2
     uint32_t pack_bits = 0, pk_tiles = 1, pk_look = 1;  // pack_packets
     bool span_shared = false;                           // _shared_lines_match on two live halves
+    // what the per-mesh state of the piece path depends on besides the mesh id: mesh shape, sorted port cells, rect
+    std::vector<uint64_t> resource_key;
     uint32_t partial_slots() const { return std::max(finish_lag + 1, merge != 0 ? 2u : 1u); }
 };
 

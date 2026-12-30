@@ -130,8 +130,8 @@ void kernel_main() {
     // the port's staging ring ends where cb_finished ends (the port core holds no matmul CB below it: free L1)
     const uint32_t fin_end = get_read_ptr(cb_finished) + d_fin * P * out_tile_bytes;
     for (uint32_t d = 0; d < 2; ++d) {
-        const uint32_t port = mrs_args::writer_common::PORT0 +
-                              mrs_args::writer_common::WORDS_PER_PORT * (mrs_args::writer_common::PORT_LINKS * d + link);
+        const uint32_t port = mrs_args::writer_common::PORT0 + mrs_args::writer_common::WORDS_PER_PORT *
+                                                                   (mrs_args::writer_common::PORT_LINKS * d + link);
         const uint32_t xy = get_common_arg_val<uint32_t>(port);
         const uint32_t pw = get_common_arg_val<uint32_t>(port + 1);
         push_i[d] = (core >> (core_word::W_INDEX_SHIFT + 8 * d)) & 0xFF;

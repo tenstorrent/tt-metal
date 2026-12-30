@@ -257,8 +257,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> matmul_reduce_scatter(
     const auto rank = static_cast<int32_t>(input_tensor.logical_shape().rank());
     const int32_t sd =
         (scatter_dim >= -rank && scatter_dim < rank && scatter_dim >= 0) ? scatter_dim - rank : scatter_dim;
-    const int32_t links_axis =
-        num_links.has_value() ? *num_links : static_cast<int32_t>(resolved_links(*mesh, cluster_axis, topology).links);
+    const LinkState* resolved = num_links.has_value() ? nullptr : &resolved_links(*mesh, cluster_axis, topology);
+    const int32_t links_axis = num_links.has_value() ? *num_links : static_cast<int32_t>(resolved->links);
 
     const tt::tt_metal::ComputeConfigDescriptor cfg =
         compute_kernel_config.has_value()
@@ -287,7 +287,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> matmul_reduce_scatter(
     operations::matmul_reduce_scatter::check_support(attrs, input_tensor, weight);
 
     // _check_call (ValueError)
-    const LinkState& st = resolved_links(*mesh, cluster_axis, topology);
+    const LinkState& st = resolved != nullptr ? *resolved : resolved_links(*mesh, cluster_axis, topology);
     const uint32_t G = mesh->shape()[attrs.cluster_axis];
     check_call_shapes(input_tensor, weight, sd, G, memory_config, split_width, split_memory_config);
     const int32_t links = num_links.has_value() ? *num_links : static_cast<int32_t>(st.links);
@@ -306,10 +306,9 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> matmul_reduce_scatter(
     // Per-mesh resources (owned by the mesh), created before the call allocates anything; then the DRAM landing pages,
     // when the plan needs them. Those belong to this call and are freed when it returns, like any op's intermediates.
     std::optional<tt::tt_metal::TensorSpec> landing_spec;
-    if (operations::matmul_reduce_scatter::uses_strip_path(attrs, inputs)) {
-        const auto plan = operations::matmul_reduce_scatter::strip_plan_of(attrs, inputs);
-        operations::matmul_reduce_scatter::strip_mesh_resources(*mesh, *plan);
-        landing_spec = operations::matmul_reduce_scatter::landing_spec_of(*plan);
+    if (const auto strip = operations::matmul_reduce_scatter::strip_path_plan(attrs, inputs)) {
+        operations::matmul_reduce_scatter::strip_mesh_resources(*mesh, *strip);
+        landing_spec = operations::matmul_reduce_scatter::landing_spec_of(*strip);
     } else {
         const auto plan = operations::matmul_reduce_scatter::plan_of(attrs, inputs);
         operations::matmul_reduce_scatter::piece_mesh_resources(*mesh, *plan);

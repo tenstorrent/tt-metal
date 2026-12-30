@@ -139,8 +139,13 @@ void check_output_tensors(const MatmulReduceScatterParams& attrs, const MatmulRe
     }
 }
 
+std::shared_ptr<const planner::StripPlan> strip_path_plan(
+    const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t) {
+    return planner::strip_eligible(attrs, t.input_tensor, t.weight) ? strip_plan_of(attrs, t) : nullptr;
+}
+
 bool uses_strip_path(const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t) {
-    return planner::strip_eligible(attrs, t.input_tensor, t.weight) && strip_plan_of(attrs, t) != nullptr;
+    return strip_path_plan(attrs, t) != nullptr;
 }
 
 MatmulReduceScatterDeviceOperation::program_factory_t MatmulReduceScatterDeviceOperation::select_program_factory(

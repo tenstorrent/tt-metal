@@ -98,12 +98,13 @@ constexpr std::array<std::pair<const char*, StrField>, 5> kStrKeys{{
     {"fs_r", &PlanOverrides::fs_r},
 }};
 
-// The package's PLAN_OVERRIDES, read at call time (a test mutates it in place). Keys outside the planner's PLAN_KEYS
+// The package's PLAN_OVERRIDES, read at call time (a test mutates it in place, never rebinds it, so the dict object is
+// looked up once). Keys outside the planner's PLAN_KEYS
 // and None values are ignored, as the Python entry did. Called with the GIL held.
 PlanOverrides read_plan_overrides() {
-    static const nb::object* package =
-        new nb::object(nb::module_::import_("ttnn.operations.matmul_reduce_scatter.matmul_reduce_scatter"));
-    const nb::dict overrides = nb::cast<nb::dict>(package->attr("PLAN_OVERRIDES"));
+    static const nb::dict* package_overrides = new nb::dict(nb::cast<nb::dict>(
+        nb::module_::import_("ttnn.operations.matmul_reduce_scatter.matmul_reduce_scatter").attr("PLAN_OVERRIDES")));
+    const nb::dict& overrides = *package_overrides;
     PlanOverrides result;
     if (overrides.empty()) {
         return result;
