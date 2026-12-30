@@ -8,7 +8,7 @@ Both tensors are flattened: isin treats each of them as one 1-D list of values i
 
 ## Brief Functional Description
 
-The operation returns a mask with one value for each value of `elements`: True if the value is in `test_elements`, False otherwise, or the opposite with `invert=True`. The mask is a `uint32` tensor (`0xFFFFFFFF` for True, `0` for False) with the shape, layout and memory configuration of `elements` (unless `out` is given). The shape of `test_elements` does not matter; all of its values are used.
+The operation returns a mask with one value for each value of `elements`: True if the value is in `test_elements`, False otherwise, or the opposite with `invert=True`. The mask is a `uint32` tensor (`0xFFFFFFFF` for True, `0` for False) with the shape and layout of `elements`, in the memory configuration of `elements` or the one given as `memory_config` (unless `out` is given). The shape of `test_elements` does not matter; all of its values are used.
 
 ```
 elements      = [[1, 2, 3],
@@ -28,6 +28,7 @@ isin(elements, test_elements, invert=True) -> [[T, F, T],
 - **assume_unique** (bool, optional, keyword-only): Accepted, but it has no effect. Defaults to False.
 - **invert** (bool, optional, keyword-only): If True, marks the values that are **not** in `test_elements`. Defaults to False.
 - **out** (Tensor, optional, keyword-only): Preallocated `uint32` tensor for the result; see [Preallocated output](#preallocated-output-out). Defaults to None.
+- **memory_config** (MemoryConfig, optional, keyword-only): Memory configuration of the result, interleaved or sharded, in DRAM or L1. Ignored when `out` is given. Defaults to None, which uses the memory configuration of `elements`.
 
 ### Usage
 
@@ -48,9 +49,10 @@ const ttnn::Tensor test_elements = ...;
 const bool assume_unique = false;  // has no effect
 const bool invert = false;
 const std::optional<ttnn::Tensor> optional_output_tensor = std::nullopt;
+const std::optional<ttnn::MemoryConfig> memory_config = std::nullopt;  // the memory configuration of elements
 
-ttnn::Tensor mask =
-    ttnn::experimental::isin(elements, test_elements, assume_unique, invert, optional_output_tensor);
+ttnn::Tensor mask = ttnn::experimental::isin(
+    elements, test_elements, assume_unique, invert, optional_output_tensor, memory_config);
 ```
 
 ### Universal Input/Output Support
@@ -60,14 +62,14 @@ The table below lists the tensor formats isin accepts for its inputs and can pro
 | Format | isin | Notes |
 | --- | --- | --- |
 | Interleaved DRAM inputs | ✓ | |
-| Interleaved L1 inputs | Partly | Small tensors only; see [Usage Limitations](#usage-limitations). They always use the multi-core compare; see [Strategy Selection](#strategy-selection). |
-| Sharded inputs (height, width, block or ND; L1 or DRAM) | ✗ | Rejected; see [Usage Limitations](#usage-limitations). |
+| Interleaved L1 inputs | ✓ | A 1-D row-major input is used in place. A tiled input or one with more than one dimension is first copied to interleaved DRAM. See [Pre-IsIn Transformations](#pre-isin-transformations) and the L1 limit in [Usage Limitations](#usage-limitations). |
+| Sharded inputs (height, width, block or ND; L1 or DRAM) | ✓ | Copied to interleaved DRAM first, which costs one extra copy of the input. |
 | `ROW_MAJOR` and `TILE` inputs | ✓ | `TILE` inputs are converted to row-major internally. |
 | Two inputs with different layouts or memories | ✓ | |
-| Output memory configuration chosen by the user | Partly | There is no `memory_config` argument. The output follows `elements`, unless a preallocated `out` is given; the result then uses the memory of `out`. |
-| Sharded output | ✗ | |
-| Output layout different from `elements` | ✗ | The returned tensor always has the layout of `elements`. |
-| Preallocated output (`out=`) | Partly | Only a `uint32`, row-major, 1-D, interleaved tensor; see [Preallocated output](#preallocated-output-out). |
+| Output memory configuration chosen by the user | ✓ | `memory_config`, interleaved or sharded, in DRAM or L1. Without it, the output follows `elements`. |
+| Sharded output | ✓ | Through `memory_config`, or a sharded `out`. An ND-sharded `memory_config` that is also a valid block-sharded layout (for example a 2-D tensor in 2x2 shards on a 2x2 core grid) is reported as `BLOCK_SHARDED` on the result, with the same shards; `ttnn.to_memory_config` reports any tensor this way. |
+| Output layout different from `elements` | ✓ | Through an `out` in that layout; there is no layout argument. |
+| Preallocated output (`out=`) | ✓ | Any layout and memory configuration; see [Preallocated output](#preallocated-output-out). |
 
 #### Supported dtypes
 
@@ -86,13 +88,15 @@ Both inputs must have the same dtype. The output is always `uint32`.
 
 - Any rank, including rank 0 (a single value). The two shapes are independent and need not be multiples of the tile size.
 - `test_elements` may be empty. Every result is then False, or True with `invert=True`.
-- `elements` may be empty. Nothing then runs on the device: the result is an empty `uint32` tensor with the shape, layout and memory configuration of `elements`, or `out` if it is given (see [Preallocated output](#preallocated-output-out)).
+- `elements` may be empty. Nothing then runs on the device: the result is an empty `uint32` tensor with the shape and layout of `elements`, in the memory configuration of `elements` or `memory_config`, or `out` if it is given (see [Preallocated output](#preallocated-output-out)).
 
 #### Preallocated output (`out`)
 
-- `out` must be a `uint32`, row-major, 1-D, interleaved tensor with one value per value of `elements`, in DRAM or L1. It must not share storage with `test_elements`.
-- For a non-empty `elements`, only the dtype of `out` is checked. With another shape or layout, `out` gets wrong values, and the write can overwrite memory past the end of `out`.
-- If `elements` is 1-D and row-major, the returned tensor is `out` itself. Otherwise `out` holds the flat mask, and the returned tensor is `out` reshaped to the shape of `elements` (and converted to `TILE` if `elements` is tiled).
+- `out` must be a `uint32` tensor on the device of `elements`. It must not share storage with `test_elements`. Two forms are accepted:
+  - **The shape of `elements`**, in any layout and memory configuration, interleaved or sharded. The mask is computed in a separate tensor, converted to the layout and memory configuration of `out`, and copied into it. The returned tensor is `out`.
+  - **1-D, row-major and interleaved, with one value per value of `elements`**, in DRAM or L1. The device operation writes the flat mask into `out` directly. If `elements` is 1-D and row-major, the returned tensor is `out` itself. Otherwise `out` holds the flat mask, and the returned tensor is `out` reshaped to the shape of `elements` (and converted to `TILE` if `elements` is tiled).
+- Any other shape is rejected with `Preallocated output must have the shape of elements (...) or be a 1-D row-major interleaved tensor of ... values, got shape ...`.
+- When `out` is given, `memory_config` is ignored.
 - If `elements` is empty, `out` must be an empty `uint32` tensor. It is returned as it is, without being reshaped.
 
 ### Usage Limitations
@@ -100,19 +104,18 @@ Both inputs must have the same dtype. The output is always `uint32`.
 | Input | What happens | What to do instead |
 | --- | --- | --- |
 | Inputs with different dtypes | `elements.dtype: ..., test_elements.dtype: ..., they must be equal` | Convert one input with `ttnn.typecast`, if its values fit in the other dtype. |
-| A sharded input | `Elements tensor is sharded` or `Test elements tensor is sharded`. DRAM-sharded inputs fail earlier, with `Input tensor must be in L1`. | Convert it to interleaved, for example with `ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)`. |
 | A `bfloat8_b` or `bfloat4_b` input | `elements.dtype: BFLOAT8_B is not supported, supported dtypes are BFLOAT16, FLOAT32, INT32, UINT32, UINT16 and UINT8` (`BFLOAT4_B` for `bfloat4_b`) | Convert both inputs to `bfloat16` with `ttnn.typecast`. |
 | A host or deallocated input | `Elements tensor is not on a device` or `Elements tensor's buffer is null`. For `test_elements`, the same messages start with `Test elements`. | Move it to the device with `ttnn.to_device`, and keep it allocated. |
 | A Python number, list or `torch` tensor as an input, or an optional argument passed by position | `TypeError: ... incompatible function arguments` | Use `ttnn.from_torch(..., device=device)`, and pass `assume_unique`, `invert` and `out` by keyword. |
 | An `out` that is not `uint32` | `Preallocated output should be of uint32 dtype` | See [Preallocated output](#preallocated-output-out). |
-| An `out` with another shape or layout | No error: wrong values, and memory past `out` can be overwritten. | Use a 1-D row-major `out`. |
+| An `out` whose shape is neither the shape of `elements` nor 1-D with one value per value of `elements` | `Preallocated output must have the shape of elements (...) or be a 1-D row-major interleaved tensor of ... values, got shape ...` | See [Preallocated output](#preallocated-output-out). |
 | An empty `elements` with an `out` that is not empty | `Preallocated output should be empty when elements is empty, got shape ...` | Pass an empty `uint32` `out`, or no `out`. |
-| Inputs in L1 that are not small, or large tensors already in L1 | `Statically allocated dataflow buffers in program ... clash with L1 buffers` | Keep the inputs and other large tensors in DRAM. |
+| Tensors in L1 that leave little free L1 on each core | `Statically allocated dataflow buffers in program ... clash with L1 buffers` | Keep the inputs and other large tensors in DRAM. Inputs copied to DRAM first (see [Pre-IsIn Transformations](#pre-isin-transformations)) can still pick the SFPU or lookup path, which need more L1 than the multi-core compare (see [Strategy Selection](#strategy-selection)). |
 | A very large `elements` | `Out of Memory: ... DRAM buffer ... where each bank needs to store ...` | Call isin on smaller parts of `elements`. |
 | `bfloat16` values `-0.0`, `0.0` or `NaN` | No error, but the result depends on the path. The multi-core compare compares bit patterns, so `-0.0` does not match `0.0`, and `NaN` matches a `NaN` with the same bits; the SFPU and lookup paths match `-0.0` with `0.0` and never match `NaN`. | If `-0.0` must match `0.0` and `NaN` must never match on every path, create the tensors as `float32`. Converting `bfloat16` tensors with `ttnn.typecast` is not enough: on a Wormhole N150 it makes `-0.0` match `0.0`, but turns `NaN` into `inf`. |
 
 Why the memory limits exist:
-- **L1**: on every core it uses, isin reserves L1 for one chunk of each of its buffers (see [Work Distribution](#work-distribution)). Small inputs need little; the reservation grows with the sizes of the inputs, up to about 80% of L1. All L1 tensors that exist during the call must fit in the rest. A 1-D input, a flattened input and the mask are single pages, and a single page takes its whole size in every bank. For example, a 1-D `int32` `elements` of 171,000 values in L1 works, and 172,000 values fail.
+- **L1**: on every core it uses, isin reserves L1 for one chunk of each of its buffers (see [Work Distribution](#work-distribution)). Small inputs need little; the reservation grows with the sizes of the inputs, up to about 80% of L1. All L1 tensors that exist during the call must fit in the rest. A 1-D row-major input in L1 and its mask are single pages, and a single page takes its whole size in every bank. Other L1 inputs are flattened in DRAM (see [Pre-IsIn Transformations](#pre-isin-transformations)). For example, a 1-D `int32` `elements` of 171,000 values in L1 works, and 172,000 values fail.
 - **DRAM**: for the same reason, the flattened inputs and the mask together must fit in one DRAM bank (about 1 GB on a Wormhole N150).
 
 ## Tensor Transformations
@@ -123,16 +126,20 @@ The host-side wrapper (`validate_inputs()`, `preprocess_isin_inputs()` and `proc
 
 1. **Input checks**: both inputs must be device tensors with an allocated buffer, have the same dtype, and have a supported dtype (see [Usage Limitations](#usage-limitations)).
 2. **Empty `elements`**: if `elements` has no values, the wrapper returns at once, and nothing runs on the device (see [Supported tensor shapes](#supported-tensor-shapes)).
-3. **Chunk limit**: the largest chunk that fits in L1 (see [Work Distribution](#work-distribution)).
-4. **Layout normalization**: each `TILE` input is converted to `ROW_MAJOR`, with one untilize operation per tiled input.
-5. **Flattening**: each input with rank > 1 is reshaped to 1-D. For an input with a single row (for example `[1, 1, N]`) only the metadata changes. With more rows, a reshape operation copies the data.
+3. **`out` check**: see [Preallocated output](#preallocated-output-out).
+4. **Copy to DRAM**: a sharded input, and an L1 input that is tiled or has rank > 1, is copied to interleaved DRAM with `ttnn.to_memory_config`, so the next two steps run in DRAM. Untilizing or flattening it in L1 would make one page as large as the whole input, held in every bank.
+5. **Chunk limit**: the largest chunk that fits in L1 (see [Work Distribution](#work-distribution)).
+6. **Layout normalization**: each `TILE` input is converted to `ROW_MAJOR`, with one untilize operation per tiled input.
+7. **Flattening**: each input with rank > 1 is reshaped to 1-D. For an input with a single row (for example `[1, 1, N]`) only the metadata changes. With more rows, a reshape operation copies the data.
 
 ### Post-IsIn Transformations
 
 1. **Shape restoration**: unless `elements` is 1-D, the flat mask is reshaped to the shape of `elements`.
-2. **Layout restoration**: if `elements` is in `TILE` layout, the mask is converted back to `TILE` with one tilize operation.
+2. **Layout restoration**: the mask is converted to the layout of `out` if `out` has the shape of `elements`, otherwise to the layout of `elements`, with one tilize operation if that layout is `TILE`.
+3. **Memory configuration**: the mask is moved with `ttnn.to_memory_config` to the memory configuration of an `out` with the shape of `elements`, otherwise to `memory_config` or that of `elements`, if it is not already there.
+4. **Copy into `out`**: if `out` has the shape of `elements`, the mask is copied into it with `ttnn.copy`.
 
-So a call with a non-empty `elements` runs between 0 and 6 helper operations around the IsIn device operation.
+So a call with a non-empty `elements` runs between 0 and 10 helper operations around the IsIn device operation.
 
 ### Example Transformation Flow
 
@@ -165,7 +172,7 @@ N and M are the numbers of values in `elements` and `test_elements`, and per_cor
 - The multi-core compare stops at the first match and needs no compute kernel, so it is fastest for a single test value and for very little work.
 - The SFPU path costs the same for every pair of value and test value, but compares 1,024 pairs at once, so it is fastest for few test values and many values per core.
 - The lookup path's work grows with per_core + M instead of per_core × M, so it is fastest for more test values.
-- Tensors in L1 can leave little L1 for the program. The buffers of the multi-core compare shrink with each core's share of `elements`, but the SFPU path needs 25 to 28 KB per core whatever the sizes, and the lookup path adds its table, so either could fail where the multi-core compare fits. With a tensor in L1, isin therefore always uses the multi-core compare.
+- Tensors in L1 can leave little L1 for the program. The buffers of the multi-core compare shrink with each core's share of `elements`, but the SFPU path needs 25 to 28 KB per core whatever the sizes, and the lookup path adds its table, so either could fail where the multi-core compare fits. With a tensor in L1, isin therefore always uses the multi-core compare. This applies to the tensors the device operation receives: an input copied to interleaved DRAM first (see [Pre-IsIn Transformations](#pre-isin-transformations)) picks its path by size, even though the original input stays in L1.
 
 ### Work Distribution
 

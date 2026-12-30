@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import pytest
 import torch
 import ttnn
@@ -296,3 +298,217 @@ def test_isin_paths_long_test_elements(dtype, device):
         assert torch.equal(
             _run(elements, test_elements, dtype, invert, device), _expected(elements, test_elements, invert)
         )
+
+
+MEMORY_KINDS = ["dram", "l1", "height_l1", "width_l1", "block_l1", "height_dram", "width_dram", "nd_l1", "nd_dram"]
+SHAPE = [64, 128]
+
+
+def _cores(end_x, end_y):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(end_x, end_y))})
+
+
+# Grids of at most 2x2 cores and 4 DRAM banks, which every card has.
+def _memory_config(kind, shape):
+    if kind == "dram":
+        return ttnn.DRAM_MEMORY_CONFIG
+    if kind == "l1":
+        return ttnn.L1_MEMORY_CONFIG
+    if kind.startswith("nd_"):
+        shard = [1] * (len(shape) - 2) + [shape[-2] // 2, shape[-1] // 2]
+        buffer_type, cores = (
+            (ttnn.BufferType.L1, _cores(1, 1)) if kind == "nd_l1" else (ttnn.BufferType.DRAM, _cores(3, 0))
+        )
+        return ttnn.MemoryConfig(buffer_type, ttnn.NdShardSpec(ttnn.Shape(shard), cores))
+    height, width = math.prod(shape[:-1]), shape[-1]
+    memory_layout, buffer_type, cores, shard = {
+        "height_l1": (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, _cores(1, 0), [height // 2, width]),
+        "width_l1": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, _cores(3, 0), [height, width // 4]),
+        "block_l1": (
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.BufferType.L1,
+            _cores(1, 1),
+            [height // 2, width // 2],
+        ),
+        "height_dram": (
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.DRAM,
+            _cores(1, 0),
+            [height // 2, width],
+        ),
+        "width_dram": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, _cores(3, 0), [height, width // 4]),
+    }[kind]
+    return ttnn.MemoryConfig(memory_layout, buffer_type, ttnn.ShardSpec(cores, shard, ttnn.ShardOrientation.ROW_MAJOR))
+
+
+def _to_device(values, dtype, layout, memory_config, device):
+    return ttnn.to_memory_config(ttnn.from_torch(values, dtype=dtype, layout=layout, device=device), memory_config)
+
+
+def _values(shape, dtype):
+    generator = torch.Generator().manual_seed(0)
+    elements = torch.randint(-40, 40, shape, generator=generator)
+    test_elements = torch.randint(-20, 20, shape, generator=generator) * 2
+    return elements.to(TORCH_DTYPE[dtype]), test_elements.to(TORCH_DTYPE[dtype])
+
+
+def _mask(result):
+    values = ttnn.to_torch(result).to(torch.int64)
+    assert torch.all((values == 0) | (values == 0xFFFFFFFF))
+    return values != 0
+
+
+def _assert_memory_config(tensor, expected):
+    if expected.memory_layout == ttnn.TensorMemoryLayout.ND_SHARDED:
+        # An ND shard spec that is also a valid block-sharded layout is reported as BLOCK_SHARDED.
+        assert tensor.memory_config().is_sharded()
+        assert tensor.memory_config().buffer_type == expected.buffer_type
+    else:
+        assert tensor.memory_config() == expected
+
+
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "kind, shape",
+    [(kind, SHAPE) for kind in MEMORY_KINDS[1:]] + [("nd_l1", [2, *SHAPE]), ("nd_dram", [2, *SHAPE])],
+)
+def test_isin_inputs_in_any_memory(kind, shape, layout, dtype, device):
+    elements, test_elements = _values(shape, dtype)
+    memory_config = _memory_config(kind, shape)
+    elements_ttnn = _to_device(elements, dtype, layout, memory_config, device)
+    test_elements_ttnn = _to_device(test_elements, dtype, layout, memory_config, device)
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn)
+
+    assert list(result.shape) == shape
+    assert result.layout == layout
+    _assert_memory_config(result, elements_ttnn.memory_config())
+    assert torch.equal(_mask(result), _expected(elements, test_elements, False))
+
+
+@pytest.mark.parametrize(
+    "elements_kind, test_elements_kind", [("block_l1", "dram"), ("dram", "width_l1"), ("height_dram", "l1")]
+)
+def test_isin_inputs_in_different_memories(elements_kind, test_elements_kind, device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = _to_device(
+        elements, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, _memory_config(elements_kind, SHAPE), device
+    )
+    test_elements_ttnn = _to_device(
+        test_elements, ttnn.int32, ttnn.TILE_LAYOUT, _memory_config(test_elements_kind, SHAPE), device
+    )
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, invert=True)
+
+    _assert_memory_config(result, elements_ttnn.memory_config())
+    assert torch.equal(_mask(result), _expected(elements, test_elements, True))
+
+
+# Flattened in L1, this input would be a single 1 MB page held in every bank.
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_isin_large_multi_dim_l1_input(layout, device):
+    elements, test_elements = _values([256, 1024], ttnn.int32)
+    test_elements = test_elements.flatten()[:16]
+    elements_ttnn = _to_device(elements, ttnn.int32, layout, ttnn.L1_MEMORY_CONFIG, device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, device=device)
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn)
+
+    assert result.memory_config() == ttnn.L1_MEMORY_CONFIG
+    assert torch.equal(_mask(result), _expected(elements, test_elements, False))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("kind", MEMORY_KINDS)
+def test_isin_output_memory_config(kind, layout, device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = ttnn.from_torch(elements, dtype=ttnn.int32, layout=layout, device=device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, layout=layout, device=device)
+    memory_config = _memory_config(kind, SHAPE)
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, memory_config=memory_config)
+
+    assert list(result.shape) == SHAPE
+    assert result.layout == layout
+    _assert_memory_config(result, memory_config)
+    assert torch.equal(_mask(result), _expected(elements, test_elements, False))
+
+
+@pytest.mark.parametrize("out_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("kind", MEMORY_KINDS)
+def test_isin_out_in_any_layout_and_memory(kind, out_layout, device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = ttnn.from_torch(elements, dtype=ttnn.int32, device=device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, device=device)
+    out = _to_device(
+        torch.zeros(SHAPE, dtype=torch.int64), ttnn.uint32, out_layout, _memory_config(kind, SHAPE), device
+    )
+    address = out.buffer_address()
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, out=out)
+
+    assert result.buffer_address() == address
+    assert torch.equal(_mask(out), _expected(elements, test_elements, False))
+
+
+@pytest.mark.parametrize("kind", ["dram", "l1"])
+def test_isin_flat_out(kind, device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = ttnn.from_torch(elements, dtype=ttnn.int32, device=device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, device=device)
+    out = ttnn.from_torch(
+        torch.zeros([math.prod(SHAPE)], dtype=torch.int64),
+        dtype=ttnn.uint32,
+        device=device,
+        memory_config=_memory_config(kind, SHAPE),
+    )
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, out=out)
+
+    expected = _expected(elements, test_elements, False)
+    assert torch.equal(_mask(out), expected.flatten())
+    assert list(result.shape) == SHAPE
+    assert torch.equal(_mask(result), expected)
+
+
+@pytest.mark.parametrize(
+    "out_dtype, out_shape, message",
+    [
+        (ttnn.uint32, [32, 128], "must have the shape of elements"),
+        (ttnn.uint32, [128, 64], "must have the shape of elements"),
+        (ttnn.int32, SHAPE, "should be of uint32 dtype"),
+    ],
+)
+def test_isin_rejects_unfit_out(out_dtype, out_shape, message, expect_error, device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = ttnn.from_torch(elements, dtype=ttnn.int32, device=device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, device=device)
+    out = ttnn.from_torch(torch.zeros(out_shape, dtype=torch.int64), dtype=out_dtype, device=device)
+
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, out=out)
+
+
+def test_isin_out_takes_precedence_over_memory_config(device):
+    elements, test_elements = _values(SHAPE, ttnn.int32)
+    elements_ttnn = ttnn.from_torch(elements, dtype=ttnn.int32, device=device)
+    test_elements_ttnn = ttnn.from_torch(test_elements, dtype=ttnn.int32, device=device)
+    out = ttnn.from_torch(torch.zeros(SHAPE, dtype=torch.int64), dtype=ttnn.uint32, device=device)
+
+    result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, out=out, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    assert result.buffer_address() == out.buffer_address()
+    assert result.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert torch.equal(_mask(result), _expected(elements, test_elements, False))
+
+
+def test_isin_empty_elements_memory_config(device):
+    elements = ttnn.from_torch(torch.zeros([0], dtype=torch.int32), dtype=ttnn.int32, device=device)
+    test_elements = ttnn.from_torch(torch.tensor([0, 1], dtype=torch.int32), dtype=ttnn.int32, device=device)
+
+    result = ttnn.experimental.isin(elements, test_elements, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    assert result.dtype == ttnn.uint32
+    assert list(result.shape) == [0]
+    assert result.memory_config() == ttnn.L1_MEMORY_CONFIG
