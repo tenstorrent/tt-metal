@@ -30,6 +30,7 @@ Error recovery:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from ttml.common.utils import repeat_interleave
 
 from .disaggregated_weight_bridge import DisaggregatedWeightSender, WeightTransferStats
 from .http_client import http_json, wait_for_http_health
-from .http_rollout_codec import generate_tokens, resolve_protocol, service_root_url
+from .http_rollout_codec import generate_tokens_with_mask, resolve_protocol, service_root_url
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ class HttpRolloutClient:
         control_url: Optional[str] = None,
         protocol: str = "auto",
         model_name: Optional[str] = None,
+        max_workers: int = 32,
     ) -> None:
         if isinstance(num_generations, bool) or not isinstance(num_generations, int) or num_generations < 1:
             raise ValueError(f"num_generations must be an int >= 1, got {num_generations!r}")
@@ -111,6 +113,8 @@ class HttpRolloutClient:
             raise ValueError(f"max_completion_length must be an int >= 1, got {max_completion_length!r}")
         if float(request_timeout_s) <= 0:
             raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError(f"max_workers must be an int >= 1, got {max_workers!r}")
 
         self.worker_url = worker_url.rstrip("/")
         self._worker_root_url = service_root_url(self.worker_url)
@@ -124,6 +128,7 @@ class HttpRolloutClient:
         self._top_k = int(top_k)
         self._top_p = float(top_p)
         self._request_timeout_s = float(request_timeout_s)
+        self._max_workers = max_workers
 
         self._pushed_once: bool = False
         self._version_offset: int = 0
@@ -140,8 +145,8 @@ class HttpRolloutClient:
             "n": 1,
         }
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int]:
-        return generate_tokens(
+    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+        return generate_tokens_with_mask(
             self.worker_url,
             prompt_ids,
             self._sampling_params(),
@@ -151,9 +156,9 @@ class HttpRolloutClient:
         )
 
     def remote_generate(
-        self, prompts: List[List[int]], *, check_version_match: bool = True
-    ) -> Tuple[List[List[int]], List[List[float]], int]:
-        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version)``.
+        self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
+    ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
+        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``.
 
         When ``check_version_match`` is ``True`` (sync mode), all sequences in
         the batch must report the same logical version matching the last pushed
@@ -161,28 +166,70 @@ class HttpRolloutClient:
         between concurrent requests), returns ``min(logical_versions)`` as a
         conservative staleness bound while still requiring every response to
         carry a valid integer ``weight_version``.
+
+        When ``daemon_threads`` is ``True`` (used by async rollout producers),
+        generation requests run on daemon ``threading.Thread`` instances bounded
+        by ``max_workers`` rather than ``ThreadPoolExecutor`` so interpreter exit
+        never hangs waiting on an in-flight request against a paused worker.
         """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
-            return [], [], self._last_logical_version
+            return [], [], self._last_logical_version, None
 
-        pool = ThreadPoolExecutor(max_workers=total)
-        futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
-        try:
-            results = [f.result() for f in futures]
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+        max_workers = min(total, self._max_workers)
+        if daemon_threads:
+            sem = threading.Semaphore(max_workers)
+            results_buf: List[Optional[Tuple[List[int], List[float], int, Optional[List[float]]]]] = [None] * total
+            errors: List[Optional[BaseException]] = [None] * total
+
+            def _run(idx: int, prompt_ids: List[int]) -> None:
+                try:
+                    with sem:
+                        results_buf[idx] = self._generate_one(prompt_ids)
+                except BaseException as exc:  # noqa: BLE001
+                    errors[idx] = exc
+
+            threads = [
+                threading.Thread(
+                    target=_run,
+                    args=(idx, p),
+                    name=f"http-rollout-gen-{idx}",
+                    daemon=True,
+                )
+                for idx, p in enumerate(repeated_prompts)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for err in errors:
+                if err is not None:
+                    raise err
+            results = [r for r in results_buf if r is not None]
         else:
-            pool.shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
+            try:
+                results = [f.result() for f in futures]
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
         logical_versions = [r[2] - self._version_offset for r in results]
+        raw_masks = [r[3] for r in results]
+        loss_mask: Optional[List[List[float]]] = (
+            None
+            if all(m is None for m in raw_masks)
+            else [(m if m is not None else [1.0] * len(c)) for m, c in zip(raw_masks, completions)]
+        )
 
         if not check_version_match:
-            return completions, token_logprobs, min(logical_versions)
+            return completions, token_logprobs, min(logical_versions), loss_mask
 
         unique_versions = set(logical_versions)
         if len(unique_versions) != 1:
@@ -197,7 +244,7 @@ class HttpRolloutClient:
                 f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
                 f"(wire={self._last_wire_version})"
             )
-        return completions, token_logprobs, batch_version
+        return completions, token_logprobs, batch_version, loss_mask
 
     def _pause_commit_flush_resume(
         self,

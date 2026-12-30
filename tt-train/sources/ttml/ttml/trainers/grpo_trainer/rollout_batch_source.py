@@ -7,12 +7,13 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 from ttml.common.utils import repeat_interleave
 
 from .grpo_trainer import RolloutBatch, RolloutSampler, _derive_reward_names, dispatch_reward
+from .tool_calling import tool_response_texts
 
 
 @dataclass
@@ -60,7 +61,7 @@ def validate_rollout_batch(
     if lm is not None:
         if not isinstance(lm, np.ndarray) or lm.shape != (B, max_completion_length) or lm.dtype != np.float32:
             raise RuntimeError(
-                f"loss_mask must be a float32 array of shape [{B}, {max_completion_length}], "
+                f"loss_mask must be None or a float32 array of shape [{B}, {max_completion_length}], "
                 f"got {getattr(lm, 'dtype', type(lm))} {getattr(lm, 'shape', '')}"
             )
         if not np.all((lm == 0.0) | (lm == 1.0)):
@@ -104,22 +105,31 @@ def pad_loss_mask(completions: List[List[int]], token_masks: List[List[float]], 
 
 
 def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:
-    """JSON fields of a rollout: completions, their log-probs without the padding, and the weight version."""
-    if rollout.loss_mask is not None:
-        raise NotImplementedError(
-            "encode_rollout() does not serialize loss_mask over the MPI rollout wire protocol; "
-            "use HTTP rollout backends for masked multi-turn rollouts."
-        )
-    return {
+    """JSON fields of a rollout: completions, their log-probs and loss masks without the padding, and the weight
+    version."""
+    fields = {
         "completions": [[int(t) for t in c] for c in rollout.completions],
         "logprobs": [rollout.logprobs[r, : len(c)].tolist() for r, c in enumerate(rollout.completions)],
         "weight_version": int(rollout.weight_version),
     }
+    if rollout.loss_mask is not None:
+        fields["loss_mask"] = [rollout.loss_mask[r, : len(c)].tolist() for r, c in enumerate(rollout.completions)]
+    return fields
 
 
-def tokenize_prompts(dataset: Any, tokenizer: Any, num_prompts: int) -> Tuple[List[List[int]], Dict[str, list]]:
+def tokenize_prompts(
+    dataset: Any, tokenizer: Any, num_prompts: int, tools: Sequence[Callable[..., str]] = ()
+) -> Tuple[List[List[int]], Dict[str, list]]:
+    """A "prompt" that is a list of chat messages gets the chat template, with the tool schemas in the system prompt."""
     dataset = dataset.select(range(num_prompts))
-    prompts = [tokenizer.encode(row["prompt"], add_special_tokens=False) for row in dataset]
+    prompts = [
+        tokenizer.apply_chat_template(
+            row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
+        )
+        if isinstance(row["prompt"], list)
+        else tokenizer.encode(row["prompt"], add_special_tokens=False)
+        for row in dataset
+    ]
     extra_columns = {k: list(dataset[k]) for k in dataset.column_names if k != "prompt"}
     return prompts, extra_columns
 
@@ -142,6 +152,7 @@ def score_rollout(
             f"(got {len(rollout.prompts)} prompts for {len(prompts)} x {g})"
         )
     columns_x = {k: repeat_interleave(col, g) for k, col in extra_columns.items()}
+    columns_x["tool_responses"] = tool_response_texts(tokenizer, rollout.completions, rollout.loss_mask)
     prompt_strs = [tokenizer.decode(p) for p in rollout.prompts]
     completion_strs = [tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions]
     per_func = [

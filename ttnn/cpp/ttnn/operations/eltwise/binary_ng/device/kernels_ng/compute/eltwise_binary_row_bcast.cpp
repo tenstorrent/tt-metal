@@ -8,38 +8,71 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
 
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
-#include "api/dataflow/circular_buffer.h"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg(args::num_tiles);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
-    constexpr auto cb_out = tt::CBIndex::c_2;
-    CircularBuffer exp_cb_out(cb_out);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
+    constexpr auto cb_out = dfb::out;
+    DataflowBuffer exp_cb_out(cb_out);
 
 #if SRC_BCAST
-    constexpr auto cb_bcast = tt::CBIndex::c_0;
-    constexpr auto cb_llk_post = tt::CBIndex::c_5;
+    constexpr auto cb_bcast = dfb::in_a;
+    constexpr auto cb_llk_post = dfb::bcast_a;
     constexpr auto cb_pre_lhs = cb_llk_post;
-    constexpr auto cb_pre_rhs = tt::CBIndex::c_1;
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : cb_llk_post;
-    constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
+    constexpr auto cb_pre_rhs = dfb::in_b;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = cb_llk_post;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs = dfb::in_b;
+#endif
 #endif
 #if SRC_BCAST_B
-    constexpr auto cb_bcast = tt::CBIndex::c_1;
-    constexpr auto cb_llk_post = tt::CBIndex::c_6;
-    constexpr auto cb_pre_lhs = tt::CBIndex::c_0;
+    constexpr auto cb_bcast = dfb::in_b;
+    constexpr auto cb_llk_post = dfb::bcast_b;
+    constexpr auto cb_pre_lhs = dfb::in_a;
     constexpr auto cb_pre_rhs = cb_llk_post;
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-    constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : cb_llk_post;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = dfb::in_a;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs = cb_llk_post;
+#endif
 #endif
 
-    CircularBuffer exp_cb_bcast(cb_bcast);
-    CircularBuffer exp_cb_llk_post(cb_llk_post);
-    CircularBuffer exp_cb_post_lhs(cb_post_lhs);
-    CircularBuffer exp_cb_post_rhs(cb_post_rhs);
+    // One DataflowBuffer per DFB; the pre/post names that stand for the same DFB are references to it.
+    DataflowBuffer exp_cb_bcast(cb_bcast);
+    DataflowBuffer exp_cb_llk_post(cb_llk_post);
+#if SRC_BCAST
+    auto& exp_cb_pre_lhs = exp_cb_llk_post;
+    DataflowBuffer exp_cb_pre_rhs(cb_pre_rhs);
+#elif SRC_BCAST_B
+    DataflowBuffer exp_cb_pre_lhs(cb_pre_lhs);
+    auto& exp_cb_pre_rhs = exp_cb_llk_post;
+#endif
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer exp_cb_post_lhs(cb_post_lhs);
+#else
+    auto& exp_cb_post_lhs = exp_cb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer exp_cb_post_rhs(cb_post_rhs);
+#else
+    auto& exp_cb_post_rhs = exp_cb_pre_rhs;
+#endif
 
     compute_kernel_hw_startup(cb_post_lhs, cb_post_rhs, cb_out);
 #ifdef PACK_RELU
@@ -65,10 +98,10 @@ void kernel_main() {
         // unary_bcast_uninit<BroadcastType::ROW>(cb_bcast);
         pack_reconfig_data_format(cb_llk_post, cb_out);
 
-        PREPROCESS(LHS, CircularBuffer(cb_pre_lhs), exp_cb_post_lhs, exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(LHS, exp_cb_pre_lhs, exp_cb_post_lhs, exp_cb_out, num_tiles_per_cycle);
         exp_cb_post_lhs.wait_front(num_tiles_per_cycle);
 
-        PREPROCESS(RHS, CircularBuffer(cb_pre_rhs), exp_cb_post_rhs, exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(RHS, exp_cb_pre_rhs, exp_cb_post_rhs, exp_cb_out, num_tiles_per_cycle);
         exp_cb_post_rhs.wait_front(num_tiles_per_cycle);
 
         binary_tiles_init<true, BINARY_OP_TYPE>(cb_post_lhs, cb_post_rhs);

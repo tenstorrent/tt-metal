@@ -128,6 +128,25 @@ def test_rotating_groups(device, noc, counter, control):
     )
 
 
+# Rotating Flag senders relay VALID from an immutable source. Interleave signal and payload sends,
+# with loopback, over 12 rounds.
+@pytest.mark.parametrize("noc", [0, 1])
+@pytest.mark.parametrize("caller_managed", [False, True])
+def test_rotating_flag_mixed_events(device, noc, caller_managed):
+    run_mcast_groups_case(
+        device,
+        [
+            ([(0, 0), (1, 0), (0, 1), (1, 1)], [(0, 0), (2, 0)]),
+            ([(1, 2), (2, 2)], [(1, 2), (3, 2)]),
+            ([(0, 3), (1, 3)], [(0, 3), (1, 3)]),
+        ],
+        noc=noc,
+        caller_managed=caller_managed,
+        mixed_events=True,
+        rounds=12,
+    )
+
+
 @pytest.mark.parametrize("noc", [0, 1])
 @pytest.mark.parametrize("counter", [False, True])
 def test_mcast_no_handshake(device, noc, counter):

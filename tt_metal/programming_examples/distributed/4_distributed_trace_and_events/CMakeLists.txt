@@ -5,6 +5,7 @@ target_link_libraries(
     distributed_trace_and_events
     PUBLIC
         tt_metal
+        ProgrammingExamples::Common
         pthread
 )
 

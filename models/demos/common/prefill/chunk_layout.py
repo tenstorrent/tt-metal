@@ -10,6 +10,12 @@ real rows follow the same placement.
 """
 
 
+def chunk_start_rows(chunk_start: int, sp: int, chunk_local: int) -> list[int]:
+    """First local cache row of a chunk on each SP chip, including mid-block resumes."""
+    slab, within = divmod(chunk_start, sp * chunk_local)
+    return [slab * chunk_local + min(chunk_local, max(0, within - c * chunk_local)) for c in range(sp)]
+
+
 def rotated_chunk_positions(chunk_start: int, sp: int, chunk_local: int) -> list[list[int]]:
     """Global position of each SP chip's local row for the chunk [chunk_start, chunk_start + sp*chunk_local).
 
@@ -20,14 +26,8 @@ def rotated_chunk_positions(chunk_start: int, sp: int, chunk_local: int) -> list
     chunk_start + c*chunk_local + r.
     """
     chunk_global = sp * chunk_local
-    slab, boundary_chip, offset = (
-        chunk_start // chunk_global,
-        (chunk_start // chunk_local) % sp,
-        chunk_start % chunk_local,
-    )
     positions = []
-    for c in range(sp):
-        first_row = (slab + (c < boundary_chip)) * chunk_local + (offset if c == boundary_chip else 0)
+    for c, first_row in enumerate(chunk_start_rows(chunk_start, sp, chunk_local)):
         rows = range(first_row, first_row + chunk_local)
         positions.append([(lr // chunk_local) * chunk_global + c * chunk_local + lr % chunk_local for lr in rows])
     return positions

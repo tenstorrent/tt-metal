@@ -51,6 +51,42 @@ def _make_bf16_tensor(
     return dev_t, host
 
 
+def _slot_chunk_descriptors(
+    table: ttnn.experimental.disaggregation.KvChunkAddressTable,
+    slot_pad: Dict[str, ttnn.Tensor],
+    *,
+    slot: int,
+    num_banks: int,
+) -> list[Tuple[int, int, str, int, int, int]]:
+    """Return ``[(cfg_id, pos, key, bank, rel_offset, size_bytes), ...]`` in table order."""
+    tile_bytes = weight_table.BF16_TILE_BYTES
+    ranges: list[Tuple[int, int, int, str]] = []
+    for key in sorted(slot_pad.keys()):
+        chip0 = ttnn.get_device_tensors(slot_pad[key])[0]
+        base = int(chip0.buffer_address())
+        padded = tuple(int(d) for d in chip0.padded_shape)
+        num_tiles = math.prod(padded) // (weight_table.TILE_HEIGHT * weight_table.TILE_WIDTH)
+        for bank in range(min(num_banks, num_tiles)):
+            tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
+            ranges.append((bank, base, base + tiles_on_bank * tile_bytes, key))
+
+    out: list[Tuple[int, int, str, int, int, int]] = []
+    for cfg_id in range(table.num_configs()):
+        cfg = table.config(cfg_id)
+        for pos in range(cfg.max_sequence_length):
+            loc = table.lookup(layer=0, position=pos, slot=slot, config_id=cfg_id)
+            bank = int(loc.noc_addr) >> 32
+            offset = int(loc.noc_addr) & 0xFFFFFFFF
+            matched = None
+            for r_bank, r_start, r_end, r_key in ranges:
+                if r_bank == bank and r_start <= offset and offset + int(loc.size_bytes) <= r_end:
+                    matched = (r_key, offset - r_start)
+                    break
+            assert matched is not None, f"slot={slot} cfg={cfg_id} pos={pos}: outside all pads"
+            out.append((cfg_id, pos, matched[0], bank, matched[1], int(loc.size_bytes)))
+    return out
+
+
 def _reassemble_slot_tensors_from_table(
     table: ttnn.experimental.disaggregation.KvChunkAddressTable,
     slot_pad: Dict[str, ttnn.Tensor],
@@ -287,6 +323,14 @@ def test_build_weight_chunk_table_readback_and_protobuf_roundtrip(tmp_path):
     restored = disagg.import_from_protobuf_file(pb_path)
     assert restored.num_configs() == table.num_configs()
     assert restored.total_entries() == table.total_entries()
+    # Atomic write must not leave stray temp files alongside the exported protobuf.
+    assert [p.name for p in tmp_path.iterdir()] == ["weights.pb"]
+    assert len(summary.layout_digest) == 64
+
+    # Slot 0 and slot 1 must assign the exact same (key, bank, pad_relative_offset, size) to every (cfg_id, pos).
+    slot0_desc = _slot_chunk_descriptors(restored, slots[0], slot=0, num_banks=num_banks)
+    slot1_desc = _slot_chunk_descriptors(restored, slots[1], slot=1, num_banks=num_banks)
+    assert slot0_desc == slot1_desc
 
     for key in specs:
         assert not torch.equal(expected_by_slot[0][key], expected_by_slot[1][key])
@@ -304,7 +348,7 @@ def test_build_weight_chunk_table_readback_and_protobuf_roundtrip(tmp_path):
 
 def test_build_weight_chunk_table_submeshes_override_and_custom_max_chunk():
     device = _device()
-    manifest = [{"key": "w.weight", "shape": [1, 1, 64, 128]}]
+    manifest = [{"key": "w.weight", "shape": [1, 1, 128, 256]}]
     slots = weight_table.allocate_weight_pads(manifest, [device], num_slots=2)
     assert isinstance(slots[0]["w.weight"], list)
     assert len(slots[0]["w.weight"]) == 1
@@ -318,6 +362,7 @@ def test_build_weight_chunk_table_submeshes_override_and_custom_max_chunk():
     )
     assert summary.num_slots == 2
     assert all(tb <= 6 * 1024 for tb, _ in summary.tier_chunk_counts)
+    assert 6 * 1024 in {tb for tb, _ in summary.tier_chunk_counts}
     orig = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 0))
     overridden = ttnn.FabricNodeId(ttnn.MeshId(7), int(orig.chip_id))
     assert table.get_host(overridden) == "worker-1"
@@ -332,6 +377,51 @@ def test_build_weight_chunk_table_submeshes_override_and_custom_max_chunk():
         max_chunk_bytes=weight_table.BF16_TILE_BYTES,
     )
     assert [tb for tb, _ in summary_2k.tier_chunk_counts] == [weight_table.BF16_TILE_BYTES]
+
+
+def test_weight_table_layout_digest_detects_shape_swap_and_bank_mismatch(expect_error):
+    device = _device()
+    manifest_a = [
+        {"key": "a.weight", "shape": [1, 1, 32, 32]},
+        {"key": "b.weight", "shape": [1, 1, 32, 64]},
+    ]
+    manifest_b = [
+        {"key": "a.weight", "shape": [1, 1, 32, 64]},
+        {"key": "b.weight", "shape": [1, 1, 32, 32]},
+    ]
+    slots_a1 = weight_table.allocate_weight_pads(manifest_a, device, num_slots=1)
+    slots_a2 = weight_table.allocate_weight_pads(manifest_a, device, num_slots=1)
+    slots_b = weight_table.allocate_weight_pads(manifest_b, device, num_slots=1)
+
+    _, sum_a1 = weight_table.build_weight_chunk_table(slots_a1, devices=device, host_name="trainer-0")
+    _, sum_a2 = weight_table.build_weight_chunk_table(slots_a2, devices=device, host_name="rollout-0")
+    _, sum_b = weight_table.build_weight_chunk_table(slots_b, devices=device, host_name="rollout-0")
+
+    # Different DRAM allocations with identical logical/padded layout must produce identical digests.
+    assert sum_a1.layout_digest == sum_a2.layout_digest
+    weight_table.verify_matching_weight_table_layout(sum_a1.layout_digest, sum_a2.layout_digest)
+
+    # Swapping 32x32 and 32x64 preserves aggregate chunk counts (3 x 2 KiB) but must change layout_digest.
+    assert sum_a1.tier_chunk_counts == sum_b.tier_chunk_counts
+    assert sum_a1.layout_digest != sum_b.layout_digest
+    with expect_error(RuntimeError, "layout digest mismatch"):
+        weight_table.verify_matching_weight_table_layout(sum_a1.layout_digest, sum_b.layout_digest)
+
+    # 8 vs 12 DRAM banks on (1, 1, 32, 1536) both yield 24 x 4 KiB chunks, yet map different tiles per chunk.
+    digest_8 = weight_table.compute_weight_table_layout_digest(
+        [("w", (1, 1, 32, 1536), (1, 1, 32, 1536))],
+        num_dram_banks=8,
+    )
+    digest_12 = weight_table.compute_weight_table_layout_digest(
+        [("w", (1, 1, 32, 1536), (1, 1, 32, 1536))],
+        num_dram_banks=12,
+    )
+    assert digest_8 != digest_12
+    with expect_error(RuntimeError, "layout digest mismatch"):
+        weight_table.verify_matching_weight_table_layout(digest_8, digest_12)
+
+    with expect_error(RuntimeError, "missing canonical weight table layout digest"):
+        weight_table.verify_matching_weight_table_layout(digest_8, "")
 
 
 def test_build_weight_chunk_table_rejects_bad_inputs(expect_error):

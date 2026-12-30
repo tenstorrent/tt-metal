@@ -113,17 +113,20 @@ class AsyncHttpRolloutClient:
         self._closed = False
 
     def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
-        completions, token_logprobs, version = self._http_client.remote_generate(
+        completions, token_logprobs, version, loss_mask = self._http_client.remote_generate(
             prompts,
             check_version_match=False,
+            daemon_threads=True,
         )
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
+        padded_mask = None if loss_mask is None else pad_logprobs(completions, loss_mask, self._max_completion_length)
         return RolloutBatch(
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
             weight_version=version,
+            loss_mask=padded_mask,
         )
 
     def _start_producer_if_needed(self) -> None:
@@ -378,7 +381,11 @@ class AsyncHttpRolloutClient:
             except queue.Empty:
                 break
         if self._producer_thread is not None:
-            self._producer_thread.join(timeout=10.0)
+            # If a background sync failed (e.g. failed commit left the worker paused),
+            # in-flight daemon generation threads will not unblock until request_timeout_s;
+            # use a short join timeout so shutdown returns promptly without hanging exit.
+            producer_join_timeout = 1.0 if self._sync_error is not None else 10.0
+            self._producer_thread.join(timeout=producer_join_timeout)
             self._producer_thread = None
         if not sync_still_alive:
             self._http_client.shutdown()
