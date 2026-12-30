@@ -147,6 +147,37 @@ _CHILD_FAILURE = (
 )
 
 
+_ND_LINE = re.compile(
+    r"\| WARNING +\| [^\n]* - Device (\d+) "
+    r"(?:PCC: |tile hashes differ at (?:iteration|reference run) \d+: \d+ tiles; tiles per core: ([^\n]*))"
+)
+_ND_CORE = re.compile(r" - ND device (\d+) logical core \((\d+),(\d+)\)")
+
+
+def nd_lines(log: Path) -> str:
+    """The lines nd_before_hang reads, from the whole log: a long clean run after the ND pushes it out of read_tail."""
+    with open(log, errors="replace") as f:
+        return "".join(line for line in f if _ND_LINE.search(line) or _ND_CORE.search(line))
+
+
+def nd_before_hang(log_text: str) -> str:
+    """The devices, and cores where logged, whose outputs already differed when the step hung; "" without any. A hung
+    test never reaches its end-of-run ND summary, so this reads the lines of the single checks."""
+    found: dict[int, set[tuple[int, int]]] = {}
+    for dev, where in _ND_LINE.findall(log_text):
+        cores = found.setdefault(int(dev), set())
+        cores.update((int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)x\d+", where))
+    for dev, x, y in _ND_CORE.findall(log_text):  # the synced loop names the cores on lines of their own
+        found.setdefault(int(dev), set()).add((int(x), int(y)))
+    parts = []
+    for dev, cores in sorted(found.items()):
+        names = f"core{'s' * (len(cores) > 1)} " + " ".join(f"({x},{y})" for x, y in sorted(cores))
+        if len(cores) > 4:
+            names = f"{len(cores)} cores"
+        parts.append(f"device {dev}" + (f", {names}" if cores else ""))
+    return f"ND before the hang: {'; '.join(parts)}" if parts else ""
+
+
 def child_failure(log_text: str, rc: int) -> str:
     """Why a per-chip child failed without a triage CSV or ND lines. A killed child (Bus error, OOM) writes no
     diagnostic at all, so then the exit code is all there is."""
@@ -300,8 +331,9 @@ def classify_gtest(report: dict | None, log_text: str, rc: int) -> Result:
     return Result(Status.PASS, f"{len(tests)} passed")
 
 
-# op_test_base._log_sweep_summary: one line per (clock, VDD offset) and forced device, or on a mesh where every device
-# was forced, one "all N devices" line per point and device lines only for the devices that failed at it.
+# op_test_base._sweep_step_lines: one line per (clock, VDD offset) and forced device, or on a mesh where every device
+# was forced, one "all N devices" line per point and device lines only for the devices that failed at it. Logged when a
+# step ends and again in the summary.
 _SWEEP_POINT = re.compile(
     r"AICLK\s+(?P<mhz>\d+) MHz VDD \+\s*(?P<offset>\d+) mV dev (?P<dev>\d+) \| ND (?P<k>\d+)/(?P<n>\d+) \[[^\]]*\] \| "
     r"VCORE set (?P<vcore>\d+) mV(?: \| during step VCORE (?P<vmin>\d+)/\d+/\d+ mV)?"
@@ -314,25 +346,30 @@ _SWEEP_STEP = re.compile(r"VF sweep: step (\d+)/(\d+) \(iterations")
 
 
 def sweep_points(log_text: str, dev: int = 0) -> list[dict]:
-    """Every (clock, VDD offset) point the sweep summary lists for device dev, in sweep order. A point with only an
+    """Every (clock, VDD offset) point the sweep logged for device dev, once, in sweep order. A point with only an
     "all N devices" line passed on dev: no ND, and no VCORE of its own in the log."""
-    out, at = [], {}
+    points = {}  # a repeated point moves to the end, so a summary, which lists every point, sets the order
     for m in sorted([*_SWEEP_POINT.finditer(log_text), *_SWEEP_ALL.finditer(log_text)], key=lambda m: m.start()):
         point = (int(m["mhz"]), int(m["offset"]))
         if "dev" not in m.groupdict():
-            at[point] = len(out)
-            out.append({"mhz": point[0], "offset": point[1], "k": 0, "n": int(m["n"])})
+            passed = {"mhz": point[0], "offset": point[1], "k": 0, "n": int(m["n"])}
+            points[point] = points.pop(point, passed)
             continue
         if int(m["dev"]) != dev:
             continue
         p = {k: int(m[k]) for k in ("mhz", "offset", "k", "n", "vcore")}
         if m["vmin"]:
             p["vcore_min"] = int(m["vmin"])
-        if point in at:
-            out[at.pop(point)] = p
-        else:
-            out.append(p)
-    return out
+        points.pop(point, None)
+        points[point] = p
+    return list(points.values())
+
+
+def sweep_lines(log: Path) -> str:
+    """The lines sweep_points and sweep_last_step read, from the whole log: the synced loop logs several KB per
+    iteration, so read_tail can miss the steps that finished before a hang, and the start of the step that hung."""
+    with open(log, errors="replace") as f:
+        return "".join(line for line in f if " MHz VDD +" in line or "VF sweep: step" in line)
 
 
 def sweep_last_step(log_text: str) -> tuple[int, int] | None:

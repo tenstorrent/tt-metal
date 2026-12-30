@@ -17,10 +17,11 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
-    QuasarSfpuVariant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
+    select_quasar_sfpu_variant,
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
@@ -73,6 +74,10 @@ def get_valid_formats_dest_acc():
         )
         if variant.unpack_to_dest
     ]
+
+
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+MAC_AFTER_HIFI_VARIANTS = get_valid_formats_dest_acc()
 
 
 def _operands(torch_format) -> tuple:
@@ -148,17 +153,17 @@ def _mac_record_windows(math_elf) -> list:
 @parametrize(
     mathop=[MathOperation.SfpuMac],
     math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
-    formats_dest_acc=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(MAC_AFTER_HIFI_VARIANTS),
 )
-def test_sfpu_mac_after_hifi_init_quasar(mathop, math_fidelity, formats_dest_acc):
+def test_sfpu_mac_after_hifi_init_quasar(
+    mathop, math_fidelity, formats, dest_acc, unpack_to_dest
+):
     """mac as the Compute API runs it, with a plain HiFi Elwmul init between mac's init and its calculate.
     The result must match mac alone, and the only recording at mac's replay slot in the math ELF must be
     mac_init's own two-row body, so the binary init records nothing there."""
-    format_variant = formats_dest_acc
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
-    unpack_to_dest = format_variant.unpack_to_dest
+    format_variant = select_quasar_sfpu_variant(
+        MAC_AFTER_HIFI_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
 
     src_a, src_b, src_c = _operands(format_dict[formats.input_format])
     src_A = _section_interleaved(src_a, src_b, src_c)

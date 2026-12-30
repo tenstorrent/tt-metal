@@ -63,6 +63,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
 )
+from .tile_shape import construct_tile_shape
 
 
 def fp32_bits(value: float) -> int:
@@ -127,6 +128,14 @@ class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
 
 
 @dataclass
+class PACK_UNTILIZE_REDUCE_ROW_MASK(TemplateParameter):
+    reduce_row_mask: bool
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PACK_UNTILIZE_REDUCE_ROW_MASK = {str(self.reduce_row_mask).lower()};"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul: run each reuse row of the block as one MOP instead of one MOP per tile."""
 
@@ -134,6 +143,19 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool MATMUL_ROW_MOP = {str(self.row_mop).lower()};"
+
+
+@dataclass
+class MATMUL_IN0_OWN_SLOT(TemplateParameter):
+    """matmul_test.cpp: in0 and in1 differ in format, so in0 tiles are strided by in0's own L1 slot.
+
+    False builds the single-stride unpack loop every same-format row runs.
+    """
+
+    in0_own_slot: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_IN0_OWN_SLOT = {str(self.in0_own_slot).lower()};"
 
 
 @dataclass
@@ -816,6 +838,44 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 
 @dataclass
+class SFPU_OP_TYPES(TemplateParameter):
+    """Quasar: run every op through its op type, with an explicit layout, not through its named kernel
+    (``calculate_*``). An op with no op type does not build. Never together with SFPU_COMPUTE_API_KERNELS.
+
+    A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
+    """
+
+    op_types: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.op_types:
+            return ""
+        return "#define SFPU_OP_TYPES 1"
+
+
+@dataclass
+class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32).
+    ``zero_comp_casts`` picks, of the two op types that compare a sign-magnitude Int32 with zero, the one that
+    casts to two's complement first (op::CompIntZero) over the one that reads the sign-magnitude word
+    (op::ZeroComp).
+
+    Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
+    """
+
+    unary_sign_magnitude: bool = False
+    zero_comp_casts: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.unary_sign_magnitude:
+            return ""
+        lines = ["#define SFPU_UNARY_SIGN_MAGNITUDE 1"]
+        if self.zero_comp_casts:
+            lines.append("#define SFPU_UNARY_ZERO_COMP_CASTS 1")
+        return "\n".join(lines)
+
+
+@dataclass
 class SFPU_TEST_ITERATIONS(TemplateParameter):
     """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
 
@@ -894,6 +954,21 @@ class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"#define SFPU_CUMSUM_COMPENSATED {int(self.cumsum_compensated)}"
+
+
+@dataclass
+class SFPU_INPUT_OFFSET(TemplateParameter):
+    """Dest tile the unary op reads, relative to the one it writes.
+
+    0: in place, on every tile. Otherwise the op runs once per Dest block and writes tile 2
+    (OUT_OF_PLACE_TILE in eltwise_unary_sfpu_test.cpp), which only the llk::sfpu op classes
+    support. A macro for the same reason as :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    input_offset: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_INPUT_OFFSET ({self.input_offset})"
 
 
 @dataclass
@@ -1177,6 +1252,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
         )
 
 
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
+            ]
+        )
+
+
 @dataclass(init=False)
 class COMPRESSED_META(TemplateParameter):
     """Perf report label plus packed metadata that contributes to the build identity."""
@@ -1443,8 +1539,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0
@@ -1580,6 +1675,18 @@ class ENABLE_DIRECT_INDEXING(TemplateParameter):
 
 
 @dataclass
+class MATMUL_TILE_MODE(TemplateParameter):
+    """Run matmul one output tile per call at its own Dest index, as matmul_tiles does, instead of one block per call."""
+
+    matmul_tile_mode: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool MATMUL_TILE_MODE = {str(self.matmul_tile_mode).lower()};"
+        )
+
+
+@dataclass
 class UNPACKER_ENGINE_SEL(TemplateParameter):
     unpacker_engine_sel: UnpackerEngine = UnpackerEngine.UnpA
 
@@ -1603,6 +1710,16 @@ class VECTOR_MODE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto VECTOR_MODE = {self.vector_mode.cpp_enum_value};"
+
+
+@dataclass
+class SFPU_DST_TILE_SHAPE(TemplateParameter):
+    """Dest tile shape a Quasar SFPU call addresses its operand tiles by (``ckernel::trisc::DstTileShape``)."""
+
+    sfpu_dst_tile_dims: tuple = (32, 32)
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = {construct_tile_shape(self.sfpu_dst_tile_dims).dst_tile_shape};"
 
 
 @dataclass
@@ -1945,6 +2062,15 @@ class TOPK_XL_COPY(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
+
+
+@dataclass
+class TOPK_XL_CHECK_COPY_HANDOFF(TemplateParameter):
+    """Makes a copy-only ``topk_xl_test.cpp`` hold back a partial 32-bit tile's padding sources
+    and assert that math has not finished the tile's copy yet."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_CHECK_COPY_HANDOFF 1"
 
 
 @dataclass
@@ -2463,7 +2589,9 @@ class MAX_POOL_CHUNK(RuntimeParameter):
 
 @dataclass
 class SIGN_MAGNITUDE_FORMAT(TemplateParameter):
-    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM."""
+    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM,
+    and with SFPU_OP_TYPES (Quasar) also by bitwise, DIV_INT32, DIV_INT32_FLOOR, FMOD_INT32 and REMAINDER_INT32.
+    """
 
     sign_magnitude: bool = False
 
@@ -2519,6 +2647,55 @@ class TILE_COUNT(RuntimeParameter):
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t TILE_CNT;", "I"
+
+
+@dataclass
+class NUM_EXECUTE_CALLS(RuntimeParameter):
+    """Split the work of a test kernel's op over back to back execute calls.
+
+    The runtime counterpart of CUSTOM_MM_CALLS, which is a build parameter and carries the rearm case
+    of the Blackhole kernel.
+
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
+                           a functional build of the test kernel holds math back before each call,
+                           so the unpacker runs ahead of math and reaches the next call while math is
+                           still on the one before. A perf build has no such wait.
+    ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
+                           calls run between one init and one uninit.
+    """
+
+    num_execute_calls: int = 1
+    init_per_call: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t NUM_EXECUTE_CALLS = {self.num_execute_calls};",
+                f"constexpr bool INIT_PER_CALL = {str(self.init_per_call).lower()};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t NUM_EXECUTE_CALLS;\nbool INIT_PER_CALL;", "I?"
+
+
+@dataclass
+class START_L1_TILE_IDX_0(RuntimeParameter):
+    """The tile of the Input 0 L1 buffer where the op of a test kernel starts to read.
+
+    The kernel passes it as the ``start_l1_tile_idx_0`` of the unpack execute, so a test can put
+    other tiles in front of Input 0 and check that the op starts at the index it is given.
+    """
+
+    start_l1_tile_idx_0: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t START_L1_TILE_IDX_0 = {self.start_l1_tile_idx_0};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t START_L1_TILE_IDX_0;", "I"
 
 
 @dataclass

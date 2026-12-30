@@ -56,13 +56,18 @@ FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float16]) \
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 ```
 
-Two cases are different:
+Three cases are different:
 
 - `test_pack_quasar` and `test_unpack_unary_operand_quasar` own the MX
   conversions themselves, so they carry the real cross product.
 - `MxFp4_2x_A` / `MxFp4_2x_B` are genuine SrcA/SrcB register formats that change
   the math format and the per-tile MVMUL sequence, so they are swept wherever
   they apply (matmul, reduce GAPOOL).
+- `MxFp8P` is the Quasar porting analog of `Bfp8_b`, the operand format
+  production models run matmul, eltwise binary and reduce on. Those three
+  families add it through `quasar_bfp8_analog()` as a regular row next to the
+  smoke pair. It covers the same workload as the WH/BH `Bfp8_b` rows of the
+  same op; the formats differ, so `compare_test_and_perf.py` does not pair them.
 
 The `quasar_mx_smoke` docstring in `helpers/param_config.py` has the full
 reasoning.
@@ -188,6 +193,7 @@ State both before/after ELF and runtime counts in the PR description.
 - [ ] Axis names follow `perf-test`, "Canonical axis names"
 - [ ] A few representative shapes, at least one of which overflows dest
 - [ ] Kernel loops `NUM_BLOCKS`, releasing the dest section at the block boundary
-- [ ] MX spot-tested rather than swept, unless this is the pack or unpack test
+- [ ] MX spot-tested rather than swept, unless this is the pack or unpack test;
+  matmul, eltwise binary and reduce also carry the `MxFp8P` row (`quasar_bfp8_analog()`)
 - [ ] Fidelity from `get_valid_math_fidelities` (LoFi-only for `Int8` / `UInt8` / `Float16_b` / MX)
 - [ ] Variant count measured before and after, and quoted in the PR

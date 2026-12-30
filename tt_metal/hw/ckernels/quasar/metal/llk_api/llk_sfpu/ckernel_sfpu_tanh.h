@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <type_traits>
+
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -143,6 +147,13 @@ inline void tanh_init() {
     sfpi::vConstFloatPrgm2 = 0.281917631626129150390625;
 }
 
+/** @brief Tanh math policy, shared by Dest and SrcS: the tanh of the SFPU nonlinear unit, which needs no init. */
+struct TanhMath {
+    using value_type = sfpi::vFloat;
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_tanh(in); }
+};
+
 // Passes are pipelined (3 slots each): the next pass's load and the previous pass's store sit
 // between an SFPNONLINEAR and its consumer. The store advances Dest through ADDR_MOD_6, set by
 // tanh_init.
@@ -151,6 +162,12 @@ inline void tanh_init() {
 inline constexpr sfpi::LRegs TANH_RESULT_LREG = sfpi::LRegs::LReg1;
 inline constexpr unsigned TANH_REPLAY_START = 0;
 inline constexpr unsigned TANH_REPLAY_LEN = 3;
+
+/** @brief Math of op::Tanh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tanh, LAYOUT> {
+    using type = TanhMath;
+};
 
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_tanh() {
@@ -171,6 +188,42 @@ inline void calculate_tanh() {
     }
     sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::vFloat(sfpi::l_reg[TANH_RESULT_LREG]);
 }
+
+/** @brief Dest tanh op type: TanhMath in a pipelined loop; it stores through the ADDR_MOD_6 of the common SFPU init. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static_assert(ITERATIONS >= 1, "the Dest tanh op needs at least one pass");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+        constexpr sfpi::LRegs result_lreg = sfpi::LRegs::LReg1;
+        constexpr unsigned replay_start = 0;
+        constexpr unsigned replay_len = 3;  // load, store, and the one instruction of TanhMath::apply
+
+        sfpi::l_reg[result_lreg] = TanhMath::apply(Input{}.load(0));
+        // Software-pipelined pass of three instructions: load the next rows, store the previous result (ADDR_MOD_6
+        // advances Dest by SFP_ROWS), tanh the next rows; the load sits between a tanh and the store of its result.
+        // The pass is recorded once and replayed, so it must end in the state it starts in: one LREG holds the result.
+        TTI_REPLAY(replay_start, replay_len, 0, 0, 0, 1);
+        {
+            sfpi::vFloat result = sfpi::l_reg[result_lreg];
+            sfpi::vFloat next = Input{}.load(1);
+            Output{}.store(0, result);
+            sfpi::l_reg[result_lreg] = TanhMath::apply(next);
+        }
+#pragma GCC unroll 8
+        for (int d = 1; d < ITERATIONS; d++) {
+            TTI_REPLAY(replay_start, replay_len, 0, 0, 0, 0);
+        }
+        Output{}.store(0, sfpi::vFloat(sfpi::l_reg[result_lreg]));
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

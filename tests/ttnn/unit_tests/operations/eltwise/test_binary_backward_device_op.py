@@ -713,3 +713,94 @@ def test_add_bw_non_32x32_tile_routes_to_composite(device, expect_error):
     a_tt, b_tt, g_tt = mk(1), mk(2), mk(3)
     with expect_error(RuntimeError, "same tile shape"):
         ttnn.add_bw(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+# ---------------------------------------------------------------------------
+# Program-cache + dispatch-count assertions.
+# ---------------------------------------------------------------------------
+
+# All 5 ops on the shared device-op path.
+_OP_TABLE_ALL = _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)]
+
+# Fused device op; presence proves no composite fallback (mul/add composites reuse the
+# same program twice so an entry-count check alone cannot distinguish them).
+_FUSED_DEVICE_OP = "BinaryBackwardDeviceOperation"
+
+
+def _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base=0):
+    a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, dtype, mc, required_grad=True, seed=seed_base + 1)
+    b_pt, b_tt = _pt_and_tt(shape, other_low, other_high, device, dtype, mc, required_grad=True, seed=seed_base + 2)
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, dtype, mc, seed=seed_base + 3)
+    return g_pt, g_tt, a_pt, a_tt, b_pt, b_tt
+
+
+def _run_bw_once(op_fn, shape, dtype, mc, device, other_low, other_high, seed_base=0):
+    _, g_tt, _, a_tt, _, b_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base)
+    return op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+def _device_ops_in(op_fn, g_tt, a_tt, b_tt, mc):
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+    finally:
+        captured = ttnn.graph.end_graph_capture()
+    return [n for n in ttnn.graph.extract_calltrace(captured) if n.endswith("DeviceOperation")]
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_hit_on_identical_run(op_name, op_fn, other_low, other_high, device):
+    # Run two calls with distinct input sets, keep set-1 (inputs + output) alive so the second
+    # call cannot reuse their addresses. A stale-runtime-args replay would still bind to set-1
+    # buffers and produce set-1's output, mismatching set-2's golden.
+    shape, mc, dtype = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _, g1_tt, _, a1_tt, _, b1_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base=0)
+    g2_pt, g2_tt, a2_pt, a2_tt, b2_pt, b2_tt = _make_bw_inputs(
+        shape, dtype, mc, device, other_low, other_high, seed_base=100
+    )
+    golden2 = ttnn.get_golden_function(op_fn)(g2_pt, a2_pt, b2_pt)
+    out1 = op_fn(g1_tt, a1_tt, b1_tt, memory_config=mc)  # noqa: F841 — kept alive so set-2 can't reuse set-1 addresses
+    entries_after_first = device.num_program_cache_entries()
+    assert entries_after_first >= 1, f"{op_name}: first call did not populate the program cache"
+    out2 = op_fn(g2_tt, a2_tt, b2_tt, memory_config=mc)
+    assert device.num_program_cache_entries() == entries_after_first, (
+        f"{op_name}: second identical-spec call added cache entries "
+        f"({device.num_program_cache_entries()} vs {entries_after_first}) — program hash is unstable"
+    )
+    _assert_mul_bw_grads(out2, golden2, ulp=4, out_dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_shape(op_name, op_fn, other_low, other_high, device):
+    mc, dtype = ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _run_bw_once(op_fn, (1, 1, 32, 32), dtype, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, (1, 1, 320, 384), dtype, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: different shape did not add a cache entry — shape dropped from program hash"
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_dtype(op_name, op_fn, other_low, other_high, device):
+    # dtype change toggles fp32_dest_acc_en → different kernel defines → cache miss required.
+    shape, mc = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG
+    _run_bw_once(op_fn, shape, ttnn.bfloat16, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, shape, ttnn.float32, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: dtype change did not add a cache entry — fp32_dest_acc_en missing from program hash"
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_fused_path_dispatches_single_program(op_name, op_fn, other_low, other_high, device):
+    # Entry-count alone cannot tell fused apart from composite: mul_bw's composite runs two
+    # identical ttnn::multiply calls that share one cache entry. Walk the captured graph instead.
+    shape, mc, dtype = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _, g_tt, _, a_tt, _, b_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high)
+    device_ops = _device_ops_in(op_fn, g_tt, a_tt, b_tt, mc)
+    assert device_ops == [_FUSED_DEVICE_OP], (
+        f"{op_name}: expected only {_FUSED_DEVICE_OP} on the fused path, got {device_ops} "
+        "(a different op in the list means silent composite fallback — see soft_fallback_reason)"
+    )

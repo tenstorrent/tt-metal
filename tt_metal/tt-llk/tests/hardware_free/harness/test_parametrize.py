@@ -2,11 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
+
 import pytest
-from helpers.llk_params import DestAccumulation, DestSync
+from helpers.format_config import DataFormat
+from helpers.llk_params import DestAccumulation, DestSync, MathOperation
 from helpers.param_config import (
     RUNTIME_AXES_MARK,
     CircularDependencyError,
+    ResolutionError,
     UnknownDependenciesError,
     _compute_dependency_map,
     _compute_dependency_matrix,
@@ -14,9 +18,15 @@ from helpers.param_config import (
     _param_dependencies,
     _params_solve_dependencies,
     _verify_dependency_map,
+    generate_quasar_sfpu_format_variants,
+    input_output_formats,
     max_dest_tiles,
     parametrize,
+    quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_axes,
+    quasar_sfpu_variant_fields,
     runtime,
+    select_quasar_sfpu_variant,
 )
 
 
@@ -461,3 +471,60 @@ def test_max_dest_tiles_rejects_non_flags(bad):
         TypeError
     ):
         max_dest_tiles(bad)
+
+
+def _quasar_sfpu_variants():
+    """Resolved routes plus the FPU datacopy routes, so unpack_to_dest takes both values."""
+    formats = input_output_formats([DataFormat.Float16_b, DataFormat.Float32])
+    return generate_quasar_sfpu_format_variants(
+        MathOperation.Square, formats
+    ) + quasar_sfpu_fpu_route_variants(formats)
+
+
+def test_quasar_sfpu_variant_axes_keep_the_variant_cases():
+    variants = _quasar_sfpu_variants()
+    assert {v.unpack_to_dest for v in variants} == {False, True}
+    cases = _params_solve_dependencies(
+        **quasar_sfpu_variant_axes(variants), dest_sync=[DestSync.Half, DestSync.Full]
+    )
+    assert sorted(map(repr, cases)) == sorted(
+        repr((*quasar_sfpu_variant_fields(v), sync))
+        for v in variants
+        for sync in (DestSync.Half, DestSync.Full)
+    )
+    for formats, dest_acc, unpack_to_dest, _ in cases:
+        variant = select_quasar_sfpu_variant(
+            variants, formats, dest_acc, unpack_to_dest
+        )
+        assert quasar_sfpu_variant_fields(variant) == (
+            formats,
+            dest_acc,
+            unpack_to_dest,
+        )
+
+
+def test_quasar_sfpu_variant_axes_follow_an_earlier_axis():
+    by_mathop = {
+        MathOperation.Abs: _quasar_sfpu_variants()[:1],
+        MathOperation.Square: _quasar_sfpu_variants(),
+    }
+    cases = _params_solve_dependencies(
+        mathop=list(by_mathop),
+        **quasar_sfpu_variant_axes(lambda mathop: by_mathop[mathop]),
+    )
+    assert sorted(map(repr, cases)) == sorted(
+        repr((mathop, *quasar_sfpu_variant_fields(v)))
+        for mathop, variants in by_mathop.items()
+        for v in variants
+    )
+
+
+def test_quasar_sfpu_variant_axes_reject_variants_the_fields_do_not_name():
+    """Two routes the three axes cannot tell apart would collapse into one test ID."""
+    variant = _quasar_sfpu_variants()[0]
+    other = replace(variant, pack_src=DataFormat.Float32)
+    assert other != variant
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ResolutionError
+    ):
+        _params_solve_dependencies(**quasar_sfpu_variant_axes([variant, other]))

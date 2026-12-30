@@ -88,7 +88,7 @@ std::vector<NocEndpoint> get_endpoints(
     const auto& cluster = context.get_cluster();
     const auto& soc = cluster.get_soc_desc(chip);
     std::vector<NocEndpoint> out;
-    if (soc.arch != tt::ARCH::BLACKHOLE) {
+    if (soc.get_arch() != tt::ARCH::BLACKHOLE) {
         return out;
     }
 

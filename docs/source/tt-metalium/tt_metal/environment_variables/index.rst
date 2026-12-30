@@ -10,7 +10,7 @@ TT_METAL_HOME
 
 **Description:**
 
-``TT_METAL_HOME`` is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime.
+``TT_METAL_HOME`` is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime, but the runtime still reads it when it is set, for example for the default profiler output directory and for the fabric physical grouping descriptor lookup.
 
 **Usage:**
 
@@ -55,8 +55,9 @@ When running Python applications with ttnn, the runtime root is automatically de
 The library uses the following fallback order to locate runtime artifacts:
 
 1. ``TT_METAL_RUNTIME_ROOT`` environment variable (if set)
-2. Installation directory (for prebuilt packages)
-3. Repository root (for development builds)
+2. ``RunTimeOptions::set_root_dir()`` (C++ API). The ``RunTimeOptions`` constructor reads this path, so call it before the first ``RunTimeOptions`` is created; only the first call takes effect
+3. Package installation directory (default for prebuilt packages)
+4. Current working directory, only if it contains a ``tt_metal/`` directory (i.e. running from the repository root)
 
 **Example scenarios:**
 

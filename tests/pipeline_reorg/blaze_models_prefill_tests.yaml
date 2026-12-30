@@ -148,11 +148,16 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kv_cache_allocation.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_stages.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
-          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_kimi_k31_index_and_kda_share_one_table \
-          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global \
+          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_resources_and_teardown \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_refuses_an_unknown_grid \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_row_split \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_region_orders_join_before_distribution \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_region_recovers_after_exception \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
@@ -364,6 +369,7 @@
     mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
+      export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
       T=models/demos/deepseek_v3_d_p/tests
       # (the block perf gate, test_moe_block_perf, runs in the MoE perf leg below, on the 14 kW pool its baselines are cut on)
       python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
@@ -396,15 +402,12 @@
 
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
+      export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
       T=models/demos/deepseek_v3_d_p/tests
-      gated() {
-        "$@" 2>&1 | tee /tmp/k3_moe_perf.out
-        local status=${PIPESTATUS[0]}
-        [ "$status" -eq 0 ] || exit "$status"
-        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; exit 1; }
-      }
-      gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
-      gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
+      python3 -m pytest $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short 2>&1 | tee /tmp/k3_moe_perf.out
+      status=${PIPESTATUS[0]}
+      [ "$status" -eq 0 ] || exit "$status"
+      grep -qE "(^|[^0-9])2 passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: the two 8x4 tests did not both pass (skipped?)"; exit 1; }
       $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || exit $?
       echo K3_MOE_PERF_OK
     ' 2>&1 | tee /tmp/k3_moe_job.out
@@ -748,31 +751,29 @@
 - name: "(Kimi-K3-2.8T) MoonViT-V2 vision attention and block accuracy 64k, full model small-image and video accuracy and traced perf, real weights"
   # Attention and block: sampled rows from each ring chip vs an fp32 CPU reference.
   # Full model: a 48x48-patch image and video chunks of 2 to 4 frames, one on two chips, vs an fp32 CPU reference.
+  # Full model traces: every bucket's replayed in turn, outputs unchanged.
   # Media module: videos between images through prepare and encode.
-  # Perf: traced full model on the largest grid, time only.
+  # Perf: traced full model on an image and a video chunk in every bucket, time only.
+  # The tests carry the `ci` mark (`CI` in the folder's common.py).
   # Real weights from the MXFP4 checkpoint, the only K3 checkpoint on Weka with the vision weights.
   # The tests skip without it, so the job checks for it first.
   fabric_profile: torus_xy
   cmd: |
-    timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
       set -e
       export OMP_NUM_THREADS=$(nproc)
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
       test -f "$KIMI_K3_HF_MODEL/model.safetensors.index.json" || { echo "::error::no Kimi-K3 checkpoint at $KIMI_K3_HF_MODEL"; exit 1; }
       python3 -m pytest \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_attention.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_block.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_full_size.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_model.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_media_encoder.py \
-        -m real -k "real_rows_from_each_chip or model_trace_perf or small_image or vision_model_video or encode_video" -vvv --tb=short
+        models/experimental/kimi_k3_moonvit_v2/tests \
+        -m "ci and real" -vvv --tb=short
     '
   test_type: kimi_k3_moonvit
   test_tags: [kimi_k3, accuracy]
   test_group: module
   skus:
     bh_sc1:
-      timeout: 17
+      timeout: 22
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -858,6 +859,7 @@
       # GLM-5.3's MoE, the MoE block (its C++ ops), vs the CPU MoE reference; random weights.
       timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
+        export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py -k "glm53-8x4-5120 and not eager" -vvv --tb=short
       '
     )
@@ -992,7 +994,7 @@
       status=${PIPESTATUS[0]}
       [ "$status" -eq 0 ] || exit "$status"
       grep -qE "[0-9]+ passed" /tmp/glm_moe_host_perf.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_moe_host_perf.out || { echo "::error::glm_moe_host_perf: glm53-8x4-5120 did not pass (skipped?)"; exit 1; }
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
+      DS_PREFILL_REUSE_MODEL=1 models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
     '
   test_type: glm_chunked_perf_suite
   test_tags: [glm_5_3, glm_chunked, sparse_mla, glm_sparse_mla_perf, moe, glm_moe]
@@ -1043,8 +1045,7 @@
     timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-scalar]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-per_channel]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache.py" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_traced_write_matches_scalar_write" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_reduces_dram_without_increasing_l1" \
@@ -1151,6 +1152,35 @@
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4's vision tower is GLM-5.3-Flash's with a 6144 output and no SwiGLU clamp (models/demos/glm53_flash).
+# test_vision.py's GLM-5.4 cases: per block and the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) vs HF fp32
+# with GLM-5.4's real vision weights, the traced tower vs the eager one bit for bit, plus the 6144 synthetic and config
+# checks. Its GLM-5.3-Flash checkpoint cases (the `ref` fixture's id flash_ckpt) are left out.
+# A skipped test fails the job.
+# About 3 min of pytest on one BH Galaxy, cold JIT, plus the pip install.
+- name: "(GLM-5.4-744B) vision tower accuracy, real weights"
+  cmd: |
+    timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+      uv pip install -r models/demos/glm53_flash/requirements.txt
+      python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -k "not flash_ckpt" -vvv --tb=short | tee /tmp/glm_vision.out
+      ! grep -qE "[0-9]+ skipped" /tmp/glm_vision.out || { echo "::error::test_vision.py: tests were skipped"; exit 1; }
+    '
+  test_type: glm54_vision_tower
+  test_tags: [glm_5_4, accuracy]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 15
+      tier: 2
+      release_ready: false
+  owner_id: U08C3TY65FC # Pavlo Hilei
+  team: models
   budget_type: demo
   sp_config: sc1
 
@@ -1589,7 +1619,8 @@
 
 # Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
 # above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary). The launcher overrides the SC4
-# slot count for SC1. Both legs check finite output and gate throughput and TTFT at @1020k.
+# slot count for SC1. Both legs check finite output. SC1 gates throughput and TTFT at @1020k, SC4 those and chunk time
+# at every probe.
 - name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
   cmd: |
     set -euo pipefail
@@ -1614,6 +1645,35 @@
       release_ready: false
   owner_id: U04S2UV6L8N # Sofija Jovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 prefill runner with images on one Galaxy, traced with MTP and D2H layer acks (glm54_mtp_kv_share_media.json):
+# three stub images in a 10k prompt, one across the chunk boundary. The launcher checks that the runner spliced every
+# image and staged each chunk's M-RoPE positions from the producer's offset and the stored grids. No KV golden, no perf.
+- name: "(GLM-5.4-744B) prefill runner with images and M-RoPE positions 10k@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export PREFILL_STALL_SECS=300
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1_media
+  test_type: glm54_prefill_runner_media
+  test_tags: [glm_5_4, runner, mtp, media]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      # The bound is the slowest failing run: the launcher's 25 min readiness wait, <=1 min of request, 5.5 min for the
+      # stall watchdog (PREFILL_STALL_SECS=300, 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min) and summary (<=5 min): ~49 min. 55 min leaves 6 min over it.
+      timeout: 55
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
   budget_type: demo
   sp_config: sc1
 
@@ -1853,8 +1913,33 @@
       # On tray halves [1/3] took ~12 min warm, packed [2/3] about as long, and DFlash2 [3/3] ~14 min warm
       # (plus cold drafter weight cache on miss); 120 leaves room for all three runs including a cold Weka cache
       # of the verifier and drafter weights (all three read the TP-axis-0 cache).
-      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 62 (K3) + 120 (K3.1) = 272 of 380.
+      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 + 62 + 120 + 60 = 332 of 380.
       timeout: 120
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: shield
+  budget_type: demo
+  sp_config: sc4
+
+# Four slots share a forward across request boundaries. Check all four draft windows and a short final forward.
+- name: "(Kimi-K3.1) packed DFlash2 prefill 93L [RING,RING] KV accuracy + perf 1M@4x2.5k, SC4"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash_packed4
+  test_type: k31_dflash_packed
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, dflash]
+  test_group: disagg_prefill
+  skus:
+    bh_sc4:
+      timeout: 60
       tier: 1
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic

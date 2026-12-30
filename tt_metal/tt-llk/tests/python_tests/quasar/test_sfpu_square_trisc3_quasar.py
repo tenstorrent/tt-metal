@@ -17,13 +17,15 @@ from helpers.llk_params import (
     UnpackerEngine,
 )
 from helpers.param_config import (
-    QuasarSfpuVariant,
+    QUASAR_SFPU_VARIANT_AXES,
     flat_axes,
     generate_dest_depth_input_dimensions,
     generate_quasar_sfpu_format_variants,
     parametrize,
     quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_fields,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -92,15 +94,24 @@ def generate_sfpu_square_combinations(formats_list):
     return combinations
 
 
+_SQUARE_COMBINATIONS = generate_sfpu_square_combinations(SFPU_SQUARE_FORMATS)
+_SQUARE_VARIANTS = [variant for variant, *_ in _SQUARE_COMBINATIONS]
+
+
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(
-        ("format_variant", "dest_sync", "input_dimensions"),
-        generate_sfpu_square_combinations(SFPU_SQUARE_FORMATS),
+        (*QUASAR_SFPU_VARIANT_AXES, "dest_sync", "input_dimensions"),
+        [
+            (*quasar_sfpu_variant_fields(variant), *rest)
+            for variant, *rest in _SQUARE_COMBINATIONS
+        ],
     ),
 )
 def test_sfpu_square_trisc3_quasar(
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     dest_sync,
     input_dimensions,
 ):
@@ -109,9 +120,9 @@ def test_sfpu_square_trisc3_quasar(
 
     Same parameter coverage as test_sfpu_square_quasar.
     """
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
+    format_variant = select_quasar_sfpu_variant(
+        _SQUARE_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
 
     torch.manual_seed(42)
 
@@ -138,7 +149,6 @@ def test_sfpu_square_trisc3_quasar(
         input_dimensions,
     )
 
-    unpack_to_dest = format_variant.unpack_to_dest
     configuration = TestConfig(
         "sources/quasar/sfpu_square_trisc3_quasar_test.cpp",
         formats,

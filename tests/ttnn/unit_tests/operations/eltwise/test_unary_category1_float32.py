@@ -283,7 +283,9 @@ def test_trig_ops(device, ttnn_op, low, high, atol, rtol):
 @pytest.mark.parametrize(
     "ttnn_op, low, high, ulp_threshold",
     [
-        (ttnn.asin, -1.0, 1.0, 1),
+        # Largest error is 1.51 ULP from the exact value at x=±0.400390625. torch's float32 asin
+        # rounds that point down on aarch64 and up on x86_64, so the gap to the golden is 1 or 2.
+        (ttnn.asin, -1.0, 1.0, 2),
         # 10 values land on exactly 2 float32 ULPs. largest err is x=±0.7109375
         # (0.618028998 vs 0.618028879). Nothing is above 2.
         (ttnn.atan, -100.0, 100.0, 2),
