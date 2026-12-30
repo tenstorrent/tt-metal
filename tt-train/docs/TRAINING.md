@@ -139,8 +139,7 @@ than `max_sequence_length`, logging how many. Each takes `max_train_examples` an
 ### The loss
 
 Without `sft_config.loss`, `SFTTrainer` takes its own: cross-entropy over the response tokens. A registered loss's factory is
-`factory(options, context)`, called once the model is on the device (`context.model`, `context.tokenizer`,
-`context.config`). It returns `SFTTrainer`'s `compute_loss_func`: `(logits, batch) -> loss`, a scalar
+`factory(options)`, given its parsed `Options` block. It returns `SFTTrainer`'s `compute_loss_func`: `(logits, batch) -> loss`, a scalar
 `ttml.autograd.Tensor`, which applies `batch.loss_mask` itself. Validation scores with it too.
 
 ### The optimizer
@@ -207,7 +206,7 @@ def build_my_data(options, tokenizer, max_len):
 build_my_data.Options = EmptyOptions
 
 
-def build_my_loss(options, context):
+def build_my_loss(options):
     return my_loss(**options.model_dump())
 
 
@@ -296,16 +295,15 @@ Each run owns its `checkpoint_dir`. A run that saves resume state (`format: tt`,
 saved it matches the config; otherwise—or when `checkpoint_dir` already holds complete checkpoints with no resumable
 state—`setup` refuses the directory before a device opens unless `checkpoint.fresh: true` clears the prior checkpoints
 first (a `model_source` inside `checkpoint_dir` is always refused pre-device). The state header records the resume
-identity and `setup` names every field that differs:
+identity under canonical component keys (`schema_version: 1`, `strategy`, `model`, `lora`, `data`, `optimizer`,
+`precision`, `run`), and `setup` names every field that differs:
 
-- the model: `training_config.model_source`, `sft_config.model` (`provider`, `revision`, `options`),
-  `sft_config.lora` and `transformer_config.model_type`;
-- `training_config.precision` and the optimizer's non-mutable fields (`type`, `amsgrad`, `kahan_summation`,
+- `model` (`source`, `provider`, `revision`, `options`, `model_type`, `max_sequence_length`) and `lora`;
+- `precision` and the `optimizer`'s non-mutable fields (`type`, `amsgrad`, `kahan_summation`,
   `param_groups` modules, SGD momentum presence, `MuonWithAdamW`'s `adamw_modules` / nested sub-optimizer flags, and
   any custom registered-optimizer options);
-- the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`, plus `examples_sha256` when passed
-  in-memory via `TrainingJob(dataset=...)`), `training_config.batch_size`,
-  `gradient_accumulation_steps`, and `seed`, and `transformer_config.max_sequence_length`.
+- `data` (`provider`, `options`, `shuffle`, plus `examples_sha256` when passed in-memory via `TrainingJob(dataset=...)`)
+  and `run` (`seed`, `batch_size`, `gradient_accumulation_steps`).
 
 Everything else may change on resume (and changed settings are logged on load): the run's length, the validation and
 checkpoint cadence, the LR schedule, mutable optimizer hyperparameters (such as `lr` or `weight_decay`), the loss,
