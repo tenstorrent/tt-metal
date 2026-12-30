@@ -1850,9 +1850,12 @@ class GRPOTrainer:
 
     def _init_ref_model(self) -> None:
         """Build ``ref_model_factory`` (if set) after device open and validate ``kl_coef > 0`` upfront."""
-        if self._ref_model is None and self._ref_model_factory is not None and self.config.kl_coef > 0.0:
-            self._ref_model = self._ref_model_factory()
-        if self.config.kl_coef > 0.0 and self._ref_model is None and not hasattr(self.model, "disable_adapters"):
+        ref_model = getattr(self, "_ref_model", None)
+        ref_model_factory = getattr(self, "_ref_model_factory", None)
+        if ref_model is None and ref_model_factory is not None and self.config.kl_coef > 0.0:
+            self._ref_model = ref_model_factory()
+            ref_model = self._ref_model
+        if self.config.kl_coef > 0.0 and ref_model is None and not hasattr(self.model, "disable_adapters"):
             raise ValueError(
                 "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
                 "or an explicit ref_model / ref_model_factory."
