@@ -28,6 +28,8 @@ using namespace ckernel::unpacker;
  * to unpacker B unless DEST is reused as SrcB or the operand is unpacked to DEST. For example,
  * acc_to_dest with DEST_TO_SRCA unpacks the operand to SrcB and moves DEST to SrcA.
  * This only selects the address register; the MOP decides which sources are actually unpacked.
+ * @ref _llk_unpack_A_ passes unpack_to_dest = false and checks should_unpack_to_dest itself, since only a
+ * 32-bit operand unpacks to DEST; unpack_to_dest = true here means a 32-bit operand.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
@@ -46,7 +48,7 @@ constexpr bool _llk_unpack_A_address_on_unpacker_A_()
  *
  * Unpacker B is checked only when it both holds the operand's address (see
  * @ref _llk_unpack_A_address_on_unpacker_A_) and unpacks it from L1: broadcasts, and acc_to_dest with
- * DEST_TO_SRCA.
+ * DEST_TO_SRCA. Assumes unpack_to_dest implies a 32-bit operand.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
@@ -389,8 +391,10 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     // Wait for free context
     wait_for_next_context(2);
 
-    // Set upk0/1 L1 read addr
-    if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
+    // Set upk0/1 L1 read addr. unpack_to_dest moves the address to unpacker A only for a 32-bit operand: any other
+    // takes the SrcA/SrcB path the MOP was programmed with (see should_unpack_to_dest in _llk_unpack_A_init_)
+    if (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, false /*unpack_to_dest*/>() ||
+        should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
     {
         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
         cfg[upk0_reg]                = address;

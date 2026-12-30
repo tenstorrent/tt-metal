@@ -19,7 +19,7 @@ from PIL import Image
 from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
 
 from models.demos.glm53_flash.multimodal import format as media_format
-from models.demos.glm53_flash.multimodal.media import CALL_PATCHES, GLM54Media, _pad_to, _stub_rows
+from models.demos.glm53_flash.multimodal.media import CALL_PATCHES, TOWER_KW, GLM54Media, _pad_to, _stub_rows
 from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID
 
 HF_CONFIG = {"hidden_size": 6144}
@@ -69,15 +69,28 @@ def test_prepare_imports_no_ttnn():
 
 def test_stub_encode_writes_a_value_prefill_reads(expect_error):
     media = GLM54Media(HF_CONFIG)
-    item = pickle.loads(pickle.dumps(media.prepare_image(_image(448, 448))))  # the service sends items to a worker
+    item = pickle.loads(pickle.dumps(media.prepare_image(_image(448, 672))))  # the service sends items to a worker
     media.load(None, None, "image", {"stub_embeddings": True})
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     with expect_error(ValueError, "C-contiguous"):
         media.encode([item], [buf[:-1]])
     assert not any(buf)
     media.encode([item], [buf])
-    assert media_format.Header.read(buf).kind == "image"
+    assert media_format.Header.read(buf) == media_format.Header(media_format.MediaKind.IMAGE, (16, 24))
     assert np.array_equal(media_format.embeddings(buf, 6144), _stub_rows(item, 6144))
+
+
+def test_header_grid_round_trips(expect_error):
+    buf = memoryview(bytearray(media_format.stored_nbytes(6, 64)))
+    for grid in [None, (2, 3)]:
+        media_format.Header(media_format.MediaKind.IMAGE, grid).write(buf)
+        assert media_format.Header.read(buf).grid == grid
+    assert bytes(buf[:16]) == bytes(8) + (2).to_bytes(4, "little") + (3).to_bytes(4, "little")
+    with expect_error(ValueError, "two positive token counts"):
+        media_format.Header(media_format.MediaKind.IMAGE, (2, 0))
+    buf[8:12] = (0).to_bytes(4, "little")  # a grid of no rows
+    with expect_error(ValueError, "two positive token counts"):
+        media_format.Header.read(buf)
 
 
 def test_a_failed_load_frees_the_tower(monkeypatch, expect_error):
@@ -85,7 +98,7 @@ def test_a_failed_load_frees_the_tower(monkeypatch, expect_error):
 
     released = []
     monkeypatch.setattr(vision, "synthetic_vision_weights", lambda cfg, seed: None)
-    monkeypatch.setattr(vision, "TtVisionTower", lambda mesh_device, cfg, weights: "tower")
+    monkeypatch.setattr(vision, "TtVisionTower", lambda mesh_device, cfg, weights, **kw: "tower")
     monkeypatch.setattr(multimodal, "_tower_call", Mock(side_effect=RuntimeError("warm-up")))
     monkeypatch.setattr(multimodal, "release_vision_tower", released.append)
     media = GLM54Media(HF_CONFIG)
@@ -108,7 +121,7 @@ def test_load_builds_the_tower_from_the_checkpoint(monkeypatch, tmp_path, expect
     built = []
     monkeypatch.setattr(vision, "load_vision_weights", lambda snapshot: {"from": snapshot})
     monkeypatch.setattr(
-        vision, "TtVisionTower", lambda mesh_device, cfg, weights: built.append((cfg, weights)) or "tower"
+        vision, "TtVisionTower", lambda mesh_device, cfg, weights, **kw: built.append((cfg, weights)) or "tower"
     )
     monkeypatch.setattr(multimodal, "_tower_call", Mock())
     media = GLM54Media(HF_CONFIG)
@@ -162,10 +175,10 @@ def test_encode_matches_the_tower(mesh_device, weights, monkeypatch):
 
     if snapshot:
         cfg = GLM53VisionConfig.from_snapshot(snapshot)
-        tower = TtVisionTower(mesh_device, cfg, load_vision_weights(snapshot))
+        tower = TtVisionTower(mesh_device, cfg, load_vision_weights(snapshot), **TOWER_KW)
     else:
         cfg = GLM53VisionConfig(out_hidden_size=6144, swiglu_limit=None)
-        tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0))
+        tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0), **TOWER_KW)
     (want,) = _tower_call(tower, *media.pixel_values(item), pad_to=_pad_to(item.n_patches))
     release_vision_tower(tower)
     want = want.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)

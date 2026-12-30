@@ -15,7 +15,7 @@ mesh so the dense 128-head epilogue fits (TP=1 overflows L1).
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 import torch
@@ -1239,26 +1239,27 @@ def test_sparse_kv_gather_rows_bound_the_buffer():
     assert mla._sparse_kv_gather_rows() == 1064960
 
 
-def test_sparse_kv_gather_reservations_take_the_most_rows(monkeypatch):
+def test_sparse_kv_gather_reservations_take_the_most_rows():
     """TT_CCL allocates the gather buffer at the most rows any layer reserved; a larger reservation after the allocation
     makes the next get allocate a larger buffer and keeps the outgrown one allocated (a trace may hold its address)."""
     ccl = object.__new__(TT_CCL)
     ccl.mesh_device = "mesh"
     ccl.mla_sparse_kv_gather_buffers, ccl.mla_sparse_kv_gather_rows = {}, {}
     ccl.mla_sparse_kv_gather_outgrown = []
-    allocated = []
+    spec = dict(seq_len=1024, row_width=8, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    first, larger = object(), object()
 
-    def from_torch(host, **_):
-        allocated.append(host.shape[2])
-        return f"rows {host.shape[2]}"
+    with patch.object(ttnn, "empty", side_effect=[first, larger]) as empty:
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=256)
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=128)
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is first
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is first
 
-    monkeypatch.setattr(ttnn, "from_torch", from_torch)
-    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh_device: None)
-    spec = dict(seq_len=1024, row_width=8, dtype="dtype", layout="layout")
-    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=256)
-    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=128)
-    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 256"
-    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 256" and allocated == [256]
-    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=1024)
-    assert ccl.mla_sparse_kv_gather_outgrown == ["rows 256"]
-    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 1024"
+        ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=1024)
+        assert ccl.mla_sparse_kv_gather_outgrown == [first]
+        assert ccl.get_mla_sparse_kv_gather_buffer(**spec) is larger
+
+    config = dict(
+        device=ccl.mesh_device, dtype=spec["dtype"], layout=spec["layout"], memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    assert empty.call_args_list == [call((1, 1, 256, 8), **config), call((1, 1, 1024, 8), **config)]

@@ -58,7 +58,7 @@ protected:
     }
 };
 
-namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 constexpr uint32_t TEST_WORDS = 16;
 constexpr uint32_t TEST_BYTES = TEST_WORDS * sizeof(uint32_t);
@@ -343,8 +343,6 @@ void HorizonA2AMcastCommon(
     EXPECT_EQ(result[0], 1u) << "a2a mcast checker failed: 0x" << std::hex << result[0];
 }
 
-}  // namespace
-
 // ── Unicast write ─────────────────────────────────────────────────────────────
 
 TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AUnicastWriteStateless) {
@@ -376,3 +374,5 @@ TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AMcastScatterWriteStateless) {
         HorizonA2AMcastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE);
     }
 }
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE

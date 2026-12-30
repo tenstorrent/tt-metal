@@ -11,7 +11,6 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
-#include "sfpu_stub.h"
 
 // Must stay last: build.h uses types declared above.
 #include "params.h"
@@ -45,7 +44,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_A             = params.buffer_A;
 #endif
     const std::uint32_t section_tiles       = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
-    const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    const std::uint32_t num_sections        = dest_section_count(TILE_CNT, section_tiles);
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     {
@@ -88,7 +87,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT);
             }
         }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::SFPU_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -131,15 +130,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_dest_borrow.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
-#include "llk_math_eltwise_unary_sfpu.h"
-#include "llk_sfpu_common.h"
 #include "params.h"
-#include "sfpu_operations_quasar.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
-using namespace ckernel::sfpu;
 
+// The math thread only stages the tiles in Dest (FPU datacopy); the SFPU op runs on the SFPU thread.
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -150,15 +146,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
-    const Operand& buffer_B             = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     const std::uint32_t section_tiles       = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
-    const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
-    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
-
-    const DataFormat src_format     = static_cast<DataFormat>(formats.math);
-    const DataFormat sfpu_in_format = static_cast<DataFormat>(formats.sfpu_src);
+    const std::uint32_t num_sections        = dest_section_count(TILE_CNT, section_tiles);
+    constexpr bool sfpu_pass                = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -168,26 +160,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
 
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
-
-        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
-
-        // copy_init's datacopy init: the ALU config, then (except for unpack to dest) the datacopy MOP.
-        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
         if constexpr (!unpack_to_dest)
         {
+            const DataFormat src_format = static_cast<DataFormat>(formats.math);
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+            // copy_init's datacopy init: the ALU config, then the datacopy MOP.
+            _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
-        }
-        // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
-        // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
-        // the INIT zone before the measured TILE_LOOP.
-        if constexpr (sfpu_pass)
-        {
-            if constexpr (!test_utils::unary_sfpu_init_runs_sfpu_init(SFPU_UNARY_OPERATION))
-            {
-                _llk_math_eltwise_sfpu_init_();
-            }
-            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE, OUT_TILE_OFFSET>();
         }
 
         if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
@@ -196,7 +175,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // a pack consumer; UNPACK_ISOLATE only mocks Src
             // handshakes. Neither may inherit the FPU→SFPU→PACK chain.
             set_up_zero_dest_dvalid_handshake_for_math();
-            set_up_zero_dest_dvalid_handshake_for_sfpu();
         }
         PROFILER_SYNC();
     }
@@ -209,7 +187,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT);
             }
         }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && !unpack_to_dest))
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
@@ -229,45 +207,133 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                 }
-                if constexpr (sfpu_pass)
-                {
-                    for (std::uint32_t i = 0; i < section_tiles; ++i)
-                    {
-                        if constexpr (SFPU_UNARY_OPERATION == SfpuType::reshuffle_rows)
-                        {
-                            // (input, accumulator) tile pairs; the kernel skips a 16-byte header before the mask.
-                            if (i % 2 == 0)
-                            {
-                                test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
-                                    DST_INDEX + DST_TILE_STRIDE * i /*dst_index*/,
-                                    sfpu_in_format,
-                                    true /*first*/,
-                                    5.0f /*fill_const_value*/,
-                                    buffer_B[0] - RESHUFFLE_MASK_HEADER_BYTES /*idx_addr*/);
-                            }
-                        }
-                        else
-                        {
-                            test_utils::call_unary_sfpu_operation_quasar<
-                                SFPU_UNARY_OPERATION,
-                                dest_sync,
-                                is_fp32_dest_acc_en,
-                                APPROX_MODE,
-                                SFPU_TEST_ITERATIONS,
-                                TYPECAST_IN_FORMAT,
-                                TYPECAST_OUT_FORMAT>(DST_INDEX + DST_TILE_STRIDE * i, sfpu_in_format);
-                        }
-                    }
-                }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
+                    if constexpr (sfpu_pass)
+                    {
+                        // The SFPU op runs on the SFPU thread: lend it the section.
+                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::SFPU>();
+                        _llk_tile_regs_return_<DstClient::MATH, DstClient::SFPU>();
+                    }
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
             // Drain every execution unit driven by T1 before PACK takes over.
-            wait_sfpu_idle();
             wait_fpu_idle();
             wait_mop_idle();
+        }
+        PROFILER_SYNC();
+    }
+}
+
+#endif
+
+#ifdef LLK_TRISC_ISOLATE_SFPU
+
+#include "cfg_defines.h"
+#include "cmath_common.h"
+#include "llk_dest_borrow.h"
+#include "llk_math_common.h"
+#include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_sfpu_common.h"
+#include "params.h"
+#include "sfpu_operations_quasar.h"
+
+using namespace ckernel;
+using namespace ckernel::math;
+using namespace ckernel::sfpu;
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT  = params.TILE_CNT;
+    const std::uint32_t DST_INDEX = params.DST_INDEX;
+    const Operand& buffer_B       = params.buffer_B;
+#endif
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
+    const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    constexpr bool sfpu_pass          = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
+
+    const DataFormat sfpu_in_format = static_cast<DataFormat>(formats.sfpu_src);
+
+    {
+        START_PERF_MEASURE("INIT")
+
+        if constexpr (unpack_to_dest)
+        {
+            // No FPU stage: the math thread configures nothing, so the Dest formats are set here.
+            const DataFormat src_format = static_cast<DataFormat>(formats.math);
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+            // copy_init's datacopy init without the MOP: the ALU config.
+            _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
+        }
+
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+
+        if constexpr (sfpu_pass)
+        {
+            if constexpr (!test_utils::unary_sfpu_init_runs_sfpu_init(SFPU_UNARY_OPERATION))
+            {
+                _llk_math_eltwise_sfpu_init_();
+            }
+            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE, OUT_TILE_OFFSET>();
+        }
+
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        {
+            // CFG wait masks persist across run types: SFPU_ISOLATE runs without a producer or a pack consumer.
+            set_up_zero_dest_dvalid_handshake_for_sfpu();
+        }
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        if constexpr ((PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE) && sfpu_pass)
+        {
+            for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
+            {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    // The math thread owns the Dest section and lends it for the op.
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::SFPU>();
+                }
+                for (std::uint32_t i = 0; i < section_tiles; ++i)
+                {
+                    if constexpr (SFPU_UNARY_OPERATION == SfpuType::reshuffle_rows)
+                    {
+                        // (input, accumulator) tile pairs; the kernel skips a 16-byte header before the mask.
+                        if (i % 2 == 0)
+                        {
+                            test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
+                                DST_INDEX + DST_TILE_STRIDE * i /*dst_index*/,
+                                sfpu_in_format,
+                                true /*first*/,
+                                5.0f /*fill_const_value*/,
+                                buffer_B[0] - RESHUFFLE_MASK_HEADER_BYTES /*idx_addr*/);
+                        }
+                    }
+                    else
+                    {
+                        test_utils::call_unary_sfpu_operation_quasar<
+                            SFPU_UNARY_OPERATION,
+                            dest_sync,
+                            is_fp32_dest_acc_en,
+                            APPROX_MODE,
+                            SFPU_TEST_ITERATIONS,
+                            TYPECAST_IN_FORMAT,
+                            TYPECAST_OUT_FORMAT>(DST_INDEX + DST_TILE_STRIDE * i, sfpu_in_format);
+                    }
+                }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::SFPU>();
+                }
+            }
+            // Drain the SFPU before PACK takes over.
+            wait_sfpu_idle();
         }
         PROFILER_SYNC();
     }

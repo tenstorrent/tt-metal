@@ -87,7 +87,7 @@ ttnn:
     wh_llmbox_civ2: 40
     sim_wh_n150: 835  # eltwise 4 -> 6 groups, +2 x 40 min
     sim_bh_p150: 820  # eltwise 4 -> 6 groups, +2 x 40 min
-    sim_quasar: 123
+    sim_quasar: 131  # tier-1 single-device ops split into three jobs, 18+24 -> 14+12+24 min
   unit:
     wh_llmbox: 50
     wh_galaxy: 125
@@ -160,7 +160,7 @@ train:
   unit:
     bh_p100a_civ2_viommu: 115
     bh_p150b_civ2: 90
-    bh_quietbox_2: 60
+    bh_quietbox_2: 55
     bh_galaxy: 20
   perf:
     bh_p100a_civ2_viommu: 70
@@ -237,7 +237,7 @@ scaleout:
     bh_p150_perf: 5
   perf:
     wh_llmbox_perf: 40
-    bh_quietbox_2: 20
+    bh_quietbox_2: 25
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100

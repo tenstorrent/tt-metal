@@ -5,6 +5,7 @@
 #include "ternary_op_utils.hpp"
 #include <tt_stl/assert.hpp>
 
+#include <cmath>
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <unordered_map>
@@ -446,20 +447,17 @@ std::map<std::string, std::string> get_addcmul_int_kernel_defines(DataType dtype
 }
 
 inline uint32_t pack_scalar_runtime_arg_float(const float scalar, const DataType dtype) {
-    if (dtype == DataType::INT32) {
-        // float → int32 (truncate towards zero) → reinterpret bits as uint32.
-        // bit_cast preserves the two's complement bit-pattern without any value conversion.
-        //   6.0f  → static_cast<int32_t> →  6         → bit_cast → 0x00000006
-        //  -6.0f  → static_cast<int32_t> → -6         → bit_cast → 0xFFFFFFFA
-        return std::bit_cast<uint32_t>(static_cast<int32_t>(scalar));
-    }
-    if (dtype == DataType::UINT32) {
-        // float → int64 → uint32 (mod 2^32).
-        // A direct float → uint32 cast is UB in C++ for negative values, so we route
-        // through int64 (which can represent all float values in the int32 range) and
-        // then narrow to uint32 (C++ guarantees this is mod 2^32, always well-defined).
+    if (dtype == DataType::INT32 || dtype == DataType::UINT32) {
+        // float → int64 (truncate towards zero) → low 32 bits (mod 2^32), for either dtype.
+        // A direct float → int32 or uint32 cast is UB for values outside the destination's range, and
+        // the int64 one is UB for NaN, infinities and |scalar| >= 2^63, which are rejected.
         //   6.0f  → static_cast<int64_t> →  6LL → static_cast<uint32_t> → 0x00000006
         //  -6.0f  → static_cast<int64_t> → -6LL → static_cast<uint32_t> → 0xFFFFFFFA
+        TT_FATAL(
+            std::isfinite(scalar) && std::fabs(scalar) < 9223372036854775808.0f,
+            "Ternary: the scalar {} cannot be represented as {}",
+            scalar,
+            dtype);
         return static_cast<uint32_t>(static_cast<int64_t>(scalar));
     }
     return std::bit_cast<uint32_t>(scalar);
