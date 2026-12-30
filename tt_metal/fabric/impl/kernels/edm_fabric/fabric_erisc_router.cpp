@@ -171,6 +171,12 @@ and `router/router_receiver.hpp`.
 // role does its own part, and the ERISCs meet at the phase's end. The supported configurations are listed in
 // router/router_common.hpp; others fail to compile there.
 
+// A router runs from fabric bring-up to teardown, after the streaming profiler has stopped draining, so the
+// ERISC-KERNEL zone active_erisck.cc wraps around kernel_main would never reach a trace. Leaving it out saves 2,192 B
+// in the largest profiled router. The zone stays for every other active-ETH kernel, and for routers under the device
+// profiler.
+#define ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE
+
 #include "api/dataflow/dataflow_api.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_init.hpp"
@@ -229,7 +235,11 @@ void kernel_main() {
     init_context_switch_state();
     finish_phase<EriscSyncPhase::STREAMS_SET>();
 
-    // Phase: local setup.
+    // Phase: local setup. set_keepalive() runs after STREAMS_SET, so the receiver ERISC's init_txqs() has already put
+    // its TX queue in packet (keepalive) mode. The link settings follow it, so the resend timeout they may lower stays
+    // above the keepalive period (teardown restores them in the opposite order).
+    set_keepalive();
+    set_link_settings();
     RuntimeArgs args;
     read_runtime_args(args);
     if constexpr (is_sender_role) {

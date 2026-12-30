@@ -350,10 +350,13 @@ def _build_and_serialize_merged_kv_chunk_table(
 
     ``kvpe_layer_rows``: the same map for config 0, for a HYBRID attention stack whose kvpe stage is
     numbered in compacted MLA-slot space (Kimi-K3). Without it a merged table would publish kvpe rows
-    at slot numbers while the single-config path publishes them at layers.
+    at slot numbers while the single-config path publishes them at layers. With it, config 0 spans the
+    KDA layers too, including trailing ones that hold no KV. Required when a KDA layer lies past config 0's
+    own rows.
 
-    ``kvpe_alias_rows``: ``{alias row: source row}`` past config 0's rows, each published at its source's
-    addresses. Config 0 widens to cover them; config 1 widens with it (one layer axis) but gets no aliases.
+    ``kvpe_alias_rows``: ``{alias row: source row}`` past config 0's layers, each published at its source's
+    addresses; a source must hold KV. Config 0 widens to cover them; config 1 widens with it (one layer axis)
+    but gets no aliases.
 
     ``("kda_recurrent", spec)`` / ``("kda_convolution", spec)`` (Kimi-K3/K3.1): a :class:`KdaTableSpec`; these
     take the decimal names after the block-cyclic caches (00 kvpe / 01 index / 02 recurrent / 03 convolution
@@ -515,28 +518,35 @@ def _build_and_serialize_merged_kv_chunk_table(
     configs = {name: _table_config(cache, layout_of.get(name)) for name, cache, _ in entries}
 
     # A hybrid stack's kvpe stage is numbered in compacted slab space; publish config 0 on the layer axis
-    # (the extent grows, the DRAM rows the gathered layout addresses do not). Same rule as the index
-    # widening below and as the single-config path.
+    # (the extent grows, the DRAM rows the gathered layout addresses do not). The extent covers the KDA rows
+    # too, since a stack may end in KDA layers; the KDA configs and a layer-mapped index config take it below.
     if kvpe_layer_rows is not None:
         dense_rows = configs[kvpe_config_name].num_layers
         assert (
             len(kvpe_layer_rows) == dense_rows
         ), f"kvpe_layer_rows has {len(kvpe_layer_rows)} entries but config 0 spans {dense_rows} compacted slabs"
-        configs[kvpe_config_name].num_layers = max(configs[kvpe_config_name].num_layers, max(kvpe_layer_rows) + 1)
+        kda_rows = [row for _, spec in kda_configs.values() for row in spec.layer_rows]
+        configs[kvpe_config_name].num_layers = max(dense_rows, max([*kvpe_layer_rows, *kda_rows]) + 1)
+
+    # Checked before the alias rows extend config 0, so an alias cannot stand in for a KDA layer.
+    model_layers = configs[kvpe_config_name].num_layers
+    for kind, spec in kda_configs.values():
+        assert max(spec.layer_rows) < model_layers, (
+            f"{kind} reaches layer {max(spec.layer_rows)} but config 0 spans {model_layers} layers; "
+            "a hybrid stack must pass kvpe_layer_rows"
+        )
 
     if kvpe_alias_rows:
-        written_rows = configs[kvpe_config_name].num_layers
-        assert min(kvpe_alias_rows) >= written_rows > max(kvpe_alias_rows.values()), (
-            f"kvpe_alias_rows {kvpe_alias_rows} must add rows past config 0's {written_rows} written rows "
-            "and point back into them"
+        kv_rows = range(model_layers) if kvpe_layer_rows is None else kvpe_layer_rows
+        assert min(kvpe_alias_rows) >= model_layers and set(kvpe_alias_rows.values()) <= set(kv_rows), (
+            f"kvpe_alias_rows {kvpe_alias_rows} must add rows past config 0's {model_layers} layers "
+            "and point at layers that hold KV"
         )
         configs[kvpe_config_name].num_layers = max(kvpe_alias_rows) + 1
 
     for name, (kind, spec) in kda_configs.items():
         cfg = disagg.KvChunkAddressTableConfig()
-        # One layer axis for every config: the KDA rows sit at their model layers, so the extent is the
-        # kvpe config's (already widened to the model's layer count) or the KDA rows', whichever is larger.
-        cfg.num_layers = max(configs[kvpe_config_name].num_layers, max(spec.layer_rows) + 1)
+        cfg.num_layers = configs[kvpe_config_name].num_layers
         cfg.max_sequence_length = kda_window(spec.geometry)
         cfg.num_slots = num_users
         cfg.chunk_n_tokens = kda_chunk_n_tokens(spec.geometry, kind)

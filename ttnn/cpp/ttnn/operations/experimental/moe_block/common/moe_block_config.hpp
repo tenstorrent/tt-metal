@@ -97,6 +97,10 @@ struct MoEBlockConfig {
     // The mesh axis SP (the token shards) runs on; TP on the other. 1: the 4x4 tray-half stage (SP on the axis-1 ring,
     // TP on the axis-0 line) - the ops then work on the transposed mesh (mesh_routing.hpp MeshTopology.transposed).
     uint32_t sp_axis = 0;
+    // Every routed row stays in its token's TP column, so the block has no TP-axis port cores. Route words must name
+    // chips of the row's own column only (a row bound elsewhere would find no port). The MoE head, the MoE tail and
+    // the combine refuse it.
+    bool sp_traffic_only = false;
     uint32_t chunk_tokens = 0;  // the global chunk, all chips together (must be set: > 0)
     // The block's splits (MoEBlock's choice, MoEBlockResources::set_chunk_splits): the whole block (head, dispatch,
     // experts + combine, tail) runs a chunk as chunk_splits pieces of chunk_tokens / chunk_splits tokens - each piece
@@ -117,7 +121,17 @@ struct MoEBlockConfig {
     // back to back, each chunk in main's rotated layout with its own actual_start / actual_end (the forward's metadata
     // words).
     uint32_t forward_chunks = 1;
+    // Prefer a whole number of row blocks per chunk to support every packed prefix.
+    bool chunk_aligned = false;
     uint32_t splits() const { return chunk_splits == 0 ? 1u : chunk_splits; }
+    // Only a split holding whole chunks can have a local live-chunk count.
+    uint32_t chunks_per_split() const {
+        return chunk_aligned && !pad_tokens && forward_chunks % splits() == 0 ? forward_chunks / splits() : 0;
+    }
+    bool aligns_chunks(uint32_t blocks) const {
+        const auto chunks = chunks_per_split();
+        return chunks && blocks % chunks == 0;
+    }
     // the tokens the ops run: the chunk and its padding rows
     uint32_t plan_tokens() const { return chunk_tokens + pad_tokens; }
     // the tokens every op is planned for: one split's

@@ -1267,18 +1267,22 @@ fi # teardown-sanity-ttmetal
 if run_group "fabric-builder"; then
 
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterLayoutMockTest.*:*GraphFabricMock*:*GraphFabricHostRdma*"
+# the graph's deadlock checks on an express torus (chords 2 <-> 5 on an 8x4 Galaxy): no kernels compiled, a second or so
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_galaxy_xyz_cluster_desc/bh_galaxy_xyz_cluster_desc.yaml TT_MESH_GRAPH_DESC_PATH=tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricMockTest.TorusRingsAreChecked"
 
 fi # fabric-builder
 
 ######################################
-# Fabric builder, inter-domain: an inter-domain domain of half a Blackhole Galaxy (one 4x4 mesh, no VC1). Its
-# perimeter includes Z ports, which get no router (the stock boundary router they would reuse needs VC1).
+# Fabric builder, inter-domain: an inter-domain domain of half a Blackhole Galaxy (one 4x4 mesh, no VC1). Every
+# perimeter port gets a router, Z ports included. The torus run (no MGD given: the mapper realizes half a's TORUS_XY as
+# TORUS_Y) puts inter-domain routers on a ring axis, where they must not take the ring's deadlock avoidance.
 ######################################
 if run_group "fabric-builder-inter-domain"; then
 
 for half in a:46 b:48; do
     run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_${half%%:*}_cluster_desc.yaml TT_MESH_GRAPH_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_4x4_domain.textproto TT_FABRIC_EXPECT_PERIMETER=${half##*:} ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricInterDomain.*"
 done
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_a_cluster_desc.yaml TT_FABRIC_EXPECT_PERIMETER=46 TT_INTER_DOMAIN_FABRIC=FABRIC_2D_TORUS_XY ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricInterDomain.PerimeterLeavesTheDomain"
 
 fi # fabric-builder-inter-domain
 

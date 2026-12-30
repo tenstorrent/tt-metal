@@ -11,6 +11,7 @@ several ranks, where the per-device tensors ``ttnn.get_device_tensors`` hands ou
 ``ttnn.to_torch`` refuses them.
 """
 
+import contextlib
 import itertools
 
 import numpy as np
@@ -64,15 +65,15 @@ def model_shards(params, coords=None) -> dict[str, list[np.ndarray]]:
     return {name: tensor_shards(tensor, coords) for name, tensor in params.items()}
 
 
-def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]], dict]:
-    """``(shards, scalars)`` of an optimizer's state dict: every state tensor's ``tensor_shards`` keyed by its state
-    path and parameter name, and every scalar (steps, learning rates, ...) by its path."""
-    shards, scalars = {}, {}
+def optimizer_state(optimizer) -> tuple[dict, dict]:
+    """``(tensors, scalars)`` of an optimizer's state dict: every state tensor keyed ``<state path>:<parameter
+    name>``, and every scalar (steps, learning rates, ...) by its path."""
+    tensors, scalars = {}, {}
 
     def walk(node, path):
         if isinstance(node, ttml.NamedParameters):
             for name, tensor in node.items():
-                shards["/".join(path) + ":" + name] = tensor_shards(tensor, coords)
+                tensors["/".join(path) + ":" + name] = tensor
         elif isinstance(node, dict):
             for key, child in node.items():
                 walk(child, path + (str(key),))
@@ -80,7 +81,14 @@ def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]
             scalars["/".join(path)] = node
 
     walk(optimizer.get_state_dict(), ())
-    return shards, scalars
+    return tensors, scalars
+
+
+def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]], dict]:
+    """``(shards, scalars)`` of an optimizer's state dict: every state tensor's ``tensor_shards``, keyed as
+    ``optimizer_state`` keys it, and every scalar (steps, learning rates, ...) by its path."""
+    tensors, scalars = optimizer_state(optimizer)
+    return {key: tensor_shards(tensor, coords) for key, tensor in tensors.items()}, scalars
 
 
 def assert_same_shards(actual: dict, expected: dict, what: str = "shards") -> None:
@@ -93,8 +101,28 @@ def assert_same_shards(actual: dict, expected: dict, what: str = "shards") -> No
             assert np.array_equal(a, e), f"{what}: {key} differs on device {device}"
 
 
+@contextlib.contextmanager
+def assert_shards_unchanged(params, coords=None, what: str = "nothing placed"):
+    """Around a load that must place nothing: the shards of ``params`` (as ``model_shards`` takes them) are the same
+    after the block as before it. The check runs whether or not an error leaves the block, so it holds nested outside
+    ``expect_error`` or inside it."""
+    before = model_shards(params, coords)
+    try:
+        yield
+    finally:
+        assert_same_shards(model_shards(params, coords), before, what)
+
+
 def assert_some_differ(actual: dict, expected: dict) -> None:
     """A precondition: the fresh state is not already the saved one."""
     assert any(
         not np.array_equal(a, e) for key in expected for a, e in zip(actual[key], expected[key])
     ), "precondition: fresh state differs"
+
+
+def assert_every_key_differs(actual: dict, expected: dict) -> None:
+    """A precondition: every key of the fresh state differs from the saved one, so a load that leaves any key as it
+    was fails the comparison after it."""
+    assert actual.keys() == expected.keys(), sorted(set(actual) ^ set(expected))[:4]
+    unchanged = [key for key in expected if all(np.array_equal(a, e) for a, e in zip(actual[key], expected[key]))]
+    assert not unchanged, f"precondition: equal to the saved state before the load: {unchanged}"

@@ -174,9 +174,7 @@ pipe.preallocate_output_tensors_on_host(number_of_inputs)
 
 See the following model implementations for examples of real-world usage:
 
-- **[YOLOv8x](../demos/yolov8x/tests/perf/test_e2e_performant.py)** - Object detection with trace+2CQ
-- **[ResNet50](../demos/ttnn_resnet/tests/perf_e2e_resnet50.py)** - Image classification pipeline
-- **[YOLOv4](../demos/yolov4/demo.py)** - Demo with pipeline integration
+- **[ResNet50](../demos/vision/classification/resnet50/ttnn_resnet/tests/common/perf_e2e_resnet50.py)** - Image classification pipeline
 
 ## Builder
 
@@ -286,7 +284,7 @@ output = x
 
 ### Examples
 
-For complete working examples, see the test implementations in [test_builder.py](models/tt_cnn/tests/test_builder.py), which demonstrate:
+For complete working examples, see the test implementations in [test_builder.py](tests/test_builder.py), which demonstrate:
 - Single layer execution with different sharding strategies
 - PyTorch layer conversion and validation
 - Multi-layer block construction and execution
