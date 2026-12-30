@@ -2,19 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-MATH_ISOLATE (and full run-type) perf for the float unary-with-scalar binops in
-binop_with_unary.h. These were flagged in the PR #48696 verification (table 3)
-as having no MathOperation / golden and no functional or perf coverage:
+MATH_ISOLATE (and full run-type) perf for the unary-with-scalar binops of
+llk::sfpu::BinopScalar:
 
-  add  -> calculate_binop_with_scalar<ADD>    (out = x + s)
-  sub  -> calculate_binop_with_scalar<SUB>    (out = x - s)
-  mul  -> calculate_binop_with_scalar<MUL>    (out = x * s)
-  div  -> calculate_binop_with_scalar<DIV>    (out = x * (1/d))
-  rsub -> calculate_binop_with_scalar<RSUB>   (out = s - x)
+  add  -> out = x + s
+  sub  -> out = x - s
+  mul  -> out = x * s
+  div  -> out = x * (1/d), floating point only
+  rsub -> out = s - x
 
-They are unary-with-scalar (one Dest tile + an fp32 scalar), so they run through
-a dedicated shared functional/perf source that calls calculate_binop_with_scalar
-directly. The cycles/tile number lands in the TILE_LOOP row of the .post.csv as
+They are unary-with-scalar (one Dest tile + a 32-bit scalar), so they run through
+a dedicated shared functional/perf source that calls BinopScalar directly. The
+cycles/tile number lands in the TILE_LOOP row of the .post.csv as
 mean(MATH_ISOLATE), and the math ELF size is TEXT_SIZE(MATH_ISOLATE).
 """
 

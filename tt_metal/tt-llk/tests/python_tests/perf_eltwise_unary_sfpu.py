@@ -323,8 +323,8 @@ def test_perf_eltwise_unary_sfpu_vector_mode(
 # ALL_PERF_RUN_TYPES so this module's single CSV has one column schema.
 _EXTRA_SLICE_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, as the main sweep
 
-# AddInt32/SubInt32 are perf-only until the int32-unary functional sweep is
-# unblocked (tt-llk #495); integer add/sub is covered via the binary path.
+# AddInt32/SubInt32 are perf-only here: test_sfpu_binop_scalar.py checks integer add and sub by a
+# scalar, and these points keep their history.
 _INT32_UNARY_OPS = [
     MathOperation.AddInt32,
     MathOperation.SubInt32,

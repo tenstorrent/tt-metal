@@ -41,6 +41,8 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     SFPU_BINOP_MODE,
+    SFPU_CLOBBER_LREGS,
+    SFPU_INPUT_OFFSET,
     SFPU_UNARY_SCALAR,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -62,7 +64,7 @@ from helpers.utils import result_tensor
 # remaining values run nightly.
 _PRESUBMIT_SCALAR = 2.0
 
-#: The approximation mode this kernel compiles, and so the one its contract names.
+#: BinopScalar has no approximation mode, but the contract rows and the perf schema are keyed on one.
 _APPROX_MODE = ApproximationMode.No
 _SCALARS = (0.0, 1.0, 2.0, -2.0, 8.0, 0.25)
 _NIGHTLY_SCALARS = tuple(s for s in _SCALARS if s != _PRESUBMIT_SCALAR)
@@ -124,6 +126,10 @@ def _processed_mask(vector_mode, iterations, num_elements):
     return in_face & (vector < iterations)
 
 
+# As in sources/sfpu_binop_scalar_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+
+
 def _run_sfpu_binop_scalar(
     formats,
     dest_acc,
@@ -138,6 +144,7 @@ def _run_sfpu_binop_scalar(
     run_types=None,
     loop_factor=1,
     iterations=8,
+    input_offset=0,
 ):
     """Drive one scalar binop variant.
 
@@ -147,9 +154,10 @@ def _run_sfpu_binop_scalar(
     draws its operand over the whole 32-bit range instead and must match bit for bit.
 
     ``vector_mode`` selects the faces the op runs on and ``iterations`` the SFPU vectors of
-    each one; the other lanes must come back as the datacopied input. ``input_dimensions``
-    and ``loop_factor`` set the shared kernel's tile and outer loops. ``run_types`` selects
-    measured perf paths.
+    each one; the other lanes must come back as the datacopied input. An ``input_offset``
+    other than 0 runs the op once, from the tile that far from ``_OUT_OF_PLACE_TILE`` into it;
+    the input must fit one Dest block. ``input_dimensions`` and ``loop_factor`` set the shared
+    kernel's tile and outer loops. ``run_types`` selects measured perf paths.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -195,6 +203,9 @@ def _run_sfpu_binop_scalar(
         NUM_FACES(num_faces=faces_to_generate),
         UNPACK_TRANS_FACES(Transpose.No),
         UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+        *([] if input_offset == 0 else [SFPU_INPUT_OFFSET(input_offset)]),
+        # Constants an earlier test left behind would hide an init that does not program them.
+        *([] if is_perf else [SFPU_CLOBBER_LREGS()]),
     ]
 
     test_config_kwargs = {
@@ -232,12 +243,13 @@ def _run_sfpu_binop_scalar(
     res_tensor = result_tensor(
         configuration.run().result, formats.output_format, golden
     )
+    processed = _processed_mask(vector_mode, iterations, golden.numel())
+    if input_offset != 0:
+        golden = golden.roll(-input_offset * MAX_TILE_ELEMENTS)
+        tile = torch.arange(golden.numel()) // MAX_TILE_ELEMENTS
+        processed &= tile == _OUT_OF_PLACE_TILE
     # Lanes the call skips hold the datacopied input, which is exact in every format.
-    golden_tensor = torch.where(
-        _processed_mask(vector_mode, iterations, golden.numel()),
-        golden,
-        src_A.flatten().to(golden.dtype),
-    )
+    golden_tensor = torch.where(processed, golden, src_A.flatten().to(golden.dtype))
 
     if is_integer:
         wrong = int((res_tensor != golden_tensor).sum())
@@ -375,6 +387,41 @@ SFPU_BINOP_SCALAR_INT_SWEEP = dict(
 def test_sfpu_binop_scalar_int(formats, dest_acc, mathop, scalar):
     """Integer add, sub, mul and rsub wrap modulo 2**32 over the whole input range."""
     _run_sfpu_binop_scalar(formats, dest_acc, mathop, scalar=scalar)
+
+
+_OUT_OF_PLACE_ITERATIONS = {
+    VectorMode.RC: 8,
+    VectorMode.C: 8,
+    VectorMode.R: 2,
+    VectorMode.None_: 1,
+}
+
+
+@parametrize(
+    # One 16-bit Dest and one 32-bit, float and integer.
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Int32], same=True),
+    # Rsub on Float16_b captures the rounding constants, and Mul on Int32 reads the ones init programs.
+    mathop=[MathOperation.ScalarRsub, MathOperation.ScalarMul],
+    # The tiles after and before the output. Before it, the row offset is negative and has to wrap around Dest.
+    input_offset=[1, -1],
+    vector_mode=list(_OUT_OF_PLACE_ITERATIONS),
+)
+def test_sfpu_binop_scalar_out_of_place(formats, mathop, input_offset, vector_mode):
+    """The op writes one Dest tile from another, and leaves the rest of Dest alone."""
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc_for(formats.input_format),
+        mathop,
+        scalar=(
+            _INTEGER_SCALARS[-1]
+            if formats.input_format.is_integer()
+            else _PRESUBMIT_SCALAR
+        ),
+        input_dimensions=[64, 64],
+        vector_mode=vector_mode,
+        iterations=_OUT_OF_PLACE_ITERATIONS[vector_mode],
+        input_offset=input_offset,
+    )
 
 
 @pytest.mark.nightly

@@ -548,8 +548,9 @@ class MM_THROTTLE(TemplateParameter):
 class SFPU_CLOBBER_LREGS(TemplateParameter):
     """Fill the SFPU registers with garbage before the op's init (``clobber_sfpu_lregs()``).
 
-    Honoured by ``sfpu_ternary_test.cpp`` only; other harnesses ignore it. ``clobber_lregs`` is
-    also a perf CSV column, so a perf row states whether it clobbered; False emits nothing.
+    Honoured by ``sfpu_ternary_test.cpp`` and ``sfpu_binop_scalar_test.cpp`` only; other harnesses
+    ignore it. ``clobber_lregs`` is also a perf CSV column of the ternary sweep, so a perf row states
+    whether it clobbered; False emits nothing.
     """
 
     clobber_lregs: bool = True
@@ -622,15 +623,15 @@ class SFPLOADMACRO(TemplateParameter):
 
 @dataclass
 class SFPU_BINOP_MODE(TemplateParameter):
-    """Select the float unary-with-scalar binop at compile time.
+    """Select the unary-with-scalar binop at compile time.
 
-    Emits ``constexpr int SFPU_BINOP_MODE = <n>;`` consumed by
-    ``sfpu_binop_scalar_{test,perf}.cpp``, matching the BINOP_MODE enum in
-    ``ckernel_sfpu_binop_with_unary.h`` (ADD=0, SUB=1, MUL=2, DIV=3, RSUB=4).
-    ``quasar/sfpu_binop_scalar_quasar_test.cpp`` also takes 5 and 6 for the int32 kernels.
+    Emits ``constexpr int SFPU_BINOP_MODE = <n>;`` consumed by ``sfpu_binop_scalar_test.cpp``,
+    where it is a ``llk::sfpu::BinopScalarMode``, and by ``quasar/sfpu_binop_scalar_quasar_test.cpp``,
+    where it is the kernel's BINOP_MODE. Both number the ops ADD=0, SUB=1, MUL=2, DIV=3, RSUB=4;
+    the Quasar test also takes 5 and 6 for the int32 kernels.
     """
 
-    # Maps MathOperation.cpp_enum_value -> the kernel's BINOP_MODE integer.
+    # Maps MathOperation.cpp_enum_value -> the integer above.
     _MODE = {
         "ADD": 0,
         "SUB": 1,
@@ -649,11 +650,11 @@ class SFPU_BINOP_MODE(TemplateParameter):
 
 @dataclass
 class SFPU_UNARY_SCALAR(TemplateParameter):
-    """Scalar operand for the float unary-with-scalar binops, as raw fp32 bits.
+    """Scalar operand for the unary-with-scalar binops: raw fp32 bits, or an integer's own.
 
-    ``calculate_binop_with_scalar`` decodes it via ``Converter::as_float``; emit
-    the bit pattern so the C++ and torch golden agree exactly. For DIV this is
-    the host-inverted divisor (1/divisor), since the kernel multiplies.
+    The float kernels decode it via ``Converter::as_float``; emit the bit pattern so
+    the C++ and torch golden agree exactly. For DIV this is the host-inverted divisor
+    (1/divisor), since the kernel multiplies.
     """
 
     value_bits: int = 0x40000000  # 2.0f

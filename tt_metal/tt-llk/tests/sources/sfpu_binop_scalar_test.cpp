@@ -103,53 +103,39 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
-#include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
-#include "llk_sfpu/ckernel_sfpu_rsub_int32.h"
-#include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpu/macro/binop_scalar.h"
+#include "sfpu/shim.h"
+#ifdef SFPU_CLOBBER_LREGS
+#include "sfpu_test_helpers.h"
+#endif
 
-constexpr DataFormat DEST_FORMAT = static_cast<DataFormat>(UNPACK_A_IN);
-constexpr bool IS_INTEGER        = DEST_FORMAT == DataFormat::Int32 || DEST_FORMAT == DataFormat::UInt32;
+// The Dest tile the op reads, relative to the one it writes. 0 runs it in place, on every tile.
+#ifndef SFPU_INPUT_OFFSET
+#define SFPU_INPUT_OFFSET 0
+#endif
 
-// The perf catalog records the 32 iterations of a whole tile, which are 8 for each face.
-constexpr int FACE_ITERATIONS = std::min(ITERATIONS, 8);
+// The Dest tile an out-of-place run writes.
+constexpr std::uint32_t OUT_OF_PLACE_TILE = 2;
+
+constexpr auto MODE = static_cast<llk::sfpu::BinopScalarMode>(SFPU_BINOP_MODE);
+
+// The format Dest holds: an integer one as unpacked, a float one as wide as Dest is.
+constexpr DataFormat UNPACK_FORMAT = static_cast<DataFormat>(UNPACK_A_IN);
+constexpr DataFormat FORMAT        = UNPACK_FORMAT == DataFormat::Int32 || UNPACK_FORMAT == DataFormat::UInt32 ? UNPACK_FORMAT
+                                     : is_fp32_dest_acc_en                                                     ? DataFormat::Float32
+                                                                                                               : DataFormat::Float16_b;
+
+// The region production's vector_mode and ITERATIONS arguments select. The perf catalog records the 32
+// iterations of a whole tile, which are 8 for each face.
+constexpr ckernel::TensorShape SHAPE = llk::sfpu::detail::legacy_shape<VECTOR_MODE, std::min<int>(ITERATIONS, llk::sfpu::MAX_FACE_VECTORS)>();
 
 void run_kernel(RUNTIME_PARAMETERS)
 {
     const std::uint8_t MATH_FMT = resolve_binop_format(UNPACK_A_IN);
     const bool is_int_fpu_en    = false;
 
-    auto run_scalar_binop = [](std::uint32_t dst_index)
-    {
-        // VECTOR_MODE and FACE_ITERATIONS select the region, as the production add_unary_tile arguments do.
-        if constexpr (!IS_INTEGER)
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                is_fp32_dest_acc_en,
-                calculate_binop_with_scalar,
-                (APPROX_MODE, SFPU_BINOP_MODE, FACE_ITERATIONS, is_fp32_dest_acc_en),
-                dst_index,
-                VECTOR_MODE,
-                SFPU_UNARY_SCALAR);
-        }
-        else if constexpr (SFPU_BINOP_MODE == sfpu::ADD)
-        {
-            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_add_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
-        }
-        else if constexpr (SFPU_BINOP_MODE == sfpu::SUB)
-        {
-            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sub_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
-        }
-        else if constexpr (SFPU_BINOP_MODE == sfpu::MUL)
-        {
-            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_mul_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
-        }
-        else if constexpr (SFPU_BINOP_MODE == sfpu::RSUB)
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_rsub_scalar_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
-        }
-    };
+    auto run_scalar_binop = [](const std::uint32_t dst_index)
+    { llk::sfpu::BinopScalar::execute<MODE, FORMAT, DST_SYNC_MODE, SHAPE>(dst_index, dst_index + SFPU_INPUT_OFFSET, SFPU_UNARY_SCALAR); };
 
     {
         START_PERF_MEASURE("INIT")
@@ -157,11 +143,10 @@ void run_kernel(RUNTIME_PARAMETERS)
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(MATH_FMT, MATH_FMT);
         _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BROADCAST_TYPE, is_int_fpu_en, PackMode::Default>(
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), MATH_FMT);
-        llk_math_eltwise_unary_sfpu_init<SfpuType::unused, is_fp32_dest_acc_en>();
-        if constexpr (IS_INTEGER && SFPU_BINOP_MODE == sfpu::MUL)
-        {
-            sfpu::mul_int32_unary_init<APPROX_MODE>();
-        }
+#ifdef SFPU_CLOBBER_LREGS
+        ckernel::sfpu::clobber_sfpu_lregs();
+#endif
+        llk::sfpu::BinopScalar::init<MODE, FORMAT>();
         PROFILER_SYNC();
     }
     {
@@ -229,9 +214,15 @@ void run_kernel(RUNTIME_PARAMETERS)
                     {
                         _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                             block_tile, MATH_FMT, MATH_FMT);
-                        // SFPU_UNARY_CALL rebases DEST through _llk_math_eltwise_sfpu_start_
-                        // for each tile; datacopy_uninit is a no-op on Wormhole/Blackhole.
-                        run_scalar_binop(block_tile);
+                        if constexpr (SFPU_INPUT_OFFSET == 0)
+                        {
+                            run_scalar_binop(block_tile);
+                        }
+                        // Out of place, the op runs once, when the whole block is in Dest.
+                        else if (block_tile == block_tiles - 1)
+                        {
+                            run_scalar_binop(OUT_OF_PLACE_TILE);
+                        }
                     }
                     _llk_math_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
                 }
