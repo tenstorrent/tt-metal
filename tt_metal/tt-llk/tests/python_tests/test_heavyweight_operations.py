@@ -2857,6 +2857,69 @@ def test_binary_sfpu_sign_magnitude_int_op_runs_on_the_twos_complement_value(
     assert out[0].item() == expected
 
 
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "mathop", [MathOperation.SfpuElwadd, MathOperation.SfpuElwmul], ids=lambda m: m.name
+)
+@pytest.mark.parametrize(
+    "num_faces, face_r_dim", [(1, 16), (2, 1), (2, 2)], ids=["16x16", "1x32", "2x32"]
+)
+def test_binary_sfpu_on_a_tile_within_one_face_matches_a_32x32_tile(
+    num_faces, face_r_dim, mathop, model
+):
+    """A tile smaller than 32x32 in VectorMode.None_ gives the lanes a 32x32
+    tile with the same leading datums gives."""
+    datums = num_faces * face_r_dim * 16
+    generator = torch.Generator().manual_seed(7)
+    a, b = (
+        (torch.rand(TILE, generator=generator) * 500 - 250).to(torch.bfloat16)
+        for _ in range(2)
+    )
+    whole = _binary_sfpu(BinarySfpu(mathop), (a, b), DataFormat.Float16_b, model)
+    op = BinarySfpu(mathop, vector_mode=VectorMode.None_)
+    small = _binary_sfpu(
+        op,
+        (a[:datums], b[:datums]),
+        DataFormat.Float16_b,
+        model,
+        num_faces=num_faces,
+        face_r_dim=face_r_dim,
+    )
+    assert torch.equal(small, whole[:datums])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binary_sfpu_in_vector_mode_none_writes_face_0_only(model):
+    """1 + 2 in face 0. Faces 1 to 3 keep operand A, which tile 0 held."""
+    a = torch.ones(TILE)
+    b = torch.full((TILE,), 2.0)
+    op = BinarySfpu(MathOperation.SfpuElwadd, vector_mode=VectorMode.None_)
+    out = _binary_sfpu(op, (a, b), DataFormat.Float32, model)
+    assert torch.all(out[:256] == 3.0)
+    assert torch.all(out[256:] == 1.0)
+
+
+@pytest.mark.parametrize(
+    "vector_mode, num_faces, face_r_dim",
+    [(VectorMode.RC, 2, 1), (VectorMode.None_, 2, 16)],
+    ids=["1x32_in_rc", "32x16_past_one_face"],
+)
+def test_binary_sfpu_refuses_a_small_tile_outside_face_0(
+    vector_mode, num_faces, face_r_dim
+):
+    datums = num_faces * face_r_dim * 16
+    op = BinarySfpu(MathOperation.SfpuElwadd, vector_mode=vector_mode)
+    with pytest.raises(ValueError, match="VectorMode.None_"):
+        _binary_sfpu(
+            op,
+            (torch.ones(datums), torch.ones(datums)),
+            DataFormat.Float32,
+            SfpuModel.Granular,
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+        )
+
+
 def test_binary_sfpu_int8_input_requant_reads_operand_a_as_a_uint8_byte():
     """The kernel unbiases the byte with an XOR: 0x85 is 5, times 2 is 10.
     The byte lands in a UInt8 Dest and the scale in the Float32 one."""
@@ -2917,7 +2980,15 @@ def test_binary_sfpu_models_agree(fmt, mathop, src0, src1, dst):
     "kwargs, match",
     [
         (
-            dict(mathop=MathOperation.SfpuElwadd, vector_mode=VectorMode.C),
+            dict(mathop=MathOperation.SfpuAddTopRow, vector_mode=VectorMode.C),
+            "not modelled",
+        ),
+        (
+            dict(
+                mathop=MathOperation.SfpuElwadd,
+                vector_mode=VectorMode.None_,
+                bcast=BroadcastType.Column,
+            ),
             "not modelled",
         ),
         (dict(mathop=MathOperation.SfpuElwdiv, bcast=BroadcastType.Column), "bcast"),
@@ -2928,7 +2999,14 @@ def test_binary_sfpu_models_agree(fmt, mathop, src0, src1, dst):
         (dict(mathop=MathOperation.SfpuGcd, sign_magnitude=True), "sign-magnitude"),
         (dict(mathop=MathOperation.SfpuMask, src0=0, src1=2, dst=0), "src0 \\+ 1"),
     ],
-    ids=["vector_mode", "bcast", "rounding", "sign_magnitude", "mask_layout"],
+    ids=[
+        "vector_mode",
+        "vector_mode_bcast",
+        "bcast",
+        "rounding",
+        "sign_magnitude",
+        "mask_layout",
+    ],
 )
 def test_binary_sfpu_refuses_what_its_kernel_does_not_do(kwargs, match):
     with pytest.raises(  # allow-pytest.raises: host-only test

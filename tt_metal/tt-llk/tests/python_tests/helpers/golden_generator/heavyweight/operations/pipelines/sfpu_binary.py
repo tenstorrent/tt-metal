@@ -52,7 +52,7 @@ from .sfpu import (
     _ONE,
     _VECTOR_MODE_FACES,
     _ZERO,
-    _check_32x32,
+    _check_dest_tile,
     _config_reset,
     _flush,
     _read_dest_tile,
@@ -245,6 +245,9 @@ _INT32_OPS = (
     }
 )
 _BCAST_OPS = frozenset({_M.SfpuElwadd, _M.SfpuElwsub, _M.SfpuElwmul})
+# The ops modelled in VectorMode.RC only: the quant entry points, the masks and
+# add_top_row pick the lanes they write themselves.
+_RC_ONLY = _QUANT | frozenset(_MASKS) | {_M.SfpuAddTopRow}
 
 
 def _word(values: torch.Tensor) -> torch.Tensor:
@@ -329,9 +332,12 @@ class BinarySfpu:
     Operand k of a run sits in Dest tile k, for every tile up to the
     largest index, and the result goes to tile `dst`, which keeps what it
     held outside the faces or rows the op writes. `vector_mode` picks the
-    faces of max and min. `bcast` reads tile `src1` with its column 0 or row
-    0 broadcast, for add, sub and mul. `rounding` NearestEven rounds a float
-    add, sub or rsub into a 16-bit Dest instead of truncating it.
+    faces the op walks, for every op but the quant entry points, the masks
+    and add_top_row, and without a bcast. A tile smaller than 32x32 runs in
+    VectorMode.None_, which walks face 0, and has to fit in it. `bcast` reads
+    tile `src1` with its column 0 or row 0 broadcast, for add, sub and mul.
+    `rounding` NearestEven rounds a float add, sub or rsub into a 16-bit Dest
+    instead of truncating it.
 
     `sign_magnitude` is the kernel's SIGN_MAGNITUDE_FORMAT. With a
     ``twos_complement`` run, which stages each Int32 word as it is, the op
@@ -357,7 +363,9 @@ class BinarySfpu:
         if min(self.src0, self.src1, self.dst) < 0:
             raise ValueError("a Dest tile index must not be negative")
         if self.vector_mode != VectorMode.RC and (
-            op not in _MAX_MIN or self.vector_mode not in _VECTOR_MODE_FACES
+            self.vector_mode not in _VECTOR_MODE_FACES
+            or op in _RC_ONLY
+            or self.bcast != BroadcastType.None_
         ):
             raise ValueError(f"{op.name} in {self.vector_mode} is not modelled")
         if self.bcast != BroadcastType.None_ and (
@@ -416,7 +424,9 @@ class BinarySfpu:
     ) -> torch.Tensor:
         """Tile `dst`, once the op has run on Dest tiles holding `operands`
         in `dest_format`."""
-        _check_32x32(geometry, self.mathop.name)
+        _check_dest_tile(
+            geometry, _VECTOR_MODE_FACES[self.vector_mode], self.mathop.name
+        )
         self._check_format(dest_format)
         operands = [self._read_ints(x, dest_format, geometry) for x in operands]
         if model == SfpuModel.Granular and self._is_transcribed(dest_format):
@@ -518,7 +528,12 @@ class BinarySfpu:
 
         else:
             dst, vu, addr = _start_dest_tiles(
-                blocks, operands, dest_format, geometry, name
+                blocks,
+                operands,
+                dest_format,
+                geometry,
+                name,
+                _VECTOR_MODE_FACES[self.vector_mode],
             )
         _config_reset(vu)
         op = self.mathop
@@ -528,7 +543,7 @@ class BinarySfpu:
             self._int_body(vu, addr)
         else:
             self._float_body(vu, addr, dest_format)
-        return _read_dest_tile(dst, dest_format, self.dst)
+        return _read_dest_tile(dst, dest_format, self.dst, operands[self.dst].numel())
 
     def _float_body(
         self, vu: VectorUnit, addr: Callable, dest_format: DataFormat

@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import BinarySFPUGolden, get_golden_generator
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     BinarySfpu,
@@ -136,34 +135,6 @@ def _vector_mode_for_tile(tile_dimensions):
     return VectorMode.None_
 
 
-def _tile_size_golden(
-    formats, dest_acc, input_dimensions, tile_indices, mathop, src_A, tile_dimensions
-):
-    """The result tile of a tile narrower than 32x32, from the old golden. The heavyweight
-    BinarySfpu models 32x32 tiles only."""
-    tile_elements = tile_dimensions[0] * tile_dimensions[1]
-    src0_idx, src1_idx, dst_idx = tile_indices
-    dest_model = {}
-    if formats.output_format == DataFormat.Float32:
-        dest_model = dict(dest_acc=dest_acc, output_format=formats.output_format)
-    golden_full = get_golden_generator(BinarySFPUGolden)(
-        mathop,
-        src_A,
-        src0_idx,
-        src1_idx,
-        dst_idx,
-        tile_elements // 32,
-        input_dimensions,
-        formats.input_format,
-        tile_dimensions=tile_dimensions,
-        **dest_model,
-    ).flatten()
-    dst_start = dst_idx * tile_elements
-    return golden_full[dst_start : dst_start + tile_elements].to(
-        format_dict[formats.output_format]
-    )
-
-
 def _dest_format(formats, dest_acc, format_variant):
     """The format of the Dest the SFPU reads: the route's, or Int32 for an integer input, else
     Float32 with a 32-bit Dest and the input format with a 16-bit one."""
@@ -186,16 +157,19 @@ def _binary_golden(
     *,
     unpack_to_dest=True,
     twos_complement=False,
+    tile_dimensions=(32, 32),
 ):
     """The heavyweight golden of `op` on every block's result tile.
 
-    `blocks` is the staged buffer_A, `tiles_per_block` tiles per block, so operand k of the
-    golden is tile k of every block. `in_formats` is one format, or one per operand.
+    `blocks` is the staged buffer_A, `tiles_per_block` tiles of `tile_dimensions` per block, so
+    operand k of the golden is tile k of every block. `in_formats` is one format, or one per
+    operand.
     """
+    tile_shape = construct_tile_shape(tile_dimensions)
     tiles = (
         torch.as_tensor(blocks)
         .flatten()
-        .reshape(-1, tiles_per_block, MAX_TILE_ELEMENTS)
+        .reshape(-1, tiles_per_block, tile_dimensions[0] * tile_dimensions[1])
     )
     operands = [tiles[:, k].flatten() for k in range(tiles_per_block)]
     return get_golden(SfpuSpec(op, unpack_to_dest=unpack_to_dest), QUASAR).run(
@@ -205,6 +179,9 @@ def _binary_golden(
         dest_acc=dest_format.is_32_bit(),
         dest_format=dest_format,
         twos_complement=twos_complement,
+        num_faces=tile_shape.total_num_faces(),
+        face_r_dim=tile_shape.face_r_dim,
+        dense_layout=True,
     )
 
 
@@ -343,22 +320,13 @@ def _run_sfpu_binary_llk_golden(
         return
 
     skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
-    if not full_tile:
-        golden_tensor = _tile_size_golden(
-            formats,
-            dest_acc,
-            input_dimensions,
-            tile_indices,
-            mathop,
-            src_A,
-            tile_dimensions,
-        )
-    elif should_compute_direct_golden():
+    if should_compute_direct_golden():
         op = BinarySfpu(
             mathop,
             src0_idx,
             src1_idx,
             dst_idx,
+            vector_mode=_vector_mode_for_tile(tile_dimensions),
             bcast=sfpu_bcast_dim,
             rounding=dst_rounding_mode,
             sign_magnitude=sign_magnitude,
@@ -372,6 +340,7 @@ def _run_sfpu_binary_llk_golden(
             _dest_format(formats, dest_acc, format_variant),
             unpack_to_dest=unpack_to_dest,
             twos_complement=formats.input_format.is_integer(),
+            tile_dimensions=tile_dimensions,
         )
 
     res_from_L1 = configuration.run().result

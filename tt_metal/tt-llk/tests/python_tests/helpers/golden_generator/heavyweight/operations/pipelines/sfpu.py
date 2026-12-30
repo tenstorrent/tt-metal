@@ -35,6 +35,7 @@ from ...data_transfer_blocks.data_transfer_blocks import (
     DEST_32_BIT_FORMATS,
     saturate_to_integer,
 )
+from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ...data_transfer_blocks.l1_support import Geometry
 from ...data_transfer_blocks.storage import INT_FORMAT_RANGE
 from ...data_transfer_blocks.units.sfpu import (
@@ -824,6 +825,7 @@ _VECTOR_MODE_FACES = {
 
 # Dest rows between tiles, by get_dest_tile_size_log2 of a 32x32 tile.
 _DEST_TILE_ROWS = 64
+_FACE_DATUMS = MAX_FACE_R_DIM * MAX_FACE_R_DIM
 
 
 def _check_32x32(geometry: Geometry, name: str) -> None:
@@ -832,6 +834,20 @@ def _check_32x32(geometry: Geometry, name: str) -> None:
         raise ValueError(
             f"{name} is modelled on 32x32 tiles, got {geometry.num_faces} faces "
             f"of {geometry.face_r_dim} rows"
+        )
+
+
+def _check_dest_tile(geometry: Geometry, faces: Sequence[int], name: str) -> None:
+    """Refuse a tile other than 32x32, unless it fits in face 0 and the op
+    walks face 0 alone, as VectorMode.None_ does."""
+    if geometry.face_r_dim == MAX_FACE_R_DIM and geometry.num_faces == 4:
+        return
+    datums = datums_per_tile(geometry.num_faces, geometry.face_r_dim)
+    if tuple(faces) != _VECTOR_MODE_FACES[VectorMode.None_] or datums > _FACE_DATUMS:
+        raise ValueError(
+            f"{name} is modelled on 32x32 tiles, or on a tile of at most "
+            f"{_FACE_DATUMS} datums in VectorMode.None_, got {geometry.num_faces} "
+            f"faces of {geometry.face_r_dim} rows walking faces {tuple(faces)}"
         )
 
 
@@ -845,8 +861,9 @@ def _start_dest_tiles(
 ) -> Tuple[Dst, VectorUnit, Callable[[int], torch.Tensor]]:
     """A Dst holding operand k in Dest tile k, a booted Vector Unit with one
     pass per two rows of `faces`, and the Dest address of each pass in a tile.
+    A tile smaller than 32x32 sits at the start of its 32x32 Dest tile.
     """
-    _check_32x32(geometry, name)
+    _check_dest_tile(geometry, faces, name)
     dst = blocks.sfpu_dst()
     for tile, values in enumerate(operands):
         dst.write_values(values, dest_format, row=tile * _DEST_TILE_ROWS)
@@ -861,11 +878,14 @@ def _start_dest_tiles(
     return dst, vu, addr
 
 
-def _read_dest_tile(dst: Dst, dest_format: DataFormat, tile: int) -> torch.Tensor:
-    """Dest tile `tile`, as the packer reads it."""
-    return dst.read_values(
-        dest_format, _DEST_TILE_ROWS * Dst.COLUMNS, row=tile * _DEST_TILE_ROWS
-    )
+def _read_dest_tile(
+    dst: Dst,
+    dest_format: DataFormat,
+    tile: int,
+    datums: int = _DEST_TILE_ROWS * Dst.COLUMNS,
+) -> torch.Tensor:
+    """The first `datums` of Dest tile `tile`, as the packer reads them."""
+    return dst.read_values(dest_format, datums, row=tile * _DEST_TILE_ROWS)
 
 
 @dataclass(frozen=True)
