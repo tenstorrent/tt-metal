@@ -425,13 +425,10 @@ public:
     // Call after link retraining to allow continued operation without restarting the process.
     void rediscover_ethernet_links();
 
-    // Releases the power domains (GDDR, Tensix, L2CPU) of every chip this process drives over PCIe and drops their
-    // AICLK to its idle floor. The driver keeps the vote on this process's device handle and combines it with other
-    // handles' votes, so a chip another process holds stays on. The Tensix cores must be in reset first: a read of a
-    // gated tile hangs the NoC. Silicon only; a no-op elsewhere.
+    // Drops this process's power vote (GDDR, Tensix, L2CPU) and AICLK on its PCIe chips; other processes' votes still
+    // count. Put the Tensix cores in reset first: a read of a gated tile hangs the NoC. Silicon only.
     void release_device_power();
-    // Claims back what release_device_power() released, waits for DRAM to train, and raises AICLK to its maximum. A
-    // no-op unless power is released.
+    // Undoes release_device_power(): claims power, waits for DRAM training, raises AICLK. No-op unless released.
     void claim_device_power();
     bool is_device_power_released() const { return device_power_released_; }
 
@@ -451,8 +448,7 @@ private:
 
     // Apply the TT_METAL_TDP_LIMIT_WATTS override to every local ASIC. No-op when it is unset.
     void apply_tdp_limit_override();
-    // Kept here rather than in MetalContext: the cluster outlives a MetalEnv's contexts, and the next one to open a
-    // device has to claim the power back.
+    // Here, not in MetalContext: the cluster outlives contexts, and the next one to open a device must claim power.
     bool device_power_released_ = false;
 
     void get_metal_desc_from_tt_desc();

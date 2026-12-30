@@ -182,11 +182,8 @@ public:
         bool minimal = false);
     void teardown();
 
-    // Called after a mesh closes its devices; acts once the last one is closed. With TT_METAL_RELEASE_POWER_ON_CLOSE=1
-    // on Blackhole silicon, tears down the device state (resets the cores) and releases the chips' power domains and
-    // AICLK, so a process that keeps running after closing its devices draws what a closed box does. Host-side state,
-    // such as registered realtime profiler callbacks, stays. The next initialize() claims the power back and
-    // initializes the chips from scratch.
+    // With TT_METAL_RELEASE_POWER_ON_CLOSE=1 on Blackhole silicon, once the last device is closed: tears down the
+    // device state and releases the chips' power, keeping host-side state. The next initialize() claims it back.
     void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
@@ -265,7 +262,7 @@ private:
     // This updates cached dispatch/compute core allocations to match current dispatch mode
     void reinitialize_dispatch_managers();
     void teardown_dispatch_state();
-    // The part of teardown() that touches the chips; leaves the host-side state (data_collector_) to teardown().
+    // The part of teardown() that touches the chips.
     void teardown_device_state();
 
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);

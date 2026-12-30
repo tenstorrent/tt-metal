@@ -149,8 +149,7 @@ void MetalContext::initialize(
     bool minimal) {
     ZoneScoped;
 
-    // A previous close released the chips' power (release_device_power_after_close), which also tore the device
-    // state down: claim the power back before anything reaches the chips.
+    // Claim back power a previous close released, before anything reaches the chips.
     get_cluster().claim_device_power();
 
     // Workaround for galaxy, need to always re-init
@@ -210,7 +209,7 @@ void MetalContext::initialize(
     clear_device_error();
 
     initialized_ = true;
-    // Consumed by this init too when it isn't a re-init, e.g. the first one after a power release.
+    // Also consumed by a first init, e.g. the first after a power release.
     force_reinit_ = false;
 
     // Store the resolved config
@@ -281,8 +280,7 @@ void MetalContext::initialize(
         profiler_state_manager_ = std::make_unique<ProfilerStateManager>(*this);
     }
 
-    // Kept when a power release left it (release_device_power_after_close): it holds process-wide registrations, such
-    // as realtime profiler callbacks, that callers may use between a close and the next open.
+    // A power release keeps it: callers may use its registrations (realtime profiler callbacks) until the next open.
     if (!data_collector_) {
         data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
     }
@@ -357,8 +355,7 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
 void MetalContext::teardown() {
     ZoneScoped;
 
-    // The host-side state set up by initialize() (data_collector_ is created there) can outlive initialized_: a power
-    // release tears down only the device state (release_device_power_after_close).
+    // Host-side state can outlive initialized_: a power release tears down only the device state.
     if (data_collector_) {
         data_collector_->DumpData();
         data_collector_.reset();
@@ -410,13 +407,12 @@ void MetalContext::teardown_device_state() {
 
 void MetalContext::release_device_power_after_close() {
     const auto& options = rtoptions();
-    // After a device error the chips are left as they are, for the next initialize()'s forced re-init and for triage.
+    // After a device error, leave the chips as they are for re-init and triage.
     if (!options.get_release_power_on_close() || !initialized_ || device_error_detected()) {
         return;
     }
     auto& cluster = get_cluster();
-    // Blackhole only for now: the power votes are what tt-kmd and the Blackhole firmware implement, and a Galaxy
-    // keeps its GDDR PHY powered regardless (firmware 19.16.1 and later).
+    // Blackhole only: the KMD implements power votes only there, and a Galaxy keeps its GDDR PHY on regardless.
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
         cluster.is_galaxy_cluster()) {
         return;
@@ -424,16 +420,13 @@ void MetalContext::release_device_power_after_close() {
     if (device_manager_ && !device_manager_->get_all_active_devices().empty()) {
         return;
     }
-    // Debug and profiling tools keep per-run state in the context that callers read after a close (watcher dump
-    // counts, profiler results), so with any of them on the chips stay powered until exit.
+    // Debug and profiling tools keep state that callers read after a close, so keep the power while they are on.
     if (options.get_watcher_enabled() || options.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
         options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
         return;
     }
-    // Releasing the Tensix domain gates the tiles' clocks and leaves their cores in reset, and a read of a gated tile
-    // hangs the NoC. So tear the device state down first, while the chips are still powered: it resets the cores and
-    // stops the debug servers that read them. The next initialize() then loads the firmware from scratch. The host
-    // state stays until that initialize() or the final teardown().
+    // A read of a gated tile hangs the NoC, so tear down the device state while the chips are still powered: it resets
+    // the cores and stops the debug servers. The next initialize() loads the firmware from scratch.
     teardown_device_state();
     cluster.release_device_power();
     log_info(tt::LogMetal, "Released device power after the last device closed (TT_METAL_RELEASE_POWER_ON_CLOSE=1)");

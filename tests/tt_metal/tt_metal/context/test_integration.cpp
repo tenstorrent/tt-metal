@@ -461,8 +461,7 @@ void RunCoexistingSiliconAndMockDevice(bool expect_profiler) {
     RunNoOpProgram(*mesh_device, "silicon_mesh_device");
 }
 
-// Why the TT_METAL_RELEASE_POWER_ON_CLOSE tests can't run here, or nullopt if they can: the release applies to
-// non-Galaxy Blackhole silicon with no debug or profiling tool on.
+// Why the power-release tests can't run here, or nullopt if they can.
 std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
         cluster.is_galaxy_cluster()) {
@@ -475,8 +474,7 @@ std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, co
     return std::nullopt;
 }
 
-// Turns TT_METAL_RELEASE_POWER_ON_CLOSE on for one test, and back off when it ends, so later tests sharing the
-// options keep the default.
+// Turns TT_METAL_RELEASE_POWER_ON_CLOSE on for one test.
 class ReleasePowerOnCloseScope {
 public:
     explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
