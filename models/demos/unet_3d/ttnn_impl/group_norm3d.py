@@ -187,9 +187,11 @@ class GroupNorm3D:
             is_height_sharded=is_height_sharded,
             is_row_major=True,
         )
-        assert x.layout == ttnn.ROW_MAJOR_LAYOUT, "Input tensor must be in ROW_MAJOR_LAYOUT"
         x0 = ttnn.reshape(x, (N, 1, D * H * W, C))
-        x1 = ttnn.to_memory_config(x0, sharded_mem_config)
+        if x.layout == ttnn.TILE_LAYOUT:
+            x1 = ttnn.untilize(x0, memory_config=sharded_mem_config)
+        else:
+            x1 = ttnn.to_memory_config(x0, sharded_mem_config)
         if x1.buffer_address() != x0.buffer_address():
             ttnn.deallocate(x0)
 

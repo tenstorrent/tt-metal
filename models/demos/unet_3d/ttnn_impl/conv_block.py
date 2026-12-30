@@ -30,7 +30,14 @@ class ConvBlock:
         self.norm.load_state_dict(device, params_dict, norm_prefix)
 
     def __call__(self, x, device) -> ttnn.Tensor:
-        if x.layout != ttnn.ROW_MAJOR_LAYOUT:
+        fuse_norm_input = (
+            x.layout == ttnn.TILE_LAYOUT
+            and x.dtype == ttnn.bfloat16
+            and self.in_channels_padding == 0
+            and x.shape == x.padded_shape
+            and not x.is_sharded()
+        )
+        if x.layout != ttnn.ROW_MAJOR_LAYOUT and not fuse_norm_input:
             x0 = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(x)
         else:
