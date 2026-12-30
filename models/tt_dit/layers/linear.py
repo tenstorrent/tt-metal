@@ -410,6 +410,8 @@ class ColParallelLinear(Module):
         shape-keyed table and rule; on the all-gather-matmul path it comes with `num_workers_per_link` and
         `transpose_core_grid` (None keeps the op's `force_transpose or M > N` orientation).
         """
+        if __import__("os").environ.get("WAN_SCRATCH_NO_CONFIG_ROWS"):  # scratch
+            config_rows = None
         if matmul_config is not None and parallel_config is not None and num_workers_per_link is None:
             msg = "a frozen matmul_config on the all-gather-matmul path needs num_workers_per_link"
             raise ValueError(msg)
@@ -829,6 +831,8 @@ class RowParallelLinear(Module):
         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
+        if __import__("os").environ.get("WAN_SCRATCH_NO_CONFIG_ROWS"):  # scratch
+            config_rows = None
         rs_topology = self.ccl_manager.get_topology(self.mesh_axis, CCLOp.REDUCE_SCATTER)
         if rs_topology != ttnn.Topology.Ring:
             raise ValueError(

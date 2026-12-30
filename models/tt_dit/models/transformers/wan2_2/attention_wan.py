@@ -564,6 +564,7 @@ class WanAttention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
+                config_rows=self.row_capacity,
             )
 
         return spatial_1BND
