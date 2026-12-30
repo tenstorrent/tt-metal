@@ -24,7 +24,7 @@ from helpers.llk_params import (
 )
 
 from .pipelines.sfpu import SfpuOp
-from .pipelines.sfpu_topk import TopKStage
+from .pipelines.sfpu_topk import TopKDest, TopKStage
 
 if TYPE_CHECKING:
     from .arch import ArchProfile
@@ -43,8 +43,10 @@ class Op(Enum):
     Matmul = auto()
     EltwiseBinaryReuseDest = auto()
     Reduce = auto()
+    MulReduceScalar = auto()
     Sfpu = auto()
     TopK = auto()
+    TopKXL = auto()
 
 
 @dataclass(frozen=True)
@@ -92,16 +94,22 @@ class DataCopySpec:
 @dataclass(frozen=True)
 class EltwiseBinarySpec:
     """``Op.EltwiseBinary``. `broadcast` is the kernel's ``BROADCAST_TYPE``,
-    which the FPU applies to SrcB."""
+    which the FPU applies to SrcB. `sfpu` is an SFPU op on one Dest tile,
+    which runs on each output tile before the pack."""
 
     operation: MathOperation
     math_fidelity: MathFidelity
     broadcast: BroadcastType = BroadcastType.None_
+    sfpu: Optional[SfpuOp] = None
     OP: ClassVar[Op] = Op.EltwiseBinary
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
         return pipeline(
-            self.operation, self.math_fidelity, arch=arch, broadcast=self.broadcast
+            self.operation,
+            self.math_fidelity,
+            arch=arch,
+            broadcast=self.broadcast,
+            sfpu=self.sfpu,
         )
 
 
@@ -154,6 +162,20 @@ class ReduceSpec:
 
 
 @dataclass(frozen=True)
+class MulReduceScalarSpec:
+    """``Op.MulReduceScalar``, the reduce tail of mul_reduce_scalar. `scaler`
+    is the float the kernel fills into SrcB row 0, and `math_fidelity` applies
+    to both pools."""
+
+    scaler: float = 1.0
+    math_fidelity: MathFidelity = MathFidelity.LoFi
+    OP: ClassVar[Op] = Op.MulReduceScalar
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.scaler, self.math_fidelity, arch=arch)
+
+
+@dataclass(frozen=True)
 class SfpuSpec:
     """``Op.Sfpu``. `op` runs on each tile in Dest, between the copy into Dest
     and the pack, or with `unpack_to_srcs` in SrcS. `unpack_to_dest` and
@@ -178,15 +200,32 @@ class SfpuSpec:
 class TopKSpec:
     """``Op.TopK``. `k` and `sort_direction` are the kernel's ``TOPK_K`` and
     ``TOPK_SORT_DIRECTION``. `stage` picks the result tile a run packs, the
-    values or their indices, as each packs in its own format."""
+    values or their indices, as each packs in its own format. `dest` is how
+    the kernel stages the tiles in Dest."""
 
     k: int
     sort_direction: TopKSortDirection
     stage: TopKStage
+    dest: TopKDest = TopKDest.DEST16
     OP: ClassVar[Op] = Op.TopK
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.k, self.sort_direction, self.stage, arch=arch)
+        return pipeline(
+            self.k, self.sort_direction, self.stage, arch=arch, dest=self.dest
+        )
+
+
+@dataclass(frozen=True)
+class TopKXLSpec:
+    """``Op.TopKXL``. `k` is the kernel's ``TOPK_XL_K``. `stage` picks the
+    region a run packs, the values or their positions in the row."""
+
+    k: int
+    stage: TopKStage
+    OP: ClassVar[Op] = Op.TopKXL
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.k, self.stage, arch=arch)
 
 
 #: One spec per operation, naming its arguments with their types.
@@ -196,8 +235,10 @@ OP_SPECS = (
     MatmulSpec,
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
+    MulReduceScalarSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 )
 
 OpSpec = Union[
@@ -206,8 +247,10 @@ OpSpec = Union[
     MatmulSpec,
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
+    MulReduceScalarSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 ]
 
 
@@ -217,9 +260,11 @@ __all__ = [
     "EltwiseBinaryReuseDestSpec",
     "EltwiseBinarySpec",
     "MatmulSpec",
+    "MulReduceScalarSpec",
     "Op",
     "OpSpec",
     "ReduceSpec",
     "SfpuSpec",
     "TopKSpec",
+    "TopKXLSpec",
 ]

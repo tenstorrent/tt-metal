@@ -27,6 +27,7 @@ from helpers.golden_generator.heavyweight.operations import (
     OP_SPECS,
     QUASAR,
     TOPK_INDEX_FORMAT,
+    TOPK_XL_INDEX_FORMAT,
     WORMHOLE,
     Abs,
     Add,
@@ -58,6 +59,7 @@ from helpers.golden_generator.heavyweight.operations import (
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
+    MulReduceScalarSpec,
     Negative,
     Op,
     OpConfig,
@@ -72,28 +74,35 @@ from helpers.golden_generator.heavyweight.operations import (
     ReuseDestLayout,
     Rounding,
     RoundingOp,
+    Scan,
     SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
+    SfpuMulBcastScalar,
     SfpuReduce,
     SfpuSpec,
     SnakeBeta,
     Signbit,
     Square,
     Swiglu,
+    TopKDest,
     TopKSpec,
     TopKStage,
+    TopKXLSpec,
+    TwoPassMode,
     Typecast,
     UnaryFunction,
     UnaryMaxMin,
     Welfords,
     WelfordsLayout,
     WelfordsSlot,
+    WelfordsTwoPass,
     Where,
     ZeroComp,
     ZeroCompare,
     get_golden,
     profile_for,
+    xl_tiles_per_chunk,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -3225,6 +3234,59 @@ def test_welfords_models_agree(op, fmt):
     assert torch.equal(granular, simplified)
 
 
+def test_welfords_two_pass_stream_row_writes_mean_and_variance_to_row_0():
+    """Two sections of two tiles, the last tile folding rows 4 to 19. The
+    result lands in the last section, rows 1 to 3 cleared, and the tiles
+    before it pass through."""
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 4 - 1
+    rows = rows.float().double()
+    op = WelfordsTwoPass(tiles_per_block=2, last_tile_rows=range(4, 20))
+    out = _welfords(op, rows.clone(), DataFormat.Float32, SfpuModel.Simplified)
+    folded = torch.cat([rows[:96], rows[100:116]])
+    mean = folded.mean(dim=0).float().double()
+    variance = ((folded - folded.mean(dim=0)) ** 2).mean(dim=0).float().double()
+    assert torch.equal(out[2, 0], mean)
+    assert torch.equal(out[3, 0], variance)
+    assert not out[2:, 1:4].any()
+    assert torch.equal(out[:2].reshape(64, 32), rows[:64])
+
+
+def test_welfords_two_pass_switch_keeps_each_block_in_its_group():
+    """Block A is all 1.0 and block B all 3.0 but for one row of 5.0, so A's
+    mean and variance are 1 and 0, and B's mean and M2 sit in group 6."""
+    rows = torch.ones(128, 32, dtype=torch.float64)
+    rows[64:] = 3.0
+    rows[64] = 5.0
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.SWITCH, stats_block_tiles=2, group_a=1, group_b=6
+    )
+    out = _welfords(op, rows, DataFormat.Float32, SfpuModel.Simplified)
+    mean_b = 3.0 + 2.0 / 64
+    m2_b = (5.0 - mean_b) ** 2 + 63 * (3.0 - mean_b) ** 2
+    # Group g is face rows 4g to 4g + 3 in face order, its lanes the even
+    # columns: group 1 is tile rows 4 to 7 of the left face, group 6 tile rows
+    # 8 to 11 of the right one.
+    assert bool((out[0, 4:8, 0:16:2] == 1.0).all())
+    assert bool((out[1, 4:8, 0:16:2] == 0.0).all())
+    assert bool((out[0, 8:12, 16:32:2] == mean_b).all())
+    assert torch.allclose(
+        out[1, 8:12, 16:32:2], torch.tensor(m2_b, dtype=torch.float64)
+    )
+
+
+def test_welfords_two_pass_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _welfords(
+            WelfordsTwoPass(),
+            torch.zeros(32, 32, dtype=torch.float64),
+            DataFormat.Float32,
+            SfpuModel.Granular,
+        )
+
+
 _HALF_BITS, _ONE_BITS = 0x3F000000, 0x3F800000
 
 
@@ -3439,6 +3501,69 @@ def test_topk_refuses_index_tiles_of_another_format():
             TopKSortDirection.Descending,
             TopKStage.VALUES,
             index_format=DataFormat.Int32,
+        )
+
+
+def _topk_xl(chunks, k, stage, model=SfpuModel.Simplified, padding=float("-inf")):
+    """topk_xl of the rows in `chunks`, ``[row, chunk, value]``, each chunk
+    laid out as the kernel reads it: its own tiles, `padding` past `k`."""
+    num_rows, num_chunks, _ = chunks.shape
+    region = xl_tiles_per_chunk(k) * TILE
+    padded = torch.full((num_rows, num_chunks, region), padding)
+    padded[:, :, :k] = chunks
+    out_format = (
+        DataFormat.Float32 if stage == TopKStage.VALUES else TOPK_XL_INDEX_FORMAT
+    )
+    out = get_golden(TopKXLSpec(k, stage), QUASAR).run(
+        [padded.flatten().to(torch.bfloat16)],
+        DataFormat.Float16_b,
+        out_format,
+        layout=FoldLayout(num_chunks),
+        dest_acc=DestAccumulation.Yes,
+        sfpu_model=model,
+    )
+    return out.reshape(num_rows, region)
+
+
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+def test_topk_xl_keeps_the_k_largest_of_each_row_with_their_positions(k):
+    """Three chunks per row: the k largest, best first, each with its position
+    in the row counted across chunks, and -inf past k."""
+    generator = torch.Generator().manual_seed(29)
+    chunks = torch.randn(2, 3, k, generator=generator).to(torch.bfloat16).float()
+    rows = chunks.reshape(2, -1)
+    best = torch.sort(rows, dim=1, descending=True, stable=True)
+    values = _topk_xl(chunks, k, TopKStage.VALUES)
+    indices = _topk_xl(chunks, k, TopKStage.INDICES)
+    assert torch.equal(values[:, :k], best.values[:, :k])
+    assert torch.equal(indices[:, :k].long(), best.indices[:, :k])
+    assert bool((values[:, k:] == float("-inf")).all())
+
+
+def test_topk_xl_reads_no_padding_lane():
+    """A chunk of 512 fills half a tile. The other half is not part of the
+    row, so it never competes, whatever it holds."""
+    chunks = torch.full((1, 2, 512), -1.0)
+    chunks[0, 1, :3] = torch.tensor([5.0, 7.0, 6.0])
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES, padding=100.0)[0, :512]
+    values = _topk_xl(chunks, 512, TopKStage.VALUES, padding=100.0)[0, :512]
+    assert indices[:3].tolist() == [513, 514, 512]
+    assert values[:3].tolist() == [7.0, 6.0, 5.0]
+    assert bool((indices < 1024).all())
+
+
+def test_topk_xl_keeps_equal_values_in_row_order():
+    chunks = torch.full((1, 2, 512), 3.0)
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES)[0, :512]
+    assert indices.tolist() == list(range(512))
+
+
+def test_topk_xl_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _topk_xl(
+            torch.zeros(1, 1, 512), 512, TopKStage.VALUES, model=SfpuModel.Granular
         )
 
 
@@ -4015,3 +4140,226 @@ def test_zero_comp_and_signbit_on_an_integer_dest(fmt, values):
     assert run(ZeroComp(ZeroCompare.LESS)) == negative
     assert run(ZeroComp(ZeroCompare.EQUAL)) == [int(v == 0) for v in values]
     assert run(Signbit()) == negative
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumprod_multiplies_down_each_column_of_each_tile(model):
+    """A 2 in row 0 and a 3 in row 3 give 2, 2, 2, then 6 down to the end of
+    the tile, and the second tile starts again from its own row 0."""
+    rows = torch.ones(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    rows[3] = 3.0
+    out = _ema(Cumsum(Scan.PRODUCT), rows, True, model)
+    expected = torch.full((32, 32), 6.0, dtype=torch.float64)
+    expected[:3] = 2.0
+    assert torch.equal(out[0], expected)
+    assert torch.equal(out[1], torch.ones(32, 32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_mul_bcast_scalar_multiplies_the_data_tiles_by_element_0_0(model):
+    """Tiles 1 and 3 take element [0, 0] of tile 0, and tiles 0 and 2 come
+    back as they were."""
+    tiles = _bcast_tiles(4)
+    tiles[0][0, 0] = 1.5
+    op = SfpuMulBcastScalar(scalar_tile=0, data_tiles=(1, 3))
+    out = _bcast(op, tiles, DataFormat.Float32, model)
+    for tile in (1, 3):
+        assert torch.equal(out[tile], (tiles[tile] * 1.5).to(torch.float32).double())
+    for tile in (0, 2):
+        assert torch.equal(out[tile], tiles[tile])
+
+
+def test_mul_bcast_scalar_runs_only_the_named_vectors():
+    """Two vectors of the R faces: face rows 0 to 3 of faces 0 and 1."""
+    tiles = _bcast_tiles(5)[:2]
+    tiles[0][0, 0] = 2.0
+    op = SfpuMulBcastScalar(
+        scalar_tile=0, data_tiles=(1,), iterations=2, vector_mode=VectorMode.R
+    )
+    granular = _bcast(op, tiles, DataFormat.Float32, SfpuModel.Granular)
+    simplified = _bcast(op, tiles, DataFormat.Float32, SfpuModel.Simplified)
+    expected = tiles[1].clone()
+    expected[:4] = expected[:4] * 2.0
+    assert torch.equal(granular[1], expected)
+    assert torch.equal(simplified[1], expected)
+
+
+def test_eltwise_binary_runs_its_sfpu_op_on_dest_before_the_pack():
+    """Elwsub then Abs gives |a - b|, which the sum alone never does."""
+    generator = torch.Generator().manual_seed(17)
+    a, b = (
+        (torch.rand(TILE, generator=generator) * 4 - 2).to(torch.bfloat16)
+        for _ in range(2)
+    )
+    golden = get_golden(
+        EltwiseBinarySpec(MathOperation.Elwsub, MathFidelity.LoFi, sfpu=Abs()),
+        QUASAR,
+    )
+    out = golden.run([a, b], DataFormat.Float16_b, DataFormat.Float32, dest_acc=True)
+    assert torch.equal(out, (a.float() - b.float()).abs())
+
+
+def test_eltwise_binary_refuses_an_sfpu_op_that_is_not_per_tile():
+    with pytest.raises(
+        ValueError, match="one Dest tile at a time"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(
+            EltwiseBinarySpec(
+                MathOperation.Elwadd,
+                MathFidelity.LoFi,
+                sfpu=SfpuMulBcastScalar(scalar_tile=0, data_tiles=(1,)),
+            ),
+            QUASAR,
+        )
+
+
+def _topk_dest32(rows, direction, stage):
+    """Top-k of the Float32 [32, 64] matrix `rows` through a 32-bit Dest,
+    values as their fp32 words. The kernel reads every tile transposed in L1,
+    so each row of `rows` is a column of its tiles, and so is the result."""
+    ids = torch.arange(64, dtype=torch.int32).repeat(32, 1)
+
+    def transposed_tiles(block, fmt):
+        return torch.cat(
+            [
+                tilize_block(tile.T.contiguous().flatten(), [32, 32], fmt).flatten()
+                for tile in block.split(32, dim=1)
+            ]
+        )
+
+    operands = [
+        transposed_tiles(rows, DataFormat.Float32),
+        transposed_tiles(ids, DataFormat.Int32),
+    ]
+    out = get_golden(TopKSpec(32, direction, stage, dest=TopKDest.DEST32), QUASAR).run(
+        operands,
+        [DataFormat.Float32, DataFormat.Int32],
+        DataFormat.Int32,
+        dest_acc=True,
+        twos_complement=True,
+        layout=FoldLayout(2),
+        sfpu_model=SfpuModel.Simplified,
+    )
+    words = untilize_block(out, DataFormat.Int32, [32, 32]).reshape(32, 32).T
+    return words.to(torch.int32).contiguous()
+
+
+@pytest.mark.parametrize("direction", list(TopKSortDirection), ids=lambda d: d.name)
+def test_topk_dest32_sorts_fp32_values_with_their_bits(direction):
+    """Values a Float16_b Dest would merge keep their order, and come back
+    bit for bit, beside the column each came from."""
+    generator = torch.Generator().manual_seed(29)
+    rows = 1.0 + torch.randint(0, 2**16, (32, 64), generator=generator) * 2.0**-23
+    rows = rows.to(torch.float32)
+    descending = direction == TopKSortDirection.Descending
+    best = torch.sort(rows, dim=1, descending=descending, stable=True)
+    values = _topk_dest32(rows, direction, TopKStage.VALUES)
+    indices = _topk_dest32(rows, direction, TopKStage.INDICES)
+    assert torch.equal(values.view(torch.float32), best.values[:, :32])
+    assert torch.equal(indices.long(), best.indices[:, :32])
+
+
+def _mul_reduce_scalar(data, in_format, scaler, fidelity, dest_acc, tiles=1):
+    return get_golden(MulReduceScalarSpec(scaler, fidelity), QUASAR).run(
+        [data],
+        in_format,
+        DataFormat.Float32 if dest_acc else in_format,
+        dest_acc=dest_acc,
+        layout=FoldLayout(tiles),
+    )
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_mul_reduce_scalar_sums_every_tile_into_datum_0(dest_acc):
+    """Two tiles of ones sum to 2048, exact in a Float16_b Dest too."""
+    out = _mul_reduce_scalar(
+        torch.ones(2 * TILE, dtype=torch.bfloat16),
+        DataFormat.Float16_b,
+        1.0,
+        MathFidelity.LoFi,
+        dest_acc,
+        tiles=2,
+    )
+    assert out[0].item() == 2048.0
+
+
+@pytest.mark.parametrize(
+    "fidelity, expected",
+    [(MathFidelity.LoFi, 1.0), (MathFidelity.HiFi4, 1.0 + 14 * 2.0**-10)],
+    ids=lambda v: v.name if isinstance(v, MathFidelity) else None,
+)
+def test_mul_reduce_scalar_scales_in_both_pools_at_the_fidelity(fidelity, expected):
+    """One datum of 1 scaled twice by 1 + 7 * 2**-10. LoFi drops the scaler's
+    low SrcB bits, and HiFi4 keeps them, which a Float16 Dest rounds to
+    1 + 14 * 2**-10."""
+    data = torch.zeros(TILE, dtype=torch.float16)
+    data[0] = 1.0
+    out = _mul_reduce_scalar(
+        data, DataFormat.Float16, 1.0 + 7 * 2.0**-10, fidelity, False
+    )
+    assert out[0].item() == expected
+
+
+def test_mul_reduce_scalar_refuses_a_scaler_the_dest_does_not_hold():
+    with pytest.raises(
+        ValueError, match="not exact"
+    ):  # allow-pytest.raises: host-only test
+        _mul_reduce_scalar(
+            torch.ones(TILE, dtype=torch.bfloat16),
+            DataFormat.Float16_b,
+            1.0 + 2.0**-12,
+            MathFidelity.LoFi,
+            False,
+        )
+
+
+def test_mul_reduce_scalar_folds_every_tile_into_one_output():
+    with pytest.raises(
+        ValueError, match="FoldLayout"
+    ):  # allow-pytest.raises: host-only test
+        _mul_reduce_scalar(
+            torch.ones(2 * TILE, dtype=torch.bfloat16),
+            DataFormat.Float16_b,
+            1.0,
+            MathFidelity.LoFi,
+            False,
+        )
+
+
+def test_welfords_two_pass_width_shard_reports_the_shifted_statistics():
+    """Shards of two tiles and one, the last cut to 20 rows. The mean is of
+    the samples less row 0, which the kernel never adds back."""
+    generator = torch.Generator().manual_seed(13)
+    rows = torch.rand(160, 32, generator=generator, dtype=torch.float64) * 4 + 8
+    rows = rows.float().double()
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.WIDTH_SHARD,
+        shard_tiles=(2, 1),
+        last_tile_rows=range(20),
+        final_dst=3,
+    )
+    out = _welfords(op, rows.clone(), DataFormat.Float32, SfpuModel.Simplified)
+    folded = rows[:84] - rows[0]
+    mean = folded.mean(dim=0)
+    m2 = ((folded - mean) ** 2).sum(dim=0)
+    assert torch.equal(out[3, 0], mean.float().double())
+    assert torch.equal(out[4, 0], m2.float().double())
+    assert not out[3:, 1:4].any()
+    assert torch.equal(out[:3].reshape(96, 32), rows[:96])
+
+
+@pytest.mark.parametrize(
+    "shard_tiles, rows, match",
+    [
+        ((), range(32), "needs it"),
+        ((2,), range(32), "two or more"),
+        ((1, 0), range(32), "two or more"),
+        ((1, 1), range(4, 20), "from row 0"),
+    ],
+)
+def test_welfords_two_pass_width_shard_refuses_a_bad_split(shard_tiles, rows, match):
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
+        WelfordsTwoPass(
+            mode=TwoPassMode.WIDTH_SHARD, shard_tiles=shard_tiles, last_tile_rows=rows
+        )

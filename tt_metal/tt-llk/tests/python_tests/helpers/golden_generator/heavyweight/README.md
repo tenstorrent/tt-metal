@@ -31,7 +31,7 @@ heavyweight/
 │   ├── specs.py                Op + one typed argument spec per operation
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
-│       ├── reduce.py
+│       ├── reduce.py · mul_reduce_scalar.py
 │       └── sfpu.py             SfpuGolden and its ops (Typecast, Fill, Square)
 │
 ├── data_transfer_blocks/       what the hardware does to a buffer
@@ -134,14 +134,15 @@ argument fails where it is written:
 | Spec | Fields |
 |---|---|
 | `DataCopySpec` | `data_copy_type`, `tilize_ct_dim`, `untilize_ct_dim`, `transpose`, `transpose_dest_faces`, `unpack_to_dest`, `broadcast` and `acc_to_dest`, all optional |
-| `EltwiseBinarySpec` | `operation`, `math_fidelity`, and `broadcast` (defaults to `BroadcastType.None_`) |
+| `EltwiseBinarySpec` | `operation`, `math_fidelity`, `broadcast` (defaults to `BroadcastType.None_`) and `sfpu`, an op on one Dest tile run before the pack (optional) |
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 | `ReduceSpec` | `reduce_dim`, `pool_type`, `math_fidelity` (defaults to `LoFi`) and `tilize_ct_dim` (optional) |
+| `MulReduceScalarSpec` | `scaler` (defaults to `1.0`) and `math_fidelity` (defaults to `LoFi`) |
 | `SfpuSpec` | `op`, an SFPU op such as `Typecast(src, dst)` or `Fill(value)`, and `unpack_to_dest` (defaults to `True`) |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
-three. `Op.EltwiseBinaryReuseDest`, `Op.Reduce` and `Op.Sfpu` have only been checked on
+three. `Op.EltwiseBinaryReuseDest`, `Op.Reduce`, `Op.MulReduceScalar` and `Op.Sfpu` have only been checked on
 Quasar and refuse another architecture rather than returning numbers nobody has compared against
 a device.
 All of them come from the same place, `heavyweight.operations`.

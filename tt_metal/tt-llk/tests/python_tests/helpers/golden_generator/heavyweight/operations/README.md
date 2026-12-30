@@ -38,14 +38,15 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
+| `pipelines/mul_reduce_scalar.py` | `MulReduceScalarGolden`, the reduce tail of mul_reduce_scalar summing every Dest tile into one datum |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
 | `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu`, `Clamp` and `Dropout`, `MathFunction` for the rest of the main family, and `UnaryMaxMin` |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
-| `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h` |
+| `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h`, and `SfpuMulBcastScalar`, the scalar multiply of `ckernel_sfpu_bcast_scalar.h` |
 | `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
-| `pipelines/sfpu_cumsum.py` | `Cumsum`, the column-wise cumulative sum of `ckernel_sfpu_cumsum.h` in one Dest tile |
+| `pipelines/sfpu_cumsum.py` | `Cumsum`, the column-wise cumulative sum of `ckernel_sfpu_cumsum.h` in one Dest tile, or with `Scan.PRODUCT` the cumulative product |
 | `pipelines/sfpu_reshuffle_rows.py` | `ReshuffleRows`, `ckernel_sfpu_reshuffle_rows.h`: each row of an input Dest tile added into the accumulator-tile row a mask names |
 | `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
@@ -570,8 +571,13 @@ HiFi3 and HiFi4 settles it.
 ```python
 EltwiseBinaryGolden(operation=MathOperation.Elwadd,
                     math_fidelity=MathFidelity.HiFi4,
-                    arch=None, blocks=None)
+                    arch=None, blocks=None, *,
+                    broadcast=BroadcastType.None_, sfpu=None)
 ```
+
+`sfpu` is an SFPU `TileOp`, such as `MathFunction(UnaryFunction.TANH)`, run
+on each output tile in Dest after the FPU op and before the pack. The pack
+reads the format the op leaves in Dest.
 
 Add and subtract are exact — the FPU splits only **multiplies** into fidelity
 phases, so a multiply runs one accumulate step per phase and the HiFi4 chain has
@@ -692,8 +698,8 @@ for information that is `ops + architectures`.
 | Wormhole · Blackhole | Block float — `Bfp8`, `Bfp8_b`, `Bfp4_b`, `Bfp2_b` | **No MX.** |
 
 Available today: `Op.DataCopy`, `Op.EltwiseBinary` and `Op.Matmul` on all
-three, and `Op.EltwiseBinaryReuseDest`, `Op.Reduce` and `Op.Sfpu` on Quasar
-only.
+three, and `Op.EltwiseBinaryReuseDest`, `Op.Reduce`, `Op.MulReduceScalar`
+and `Op.Sfpu` on Quasar only.
 
 ## `ReduceGolden` — `pipelines/reduce.py`
 
@@ -722,6 +728,29 @@ folds `n` data tiles into each output, as reduce-to-one does, and
 `num_faces_r_dim` gives the face grid of a 32x16 or 16x32 tile.
 `tilize_ct_dim=N` says the data holds whole rows of `N` tiles, which the
 unpacker tilizes before the pools read them.
+
+## `MulReduceScalarGolden` — `pipelines/mul_reduce_scalar.py`
+
+```python
+MulReduceScalarGolden(scaler, math_fidelity=MathFidelity.LoFi, arch=None, blocks=None)
+```
+
+The reduce tail of `experimental/llk_math_mul_reduce_scalar.h`, as
+`sum_reduce_scalar_quasar_test.cpp` runs it. Operand 0 is the data, and
+`run(..., layout=FoldLayout(n))` names its `n` tiles, which all sum into one
+output. The scaler is a value, not an operand.
+
+| Step | What the kernel does |
+|---|---|
+| Copy | The A2D datacopy puts data tile t in Dest(t). |
+| Scaler | MOVD2A takes tile 0 into SrcA, the SFPU fills row 0 of Dest(0) with `scaler`, MOVD2B moves the row to SrcB, and a second fill zeroes it. |
+| Column pools | Each tile moves into SrcA in turn, and GAPOOL adds every face into row 0 of Dest(0). |
+| Final pool | Row 0 moves into column 0 of SrcA, ZEROACC clears the row, and one more pool leaves the sum in datum 0. |
+
+The pools see both src registers as Tf32 under a 32-bit Dest, as the init
+programs, and in the data's unpacked format otherwise, which also picks the
+fidelity phases. A `scaler` the Dest format does not hold exactly is refused.
+`ReduceGolden`'s scalar edge mask packs the result.
 
 ## `SfpuGolden` — `pipelines/sfpu.py`
 

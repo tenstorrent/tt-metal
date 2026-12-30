@@ -6,6 +6,13 @@ forms and the normalisations are covered by test_sfpu_binary_bcast_quasar.py."""
 import pytest
 import torch
 from helpers.format_config import DataFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuModel,
+    SfpuMulBcastScalar,
+    SfpuSpec,
+    get_golden,
+)
 from helpers.llk_params import (
     DestAccumulation,
     PerfRunType,
@@ -15,6 +22,7 @@ from helpers.llk_params import (
 from helpers.param_config import InputOutputFormat, parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     NUM_FACES,
@@ -67,9 +75,31 @@ def _forms_bits(t):
     return t.contiguous().view(torch.int32)
 
 
+def _mul_bcast_scalar_golden(src_A, tile_layout, scalar_iterations, vector_mode):
+    """The two data tiles after the kernel, as [row, column], as the heavyweight golden models
+    them. The Simplified model agrees with Granular bit for bit and is several times faster.
+    """
+    data_tiles = (tile_layout[0], tile_layout[2])
+    op = SfpuMulBcastScalar(
+        scalar_tile=tile_layout[1],
+        data_tiles=data_tiles,
+        iterations=scalar_iterations,
+        vector_mode=vector_mode,
+    )
+    packed = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        src_A,
+        DataFormat.Float32,
+        DataFormat.Float32,
+        dest_acc=True,
+        dest_format=DataFormat.Float32,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    tiles = packed.reshape(_FORMS_TILE_CNT, MAX_TILE_ELEMENTS)
+    return [_face_order_to_rows(tiles[k]) for k in data_tiles]
+
+
 def _run_sfpu_mul_bcast_scalar(
     role_rows,
-    golden_rows,
     touched,
     *,
     tile_layout,
@@ -78,13 +108,14 @@ def _run_sfpu_mul_bcast_scalar(
     max_ulp=1,
     bit_exact=False,
 ):
-    """Stage the four role tiles at ``tile_layout``, run the scalar broadcast and check both output tiles.
+    """Stage the four role tiles at ``tile_layout``, run the scalar broadcast and check both output tiles
+    against the heavyweight golden.
 
-    ``golden_rows`` holds the expected output tiles (rows layout), ``touched`` the matching
-    lane masks: touched lanes are held to ``max_ulp`` steps (to the golden's bits when
-    ``bit_exact``, where a NaN golden lane only needs a NaN), every other lane must keep the
-    data tile's bits.
+    ``touched`` holds the lane masks the multiply should write: touched lanes are held to ``max_ulp``
+    steps (to the golden's bits when ``bit_exact``, where a NaN golden lane only needs a NaN), every
+    other lane must keep the data tile's bits.
     """
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     formats = InputOutputFormat(
         input_format=DataFormat.Float32, output_format=DataFormat.Float32
     )
@@ -92,7 +123,7 @@ def _run_sfpu_mul_bcast_scalar(
     for role, dest_tile in enumerate(tile_layout):
         tiles[dest_tile] = _rows_to_face_order(role_rows[role])
     src_A = torch.cat(tiles)
-    out_tiles = len(golden_rows)
+    out_tiles = len(touched)
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -130,6 +161,9 @@ def _run_sfpu_mul_bcast_scalar(
         },
     )
     res = torch.tensor(configuration.run().result, dtype=torch.float32)
+    golden_rows = _mul_bcast_scalar_golden(
+        src_A, tile_layout, scalar_iterations, vector_mode
+    )
     assert len(res) == out_tiles * MAX_TILE_ELEMENTS
     for i, (golden, mask) in enumerate(zip(golden_rows, touched)):
         got = _face_order_to_rows(
@@ -197,12 +231,9 @@ def _mul_bcast_scalar_case(iterations, vector_mode, tile_layout):
     data0 = _forms_uniform(gen, -4.0, 4.0)
     data1 = _forms_uniform(gen, -4.0, 4.0)
     scalar = _forms_poison(_forms_uniform(gen, -3.0, 3.0), _forms_scalar_mask())
-    s = scalar[0, 0]
     touched = _mul_bcast_scalar_touched(iterations, vector_mode)
-    golden = [torch.where(touched, d * s, d) for d in (data0, data1)]
     _run_sfpu_mul_bcast_scalar(
         [data0, scalar, data1, _forms_uniform(gen, -1.0, 1.0)],
-        golden,
         [touched, touched],
         tile_layout=tile_layout,
         scalar_iterations=iterations,
@@ -226,13 +257,9 @@ def test_sfpu_mul_bcast_scalar_special_quasar(special, tile_layout):
     data1 = _forms_uniform(gen, -4.0, 4.0)
     scalar = _forms_poison(_forms_uniform(gen, -3.0, 3.0), _forms_scalar_mask())
     scalar[0, 0] = float(special)
-    s = scalar[0, 0]
     touched = _mul_bcast_scalar_touched(8, VectorMode.RC)
-    # + 0.0 turns a -0.0 product into SFPMUL's +0.0 and leaves every other value alone.
-    golden = [torch.where(touched, d * s + 0.0, d) for d in (data0, data1)]
     _run_sfpu_mul_bcast_scalar(
         [data0, scalar, data1, _forms_uniform(gen, -1.0, 1.0)],
-        golden,
         [touched, touched],
         tile_layout=tile_layout,
         bit_exact=True,

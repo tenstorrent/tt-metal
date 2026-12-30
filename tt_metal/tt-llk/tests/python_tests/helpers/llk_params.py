@@ -653,6 +653,27 @@ def pack_relu_config(mode: "PackerReluType", threshold_bits: int) -> int:
     return (mode.bits & 0x3) | ((threshold_bits & 0xFFFF) << 16)
 
 
+def relu_config_word(
+    relu_type: "PackerReluType", threshold: float, pack_src: DataFormat
+) -> int:
+    """The RELU_CONFIG word of `relu_type` at `threshold`, for a packer whose
+    source is `pack_src`. Only the threshold relus carry the threshold, as a
+    Float16 for a Float16 or Bfp8 source and as the top half of its fp32
+    word otherwise, which the kernel widens back for a 32-bit Dest."""
+    if relu_type not in (
+        PackerReluType.MinThresholdRelu,
+        PackerReluType.MaxThresholdRelu,
+    ):
+        return pack_relu_config(relu_type, 0)
+    if pack_src in (DataFormat.Float16, DataFormat.Bfp8):
+        bits = torch.tensor(threshold, dtype=torch.float16).view(torch.int16).item()
+    else:
+        bits = (
+            torch.tensor(threshold, dtype=torch.float32).view(torch.int32).item() >> 16
+        )
+    return pack_relu_config(relu_type, bits)
+
+
 class Haloize(Enum):
     Yes = True
     No = False

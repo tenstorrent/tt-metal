@@ -9,11 +9,18 @@ import torch
 from helpers.constraints import get_valid_math_fidelities
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    FoldLayout,
+    MulReduceScalarSpec,
+    get_golden,
+)
 from helpers.llk_params import DestAccumulation, DestSync, MathFidelity, PerfRunType
 from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -59,12 +66,6 @@ HIFI_RTOL_32BIT_DEST = 0.0015
 HIFI_RTOL_16BIT_DEST = 0.006
 
 
-def _without_low_mantissa_bits(value):
-    """The part of a Float16 value that the SrcB high bit phases see."""
-    bits = torch.tensor([value], dtype=torch.float16).view(torch.int16) & ~0x7
-    return float(bits.view(torch.float16).item())
-
-
 def _tile_dimensions_for_format(formats):
     if formats.input_format == DataFormat.Float16:
         return FLOAT16_TILE_DIMENSIONS
@@ -107,6 +108,8 @@ def test_sum_reduce_scalar_quasar(
     is_perf=False,
     perf_report=None,
 ):
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight mul_reduce_scalar golden")
     tile_shape = construct_tile_shape(tile_dimensions)
     elements_per_tile = tile_shape.total_tile_size()
     dest_acc = dest_acc_for(formats.output_format)
@@ -122,13 +125,6 @@ def test_sum_reduce_scalar_quasar(
     )
     src_B = torch.zeros_like(src_A)
     scaler = FLOAT16_SCALER if formats.input_format == DataFormat.Float16 else 1.0
-    # The scaler multiplies in both pools. LoFi and HiFi2 skip the SrcB low bit phases.
-    applied_scaler = (
-        scaler
-        if math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
-        else _without_low_mantissa_bits(scaler)
-    )
-    golden_scalar = float(src_A.to(torch.float64).sum().item()) * applied_scaler**2
 
     poison = torch.full(
         (POISON_TILES * MAX_TILE_ELEMENTS,), POISON_VALUE, dtype=src_A.dtype
@@ -176,6 +172,18 @@ def test_sum_reduce_scalar_quasar(
         return
 
     res_from_L1 = configuration.run().result
+    golden_scalar = float(
+        get_golden(MulReduceScalarSpec(scaler, math_fidelity), QUASAR).run(
+            [src_A],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_acc,
+            num_faces=tile_shape.total_num_faces(),
+            face_r_dim=tile_shape.face_r_dim,
+            layout=FoldLayout(tile_cnt_A),
+            dense_layout=True,
+        )[0]
+    )
     assert (
         len(res_from_L1) == NUM_PASSES * elements_per_tile
     ), f"Expected {NUM_PASSES} {elements_per_tile}-element output tiles, got {len(res_from_L1)}"

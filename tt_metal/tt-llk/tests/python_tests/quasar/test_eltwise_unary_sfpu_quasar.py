@@ -29,6 +29,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReshuffleRows,
     Rounding,
     RoundingOp,
+    Scan,
     SfpuModel,
     SfpuSpec,
     Signbit,
@@ -1873,6 +1874,7 @@ HEAVYWEIGHT_UNARY_OPS = {
     MathOperation.Dropout: Dropout(DROPOUT_SCALE),
     # Whole-tile ops, each tile with its own chain (first = true).
     MathOperation.Cumsum: Cumsum(),
+    MathOperation.Cumprod: Cumsum(Scan.PRODUCT),
     MathOperation.Ema: Ema(EMA_ALPHA_BITS, EMA_BETA_BITS, chain=EmaChain.TILE),
     # relu_tile runs relu_min with a zero threshold.
     MathOperation.Relu: ReluMin(0.0),
@@ -1931,12 +1933,7 @@ def _variant_dest_format(variant: QuasarSfpuVariant) -> DataFormat:
 def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> bool:
     """Whether the heavyweight golden models this op on this route: a float
     input and a Float32 or Float16_b Dest, or a comparison or signbit on an
-    integer Dest.
-
-    Signbit on a Float16_b Dest stays on UnarySFPUGolden. Its stimuli hold a
-    NaN of each sign, which a 16-bit Dest keeps, but the golden's bf16 casts
-    (the L1 decode, and torch's fp32 to bf16) give every NaN one sign.
-    """
+    integer Dest."""
     dest_format = _variant_dest_format(variant)
     if mathop in COMP_FORMAT_OPS and dest_format.is_integer():
         # The comparisons and signbit on an integer Dest, which is 32-bit
@@ -1946,9 +1943,6 @@ def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> boo
         (mathop in HEAVYWEIGHT_UNARY_OPS or mathop == MathOperation.Exp)
         and format_dict[variant.formats.input_format].is_floating_point
         and dest_format in (DataFormat.Float32, DataFormat.Float16_b)
-        and not (
-            mathop == MathOperation.Signbit and dest_format == DataFormat.Float16_b
-        )
     )
 
 

@@ -433,6 +433,31 @@ def truncate_to_l1_lattice(
     return torch.where(subnormal, floored, out)
 
 
+#: The signed integer view of each float width, for its sign bit.
+_INT_VIEW = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def cast_keeping_nan_sign(values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``values.to(dtype)``, where a NaN keeps its sign.
+
+    torch narrows every NaN to bf16 as ``0xFFFF``, a negative NaN, whatever
+    its sign. The hardware moves the sign bit of a NaN like any other bit,
+    and signbit reads it.
+    """
+    out = values.to(dtype)
+    if not (values.is_floating_point() and out.is_floating_point()):
+        return out
+    nan = torch.isnan(out)
+    if not bool(nan.any()):
+        return out
+    view = _INT_VIEW[out.element_size()]
+    bits = out.contiguous().view(view)
+    magnitude = bits & torch.iinfo(view).max
+    signed = magnitude | torch.iinfo(view).min
+    fixed = torch.where(torch.signbit(values), signed, magnitude)
+    return torch.where(nan, fixed, bits).view(dtype)
+
+
 def to_dest_storage(
     values: torch.Tensor,
     dest_format: DataFormat,
@@ -456,7 +481,7 @@ def to_dest_storage(
     if ties_away and keep is not None:
         # Already on the target grid, so the cast below cannot round again.
         values = round_mantissa_away(values, keep)
-    return flush_subnormals(values.to(target))
+    return flush_subnormals(cast_keeping_nan_sign(values, target))
 
 
 def dest_to_src_storage(

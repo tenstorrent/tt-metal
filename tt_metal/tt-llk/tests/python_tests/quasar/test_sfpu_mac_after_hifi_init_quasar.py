@@ -7,7 +7,12 @@ from collections import Counter
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import TernarySFPUGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Mac,
+    SfpuSpec,
+    get_golden,
+)
 from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
@@ -23,7 +28,11 @@ from helpers.param_config import (
     parametrize,
 )
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -164,10 +173,20 @@ def test_sfpu_mac_after_hifi_init_quasar(mathop, math_fidelity, formats_dest_acc
     src_A = _section_interleaved(src_a, src_b, src_c)
     tile_cnt_A = NUM_SECTIONS * OPERAND_TILES
 
-    generate_golden = get_golden_generator(TernarySFPUGolden)
-    golden_tensor = generate_golden(
-        mathop, src_a, src_b, src_c, 0, formats.output_format
-    )
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+    golden_tensor = None
+    if should_compute_direct_golden():
+        dest_format = format_variant.sfpu_src
+        golden_tensor = get_golden(
+            SfpuSpec(Mac(), unpack_to_dest=unpack_to_dest), QUASAR
+        ).run(
+            [src_a, src_b, src_c],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_format.is_32_bit(),
+            dest_format=dest_format,
+            num_faces=NUM_FACES_PER_TILE,
+        )
 
     configuration = TestConfig(
         "sources/quasar/sfpu_mac_after_hifi_init_quasar_test.cpp",

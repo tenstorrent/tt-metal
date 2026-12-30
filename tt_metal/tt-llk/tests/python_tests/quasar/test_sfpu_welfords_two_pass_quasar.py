@@ -7,13 +7,22 @@ import pytest
 import torch
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuModel,
+    SfpuSpec,
+    TwoPassFinalize,
+    TwoPassMode,
+    WelfordsTwoPass,
+    get_golden,
+)
 from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.llk_params import (
     UnpackerEngine,
     format_dict,
 )
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -25,7 +34,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
-from helpers.welfords_two_pass import row_slot, tile_view
+from helpers.welfords_two_pass import tile_view
 
 FORMATS = [
     InputOutputFormat(fmt, fmt) for fmt in (DataFormat.Float16_b, DataFormat.Float32)
@@ -44,15 +53,9 @@ LARGE_MEAN_RTOL = 2e-4
 STREAM, COMBINE, SWITCH = 0, 1, 2
 ROW, RAW, SPLIT, COMBINED, ROW_VAR_ONLY = 0, 1, 2, 3, 4
 
-# After the row-quad transpose, statistics lane (r, c) tracks tile column QUAD_COLUMN[r](c).
+# A raw group slot is four Dest rows of eight lanes each.
 GROUP_UNITS = 4
 LANE_COLUMNS = 8
-QUAD_COLUMN = (
-    lambda c: 2 * c,
-    lambda c: 2 * c + 1,
-    lambda c: FACE_DIM + 2 * c,
-    lambda c: FACE_DIM + 1 + 2 * c,
-)
 
 
 @dataclass(frozen=True)
@@ -206,14 +209,38 @@ def selected_rows(block, scenario, tiles):
     return torch.cat(rows)
 
 
-def column_stats(rows):
-    mean = rows.mean(dim=0)
-    m2 = ((rows - mean) ** 2).sum(dim=0)
-    return mean, m2 / rows.shape[0], m2
+def two_pass_golden(scenario, src_A, formats, dims):
+    """The packed result as the heavyweight golden models the kernel, untilized to `dims`.
+    Dest holds the input format, the one width unpack-to-dest allows."""
+    op = WelfordsTwoPass(
+        mode=TwoPassMode(scenario.mode),
+        finalize=TwoPassFinalize(scenario.finalize),
+        tiles_per_block=scenario.tiles_per_block,
+        stats_block_tiles=scenario.block_tiles,
+        last_tile_rows=(
+            range(scenario.start_row, scenario.start_row + scenario.num_rows)
+            if scenario.partial_last_tile
+            else range(TILE_DIM)
+        ),
+        final_dst=scenario.final_dst,
+        state_dst=scenario.state_dst,
+        group_a=scenario.group_a,
+        group_b=scenario.group_b,
+        average_variance=scenario.average_variance,
+    )
+    golden = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=formats.input_format.is_32_bit(),
+        dest_format=formats.input_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    return untilize_block(golden, formats.output_format, dims).to(torch.float64)
 
 
 def slot_positions(group_id, rows=range(GROUP_UNITS), parities=(0,)):
-    """(tile_row, tile_col, stat_column) for the lanes of a raw group slot."""
+    """(tile_row, tile_col) of the lanes of a raw group slot."""
     positions = []
     for r in rows:
         unit = GROUP_UNITS * group_id + r
@@ -221,25 +248,28 @@ def slot_positions(group_id, rows=range(GROUP_UNITS), parities=(0,)):
         tile_row = (face // 2) * FACE_DIM + face_row
         for c in range(LANE_COLUMNS):
             for parity in parities:
-                tile_col = (face % 2) * FACE_DIM + 2 * c + parity
-                positions.append((tile_row, tile_col, QUAD_COLUMN[r](c)))
+                positions.append((tile_row, (face % 2) * FACE_DIM + 2 * c + parity))
     return positions
 
 
-def raw_slot(tile, stat, group_id):
+def lanes(golden_tile, tile, positions):
+    """(golden, device) at `positions`."""
+    return (
+        torch.stack([golden_tile[r, c] for r, c in positions]),
+        torch.stack([tile[r, c] for r, c in positions]),
+    )
+
+
+def raw_slot(golden_tile, tile, group_id):
     """(golden, device) lanes of a per-column statistic in a raw group slot."""
-    positions = slot_positions(group_id)
-    device = torch.stack([tile[r, c] for r, c, _ in positions])
-    golden = torch.stack([stat[s] for _, _, s in positions])
-    return golden, device
+    return lanes(golden_tile, tile, slot_positions(group_id))
 
 
-def scalar_slot(tile, value, group_id, rows):
+def scalar_slot(golden_tile, tile, group_id, rows):
     """(golden, device) lanes of a broadcast scalar in a raw group slot, both column parities."""
-    positions = slot_positions(group_id, rows=rows, parities=(0, 1))
-    device = torch.stack([tile[r, c] for r, c, _ in positions])
-    golden = torch.full_like(device, float(value), dtype=torch.float64)
-    return golden, device
+    return lanes(
+        golden_tile, tile, slot_positions(group_id, rows=rows, parities=(0, 1))
+    )
 
 
 def floor_atol(golden, rtol, scale=None):
@@ -249,6 +279,11 @@ def floor_atol(golden, rtol, scale=None):
     magnitude = golden.abs()
     magnitude = magnitude[magnitude > 0]
     return rtol * magnitude.min().item() if magnitude.numel() else 0.0
+
+
+def row_slot(golden_tile, tile, row=0):
+    """(golden, device) of tile rows `row` to `row + 3`: a statistic, then three zero rows."""
+    return golden_tile[row : row + 4].flatten(), tile[row : row + 4].flatten()
 
 
 VARIANTS = [
@@ -320,72 +355,62 @@ def test_sfpu_welfords_two_pass_quasar(formats, scenario_name):
         dest_acc=dest_acc,
     )
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     res_from_L1 = configuration.run().result
     res = untilize_block(
         result_tensor(res_from_L1, formats.output_format),
         formats.output_format,
         dims,
     ).to(torch.float64)
+    golden = two_pass_golden(scenario, src_A, formats, dims)
 
-    all_rows = selected_rows(block, scenario, range(tile_count))
-    mean, var, m2 = column_stats(all_rows)
+    def tiles(tile):
+        return tile_view(golden, tile), tile_view(res, tile)
+
     checks = []
     if scenario.mode == STREAM:
-        first = tile_view(res, scenario.final_tile())
-        second = tile_view(res, scenario.final_tile() + 1)
+        first = tiles(scenario.final_tile())
+        second = tiles(scenario.final_tile() + 1)
         if scenario.finalize == ROW:
-            checks.append(("mean", *row_slot(first, mean)))
-            checks.append(("var", *row_slot(second, var)))
+            checks.append(("mean", *row_slot(*first)))
+            checks.append(("var", *row_slot(*second)))
         elif scenario.finalize == ROW_VAR_ONLY:
-            untouched = tile_view(block, scenario.final_tile()).to(torch.float64)
-            checks.append(("mean_tile_untouched", untouched.flatten(), first.flatten()))
-            checks.append(("var", *row_slot(second, var)))
-        elif scenario.finalize == RAW:
-            checks.append(("mean", *raw_slot(first, mean, scenario.group_a)))
-            checks.append(("var", *raw_slot(second, var, scenario.group_a)))
-        elif scenario.finalize == SPLIT:
-            anchor = all_rows[0]
-            checks.append(("anchor", *row_slot(first, anchor)))
             checks.append(
-                ("anchor_minus_mean", *row_slot(first, anchor - mean, FACE_DIM))
+                ("mean_tile_untouched", first[0].flatten(), first[1].flatten())
             )
-            checks.append(("var", *row_slot(second, var)))
+            checks.append(("var", *row_slot(*second)))
+        elif scenario.finalize == RAW:
+            checks.append(("mean", *raw_slot(*first, scenario.group_a)))
+            checks.append(("var", *raw_slot(*second, scenario.group_a)))
+        elif scenario.finalize == SPLIT:
+            checks.append(("anchor", *row_slot(*first)))
+            checks.append(("anchor_minus_mean", *row_slot(*first, FACE_DIM)))
+            checks.append(("var", *row_slot(*second)))
         else:
-            total_mean = all_rows.mean()
-            total_var = ((all_rows - total_mean) ** 2).mean()
-            if not scenario.average_variance:
-                total_var = total_var * TILE_DIM
             group = scenario.group_a
             # The total mean cancels column means of up to ~4 that went through Dest centred on
             # one lane, so its error scales with them, not with the near-zero result.
+            column_means = selected_rows(block, scenario, range(tile_count)).mean(dim=0)
             checks.append(
                 (
                     "mean",
-                    *scalar_slot(first, total_mean, group, range(GROUP_UNITS)),
-                    mean.abs().mean().item(),
+                    *scalar_slot(*first, group, range(GROUP_UNITS)),
+                    column_means.abs().mean().item(),
                 )
             )
-            checks.append(("var", *scalar_slot(second, total_var, group, range(1))))
+            checks.append(("var", *scalar_slot(*second, group, range(1))))
     elif scenario.mode == COMBINE:
-        final = tile_view(res, scenario.final_dst)
-        final_var = tile_view(res, scenario.final_dst + 1)
-        checks.append(("mean", *row_slot(final, mean)))
-        checks.append(("var", *row_slot(final_var, var)))
-        state = tile_view(res, scenario.state_dst)
-        state_m2 = tile_view(res, scenario.state_dst + 1)
-        checks.append(("state_mean", *raw_slot(state, mean, 0)))
-        checks.append(("state_m2", *raw_slot(state_m2, m2, 0)))
+        checks.append(("mean", *row_slot(*tiles(scenario.final_dst))))
+        checks.append(("var", *row_slot(*tiles(scenario.final_dst + 1))))
+        checks.append(("state_mean", *raw_slot(*tiles(scenario.state_dst), 0)))
+        checks.append(("state_m2", *raw_slot(*tiles(scenario.state_dst + 1), 0)))
     else:
-        rows_a = selected_rows(block, scenario, range(scenario.block_tiles))
-        rows_b = selected_rows(block, scenario, range(scenario.block_tiles, tile_count))
-        mean_a, var_a, _ = column_stats(rows_a)
-        mean_b, _, m2_b = column_stats(rows_b)
-        state = tile_view(res, scenario.state_dst)
-        state_2 = tile_view(res, scenario.state_dst + 1)
-        checks.append(("mean_a", *raw_slot(state, mean_a, scenario.group_a)))
-        checks.append(("var_a", *raw_slot(state_2, var_a, scenario.group_a)))
-        checks.append(("mean_b", *raw_slot(state, mean_b, scenario.group_b)))
-        checks.append(("m2_b", *raw_slot(state_2, m2_b, scenario.group_b)))
+        state = tiles(scenario.state_dst)
+        state_2 = tiles(scenario.state_dst + 1)
+        checks.append(("mean_a", *raw_slot(*state, scenario.group_a)))
+        checks.append(("var_a", *raw_slot(*state_2, scenario.group_a)))
+        checks.append(("mean_b", *raw_slot(*state, scenario.group_b)))
+        checks.append(("m2_b", *raw_slot(*state_2, scenario.group_b)))
 
     rtol = LARGE_MEAN_RTOL if scenario.large_mean else RTOL[formats.output_format]
     failed = []

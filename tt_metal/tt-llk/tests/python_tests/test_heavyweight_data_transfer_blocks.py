@@ -138,6 +138,24 @@ def test_float32_into_srca_truncates_to_ten_mantissa_bits():
     assert src[1].item() == -(1 + 2**-10)
 
 
+@pytest.mark.parametrize(
+    "l1_format", [DataFormat.Float16_b, DataFormat.Float16, DataFormat.Float32]
+)
+def test_a_nan_keeps_its_sign_through_l1_and_dest(l1_format):
+    """signbit reads the sign of a NaN, which the unpacker and Dest keep. The
+    shared decoder gives every NaN one sign, and torch narrows every NaN to
+    bf16 as a negative one."""
+    nan = float("nan")
+    tile = _tile_of(nan, -nan, 1.0)
+    tile.view(torch.int32)[0] = 0x7FC00000
+    tile.view(torch.int32)[1] = -0x00400000
+    values = QUASAR.unpack_from_l1(QUASAR.pack_to_l1(tile, l1_format), l1_format)
+    assert torch.signbit(values[:3]).tolist() == [False, True, False]
+    stored = to_dest_storage(values.float(), DataFormat.Float16_b)
+    assert torch.signbit(stored[:3]).tolist() == [False, True, False]
+    assert bool(torch.isnan(stored[:2]).all())
+
+
 def test_a_defaulted_wide_float_src_format_is_refused():
     """The device picks Float16 or Float16_b from the output format when
     dest_acc is off, and both clip where Tf32 would not, so the input alone
