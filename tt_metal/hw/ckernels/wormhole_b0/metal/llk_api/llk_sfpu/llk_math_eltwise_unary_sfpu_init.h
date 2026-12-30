@@ -30,10 +30,6 @@ void acos_init();
 void alt_complex_rotate90_init();
 template <bool is_fp32_dest_acc_en>
 void asin_init();
-void bitwise_and_init();
-void bitwise_not_init();
-void bitwise_or_init();
-void bitwise_xor_init();
 void celu_init();
 void clamp_init();
 void elu_init();
@@ -119,14 +115,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::alt_complex_rotate90_init();
     } else if constexpr (sfpu_op == SfpuType::asin) {
         sfpu::asin_init<is_fp32_dest_acc_en>();
-    } else if constexpr (sfpu_op == SfpuType::bitwise_and) {
-        sfpu::bitwise_and_init();
-    } else if constexpr (sfpu_op == SfpuType::bitwise_not) {
-        sfpu::bitwise_not_init();
-    } else if constexpr (sfpu_op == SfpuType::bitwise_or) {
-        sfpu::bitwise_or_init();
-    } else if constexpr (sfpu_op == SfpuType::bitwise_xor) {
-        sfpu::bitwise_xor_init();
     } else if constexpr (sfpu_op == SfpuType::ceil) {
         sfpu::ceil_init();
     } else if constexpr (sfpu_op == SfpuType::celu) {
