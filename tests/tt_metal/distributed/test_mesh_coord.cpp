@@ -342,6 +342,11 @@ TEST(MeshCoordinateRangeTest, ContainsMismatchedDimensions) {
     EXPECT_ANY_THROW(range.contains(MeshCoordinate(1, 1)));
 }
 
+TEST(MeshCoordinateRangeTest, FromShapeWithZeroDimension) {
+    EXPECT_ANY_THROW(MeshCoordinateRange(MeshShape(0, 2)));
+    EXPECT_ANY_THROW(MeshCoordinateRange(MeshShape(2, 0)));
+}
+
 TEST(MeshCoordinateRangeTest, MismatchedDimensions) {
     MeshCoordinate start(1, 0);
     MeshCoordinate end(2, 3, 1);
