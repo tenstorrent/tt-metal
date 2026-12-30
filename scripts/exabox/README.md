@@ -85,9 +85,8 @@ that calls `xrun` when `xrun mode` says `login`, so the usual commands also work
 - Splitting one box between jobs with `TT_VISIBLE_DEVICES`: `run_safe_pytest.sh`, `tt-probe.sh` and
   `eval_test_runner.sh` lock each chip, so overlapping chip sets wait for each other, and hold the whole-box lock
   shared, so a run without `TT_VISIBLE_DEVICES` (and its reset) waits for every split run (`scripts/tt-device-lock.sh`).
-  A reset on a linked box takes every board down, so it waits for the other jobs' tests; with
-  `TT_DEVICE_LINKED_CHIPS=<chips cabled to the job's>` it resets only the job's own chips, and waits only for tests on
-  the linked ones.
+  A reset on a linked box takes every board down: it waits for the tests the other jobs have going, and new ones wait
+  for it.
 - If `on-node` says there is no running reservation, stop and tell the user; do not reserve nodes yourself.
 
 ## Limits

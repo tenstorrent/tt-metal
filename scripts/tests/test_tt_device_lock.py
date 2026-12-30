@@ -70,11 +70,9 @@ class TtDeviceResetTests(unittest.TestCase):
         self.dev = self.base / "dev"
         self.dev.mkdir()
         (self.base / "locks").mkdir()
-        (self.base / "links").mkdir()  # /var/tmp
         (self.base / "scripts").mkdir()
         for name in ("tt-device-lock.sh", "tt-probe.sh"):
             text = (SCRIPTS / name).read_text()
-            text = text.replace("/var/tmp/tt-device", f"{self.base}/links/tt-device")
             text = text.replace("/tmp/tt-device", f"{self.base}/locks/tt-device")
             (self.base / "scripts" / name).write_text(text.replace("/dev/tenstorrent", str(self.dev)))
         self.lock_sh = self.base / "scripts/tt-device-lock.sh"
@@ -101,7 +99,6 @@ class TtDeviceResetTests(unittest.TestCase):
         for name in (
             "TT_VISIBLE_DEVICES",
             "TT_DEVICE_RESET_TIMEOUT",
-            "TT_DEVICE_LINKED_CHIPS",
             "TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS",
             "TT_METAL_SIMULATOR",
             "TT_DEVICE_TIMING_LOG",
@@ -237,6 +234,54 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertIn("not resetting", (self.base / "stderr").read_text())
         self.assertTrue(self.flag("0-1-2-3").exists())
         other.communicate(timeout=30)
+
+    def test_a_waiting_reset_goes_before_runs_that_start_later(self):
+        # Runs that start one after the other on another ring would otherwise hold the host lock shared for ever.
+        self.host(LADDER, LADDER_PCI)
+        busy = self.run_lock("4,5,6,7", hold_s=2, reset=False)
+        time.sleep(0.5)
+        resetting = self.run_lock("0,1,2,3", then=f"echo reset-done >> {self.events}")
+        time.sleep(0.5)
+        later = self.run_lock("4,5,6,7", then=f"echo later-run >> {self.events}", reset=False)
+        for proc in (busy, resetting, later):
+            proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0)
+        events = [line.split()[0] for line in self.read(self.events)]
+        self.assertEqual(events[0], "tt-smi")
+        self.assertEqual(sorted(events[1:]), ["later-run", "reset-done"])
+
+    def test_a_run_gives_up_waiting_for_a_reset_after_its_timeout(self):
+        self.host(LADDER, LADDER_PCI)
+        turn = self.base / "locks/tt-device.turn.lock"
+        turn.touch()
+        with subprocess.Popen(["flock", "-x", str(turn), "sleep", "5"]) as holder:
+            time.sleep(0.5)
+            script = (f". {self.lock_sh}; tt_device_lock_setup; tt_device_lock_open; flock -s 9; "
+                      "tt_device_lock_chips 1; echo rc=$?")
+            out = subprocess.run(["bash", "-c", script], env=dict(self.env, TT_VISIBLE_DEVICES="0,1,2,3"),
+                                 stdout=subprocess.PIPE, text=True, timeout=4).stdout
+            holder.kill()
+        self.assertIn("rc=1", out)
+
+    def test_two_rings_that_hang_together_share_one_reset(self):
+        # The second does not wait for the first one's next test: its chips are clean already.
+        self.host(LADDER, LADDER_PCI)
+        first = self.run_lock("0,1,2,3", then="sleep 8", hold_s=0.5)
+        second = self.run_lock("4,5,6,7", then=f"echo second-goes-on >> {self.events}", hold_s=0.5)
+        started = time.monotonic()
+        out, _ = second.communicate(timeout=30)
+        self.assertLess(time.monotonic() - started, 6)
+        first.communicate(timeout=30)
+        self.assertIn("rc=0", out)
+        self.assertEqual(len(self.resets()), 1)
+
+    def test_a_whole_box_run_keeps_the_host_to_itself_after_a_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        lock = self.base / "locks/tt-device.lock"
+        out = self.reset(None, then=f"flock -s -n {lock} true && echo shared || echo kept")
+        self.assertIn("rc=0", out)
+        self.assertIn("kept", out)
+        self.assertEqual(len(self.resets()), 1)
 
     def test_no_reset_without_the_host_lock(self):
         self.host(LADDER, LADDER_PCI)
@@ -394,179 +439,6 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
         self.assertEqual(self.starts("4,5"), "clean")
         self.assertFalse(self.flag("4-5").exists())
-
-    # --- TT_DEVICE_LINKED_CHIPS: only this run's boards, while runs on chips not linked to them go on ---
-
-    CLEAR = 'rm -f "$TT_DEVICE_DIRTY_FLAG"'
-
-    def own_scope(self, linked="none"):
-        self.env["TT_DEVICE_LINKED_CHIPS"] = linked
-
-    def test_own_scope_resets_only_its_boards_while_unlinked_runs_go_on(self):
-        self.host(TWO_SQUARES, OTHER_PCI)
-        self.own_scope()
-        other = self.run_lock("4,5,6,7", then=f"echo other-done >> {self.events}", hold_s=2, reset=False)
-        time.sleep(0.5)
-        self.assertIn("rc=0", self.reset("0,1,2,3", then=self.CLEAR))
-        other.communicate(timeout=30)
-        self.assertEqual(self.read(self.events), ["tt-smi -r 0 1 2 3 TT_VISIBLE_DEVICES=unset", "other-done"])
-        self.assertEqual(self.read(self.base / "umd_calls"), [])  # no discovery next to a running test
-
-    def test_own_scope_waits_for_a_run_on_linked_chips_and_keeps_new_ones_off(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        first = self.run_lock("4,5,6,7", then=f"echo first-done >> {self.events}", hold_s=1.5, reset=False)
-        time.sleep(0.5)
-        resetting = self.run_lock("0,1,2,3")
-        time.sleep(0.3)
-        after = self.run_lock("4,5,6,7", then=f"echo after-runs >> {self.events}", reset=False)
-        for run in (first, resetting, after):
-            run.communicate(timeout=30)
-        got = self.read(self.events)
-        self.assertEqual(sorted(got), ["after-runs", "first-done", "tt-smi -r 0 1 2 3 TT_VISIBLE_DEVICES=unset"])
-        self.assertEqual(got[0], "first-done")
-
-    def test_linked_chips_are_free_again_after_the_reset(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        lock = f"{self.base}/locks/tt-device.lock.chip"
-        show = f"for c in 0 3 4 5; do flock -n {lock}$c true && echo $c-free || echo $c-held; done"
-        self.assertEqual(self.reset("0,1,2,3", then=show).split(), ["rc=0", "0-held", "3-held", "4-free", "5-free"])
-
-    def test_linked_runs_that_reset_together_do_not_deadlock(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        first = self.run_lock("0,1,2,3", hold_s=0.5)
-        self.own_scope("2,3")
-        second = self.run_lock("4,5,6,7", hold_s=0.5)
-        self.assertEqual([r.communicate(timeout=30)[0] for r in (first, second)], ["rc=0\n", "rc=0\n"])
-        self.assertEqual(len(self.resets()), 2)
-
-    def test_own_scope_gives_up_on_a_long_linked_run(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        self.env["TT_DEVICE_RESET_TIMEOUT"] = "1"
-        other = self.run_lock("4,5,6,7", hold_s=3, reset=False)
-        time.sleep(0.5)
-        self.assertIn("rc=1", self.reset("0,1,2,3"))
-        self.assertEqual(self.resets(), [])
-        self.assertTrue(self.flag("0-1-2-3").exists())
-        other.communicate(timeout=30)
-
-    def test_own_scope_resets_when_the_chips_could_not_be_marked(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        no_flag = f"TT_DEVICE_DIRTY_FLAG={self.base}/missing/flag"
-        self.assertIn("rc=0", self.reset("0,1,2,3", before=no_flag))
-        self.assertEqual(len(self.resets()), 1)
-
-    def test_a_linked_list_that_names_an_own_chip_does_not_unlock_it(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("3,4,5")
-        chip3 = f"{self.base}/locks/tt-device.lock.chip3"
-        self.assertIn("held", self.reset("0,1,2,3", then=f"flock -n {chip3} true && echo free || echo held"))
-
-    def test_after_an_own_scope_reset_only_runs_across_its_edge_are_dirty(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope()
-        self.reset("0,1,2,3", then=self.CLEAR)
-        for visible, found in (
-            ("0,1,2,3", "clean"),
-            ("4,5,6,7", "clean"),
-            ("0,1", "clean"),
-            ("2,3,4,5", "dirty"),
-            (None, "dirty"),
-            ("0,1,2,3,4,5,6,7", "dirty"),
-        ):
-            self.assertEqual(self.starts(visible), found, visible)
-
-    def test_a_run_across_the_edge_resets_every_board_whatever_its_scope(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope()
-        self.reset("0,1,2,3", then=self.CLEAR)
-        self.events.unlink()
-        self.assertIn("rc=0", self.reset("2,3,4,5", then=self.CLEAR))
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
-        for visible in ("2,3,4,5", None):  # every link is up again
-            self.assertEqual(self.starts(visible), "clean", visible)
-
-    def test_down_links_are_not_mistaken_for_no_links(self):
-        self.host(TWO_SQUARES, OTHER_PCI)  # what UMD reports while the links between the squares are down
-        self.own_scope()
-        self.reset("0,1", then=self.CLEAR)
-        self.events.unlink()
-        del self.env["TT_DEVICE_LINKED_CHIPS"]
-        self.assertIn("rc=0", self.reset("0,1,2,3", then=self.CLEAR))
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
-
-    def test_own_scope_resets_run_one_at_a_time(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope()
-        tt_smi = self.base / "bin/tt-smi"
-        tt_smi.write_text(f"#!/bin/bash\necho start >> {self.events}\nsleep 0.4\necho end >> {self.events}\n")
-        runs = [self.run_lock(v, hold_s=0.3) for v in ("0,1,2,3", "4,5,6,7")]
-        for run in runs:
-            self.assertEqual(run.communicate(timeout=30)[0], "rc=0\n")
-        self.assertEqual(self.read(self.events), ["start", "end", "start", "end"])
-
-    def restore(self, *args):
-        script = f'. {self.lock_sh}; tt_device_restore_links {" ".join(args)}; echo rc=$?'
-        env = dict(self.env, TT_VISIBLE_DEVICES="0,1,2,3")  # as run_eval's own environment: not used
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30).stdout
-
-    def test_links_are_restored_once_nobody_is_on_the_host(self):
-        self.host(LADDER, LADDER_PCI)
-        self.assertIn("rc=0", self.restore())
-        self.assertEqual(self.resets(), [])  # no link is down
-        self.own_scope("4,5")
-        self.reset("0,1,2,3", then=self.CLEAR)
-        self.events.unlink()
-        other = self.run_lock("4,5,6,7", hold_s=1.5, reset=False)
-        time.sleep(0.5)
-        self.assertIn("rc=1", self.restore("0"))
-        self.assertEqual(self.resets(), [])
-        self.assertIn("rc=0", self.restore("20"))
-        other.communicate(timeout=30)
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
-        self.assertIn("rc=0", self.restore())  # nothing left to do
-        self.assertEqual(len(self.resets()), 1)
-        self.assertEqual(self.starts(None), "clean")
-
-    def test_links_can_be_restored_without_a_flag(self):
-        self.host(LADDER, LADDER_PCI)
-        self.assertIn("rc=0", self.restore("0", "always"))
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
-
-    def test_the_links_flag_outlives_a_cleared_tmp(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope("4,5")
-        self.reset("0,1,2,3", then=self.CLEAR)
-        for path in (self.base / "locks").iterdir():  # Slurm's epilog, when the job ends
-            path.unlink()
-        self.assertEqual(self.starts("2,3,4,5"), "dirty")
-        self.assertEqual(self.starts("0,1,2,3"), "clean")
-
-    def test_a_links_flag_from_before_the_boot_does_not_count(self):
-        self.host(LADDER, LADDER_PCI)
-        flag = self.base / "links/tt-device.links-down.0-1-2-3"
-        flag.touch()
-        self.assertEqual(self.starts(None), "dirty")
-        os.utime(flag, (1, 1))
-        self.assertEqual(self.starts(None), "clean")
-
-    def test_a_failed_own_scope_reset_leaves_the_chips_dirty(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope()
-        self.env["FAKE_TT_SMI_RC"] = "1"
-        self.assertIn("rc=1", self.reset("0,1,2,3"))
-        self.assertEqual(self.starts("0,1,2,3"), "dirty")
-        self.assertEqual(self.starts("4,5,6,7"), "clean")
-
-    def test_scope_needs_visible_devices(self):
-        self.host(LADDER, LADDER_PCI)
-        self.own_scope()
-        self.reset(None)
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
 
     # --- one Inspector port per run ---
 
