@@ -33,7 +33,10 @@ _MESH = tuple(int(n) for n in os.environ.get("WAN_TIMING_MESH", "2x4").split("x"
             # The Blackhole 4x8 preset runs a Ring.
             {
                 **(ring_params_8k_req_exact_devices if _MESH == (4, 8) else line_params_req_exact_devices),
-                "trace_region_size": 256 * 1024 * 1024,
+                # Main's Wan tests on Blackhole 2x4 neither trace nor reserve a trace region, and main runs
+                # out of DRAM in the image encoder with 256 MB reserved. WAN_TIMING_TRACE_MB > 0 reserves one
+                # and adds the traced runs.
+                "trace_region_size": int(os.environ.get("WAN_TIMING_TRACE_MB", "0")) * 1024 * 1024,
             },
         )
     ],
@@ -78,7 +81,7 @@ def test_wan_timing(*, mesh_device: ttnn.MeshDevice) -> None:
         ttnn.synchronize_device(mesh_device)
         return time.perf_counter() - t
 
-    for traced in (False, True):
+    for traced in (False, True) if int(os.environ.get("WAN_TIMING_TRACE_MB", "0")) else (False,):
         times = [run(w0, h0, f0, traced=traced) for _ in range(2)]
         mode = "traced" if traced else "untraced"
         print(f"WAN_TIMING {w0}x{h0}x{f0} configured {mode}: {times[0]:.2f} s, {times[1]:.2f} s", flush=True)
