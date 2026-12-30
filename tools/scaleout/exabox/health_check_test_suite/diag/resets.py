@@ -81,6 +81,7 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
 # Trays declared down (--stage-config known_dropped_tray): their chips are not counted missing.
 KNOWN_DROPPED: set[int] = set()
 RESET_TIMEOUT_S = 900  # far above a healthy -glx_reset's time
+REFUSED = "reset cannot run: "  # the details of a reset the gate refused, before its reason
 
 
 def answering_bdfs(sys_root: Path = Path("/sys")) -> list[str]:
@@ -171,8 +172,8 @@ def reset_loop(
         refused it (a SKIP that says why)."""
         why = "" if dry_run else reset_gate(gate, tt_smi, flag)
         if why:
-            log(f"{check_name}: reset cannot run: {why}")
-            phase.add(Check(name=check_name, status=SKIP, details=f"reset cannot run: {why}", ip="other"))
+            log(f"{check_name}: {REFUSED}{why}")
+            phase.add(Check(name=check_name, status=SKIP, details=f"{REFUSED}{why}", ip="other"))
             return None
         capture("reset", check_name, "-")  # the HSC latches and AER before it; masks the reset's own VR falls
         emit_running(check_name)

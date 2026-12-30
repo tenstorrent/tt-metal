@@ -146,15 +146,6 @@ ALWI void cb_push_back_hold_wr_ptr(uint32_t cb_id, uint32_t num_tiles) {
 constexpr uint32_t INVALID_CB = 32;
 
 template <uint32_t old_cb, uint32_t new_cb>
-ALWI void sdpa_maybe_pack_reconfig_data_format() {
-#ifdef TRISC_PACK
-    if constexpr (pack_dst_format[old_cb] != pack_dst_format[new_cb]) {
-        pack_reconfig_data_format(old_cb, new_cb);
-    }
-#endif
-}
-
-template <uint32_t old_cb, uint32_t new_cb>
 constexpr bool sdpa_unpack_format_changed() {
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     return unpack_src_format[old_cb] != unpack_src_format[new_cb] ||
@@ -163,17 +154,6 @@ constexpr bool sdpa_unpack_format_changed() {
            unpack_tile_num_faces[old_cb] != unpack_tile_num_faces[new_cb];
 #else
     return false;
-#endif
-}
-
-template <uint32_t srca_old_cb, uint32_t srca_new_cb, uint32_t srcb_old_cb, uint32_t srcb_new_cb>
-ALWI void sdpa_maybe_reconfig_data_format() {
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    if constexpr (
-        sdpa_unpack_format_changed<srca_old_cb, srca_new_cb>() ||
-        sdpa_unpack_format_changed<srcb_old_cb, srcb_new_cb>()) {
-        reconfig_data_format(srca_old_cb, srca_new_cb, srcb_old_cb, srcb_new_cb);
-    }
 #endif
 }
 
@@ -443,10 +423,10 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MATMUL_RECIP");
             constexpr uint32_t N = 1;
             matmul_block_init(cur_sum_cb, col_identity_cb, 0, N, 1, N);
-            sdpa_maybe_reconfig_data_format<normalized_out_cb, col_identity_cb, normalized_out_cb, scratch_cb>();
+            reconfig_data_format(normalized_out_cb, col_identity_cb, normalized_out_cb, scratch_cb);
             // Pack format follows scratch_cb for the reciprocal intermediate. The old/new form folds away
             // when scratch and normalized output formats match, and reconfigures after rows that packed output.
-            sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
+            pack_reconfig_data_format(normalized_out_cb, scratch_cb);
 
             CircularBuffer(col_identity_cb).wait_front(N);
             CircularBuffer(cur_sum_cb).wait_front(1);
@@ -461,7 +441,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 // The sink can have its own format (e.g. bfloat8_b): unpack from max/sink, then restore
                 // the matmul formats that the next row's folded reconfig assumes. scratch_cb stands in
                 // for cur_max: every caller allocates both in the intermediate format.
-                sdpa_maybe_reconfig_data_format<col_identity_cb, scratch_cb, scratch_cb, cb_attention_sink>();
+                reconfig_data_format(col_identity_cb, scratch_cb, scratch_cb, cb_attention_sink);
                 if constexpr (sink_per_row) {
                     // Sparse SDPA packs different heads in each row; both inputs hold a first-column vector.
                     sub_init(cur_max_cb_rt, cb_attention_sink);
@@ -470,7 +450,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                     sub_bcast_scalar_init(cur_max_cb_rt, cb_attention_sink);
                     sub_tiles_bcast_scalar(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, 0, 1);
                 }
-                sdpa_maybe_reconfig_data_format<scratch_cb, col_identity_cb, cb_attention_sink, scratch_cb>();
+                reconfig_data_format(scratch_cb, col_identity_cb, cb_attention_sink, scratch_cb);
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
@@ -504,7 +484,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
             mul_bcast_cols_init(cur_out_cb, scratch_cb);
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
-            sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
+            pack_reconfig_data_format(scratch_cb, normalized_out_cb);
             CircularBuffer(cur_out_cb).wait_front(head_dim_t_);
             CircularBuffer(scratch_cb).wait_front(1);
 
@@ -534,5 +514,5 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
     // with the right format. Without this, when normalized_out_cb has a different
     // format (e.g. Bfp8 output dtype), the format register stays Bfp8 and the next
     // pack to a F16b CB writes garbage that's later mis-decoded by F16b unpacks.
-    sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
+    pack_reconfig_data_format(normalized_out_cb, scratch_cb);
 }

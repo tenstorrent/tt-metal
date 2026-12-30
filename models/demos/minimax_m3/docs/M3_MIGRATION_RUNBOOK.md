@@ -192,8 +192,9 @@ for p in /proc/[0-9]*; do f=$(tr '\0' '\n' <$p/cmdline 2>/dev/null | head -1); [
 grep -a -E "FAILED_TO_MAP|already filled" $(ls -t /tmp/mig_logs_$(id -u)/launch_mig_ep_<ID>_*.log | head -1)  # want nothing
 ```
 
-For endpoint 1, `/data/philei/tt-metal/m3_gate2_endpoint.sh` wraps the launch with a 2-rank
-placement preflight and `/data/philei/tt-metal/m3_gate2_check.sh` runs the readiness checks above.
+For endpoint 1, `m3_gate2_endpoint.sh` wraps the launch with a 2-rank placement preflight and
+`m3_gate2_check.sh` runs the readiness checks above. Both are local helper scripts, not in this repo:
+run them from the directory that holds them, or launch directly and run the checks above by hand.
 
 **One endpoint launch per runner launch.** A worker exits on a second `SET_TABLE`, and the runner
 publishes a table at startup, so a second runner against a live endpoint kills both workers.
@@ -223,8 +224,9 @@ Checked-in config: `$M3/m3_binding_loopback_migration_1rank.yaml` (runner) and
 `$M3/m3_producer_loopback_migration.yaml` (driver). Three terminals, all on the galaxy node.
 
 ```bash
-# ---- Terminal A — endpoint id 1 (0.3, 0.4, then 0.5 prefill line). Confirm READY:
-/data/philei/tt-metal/m3_gate2_check.sh
+# ---- Terminal A — endpoint id 1 (0.3, 0.4, then 0.5 prefill line). Confirm READY with the 0.5 checks
+#      (or m3_gate2_check.sh, run from the directory holding the local helper scripts):
+./m3_gate2_check.sh
 
 # ---- Terminal B — runner (0.3). WORKER_READY comes after minutes of silence: the 9-config,
 #      691200-entry table is built one Python call at a time.
