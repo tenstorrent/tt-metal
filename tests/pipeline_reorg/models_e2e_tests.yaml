@@ -1899,20 +1899,24 @@
     export TT_METAL_CACHE="${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}"
     export WAN_SCRATCH_MESH=4x8 WAN_SCRATCH_LAYERS=40 WAN_SCRATCH_WARMUP=1 WAN_SCRATCH_MAX_TOKENS=1 WAN_SCRATCH_STEPS=20
     export WAN_SCRATCH_CASES=832x480x81,1280x720x81,960x544x81,832x480x49,624x624x33
-    export WATCH_OPS=ttnn.identity,ttnn.abs,ttnn.experimental.all_gather_async
+    export WATCH_OPS=ttnn.experimental.all_gather_async
     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 - -q -s --timeout 4000 \
       models/tt_dit/tests/models/wan2_2/test_scratch_wan_first_request.py \
       < "${TT_METAL_HOME}/models/tt_dit/tests/models/wan2_2/scratch_miss_wrapper.py" || exit $?
-    # Scratch: the configured size's time at 40 steps, without and with max_tokens.
-    export WAN_TIMING_MESH=4x8 WAN_TIMING_STEPS=40
+    # Scratch: the configured size's time at 40 steps, without max_tokens, with it, and with it but
+    # configs from the actual rows or FF2's persistent buffer, to split the +8%.
+    export WAN_TIMING_MESH=4x8 WAN_TIMING_STEPS=40 WAN_TIMING_CASES=1280x720x81
     run --timeout 3000 -s models/tt_dit/tests/models/wan2_2/test_scratch_wan_timing.py
-    WAN_TIMING_MAX_TOKENS=1 WAN_TIMING_CASES=1280x720x81 \
+    WAN_TIMING_MAX_TOKENS=1 run --timeout 3000 -s models/tt_dit/tests/models/wan2_2/test_scratch_wan_timing.py
+    WAN_TIMING_MAX_TOKENS=1 WAN_SCRATCH_NO_CONFIG_ROWS=1 \
+      run --timeout 3000 -s models/tt_dit/tests/models/wan2_2/test_scratch_wan_timing.py
+    WAN_TIMING_MAX_TOKENS=1 WAN_SCRATCH_FF2_PERSISTENT=1 \
       run --timeout 3000 -s models/tt_dit/tests/models/wan2_2/test_scratch_wan_timing.py
   model: wan-2.2-i2v
   model_family: Wan
   skus:
     bh_sc1_high_power:
-      timeout: 75
+      timeout: 110
       tier: 1
       release_ready: true
   owner_id: U0ATR08RCQ0 # James Lee

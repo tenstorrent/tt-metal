@@ -275,7 +275,8 @@ class WanTransformerBlock(Module):
                 # With a row capacity, one program and no buffer pair of its own per row count: the
                 # blockings come from the capacity, and the reduce-scatter allocates its output.
                 config_rows=self.row_capacity,
-                ff2_use_persistent_buffer=self.row_capacity is None,
+                ff2_use_persistent_buffer=self.row_capacity is None
+                or bool(__import__("os").environ.get("WAN_SCRATCH_FF2_PERSISTENT")),
             )
 
         return spatial_1BND
