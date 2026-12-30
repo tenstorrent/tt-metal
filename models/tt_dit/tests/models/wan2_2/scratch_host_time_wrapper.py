@@ -47,6 +47,7 @@ def _wrap(cls):
 
 
 ttnn._host_time_reset = _totals.clear
+ttnn._host_time_totals = _totals
 
 for name in ("FastOperation", "Operation"):
     cls = getattr(ttnn.decorators, name, None)
