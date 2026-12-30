@@ -189,10 +189,23 @@ class InProcessRolloutBatchSource(RolloutBatchSource):
         self._reward_funcs = reward_funcs
         self._num_generations = num_generations
         self._max_completion_length = max_completion_length
+        self._next_batch_idx = 0
+
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {"next_batch_idx": int(self._next_batch_idx)}
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        idx = int(state["next_batch_idx"])
+        total_batches = len(self._prompts) // self._batch_prompts
+        if not (0 <= idx <= total_batches):
+            raise ValueError(f"InProcessRolloutBatchSource: next_batch_idx {idx} out of range [0, {total_batches}]")
+        self._next_batch_idx = idx
 
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
         n = self._batch_prompts
-        for start in range(0, len(self._prompts), n):
+        total_batches = len(self._prompts) // n
+        for batch_idx in range(self._next_batch_idx, total_batches):
+            start = batch_idx * n
             prompts = [list(p) for p in self._prompts[start : start + n]]
             extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
             t0 = time.perf_counter()
@@ -204,6 +217,7 @@ class InProcessRolloutBatchSource(RolloutBatchSource):
                 num_generations=self._num_generations,
                 max_completion_length=self._max_completion_length,
             )
+            self._next_batch_idx = batch_idx + 1
             yield score_rollout(
                 rollout,
                 prompts,
@@ -213,6 +227,9 @@ class InProcessRolloutBatchSource(RolloutBatchSource):
                 num_generations=self._num_generations,
                 generation_time_s=generation_time_s,
             )
+        # A checkpoint taken on the last yielded batch still sees next_batch_idx == total.
+        # Reset only after that yield resumes, so a later epoch does not spin on an empty iterator.
+        self._next_batch_idx = 0
 
     def update_weights(self, model: Any, step: int) -> float:
         self.sampler.update_weights(None, version=step)

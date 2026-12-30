@@ -40,6 +40,26 @@ class AsyncRemoteRolloutBatchSource(RolloutBatchSource):
         self._step = 0
         self._pushed_version: Optional[int] = None
 
+    def get_state_dict(self) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "batches_left": int(self._batches_left),
+            "step": int(self._step),
+            "pushed_version": self._pushed_version,
+        }
+        client_get = getattr(self._client, "get_state_dict", None)
+        if client_get is not None:
+            state["client_state"] = client_get()
+        return state
+
+    def set_state_dict(self, state: dict[str, Any]) -> None:
+        self._batches_left = int(state["batches_left"])
+        self._step = int(state["step"])
+        # Always push restored weights to a fresh remote rollout rank on resume.
+        self._pushed_version = None
+        client_set = getattr(self._client, "set_state_dict", None)
+        if client_set is not None and "client_state" in state:
+            client_set(state["client_state"])
+
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
         while self._batches_left > 0:
             scored, dropped = self._pop_fresh()
