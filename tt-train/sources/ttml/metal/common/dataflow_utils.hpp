@@ -23,6 +23,12 @@
 
 constexpr uint32_t onetile = 1U;
 
+// Work is packed over active tile rows, but each head in memory spans the full sequence.
+inline constexpr uint32_t full_sequence_tile_row(
+    uint32_t active_row, uint32_t active_tiles, uint32_t full_tiles, uint32_t tile_offset) {
+    return (active_row / active_tiles) * full_tiles + tile_offset + active_row % active_tiles;
+}
+
 inline constexpr uint32_t round_up(uint32_t a, uint32_t b) {
     if ((b & (b - 1U)) == 0U) {
         return (a + (b - 1U)) & -b;

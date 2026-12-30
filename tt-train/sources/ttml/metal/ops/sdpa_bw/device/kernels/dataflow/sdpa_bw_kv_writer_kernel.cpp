@@ -32,11 +32,11 @@ void kernel_main() {
     constexpr uint32_t cb_grad_value = tt::CBIndex::c_16;  // Output: grad_V
 
     // Get compile-time arguments
-    constexpr uint32_t kWt = get_compile_time_arg_val(0);              // key width in tiles (grad_K)
-    constexpr uint32_t vWt = get_compile_time_arg_val(1);              // value width in tiles (grad_V)
-    constexpr uint32_t Kt = get_compile_time_arg_val(2);               // key/value sequence length in tiles
-    constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
-    constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    constexpr uint32_t kWt = get_compile_time_arg_val(0);            // key width in tiles (grad_K)
+    constexpr uint32_t vWt = get_compile_time_arg_val(1);            // value width in tiles (grad_V)
+    constexpr uint32_t Kt = get_compile_time_arg_val(2);             // active key/value sequence length in tiles
+    constexpr uint32_t Kt_full = get_compile_time_arg_val(3);        // full key/value sequence length in tiles
+    constexpr uint32_t k_tile_offset = get_compile_time_arg_val(4);  // starting K/V tile-row
 
 #ifdef CAUSAL_MASK
     // Generate causal mask tile ONCE - will be reused for every diagonal
@@ -55,23 +55,15 @@ void kernel_main() {
     const auto grad_key_addr_generator = TensorAccessor(grad_key_args, grad_key_addr, tile_bytes_k);
     const auto grad_value_addr_generator = TensorAccessor(grad_value_args, grad_value_addr, tile_bytes_v);
 
-    const uint32_t num_of_groups = q_heads / heads_per_group;
-
-    // Writes grad_V and grad_K for one global row of the (B, num_of_groups, Kt) grid of K/V tile rows; each output has
-    // the same shape as its input, (B, kNH, Sk, kEmbd) and (B, vNH, Sk, vEmbd).
-    auto write_row = [&](const uint32_t global_row_idx) {
-        const uint32_t batch_idx = global_row_idx / (num_of_groups * Kt);
-        const uint32_t s_tile_idx = global_row_idx % Kt;                   // position in sequence (tile idx)
-        const uint32_t group_idx = (global_row_idx / Kt) % num_of_groups;  // which group of K and V we are processing
+    auto write_row = [&](const uint32_t active_row_idx) {
+        const uint32_t dram_k_row = full_sequence_tile_row(active_row_idx, Kt, Kt_full, k_tile_offset);
 
         if constexpr (compute_grad_value) {
-            const uint32_t grad_v_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * vWt;
-            write_tiles_by_row(cb_grad_value, grad_value_addr_generator, grad_v_row_base_tiles, vWt, tile_bytes_v, vWt);
+            write_tiles_by_row(cb_grad_value, grad_value_addr_generator, dram_k_row * vWt, vWt, tile_bytes_v, vWt);
         }
 
         if constexpr (compute_grad_key) {
-            const uint32_t grad_k_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * kWt;
-            write_tiles_by_row(cb_grad_key, grad_key_addr_generator, grad_k_row_base_tiles, kWt, tile_bytes_k, kWt);
+            write_tiles_by_row(cb_grad_key, grad_key_addr_generator, dram_k_row * kWt, kWt, tile_bytes_k, kWt);
         }
     };
 
