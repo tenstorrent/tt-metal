@@ -71,7 +71,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+        constexpr ckernel::TensorShape tensor_shape_A = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#else
         const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
@@ -122,6 +126,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+constexpr ckernel::TensorShape math_tile_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#ifdef SPEED_OF_LIGHT
+static_assert(
+    math_tile_shape == ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+    "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -135,7 +148,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_blocks          = static_cast<std::uint32_t>(NUM_BLOCKS);
     const std::uint32_t tiles_in_block      = static_cast<std::uint32_t>(NUM_TILES_IN_BLOCK);
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+#ifndef SPEED_OF_LIGHT
+    LLK_ASSERT(math_tile_shape == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+    const ckernel::TensorShape tensor_shape = math_tile_shape;
+#else
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -185,7 +205,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
+                        datacopy_tiles(params, DST_INDEX + i /*dst_index*/, tiles_in_block /*ntiles*/);
                     }
                 }
             }
@@ -199,7 +219,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_wait_for_dest_available_();
                     for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
+                        datacopy_tiles(params, DST_INDEX + i /*dst_index*/, tiles_in_block /*ntiles*/);
                     }
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
@@ -216,6 +236,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
+
+// Per-tile route mirrors production pack_tile (one _llk_pack_ per tile). With COPY_BLOCK it mirrors pack_block:
+// a single _llk_pack_ for the whole contiguous block, using the num_tiles launch override.
+inline void pack_block_tiles(
+    const std::uint32_t start_dest_tile_idx, const std::uint32_t start_l1_tile_idx, const ckernel::TensorShape& tensor_shape, const std::uint32_t ntiles)
+{
+    if constexpr (COPY_BLOCK)
+    {
+        _llk_pack_(start_dest_tile_idx, start_l1_tile_idx, tensor_shape, ntiles);
+    }
+    else
+    {
+        for (std::uint32_t i = 0; i < ntiles; ++i)
+        {
+            _llk_pack_(start_dest_tile_idx + i /*start_math_dest_tile_idx*/, start_l1_tile_idx + i /*start_l1_tile_idx*/, tensor_shape);
+        }
+    }
+}
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -245,17 +283,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
 
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+        constexpr ckernel::TensorShape tensor_shape_A = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#else
         const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
 
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_A, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, tensor_shape_A, tiles_in_block);
+        _llk_pack_init_(bfd_pack, tensor_shape_A, 1 /*num_tiles*/);
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+        constexpr ckernel::TensorShape tensor_shape_A = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#else
         const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
@@ -267,7 +313,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_pack_(DST_INDEX, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A);
+                    pack_block_tiles(DST_INDEX, block * tiles_in_block, tensor_shape_A, tiles_in_block);
                 }
             }
         }
@@ -278,7 +324,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
                     _llk_packer_wait_for_math_done_();
-                    _llk_pack_(DST_INDEX, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A);
+                    pack_block_tiles(DST_INDEX, block * tiles_in_block, tensor_shape_A, tiles_in_block);
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
