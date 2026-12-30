@@ -5233,8 +5233,8 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         return bits
 
     def _right_shift(self, t1, t2):
-        # The kernel defines shift amounts outside [0, 31] as producing 0 (see
-        # ckernel_sfpu_shift.h). torch.bitwise_right_shift is an *arithmetic* shift,
+        # BinaryShift (sfpu/macro/binary_shift.h) gives 0 for a shift amount outside
+        # [0, 31] on Int32 and UInt16. torch.bitwise_right_shift is an *arithmetic* shift,
         # so for a negative value an out-of-range shift would sign-extend to -1 rather
         # than 0; guard here so the golden matches the hardware contract.
         # UInt32 shifts logically and shifts an out-of-range amount by 31 instead, as
