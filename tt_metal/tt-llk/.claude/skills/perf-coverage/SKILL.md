@@ -88,7 +88,8 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
 - Verdicts are per axis value set, not per combination. Yes+No on both sides
   is `identical` even if one side uses Yes for one op only.
 - Flattening does not rename axes. A dataclass on axis `formats` becomes
-  `formats.input`; the same fields packed as `formats_dest_acc` become
+  `formats.input`; the same fields packed into a bundled axis such as
+  `formats_dest_acc` become
   `formats_dest_acc.formats.input` and never meet. Tuples flatten to type
   names (`str`, `MathOperation`), which collide across ops. Unbundle the test
   axes; do not special-case a dataclass in the comparer.

@@ -142,3 +142,46 @@ def test_prepare_conv_transpose2d_weights(device):
 
     output = ttnn.conv_transpose2d(input_tensor=input_tensor, weight_tensor=weight_tensor, **conv_args)
     logger.debug(f"Output shape: {output.shape}")
+
+
+@pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
+def test_prepare_conv_transpose2d_bias(device):
+    # Prepare the weights and the bias once for this input and these arguments, then pass them to each
+    # ttnn.conv_transpose2d call with them. conv_config.weights_dtype sets the data type of both.
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 8, 8, 32), dtype=ttnn.bfloat16, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    conv_args = dict(
+        in_channels=32,
+        out_channels=32,
+        batch_size=1,
+        input_height=8,
+        input_width=8,
+        kernel_size=(4, 4),
+        stride=(2, 2),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16),
+    )
+    input_args = dict(
+        input_memory_config=input_tensor.memory_config(),
+        input_layout=input_tensor.layout,
+        input_dtype=input_tensor.dtype,
+    )
+    weight_tensor = ttnn.prepare_conv_transpose2d_weights(
+        weight_tensor=ttnn.from_torch(torch.randn(32, 32, 4, 4), dtype=ttnn.bfloat16),
+        weights_format="IOHW",
+        has_bias=True,
+        **input_args,
+        **conv_args,
+    )
+    bias_tensor = ttnn.prepare_conv_transpose2d_bias(
+        bias_tensor=ttnn.from_torch(torch.randn(1, 1, 1, 32), dtype=ttnn.bfloat16), **input_args, **conv_args
+    )
+
+    output = ttnn.conv_transpose2d(
+        input_tensor=input_tensor, weight_tensor=weight_tensor, bias_tensor=bias_tensor, **conv_args
+    )
+    logger.debug(f"Output shape: {output.shape}")

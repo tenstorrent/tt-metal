@@ -22,7 +22,7 @@ _LAYER_ACK = re.compile(r"(\d+)-(\d+)@([\d.]+)")
 # span several ranks (a [RING,RING] seam stage runs on two hosts, one rank each), all logging the same layers.
 _RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] (?:stage=(\d+)/(\d+) )?.*?layers=\[(\d+), (\d+)\)")
 # A looped model's rank also logs its loop passes and the ids its layers ack under, as runs in run order
-# (pass_schedule.PassSchedule.ack_ranges): "loop_passes=(2,) layers=[26, 54) acks=[104, 132)".
+# (global pass positions): "loop_passes=(2,) layers=[26, 54) acks=[54, 82)".
 _RANK_LOOP = re.compile(r"loop_passes=\(([\d, ]*)\) layers=\[\d+, \d+\)(?: acks=(\[\d+, \d+\)(?:\+\[\d+, \d+\))*))?")
 _ACK_RUN = re.compile(r"\[(\d+), (\d+)\)")
 # A stage whose acks are closer than this apart (median gap) acked as a batch, not layer by layer: the producer
@@ -356,8 +356,7 @@ def _stage_metrics(records, stages, notes, chunk_size, probe_chunks=None):
 
 class Stage(NamedTuple):
     """One pipeline stage: the ack-id runs [(lo, hi), ...] its layers ack under, in run order, and how the per-stage
-    table names it. A plain stage acks under its layers, one run; a looped stage's later pass acks past the model's
-    layers (pass_schedule.loop_ack_id), and one rank over several passes has several runs."""
+    table names it. Current looped stages report pass positions. Keep reading older logs with disjoint runs."""
 
     runs: tuple
     label: str

@@ -102,15 +102,9 @@ For the mesh above, 32 tokens per source chip and a capacity factor of 2 give
 
 ## Tests
 
-Run these commands from the repository root in the TT-Metal test environment.
-The first command exercises the [PyTorch dispatch](../../reference/tt/moe/dispatch.py)
-and [combine](../../reference/tt/moe/combine.py) references. The second requires
-a supported device mesh.
+Run the [PyTorch dispatch](../../reference/tt/moe/dispatch.py) and
+[combine](../../reference/tt/moe/combine.py) reference tests from the repository root.
 
 ```bash
 pytest models/demos/deepseek_v3_d_p/tests/torch/test_torch_dispatch_combine.py
-
-pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_prefill_dispatch.py \
-       models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_prefill_combine.py \
-       models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_ttnn_dispatch_combine.py
 ```

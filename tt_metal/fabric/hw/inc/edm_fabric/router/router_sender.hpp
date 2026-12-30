@@ -276,15 +276,35 @@ struct SenderChannelState {
     [[no_unique_address]] Present<SenderChannel<CH>::worker, uint32_t, 0> connection_state =
         present<SenderChannel<CH>::worker, 0>(tt::tt_fabric::connection_interface::unused_connection_value);
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
-    // packets split off to the aux router (is_inter_domain_split): credited when they leave, apart from completions
+    // packets split off to the aux router (is_inter_domain_split): credited once no older packet is in flight over the
+    // link (split_of), apart from completions
     [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
 };
 
-// Slots credited for split packets so far (0 where nothing splits).
+// A splitting router's worker channel CH: for each packet over the link, the channel's `split` as it left (the split
+// packets older than it), at its link-sent count & (size - 1). Noted as the packet takes the link (split_packet), read
+// while it is the oldest in flight (split_of); the channel has at most its slot count in flight.
+template <size_t CH>
+constexpr uint32_t splits_before_slots = [] {
+    uint32_t n = 1;
+    while (n < SenderChannel<CH>::num_slots) {
+        n <<= 1;
+    }
+    return n;
+}();
+template <size_t CH>
+inline uint32_t splits_before[splits_before_slots<CH>] = {};
+
+// Slots credited for split packets so far: those older than the channel's oldest packet in flight over the link, which
+// keeps its slot until the peer completes it (0 where nothing splits). With the completions, so a worker's credit count
+// covers only its ring's oldest slots; an inter-domain router has no first-level acks.
 template <size_t CH>
 FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
     if constexpr (is_inter_domain_split) {
-        return state.split;
+        const SenderChannelProgress& progress = state.progress;
+        return progress.sent == progress.completed
+                   ? static_cast<uint32_t>(state.split)
+                   : splits_before<CH>[progress.completed & (splits_before_slots<CH> - 1)];
     } else {
         return 0;
     }
@@ -722,18 +742,25 @@ template <size_t CH>
 FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
     if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
         return false;
+    } else {
+        const uint32_t slot = state.progress.next_slot_addr;
+        const Split split = split_relay(slot);
+        if (split == Split::NO) {
+            // for the link: its note, at its link-sent count, rewritten each visit until it is sent
+            splits_before<CH>[state.progress.sent & (splits_before_slots<CH> - 1)] = state.split;
+        } else if (split == Split::RELAYED) {
+            state.progress.next_slot_addr = slot == SenderChannel<CH>::last_slot_addr
+                                                ? SenderChannel<CH>::first_slot_addr
+                                                : slot + channel_buffer_size;
+            increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+            state.split = state.split + 1;
+            credit_slots<CH>(
+                state,
+                1,
+                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+        }
+        return split != Split::NO;
     }
-    const uint32_t slot = state.progress.next_slot_addr;
-    const Split split = split_relay(slot);
-    if (split == Split::RELAYED) {
-        state.progress.next_slot_addr =
-            slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
-        increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
-        state.split = state.split + 1;
-        credit_slots<CH>(
-            state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
-    }
-    return split != Split::NO;
 }
 
 // The loop-local VC's worker channel, on the loop's copy of its state (visited every pass): send if it has a packet and
@@ -1318,12 +1345,12 @@ __attribute__((noinline)) void init_channel_streams() {
     });
 }
 
-template <size_t CH>
 FORCE_INLINE void reset_connection(
+    size_t ch,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
-    *reinterpret_cast<volatile uint32_t*>(connection_semaphores[CH]) = 0;
-    auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[CH]);
+    *reinterpret_cast<volatile uint32_t*>(connection_semaphores[ch]) = 0;
+    auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[ch]);
     for (size_t w = 0; w < sizeof(tt::tt_fabric::SenderChannelProducerCursor) / sizeof(uint32_t); ++w) {
         cursor[w] = 0;
     }
@@ -1334,12 +1361,13 @@ FORCE_INLINE void reset_connection(
 FORCE_INLINE void reset_connections(
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
-    for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
-        constexpr size_t CH = decltype(i)::value;
-        if constexpr (is_sender_channel_serviced[CH]) {
-            reset_connection<CH>(connection_semaphores, producer_cursors);
+    // One startup loop instead of a copy of the volatile stores for every channel.
+#pragma GCC unroll 1
+    for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ++ch) {
+        if ((SenderChannels::serviced >> ch) & 1u) {
+            reset_connection(ch, connection_semaphores, producer_cursors);
         }
-    });
+    }
 }
 
 // At init, before the Ethernet handshake: the channels' slot buffers, then their interfaces.

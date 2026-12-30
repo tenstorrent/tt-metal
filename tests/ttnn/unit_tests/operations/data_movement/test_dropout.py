@@ -8,6 +8,9 @@ import pytest
 import ttnn
 import numpy as np
 
+from tests.ttnn.unit_tests.operations.eltwise.keyed_rand_reference import reference_draw31
+from tt_py_test_utils_common.utility_functions import is_quasar
+
 
 def test_dopout(device):
     t = torch.ones(
@@ -200,8 +203,91 @@ def test_dropout_mask_differs_across_cores(device, use_per_device_seed):
     device.disable_and_clear_program_cache()
 
 
+def dropout_reference_mask(seed, probability, tiles_h, tiles_w):
+    """The mask of a [tiles_h * 32, tiles_w * 32] tensor: tiles are indexed in row-major tile order."""
+    draw31 = reference_draw31(seed, range(tiles_h * tiles_w))
+    # As the factory converts it: the float32 probability times INT_MAX, and 2^31 for p = 1 (INT_MAX is itself a draw).
+    probability = np.float32(probability)
+    threshold = 2**31 if probability >= 1.0 else int(np.float64(2**31 - 1) * np.float64(probability))
+    dropped = draw31 < threshold
+    return torch.from_numpy(dropped.reshape(tiles_h, tiles_w, 32, 32).transpose(0, 2, 1, 3).reshape(tiles_h * 32, -1))
+
+
+# On Quasar dropout_keyed_tile reseeds the stream kernel per tile instead of computing the counter hash.
+@pytest.mark.skipif(is_quasar(), reason="Quasar falls back to reseeded stream kernels")
+@pytest.mark.parametrize("seed", [0, 1234, 0xFFFFFFFF])
+# 0.2498779129236368 rounds to a float32 whose threshold differs from the float64 one, which drops seed 0's first draw.
+@pytest.mark.parametrize("probability", [0.1, 0.5, 0.2498779129236368])
+def test_dropout_mask_matches_host_reference(device, seed, probability):
+    """The mask of each element is a function of the seed and its position alone, reproducible on the host."""
+    tiles_h, tiles_w = 3, 5
+    t = torch.ones((1, 1, tiles_h * 32, tiles_w * 32))
+    tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    scale = 1.0 / (1.0 - probability)
+    out = ttnn.to_torch(
+        ttnn.experimental.dropout(tensor, probability=probability, scale=scale, seed=seed, use_per_device_seed=False)
+    ).float()[0, 0]
+    expected_mask = dropout_reference_mask(seed, probability, tiles_h, tiles_w)
+    assert torch.equal(out == 0, expected_mask)
+    kept = out[~expected_mask]
+    assert torch.allclose(kept, torch.full_like(kept, scale), rtol=1e-2, atol=0)
+
+
+def test_dropout_mask_does_not_depend_on_work_split(device):
+    """A tile's mask depends on its index, not on how many tiles each core gets: the leading tiles of a large
+    tensor, split over every core several tiles at a time, draw the masks of a small tensor's one tile per core."""
+    grid = device.compute_with_storage_grid_size()
+    small_tiles = 8
+    large_tiles = grid.x * grid.y * 3 + 5
+
+    def masks(num_tiles):
+        t = torch.ones((1, 1, num_tiles * 32, 32))
+        tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        out = ttnn.experimental.dropout(tensor, probability=0.3, scale=2.0, seed=77, use_per_device_seed=False)
+        return ttnn.to_torch(out).float()[0, 0] == 0
+
+    assert torch.equal(masks(large_tiles)[: small_tiles * 32], masks(small_tiles))
+
+
+def test_dropout_rebuilds_the_mask_for_another_tensor(device):
+    """tt-train's dropout backward re-runs dropout on the gradient with the forward seed. The gradient has other
+    values and may live in another memory config; the mask must be the same."""
+    shape = (2, 3, 64, 96)
+    forward = ttnn.from_torch(torch.ones(shape), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    gradient = ttnn.from_torch(
+        torch.rand(shape) + 0.5,
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    kwargs = dict(probability=0.25, scale=1.0 / 0.75, seed=2024, use_per_device_seed=False)
+    forward_mask = ttnn.to_torch(ttnn.experimental.dropout(forward, **kwargs)) == 0
+    backward_mask = ttnn.to_torch(ttnn.experimental.dropout(gradient, **kwargs)) == 0
+    assert torch.equal(forward_mask, backward_mask)
+
+
+@pytest.mark.skipif(is_quasar(), reason="Quasar falls back to the per-lane stream kernel")
+def test_dropout_drops_vertical_neighbours_independently(device):
+    """With p = 0.1, an element below a dropped element is dropped with probability p, as for independent draws.
+    The per-lane SFPU PRNG this replaced gave 0.49."""
+    num_tiles = 64
+    t = torch.ones((1, 1, num_tiles * 32, 32))
+    tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    out = ttnn.experimental.dropout(tensor, probability=0.1, scale=1.0, seed=5, use_per_device_seed=False)
+    dropped = (ttnn.to_torch(out).float()[0, 0] == 0).reshape(num_tiles, 32, 32)
+    above, below = dropped[:, :-1, :], dropped[:, 1:, :]
+    assert abs(below[above].float().mean().item() - 0.1) < 0.02
+    two_down, two_left = dropped[:, 2:, 1:], dropped[:, :-2, :-1]
+    assert abs(two_down[two_left].float().mean().item() - 0.1) < 0.02
+
+
 # 1 tile: one core. grid + 3 tiles: every core, in two compute groups with separate compute kernels.
-@pytest.mark.parametrize("mesh_device", [pytest.param((2, 4), id="2x4"), pytest.param((8, 4), id="8x4")], indirect=True)
+@pytest.mark.parametrize(
+    "mesh_device",
+    [pytest.param((1, 2), id="1x2"), pytest.param((2, 4), id="2x4"), pytest.param((8, 4), id="8x4")],
+    indirect=True,
+)
 @pytest.mark.parametrize("tiles", ["one", "two_groups"])
 def test_dropout_per_device_seed_on_mesh(mesh_device, tiles):
     """use_per_device_seed on a mesh: each device draws the mask of use_per_device_seed=False with seed + its device
@@ -230,3 +316,49 @@ def test_dropout_per_device_seed_on_mesh(mesh_device, tiles):
         for seed, outputs in per_device.items():
             reference = shards(seed + device_id, False)[d]
             assert torch.equal(outputs[d], reference), f"device {d} (id {device_id}), seed {seed}"
+
+
+def test_dropout_probability_one_drops_everything(device):
+    """INT_MAX is itself a possible draw, so probability 1 must not map to it: this seed draws INT_MAX for one element."""
+    t = torch.ones((1, 1, 2016, 32))
+    tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    out = ttnn.to_torch(
+        ttnn.experimental.dropout(tensor, probability=1.0, scale=1.0, seed=17846, use_per_device_seed=False)
+    )
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize(
+    "strategy, input_grid, output_grid",
+    [
+        ("HEIGHT", (1, 4), (1, 4)),
+        ("HEIGHT", (1, 4), (2, 1)),
+        ("WIDTH", (4, 1), (4, 1)),
+        ("WIDTH", (2, 1), (4, 1)),
+        ("BLOCK", (2, 2), (2, 2)),
+        ("BLOCK", (4, 2), (2, 4)),
+    ],
+)
+def test_dropout_mask_is_the_same_for_any_sharding(device, strategy, input_grid, output_grid):
+    """The kernels key and address tiles by page id, the tile's index in the whole tensor, so neither the input's nor
+    the output's shard spec changes which elements drop."""
+    shape = [1, 1, 128, 128]
+
+    def sharded(grid):
+        return ttnn.create_sharded_memory_config(
+            shape, ttnn.CoreGrid(x=grid[0], y=grid[1]), getattr(ttnn.ShardStrategy, strategy)
+        )
+
+    def run(in_config, out_config):
+        tensor = ttnn.from_torch(
+            torch.ones(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_config
+        )
+        out = ttnn.experimental.dropout(
+            tensor, probability=0.5, scale=2.0, seed=1234, use_per_device_seed=False, memory_config=out_config
+        )
+        assert out.memory_config() == out_config
+        return ttnn.to_torch(out)
+
+    interleaved = run(ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)
+    assert 0 < (interleaved == 0).sum() < interleaved.numel()
+    assert torch.equal(interleaved, run(sharded(input_grid), sharded(output_grid)))

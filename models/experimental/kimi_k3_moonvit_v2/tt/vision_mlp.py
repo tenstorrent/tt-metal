@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .linear import Linear
-from .model_config import MLP_FC0_BLOCKS, MLP_FC1_BLOCKS, MoonViTConfig
+from .model_config import MoonViTConfig
 from .module import Module
 
 
@@ -26,7 +27,6 @@ class TT_Vision_MLP(Module):
             config.hidden_size,
             config.intermediate_size,
             activation_fn="gelu_tanh",
-            blocks=MLP_FC0_BLOCKS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
@@ -36,17 +36,16 @@ class TT_Vision_MLP(Module):
             config.intermediate_size,
             config.hidden_size,
             output_dtype=ttnn.float32,
-            blocks=MLP_FC1_BLOCKS,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             **kwargs,
         )
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, rows, hidden_size] bf16 -> the same shape, fp32 in L1; rows are this device's shard,
         padding included. `x` is freed once fc0 has read it: the caller hands it over. It may be in L1,
         where it would otherwise share the cores with fc1's L1 output."""
-        h = self.fc0(x)
+        h = self.fc0(x, op_configs.mlp_fc0)
         ttnn.deallocate(x)
-        out = self.fc1(h)
+        out = self.fc1(h, op_configs.mlp_fc1)
         ttnn.deallocate(h)
         return out

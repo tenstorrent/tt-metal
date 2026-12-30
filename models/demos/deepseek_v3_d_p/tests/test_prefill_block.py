@@ -195,6 +195,7 @@ def run_model(
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 gate_fallback_mode=gate_fallback_mode,
+                moe_impl="ttmoe",  # (what this file builds)
             )
             ttnn_cache_complete = True
             if pcc_validation:
@@ -338,6 +339,7 @@ def run_model(
             topology=topology,
             sp_axis=sp_axis,
             tp_axis=tp_axis,
+            moe_impl="ttmoe",  # (what this test builds)
         )
         profiler.end("ttnn_cache_build")
 
@@ -735,7 +737,7 @@ def test_glm_prefill_block(
     # in-context in test_glm_prefill_transformer — a real-weight-gate x random-input artifact, not an
     # op/weight bug. On random weights the gate is non-degenerate and the block matches (~0.99). Forcing
     # random here keeps the MoE path exercised regardless of what the cache holds; real-weight MoE-gate
-    # coverage lives in test_glm_prefill_transformer and test_ttnn_moe. The dense case still loads real
+    # coverage lives in test_glm_prefill_transformer. The dense case still loads real
     # weights when the cache is complete.
     use_pretrained = False
     if effective_cache is not None:
@@ -800,9 +802,8 @@ def test_glm_prefill_block(
         # single-block test: layer_num=1 so the sparse single-shot cache write (update_padded_kv_cache,
         # num_layers=layer_num) gets a valid count, not the None default.
         layer_num=1,
-        # the config enables fusion only for chunked prefill, so this single-shot block opts in explicitly
-        use_fused_rmsnorm=True,
     )
+    assert block.attn_norm.use_fused and block.ffn_norm.use_fused
     kvpe_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.BF16_RM,
         hf_config=config,
