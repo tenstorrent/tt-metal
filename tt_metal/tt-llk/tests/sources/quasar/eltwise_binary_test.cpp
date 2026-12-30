@@ -108,9 +108,25 @@ const bool is_int_fpu_en = false;
 
 using namespace ckernel;
 
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+constexpr ckernel::TensorShape math_tile_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#ifdef SPEED_OF_LIGHT
+static_assert(
+    math_tile_shape == ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+    "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+#ifndef SPEED_OF_LIGHT
+    LLK_ASSERT(math_tile_shape == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+    const ckernel::TensorShape tensor_shape = math_tile_shape;
+#else
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
@@ -211,7 +227,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+    constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#else
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif

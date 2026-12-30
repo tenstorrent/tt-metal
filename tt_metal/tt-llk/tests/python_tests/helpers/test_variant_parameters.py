@@ -345,6 +345,14 @@ class RUN_TWICE(TemplateParameter):
 
 
 @dataclass
+class MATH_TILE_SHAPE_COMPILE_TIME(TemplateParameter):
+    """``#define MATH_TILE_SHAPE_COMPILE_TIME``: gives the math thread its tile shape as compile-time values (``IN_TILE_DIMS``), as production JIT builds do."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATH_TILE_SHAPE_COMPILE_TIME"
+
+
+@dataclass
 class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
     """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
 

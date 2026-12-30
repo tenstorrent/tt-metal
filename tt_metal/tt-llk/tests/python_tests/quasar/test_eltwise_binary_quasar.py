@@ -46,9 +46,11 @@ from helpers.test_variant_parameters import (
     BROADCAST_TYPE,
     DEST_SYNC,
     ENABLE_DIRECT_INDEXING,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -305,6 +307,7 @@ def test_eltwise_binary(
     run_twice=False,
     decoy_format=None,
     lofi_between_runs=False,
+    compile_time_shape=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
@@ -389,6 +392,21 @@ def test_eltwise_binary(
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ]
         + ([compile_only(RUN_TWICE())] if run_twice else [])
+        + (
+            [
+                compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+                compile_only(
+                    IN_TILE_DIMS(
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                    )
+                ),
+            ]
+            if is_perf or compile_time_shape
+            else []
+        )
         + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else [])
         + ([compile_only(REINIT_LOFI_BETWEEN_RUNS())] if lofi_between_runs else []),
         "runtimes": [
@@ -578,6 +596,42 @@ def test_eltwise_binary_nx16_quasar(
         False,  # enable_direct_indexing
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_sync=[DestSync.Half],
+    tile_dimensions=[dims for dims in SUPPORTED_TILE_SIZES if dims != (16, 32)]
+    + TINY_NX16_TILE_SIZES,
+    input_dimensions=runtime(
+        lambda dest_sync, tile_dimensions: generate_reduced_input_dimensions(
+            DestAccumulation.No, dest_sync, construct_tile_shape(tile_dimensions)
+        )
+    ),
+)
+def test_eltwise_binary_compile_time_shape_quasar(
+    formats, dest_sync, tile_dimensions, input_dimensions
+):
+    """One golden-checked Elwadd row per tile shape with the compile-time math and pack tile shape.
+
+    Perf ids build with MATH_TILE_SHAPE_COMPILE_TIME but skip the golden compare, so this
+    is what checks the compile-time branch of the kernel.
+    """
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwadd,
+        MathFidelity.LoFi,
+        dest_sync,
+        DestAccumulation.No,
+        input_dimensions,
+        False,  # acc_to_dest
+        tile_dimensions,
+        False,  # enable_direct_indexing
+        [PerfRunType.L1_TO_L1],
+        1,
+        compile_time_shape=True,
     )
 
 
