@@ -140,7 +140,7 @@ static FORCE_INLINE uintptr_t get_common_arg_addr(int arg_idx) {
  *
  * | Argument              | Description                                    | Type                  | Valid Range | Required |
  * |-----------------------|------------------------------------------------|-----------------------|-------------|----------|
- * | arg_idx               | Unique Runtime argument index                  | uint32_t              | 0 to 341    | True     |
+ * | arg_idx               | Unique Runtime argument index                  | int                   | 0 to (number of unique runtime arguments for this core) - 1 | True     |
  * | T (template argument) | Data type of the returned argument             | Any 4-byte sized type | N/A         | True     |
  */
 // clang-format on
