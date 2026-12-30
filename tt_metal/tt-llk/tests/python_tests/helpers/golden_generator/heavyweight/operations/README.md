@@ -239,6 +239,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `relu_threshold` | `0.0` | Narrowed to the packer register's 16 bits before comparison. |
 | `edge_mask` | `None` | `PackEdgeMask`. |
 | `stoch_rnd` | `No` | Accepted, but only `No` is reproducible — anything else returns round-to-nearest and warns. `Fpu` included: it randomises the Dest write, not the pack. |
+| `l1_acc` | `L1Accumulation.No` | `Yes` adds each packed datum onto what L1 holds, which the run takes as `l1_acc_onto`. The pack step then reads its `Out` slot. |
 
 ## `Golden`
 
@@ -311,6 +312,7 @@ The op shapes the run only through `LAYOUT`, `output_tile_count` and its chain.
 | `dest_out` | List to collect each output tile's Dest before the pack, to show beside a packed-output mismatch. |
 | `layout` | An instance of the op's `LAYOUT`, for example `MatmulLayout(rt_dim=2, kt_dim=4)`. Defaults to `LAYOUT()`. Another op's layout class is a `TypeError`. |
 | `pack` | A `PackEffects`. Defaults to none. |
+| `l1_acc_onto` | What the output buffer holds before the run, staged into the `Out` slots for `PackEffects(l1_acc=Yes)`. Given without it, or missing with it, is a `ValueError`. A kernel that packs several blocks onto the same tiles is one run per block, each onto the last one's result. |
 
 > Do **not** pre-quantize stimuli to the output lattice. The stimuli and the
 > golden go through the same packer, so they land on the same lattice by
