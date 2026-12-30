@@ -52,26 +52,25 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ROLES}
-# Local medians of three timing batches on a 14 kW Blackhole Galaxy (8x4).
+# 14 kW Blackhole Galaxy (8x4) targets, tightened with Blaze nightly #3533.
 # Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
-# L58 shared_presend untraced at 512k uses five batches including one slow batch at 1.867 ms.
 # Synthetic rows use warm and long instead.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (1.722, 1.208, 1.725, 1.179),
-        CASE["shared_presend"]: (1.548, 1.102, 1.556, 1.094),
-        CASE["shared_last"]: (1.404, 1.026, 1.430, 1.050),
-        CASE["boundary"]: (1.584, 1.110, 1.559, 1.075),
-        CASE["full"]: (1.621, 1.142, 1.580, 1.119),
+        CASE["first_full"]: (1.722, 1.194, 1.716, 1.168),
+        CASE["shared_presend"]: (1.548, 1.079, 1.556, 1.069),
+        CASE["shared_last"]: (1.395, 0.995, 1.421, 1.044),
+        CASE["boundary"]: (1.572, 1.084, 1.546, 1.075),
+        CASE["full"]: (1.604, 1.104, 1.580, 1.099),
     },
 }
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (1.711, 1.170, 1.918, 1.343), "L42-max": (1.813, 1.228, 2.532, 1.990)},
-    CASE["shared_presend"]: {"L58-median": (1.545, 1.071, 1.757, 1.262), "L42-max": (1.651, 1.162, 2.374, 1.901)},
-    CASE["shared_last"]: {"L58-median": (1.412, 1.022, 1.438, 1.061), "L42-max": (1.410, 1.028, None, 1.139)},
-    CASE["boundary"]: {"L58-median": (1.574, 1.097, 1.790, 1.310), "L42-max": (1.704, 1.188, 2.317, 1.817)},
-    CASE["full"]: {"L58-median": (1.577, 1.104, 1.776, 1.275), "L42-max": (1.700, 1.181, 2.419, 1.926)},
+    CASE["first_full"]: {"L58-median": (1.711, 1.158, 1.880, 1.284), "L42-max": (1.777, 1.188, 2.520, 1.958)},
+    CASE["shared_presend"]: {"L58-median": (1.525, 1.050, 1.720, 1.194), "L42-max": (1.609, 1.085, 2.344, 1.832)},
+    CASE["shared_last"]: {"L58-median": (1.408, 1.014, 1.417, 1.042), "L42-max": (1.410, 0.997, None, 1.084)},
+    CASE["boundary"]: {"L58-median": (1.555, 1.061, 1.747, 1.232), "L42-max": (1.671, 1.125, 2.303, 1.784)},
+    CASE["full"]: {"L58-median": (1.577, 1.080, 1.727, 1.199), "L42-max": (1.645, 1.102, 2.359, 1.856)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
