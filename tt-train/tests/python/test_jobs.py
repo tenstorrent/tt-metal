@@ -1059,6 +1059,23 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
 
     assert asyncio.run(_run_in_service()) == "intact"
 
+    # Chained failure when a service tries a fallback config inside an except block must also leave caller frames intact.
+    async def _run_fallback_in_service() -> str:
+        caller_local = "fallback_intact"
+        try:
+            try:
+                await asyncio.to_thread(async_job.setup, fake_cfg)
+                await asyncio.to_thread(async_job.train)
+            except RuntimeError:
+                await asyncio.to_thread(async_job.setup, fake_cfg)
+                await asyncio.to_thread(async_job.train)
+        except RuntimeError:
+            await asyncio.to_thread(async_job.cleanup)
+            return caller_local
+        raise AssertionError("expected RuntimeError")
+
+    assert asyncio.run(_run_fallback_in_service()) == "fallback_intact"
+
     # KeyboardInterrupt in an error hook still propagates out of _fire() AND its frames are cleared before mesh.close().
     import weakref
 

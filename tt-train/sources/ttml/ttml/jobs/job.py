@@ -20,7 +20,9 @@ GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategies.J
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
+import os
 import sys
 import traceback
 from typing import Any, Mapping, Optional, Sequence
@@ -37,9 +39,22 @@ from .strategies import get_strategy
 logger = logging.getLogger(__name__)
 
 
+_TTML_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
+_ASYNC_CODE_FLAGS = inspect.CO_COROUTINE | inspect.CO_ITERABLE_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+
+def _starts_in_job_frames(tb: Any) -> bool:
+    """True when *tb*'s outermost frame belongs to ``ttml`` and is not a caller coroutine frame."""
+    code = tb.tb_frame.f_code
+    if code.co_flags & _ASYNC_CODE_FLAGS:
+        return False
+    return os.path.abspath(code.co_filename).startswith(_TTML_ROOT)
+
+
 def _clear_exception_frames(inner_tb: Any, exc: Optional[BaseException]) -> None:
     """Release local references pinned by frames inside the job (leaving caller frames untouched, so e.g. an
-    ``asyncio.to_thread(job.cleanup)`` caller's coroutine frame stays intact)."""
+    ``asyncio.to_thread(job.cleanup)`` caller's coroutine frame stays intact — including for chained exceptions raised
+    while handling an earlier failure)."""
     if inner_tb is not None:
         traceback.clear_frames(inner_tb)
     if exc is None:
@@ -56,7 +71,7 @@ def _clear_exception_frames(inner_tb: Any, exc: Optional[BaseException]) -> None
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if cur.__traceback__ is not None:
+        if cur.__traceback__ is not None and _starts_in_job_frames(cur.__traceback__):
             traceback.clear_frames(cur.__traceback__)
         sub = getattr(cur, "exceptions", None)
         children = sub if isinstance(sub, tuple) else ()
