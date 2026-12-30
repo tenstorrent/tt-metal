@@ -4,15 +4,20 @@
 
 #include <gtest/gtest.h>
 #include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -241,10 +246,20 @@ TEST(ThreadPoolTest, PickCpuFallbackAfterNodePicks) {
 
 // Devices are numbered per NUMA node in PCIe order; a device with no known node gets no slot.
 TEST(ThreadPoolTest, DeviceSlotsPerNumaNode) {
-    const auto slots = thread_binding::device_slots({{0, 0}, {1, 1}, {2, 0}, {3, 1}, {4, -1}, {5, 0}});
-    EXPECT_FALSE(slots.contains(4));
-    for (const auto& [device, slot, count] : std::vector<std::tuple<int, size_t, size_t>>{
-             {0, 0, 3}, {2, 1, 3}, {5, 2, 3}, {1, 0, 2}, {3, 1, 2}}) {
+    const auto slots = thread_binding::device_slots(
+        {{"0000:01:00.0", 0},
+         {"0000:02:00.0", 1},
+         {"0000:03:00.0", 0},
+         {"0000:04:00.0", 1},
+         {"0000:05:00.0", -1},
+         {"0000:a1:00.0", 0}});
+    EXPECT_FALSE(slots.contains("0000:05:00.0"));
+    for (const auto& [device, slot, count] : std::vector<std::tuple<std::string, size_t, size_t>>{
+             {"0000:01:00.0", 0, 3},
+             {"0000:03:00.0", 1, 3},
+             {"0000:a1:00.0", 2, 3},
+             {"0000:02:00.0", 0, 2},
+             {"0000:04:00.0", 1, 2}}) {
         EXPECT_EQ(slots.at(device).slot, slot) << "device " << device;
         EXPECT_EQ(slots.at(device).num_slots, count) << "device " << device;
     }
@@ -258,18 +273,72 @@ TEST(ThreadPoolTest, DeviceCpuBlock) {
     EXPECT_EQ(thread_binding::device_cpu_block({0, 1}, 3, 4), (std::vector<uint32_t>{1}));
 }
 
+// A host's PCI devices in sysfs: each is a directory with a numa_node file, and the Tenstorrent driver adds a
+// tenstorrent directory to the devices it manages.
+class FakePciDevices {
+public:
+    FakePciDevices() :
+        dir_(std::filesystem::temp_directory_path() /
+             ("tt_thread_pool_pci_" + std::to_string(getpid()) + "_" + std::to_string(next_id_++))) {
+        std::filesystem::create_directories(dir_);
+    }
+    ~FakePciDevices() {
+        std::error_code error;
+        std::filesystem::remove_all(dir_, error);
+    }
+    FakePciDevices(const FakePciDevices&) = delete;
+    FakePciDevices& operator=(const FakePciDevices&) = delete;
+
+    void add(const std::string& address, int numa_node, bool tenstorrent = true) {
+        std::filesystem::create_directories(dir_ / address);
+        std::ofstream(dir_ / address / "numa_node") << numa_node << "\n";
+        if (tenstorrent) {
+            std::filesystem::create_directories(dir_ / address / "tenstorrent");
+        }
+    }
+    const std::filesystem::path& dir() const { return dir_; }
+
+private:
+    static inline int next_id_ = 0;
+    std::filesystem::path dir_;
+};
+
+// Only devices the Tenstorrent driver manages count, and a one-node host's unknown nodes become node 0.
+TEST(ThreadPoolTest, HostPcieDevicesFromSysfs) {
+    FakePciDevices pci;
+    pci.add("0000:01:00.0", 0);
+    pci.add("0000:02:00.0", -1);
+    pci.add("0000:03:00.0", 0, /*tenstorrent=*/false);
+    EXPECT_EQ(
+        thread_binding::host_pcie_device_numa_nodes(pci.dir(), /*one_numa_node=*/false),
+        (std::map<std::string, int>{{"0000:01:00.0", 0}, {"0000:02:00.0", -1}}));
+    EXPECT_EQ(
+        thread_binding::host_pcie_device_numa_nodes(pci.dir(), /*one_numa_node=*/true),
+        (std::map<std::string, int>{{"0000:01:00.0", 0}, {"0000:02:00.0", 0}}));
+}
+
 // Two processes on one host, each with a read and a write pool over only its own two devices, as MPI ranks under
-// TT_VISIBLE_DEVICES: every worker of every pool lands on its own CPU, in its device's block on the device's node.
+// TT_VISIBLE_DEVICES or in containers that map only their own devices: every worker of every pool lands on its own
+// CPU, in its device's block on the device's node. Each process builds its slots from the host's sysfs, which lists
+// every device whichever ones the process may open.
 TEST(ThreadPoolTest, DeviceBlocksKeepProcessesApart) {
     const std::vector<std::vector<uint32_t>> node_cpus = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}};
-    const auto slots = thread_binding::device_slots({{0, 0}, {1, 0}, {2, 1}, {3, 1}});
+    FakePciDevices pci;
+    pci.add("0000:01:00.0", 0);
+    pci.add("0000:41:00.0", 0);
+    pci.add("0000:81:00.0", 1);
+    pci.add("0000:c1:00.0", 1);
     std::vector<uint32_t> all;
-    for (const std::vector<int>& process_devices : {std::vector<int>{0, 2}, std::vector<int>{1, 3}}) {
+    for (const std::vector<std::string>& process_devices :
+         {std::vector<std::string>{"0000:01:00.0", "0000:81:00.0"},
+          std::vector<std::string>{"0000:41:00.0", "0000:c1:00.0"}}) {
+        const auto slots =
+            thread_binding::device_slots(thread_binding::host_pcie_device_numa_nodes(pci.dir(), false));
         // Each process counts only its own workers, as cpu_placement() does.
         std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
         for (int pool_index = 0; pool_index < 2; pool_index++) {
             std::vector<uint32_t> pool;
-            for (const int device : process_devices) {
+            for (const std::string& device : process_devices) {
                 const auto& slot = slots.at(device);
                 const auto block =
                     thread_binding::device_cpu_block(node_cpus[slot.numa_node], slot.slot, slot.num_slots);

@@ -9,7 +9,6 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
-#include <cctype>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -139,42 +138,42 @@ std::unordered_set<int> fully_allowed_numa_nodes(const std::vector<uint32_t>& al
     return nodes;
 }
 
-// The NUMA node of every Tenstorrent PCIe device on the host, by its /dev/tenstorrent number, including the devices
-// TT_VISIBLE_DEVICES hides from this process: those are the ones the other processes on the host open. A host with one
-// node often reports -1 for its devices, which then belong to node 0; elsewhere -1 means the node cannot be read.
-std::map<int, int> host_pcie_device_numa_nodes() {
-    std::map<int, int> nodes;
-    const bool one_node = numa_available() != -1 && numa_max_node() == 0;
+std::map<std::string, int> host_pcie_device_numa_nodes(
+    const std::filesystem::path& pci_devices_dir, bool one_numa_node) {
+    std::map<std::string, int> nodes;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator("/dev/tenstorrent", error)) {
-        const std::string name = entry.path().filename().string();
-        if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); })) {
+    for (const auto& entry : std::filesystem::directory_iterator(pci_devices_dir, error)) {
+        // The Tenstorrent driver adds a tenstorrent directory to each device it manages.
+        if (!std::filesystem::is_directory(entry.path() / "tenstorrent", error)) {
             continue;
         }
-        const int device = std::stoi(name);
         int node = -1;
-        try {
-            const auto info = tt::umd::PCIDevice::read_device_info(fmt::format("/dev/tenstorrent/{}", device));
-            std::ifstream file(fmt::format("/sys/bus/pci/devices/{}/numa_node", info.pci_bdf));
-            if (!(file >> node)) {
-                node = -1;
-            }
-        } catch (const std::exception&) {
+        std::ifstream file(entry.path() / "numa_node");
+        if (!(file >> node)) {
             node = -1;
         }
-        nodes[device] = (node < 0 && one_node) ? 0 : node;
+        nodes[entry.path().filename().string()] = (node < 0 && one_numa_node) ? 0 : node;
     }
     return nodes;
 }
 
-std::unordered_map<int, DeviceSlot> device_slots(const std::map<int, int>& numa_node_per_pcie_device) {
+// The PCIe address of the device at /dev/tenstorrent/<pcie_device>, or nothing if it cannot be read.
+std::optional<std::string> pcie_device_address(int pcie_device) {
+    try {
+        return tt::umd::PCIDevice::read_device_info(fmt::format("/dev/tenstorrent/{}", pcie_device)).pci_bdf;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::unordered_map<std::string, DeviceSlot> device_slots(const std::map<std::string, int>& numa_node_per_pcie_device) {
     std::unordered_map<int, size_t> devices_per_node;
     for (const auto& [device, node] : numa_node_per_pcie_device) {
         if (node >= 0) {
             devices_per_node[node]++;
         }
     }
-    std::unordered_map<int, DeviceSlot> slots;
+    std::unordered_map<std::string, DeviceSlot> slots;
     std::unordered_map<int, size_t> next_slot;
     for (const auto& [device, node] : numa_node_per_pcie_device) {
         if (node >= 0) {
@@ -279,13 +278,23 @@ uint32_t reserve_cpu_for_physical_device(
     if (physical_device_id && *physical_device_id < cluster.number_of_devices() &&
         cluster.get_target_device_type() == tt::TargetDevice::Silicon &&
         !MetalContext::instance(context_id).rtoptions().get_simulator_enabled()) {
-        static const std::unordered_map<int, DeviceSlot> host_slots = device_slots(host_pcie_device_numa_nodes());
+        static const std::unordered_map<std::string, DeviceSlot> host_slots = device_slots(host_pcie_device_numa_nodes(
+            "/sys/bus/pci/devices", numa_available() != -1 && numa_max_node() == 0));
+        // Guarded by placement.mutex.
+        static std::unordered_map<int, std::optional<std::string>> addresses;
         const auto& pcie_devices = cluster.get_chips_with_mmio();
         const auto pcie = pcie_devices.find(cluster.get_associated_mmio_device(*physical_device_id));
         if (pcie != pcie_devices.end()) {
-            if (const auto it = host_slots.find(static_cast<int>(pcie->second)); it != host_slots.end()) {
-                numa_node = it->second.numa_node;
-                slot = it->second;
+            const int pcie_device = static_cast<int>(pcie->second);
+            auto [address, inserted] = addresses.try_emplace(pcie_device);
+            if (inserted) {
+                address->second = pcie_device_address(pcie_device);
+            }
+            if (address->second) {
+                if (const auto it = host_slots.find(*address->second); it != host_slots.end()) {
+                    numa_node = it->second.numa_node;
+                    slot = it->second;
+                }
             }
         }
     }
