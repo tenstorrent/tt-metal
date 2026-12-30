@@ -51,8 +51,15 @@ namespace ckernel {
  * Exception: on Quasar with `dense_tiles`, a `REDUCE_ROW` max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
  * NOTE: On Quasar with `dense_tiles`, pack reads Dest according to `ocb`, so `ocb` must use the dense output tile shape.
  * That is 1x32 for `REDUCE_COL` (16x16 for one face column inputs), 32x16 for `REDUCE_ROW` (16x16 under 32 rows) and 16x16 for `REDUCE_SCALAR`.
+ * On Quasar, smaller tiles with a second face along the reduced dimension (16x32 with `REDUCE_ROW` or
+ * `REDUCE_SCALAR`, 32x16 with `REDUCE_COL` or `REDUCE_SCALAR`) still pack that face as it is in Dst
+ * (https://github.com/tenstorrent/tt-metal/issues/69850).
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
+ *
+ * NOTE: Call order: for partial-face (1x32..8x32) BFP outputs, the pack init for `ocb` (`compute_kernel_hw_startup`,
+ * `pack_init`, or `pack_reconfig_data_format<true>`) must run before `reduce_init`. Re-initializing the packer for
+ * such an output after `reduce_init` leaves stale masks; call `reduce_init` again afterwards.
  *
  * Return value: None
  *

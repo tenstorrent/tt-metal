@@ -108,6 +108,8 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
 
     // Zero all four stride registers (ADDR32 = 12..15) with pure-Tensix WRCFG from GPR ZERO.
     // Eliminates SETDMAREG + STALLWAIT(Config, ScalarIdle) and leaves TMP0/TMP1 untouched.
+    // This also clears the channel-1 (Y) stride that the strided untilize packs (fast untilize and pack untilize)
+    // set in their own init, so reconfiguring the packer between an untilize init and its pack undoes that init.
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
