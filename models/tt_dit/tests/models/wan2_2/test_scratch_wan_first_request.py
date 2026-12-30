@@ -31,7 +31,7 @@ if os.environ.get("SCRATCH_MISS_SIGNAL"):
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=False)
 
 from ....models.transformers.wan2_2 import transformer_wan
-from ....pipelines.wan import pipeline_wan_i2v
+from ....pipelines.wan import pipeline_wan, pipeline_wan_i2v
 from ....pipelines.wan.pipeline_wan import WanPipelineConfig
 from ....pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from ....utils import tensor
@@ -157,6 +157,11 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
         chunk = int(os.environ["WAN_SCRATCH_ENCODER_CHUNK"])
         monkeypatch.setitem(pipeline_wan_i2v._ENCODER_T_CHUNK_BY_MESH, tuple(mesh_device.shape), chunk)
 
+    if os.environ.get("WAN_SCRATCH_BH_PRESET"):
+        # The Blackhole preset of this mesh on a Wormhole mesh: its parallel split, links, FSDP and buckets.
+        monkeypatch.setitem(
+            pipeline_wan._PRESETS_WH, tuple(mesh_device.shape), pipeline_wan._PRESETS_BH[tuple(mesh_device.shape)]
+        )
     width0, height0, frames0 = CASES[0]
     cases = CASES[: int(os.environ.get("WAN_SCRATCH_NUM_CASES", len(CASES)))]
     if os.environ.get("WAN_SCRATCH_CASES"):
