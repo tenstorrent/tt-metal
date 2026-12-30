@@ -21,7 +21,7 @@ from ttml.jobs.config import RunSettings
 from ttml.jobs.strategies.sft import CheckpointFormat
 from ttml.trainers import DcpCheckpointing
 from ttml.trainers.dcp_checkpointing import (
-    _validate_header,
+    validate_header,
     measured_at,
     recorded_metrics,
     select_checkpoints,
@@ -179,8 +179,8 @@ def test_invalid_selection_policies_are_refused(fn, exc, pattern, expect_error):
 def test_checkpoint_format_header_and_dir_name_validation(tmp_path):
     settings = CheckpointFormat(format="tt", keep_best=2, best_metric="score", best_mode="max")
     assert (settings.keep_best, settings.best_metric, settings.best_mode) == (2, "score", "max")
-    # _validate_header skips managed "metrics" alongside "step" and "tt_metal_version".
-    _validate_header(
+    # validate_header skips managed "metrics" alongside "step" and "tt_metal_version".
+    validate_header(
         {"tag": "a", "metrics": {"old": 1}}, {"step": 2, "tag": "a", "metrics": {"train_loss": 0.5}}, str(tmp_path)
     )
     assert dcp.parse_dir_name("step_٢") is None
