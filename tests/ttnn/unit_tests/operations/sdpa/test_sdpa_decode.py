@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import ttnn
 
+from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
 from tests.ttnn.unit_tests.operations.sdpa.sdpa_test_utils import (
@@ -564,3 +565,26 @@ def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
         sharded_out=False,
         override_k_chunk_size=128,
     )
+
+
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["kv_bf16", "kv_bfp8"])
+@pytest.mark.parametrize("s", [2048, 8192], ids=["s2k", "s8k"])
+@pytest.mark.parametrize("head_dim", [128, 256], ids=["d128", "d256"])
+def test_sdpa_decode_default_config_one_kv_head(device, head_dim, s, kv_dtype):
+    """#61842: without a program_config, head_dim 256 with one KV head and bfloat16 K/V ran out of L1."""
+    torch.manual_seed(0)
+    heads, cur_pos = 8, 1024
+    q = torch.randn(1, 1, heads, head_dim)
+    k = torch.randn(1, 1, s, head_dim)
+    v = torch.randn(1, 1, s, head_dim)
+    tq = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tk, tv = (ttnn.from_torch(t, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, device=device) for t in (k, v))
+    out = ttnn.transformer.scaled_dot_product_attention_decode(tq, tk, tv, cur_pos=[cur_pos], scale=head_dim**-0.5)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.permute(0, 2, 1, 3),
+        k[:, :, : cur_pos + 1].repeat_interleave(heads, dim=1),
+        v[:, :, : cur_pos + 1].repeat_interleave(heads, dim=1),
+    )
+    passed, pcc = comp_pcc(ref.permute(0, 2, 1, 3), ttnn.to_torch(out)[:, :, :heads], 0.999)
+    print(f"PCC head_dim={head_dim} S={s} kv={'bfloat16' if kv_dtype == ttnn.bfloat16 else 'bfloat8_b'}: {pcc}")
+    assert passed, pcc
