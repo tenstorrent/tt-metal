@@ -150,4 +150,6 @@ void kernel_main() {
             row_batch_signaler.synchronize_workers_and_signal_op(0);
         }
     }
+    // Signal responses land before the next kernel starts.
+    noc.async_atomic_barrier();
 }

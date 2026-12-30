@@ -400,4 +400,6 @@ void kernel_main() {
     close_direction_connections(directions, fabric_connections);
 #endif
 #endif
+    // Credit responses land before the next kernel starts.
+    noc_async_atomic_barrier();
 }
