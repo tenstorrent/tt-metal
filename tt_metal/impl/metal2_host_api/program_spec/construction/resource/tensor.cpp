@@ -18,11 +18,11 @@
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 #include "impl/metal2_host_api/llk_metadata.hpp"
 #include <tt-metalium/utils/math.hpp>

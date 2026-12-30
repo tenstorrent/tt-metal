@@ -5,7 +5,7 @@
 #pragma once
 
 #include <type_traits>
-#include <hostdevcommon/memory_type.hpp>
+#include "hostdev/memory_type.hpp"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
 #include "internal/tensor/array_wrapper.h"

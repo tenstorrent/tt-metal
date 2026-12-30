@@ -6,11 +6,11 @@
 
 #include <limits>
 
-#include <hostdevcommon/memory_type.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
 
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 
 namespace tt::tt_metal {

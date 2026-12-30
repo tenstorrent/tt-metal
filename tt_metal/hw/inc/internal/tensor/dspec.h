@@ -6,7 +6,7 @@
 
 #include <cstdint>
 #include <variant>
-#include <hostdevcommon/memory_type.hpp>
+#include "hostdev/memory_type.hpp"
 #include "internal/tensor/helpers.h"
 #include "internal/tensor/array_wrapper.h"
 #include "internal/tensor/binding_id.h"

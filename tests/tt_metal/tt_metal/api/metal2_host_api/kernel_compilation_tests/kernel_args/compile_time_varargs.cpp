@@ -13,8 +13,8 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 
 #include "impl/kernels/kernel.hpp"

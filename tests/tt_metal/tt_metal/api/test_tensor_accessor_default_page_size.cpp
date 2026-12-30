@@ -33,8 +33,8 @@
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>  // tensor_accessor::ArgConfig (RuntimePageSize)
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>

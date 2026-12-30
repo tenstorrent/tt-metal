@@ -6,8 +6,8 @@
 
 #include <cstdint>
 
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/memory_type.hpp"
 
 // Encoding of the memory type in the args_config word, shared by the host encoders and the device decoder. Internal:
 // ops get the word from TensorAccessorArgs instead of building it.

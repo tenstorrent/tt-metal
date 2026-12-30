@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <exception>
 
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 
 #include "impl/program/program_impl.hpp"

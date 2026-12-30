@@ -9,8 +9,8 @@
 #include <utility>
 #include <tuple>
 
-#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/memory_type.hpp"
 #include "hostdev/tensor_accessor_memory_type.hpp"
 #include "internal/tensor/const.h"
 #include "api/compile_time_args.h"
