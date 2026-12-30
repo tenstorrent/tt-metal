@@ -329,7 +329,7 @@ void bind_sdpa(nb::module_& mod) {
         with `attn_mask`, so pass `is_causal=False` when supplying a mask.
         The implementation is FlashAttention-2."
 
-        Accepts a `SDPAProgramConfig` which specifies the grid size and chunk tiles in the Q and K sequence lengths. The op parallelizes over `b`, `nqh`, and Q's `s` dimension. Non causal with one K chunk covering the keys, K and V stay resident across a core's Q chunks of one head (read once per head on that core), so short Q chunks cost no extra K/V reads.
+        Accepts a `SDPAProgramConfig` which specifies the grid size and chunk tiles in the Q and K sequence lengths. The op parallelizes over `b`, `nqh`, and Q's `s` dimension. Non causal with one K chunk covering the keys, K and V stay resident across a core's Q chunks of one head (read once per head on that core), so short Q chunks cost no extra K/V reads. With float32 sums (fp32_dest_acc_en) and the accurate exp (exp_approx_mode=False) the streaming kernel rescales its accumulators exactly, in float32, at every K chunk: it takes any number of K chunks, attention sinks and sliding windows as well as chunked prefill.
 
         Args:
             input_tensor_q (ttnn.Tensor): the input tensor.          [b x nqh x s x dh]
@@ -351,7 +351,7 @@ void bind_sdpa(nb::module_& mod) {
             output_concat_heads (bool): Defaults to `False`. Write the heads side by side as [b x 1 x s x nqh*dh] (what `nlp_concat_heads` produces from the default layout) without that op. Plain SDPA only.
             fused_qkv_num_heads (int): Defaults to `0`. Nonzero: Q, K and V are one fused tensor [b x 1 x s x (nqh + 2*nkvh)*dh] (pass it as all three) with this many Q heads, then the K heads, then the V heads, side by side (a fused QKV projection's output), read in place without `nlp_create_qkv_heads`. Plain SDPA only.
             fused_qkv_num_kv_heads (int): Defaults to `0` (as many as Q heads). The fused input's K / V heads.
-            attn_mask_block_map (ttnn.Tensor, optional): Defaults to `None`. Non causal with `attn_mask` only. [Bm x Hm x ceil(Sq / q_chunk) x ceil(Sk / k_chunk)] int32/uint32 ROW_MAJOR with the mask's batch and head dims, nonzero where a (q chunk, k chunk) block of the mask has a visible entry. Blocks flagged 0 are not read or computed; rows whose every block is 0 are unspecified. Blocks flagged 2 are fully visible, every entry of the mask's block 0: the streaming kernel computes them without reading or adding the mask's block (the same scores); 1 (or any other nonzero value) reads and adds it. Only the first 32 K chunks a Q chunk processes skip their mask this way (later ones, and the fp32 legacy kernel, read 2 as 1). Heads whose K/V chunks are forwarded between their cores keep those chains, and stream every block, while fewer than 40 percent of the blocks in a sample of the map's rows are masked; skipping blocks pays only past that.
+            attn_mask_block_map (ttnn.Tensor, optional): Defaults to `None`. Non causal with `attn_mask` only. [Bm x Hm x ceil(Sq / q_chunk) x ceil(Sk / k_chunk)] int32/uint32 ROW_MAJOR with the mask's batch and head dims, nonzero where a (q chunk, k chunk) block of the mask has a visible entry. Blocks flagged 0 are not read or computed; rows whose every block is 0 are unspecified. Blocks flagged 2 are fully visible, every entry of the mask's block 0: the streaming kernel computes them without reading or adding the mask's block (the same scores); 1 (or any other nonzero value) reads and adds it. Only the first 32 K chunks a Q chunk processes skip their mask this way (later ones, and the fp32 legacy kernel, read 2 as 1). Heads whose K/V chunks are forwarded between their cores keep those chains over the union of the blocks their Q chunks see: each core computes only its own visible blocks and relays the others.
 
 
         Returns:
@@ -541,6 +541,8 @@ void bind_sdpa(nb::module_& mod) {
                 holding the chunk start index; read at runtime. Use for trace or prefix caching.
                 Must be a multiple of program_config.q_chunk_size.
                 Must be a multiple of program_config.k_chunk_size (workaround for https://github.com/tenstorrent/tt-metal/issues/35225)
+            With float32 sums and exp_approx_mode=False the float32-sum streaming kernel runs every chunk (its
+            accumulators rescaled exactly), the start a run-time value either way.
 
         Keyword args:
             scale (float, optional): Defaults to `None`.
@@ -573,7 +575,9 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("chunk_start_idx") = nb::none(),
         nb::kw_only(),
         nb::arg("chunk_start_idx_tensor") = nb::none(),
-        nb::arg("scale").noconvert() = nb::none(),
+        // (scale converts as scaled_dot_product_attention's does: any Python float, 1 / sqrt(128) included, which
+        // noconvert refused for not being exactly a float32)
+        nb::arg("scale") = nb::none(),
         nb::arg("memory_config").noconvert() = nb::none(),
         nb::arg("program_config").noconvert() = nb::none(),
         nb::arg("compute_kernel_config").noconvert() = nb::none(),

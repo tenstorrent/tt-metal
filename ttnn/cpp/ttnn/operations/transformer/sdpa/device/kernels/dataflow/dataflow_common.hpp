@@ -254,6 +254,50 @@ FORCE_INLINE void read_q_subblock(
     cb.push_back(sb_tiles);
 }
 
+// read_paged_chunk_with_padding into a slot the caller reserved (no CB lifecycle): a chunk a causal K/V chain
+// forwards from this slot before it is pushed. One read barrier at the end.
+template <uint32_t num_heads, uint32_t block_size_t, uint32_t Wt, typename ReaderType>
+void read_paged_chunk_into(
+    const ReaderType& reader,
+    const uint32_t cb_id,
+    const uint32_t dst_addr,
+    const uint32_t cur_head,
+    const uint32_t chunk_start_row,
+    const uint32_t src_rows,
+    const uint32_t src_cols,
+    const uint32_t dst_rows,
+    const uint32_t dst_cols,
+    const uint32_t tile_bytes,
+    const volatile tt_l1_ptr uint32_t* const page_table_ptr,
+    const bool transpose = false,
+    const uint32_t skip_src_cols = 0) {
+    Noc noc;
+    const uint32_t outer_ptr_stride = transpose ? tile_bytes : dst_cols * tile_bytes;
+    const uint32_t inner_ptr_stride = transpose ? tile_bytes * dst_rows : tile_bytes;
+    for (uint32_t row = 0; row < src_rows; ++row) {
+        uint32_t write_ptr = dst_addr + row * outer_ptr_stride;
+        uint32_t physical_tile_id = virtual_seq_tile_id_to_physical_tile_id<uint32_t, num_heads, block_size_t, Wt>(
+            chunk_start_row + row, cur_head, page_table_ptr);
+        for (uint32_t col = 0; col < src_cols; ++col) {
+            noc.async_read(reader, CoreLocalMem<uint32_t>(write_ptr), tile_bytes, {.page_id = physical_tile_id}, {});
+            physical_tile_id += 1;
+            write_ptr += inner_ptr_stride;
+        }
+        physical_tile_id += skip_src_cols;
+    }
+    for (uint32_t row = 0; row < dst_rows; ++row) {
+        for (uint32_t col = 0; col < dst_cols; ++col) {
+            if (row < src_rows && col < src_cols) {
+                continue;
+            }
+            const uint32_t tile_id = transpose ? col * dst_rows + row : row * dst_cols + col;
+            fill_zeros_async(noc, cb_id, tile_bytes, tile_id * tile_bytes);
+        }
+    }
+    noc.async_read_barrier();
+    noc.write_zeros_l1_barrier();
+}
+
 template <uint32_t num_heads, uint32_t block_size_t, uint32_t Wt, typename ReaderType>
 void read_paged_chunk_with_padding(
     const ReaderType& reader,

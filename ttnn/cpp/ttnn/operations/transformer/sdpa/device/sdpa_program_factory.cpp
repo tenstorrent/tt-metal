@@ -7,6 +7,7 @@
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 #include <tt-metalium/buffer.hpp>
+#include <tt-metalium/circular_buffer_constants.h>  // NUM_CIRCULAR_BUFFERS
 #include <tt-metalium/constants.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/host_api.hpp>
@@ -79,59 +80,18 @@ tt::DataFormat select_mask_dataformat(const std::optional<Tensor>& attn_mask, bo
 }
 
 // Streaming compute (v2) handles every SDPA variant. With fp32 dest-accumulate it keeps every softmax
-// intermediate in float32 (scores, row max and sum, output accumulators, correction factors);
-// TT_METAL_SDPA_FP32_LEGACY=1 keeps the legacy compute kernel for fp32 dest-accumulate (A/B comparisons).
-bool sdpa_fp32_legacy_requested() {
-    static const bool legacy = [] {
-        const char* e = std::getenv("TT_METAL_SDPA_FP32_LEGACY");
-        return e != nullptr && e[0] == '1';
-    }();
-    return legacy;
-}
-// The streaming kernel rescales its fp32 accumulators once per K chunk, through the matrix unit's TF32 inputs, which
-// truncate: over many K chunks the bias builds up, faster than the legacy kernel's error (16384 keys at head dim 512
-// in 256 chunks of 64: PCC 0.9986 against float64, the legacy kernel's 0.9998; peaked attention over 16-32 chunks:
-// relative RMS 1.2x the legacy kernel's, at 8 chunks at or below it). Past this many K chunks fp32 dest-accumulate keeps
-// the legacy kernel; TT_METAL_SDPA_FP32_STREAMING_MAX_K_CHUNKS overrides it.
-uint32_t sdpa_fp32_streaming_max_k_chunks() {
-    static const uint32_t limit = [] {
-        const char* e = std::getenv("TT_METAL_SDPA_FP32_STREAMING_MAX_K_CHUNKS");
-        return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 16u;
-    }();
-    return limit;
-}
+// intermediate in float32 (scores, row max and sum, output accumulators, correction factors).
+// The fp32 streaming kernel rescales its accumulators once per K chunk through the matrix unit's TF32 inputs, which
+// truncate: over many K chunks the bias builds up (a key's weight shrinks with every later K chunk), faster than the
+// legacy kernel's error (Llama-3.1-8B's prefill at 64 K chunks: relative RMS of the logits +68 %). Up to this many K
+// chunks the bias is in the noise (the 2026-12-30 K0 check on six models). Past it the accurate exp's streaming kernel
+// rescales exactly (SDPA_EXACT_RESCALE: fp32 in DEST, the product on the SFPU), as it does in chunked prefill (a
+// run-time K chunk count); with the approximate exp (exp_approx_mode) the legacy kernel takes over past it.
+constexpr uint32_t kFp32TruncatedRescaleMaxKChunks = 16;
 
-// K/V chains (A/B comparisons): TT_METAL_SDPA_KV_CHAINS=0 builds none; =all lets a non-causal chain link any segment of
-// a core, as before the first-segment rule (see the chain construction below).
-bool sdpa_kv_chains_off() {
-    static const bool off = [] {
-        const char* e = std::getenv("TT_METAL_SDPA_KV_CHAINS");
-        return e != nullptr && e[0] == '0';
-    }();
-    return off;
-}
-bool sdpa_kv_chains_any_segment() {
-    static const bool any = [] {
-        const char* e = std::getenv("TT_METAL_SDPA_KV_CHAINS");
-        return e != nullptr && std::string_view(e) == "all";
-    }();
-    return any;
-}
-
-// K/V residency (A/B comparisons): TT_METAL_SDPA_KV_RESIDENT=0 re-reads K and V for every Q chunk.
-bool sdpa_kv_resident_off() {
-    static const bool off = [] {
-        const char* e = std::getenv("TT_METAL_SDPA_KV_RESIDENT");
-        return e != nullptr && e[0] == '0';
-    }();
-    return off;
-}
-
-// fp32_variant_supported: the fp32 streaming path covers the plain variants (causal or not, with or without a
-// provided mask, padded K, GQA) up to sdpa_fp32_streaming_max_k_chunks() K chunks; attention sinks, sliding windows,
-// chunked prefill and windowed mode keep the legacy kernel with fp32 dest-accumulate.
+// fp32_variant_supported: the variants the fp32 streaming path covers (see its call).
 bool can_use_streaming_compute(bool fp32_dest_acc_en, bool fp32_variant_supported) {
-    return !fp32_dest_acc_en || (fp32_variant_supported && !sdpa_fp32_legacy_requested());
+    return !fp32_dest_acc_en || fp32_variant_supported;
 }
 
 uint32_t lightweight_mask_tile_count(bool is_causal, bool has_sliding_window, bool has_k_partial_mask) {
@@ -798,7 +758,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     uint32_t global_q_base_chunks_per_core = 0;
     uint32_t global_q_cores_doing_extra = 0;
     uint32_t global_q_extra_chunks_per_core = 0;
-    if (global_q_pair_distribute) {
+    // Chunked prefill splits the Q chunks one by one even so: past its first chunk every Q chunk's K prefix starts at
+    // the chunk's start, so the zigzag pairs weigh nearly alike, and splitting by whole pairs leaves some cores a pair
+    // more than others (Llama-3.1-8B's 512 Q chunks of 128 rows: 6 on 36 cores, 4 on the rest; one by one at most 5).
+    // A core's single remainder chunk weighs at most a pair, so the first chunk (start 0) loses nothing either.
+    if (global_q_pair_distribute && !is_chunked) {
         const uint32_t total_pairs = total_q_chunks / 2;
         global_q_base_chunks_per_core = (total_pairs / num_cores) * 2;
         global_q_cores_doing_extra = total_pairs % num_cores;
@@ -824,10 +788,16 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
+    // fp32 dest-accumulate with the accurate exp: the streaming kernel rescales its accumulators exactly
+    // (SDPA_EXACT_RESCALE, below), at any number of K chunks.
+    // With it the fp32 streaming kernel also takes chunked prefill (any start: the K chunk count is a run-time value),
+    // attention sinks and sliding windows; windowed mode keeps the legacy kernel.
+    const bool fp32_exact_rescale = fp32_dest_acc_en && !exp_approx_mode;
     const bool use_streaming_compute = can_use_streaming_compute(
         fp32_dest_acc_en,
-        !use_attention_sink && !has_sliding_window && !is_chunked && !is_windowed &&
-            k_num_chunks <= sdpa_fp32_streaming_max_k_chunks());
+        fp32_exact_rescale ? !is_windowed
+                           : (!use_attention_sink && !has_sliding_window && !is_chunked && !is_windowed &&
+                              k_num_chunks <= kFp32TruncatedRescaleMaxKChunks));
 
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
     // (apply_provided_mask_streaming) and must win over the structured lightweight palette: forcing
@@ -847,11 +817,15 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
-    const uint32_t kv_chain_mode = sdpa_kv_chains_off() ? 0 : kv_chain_mode_for(
+    const uint32_t kv_chain_mode = kv_chain_mode_for(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
-        !is_chunked && !has_sliding_window && !is_windowed,
+        // Chunked prefill (always causal): the causal chains forward the K/V prefixes from the chunk's start, past its
+        // first chunk every Q chunk's (the reader); with the writer forwarding (3-4 q tiles) at head dim 256 or more
+        // they cost more than the reads they save (Qwen3.8-27B's per-chip 12 / 2 heads at start 30720, q128 / k256:
+        // 25.5 ms with chains, 15.5 without; q256 / k128 9.6 either way).
+        !has_sliding_window && !is_windowed && (!is_chunked || (use_causal_kernel && !(Sq_chunk_t > 2 && DHt >= 8))),
         global_q_pair_distribute && !use_provided_mask,
         fp32_dest_acc_en && !use_streaming_compute && block_float_kv,
         q_num_chunks,
@@ -1293,6 +1267,41 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     cb_ids.exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     cb_ids.out = allocate_tile_cb(out0_t, out_tile_size, out_df);
 
+    // The exact rescale (compute_streaming.hpp salad_correct_exact), past kFp32TruncatedRescaleMaxKChunks K chunks
+    // and in chunked prefill, where it is needed: it costs up to 10 % of a call whose row maxima keep moving
+    // (encoders' and short prompts' few K chunks keep the truncated one, bit for bit as before). Every fp32
+    // accumulator CB gets a second buffer index over the same L1, tagged UnpackToDestFp32, through which the rescale
+    // copies the accumulators into DEST in fp32; the CBs' own indices stay as they are for the matrix unit's reads
+    // (the normalization).
+    const bool exact_rescale =
+        fp32_streaming && fp32_exact_rescale && (is_chunked || k_num_chunks > kFp32TruncatedRescaleMaxKChunks);
+    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode;
+    if (exact_rescale) {
+        unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+        const auto add_alias = [&](uint32_t cb_index, const char* name) {
+            const uint32_t alias = next_cb_index++;
+            TT_FATAL(alias < 32, "SDPA exact rescale: CB alias index {} past the kernels' 32 CB ids", alias);
+            for (auto& cb : desc.cbs) {
+                if (cb.format_descriptors[0].buffer_index == cb_index) {
+                    cb.format_descriptors.push_back(CBFormatDescriptor{
+                        .buffer_index = static_cast<uint8_t>(alias),
+                        .data_format = tt::DataFormat::Float32,
+                        .page_size = im_tile_size,
+                    });
+                }
+            }
+            unpack_to_dest_mode[alias] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+            defines.emplace_back(std::string(name), std::to_string(cb_index));
+            defines.emplace_back(std::string(name) + "_X", std::to_string(alias));
+        };
+        add_alias(cb_ids.out_im_A, "SDPA_CB_OUT_A");
+        add_alias(cb_ids.out_im_B, "SDPA_CB_OUT_B");
+        add_alias(cb_ids.sum_A, "SDPA_CB_SUM_A");
+        add_alias(cb_ids.sum_B, "SDPA_CB_SUM_B");
+        defines.emplace_back("SDPA_EXACT_RESCALE", "1");
+    }
+    log_debug(tt::LogOp, "exact_rescale: {}", exact_rescale);
+
     const auto reader_cb_compile_time_args = cb_ids.reader_compile_time_args();
     const auto writer_cb_compile_time_args = cb_ids.writer_compile_time_args();
     const auto compute_cb_compile_time_args = cb_ids.compute_compile_time_args();
@@ -1445,7 +1454,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             std::vector<HeadSegmentRef> segments;
             segments.reserve(head_segments[head_id].size());
             for (const auto& seg : head_segments[head_id]) {
-                if (seg.head_work_index == 0 || sdpa_kv_chains_any_segment()) {
+                if (seg.head_work_index == 0) {
                     segments.push_back(seg);
                 }
             }
@@ -1847,8 +1856,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // re-read 128 KB of K/V each, 64 MB per call (DRAM bound).
     const bool kv_resident = use_streaming_compute && !use_causal_kernel && !is_chunked && !is_windowed &&
                              !has_sliding_window && !use_attention_sink && !use_mla && k_num_chunks == 1 &&
-                             max_global_q_chunks_per_core > 1 && !sdpa_kv_chains_any_segment() &&
-                             !sdpa_kv_resident_off();
+                             max_global_q_chunks_per_core > 1;
     if (kv_resident) {
         defines.emplace_back("SDPA_KV_RESIDENT", "1");
     }
@@ -1884,6 +1892,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = unpack_to_dest_mode,
         .math_approx_mode = math_approx_mode,
     };
 

@@ -321,34 +321,41 @@ void kernel_main() {
     CircularBuffer cb_attn_sink(cb_attention_sink);
     CircularBuffer cb_page_table(cb_id_page_table);
 
-    // Skipping masked blocks breaks the K/V chains, which win below about 40 percent masked; then the map is ignored.
-    // Every core reads the same sampled map rows, one at a time into the one-row map CB, so all heads agree.
-    bool chain_ignores_map = false;
+    // A K/V chain over a masked head walks the union of the visible blocks of the head's Q chunks (a row with none
+    // keeps its block 0, as below): every chain core walks the same K chunks in lock step, and each computes only
+    // its own visible blocks. With unicast forwarding a core relays the chunks it does not need and drops them; with
+    // multicast every chain core keeps every chunk of the union (one CB position across the chain), the masked
+    // blocks going through the mask. Blocks no Q chunk of the head sees are neither read nor computed.
+    constexpr uint32_t chain_union_words = (k_num_chunks + 31) / 32;
+    [[maybe_unused]] uint32_t chain_union[chain_union_words] = {};
+    [[maybe_unused]] bool chain_on_map = false;
     if constexpr (use_mask_block_map && !is_causal) {
         if (is_chain_participant) {
-            constexpr uint32_t map_planes =
-                (broadcast_provided_mask_batch ? 1 : B) * (broadcast_provided_mask_heads ? 1 : NQH);
-            const uint32_t rows = std::min<uint32_t>(4, q_num_chunks);
-            const uint32_t plane_stride = map_planes / rows + 1;
+            chain_on_map = true;
+            const uint32_t plane =
+                (broadcast_provided_mask_batch ? 0 : chain_batch) * (broadcast_provided_mask_heads ? 1 : NQH) +
+                (broadcast_provided_mask_heads ? 0 : chain_head);
             const uint32_t scratch = CircularBuffer(cb_id_mask_block_map).get_write_ptr();
             const auto map_reader = TensorAccessor(block_map_args, block_map_addr);
             volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-            uint32_t visible = 0;
-            for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t r = 0; r < q_num_chunks; ++r) {
                 noc.async_read(
                     map_reader,
                     CoreLocalMem<uint32_t>(scratch),
                     block_map_stick_bytes,
-                    {.page_id = ((r * plane_stride) % map_planes) * q_num_chunks + r * q_num_chunks / rows},
+                    {.page_id = plane * q_num_chunks + r},
                     {});
                 noc.async_read_barrier();
+                bool any = false;
                 for (uint32_t k = 0; k < k_num_chunks; ++k) {
-                    visible += flags[k] != 0 ? 1 : 0;
+                    if (flags[k] != 0) {
+                        chain_union[k >> 5] |= 1u << (k & 31);
+                        any = true;
+                    }
                 }
-            }
-            chain_ignores_map = visible * 5 > rows * k_num_chunks * 3;
-            if (!chain_ignores_map) {
-                is_chain_participant = 0;
+                if (!any) {
+                    chain_union[0] |= 1u;
+                }
             }
         }
     }
@@ -501,15 +508,19 @@ void kernel_main() {
 
             // Compute needs at least one K chunk per Q chunk, so a fully masked row still runs chunk 0.
             uint32_t block_map_active = k_num_chunks;
-            uint32_t block_map_first = 0;
             bool block_map_all_masked = false;
             volatile tt_l1_ptr uint32_t* block_map = nullptr;
-            const bool use_row_map =
-                use_mask_block_map && !(chain_ignores_map && nb == chain_batch && nq == chain_head);
+            const bool use_row_map = use_mask_block_map;
+            // On the chain head with a block map: the K chunks walked are the chain's union (above).
+            [[maybe_unused]] const bool chain_walk =
+                use_mask_block_map && chain_on_map && nb == chain_batch && nq == chain_head;
+            [[maybe_unused]] const auto in_union = [&](uint32_t k) {
+                return ((chain_union[k >> 5] >> (k & 31)) & 1u) != 0;
+            };
             // Bit j: the provided mask is read and added on the j-th K chunk this Q chunk processes. Clear where the
             // block map marks the block fully visible (2): the streaming compute then skips the mask, the same
-            // scores as adding its zeros. Chunks past the 32nd always take the mask. Heads on K/V chains that ignore
-            // the map still process every chunk, but skip the mask of their fully visible blocks too.
+            // scores as adding its zeros. Chunks past the 32nd always take the mask. On a multicast K/V chain the
+            // chunks of the chain's union this Q chunk does not see are processed through the mask too.
             uint32_t mask_bits = 0xFFFFFFFFu;
             if constexpr (use_mask_block_map) {
                 constexpr bool skip_visible_masks = use_streaming_compute && use_provided_mask;
@@ -530,26 +541,29 @@ void kernel_main() {
                     block_map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(map_l1);
                 }
                 if (use_row_map) {
-                    block_map_active = 0;
-                    block_map_first = k_num_chunks;
+                    uint32_t own = 0;
                     for (uint32_t k = 0; k < k_num_chunks; ++k) {
-                        if (block_map[k] != 0) {
-                            block_map_first = block_map_first == k_num_chunks ? k : block_map_first;
+                        own += block_map[k] != 0 ? 1 : 0;
+                    }
+                    block_map_all_masked = own == 0;
+                    // The chunks compute processes: the visible ones (block 0 of a row with none); on a multicast
+                    // chain every chunk of the chain's union.
+                    block_map_active = 0;
+                    for (uint32_t k = 0; k < k_num_chunks; ++k) {
+                        const bool mine = block_map[k] != 0 || (block_map_all_masked && k == 0);
+                        if (chain_walk ? (in_union(k) && (mine || mcast_enabled)) : mine) {
                             ++block_map_active;
                         }
-                    }
-                    block_map_all_masked = block_map_active == 0;
-                    if (block_map_all_masked) {
-                        block_map_active = 1;
-                        block_map_first = 0;
                     }
                 }
                 if constexpr (skip_visible_masks) {
                     mask_bits = 0;
                     uint32_t j = 0;
                     for (uint32_t k = 0; k < k_num_chunks; ++k) {
-                        if (use_row_map && block_map[k] == 0 && !(block_map_all_masked && k == 0)) {
-                            continue;  // not processed
+                        const bool mine = block_map[k] != 0 || (block_map_all_masked && k == 0);
+                        const bool processed = chain_walk ? (in_union(k) && (mine || mcast_enabled)) : mine;
+                        if (!processed) {
+                            continue;
                         }
                         if (j >= 32) {
                             break;
@@ -621,6 +635,8 @@ void kernel_main() {
                     qk_skip_src_cols);
             }
 
+            // (the Q chunk within this call's rows: the zigzag pairs' light / heavy half)
+            const uint32_t q_chunk_local = q_chunk;
             q_chunk = chunked_q_chunk_offset + q_chunk;
             uint32_t q_low_idx = q_chunk * Sq_chunk_t;  // This is the sequence index of the first tile of this chunk
             uint32_t q_high_idx;
@@ -654,7 +670,6 @@ void kernel_main() {
                 q_high_idx = windowed_k_hi * Sk_chunk_t;
             }
 
-            const uint32_t first_k_chunk = use_row_map ? block_map_first : k_loop_start;
             const uint32_t k_head = nq / q_heads_per_k;
             const uint32_t v_head = nq / q_heads_per_v;
 
@@ -673,22 +688,28 @@ void kernel_main() {
                 const bool in_chain_head = is_chain_participant && (nb == chain_batch) &&
                                            (nq / chain_heads_per_group == chain_head) && segment_index == 0;
                 // Heavy zigzag chunks need K/V prefixes that shrink along the chain; a hop carries what both need.
+                // Chunked prefill: the prefixes start at the chunk's start (the run-time Q chunk offset); the heavy
+                // half is this call's (its local Q chunks).
                 const auto needed = [&](uint32_t qc) {
                     return (std::min((qc + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t;
                 };
+                // In a chunked prefill (Q chunks split one by one, the start a run-time value) every Q chunk takes
+                // part: past the first chunk the light half's prefixes are about as long as the heavy half's.
+                constexpr bool every_chunk = is_chunked;
                 if (in_chain_head && !is_sink && q_iter < next_core_q_chunks) {
                     const uint32_t q_next = decompose_global_q_index(
                                                 next_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
                                                 .q_chunk;
-                    if (q_next >= q_num_chunks / 2) {
-                        fwd_chunks = std::min(needed(q_chunk), needed(q_next));
+                    if (every_chunk || q_next >= q_num_chunks / 2) {
+                        fwd_chunks = std::min(needed(q_chunk), needed(chunked_q_chunk_offset + q_next));
                     }
                 }
-                if (in_chain_head && !is_injector && q_chunk >= q_num_chunks / 2 && q_iter < prev_seg_count) {
+                if (in_chain_head && !is_injector && (every_chunk || q_chunk_local >= q_num_chunks / 2) &&
+                    q_iter < prev_seg_count) {
                     const uint32_t q_prev = decompose_global_q_index(
                                                 prev_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
                                                 .q_chunk;
-                    recv_chunks = std::min(needed(q_chunk), needed(q_prev));
+                    recv_chunks = std::min(needed(q_chunk), needed(chunked_q_chunk_offset + q_prev));
                 }
             }
 
@@ -701,16 +722,30 @@ void kernel_main() {
 
             // loop while k_low < q_high
             uint32_t processed_k = 0;  // index of this K chunk among the processed ones (the compute's iteration)
+            bool q_pushed = false;     // Q goes in with the first K chunk this Q chunk walks
             for (uint32_t k_chunk = k_loop_start; (k_chunk * Sk_chunk_t) < q_high_idx; ++k_chunk) {
+                // keep: compute processes this chunk (it is pushed); a chain core relays the others of the union.
+                bool keep = true;
                 if constexpr (use_mask_block_map) {
-                    if (use_row_map && block_map[k_chunk] == 0 && !(block_map_all_masked && k_chunk == 0)) {
+                    const bool mine = block_map[k_chunk] != 0 || (block_map_all_masked && k_chunk == 0);
+                    if (chain_walk) {
+                        if (!in_union(k_chunk)) {
+                            continue;
+                        }
+                        keep = mine || mcast_enabled;
+                    } else if (!mine) {
                         continue;
                     }
                 }
-                const bool read_mask_this_chunk = processed_k >= 32 || ((mask_bits >> processed_k) & 1u) != 0;
-                ++processed_k;
+                const bool read_mask_this_chunk = keep && (processed_k >= 32 || ((mask_bits >> processed_k) & 1u) != 0);
+                if (keep) {
+                    ++processed_k;
+                }
                 const bool should_forward = is_causal ? k_chunk < fwd_chunks : chain_forward;
                 const bool should_receive = is_causal ? k_chunk < recv_chunks : chain_receive;
+                if (!keep && !should_forward && !should_receive) {
+                    continue;  // a chunk of the chain's union this core neither needs nor relays (past its partners)
+                }
                 const uint32_t kv_row_start_tile = std::min(k_chunk * Sk_chunk_t, valid_Skt_bound);
                 const uint32_t kv_row_end_tile = std::min(kv_row_start_tile + Sk_chunk_t, valid_Skt_bound);
                 const uint32_t kv_row_tile_count = kv_row_end_tile - kv_row_start_tile;
@@ -739,28 +774,48 @@ void kernel_main() {
                     Semaphore<>(sender_semaphore_id)
                         .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_k_start_address : 1u);
                     receiver_sem.wait(VALID);
-                    cb_k.push_back(k_chunk_tiles);
+                    if (keep) {
+                        cb_k.push_back(k_chunk_tiles);
+                    }
                 } else if (reuse_kv) {
                     // K resident from the previous Q chunk
                 } else {
                     // Read K chunk from DRAM
                     if constexpr (is_chunked) {
-                        // Use page table to read K chunk (forwarding not supported for paged mode)
+                        // Use page table to read K chunk (into the slot it is forwarded from, on a causal chain)
                         const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t;
-                        read_paged_chunk_with_padding<NKH, block_size_t, DHt>(
-                            k_reader,
-                            cb_k_in,
-                            k_head,
-                            k_chunk_start_row_num,
-                            kv_row_tile_count,
-                            DHt,
-                            Sk_chunk_t,
-                            DHt,
-                            k_tile_bytes,
-                            barrier_threshold,
-                            page_table_ptr,
-                            true  // transpose=true for K reads
-                        );
+                        if (should_forward) {
+                            cb_k.reserve_back(k_chunk_tiles);
+                            cb_k_start_address = cb_k.get_write_ptr();
+                            read_paged_chunk_into<NKH, block_size_t, DHt>(
+                                k_reader,
+                                cb_k_in,
+                                cb_k_start_address,
+                                k_head,
+                                k_chunk_start_row_num,
+                                kv_row_tile_count,
+                                DHt,
+                                Sk_chunk_t,
+                                DHt,
+                                k_tile_bytes,
+                                page_table_ptr,
+                                true);
+                        } else {
+                            read_paged_chunk_with_padding<NKH, block_size_t, DHt>(
+                                k_reader,
+                                cb_k_in,
+                                k_head,
+                                k_chunk_start_row_num,
+                                kv_row_tile_count,
+                                DHt,
+                                Sk_chunk_t,
+                                DHt,
+                                k_tile_bytes,
+                                barrier_threshold,
+                                page_table_ptr,
+                                true  // transpose=true for K reads
+                            );
+                        }
                     } else {
                         if (should_forward) {
                             cb_k.reserve_back(k_chunk_tiles);
@@ -800,7 +855,7 @@ void kernel_main() {
                     if (should_forward) {
                         post_kv_forward(cb_kv_fwd, cb_k_start_address, k_chunk_tiles * k_tile_bytes);
                         k_slot_fwd_seq[k_slot] = ++fwd_seq;
-                        if (!should_receive) {
+                        if (!should_receive && keep) {
                             cb_k.push_back(k_chunk_tiles);
                         }
                     } else {
@@ -847,7 +902,7 @@ void kernel_main() {
                                 mcast_num_dests,
                                 /*linked=*/false);
                         noc.async_writes_flushed();
-                        if (!should_receive) {
+                        if (!should_receive && keep) {
                             cb_k.push_back(k_chunk_tiles);
                         }
                     } else {
@@ -912,7 +967,7 @@ void kernel_main() {
                 if (reader_forwards && should_forward) {
                     if constexpr (!mcast_enabled) {
                         noc.async_writes_flushed();
-                        if (!should_receive) {
+                        if (!should_receive && keep) {
                             cb_k.push_back(k_chunk_tiles);
                         }
                         Semaphore<>(valid_semaphore_id)
@@ -928,7 +983,8 @@ void kernel_main() {
                 // (noc_async_read_barrier inside read_q_subblock deadlocks on BH
                 // when NOC writes are in-flight).
                 if constexpr (use_q_subblock_push) {
-                    if (k_chunk == first_k_chunk) {
+                    if (!q_pushed) {
+                        q_pushed = true;
                         for (uint32_t q_sub = 0; q_sub < q_num_subblocks; ++q_sub) {
                             read_q_subblock<q_tile_bytes>(
                                 q_reader,
@@ -963,29 +1019,50 @@ void kernel_main() {
                     Semaphore<>(sender_semaphore_id)
                         .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_v_start_address : 1u);
                     receiver_sem.wait(VALID);
-                    cb_v.push_back(v_chunk_tiles);
+                    if (keep) {
+                        cb_v.push_back(v_chunk_tiles);
+                    }
                 } else if (reuse_kv) {
                     // V resident from the previous Q chunk
                 } else {
                     // Read V chunk from DRAM
                     if constexpr (is_chunked) {
-                        // Use page table to read V chunk (forwarding not supported for paged mode)
+                        // Use page table to read V chunk (into the slot it is forwarded from, on a causal chain)
                         const uint32_t kv_chunk_start_row_num = k_chunk * Sk_chunk_t;
                         constexpr uint32_t head_dim = (use_mla && !mla_kv_overlap) ? vDHt : DHt;
-                        read_paged_chunk_with_padding<NVH, block_size_t, head_dim>(
-                            v_reader,
-                            cb_v_in,
-                            v_head,
-                            kv_chunk_start_row_num,
-                            kv_row_tile_count,
-                            vDHt,
-                            Sk_chunk_t,
-                            vDHt,
-                            v_tile_bytes,
-                            barrier_threshold,
-                            page_table_ptr,
-                            false,
-                            v_skip_src_cols);
+                        if (should_forward) {
+                            cb_v.reserve_back(v_chunk_tiles);
+                            cb_v_start_address = cb_v.get_write_ptr();
+                            read_paged_chunk_into<NVH, block_size_t, head_dim>(
+                                v_reader,
+                                cb_v_in,
+                                cb_v_start_address,
+                                v_head,
+                                kv_chunk_start_row_num,
+                                kv_row_tile_count,
+                                vDHt,
+                                Sk_chunk_t,
+                                vDHt,
+                                v_tile_bytes,
+                                page_table_ptr,
+                                false,
+                                v_skip_src_cols);
+                        } else {
+                            read_paged_chunk_with_padding<NVH, block_size_t, head_dim>(
+                                v_reader,
+                                cb_v_in,
+                                v_head,
+                                kv_chunk_start_row_num,
+                                kv_row_tile_count,
+                                vDHt,
+                                Sk_chunk_t,
+                                vDHt,
+                                v_tile_bytes,
+                                barrier_threshold,
+                                page_table_ptr,
+                                false,
+                                v_skip_src_cols);
+                        }
                     } else {
                         if (should_forward) {
                             cb_v.reserve_back(v_chunk_tiles);
@@ -1022,7 +1099,7 @@ void kernel_main() {
                     if (should_forward) {
                         post_kv_forward(cb_kv_fwd, cb_v_start_address, v_chunk_tiles * v_tile_bytes);
                         v_slot_fwd_seq[v_slot] = ++fwd_seq;
-                        if (!should_receive) {
+                        if (!should_receive && keep) {
                             cb_v.push_back(v_chunk_tiles);
                         }
                     } else {
@@ -1078,7 +1155,7 @@ void kernel_main() {
                         Semaphore<>(valid_semaphore_id)
                             .relay_unicast(noc, Semaphore<>(receiver_semaphore_id), next_physical_x, next_physical_y);
                     }
-                    if (!should_receive) {
+                    if (!should_receive && keep) {
                         cb_v.push_back(v_chunk_tiles);
                     }
                 }

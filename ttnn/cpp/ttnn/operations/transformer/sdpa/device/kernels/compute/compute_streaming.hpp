@@ -25,6 +25,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "sdpa_exp_fp32.hpp"
+#include "sdpa_mul_fp32.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
@@ -820,6 +821,152 @@ void salad_correct_fused(
     }
 }
 
+#ifdef SDPA_EXACT_RESCALE
+// Exact rescale of the fp32 accumulators (the plain SDPA's streaming kernel with fp32 dest-accumulate and the
+// accurate exp). salad_correct_fused reads prev.out and prev.sum through the matrix unit's TF32 inputs at every K
+// chunk: their low 13 mantissa bits are truncated each time, so a key's weight shrinks with every later K chunk (by
+// up to 2^-10 per chunk, ~2^-11 on average): the softmax leans towards the last keys, the more the more K chunks
+// (Llama-3.1-8B's prefill at 64 K chunks: relative RMS of the logits +68 % over the legacy kernel's). Here:
+// - prev.out and prev.sum are copied into DEST through unpack-to-dest aliases of their CBs (the same L1, tagged
+//   UnpackToDestFp32 by the program factory; the aliases' read pointers follow their CBs' fronts): fp32, exact;
+// - each row's correction factor is broadcast across its columns by the FPU (one factor tile per batch); its TF32
+//   rounding multiplies the output and the sum alike, so the softmax's ratio keeps it;
+// - the products on the pack thread's SFPU in fp32 (sdpa_mul_fp32), then the packer L1-accumulates them onto cur.out
+//   and cur.sum (fp32) as before.
+// Batches of up to three accumulator tiles of one row (its output tiles, then its sum tile) beside the factor tile;
+// four where every factor of the row is 1.
+ALWI uint32_t sdpa_exact_alias(uint32_t cb) {
+    return cb == SDPA_CB_OUT_A   ? SDPA_CB_OUT_A_X
+           : cb == SDPA_CB_OUT_B ? SDPA_CB_OUT_B_X
+           : cb == SDPA_CB_SUM_A ? SDPA_CB_SUM_A_X
+                                 : SDPA_CB_SUM_B_X;
+}
+
+// The alias reads where its CB's front is: the unpacker addresses tiles from the read pointer.
+ALWI void sdpa_alias_front(uint32_t alias, uint32_t cb) {
+    UNPACK(({ get_local_cb_interface(alias).fifo_rd_ptr = get_local_cb_interface(cb).fifo_rd_ptr; }));
+}
+
+#ifdef TRISC_UNPACK
+// 1 when every row's correction factor in this factor tile (fp32, column 0: rows 0-15 in face 0, 16-31 in face 2) is
+// exactly 1.0: no row max moved in this K chunk (the exp of 0 is exactly 1).
+ALWI uint32_t sdpa_factors_all_one(uint32_t cb, uint32_t tile_index) {
+    volatile tt_l1_ptr uint32_t* t =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_tile_l1_byte_address(cb, tile_index));
+    constexpr uint32_t one = 0x3F800000u;
+    uint32_t all = 1;
+    for (uint32_t r = 0; r < 16; ++r) {
+        all &= static_cast<uint32_t>(t[r * 16] == one) & static_cast<uint32_t>(t[512 + r * 16] == one);
+    }
+    return all;
+}
+#endif
+
+template <uint32_t sbh_t, uint32_t sbw_t, uint32_t dst_size>
+void salad_correct_exact(
+    uint32_t out_in_cb,
+    uint32_t sum_in_cb,
+    uint32_t bcast_cb,
+    uint32_t out_out_cb,
+    uint32_t sum_out_cb,
+    uint32_t ob_q_subblock,
+    uint32_t sum_q_subblock,
+    uint32_t write_q_subblock) {
+    // four fp32 DEST tiles (sdpa_mul_fp32's registers): half-sync DEST's all, full-sync DEST's first half
+    static_assert(dst_size >= sdpa_mul_fp32::kFactorSlot + 1, "the exact rescale needs four fp32 DEST tiles");
+    constexpr uint32_t slots = sdpa_mul_fp32::kFactorSlot + 1;
+    constexpr uint32_t per_batch = slots - 1;
+    constexpr uint32_t row_tiles = sbw_t + 1;  // a row's output tiles and its sum tile
+    const uint32_t ob_row_base = ob_q_subblock * sbh_t;
+    const uint32_t sum_row_base = sum_q_subblock * sbh_t;
+    const uint32_t write_row_base = write_q_subblock * sbh_t;
+    const uint32_t out_x = sdpa_exact_alias(out_in_cb);
+    const uint32_t sum_x = sdpa_exact_alias(sum_in_cb);
+
+    CircularBuffer(out_in_cb).wait_front((ob_q_subblock + 1) * sbh_t * sbw_t);
+    CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * sbh_t);
+    CircularBuffer(bcast_cb).wait_front((ob_q_subblock + 1) * sbh_t);
+    sdpa_alias_front(out_x, out_in_cb);
+    sdpa_alias_front(sum_x, sum_in_cb);
+
+    for (uint32_t i = 0; i < sbh_t; ++i) {
+        // A row whose factors are all 1 (the common case once the row maxima settle) skips the broadcast and the
+        // multiply: its accumulators are only added. The unpack thread reads the factors and tells math and pack.
+        uint32_t unit = 0;
+        UNPACK(({
+            unit = sdpa_factors_all_one(bcast_cb, ob_row_base + i);
+            mailbox_write(ckernel::ThreadId::MathThreadId, unit);
+            mailbox_write(ckernel::ThreadId::PackThreadId, unit);
+        }));
+        MATH((unit = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
+        PACK((unit = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
+        const uint32_t batch = unit ? slots : per_batch;
+        for (uint32_t t0 = 0; t0 < row_tiles; t0 += batch) {
+            const uint32_t n = (row_tiles - t0 < batch) ? (row_tiles - t0) : batch;
+            tile_regs_acquire();
+            if (!unit) {
+                unary_bcast_init<BroadcastType::COL>(bcast_cb);
+                unary_bcast<BroadcastType::COL>(bcast_cb, ob_row_base + i, sdpa_mul_fp32::kFactorSlot);
+            }
+            reconfig_data_format_srca(out_in_cb, out_x);
+            copy_init(out_x);
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t t = t0 + j;
+                if (t < sbw_t) {
+                    copy_tile(out_x, (ob_row_base + i) * sbw_t + t, j);
+                } else {
+                    copy_tile(sum_x, sum_row_base + i, j);
+                }
+            }
+            reconfig_data_format_srca(out_x, out_in_cb);
+            tile_regs_commit();
+
+            tile_regs_wait();
+            if (!unit) {
+                PACK((sdpa_mul_fp32::tiles(n)));
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+            }
+            configure_single_tile_pack(out_out_cb);
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t t = t0 + j;
+                if (t < sbw_t) {
+                    sdpa_pack_tile_ooo(j, out_out_cb, (write_row_base + i) * sbw_t + t);
+                } else {
+                    sdpa_pack_tile_ooo(j, sum_out_cb, write_row_base + i);
+                }
+            }
+            tile_regs_release();
+        }
+    }
+}
+#endif  // SDPA_EXACT_RESCALE
+
+// The SALAD correction of a row block: exact where the program factory asks for it (SDPA_EXACT_RESCALE; not on a
+// ring), else fused (TF32 inputs).
+template <bool ring_mode, uint32_t sbh_t, uint32_t sbw_t, uint32_t dst_size>
+ALWI void salad_correct_row_block(
+    uint32_t out_in_cb,
+    uint32_t sum_in_cb,
+    uint32_t bcast_cb,
+    uint32_t out_out_cb,
+    uint32_t sum_out_cb,
+    uint32_t ob_q_subblock,
+    uint32_t sum_q_subblock,
+    uint32_t write_q_subblock) {
+#ifdef SDPA_EXACT_RESCALE
+    if constexpr (!ring_mode) {
+        salad_correct_exact<sbh_t, sbw_t, dst_size>(
+            out_in_cb, sum_in_cb, bcast_cb, out_out_cb, sum_out_cb, ob_q_subblock, sum_q_subblock, write_q_subblock);
+    } else {
+        salad_correct_fused<sbh_t, sbw_t, dst_size>(
+            out_in_cb, sum_in_cb, bcast_cb, out_out_cb, sum_out_cb, ob_q_subblock, sum_q_subblock, write_q_subblock);
+    }
+#else
+    salad_correct_fused<sbh_t, sbw_t, dst_size>(
+        out_in_cb, sum_in_cb, bcast_cb, out_out_cb, sum_out_cb, ob_q_subblock, sum_q_subblock, write_q_subblock);
+#endif
+}
+
 /**
  * Per-row streaming normalization: matmul_reduce + recip-in-DST + mul_bcast_cols.
  * Consumes (pops) sum and output tiles, writes normalized output.
@@ -875,8 +1022,13 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                     sub_init(cur_max_cb_rt, cb_attention_sink);
                     sub_tiles(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, sink_row_offset + s, 1);
                 } else {
+                    // With fp32 dest-accumulate the row max (srcA) is fp32 while the sink keeps its tensor's format:
+                    // srcB follows the sink for the subtraction and returns to the fp32 intermediates' format
+                    // (no-ops when they match, as in bf16).
+                    reconfig_data_format_srcb(scratch_cb, cb_attention_sink);
                     sub_bcast_scalar_init(cur_max_cb_rt, cb_attention_sink);
                     sub_tiles_bcast_scalar(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, 0, 1);
+                    reconfig_data_format_srcb(cb_attention_sink, scratch_cb);
                 }
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
@@ -1986,14 +2138,14 @@ static void sdpa_inner_loop_step(
                 // sum_q_subblock=salad_row: prev.sum uses cumulative indexing (not popped per-row).
                 if constexpr (has_qktv_remainder) {
                     if (sbh == qktv_remainder_h) {
-                        salad_correct_fused<qktv_remainder_h, vDHt, dst_size>(
+                        salad_correct_row_block<ring_mode, qktv_remainder_h, vDHt, dst_size>(
                             prev.out, prev.sum, cb_exp_max_diff, out_cb, cur.sum, 0, salad_row, w_salad);
                     } else {
-                        salad_correct_fused<qktv_h, vDHt, dst_size>(
+                        salad_correct_row_block<ring_mode, qktv_h, vDHt, dst_size>(
                             prev.out, prev.sum, cb_exp_max_diff, out_cb, cur.sum, 0, salad_row, w_salad);
                     }
                 } else {
-                    salad_correct_fused<qktv_h, vDHt, dst_size>(
+                    salad_correct_row_block<ring_mode, qktv_h, vDHt, dst_size>(
                         prev.out, prev.sum, cb_exp_max_diff, out_cb, cur.sum, 0, salad_row, w_salad);
                 }
             }
