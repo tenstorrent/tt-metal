@@ -1464,4 +1464,6 @@ void kernel_main() {
         // signal this core. Clear only here, never while future handoffs can arrive.
         RotatedQHandoff(rotated_sem_id).reset_after_run();
     }
+    // The next kernel seeds its atomic counter from the register.
+    noc.async_atomic_barrier();
 }
