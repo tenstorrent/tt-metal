@@ -125,10 +125,9 @@ void kernel_main() {
                 read_input_and_grad(r * channel_tiles + c);
             }
         } else {
-            // Unit u is channel tile u % channel_tiles over the row tiles of split u / channel_tiles.
             constexpr uint32_t per_split =
                 ttml::metal::ops::grouped_dynamic_conv::rows_per_split(row_tiles, row_splits);
-            const uint32_t c = u % channel_tiles, r0 = u / channel_tiles * per_split;
+            const uint32_t c = u / row_splits, r0 = u % row_splits * per_split;
             const uint32_t r1 = r0 + per_split < row_tiles ? r0 + per_split : row_tiles;
             for (uint32_t r = r0; r < r1; ++r) {
                 read_input_and_grad(r * channel_tiles + c);

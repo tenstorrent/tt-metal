@@ -14,7 +14,7 @@
 //   0 forward       (row tile, channel tile): out tile
 //   1 d input       (row tile, channel tile): dx = (k_0 * g) + sum_{o >= 1} S_o^T @ (k_o * g)
 //   2 d dynamic     (row tile, group tile):   ddyn_o = sum over the group tile's channel tiles j of (g * S_o x) @ E_j^T
-//   3 d base        (row split, channel tile): fp32 partial dbase = sum over the split's row tiles and o of
+//   3 d base        (channel tile, row split): fp32 partial dbase = sum over the split's row tiles and o of
 //                                              R_o @ (g * S_o x), accumulated in L1
 // ELWMUL here accumulates into DST, and DST starts each tile_regs_acquire zeroed by the previous release.
 
@@ -219,7 +219,7 @@ void kernel_main() {
         } else if constexpr (mode == 2U) {
             grad_dynamic_unit(u % group_tiles);
         } else {
-            const uint32_t r0 = u / channel_tiles * rows_per_split;
+            const uint32_t r0 = u % row_splits * rows_per_split;
             grad_base_unit(r0, r0 + rows_per_split < row_tiles ? r0 + rows_per_split : row_tiles);
         }
     }

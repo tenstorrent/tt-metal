@@ -43,7 +43,9 @@ struct ConstantsLayout {
 };
 
 // d base_kernel's work units: each channel tile's rows are split into `row_splits` runs of `rows_per_split(...)` row
-// tiles (the last may be shorter), and each run gives one fp32 partial that the host sums.
+// tiles (the last may be shorter), and each run gives one fp32 partial that the host sums. Unit u is split
+// u % row_splits of channel tile u / row_splits: a channel tile's splits are consecutive, so the cores start on
+// different channel tiles and their reads spread over the DRAM banks.
 constexpr uint32_t rows_per_split(uint32_t row_tiles, uint32_t row_splits) {
     return (row_tiles + row_splits - 1U) / row_splits;
 }
