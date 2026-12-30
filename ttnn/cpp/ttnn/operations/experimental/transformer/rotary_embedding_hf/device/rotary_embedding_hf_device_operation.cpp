@@ -37,6 +37,16 @@ void RotaryEmbeddingHfDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor.device() == ref_device, "All tensors must be on same device!");
     TT_FATAL(cos.device() == ref_device, "All tensors must be on same device!");
     TT_FATAL(sin.device() == ref_device, "All tensors must be on same device!");
+    // The kernels' format reconfiguration is not MX-aware (rotary_embedding_hf.cpp routes MX operands through
+    // bfloat16), so the device operation itself rejects MX rather than run it unguarded.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor.dtype()) && !tt::tt_metal::is_mx(cos.dtype()) &&
+            !tt::tt_metal::is_mx(sin.dtype()),
+        "rotary_embedding_hf device operation does not support MX operands (input {}, cos {}, sin {}); typecast to "
+        "BFLOAT16 first.",
+        input_tensor.dtype(),
+        cos.dtype(),
+        sin.dtype());
     TT_FATAL(input_tensor.layout() == tt::tt_metal::Layout::TILE, "Input must be tilized");
     TT_FATAL(cos.layout() == tt::tt_metal::Layout::TILE, "Cos must be tilized");
     TT_FATAL(sin.layout() == tt::tt_metal::Layout::TILE, "Sin must be tilized");

@@ -138,7 +138,8 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
         defaults to ``cache_tensor.padded_shape[2]``; pass the kwarg to override it (see
         ``paged_update_cache`` for details). Per-block byte count must be preserved.
         ``paged_fill_cache`` does not perform dtype conversion; it copies prefill K/V
-        tiles into the cache. ``input_tensor.dtype`` must match ``cache_tensor.dtype``.
+        tiles into the cache. ``input_tensor.dtype`` must match ``cache_tensor.dtype``
+        (FLOAT32, BFLOAT16, BFLOAT8_B, BFLOAT4_B or an MX format on Quasar).
         Cast prefill K/V to the cache dtype before calling this op. In contrast,
         ``paged_update_cache`` and ``paged_fused_update_cache`` accept FLOAT32 or
         BFLOAT16 decode inputs and repack them into the cache dtype.

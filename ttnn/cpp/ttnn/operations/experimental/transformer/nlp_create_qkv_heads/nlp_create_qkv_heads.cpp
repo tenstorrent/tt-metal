@@ -222,6 +222,15 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
             "nlp_create_qkv_heads does not support output_tensors with a sub-tile head_dim ({}); the row-major "
             "fallback allocates its own outputs",
             head_dim);
+        // The fallback regroups elements in row major. MX (Quasar) exists in TILE layout only, so the outputs would
+        // silently come back as BFLOAT16: reject it.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor_q.dtype()),
+            "nlp_create_qkv_heads on an MX input ({}) needs a head_dim that is a multiple of TILE_WIDTH ({}), got "
+            "{}: MX tiles can only be moved whole. Typecast to BFLOAT16 first.",
+            input_tensor_q.dtype(),
+            tt::constants::TILE_WIDTH,
+            head_dim);
         return nlp_create_qkv_heads_subtile_head_dim(
             input_tensor_q,
             input_tensor_kv,

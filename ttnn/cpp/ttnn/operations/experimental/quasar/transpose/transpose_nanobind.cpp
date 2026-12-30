@@ -37,9 +37,9 @@ void bind_transpose(nb::module_& mod) {
                 * :attr:`memory_config`: Memory Config of the output tensor
 
             Note:
-                MX tensors (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) support only the N<->C swap (dims 0 and 1 of a
-                rank-4 tensor), which moves whole tiles. Transposes that involve H or W reorder elements inside tiles and
-                are rejected.
+                MX tensors (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) move whole tiles only for the N<->C swap (dims 0 and 1
+                of a rank-4 tensor). Every other transpose that moves data runs in bfloat16 and is packed back to MX,
+                which re-quantizes the result; it supports interleaved input and output only.
         )doc";
 
     ttnn::bind_function<"transpose", "ttnn.experimental.quasar.">(

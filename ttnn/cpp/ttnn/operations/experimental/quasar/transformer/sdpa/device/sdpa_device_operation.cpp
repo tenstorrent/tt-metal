@@ -36,10 +36,18 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
         TT_FATAL(input_tensor->storage_type() == StorageType::DEVICE, "Operands to SDPA need to be on device");
         TT_FATAL(input_tensor->is_allocated(), "Operands to SDPA need to be allocated in buffers on device");
         TT_FATAL((input_tensor->layout() == Layout::TILE), "Inputs to SDPA must be tilized");
+        // MX (OCP microscaling) Q / K / V: the unpacker expands them to Float16_b and every intermediate ring is
+        // Float16_b / Float32, so only the final pack into the output (Q's dtype) is MX. MXFP4 is rejected: the
+        // matmul unpacks it as the 2x-packed src format, which cannot be transposed (K is) and is not undone
+        // (mm_uninit) before the eltwise / reduce steps that share the kernel.
+        TT_FATAL(
+            input_tensor->dtype() != DataType::MXFP4,
+            "SDPA does not support MXFP4 inputs: the matmul's 2x-packed MXFP4 src format is not undone before the "
+            "softmax steps and cannot be transposed. Use another MX format or BFLOAT16.");
         TT_FATAL(
             input_tensor->dtype() == DataType::BFLOAT16 || input_tensor->dtype() == DataType::BFLOAT8_B ||
-                input_tensor->dtype() == DataType::BFLOAT4_B,
-            "Data type of input tensor must be BFLOAT16, BFLOAT8_B, or BFLOAT4_B and is {}",
+                input_tensor->dtype() == DataType::BFLOAT4_B || tt::tt_metal::is_mx(input_tensor->dtype()),
+            "Data type of input tensor must be BFLOAT16, BFLOAT8_B, BFLOAT4_B or MX (except MXFP4) and is {}",
             input_tensor->dtype());
         TT_FATAL(!input_tensor->is_sharded(), "Operands to SDPA need to be DRAM/L1 interleaved");
     }
@@ -150,7 +158,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             TT_FATAL(
                 mask.dtype() == DataType::BFLOAT16 || mask.dtype() == DataType::BFLOAT8_B ||
                     mask.dtype() == DataType::BFLOAT4_B,
-                "When mask is provided to SDPA, it must be in BF16, BFP8, or BFP4 dataformat");
+                "When mask is provided to SDPA, it must be in BF16, BFP8, or BFP4 dataformat (MX masks are not "
+                "supported: an MX element cannot hold -inf), got {}",
+                mask.dtype());
 
             TT_FATAL(
                 mask.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
@@ -396,7 +406,8 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             TT_FATAL(
                 attention_sink.dtype() == DataType::BFLOAT16 || attention_sink.dtype() == DataType::BFLOAT8_B ||
                     attention_sink.dtype() == DataType::BFLOAT4_B,
-                "Attention sink must be in BF16, BFP8, or BFP4 dataformat");
+                "Attention sink must be in BF16, BFP8, or BFP4 dataformat (MX is not supported), got {}",
+                attention_sink.dtype());
             TT_FATAL(
                 attention_sink.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
                 "Attention sink must be in DRAM");

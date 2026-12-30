@@ -45,9 +45,11 @@ void validate_data_tensor(const ttnn::Tensor& tensor, const std::string& name) {
     // BFLOAT8_B for production, BFLOAT16 for the PCC-comparison test path. The op is byte-level
     // tile-copy (no math on the data), so the kernels work for either dtype as long as global
     // and local agree (checked separately at the call site).
+    // MX (OCP microscaling) tiles are copied whole at their own tile size like the block-float ones.
     TT_FATAL(
-        tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tensor.dtype() == tt::tt_metal::DataType::BFLOAT16,
-        "{} must be BFLOAT8_B or BFLOAT16, got {}",
+        tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
+            tt::tt_metal::is_mx(tensor.dtype()),
+        "{} must be BFLOAT8_B or BFLOAT16 (or an MX format), got {}",
         name,
         tensor.dtype());
     TT_FATAL(tensor.layout() == tt::tt_metal::Layout::TILE, "{} must be TILE layout, got {}", name, tensor.layout());

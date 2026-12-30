@@ -5,6 +5,7 @@
 #include "paged_fill_cache_device_operation.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/mesh_device_operation_utils.hpp"
@@ -32,10 +33,14 @@ void PagedFillCacheDeviceOperation::validate_on_program_cache_miss(
     // paged_fill_cache is a raw tile-copy fill path: it does not convert input
     // K/V into the cache dtype. Callers must cast prefill K/V to the destination
     // cache dtype before calling this op.
+    // MX (Quasar) tiles are copied whole, like the block-float ones: the kernels size pages with the format's real tile
+    // size and never look inside a tile.
     TT_FATAL(
         cache_tensor.dtype() == DataType::FLOAT32 || cache_tensor.dtype() == DataType::BFLOAT16 ||
-            cache_tensor.dtype() == DataType::BFLOAT8_B || cache_tensor.dtype() == DataType::BFLOAT4_B,
-        "Data type of cache tensor for paged_fill_cache must be FLOAT32, BFLOAT16, BFLOAT8_B, or BFLOAT4_B and is {}",
+            cache_tensor.dtype() == DataType::BFLOAT8_B || cache_tensor.dtype() == DataType::BFLOAT4_B ||
+            tt::tt_metal::is_mx(cache_tensor.dtype()),
+        "Data type of cache tensor for paged_fill_cache must be FLOAT32, BFLOAT16, BFLOAT8_B, BFLOAT4_B, or an MX "
+        "format and is {}",
         cache_tensor.dtype());
     TT_FATAL(
         input_tensor.dtype() == cache_tensor.dtype(),

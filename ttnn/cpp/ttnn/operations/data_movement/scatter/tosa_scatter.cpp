@@ -49,11 +49,17 @@ Tensor pre_tosa_scatter_transform_tensor(
     return ttnn::unsqueeze_to_4D(processed_tensor);
 }
 
-Tensor post_tosa_scatter_transform_tensor(Tensor& output_tensor, const Layout& original_layout) {
+Tensor post_tosa_scatter_transform_tensor(
+    Tensor& output_tensor, const Layout& original_layout, const DataType original_dtype) {
     Tensor processed_tensor = ttnn::transpose(output_tensor, W_DIMENSION, LAST_DIMENSION);
     processed_tensor = ttnn::squeeze_from_4D(processed_tensor, INPUT_RANK_CONSTRAINT);
     if (original_layout != Layout::ROW_MAJOR) {
-        processed_tensor = ttnn::to_layout(processed_tensor, original_layout);
+        // An MX input (Quasar) was untilized to bfloat16 on the way in; pack the result back to the input's MX
+        // format while tilizing, so the output keeps the input dtype.
+        processed_tensor = ttnn::to_layout(
+            processed_tensor,
+            original_layout,
+            tt::tt_metal::is_mx(original_dtype) ? std::optional<DataType>(original_dtype) : std::nullopt);
     }
 
     return processed_tensor;
@@ -164,7 +170,8 @@ Tensor tosa_scatter(
         final_memory_config,
         operations::data_movement::scatter::ScatterReductionType::INVALID,
         std::nullopt);
-    return operations::data_movement::post_tosa_scatter_transform_tensor(output, input_tensor.layout());
+    return operations::data_movement::post_tosa_scatter_transform_tensor(
+        output, input_tensor.layout(), input_tensor.dtype());
 }
 
 }  // namespace ttnn

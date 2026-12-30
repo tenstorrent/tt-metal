@@ -55,6 +55,21 @@ void InterleavedToShardedPartialDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to shard need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
+    // The shard is addressed as a run of tiles of the format's tile size. An MX tile (Quasar: 32 B of block exponents
+    // plus the elements) is not a multiple of every buffer alignment; a shard whose pages are padded up to the
+    // alignment would be written at the wrong offsets, so reject that buffer type.
+    if (tt::tt_metal::is_mx(output_dtype)) {
+        const uint32_t mx_tile_size = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype));
+        const uint32_t alignment =
+            input_tensor.device()->allocator()->get_alignment(operation_attributes.output_mem_config.buffer_type());
+        TT_FATAL(
+            mx_tile_size % alignment == 0,
+            "interleaved_to_sharded_partial: an MX output ({}) is not supported in this buffer type: the {} B tile is "
+            "not a multiple of the {} B buffer alignment; shard it into L1",
+            output_dtype,
+            mx_tile_size,
+            alignment);
+    }
 
     TT_FATAL(
         input_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,

@@ -57,6 +57,11 @@ void bind_pad(nb::module_& mod) {
             TILE layout does not support front padding: every "before" value must be 0. Depending on the execution
             path, ``BFLOAT8_B`` input may be padded through a ``BFLOAT16`` typecast.
 
+            On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout with interleaved
+            input and output memory. It is padded natively only with whole zero tiles (``value`` 0, rank 2 to 4, a
+            tile-aligned input and padding that is a multiple of the tile size in the last two dimensions). Every other
+            MX pad runs in ``BFLOAT16`` and is packed back to MX, which re-quantizes the result.
+
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; ROW_MAJOR HEIGHT_SHARDED and WIDTH_SHARDED inputs are also accepted in DRAM

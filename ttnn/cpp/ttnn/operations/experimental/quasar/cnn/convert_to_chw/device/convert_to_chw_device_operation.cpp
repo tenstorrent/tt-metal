@@ -28,6 +28,15 @@ void ConvertToCHWDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input.is_sharded(), "Input tensor must be sharded");
 
+    // An MX (OCP microscaling) input is unpacked to Float16_b, transposed and untilized like any other tile, but the
+    // output is row-major and MX exists in TILE layout only, so the output dtype has to be given explicitly.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(args.dtype),
+        "Quasar convert_to_chw produces a row-major output, which cannot be MX ({}); for an MX input ({}) pass "
+        "dtype=BFLOAT16",
+        args.dtype,
+        input.dtype());
+
     const auto& input_shard_spec = input.memory_config().shard_spec().value();
     TT_FATAL(
         input_shard_spec.shape[0] % TILE_HEIGHT == 0,

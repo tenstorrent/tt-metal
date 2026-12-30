@@ -72,10 +72,11 @@ void ExtractDeviceOperation::validate_on_program_cache_miss(
     // uses BFLOAT8_B; BFLOAT16 is needed for the PCC-comparison test path (bf16 everywhere).
     TT_FATAL(global_tensor.storage_type() == ttnn::StorageType::DEVICE, "global_tensor must be on device");
     TT_FATAL(global_tensor.is_allocated(), "global_tensor must have a buffer");
+    // MX (OCP microscaling) tiles are copied whole at their own tile size like the block-float ones.
     TT_FATAL(
         global_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
-            global_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16,
-        "global_tensor must be BFLOAT8_B or BFLOAT16, got {}",
+            global_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 || tt::tt_metal::is_mx(global_tensor.dtype()),
+        "global_tensor must be BFLOAT8_B or BFLOAT16 (or an MX format), got {}",
         global_tensor.dtype());
     TT_FATAL(
         global_tensor.layout() == tt::tt_metal::Layout::TILE,
