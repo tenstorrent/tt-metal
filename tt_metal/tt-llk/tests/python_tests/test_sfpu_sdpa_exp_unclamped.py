@@ -13,7 +13,7 @@ clamped reference (`_sfpu_exp_21f_bf16_`) clamps xlog2 = val/ln2 + 127 into
 val <= 0, so the upper half of that clamp is dead code and dropping it saves an
 SFPLOADI + clamp per element.
 
-The contract this test pins down is therefore "identical to exp() over the
+The contract this test pins down is therefore "matches exp() over the
 domain the caller actually uses":
   * val in [-20, 0]    -- the SDPA domain (exponent of a negative score delta),
   * val in [-88, 0]    -- down to the surviving lower clamp,
@@ -175,7 +175,7 @@ def test_sfpu_sdpa_exp_unclamped(
     input_range=runtime(INPUT_RANGES),
 )
 def test_sfpu_sdpa_exp_unclamped_bf16_rounding(formats, input_range):
-    """The store rounds y to nearest, ties away (the leaf's convert<vFloat16b>), not truncates.
+    """The store rounds y to nearest (the leaf's convert<vFloat16b>), not truncates.
 
     The main test's default tolerance spans several bf16 steps, so a truncating store passes it.
     Here the same input runs twice, packed to Float32 so the packer adds no rounding: an FP32 Dest

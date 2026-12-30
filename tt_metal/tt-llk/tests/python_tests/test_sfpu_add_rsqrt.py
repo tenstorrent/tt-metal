@@ -390,7 +390,7 @@ def test_sfpu_add_rsqrt_input_scale(
     typed_bf16_store=[False, True],
 )
 def test_sfpu_add_rsqrt_bf16_rounding(approx, typed_bf16_store):
-    """With a 16-bit Dest the functor stores y rounded to nearest, ties away, not truncated.
+    """With a 16-bit Dest the functor stores y rounded to nearest, not truncated.
 
     One bf16 step is inside every Float16_b rtol above, so a truncating store passes the main
     sweep. Here the same bf16 input runs twice, packed to Float32 so the packer adds no rounding:
