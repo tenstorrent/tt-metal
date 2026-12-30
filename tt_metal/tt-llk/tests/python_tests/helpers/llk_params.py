@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import namedtuple
-from enum import Enum, IntFlag, auto
+from enum import Enum, IntEnum, IntFlag, auto
 
 import torch
 
@@ -529,6 +529,25 @@ class DataLayout(Enum):
 
     TILE = "TILE"
     ROW_MAJOR = "ROW_MAJOR"
+
+
+class BcastKernel(IntEnum):
+    """The entry points of ``ckernel_sfpu_binary_bcast.h``, in the order of the
+    ``BCAST_KERNEL_*`` constants in ``quasar/sfpu_binary_bcast_quasar_test.cpp``.
+
+    One source of truth for the Python side: :class:`SFPU_BCAST_KERNEL` and the test's
+    ``KERNELS`` table both name members here instead of repeating the bare index. Keep the
+    values in step with that C++ list. Its ``static_assert`` only checks the upper bound, so a
+    wrong index runs a different kernel without failing.
+    """
+
+    COL_FULL = 0
+    COL_ROWS_0_15 = 1
+    COL_BAND = 2
+    NORMALIZE_COL = 3
+    NORMALIZE_COL_TWO_TILES = 4
+    RESIDUAL_NORMALIZE_COL = 5
+    NORMALIZE_SCALAR = 6
 
 
 class ReduceOrder(Enum):

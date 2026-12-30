@@ -19,10 +19,12 @@ from helpers.llk_params import (
     MathOperation,
     ReduceDimension,
     ReducePool,
+    TopKSortDirection,
     Transpose,
 )
 
 from .pipelines.sfpu import SfpuOp
+from .pipelines.sfpu_topk import TopKStage
 
 if TYPE_CHECKING:
     from .arch import ArchProfile
@@ -42,6 +44,7 @@ class Op(Enum):
     EltwiseBinaryReuseDest = auto()
     Reduce = auto()
     Sfpu = auto()
+    TopK = auto()
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,21 @@ class SfpuSpec:
         )
 
 
+@dataclass(frozen=True)
+class TopKSpec:
+    """``Op.TopK``. `k` and `sort_direction` are the kernel's ``TOPK_K`` and
+    ``TOPK_SORT_DIRECTION``. `stage` picks the result tile a run packs, the
+    values or their indices, as each packs in its own format."""
+
+    k: int
+    sort_direction: TopKSortDirection
+    stage: TopKStage
+    OP: ClassVar[Op] = Op.TopK
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.k, self.sort_direction, self.stage, arch=arch)
+
+
 #: One spec per operation, naming its arguments with their types.
 OP_SPECS = (
     DataCopySpec,
@@ -179,6 +197,7 @@ OP_SPECS = (
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
     SfpuSpec,
+    TopKSpec,
 )
 
 OpSpec = Union[
@@ -188,6 +207,7 @@ OpSpec = Union[
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
     SfpuSpec,
+    TopKSpec,
 ]
 
 
@@ -201,4 +221,5 @@ __all__ = [
     "OpSpec",
     "ReduceSpec",
     "SfpuSpec",
+    "TopKSpec",
 ]

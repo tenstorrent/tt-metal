@@ -21,8 +21,15 @@ from dataclasses import dataclass
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import SfpuBcastColGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuBinaryBcast,
+    SfpuModel,
+    SfpuSpec,
+    get_golden,
+)
 from helpers.llk_params import (
+    BcastKernel,
     MathOperation,
     PerfRunType,
     UnpackerEngine,
@@ -35,6 +42,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -45,7 +53,6 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
-    BcastKernel,
 )
 from helpers.tile_constants import MAX_NUM_FACES, MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -158,6 +165,29 @@ def _dest_tiles(kernel: str, data_format: DataFormat, seed: int) -> list:
     return tiles
 
 
+def _bcast_golden(kernel, format_variant, buffer_A, binop, data_band, bcast_band):
+    """The four Dest tiles after the kernel, packed and untilized, as the heavyweight golden
+    models them. Dest holds the SFPU source format of the variant. The Simplified model agrees
+    with Granular bit for bit and is several times faster."""
+    formats = format_variant.formats
+    dest_format = format_variant.sfpu_src
+    op = SfpuBinaryBcast(
+        kernel, binop=_BINOPS[binop], data_band=data_band, bcast_band=bcast_band
+    )
+    packed = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        buffer_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    return [
+        untilize_block(tile, formats.output_format, _TILE_DIMS).flatten()
+        for tile in packed.reshape(_TILE_CNT, MAX_TILE_ELEMENTS)
+    ]
+
+
 def _run_sfpu_bcast(
     kernel: str,
     format_variant,
@@ -178,15 +208,6 @@ def _run_sfpu_bcast(
         for index, role in enumerate(spec.roles):
             if role in ("column", "mean", "inv_std"):
                 dest[index] = _poison_unread_lanes(dest[index], kernel)
-
-    golden = get_golden_generator(SfpuBcastColGolden)(
-        kernel,
-        dest,
-        formats.output_format,
-        binop=binop,
-        data_band=data_band,
-        bcast_band=bcast_band,
-    )[checked_tile].flatten()
 
     buffer_A = torch.cat(
         [
@@ -237,7 +258,11 @@ def _run_sfpu_bcast(
     )
     format_variant.apply_formats(configuration.formats_config)
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     result = configuration.run().result
+    golden = _bcast_golden(
+        spec.index, format_variant, buffer_A, binop, data_band, bcast_band
+    )[checked_tile]
     res_tensor = untilize_block(
         result_tensor(result, formats.output_format, golden),
         formats.output_format,

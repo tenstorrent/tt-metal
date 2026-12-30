@@ -1310,13 +1310,52 @@ class DestBlockOp(Protocol):
         """The block's tiles, in the format `dest_format_after` gives."""
 
 
-#: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add, MultiDestOp, DestBlockOp]
+@runtime_checkable
+class TileOp(Protocol):
+    """An op on one Dest tile at a time, in place."""
 
-#: The ops `SfpuGolden` runs on SrcS and the ones it runs on one Dest tile.
-#: Any `MultiDestOp` runs on several Dest tiles.
-_SRCS_OPS = (Square, Add)
-_DEST_OPS = (Typecast, Fill, Square, BinopWithScalar)
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Whether the op runs on the SFPU, rather than being the copy alone."""
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest holds once the op has run on `dest_format`."""
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The tile, as the new Dest."""
+
+
+@runtime_checkable
+class SrcsTileOp(Protocol):
+    """An op from SrcS slots 0 to `inputs` - 1 into the output slot."""
+
+    inputs: int
+
+    def apply_srcs(
+        self,
+        blocks: "DataTransferBlocks",
+        inputs: Sequence[torch.Tensor],
+        srcs_format: DataFormat,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The output slot."""
+
+
+#: An op `SfpuGolden` runs on each tile in Dest, or in SrcS.
+SfpuOp = Union[TileOp, SrcsTileOp, MultiDestOp, DestBlockOp]
+
+#: The ops `SfpuGolden` runs on SrcS and the ones it runs on Dest. An op
+#: that is its own module (``pipelines/sfpu_<name>.py``) is one of these by
+#: its shape, so this module never imports it.
+_SRCS_OPS = (SrcsTileOp,)
+_DEST_OPS = (TileOp, MultiDestOp, DestBlockOp)
 
 
 class SfpuGolden(Golden):
@@ -1345,7 +1384,7 @@ class SfpuGolden(Golden):
         if unpack_to_srcs:
             modelled = isinstance(op, _SRCS_OPS)
         else:
-            modelled = isinstance(op, (_DEST_OPS, MultiDestOp, DestBlockOp))
+            modelled = isinstance(op, _DEST_OPS)
         if not modelled:
             where = "SrcS" if unpack_to_srcs else "Dest"
             raise ValueError(f"{type(op).__name__} on {where} is not modelled")
@@ -1542,7 +1581,9 @@ __all__ = [
     "MultiDestOp",
     "SfpuGolden",
     "SfpuOp",
+    "SrcsTileOp",
     "Square",
+    "TileOp",
     "Typecast",
     "Where",
     "harness_boot",
