@@ -19,8 +19,8 @@
 //   send_strip    steps 0 .. G-2: each 20-tile strip as packets of `packet_tiles` into the downstream chip's landing
 //                 (same address on every chip); the last packet of every `inc_every`-th strip (and of the last
 //                 strip) is a fused write + increment of the downstream port's arrival counter. L1 landing
-//                 (MRS_L1_LAND): strip gs of a stream goes to slot gs of the downstream core's landing shard (its
-//                 cb_landed_strip); DRAM landing: to the stream's landing pages.
+//                 (MRS_L1_LAND): strip gs of a stream goes to slot gs of the downstream core's
+//                 cb_landed_strip; DRAM landing: to the stream's landing pages.
 //   (the own block, step G-1, is the downstream final cores' work: the sender counts its strips on their counters,
 //   per packet with the L1 landing)
 // Final core (direction d, link l) — MRS_FINAL:
@@ -283,7 +283,6 @@ void kernel_main() {
     (void)num_flags;
 
     size_t a = 0;
-    const uint32_t landing_addr = get_arg_val<uint32_t>(a++);
     const uint32_t arrival_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
     const uint32_t flag_addr = get_arg_val<uint32_t>(a++);
@@ -300,9 +299,13 @@ void kernel_main() {
     const uint32_t tile_bytes = get_tile_size(cb_sum_strip);
 #ifndef MRS_L1_LAND
     constexpr auto land_args = TensorAccessorArgs<11>();
+    const uint32_t landing_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_writer_common::LANDING_ADDR);
     const auto landing = TensorAccessor(land_args, landing_addr, land_page_bytes);
 #else
     const uint32_t strip_bytes = strip_tiles * tile_bytes;
+    // cb_landed_strip is the first circular buffer of every port and final core, on every chip: the downstream core's
+    // starts where this core's does (this RISC never pushes it, so its write pointer stays at the start).
+    const uint32_t landing_addr = get_write_ptr(mrs_args::strip_cb::LANDED_STRIP);
     (void)land_base;
 #endif
 

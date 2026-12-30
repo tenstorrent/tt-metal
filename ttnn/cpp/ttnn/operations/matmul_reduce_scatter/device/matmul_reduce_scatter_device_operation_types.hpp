@@ -58,6 +58,8 @@ struct MatmulReduceScatterInputs {
     const Tensor& weight;
     // Preallocated outputs, one per output in return order (1 without a split, 2 with one); empty: allocate.
     const std::vector<std::optional<Tensor>>& output_tensors;
+    // DRAM landing pages of this call (landing_spec_of), allocated by the entry; none when the plan lands in L1.
+    std::optional<Tensor> landing;
 };
 
 // One output, or two with split_width (lo, hi).

@@ -12,7 +12,8 @@
 //               without writing it hands the same tiles to compute (the ring wraps onto the same L1).
 //   signal_unit after the round's 4x1 output is packed: write (round + 1) into my progress flag on the port that owns
 //               the unit (direction of the column unit, link of my grid row). The port reads the unit from my
-//               cb_partial_out slot (an L1 tensor: its address is known on the host) once the flag covers it.
+//               cb_partial_out slot (an the first circular buffer of these cores, so at the ports' first buffer's
+//               address) once the flag covers it.
 //
 // Port core (direction d, link l) — steps 0 .. G-2; final core (d, l) — step G-1 (the own block), same code:
 //   gather_strip       per (step t, half column c of my link: c = l, l + L, ...): the column's unit from every grid row
@@ -20,10 +21,10 @@
 //                      round. Links split the half's columns (not its rows): the four final cores then store four
 //                      different output columns, i.e. four different DRAM banks, at a time.
 //   load_landed_strip  steps >= 1: the strip upstream sent at its step t - 1, once the arrival counter covers it. L1
-//                      landing (MRS_L1_LAND): cb_landed_strip is backed by the landing shard and the upstream port
-//                      wrote the strip at its write slot (landed strip g of the call at slot g), so this is a reserve +
-//                      push, no copy. DRAM landing: read from my landing pages into cb_landed_strip. With the L1
-//                      landing the own-block stream (final core, step G-1) is counted per packet: the own strip is
+//                      landing (MRS_L1_LAND): cb_landed_strip holds every landed strip of the call and the upstream
+//                      port wrote the strip at its write slot (landed strip g of the call at slot g), so this is a
+//                      reserve + push, no copy. DRAM landing: read from my landing pages into cb_landed_strip. With the
+//                      L1 landing the own-block stream (final core, step G-1) is counted per packet: the own strip is
 //                      pushed first, then each landed packet as it arrives, so the final add starts on the first
 //                      packet.
 //   Step 0 (chain start) goes straight to the sender (cb_pass_strip); later steps go to compute (add).
@@ -214,10 +215,11 @@ void kernel_main() {
     constexpr uint32_t strips_per_step = Ht / num_links;  // link l owns the half columns c = l, l + L, ...
     static_assert(strip_tiles == mm_rows * unit_tiles && Ht % num_links == 0);
 
-    const uint32_t partial_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::PARTIAL_ADDR);
+    // cb_partial_out on the matmul cores and cb_landed_strip here are each their cores' first circular buffer, so both
+    // start at the same L1 address (nothing pushed yet: the write pointer is the buffer's start).
+    const uint32_t partial_addr = get_write_ptr(cb_landed_strip);
     const uint32_t flag_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::FLAG_ADDR);
     const uint32_t arrival_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::ARRIVAL_ADDR);
-    const uint32_t landing_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::LANDING_ADDR);
     size_t a = mrs_args::strip_port_reader_rt::LAND_BASE;
     const uint32_t land_base = get_arg_val<uint32_t>(a++);
     const uint32_t d = get_arg_val<uint32_t>(a++);
@@ -237,9 +239,9 @@ void kernel_main() {
     const uint32_t unit_bytes = unit_tiles * tile_bytes;
 #ifndef MRS_L1_LAND
     constexpr auto land_args = TensorAccessorArgs<15>();
+    const uint32_t landing_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::LANDING_ADDR);
     const auto landing = TensorAccessor(land_args, landing_addr, land_page_bytes);
 #else
-    (void)landing_addr;
     (void)land_base;
 #endif
     volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag_addr);

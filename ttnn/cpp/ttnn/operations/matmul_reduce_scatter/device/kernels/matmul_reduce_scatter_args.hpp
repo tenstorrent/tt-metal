@@ -98,9 +98,10 @@ namespace strip_cb {
 constexpr uint32_t ACT_BAND = 0;
 constexpr uint32_t WEIGHT_BLOCK = 1;
 constexpr uint32_t OWN_STRIP = 2;
-constexpr uint32_t LANDED_STRIP = 3;  // backed by the per-mesh L1 landing tensor when land_l1
+constexpr uint32_t LANDED_STRIP =
+    3;  // the ports' first buffer (its start = PARTIAL_OUT's); L1 landing: a call's landed strips
 constexpr uint32_t PASS_STRIP = 4;
-constexpr uint32_t PARTIAL_OUT = 16;  // backed by the per-mesh L1 partial tensor
+constexpr uint32_t PARTIAL_OUT = 16;  // the matmul cores' first buffer, read by the ports at LANDED_STRIP's start
 constexpr uint32_t SUM_STRIP = 17;
 constexpr uint32_t MM_INTERM = 24;  // only when KB < Kt
 constexpr uint32_t MAX_ID = MM_INTERM;
@@ -207,7 +208,7 @@ enum : uint32_t {
 };
 }  // namespace strip_port_reader_ct
 namespace strip_port_reader_common {
-enum : uint32_t { PARTIAL_ADDR, FLAG_ADDR, ARRIVAL_ADDR, LANDING_ADDR, COUNT };
+enum : uint32_t { FLAG_ADDR, ARRIVAL_ADDR, LANDING_ADDR, COUNT };  // LANDING_ADDR: DRAM landing only, else 0
 }  // namespace strip_port_reader_common
 namespace strip_port_reader_rt {
 // MM_XY: mm_cols virtual x, then mm_rows virtual y
@@ -232,9 +233,11 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace strip_port_writer_ct
+namespace strip_port_writer_common {
+enum : uint32_t { LANDING_ADDR, COUNT };  // DRAM landing only, else 0
+}  // namespace strip_port_writer_common
 namespace strip_port_writer_rt {
 enum : uint32_t {
-    LANDING_ADDR,
     ARRIVAL_ADDR,
     READY_ADDR,
     FLAG_ADDR,
