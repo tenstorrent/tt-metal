@@ -70,7 +70,7 @@ from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 from models.demos.minimax_m3.tt.packed_rows import packed_real_rows, packed_routed_pad_rows
 
-from .drafter import DRAFTER_CACHE_VERSION, ErgoDrafterPrefill, dspark_tensors
+from .drafter import ErgoDrafterPrefill, drafter_cache_name, dspark_tensors
 from .expert_placement import COPIES_PER_LINK, copy_route
 from .layer import ErgoDecoderLayer
 from .moe import ErgoMoE, label_slot
@@ -232,7 +232,7 @@ class ErgoModel:
         if config.drafter is not None:
             missing = set(config.drafter.target_layer_ids) - set(self.layer_ids)
             assert not missing, f"the drafter taps layers {sorted(missing)} this rank does not build"
-            name = f"dspark-{config.drafter.fingerprint}-v{DRAFTER_CACHE_VERSION}"
+            name = drafter_cache_name(config.drafter)
             state = self._state(name, lambda: dspark_tensors(config.drafter))
             self.drafter = ErgoDrafterPrefill(
                 mesh_device, config.drafter, config, ccl_manager, self.mesh_config, state, self.cache_dir / name

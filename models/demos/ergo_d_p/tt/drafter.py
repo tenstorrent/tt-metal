@@ -42,6 +42,11 @@ from .config import DsparkConfig
 DRAFTER_CACHE_VERSION = 2
 
 
+def drafter_cache_name(config: DsparkConfig) -> str:
+    """The drafter's weight cache directory under the model's, keyed on its checkpoint and layouts."""
+    return f"dspark-{config.fingerprint}-v{DRAFTER_CACHE_VERSION}"
+
+
 def dspark_tensors(config: DsparkConfig) -> dict[str, torch.Tensor]:
     """The checkpoint tensors the context K/V need: fc, hidden_norm and every layer's k/v projections and k_norm."""
     names = ["fc.weight", "hidden_norm.weight"] + [
