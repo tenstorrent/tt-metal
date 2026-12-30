@@ -66,14 +66,9 @@ void kernel_main() {
     const uint32_t t_front_pad = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t logical_h = get_arg_val<uint32_t>(arg_idx++);        // 0 = no masking
     const uint32_t device_h_offset = get_arg_val<uint32_t>(arg_idx++);  // device_index * h_in
-    const uint32_t logical_w = get_arg_val<uint32_t>(arg_idx++);        // 0 = no masking
-    const uint32_t device_w_offset = get_arg_val<uint32_t>(arg_idx++);  // w_device_index * num_interior_sticks
 
     const uint32_t h_out = h_pad_top + h_in + h_pad_bot;
     const bool do_h_masking = (logical_h > 0);
-    const bool do_w_masking = (logical_w > 0);
-    // Columns at a global index >= logical_w are zeros, as in the local_copy_writer.
-    auto w_masked = [&](uint32_t input_col) { return do_w_masking && (device_w_offset + input_col >= logical_w); };
 
     const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address);
     const auto src_accessor = TensorAccessor(src_args, input_tensor_address);
@@ -102,13 +97,13 @@ void kernel_main() {
 
             if (is_first_chip) {
                 cb_output.reserve_back(1);
-                // direction=0: replicate leftmost input col; direction=1: rightmost
-                const uint32_t edge_col = direction ? (num_interior_sticks - 1) : 0;
-                if (is_t_front || h_masked || is_padding_zeros || w_masked(edge_col)) {
+                if (is_t_front || h_masked || is_padding_zeros) {
                     zeroPad<stick_size>(noc_obj, cb_output);
                     noc_obj.async_read_barrier();
                 } else {
-                    uint32_t src_stick = input_row_base + edge_col;
+                    // direction=0: replicate leftmost input col; direction=1: rightmost
+                    uint32_t input_col = direction ? (num_interior_sticks - 1) : 0;
+                    uint32_t src_stick = input_row_base + input_col;
                     noc_obj.async_read(src_accessor, cb_output, stick_size, {.page_id = src_stick}, {});
                     noc_obj.async_read_barrier();
                 }
@@ -121,13 +116,13 @@ void kernel_main() {
                 // (is_first_chip branch above), never inter-device boundaries.
                 for (uint32_t pad_id = padding; pad_id > 0; pad_id--) {
                     cb_output.reserve_back(1);
-                    // direction=0: send rightmost boundary cols (W_in - pad_id)
-                    // direction=1: send leftmost boundary cols (padding - pad_id)
-                    const uint32_t input_col = direction ? (padding - pad_id) : (num_interior_sticks - pad_id);
-                    if (is_t_front || h_masked || w_masked(input_col)) {
+                    if (is_t_front || h_masked) {
                         zeroPad<stick_size>(noc_obj, cb_output);
                         noc_obj.async_read_barrier();
                     } else {
+                        // direction=0: send rightmost boundary cols (W_in - pad_id)
+                        // direction=1: send leftmost boundary cols (padding - pad_id)
+                        uint32_t input_col = direction ? (padding - pad_id) : (num_interior_sticks - pad_id);
                         uint32_t src_stick = input_row_base + input_col;
                         noc_obj.async_read(src_accessor, cb_output, stick_size, {.page_id = src_stick}, {});
                         noc_obj.async_read_barrier();

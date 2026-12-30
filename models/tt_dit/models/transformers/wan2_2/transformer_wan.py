@@ -272,11 +272,6 @@ class WanTransformerBlock(Module):
                 compute_kernel_config=self.ff_compute_kernel_config,
                 parallel_config=self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
-                # With a row capacity, one program and no buffer pair of its own per row count: the
-                # blockings come from the capacity, and the reduce-scatter allocates its output.
-                config_rows=self.row_capacity,
-                ff2_use_persistent_buffer=self.row_capacity is None
-                or bool(__import__("os").environ.get("WAN_SCRATCH_FF2_PERSISTENT")),
             )
 
         return spatial_1BND
@@ -394,7 +389,6 @@ class WanTransformer3DModel(Module):
             patch_size[0] * patch_size[1] * patch_size[2] * self.out_channels,
             bias=True,
             mesh_device=mesh_device,
-            row_independent_matmul_config=row_capacity is not None,
         )
 
         self.scale_shift_table = Parameter(
@@ -838,9 +832,8 @@ class WanTransformer3DModel(Module):
         )
         # Block outputs may live in CCL ping-pong buffers; take a private copy so the value
         # survives the middle blocks (needed for the Bn residual in `cache_body`). With a row
-        # capacity, an `add` of zero copies it (only -0.0 becomes +0.0), since `clone` builds a
-        # program per row count and binary ops don't.
-        spatial_1BND = ttnn.clone(spatial_1BND) if self.row_capacity is None else ttnn.add(spatial_1BND, 0.0)
+        # capacity, `identity` copies it, since unary programs don't key on the row count.
+        spatial_1BND = ttnn.clone(spatial_1BND) if self.row_capacity is None else ttnn.identity(spatial_1BND)
 
         fn_residual_1BND = ttnn.subtract(spatial_1BND, spatial_0_1BND)
         ttnn.deallocate(spatial_0_1BND)

@@ -875,7 +875,6 @@ class CCLManager:
         logical_h: int = 0,
         t_front_pad: int = 0,
         runtime_shape: bool = False,
-        logical_w: int = 0,
     ) -> ttnn.Tensor:
         barrier_sem = self.get_barrier_semaphore(axes[0])
 
@@ -902,7 +901,6 @@ class CCLManager:
             logical_h=logical_h,
             t_front_pad=t_front_pad,
             runtime_shape=runtime_shape,
-            logical_w=logical_w,
         )
 
     def reset_global_semaphores(self):
@@ -1014,22 +1012,6 @@ class CCLManager:
             shape = (1,) * (4 - rank) + shape
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
-
-        if runtime_rows and not use_persistent_buffer and dim == 2 and tensor.layout == ttnn.TILE_LAYOUT:
-            # all_gather_async takes its composite path (all_broadcast and concat) for rows that are not
-            # whole tiles, and its minimal path for whole tiles, so a size whose rows are whole tiles
-            # would build the minimal path's program. Both steps here key only on the row width.
-            parts = ttnn.all_broadcast(
-                tensor,
-                cluster_axis=mesh_axis,
-                num_links=self.num_links,
-                topology=self.get_topology(mesh_axis),
-                runtime_rows=True,
-            )
-            tensor = ttnn.concat(parts, dim=dim, runtime_rows=True)
-            if rank < 4:
-                tensor = ttnn.reshape(tensor, list(tuple(tensor.shape)[4 - rank :]))
-            return tensor
 
         params = self.get_ag_hyperparams(shape, rows=hyperparam_rows) if use_hyperparams else {}
         if num_workers_per_link is not None:

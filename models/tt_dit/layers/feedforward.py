@@ -190,7 +190,6 @@ class ParallelFeedForward(Module):
         persistent_buffer_rows: int | None = None,
         mmrs_config=None,
         ff2_use_persistent_buffer: bool | None = None,
-        config_rows: int | None = None,
     ) -> ttnn.Tensor:
         """Fused FFN forward with addcmul fused at the RS final write step.
 
@@ -202,8 +201,6 @@ class ParallelFeedForward(Module):
         `mmrs_config` is ff2's frozen fused MM+RS blocking. `persistent_buffer_rows` sizes ff1's all-gather pair;
         ff2's reduce-scatter output pair is the activation it returns, so a caller serving varying lengths turns
         that pair off with `ff2_use_persistent_buffer=False` (default: `use_persistent_buffer`).
-        `config_rows` gives both matmuls the blocking for that many rows, so every row count up to it runs
-        the same programs.
         """
         ff1_out = self.ff1(
             x,
@@ -217,7 +214,6 @@ class ParallelFeedForward(Module):
             num_workers_per_link=num_workers_per_link,
             transpose_core_grid=transpose_core_grid,
             persistent_buffer_rows=persistent_buffer_rows,
-            config_rows=config_rows,
             dtype=self.ff1_output_dtype,
         )
         if ff2_use_persistent_buffer is None:
@@ -230,6 +226,5 @@ class ParallelFeedForward(Module):
             compute_kernel_config=compute_kernel_config,
             use_persistent_buffer=ff2_use_persistent_buffer,
             mmrs_config=mmrs_config,
-            config_rows=config_rows,
             dtype=self.ff2_output_dtype,
         )

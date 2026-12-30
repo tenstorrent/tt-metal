@@ -33,7 +33,6 @@ from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import conv3d_configs
 from models.tt_dit.utils.dbcache import DBCacheConfig
 from models.tt_dit.utils.hf_local_mirror import ensure_cached
-from models.tt_dit.utils.size_free_programs import size_free_eltwise_programs
 from models.tt_dit.utils.tensor import float32_tensor
 from models.tt_dit.utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from models.tt_dit.utils.tracing import Tracer
@@ -1004,9 +1003,6 @@ class WanPipeline(PipelineAPIMixin):
 
     @torch.no_grad()
     @cap_torch_threads_to_half_the_cpus()
-    # With `max_tokens`, sizes and frame counts that weren't warmed up must build no programs, also in
-    # the unary ops of shared layers and of the pipeline itself.
-    @size_free_eltwise_programs(lambda self: self._max_tokens is not None)
     def __call__(
         self,
         *,
