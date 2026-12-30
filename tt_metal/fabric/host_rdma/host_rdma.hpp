@@ -71,7 +71,8 @@ public:
     HostRdmaService& operator=(const HostRdmaService&) = delete;
 
     // Blocks while the queue is full. Returns once posted, not once the data has landed (see WriteRequest::flow).
-    // write_batch counts runs over the whole batch, as HostRdmaClient::write_batch does.
+    // write_batch counts runs over the whole batch, as HostRdmaClient::write_batch does. Not for use once another
+    // client has posted (see HostRdmaClient).
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
@@ -80,7 +81,7 @@ public:
     bool landed(const LinkFence& fence) const { return client_->landed(fence); }
     // Zeroes this chip's link counters. Clients count from 0, so old counts would report new transfers landed too
     // early. Clear every chip of the domain
-    // - before a new client takes over from the last one, which must never post again,
+    // - before a new client takes over from the last one,
     // - after a service has restarted, which zeroes only its own chip's counters,
     // - after write_transfer has timed out.
     // A client that keeps posting must then restart_transfers(); the services' own do so here. No transfer may be on

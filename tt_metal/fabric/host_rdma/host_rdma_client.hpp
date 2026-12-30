@@ -135,8 +135,10 @@ private:
     uint64_t l1_noc_offset_;
 };
 
-// Posts write requests into a running service's channels and waits for them to be taken. Takes over each channel's
-// request counter from wherever the service left it; one poster per channel at a time. Not thread safe.
+// Posts write requests into a running service's channels and waits for them to be taken. Not thread safe.
+// Only one client may post to a service. A new one takes over each channel's request counter from where the last one
+// left it; after that, the last one (the service's own client included) must never post again: it would overwrite
+// requests and make the service run old ones.
 class HostRdmaClient {
 public:
     HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info);
