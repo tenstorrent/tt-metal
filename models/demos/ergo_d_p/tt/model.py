@@ -48,6 +48,9 @@ so expert placement moves at the pairs' boundaries while it is still cold. The t
 the largest group that fits its grid, else alone. A prompt resumed on a group start of the full prompt therefore runs
 the full prompt's groups and its MoE sums in the same order; a resume elsewhere runs smaller groups or single chunks up
 to the next start of a larger group.
+
+With ``config.drafter`` (Ergo-dspark) the model also builds ``ErgoDrafterPrefill``: both forwards fold each drafter tap
+layer's output into a per-chunk fc sum as the layer finishes and write each chunk's drafter K/V after the last layer.
 """
 
 from functools import partial
@@ -67,6 +70,7 @@ from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 from models.demos.minimax_m3.tt.packed_rows import packed_real_rows, packed_routed_pad_rows
 
+from .drafter import DRAFTER_CACHE_VERSION, ErgoDrafterPrefill, dspark_tensors
 from .expert_placement import COPIES_PER_LINK, copy_route
 from .layer import ErgoDecoderLayer
 from .moe import ErgoMoE, label_slot
@@ -224,6 +228,18 @@ class ErgoModel:
             del head
             self._mark_complete("head")
 
+        self.drafter = None
+        if config.drafter is not None:
+            missing = set(config.drafter.target_layer_ids) - set(self.layer_ids)
+            assert not missing, f"the drafter taps layers {sorted(missing)} this rank does not build"
+            name = f"dspark-{config.drafter.fingerprint}-v{DRAFTER_CACHE_VERSION}"
+            state = self._state(name, lambda: dspark_tensors(config.drafter))
+            self.drafter = ErgoDrafterPrefill(
+                mesh_device, config.drafter, config, ccl_manager, self.mesh_config, state, self.cache_dir / name
+            )
+            del state
+            self._mark_complete(name)
+
         self.layers = []
         for layer_idx in self.layer_ids:
             name = f"layer_{layer_idx:02d}"
@@ -335,14 +351,21 @@ class ErgoModel:
         slot_start: tuple[int, int],
         skip_lm_head=True,
         on_layer_complete=None,
+        drafter_slabs=None,
     ) -> ttnn.Tensor:
-        """One chunk of the residual stream through every built layer, then the head unless skipped."""
+        """One chunk of the residual stream through every built layer, then the head unless skipped. With
+        ``drafter_slabs`` the drafter's taps fold in as their layers finish and its K/V land in the slabs."""
+        tapped = None
         for i, layer in enumerate(self.layers):
             out = layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, slot_start)
             x.deallocate(True)
             x = out
+            if drafter_slabs is not None and self.layer_ids[i] in self.drafter.fc:
+                tapped = self.drafter.tap(self.layer_ids[i], x, tapped)
             if on_layer_complete is not None:
                 on_layer_complete(i)
+        if drafter_slabs is not None:
+            self.drafter.write(tapped, drafter_slabs, rope_mats, self.transformation_mat, metadata)
         if self.expert_labels is not None:
             self.route_ledger = ttnn.concat(
                 [moe.route_counts for moe in self.moes], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -361,13 +384,16 @@ class ErgoModel:
         metadatas: list[ChunkMetadata],
         slot_starts: list[tuple[int, int]],
         on_layer_complete=None,
+        drafter_slabs=None,
     ) -> list[ttnn.Tensor]:
         """A group of consecutive chunks, one of the built group sizes, through every built layer, each MoE once over
         all their rows; returns each chunk's residual stream. ``write_group_padding`` goes first;
-        ``on_layer_complete(i)`` follows each layer of all the chunks."""
+        ``on_layer_complete(i)`` follows each layer of all the chunks. With ``drafter_slabs`` each chunk keeps its own
+        fc sum and writes its drafter K/V with its own metadata after the last layer."""
         size = len(xs)
         assert size in self.group_moes, f"groups hold {list(self.group_moes)} chunks, got {size}"
         rows = self.seq_len_per_chip
+        tapped = [None] * size
         for i, (layer, moe) in enumerate(zip(self.layers, self.group_moes[size])):
             outs = []
             for x, metadata, slot_start in zip(xs, metadatas, slot_starts, strict=True):
@@ -386,8 +412,13 @@ class ErgoModel:
                 outs = [ttnn.slice(out, [0, 0, k * rows, 0], [1, 1, (k + 1) * rows, width]) for k in range(size)]
                 out.deallocate(True)
             xs = outs
+            if drafter_slabs is not None and self.layer_ids[i] in self.drafter.fc:
+                tapped = [self.drafter.tap(self.layer_ids[i], x, total) for x, total in zip(xs, tapped)]
             if on_layer_complete is not None:
                 on_layer_complete(i)
+        if drafter_slabs is not None:
+            for total, metadata in zip(tapped, metadatas, strict=True):
+                self.drafter.write(total, drafter_slabs, rope_mats, self.transformation_mat, metadata)
         if self.expert_labels is not None:
             self.group_route_ledgers[size] = ttnn.concat(
                 [moe.route_counts for moe in self.group_moes[size] if moe is not None],

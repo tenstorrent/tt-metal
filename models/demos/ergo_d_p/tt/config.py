@@ -13,6 +13,46 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class DsparkConfig:
+    hidden_size: int
+    num_hidden_layers: int
+    num_key_value_heads: int
+    head_dim: int
+    target_layer_ids: tuple[int, ...]
+    rms_norm_eps: float
+    rope_theta: float
+    sliding_window: int
+    fingerprint: str
+    model_dir: str
+
+    @classmethod
+    def from_model_dir(cls, model_dir) -> "DsparkConfig":
+        """Read ``config.json``; the fingerprint hashes it with the weights file's header to key the weight cache."""
+        model_dir = Path(model_dir)
+        raw = (model_dir / "config.json").read_bytes()
+        cfg = json.loads(raw)
+        assert cfg["model_type"] == "qwen3" and not cfg.get("attention_bias"), "Ergo-dspark is a bias-free qwen3"
+        assert cfg.get("rope_scaling") is None, "RoPE scaling is not supported"
+        assert cfg["use_sliding_window"] and set(cfg["layer_types"]) == {"sliding_attention"}, "every layer slides"
+        with open(model_dir / "model.safetensors", "rb") as fh:
+            header = fh.read(8)
+            header += fh.read(int.from_bytes(header, "little"))
+        return cls(
+            hidden_size=cfg["hidden_size"],
+            num_hidden_layers=cfg["num_hidden_layers"],
+            num_key_value_heads=cfg["num_key_value_heads"],
+            head_dim=cfg["head_dim"],
+            target_layer_ids=tuple(cfg["dflash_config"]["target_layer_ids"]),
+            rms_norm_eps=cfg["rms_norm_eps"],
+            rope_theta=cfg["rope_theta"],
+            sliding_window=cfg["sliding_window"],
+            fingerprint=hashlib.sha256(raw + header).hexdigest()[:12],
+            model_dir=str(model_dir),
+        )
 
 
 @dataclass
@@ -36,6 +76,7 @@ class ErgoConfig:
     global_attention_every_n_layers: int
     fingerprint: str
     model_dir: str
+    drafter: Optional[DsparkConfig] = None
 
     @classmethod
     def from_model_dir(cls, model_dir) -> "ErgoConfig":
