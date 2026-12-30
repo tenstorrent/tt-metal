@@ -369,15 +369,17 @@ void py_module(nb::module_& m) {
             std::vector<ttnn::Tensor> host;
             host.reserve(shards.size());
             for (const auto& a : shards) {
-                TT_FATAL(
-                    a.ndim() == first.ndim() && a.size() == first.size(),
-                    "{}: every shard must have the first one's shape",
-                    what);
+                bool same_shape = a.ndim() == first.ndim();
+                for (size_t i = 0; same_shape && i < first.ndim(); ++i) {
+                    same_shape = a.shape(i) == first.shape(i);
+                }
+                TT_FATAL(same_shape, "{}: every shard must have the first one's shape", what);
                 auto* data = reinterpret_cast<bfloat16*>(const_cast<uint16_t*>(a.data()));
                 host.push_back(ttnn::Tensor::from_borrowed_data<bfloat16>(
                     ttsl::Span<bfloat16>(data, a.size()), shape, tt::tt_metal::MemoryPin{}));
             }
-            return host.size() == 1 ? host.front() : ttnn::distributed::from_host_shards(host, device.shape());
+            // Also for one shard: from_host_shards checks that there is one shard per mesh device.
+            return ttnn::distributed::from_host_shards(host, device.shape());
         };
 
         py_distributed.def(
@@ -388,7 +390,8 @@ void py_module(nb::module_& m) {
                 nb::gil_scoped_release release;
                 return ttnn::to_device(combined, &device, tt::tt_metal::MemoryConfig{});
             },
-            nb::arg("shards"),
+            // noconvert: a converted array would be a temporary that the borrowed tensor outlives.
+            nb::arg("shards").noconvert(),
             R"doc(
             Upload one bf16 tensor per mesh device without a host copy: ``shards`` are C-contiguous uint16 numpy arrays
             (bf16 bits), one per device in mesh row-major coordinate order, all the same shape (each device's tensor,
@@ -399,7 +402,7 @@ void py_module(nb::module_& m) {
         py_distributed.def(
             "borrowed_shards_host",
             [](const BorrowedShards& shards) { return borrowed_mesh_host_tensor(shards, "borrowed_shards_host"); },
-            nb::arg("shards"),
+            nb::arg("shards").noconvert(),
             R"doc(
             The mesh host tensor ``borrowed_shards_to_device`` uploads, without uploading it: for
             ``ttnn.copy_host_to_device_tensor`` into a preallocated device tensor on a chosen command queue. It reads the

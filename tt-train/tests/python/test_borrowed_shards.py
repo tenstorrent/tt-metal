@@ -38,3 +38,31 @@ def test_borrowed_shards_round_trip(fresh_device_mesh, shape):
             assert len(got) == n
             for i in range(n):
                 np.testing.assert_array_equal(got[i].reshape(want[i].shape), want[i])
+
+
+BINDINGS = ["borrowed_shards_to_device", "borrowed_shards_host"]
+
+
+@pytest.mark.parametrize("binding", BINDINGS)
+def test_borrowed_shards_reject_arrays_that_need_a_copy(fresh_device_mesh, expect_error, binding):
+    """A strided or differently typed array would be converted into a temporary that the borrowed tensor outlives."""
+    with fresh_device_mesh((1, 1), what="borrowed shards"):
+        upload = getattr(ttml.core.distributed, binding)
+        strided = np.zeros((1, 1, 32, 128), dtype=np.uint16)[..., ::2]
+        with expect_error(TypeError, "incompatible function arguments"):
+            upload([strided])
+        with expect_error(TypeError, "incompatible function arguments"):
+            upload([np.zeros((1, 1, 32, 64), dtype=np.float32)])
+
+
+@pytest.mark.parametrize("binding", BINDINGS)
+def test_borrowed_shards_reject_bad_shard_lists(fresh_device_mesh, expect_error, binding):
+    with fresh_device_mesh((1, 2), what="borrowed shards"):
+        upload = getattr(ttml.core.distributed, binding)
+        shard = np.zeros((1, 1, 32, 64), dtype=np.uint16)
+        # The same number of elements in another shape.
+        with expect_error(RuntimeError, "every shard must have the first one's shape"):
+            upload([shard, np.zeros((1, 1, 64, 32), dtype=np.uint16)])
+        # One shard for two devices must not be broadcast.
+        with expect_error(RuntimeError, "Number of tensor shards must match mesh size"):
+            upload([shard])
