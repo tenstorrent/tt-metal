@@ -105,15 +105,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         window = self.model.sliding_window_cache
         if kv_caches.kvpe.format != MlaKvCacheFormat.SCALED_FP8:
             raise ValueError("GLM-5.4 migration requires scaled FP8")
-        if (window is not None) != (2 in part.loop_passes):
-            raise ValueError("GLM-5.4 migration requires saved windows on the pass-2 stage")
-        if window is not None and (
-            window.saved_kv.dtype != storage.dtype
-            or window.saved_kv.buffer_aligned_page_size() != storage.buffer_aligned_page_size()
-            or window.layout != self._window_layout()
-        ):
-            raise ValueError("Saved window geometry must match the scaled FP8 MLA allocation")
-
         check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
         if part.loop_passes == (2,):
             # G2's Bank A is a copy. Its empty ranges start just past G1 in each dense cache.

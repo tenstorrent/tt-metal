@@ -317,7 +317,8 @@ pass over the looped layers 26–53. Decode must use the same row numbers:
 
 On four stages, continuing prefill on a restored or copied slot also needs the third stage's private copy of the
 first-pass KV, listed in `restore_replicas`. A KV Manager without support for it (tenstorrent/tt-d-gen#3745) ignores it
-silently, and the logits are wrong.
+silently, and the logits are wrong. Set `KV_MANAGER_REQUIRED_RESTORE=0,26,28,2,54` on all four prefill KV Managers, so
+that one with support refuses a table without the copies.
 
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is

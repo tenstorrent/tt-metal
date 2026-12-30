@@ -957,6 +957,31 @@ def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch)
     for cfg, row, pos in [(0, layer, 0), (1, layer, 0), (2, 54, 127)]:
         corrupt = table.lookup(row, pos, 1, cfg).noc_addr
         assert not verify()
+    # On SC4 the third stage's private copy of layer 26 is checked too, by the host that holds it.
+    for _, first, copies in table.restore_replicas():
+        corrupt = copies.lookup(0, 0, 1, 0).noc_addr
+        assert [
+            _verify_dst_vs_src_bytes(
+                table, {(rank, chip): chip for chip in range(32)}, [(0, 1, 32)], [0, first, 54, 82]
+            )
+            for rank in range(4)
+        ] == [True, True, False, True]
+
+
+@pytest.mark.parametrize("glm54_table", [(4, 7)], indirect=True, ids=["sc4-seven"])
+def test_glm54_source_dump_skips_rows_on_other_hosts(glm54_table, monkeypatch, tmp_path):
+    import torch
+
+    from models.demos.common.prefill.runners import migration_driver, prefill_producer
+
+    monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *_: {(0, chip): chip for chip in range(32)})
+    monkeypatch.setattr(ttnn.experimental.disaggregation, "read_dram_umd", lambda uid, addr, size: addr)
+    monkeypatch.setattr(prefill_producer, "_decode_kv_chunk", lambda addr, dim: torch.zeros(32, dim))
+    stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=64)})
+    migration_driver._dump_src_kv(str(tmp_path), glm54_table[0], stats, {}, [0, 106])
+    rows = torch.load(tmp_path / "src_slot0.pt")["ref_kvpe_list"]
+    assert len(rows) == 113
+    assert [i for i, row in enumerate(rows) if row is not None] == [0]
 
 
 def test_glm54_migration_accepts_only_sc1_and_sc4_splits(expect_error, monkeypatch, tmp_path):
