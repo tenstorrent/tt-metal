@@ -313,9 +313,7 @@ VISIT_WORDS = 3
 _STREAM_END, _STREAM_SHUTDOWN, _STREAM_FAULT, _STREAM_FILLER = 1, 2, 4, 8
 _FILLER_WAIT_SECONDS = 0.002  # how long the input must be quiet before a filler takes the next chunk's place
 _RETURN_TAG = 0x5254  # MPI tag of the host return's address exchange
-D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * (
-    MTP_LEVEL_WORDS + MEDIA_GRID_WORDS + VISIT_WORDS * REVISITS
-)
+D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * (MTP_LEVEL_WORDS + MEDIA_GRID_WORDS + VISIT_WORDS * REVISITS)
 # The D2D FIFO must hold the L1-aligned metadata: 256 B, grown in 256 B steps for a wide packed forward.
 _D2D_FIFO_MIN_BYTES = -(-D2D_METADATA_SIZE_BYTES // 256) * 256
 D2D_FIFO_SIZE_BYTES = int(os.environ.get("PREFILL_PP_D2D_FIFO_BYTES", _D2D_FIFO_MIN_BYTES))
