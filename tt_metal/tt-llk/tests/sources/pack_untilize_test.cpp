@@ -282,6 +282,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false, false, TILE_C_DIM, false, unpack_to_dest>(
             formats.pack_src, formats.pack_dst, tensor_shape);
+        if constexpr (PACK_UNTILIZE_REDUCE_ROW_MASK)
+        {
+            _llk_pack_reduce_mask_config_<ReduceDim::REDUCE_ROW, PackMode::Untilize>(tensor_shape);
+        }
         PROFILER_SYNC();
     }
 
@@ -315,6 +319,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
+    if constexpr (PACK_UNTILIZE_REDUCE_ROW_MASK)
+    {
+        _llk_pack_reduce_mask_clear_();
+    }
     _llk_pack_untilize_uninit_wrapper_(formats.pack_src, TEST_FACE_R_DIM);
 }
 
