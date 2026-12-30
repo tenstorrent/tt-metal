@@ -736,6 +736,15 @@ class TestRankCpuBinding:
         monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", "")
         assert ttrun_module.resolve_rank_cpu_binding(binding, None, [], True, open_mpi_version=version) == expected
 
+    @pytest.mark.parametrize("version", [(4, 1), (5, 0), None], ids=["ompi4", "ompi5", "unknown"])
+    def test_unbound_rankfile_launch_fails_on_open_mpi_4(self, version):
+        """Open MPI 4.x would pin each rank to one core instead of running it unbound, so tt-run refuses."""
+        if version == (4, 1):
+            with pytest.raises(click.ClickException, match="Open MPI 4.1 ignores --bind-to none"):
+                ttrun_module.require_unbound_rankfile_support(version)
+        else:
+            ttrun_module.require_unbound_rankfile_support(version)
+
     @pytest.mark.parametrize(
         "binding, exclude, new_mode, mpi_args, numa, message",
         [

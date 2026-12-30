@@ -293,8 +293,11 @@ With binding asked for, tt-run cannot bind every rank when:
 `--rank-cpu-binding` decides what happens then:
 - `auto`: warn, saying why, and run the ranks unbound.
 - `cores`: fail before any rank starts.
-- `none` (default): always run the ranks unbound. On Open MPI 4.x the default is `auto`: 4.x ignores
-  `--bind-to none` with a rankfile and would pin each rank to one core.
+- `none` (default): always run the ranks unbound.
+
+Open MPI 4.x ignores `--bind-to none` with a rankfile and would pin each rank to one core. On 4.x the default is
+therefore `auto`, and a run that would be left unbound, by `none` or by `auto` falling back, fails before any rank
+starts.
 
 Phase 1 itself always runs unbound, whatever `--mpi-args` binds Phase 2 to, so it sees every core of its host.
 
