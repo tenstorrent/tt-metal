@@ -882,6 +882,7 @@ FORCE_INLINE void noc_async_write_one_packet(
  * | dst_noc_addr                           | Encoding of the destination NOC location (x,y)+address  | uint64_t | Results of \a get_noc_addr calls | True     |
  * | size                                   | Size of data transfer in bytes                          | uint32_t | 0..L1 size                       | True     |
  * | noc                                    | Which NOC to use for the transaction                    | uint8_t  | 0 to NUM_NOCS - 1                | False    |
+ * | vc                                     | Which VC to use for the transaction                     | uint32_t | 0-3 (Unicast VCs); 0-7 on Quasar | False    |
  * | max_page_size (template argument)      | Maximum size of a single transaction in bytes           | uint32_t | Any uint32_t number              | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                      | bool     | true or false                    | False    |
  * | posted (template argument)             | Whether the write is posted (i.e. no ack required)      | bool     | true or false                    | False    |
