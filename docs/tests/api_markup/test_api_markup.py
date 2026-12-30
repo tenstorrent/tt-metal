@@ -195,3 +195,65 @@ def test_no_rule_hides_documented_content(page):
     assert not offenders, (
         "these rules hide documented content, and nothing in the build puts " f"it back: {offenders}. See #53397."
     )
+
+
+def _cpp_param_meta(page, function: str) -> dict:
+    """The metadata line of each parameter row of the C++ function, by parameter name (None when a row has none)."""
+    for definition in page.cssselect("dl.cpp.function"):
+        if definition.cssselect("dt .sig-name")[-1].text_content().strip() == function:
+            rows = {}
+            for row in definition.cssselect(".tt-api-param-row"):
+                name = row.cssselect(".tt-api-param-name")[0].text_content().strip()
+                meta = row.cssselect(".tt-api-param-meta")
+                rows[name] = meta[0] if meta else None
+            return rows
+    raise AssertionError(f"the fixture has no C++ function {function}")
+
+
+def test_cpp_parameter_rows_show_type_range_and_required(page):
+    """A kernel API table's columns after the description show under it, labelled from the header row."""
+    meta = _cpp_param_meta(page, "tt_metal_copy")
+
+    def text(element) -> str:
+        return " ".join(element.text_content().split())
+
+    assert meta["src_addr"] is not None and meta["size"] is not None, "the columns after the description were dropped"
+    # Labels start with a capital letter: many kernel API tables write the header as "required".
+    assert text(meta["src_addr"]) == "Data type: uint32_t · Valid range: 0..L1 size · Required: True"
+    # An empty cell is left out, label and all.
+    assert text(meta["size"]) == "Data type: uint32_t · Required: False"
+    # A cell's inline markup, such as a link, is kept.
+    links = meta["size"].cssselect("a")
+    assert [(a.get("href"), a.text_content()) for a in links] == [
+        ("https://en.cppreference.com/w/cpp/types/integer", "uint32_t")
+    ]
+    # The header row's own cells never become metadata, whether or not the header row is shown.
+    assert meta.get("Argument") is None
+    # A table with only a name and a description has nothing to add.
+    assert set(_cpp_param_meta(page, "tt_metal_launch").values()) == {None}
+
+
+def test_cpp_parameter_rows_take_name_and_description_by_header_label(page):
+    """Compute API tables start with "Param Type": the name and description are the columns labelled so."""
+    rows = []
+    for definition in page.cssselect("dl.cpp.function"):
+        if definition.cssselect("dt .sig-name")[-1].text_content().strip() == "tt_metal_add_tiles":
+            for row in definition.cssselect(".tt-api-param-row"):
+                meta = row.cssselect(".tt-api-param-meta")
+                if not meta:
+                    continue  # the header row, which has no metadata
+                name = row.cssselect(".tt-api-param-name")[0].text_content().strip()
+                desc = [d for d in row.cssselect(".tt-api-param-desc") if d not in meta][0].text_content().strip()
+                rows.append((name, desc, " ".join(meta[0].text_content().split())))
+    assert rows == [
+        (
+            "reuse_dest",
+            "whether to reuse the destination register",
+            "Param Type: Template · Type: bool · Valid Range: true or false · Required: False",
+        ),
+        (
+            "icb",
+            "the input circular buffer",
+            "Param Type: Function · Type: uint32_t · Valid Range: 0 - 31 · Required: True",
+        ),
+    ]
