@@ -36,7 +36,11 @@ EPS = 1e-5
 # bf16 compute against an fp32 reference: the largest error is bounded relative to the tensor's largest magnitude, and
 # the relative L2 error catches errors spread over many small entries.
 REL_OF_MAX = 2e-2
-MAX_RELATIVE_L2 = 6e-3
+MAX_RELATIVE_L2 = 5e-3  # the op alone
+# Rounding adds up over a chain of bf16 ops. With every op's result and gradient rounded to bf16 and no other error, the
+# decoder layer's gradients are already up to 1.0e-2 off in relative L2, against 1.7e-3 for the op alone.
+MAX_RELATIVE_L2_MODULE = 1e-2
+MAX_RELATIVE_L2_LAYER = 2.5e-2
 
 
 @pytest.fixture(autouse=True)
@@ -95,7 +99,7 @@ def _grad(tensor, shape):
     return tensor.get_grad_tensor().to_numpy(FP32).reshape(shape)
 
 
-def _assert_close(actual, expected, what):
+def _assert_close(actual, expected, what, max_relative_l2=MAX_RELATIVE_L2):
     expected = expected.detach().numpy() if isinstance(expected, torch.Tensor) else expected
     actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
     tolerance = REL_OF_MAX * np.abs(expected).max()
@@ -103,7 +107,7 @@ def _assert_close(actual, expected, what):
     rel_l2 = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
     print(f"[conv] {what}: max err {max_err:.4g} (tol {tolerance:.4g}), relative L2 {rel_l2:.3e}")
     assert max_err <= tolerance, f"{what}: max abs err {max_err} > {tolerance}"
-    assert rel_l2 <= MAX_RELATIVE_L2, f"{what}: relative L2 {rel_l2} > {MAX_RELATIVE_L2}"
+    assert rel_l2 <= max_relative_l2, f"{what}: relative L2 {rel_l2} > {max_relative_l2}"
 
 
 def _backward(out, grad_out):
@@ -224,14 +228,16 @@ class TtmlConv:
     def finish(self, hidden, dynamic):
         return _conv(hidden, dynamic, self.base[1])
 
-    def check_grads(self, ref: TorchConv, what):
+    def check_grads(self, ref: TorchConv, what, max_relative_l2):
         hidden = ref.base_kernel.shape[-1]
         half = ref.kernel_projection.shape[0] // 2
         grad_w = ref.kernel_projection.grad
         for i, (w, rows) in enumerate(zip(self.projection, (slice(0, half), slice(half, None)))):
-            _assert_close(_grad(w, (half, hidden)), grad_w[rows], f"{what} kernel_projection half {i}")
+            _assert_close(_grad(w, (half, hidden)), grad_w[rows], f"{what} kernel_projection half {i}", max_relative_l2)
         for i, b in enumerate(self.base):
-            _assert_close(_grad(b, (KERNEL, hidden)), ref.base_kernel.grad[i], f"{what} base_kernel[{i}]")
+            _assert_close(
+                _grad(b, (KERNEL, hidden)), ref.base_kernel.grad[i], f"{what} base_kernel[{i}]", max_relative_l2
+            )
 
 
 def test_module_prepare_finish_matches_reference():
@@ -250,11 +256,11 @@ def test_module_prepare_finish_matches_reference():
     x_t, mix_t = _ttml(x), _ttml(mix.view(1, 1, hidden, hidden))
     prepared_t, dynamic_t = conv.prepare(x_t)
     out_t = conv.finish(ttml.ops.linear.linear(prepared_t, mix_t, None), dynamic_t)
-    _assert_close(_np(out_t, out.shape), out, "out")
+    _assert_close(_np(out_t, out.shape), out, "out", MAX_RELATIVE_L2_MODULE)
     _backward(out_t, grad_out)
-    _assert_close(_grad(x_t, x.shape), x.grad, "grad input")
-    _assert_close(_grad(mix_t, mix.shape), mix.grad, "grad mix")
-    conv.check_grads(ref, "conv")
+    _assert_close(_grad(x_t, x.shape), x.grad, "grad input", MAX_RELATIVE_L2_MODULE)
+    _assert_close(_grad(mix_t, mix.shape), mix.grad, "grad mix", MAX_RELATIVE_L2_MODULE)
+    conv.check_grads(ref, "conv", MAX_RELATIVE_L2_MODULE)
 
 
 # --- a decoder layer, attention replaced by its output projection ----------------------------------------------------
@@ -324,14 +330,14 @@ def test_decoder_layer_matches_torch():
     layer = TtmlLayer(ref)
     x_t = _ttml(x)
     out_t = layer.forward(x_t)
-    _assert_close(_np(out_t, out.shape), out, "out")
+    _assert_close(_np(out_t, out.shape), out, "out", MAX_RELATIVE_L2_LAYER)
     _backward(out_t, grad_out)
-    _assert_close(_grad(x_t, x.shape), x.grad, "grad input")
+    _assert_close(_grad(x_t, x.shape), x.grad, "grad input", MAX_RELATIVE_L2_LAYER)
     for name in ("input_norm", "post_norm", "o_proj", "gate", "up", "down"):
         p = getattr(ref, name)
-        _assert_close(_grad(getattr(layer, name).tensor, p.shape), p.grad, f"grad {name}")
-    layer.attention_conv.check_grads(ref.attention_conv, "attention_conv")
-    layer.mlp_conv.check_grads(ref.mlp_conv, "mlp_conv")
+        _assert_close(_grad(getattr(layer, name).tensor, p.shape), p.grad, f"grad {name}", MAX_RELATIVE_L2_LAYER)
+    layer.attention_conv.check_grads(ref.attention_conv, "attention_conv", MAX_RELATIVE_L2_LAYER)
+    layer.mlp_conv.check_grads(ref.mlp_conv, "mlp_conv", MAX_RELATIVE_L2_LAYER)
 
 
 def test_adamw_steps_reduce_loss():
