@@ -464,8 +464,9 @@ template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT,
     std::uint32_t pack_hw_src_format = is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format;
     // A Bfp8_b source keeps the Bfp8_b choice hw-configure recorded (see pack_bfp8_b_choice): In_data_format and
     // strides follow it, and the stride helpers of later inits read the same record.
+    // With a 32-bit Dest the choice is always 0 (pack_bfp8_b_choice), so the record is not read.
     bool bfp8_b_as_float16_b = false;
-    if constexpr (may_contain_format(src_formats, DataFormat::Bfp8_b))
+    if constexpr (!is_fp32_dest_acc_en && may_contain_format(src_formats, DataFormat::Bfp8_b))
     {
         if (__builtin_expect(pack_output_src_format == to_underlying(DataFormat::Bfp8_b), 0))
         {

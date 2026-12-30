@@ -302,7 +302,15 @@ inline void _llk_pack_fast_tilize_uninit_(
     // DEST remap is NOT cleared here — set/owned by the math thread (see init comment).
     // BH-specific: restore strides modified by fast-tilize init (WH doesn't modify them).
     // Note: set_packer_strides's first param is semantically pack_src_format.
-    hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        // A 32-bit Dest never reads Bfp8_b as Float16_b (pack_bfp8_b_choice), so skip reading the record.
+        hal_lib::set_packer_strides_with<PackMode::Default>(masked_data_format(pack_src_format), 0u, TILE_C_DIM);
+    }
+    else
+    {
+        hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
+    }
     // Restore X counter, addr_mods, and MOP via _llk_pack_init_ (aligned with WH approach); init owns
     // the X counter and sets it itself. Strides are restored just above, so skip them in init.
     _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
