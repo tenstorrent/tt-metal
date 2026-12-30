@@ -299,6 +299,8 @@ def test_group_norm_mean_rstd_validation_and_aliasing(device, expect_error):
     tt_dealloc_in.deallocate()
     with expect_error(ValueError, "allocated device tensor"):
         ttnn.group_norm(tt_dealloc_in, num_groups=8, epsilon=1e-5, inplace=False, return_mean_rstd=True)
+    with expect_error(ValueError, "allocated device tensor"):
+        ttnn.group_norm(tt_dealloc_in, num_groups=8, epsilon=1e-5, inplace=False)
 
 
 def test_group_norm_mean_rstd_use_welford_accepted(device):

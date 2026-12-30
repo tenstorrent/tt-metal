@@ -98,7 +98,8 @@ def _run_sharded(mesh, shape, groups, shard, rm, neg, grid):
     mask = ttnn.to_device(ttnn.create_group_norm_input_mask(c, groups, cores_across_channel, ttnn.bfloat16), mesh)
     nmask = None
     if neg:
-        nmask = ttnn.create_group_norm_input_negative_mask(c, groups, cores_across_channel, ttnn.bfloat16)
+        with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+            nmask = ttnn.create_group_norm_input_negative_mask(c, groups, cores_across_channel, ttnn.bfloat16)
         nmask = ttnn.to_device(nmask, mesh)
     gamma = U.to_tt(
         ttnn.create_group_norm_weight_bias_rm(weight, c, cores_across_channel), mesh, layout=ttnn.ROW_MAJOR_LAYOUT

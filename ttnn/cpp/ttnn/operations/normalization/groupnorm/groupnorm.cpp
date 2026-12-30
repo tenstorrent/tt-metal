@@ -170,7 +170,9 @@ constexpr bool kNewGroupNormIsDefault = true;
 bool use_new_group_norm(const Tensor& input) {
     const char* impl = std::getenv("TTNN_GROUP_NORM_IMPL");
     if (impl == nullptr || *impl == '\0') {
-        const bool on_quasar = is_device_tensor(input) && input.device()->arch() == tt::ARCH::QUASAR;
+        // A deallocated tensor has no device; the planned op's input check refuses it.
+        const bool on_quasar =
+            is_device_tensor(input) && input.is_allocated() && input.device()->arch() == tt::ARCH::QUASAR;
         return kNewGroupNormIsDefault && !on_quasar;
     }
     const std::string_view value(impl);
