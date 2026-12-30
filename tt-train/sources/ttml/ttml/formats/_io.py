@@ -59,15 +59,33 @@ def reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
 
 def check_rank_zero(caller: str) -> None:
     """Prevent concurrent multi-rank writes into the same output directory."""
-    if not ttnn.distributed_context_is_initialized():
+    if ttnn.distributed_context_is_initialized():
+        size = int(ttnn.distributed_context_get_size())
+        if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
+            rank = int(ttnn.distributed_context_get_rank())
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
         return
-    size = int(ttnn.distributed_context_get_size())
-    if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
-        rank = int(ttnn.distributed_context_get_rank())
-        raise RuntimeError(
-            f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
-            "guard the call with `if rank == 0:` or run offline in a single process"
-        )
+    if os.environ.get("TT_METAL_MPI_INIT") == "never":
+        return
+    for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
+        raw_size = os.environ.get(size_var)
+        if not raw_size:
+            continue
+        try:
+            size = int(raw_size)
+            rank = int(os.environ.get(rank_var) or "0")
+        except ValueError:
+            continue
+        if size > 1:
+            if rank != 0:
+                raise RuntimeError(
+                    f"{caller} writes from rank 0 only (called on rank {rank} of {size} via {size_var}/{rank_var}); "
+                    "guard the call with `if rank == 0:` or run offline in a single process"
+                )
+            return
 
 
 def export_dtype(

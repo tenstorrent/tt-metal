@@ -132,6 +132,32 @@ def refused_before_device(
     return record
 
 
+def assert_weight_deltas_match(
+    ref_init: dict[str, np.ndarray],
+    ref_final: dict[str, np.ndarray],
+    got_init: dict[str, np.ndarray],
+    got_final: dict[str, np.ndarray],
+    *,
+    max_rel_l2: float,
+) -> float:
+    """Compare parameter updates (final - init) via relative L2; returns the largest measured relative L2 error."""
+    worst = 0.0
+    moved_any = False
+    for name in ref_init:
+        d_ref = ref_final[name] - ref_init[name]
+        d_got = got_final[name] - got_init[name]
+        ref_norm = float(np.linalg.norm(d_ref))
+        if ref_norm == 0.0:
+            assert float(np.linalg.norm(d_got)) == 0.0, f"{name}: unexpected non-zero update"
+            continue
+        moved_any = True
+        rel_l2 = float(np.linalg.norm(d_got - d_ref) / ref_norm)
+        worst = max(worst, rel_l2)
+        assert rel_l2 <= max_rel_l2, f"{name}: weight-delta rel_l2={rel_l2:.4f} > {max_rel_l2}"
+    assert moved_any, "no parameter moved during training"
+    return worst
+
+
 def snapshot_registries() -> list[tuple[dict, dict]]:
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")

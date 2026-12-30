@@ -164,9 +164,11 @@ def check_hf(
     tp_size: int | None = None,
     lora: LoraConfig | None = None,
     model_type: str | None = None,
+    check_checkpoint: bool = True,
     **overrides: Any,
 ) -> HfModelSpec:
-    """Check, with no device, that the HF checkpoint at *hf_dir* builds a supported ttml model and loads into it."""
+    """Check, with no device, that the HF checkpoint at *hf_dir* builds a supported ttml model and loads into it.
+    Pass ``check_checkpoint=False`` to validate ``config.json`` and build ``hf_spec`` without reading base weights."""
     return _resolve_spec(
         hf_dir,
         max_sequence_length=max_sequence_length,
@@ -175,8 +177,8 @@ def check_hf(
         lora=lora,
         model_type=model_type,
         overrides=overrides,
-        require_tp_size=True,
-        check_checkpoint=True,
+        require_tp_size=check_checkpoint,
+        check_checkpoint=check_checkpoint,
     )
 
 

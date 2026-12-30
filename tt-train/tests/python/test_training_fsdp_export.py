@@ -14,6 +14,7 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
 from jobs_test_helpers import (
+    assert_weight_deltas_match,
     job_config as _config,
     provider as _provider,
     run_job as _run,
@@ -55,6 +57,27 @@ def _no_open_device(release_metal_env):
 
 
 FSDP = {"mesh_shape": [1, 2], "enable_fsdp": True}
+
+
+def _make_config_only_hf(hf_dir: Path, tmp_path: Path) -> Path:
+    config_only = tmp_path / "config_only_hf"
+    config_only.mkdir(exist_ok=True)
+    shutil.copy2(hf_dir / "config.json", config_only / "config.json")
+    assert not list(config_only.glob("*.safetensors"))
+    return config_only
+
+
+def _make_full_ckpt(tmp_path: Path) -> Path:
+    ckpt = tmp_path / "ckpt-step-4"
+    identity = {
+        "training_config": {
+            "model_source": str(tmp_path / "deleted_original_hf_dir"),
+            "sft_config": {"model": {"provider": "hf", "revision": None, "options": {}}, "lora": None},
+        },
+        "transformer_config": {"model_type": None, "max_sequence_length": 32},
+    }
+    _write_minimal_dcp_state(ckpt / "state", {"step": 4, "job": identity})
+    return ckpt
 
 
 # ── Device-free ──
@@ -101,38 +124,57 @@ def test_fsdp_is_read_and_what_it_does_not_run_is_refused(hf_dir, expect_error):
         )
 
 
-def test_from_hf_fsdp_guards_and_unmatched_pattern_warning(hf_dir, monkeypatch, caplog, expect_error):
-    """Refused before reading the checkpoint or touching a device; unmatched replicate patterns warn after wrapping."""
+@pytest.mark.parametrize(
+    "kwargs, exc, pattern",
+    [
+        ({"tp_strategy": "TENSOR", "fsdp": []}, ValueError, "FSDP with tensor parallel isn't supported yet"),
+        ({"fsdp": "ln_fc"}, TypeError, "fsdp must be a list of regex patterns"),
+        ({"fsdp": [123]}, TypeError, "fsdp patterns must be strings"),
+        ({"fsdp": ["["]}, ValueError, "invalid pattern"),
+        ({"fsdp": [""]}, ValueError, "empty string"),
+        ({"fsdp_lazy_init": "no"}, TypeError, "fsdp_lazy_init must be bool"),
+        ({"fsdp": [], "fsdp_lazy_init": "no"}, TypeError, "fsdp_lazy_init must be bool"),
+        ({"tp_strategy": "bad", "fsdp": []}, TypeError, "tp_strategy must be a TPStrategy"),
+        ({"lora": "bad", "fsdp": []}, TypeError, "lora must be a LoraConfig"),
+        ({"lora": "VALID", "fsdp": []}, ValueError, "LoRA under FSDP isn't supported yet"),
+    ],
+    ids=[
+        "tp_and_fsdp",
+        "str_fsdp",
+        "int_pattern",
+        "bad_regex",
+        "empty_pattern",
+        "bad_lazy_no_fsdp",
+        "bad_lazy_with_fsdp",
+        "bad_tp_strategy",
+        "bad_lora_type",
+        "lora_and_fsdp",
+    ],
+)
+def test_from_hf_fsdp_rejects_bad_args(hf_dir, kwargs, exc, pattern, expect_error):
+    from ttml.models import from_hf
+    from ttml.modules import LoraConfig
+    from ttml.parallel import TPStrategy
+
+    call: dict[str, Any] = {"max_sequence_length": 32, **kwargs}
+    if call.get("tp_strategy") == "TENSOR":
+        call["tp_strategy"] = TPStrategy.TENSOR
+    if call.get("lora") == "VALID":
+        call["lora"] = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
+    with expect_error(exc, pattern):
+        from_hf(hf_dir, **call)
+
+
+def test_from_hf_fsdp_spec_guards_mesh_check_and_unmatched_pattern_warning(hf_dir, monkeypatch, caplog, expect_error):
     from ttml.models import check_hf, from_hf
     from ttml.models.builder import _sharded
     from ttml.modules import LoraConfig
     from ttml.parallel import TPStrategy
 
-    with expect_error(ValueError, "FSDP with tensor parallel isn't supported yet"):
-        from_hf(hf_dir, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR, fsdp=[])
-    with expect_error(TypeError, "fsdp must be a list of regex patterns"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp="ln_fc")  # type: ignore[arg-type]
-    with expect_error(TypeError, "fsdp patterns must be strings"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp=[123])  # type: ignore[list-item]
-    with expect_error(ValueError, "invalid pattern"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp=["["])
-    with expect_error(ValueError, "empty string"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp=[""])
-    with expect_error(TypeError, "fsdp_lazy_init must be bool"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp_lazy_init="no")  # type: ignore[arg-type]
-    with expect_error(TypeError, "fsdp_lazy_init must be bool"):
-        from_hf(hf_dir, max_sequence_length=32, fsdp=[], fsdp_lazy_init="no")  # type: ignore[arg-type]
-    with expect_error(TypeError, "tp_strategy must be a TPStrategy"):
-        from_hf(hf_dir, max_sequence_length=32, tp_strategy="bad", fsdp=[])  # type: ignore[arg-type]
-    with expect_error(TypeError, "lora must be a LoraConfig"):
-        from_hf(hf_dir, max_sequence_length=32, lora="bad", fsdp=[])  # type: ignore[arg-type]
-
     lora_cfg = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
     spec_none = check_hf(hf_dir, max_sequence_length=32, tp_strategy=TPStrategy.NONE)
     with expect_error(ValueError, "LoRA under FSDP isn't supported yet"):
         from_hf(replace(spec_none, lora_config=lora_cfg), fsdp=[])
-    with expect_error(ValueError, "LoRA under FSDP isn't supported yet"):
-        from_hf(hf_dir, max_sequence_length=32, lora=lora_cfg, fsdp=[])
     tp_cfg_spec = replace(spec_none, config=replace(spec_none.config, tp_strategy=TPStrategy.TENSOR))
     with expect_error(ValueError, "FSDP with tensor parallel isn't supported yet"):
         from_hf(tp_cfg_spec, fsdp=[])
@@ -158,25 +200,26 @@ def test_from_hf_fsdp_guards_and_unmatched_pattern_warning(hf_dir, monkeypatch, 
         def __init__(self, _cfg):
             self.blocks = [SimpleNamespace(name="b0")]
 
-    def _fake_fully_shard(mod, replicate=()):
-        events.append(f"shard:{getattr(mod, 'name', 'root')}")
-
-    def _fake_unmatched(mod, patterns):
-        events.append("check_unmatched")
-        return ["missing_pattern"]
-
     with monkeypatch.context() as mp:
         mp.setattr(ttml, "mesh", lambda: SimpleNamespace(has_axis=lambda axis: axis == "fsdp"))
-        mp.setattr(ttml.fsdp, "fully_shard", _fake_fully_shard)
-        mp.setattr(ttml.fsdp, "unmatched_replicate_patterns", _fake_unmatched)
+        mp.setattr(
+            ttml.fsdp, "fully_shard", lambda mod, replicate=(): events.append(f"shard:{getattr(mod, 'name', 'root')}")
+        )
+        mp.setattr(
+            ttml.fsdp,
+            "unmatched_replicate_patterns",
+            lambda _m, _p: (events.append("check_unmatched"), ["missing_pattern"])[1],
+        )
         with caplog.at_level(logging.WARNING, logger="ttml.models.builder"):
             _sharded(_FakeModel, object(), ["missing_pattern"], lazy_init=False)
     assert events == ["shard:b0", "shard:root", "check_unmatched"]
     assert any("matched no parameters: ['missing_pattern']" in r.getMessage() for r in caplog.records)
 
 
-def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_path, monkeypatch, expect_error):
-    # Non-rank-0 guard fails immediately before touching the filesystem or loading plugins.
+def test_check_rank_zero_handles_initialized_context_and_mpi_env_edge_cases(tmp_path, monkeypatch, expect_error):
+    from ttml.formats import check_rank_zero
+
+    # Initialized multi-rank ttnn context blocks non-rank-0; initialized 1-rank context ignores stale MPI env vars.
     with monkeypatch.context() as mp:
         mp.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
         mp.setattr(ttnn, "distributed_context_get_size", lambda: 2)
@@ -184,15 +227,37 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
         with expect_error(RuntimeError, "rank 0 only"):
             export_training_checkpoint(tmp_path / "missing", tmp_path / "out")
 
-    with expect_error(FileNotFoundError, "holds no complete dcp state"):
-        export_training_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
+    with monkeypatch.context() as mp:
+        mp.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
+        mp.setattr(ttnn, "distributed_context_get_size", lambda: 1)
+        mp.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
+        mp.setenv("OMPI_COMM_WORLD_RANK", "1")
+        check_rank_zero("test_caller")
 
-    ckpt = tmp_path / "fake_ckpt"
-    (ckpt / "state").mkdir(parents=True)
-    real_is_complete = dcp.is_complete
-    monkeypatch.setattr(dcp, "is_complete", lambda p: str(p).endswith("/state"))
+    # Uninitialized host process checks OMPI and falls through OMPI_SIZE=1 to PMIX_SIZE=2; blank rank defaults to 0.
+    with monkeypatch.context() as mp:
+        mp.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
+        mp.delenv("TT_METAL_MPI_INIT", raising=False)
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
+        mp.setenv("OMPI_COMM_WORLD_RANK", "1")
+        with expect_error(RuntimeError, "rank 0 only"):
+            export_training_checkpoint(tmp_path / "missing", tmp_path / "out")
 
-    for bad_header, msg in (
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "1")
+        mp.setenv("OMPI_COMM_WORLD_RANK", "")
+        mp.setenv("PMIX_SIZE", "2")
+        mp.setenv("PMIX_RANK", "1")
+        with expect_error(RuntimeError, "PMIX_SIZE/PMIX_RANK"):
+            check_rank_zero("test_caller")
+
+        mp.setenv("PMIX_RANK", "")
+        check_rank_zero("test_caller")
+
+
+@pytest.mark.parametrize(
+    "bad_header, msg",
+    [
         ({}, "no ttml.jobs run saved"),
         ({"job": "not_a_mapping"}, "invalid 'job' identity"),
         ({"job": {"custom_strategy": True}}, "not saved by an SFT ttml.jobs run"),
@@ -214,46 +279,60 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
             },
             "invalid sft_config.model.options",
         ),
-    ):
-        monkeypatch.setattr(dcp, "read_header", lambda _p, h=bad_header: h)
-        with expect_error(ValueError, msg):
-            export_training_checkpoint(ckpt, tmp_path / "out")
+    ],
+    ids=["empty", "non_mapping_job", "non_sft", "non_str_provider", "bad_model_options"],
+)
+def test_export_training_checkpoint_rejects_bad_headers(tmp_path, monkeypatch, bad_header, msg, expect_error):
+    ckpt = tmp_path / "fake_ckpt"
+    (ckpt / "state").mkdir(parents=True)
+    monkeypatch.setattr(dcp, "is_complete", lambda p: str(p).endswith("/state"))
+    monkeypatch.setattr(dcp, "read_header", lambda _p: bad_header)
+    with expect_error(ValueError, msg):
+        export_training_checkpoint(ckpt, tmp_path / "out")
 
-    bad_lora_header = {
+
+@pytest.mark.parametrize(
+    "bad_lora, pat",
+    [
+        ({"r": 4}, "invalid sft_config.lora"),
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "use_rslora": "false"}, "use_rslora"),
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": False}, "dropout"),
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": None}, "dropout"),
+    ],
+    ids=["missing_keys", "str_use_rslora", "bool_dropout", "none_dropout"],
+)
+def test_export_training_checkpoint_rejects_bad_lora_headers(tmp_path, monkeypatch, bad_lora, pat, expect_error):
+    ckpt = tmp_path / "fake_ckpt"
+    (ckpt / "state").mkdir(parents=True)
+    hdr = {
         "job": {
             "training_config": {
                 "model_source": str(tmp_path),
-                "sft_config": {"model": {"provider": "hf"}, "lora": {"r": 4}},
+                "sft_config": {"model": {"provider": "hf"}, "lora": bad_lora},
             },
             "transformer_config": {"max_sequence_length": 32},
         }
     }
-    monkeypatch.setattr(dcp, "read_header", lambda _p: bad_lora_header)
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            "ttml.jobs.export._provider",
-            lambda *_a, **_kw: SimpleNamespace(exports_hf=True, hf_spec=lambda _n: None, base_model="base"),
-        )
-        with expect_error(ValueError, "invalid sft_config.lora"):
-            export_training_checkpoint(ckpt, tmp_path / "out")
-
-    # Non-HF model provider (exports_hf=False) is refused cleanly.
-    non_hf_header = {
-        "job": {
-            "training_config": {"model_source": None, "sft_config": {"model": {"provider": "no_hf"}}},
-            "transformer_config": {"max_sequence_length": 32},
-        }
-    }
-    monkeypatch.setattr(dcp, "read_header", lambda _p: non_hf_header)
+    monkeypatch.setattr(dcp, "is_complete", lambda p: str(p).endswith("/state"))
+    monkeypatch.setattr(dcp, "read_header", lambda _p: hdr)
     monkeypatch.setattr(
         "ttml.jobs.export._provider",
-        lambda *_a, **_kw: SimpleNamespace(exports_hf=False, hf_spec=None),
+        lambda *_a, **_kw: SimpleNamespace(exports_hf=True, hf_spec=lambda _n: None, base_model="base"),
     )
-    with expect_error(ValueError, "no HuggingFace form"):
+    with expect_error(ValueError, pat):
         export_training_checkpoint(ckpt, tmp_path / "out")
 
-    # Blank checkpoint / out_dir are rejected (never resolving to CWD); non-zero MPI env rank is rejected host-only;
-    # corrupt LoRA header use_rslora/dropout types raise ValueError instead of coercing.
+
+def test_export_training_checkpoint_path_and_non_hf_provider_guards(tmp_path, monkeypatch, expect_error):
+    from ttml.jobs.export import _recorded_base_model, _resolve_state_dir
+
+    with expect_error(FileNotFoundError, "holds no complete dcp state"):
+        export_training_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
+
+    ckpt = tmp_path / "rel_ckpt"
+    _write_minimal_dcp_state(ckpt / "state", {"step": 1})
+    (ckpt / "trainer_state.json").write_text('{"base_model": "org/recorded-base"}', encoding="utf-8")
+
     for bad_ckpt in ("", "   "):
         with expect_error(ValueError, "checkpoint"):
             export_training_checkpoint(bad_ckpt, tmp_path / "out")
@@ -261,75 +340,34 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
         with expect_error(ValueError, "out_dir"):
             export_training_checkpoint(ckpt, bad_out)
 
+    non_hf_header = {
+        "job": {
+            "training_config": {"model_source": None, "sft_config": {"model": {"provider": "no_hf"}}},
+            "transformer_config": {"max_sequence_length": 32},
+        }
+    }
     with monkeypatch.context() as mp:
-        mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
-        mp.setenv("OMPI_COMM_WORLD_RANK", "1")
-        mp.delenv("TT_METAL_MPI_INIT", raising=False)
-        with expect_error(RuntimeError, "rank 0 only"):
+        mp.setattr(dcp, "read_header", lambda _p: non_hf_header)
+        mp.setattr("ttml.jobs.export._provider", lambda *_a, **_kw: SimpleNamespace(exports_hf=False, hf_spec=None))
+        with expect_error(ValueError, "no HuggingFace form"):
             export_training_checkpoint(ckpt, tmp_path / "out")
 
-    for bad_lora, pat in (
-        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "use_rslora": "false"}, "use_rslora"),
-        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": False}, "dropout"),
-        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": None}, "dropout"),
-    ):
-        hdr = {
-            "job": {
-                "training_config": {
-                    "model_source": str(tmp_path),
-                    "sft_config": {"model": {"provider": "hf"}, "lora": bad_lora},
-                },
-                "transformer_config": {"max_sequence_length": 32},
-            }
-        }
-        monkeypatch.setattr(dcp, "read_header", lambda _p, h=hdr: h)
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                "ttml.jobs.export._provider",
-                lambda *_a, **_kw: SimpleNamespace(exports_hf=True, hf_spec=lambda _n: None, base_model="base"),
-            )
-            with expect_error(ValueError, pat):
-                export_training_checkpoint(ckpt, tmp_path / "out")
-
     # Resolving '.' inside state/ (and '~' paths) still finds parent trainer_state.json's base_model.
-    from ttml.jobs.export import _recorded_base_model, _resolve_state_dir
-
-    monkeypatch.setattr(dcp, "is_complete", real_is_complete)
-    rel_ckpt = tmp_path / "rel_ckpt"
-    _write_minimal_dcp_state(rel_ckpt / "state", {"step": 1})
-    (rel_ckpt / "trainer_state.json").write_text('{"base_model": "org/recorded-base"}', encoding="utf-8")
     with monkeypatch.context() as mp:
-        mp.chdir(rel_ckpt / "state")
+        mp.chdir(ckpt / "state")
         root, resolved_state = _resolve_state_dir(".")
         assert _recorded_base_model(root) == "org/recorded-base" and resolved_state == Path(".")
     with monkeypatch.context() as mp:
         mp.setenv("HOME", str(tmp_path))
         root_t, _ = _resolve_state_dir("~/rel_ckpt")
-        assert root_t == rel_ckpt
+        assert root_t == ckpt
 
 
-def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_and_lora(
-    hf_dir, tmp_path, monkeypatch, capsys, expect_error
-):
+def test_export_training_checkpoint_host_config_only_and_tilde_override(hf_dir, tmp_path, monkeypatch, expect_error):
     from ttml.formats import hf as hf_mod
-    from ttml.formats import peft as peft_mod
 
-    # Build a config-only HF directory (NO .safetensors files!) to prove offline export never needs base weights.
-    config_only = tmp_path / "config_only_hf"
-    config_only.mkdir()
-    shutil.copy2(hf_dir / "config.json", config_only / "config.json")
-    assert not list(config_only.glob("*.safetensors"))
-
-    ckpt = tmp_path / "ckpt-step-4"
-    identity = {
-        "training_config": {
-            "model_source": str(tmp_path / "deleted_original_hf_dir"),
-            "sft_config": {"model": {"provider": "hf", "revision": None, "options": {}}, "lora": None},
-        },
-        "transformer_config": {"model_type": None, "max_sequence_length": 32},
-    }
-    _write_minimal_dcp_state(ckpt / "state", {"step": 4, "job": identity})
-
+    config_only = _make_config_only_hf(hf_dir, tmp_path)
+    ckpt = _make_full_ckpt(tmp_path)
     seen_hf: dict = {}
 
     def _fake_hf_export(state, spec, out_dir, *, hf_source_dir, max_shard_size, dtype):
@@ -345,7 +383,6 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
 
     with monkeypatch.context() as mp:
         mp.setattr(hf_mod, "export_from_checkpoint", _fake_hf_export)
-        # Passing <ckpt>/state directly + hf_source_dir override works with zero base .safetensors on disk.
         out = export_training_checkpoint(
             ckpt / "state",
             tmp_path / "hf_out",
@@ -353,13 +390,10 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
             max_shard_size="256MB",
             dtype="float32",
         )
-    assert out == tmp_path / "hf_out"
-    assert seen_hf["state"] == ckpt / "state"
+    assert out == tmp_path / "hf_out" and seen_hf["state"] == ckpt / "state"
     assert seen_hf["hf_source_dir"] == str(config_only)
-    assert seen_hf["max_shard_size"] == "256MB" and seen_hf["dtype"] == "float32"
-    assert seen_hf["spec"].rules
+    assert seen_hf["max_shard_size"] == "256MB" and seen_hf["dtype"] == "float32" and seen_hf["spec"].rules
 
-    # Tilde-expanded hf_source_dir resolves through provider.hf_source_dir, and blank hf_source_dir is refused.
     seen_hf.clear()
     with monkeypatch.context() as mp:
         mp.setenv("HOME", str(tmp_path))
@@ -369,18 +403,39 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
     with expect_error(ValueError, "hf_source_dir"):
         export_training_checkpoint(ckpt, tmp_path / "blank_out", hf_source_dir="")
 
-    # HfModelProvider.for_export accepts EmptyOptions() and rejects unknown or non-mapping options cleanly.
+
+def test_hf_model_provider_for_export_validates_options_and_excludes_weights_on_hub_download(
+    hf_dir, tmp_path, monkeypatch, expect_error
+):
+    import huggingface_hub
     from ttml.common.config import DeviceConfig
-    from ttml.jobs import EmptyOptions, PluginError
+    from ttml.jobs import EmptyOptions
     from ttml.jobs.device import plan_mesh
     from ttml.jobs.model import HfModelProvider, ModelSettings
 
+    config_only = _make_config_only_hf(hf_dir, tmp_path)
     empty_mesh = plan_mesh(DeviceConfig({}))
-    exp_prov = HfModelProvider.for_export(
-        ModelSettings(provider="hf", name=str(config_only), max_sequence_length=32, options=EmptyOptions()),
-        empty_mesh,
-    )
+
+    # Hub ID download must exclude *.safetensors via allow_patterns (include_weights=False).
+    seen_hub: dict = {}
+
+    def _fake_snapshot(repo_id, *, revision=None, allow_patterns=None, **kw):
+        seen_hub.update(repo_id=repo_id, revision=revision, allow_patterns=allow_patterns)
+        return str(config_only)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(huggingface_hub, "snapshot_download", _fake_snapshot)
+        exp_prov = HfModelProvider.for_export(
+            ModelSettings(
+                provider="hf", name="org/llama-hub", revision="rev-1", max_sequence_length=32, options=EmptyOptions()
+            ),
+            empty_mesh,
+        )
     assert exp_prov.directory == str(config_only)
+    assert seen_hub["repo_id"] == "org/llama-hub" and seen_hub["revision"] == "rev-1"
+    assert seen_hub["allow_patterns"] is not None
+    assert not any("safetensors" in pat for pat in seen_hub["allow_patterns"])
+
     for bad_opts in ({"unknown": 1}, 123):
         with expect_error(ValueError, "model.options"):
             HfModelProvider.for_export(
@@ -388,11 +443,24 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
                 empty_mesh,
             )
 
-    # CLI wires --plugin, --hf-source-dir, --max-shard-size, and --dtype cleanly, and rejects module:function specs.
+
+def test_export_cli_forwards_flags_and_rejects_module_colon_plugin(hf_dir, tmp_path, monkeypatch, capsys, expect_error):
+    from ttml.formats import hf as hf_mod
+    from ttml.jobs import PluginError
+
+    config_only = _make_config_only_hf(hf_dir, tmp_path)
+    ckpt = _make_full_ckpt(tmp_path)
+
     with expect_error(PluginError, "not 'module:function'"):
         main([str(ckpt), str(tmp_path / "cli_out"), "--plugin", "my.plugin:register"])
+
     loaded_plugins: list[list[str]] = []
-    seen_hf.clear()
+    seen_hf: dict = {}
+
+    def _fake_hf_export(state, spec, out_dir, *, hf_source_dir, max_shard_size, dtype):
+        seen_hf.update(hf_source_dir=hf_source_dir, max_shard_size=max_shard_size, dtype=dtype)
+        return Path(out_dir)
+
     with monkeypatch.context() as mp:
         mp.setattr("ttml.jobs.export.load_plugins", lambda ps: loaded_plugins.append(list(ps)))
         mp.setattr(hf_mod, "export_from_checkpoint", _fake_hf_export)
@@ -415,10 +483,13 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
         )
     assert capsys.readouterr().out.strip() == str(tmp_path / "cli_out")
     assert loaded_plugins == [["my.plugin"]]
-    assert seen_hf["hf_source_dir"] == str(config_only)
-    assert seen_hf["max_shard_size"] == "128MB" and seen_hf["dtype"] == "bfloat16"
+    assert seen_hf == {"hf_source_dir": str(config_only), "max_shard_size": "128MB", "dtype": "bfloat16"}
 
-    # LoRA tt checkpoint dispatches to peft.export_peft_from_checkpoint using header["job"] + trainer_state base_model.
+
+def test_export_training_checkpoint_host_lora_dispatches_to_peft(hf_dir, tmp_path, monkeypatch):
+    from ttml.formats import peft as peft_mod
+
+    config_only = _make_config_only_hf(hf_dir, tmp_path)
     lora_ckpt = tmp_path / "lora-ckpt-step-2"
     lora_identity = {
         "training_config": {
@@ -480,7 +551,7 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(
     hf_dir, tmp_path, fresh_metal_env, skip_if_host_too_small, monkeypatch, caplog
 ):
     """Two devices, each with half of every weight (except ``fsdp_replicate_params``) and of every batch: matches one
-    device's losses and weights, logs unmatched replicate patterns, and exports identically offline."""
+    device's losses and weight deltas, logs unmatched replicate patterns, and exports identically offline."""
     skip_if_host_too_small((1, 2), "an FSDP run")
 
     class Losses(JobCallback):
@@ -535,14 +606,18 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(
     assert len(two.train) == 3 and all(math.isfinite(x) and x > 0 for x in one.train + two.train)
     assert two.train == pytest.approx(one.train, rel=2e-2)
 
-    init_weights = read_safetensors_dir(hf_dir)
+    init_weights = {k: v.astype(np.float32) for k, v in read_safetensors_dir(hf_dir).items()}
     ones = read_safetensors_dir(tmp_path / "one" / "ckpt-step-3")
     twos = read_safetensors_dir(tmp_path / "two" / "ckpt-step-3")
     assert ones and ones.keys() == twos.keys()
-    assert any(not np.array_equal(init_weights[k], twos[k]) for k in init_weights), "weights must move during FSDP"
-    for name in ones:
-        a, b = ones[name].astype(np.float32), twos[name].astype(np.float32)
-        assert np.linalg.norm(a - b) <= 2e-2 * np.linalg.norm(a), name
+    fsdp_delta_err = assert_weight_deltas_match(
+        init_weights,
+        {k: v.astype(np.float32) for k, v in ones.items()},
+        init_weights,
+        {k: v.astype(np.float32) for k, v in twos.items()},
+        max_rel_l2=0.15,
+    )
+    print(f"FSDP vs 1-device max weight-delta rel_l2={fsdp_delta_err:.4f}")
     # Exporting the 2-device FSDP DCP state offline on the host matches its in-process HF checkpoint bit-for-bit.
     monkeypatch.setattr(
         ttml, "open_device_mesh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("opened device"))

@@ -234,7 +234,7 @@ class HfModelProvider:
     ) -> "HfModelProvider":
         """Build a lightweight provider for offline checkpoint export: reads ``config.json`` only (never downloads or
         validates base ``.safetensors`` weights and never loads ``AutoTokenizer``)."""
-        from ttml.models.builder import _resolve_spec
+        from ttml.models import check_hf
 
         if cls is HfModelProvider and not isinstance(settings.options, EmptyOptions):
             read_block(EmptyOptions, settings.options, "model.options")
@@ -250,16 +250,15 @@ class HfModelProvider:
             revision = settings.revision
         directory = resolve_hf_dir(source, revision, include_weights=False)
         overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, directory)}
-        spec = _resolve_spec(
+        spec = check_hf(
             directory,
             max_sequence_length=settings.max_sequence_length,
             tp_strategy=mesh.tp_strategy,
             tp_size=mesh.tp_size if mesh.tensor_parallel else None,
             lora=None,
             model_type=settings.model_type,
-            overrides=overrides,
-            require_tp_size=False,
             check_checkpoint=False,
+            **overrides,
         )
         obj = cls.__new__(cls)
         obj.settings, obj.mesh = settings, mesh

@@ -36,29 +36,6 @@ from .model import HfModelProvider, ModelSettings, build_model_provider
 from .plugins import load_plugins
 
 
-def _check_export_rank_zero(caller: str) -> None:
-    from ttml.formats import check_rank_zero
-
-    check_rank_zero(caller)
-    if os.environ.get("TT_METAL_MPI_INIT") == "never":
-        return
-    for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
-        raw_size = os.environ.get(size_var)
-        if not raw_size:
-            continue
-        try:
-            size = int(raw_size)
-            rank = int(os.environ.get(rank_var, "0"))
-        except ValueError:
-            continue
-        if size > 1 and rank != 0:
-            raise RuntimeError(
-                f"{caller} writes from rank 0 only (called on rank {rank} of {size} via {size_var}/{rank_var}); "
-                "guard the call with `if rank == 0:` or run offline in a single process"
-            )
-        break
-
-
 def _resolve_state_dir(checkpoint: str | os.PathLike) -> tuple[Path, Path]:
     """Return ``(ckpt_root, state_dir)`` for either ``<ckpt>`` (containing ``state/``) or ``<ckpt>/state``."""
     import ttml.distributed_checkpointing as dcp
@@ -219,7 +196,9 @@ def export_training_checkpoint(
     import ttml.distributed_checkpointing as dcp
     from ttml.formats import hf
 
-    _check_export_rank_zero("export_training_checkpoint")
+    from ttml.formats import check_rank_zero
+
+    check_rank_zero("export_training_checkpoint")
     resolved_out = Path(validate_non_empty_str(resolve_str_path(out_dir, "out_dir"), name="out_dir")).expanduser()
     source_override = (
         validate_non_empty_str(resolve_str_path(hf_source_dir, "hf_source_dir"), name="hf_source_dir")
