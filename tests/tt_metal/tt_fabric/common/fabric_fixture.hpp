@@ -118,7 +118,8 @@ public:
         std::optional<uint8_t> num_routing_planes = std::nullopt,
         tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
         tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
-        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE) {
+        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE,
+        const tt_fabric::FabricRouterConfig& router_config = {}) {
         slow_dispatch_ = getenv("TT_METAL_SLOW_DISPATCH_MODE");
         if (slow_dispatch_) {
             log_info(tt::LogTest, "Running fabric api tests with slow dispatch");
@@ -153,7 +154,13 @@ public:
             ids.push_back(id);
         }
         tt::tt_fabric::SetFabricConfig(
-            fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_udm_mode);
+            fabric_config,
+            reliability_mode,
+            num_routing_planes,
+            fabric_tensix_config,
+            fabric_udm_mode,
+            tt_fabric::FabricManagerMode::DEFAULT,
+            router_config);
         const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
             ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, worker_l1_size);

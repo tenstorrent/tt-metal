@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Runs benchmark_host_rdma_throughput at both fabric packet sizes and checks each case against the system's golden.
+"""Runs benchmark_host_rdma_throughput at each fabric packet size and checks each case against the system's golden.
 
 The golden, host_rdma_throughput_golden_<arch>_<cluster>.csv, has a row per case and packet size; checked cases must
 stay within their row's tolerance_percent of it, either way. Updating writes 5% to every row: a row that needs more is
@@ -27,7 +27,7 @@ from statistics import median
 
 import pytest
 
-PACKET_SIZES = (4096, 8192)
+PACKET_SIZES = (4096, 7168, 8192)
 REPETITIONS = 3
 # What an updated golden gives every row: a checked case must stay within it, either way, so a change that makes the
 # service faster updates the golden rather than widening the margin.
@@ -43,10 +43,12 @@ GOLDEN_KEYS = [
     "source",
     "request_bytes",
     "channels",
+    "idle_channels",
     "depth",
     "in_flight",
     "batch",
     "credit_hold",
+    "completion",
 ]
 GOLDEN_FIELDS = GOLDEN_KEYS + ["bytes_per_cycle", "cycles_per_packet", "GB_s", "tolerance_percent"]
 
@@ -107,10 +109,12 @@ def summarize(data):
             source="l1" if first["l1_source"] else "dram",
             request_bytes=int(first["request_bytes"]),
             channels=channels,
+            idle_channels=int(first["idle_channels"]),
             depth=int(first["slot_depth"]),
             in_flight=int(first["outstanding"]),
             batch=int(first["batch"]),
             credit_hold="_".join(map(str, holds)) if any(holds) else "0",
+            completion=("batch", "request")[int(first["completion"])],
             bytes_per_cycle=median(r["bytes_per_cycle"] for r in rows),
             cycles_per_packet=median(r["cycles_per_packet"] for r in rows),
             GB_s=median(r["payload_GB_s"] for r in rows),
