@@ -158,7 +158,9 @@ def _rms_norm(norm: RMSNorm, x: ttnn.Tensor, compute_kernel_config, *, runtime_s
     finally:
         norm.fused_activation = activation
     if activation is not None:
-        x = ttnn.silu(x)
+        # A SiLU fused into an `add` of zero gives the same bits. The program of `ttnn.silu` on a DRAM
+        # tensor depends on its pages per core, and binary programs don't key on the row count.
+        x = ttnn.add(x, 0.0, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)])
     return _to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True) if row_major else x
 
 
