@@ -50,8 +50,8 @@ def _pcc(a, b):
 
 
 def _tail_pilot_input(shape, G, sigma=3.0):
-    """N(0, 1) with every group's pilot sample (interleaved: row 0 of the image's middle tile row, the group's first
-    channel) at +sigma."""
+    """N(0, 1) with every group's pilot at +sigma. The pilot is the median of the group's first, middle and last channel
+    in row 0 of the image's middle tile row (interleaved), so all three are set."""
     N, _, HW, C = shape
     Cg = C // G
     row = 32 * (-(-HW // 32) // 2)
@@ -59,7 +59,7 @@ def _tail_pilot_input(shape, G, sigma=3.0):
     x = torch.randn(shape)
     for n in range(N):
         for g in range(G):
-            x[n, 0, row, g * Cg] = sigma
+            x[n, 0, row, [g * Cg, g * Cg + Cg // 2, (g + 1) * Cg - 1]] = sigma
     return x
 
 
