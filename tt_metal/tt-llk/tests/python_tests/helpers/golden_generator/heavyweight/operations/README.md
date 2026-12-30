@@ -38,8 +38,9 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
+| `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -909,6 +910,33 @@ is (A + `zero_point`) * B, left as Float32. The int8-input entry points take
 operand A as the UInt8 byte the unpacker lands in its own Dest, unbiased with
 an XOR, and the scale from a Float32 Dest, so run them with `in_formats`
 `[UInt8, Float32]` and a Float32 `dest_format`.
+
+`SfpuReduce(dim, pool, block_ct_dim=1)` runs `calculate_reduce` of
+`ckernel_sfpu_reduce.h`. It is a `DestBlockOp`: `block_tiles(tiles,
+dest_format)` says how many of the run's tiles sit in Dest together, and
+`apply_block` runs on all of them. A column reduce folds each tile's 32 rows
+onto row 0, a Dest section at a time (8 tiles of 16 bits or 4 of 32). A row
+reduce folds each row of a block `block_ct_dim` tiles wide onto column 0 of
+the row's first tile, so the whole block has to fit one section.
+
+The fold order is the kernel's, and both models follow it, as it decides how a
+float SUM rounds and which NaN a MAX or MIN keeps:
+
+| Axis | Order |
+|---|---|
+| Column | Per column and per q in 0 to 3, rows 4k + q of the top half fold as r0 . (r1 . (r2 . r3)), the bottom half the same, then top . bottom. After an SFPTRANSP the four quarters fold the same way, q0 . (q1 . (q2 . q3)) |
+| Row | Per row of a tile, lane j folds (c[2j] . c[2j+1]) . (c[16+2j] . c[17+2j]). The tiles fold left to right into the first one's lanes, and then the 8 lanes fold with copies rotated by 4, 2 and 1 (SFPSHFT2), so lane 0 has the row |
+
+`a . b` is an SFPADD rounded to fp32, an SFPIADD that wraps, or an SFPSWAP,
+which never moves a NaN and treats -0 as +0, so a NaN reaches the result only
+as the fold's first operand. Float AVG multiplies by 1/32 for a column and by
+the fp32 of 1/columns for a row. Int32 AVG is column only, the magnitude
+shifted right by 5 with the sign put back, so it rounds toward zero. A 16-bit
+Dest truncates the stored result.
+
+The kernel stores partial results beside the answer: rows 1 to 3 of the top
+faces for a column, the even columns of the left face for a row. Both models
+keep them, so they agree on every datum. Everything else keeps its input.
 
 ### On SrcS
 
