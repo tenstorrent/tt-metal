@@ -70,11 +70,17 @@ def _make_config_only_hf(hf_dir: Path, tmp_path: Path) -> Path:
 def _make_full_ckpt(tmp_path: Path) -> Path:
     ckpt = tmp_path / "ckpt-step-4"
     identity = {
-        "training_config": {
-            "model_source": str(tmp_path / "deleted_original_hf_dir"),
-            "sft_config": {"model": {"provider": "hf", "revision": None, "options": {}}, "lora": None},
+        "schema_version": 1,
+        "strategy": "sft",
+        "model": {
+            "source": str(tmp_path / "deleted_original_hf_dir"),
+            "provider": "hf",
+            "revision": None,
+            "options": {},
+            "model_type": None,
+            "max_sequence_length": 32,
         },
-        "transformer_config": {"model_type": None, "max_sequence_length": 32},
+        "lora": None,
     }
     _write_minimal_dcp_state(ckpt / "state", {"step": 4, "job": identity})
     return ckpt
@@ -91,7 +97,7 @@ def test_fsdp_is_read_and_what_it_does_not_run_is_refused(hf_dir, expect_error):
         **_config(hf_dir, lora=False),
         "device_config": {**FSDP, "fsdp_replicate_params": [r"ln_fc"], "lazy_parameter_init": False},
     }
-    device = read_config(config).device
+    device = read_config(config, has_dataset=True).device
     assert device.enable_fsdp and device.fsdp_replicate_params == [r"ln_fc"] and device.lazy_parameter_init is False
     plan = MeshPlan(device, None)
     assert plan.lazy_parameter_init is False and plan.data_axis == "fsdp"
@@ -103,24 +109,27 @@ def test_fsdp_is_read_and_what_it_does_not_run_is_refused(hf_dir, expect_error):
     for bad_patterns in ("ln_fc", [123]):
         with expect_error(ValueError, "fsdp_replicate_params"):
             read_config(
-                {**_config(hf_dir, lora=False), "device_config": {**FSDP, "fsdp_replicate_params": bad_patterns}}
+                {**_config(hf_dir, lora=False), "device_config": {**FSDP, "fsdp_replicate_params": bad_patterns}},
+                has_dataset=True,
             )
 
     with expect_error(ValueError, "LoRA under FSDP isn't supported yet"):
-        read_config({**_config(hf_dir), "device_config": FSDP})
+        read_config({**_config(hf_dir), "device_config": FSDP}, has_dataset=True)
     with expect_error(ValueError, r"doesn't run device_config.enable_ddp with enable_fsdp \(HSDP\) yet"):
         read_config(
             {
                 **_config(hf_dir, lora=False),
                 "device_config": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_fsdp": True},
-            }
+            },
+            has_dataset=True,
         )
     with expect_error(ValueError, "doesn't run device_config.enable_tp with enable_fsdp yet"):
         read_config(
             {
                 **_config(hf_dir, lora=False),
                 "device_config": {"mesh_shape": [2, 2], "enable_tp": True, "enable_fsdp": True},
-            }
+            },
+            has_dataset=True,
         )
 
 
@@ -274,27 +283,28 @@ def test_check_rank_zero_handles_initialized_context_and_mpi_env_edge_cases(tmp_
     [
         ({}, "no ttml.jobs run saved"),
         ({"job": "not_a_mapping"}, "invalid 'job' identity"),
-        ({"job": {"custom_strategy": True}}, "not saved by an SFT ttml.jobs run"),
+        ({"job": {"custom_strategy": True}}, "unsupported schema_version"),
         (
-            {
-                "job": {
-                    "training_config": {"sft_config": {"model": {"provider": 123}}},
-                    "transformer_config": {"max_sequence_length": 32},
-                }
-            },
-            "not saved by an SFT ttml.jobs run",
+            {"job": {"schema_version": 2, "model": {"provider": "hf", "max_sequence_length": 32}}},
+            "unsupported schema_version",
         ),
         (
-            {
-                "job": {
-                    "training_config": {"sft_config": {"model": {"provider": "hf", "options": 123}}},
-                    "transformer_config": {"max_sequence_length": 32},
-                }
-            },
-            "invalid sft_config.model.options",
+            {"job": {"schema_version": 1, "model": {"provider": 123, "max_sequence_length": 32}}},
+            "missing model metadata",
+        ),
+        (
+            {"job": {"schema_version": 1, "model": {"provider": "hf", "options": 123, "max_sequence_length": 32}}},
+            "invalid model.options",
         ),
     ],
-    ids=["empty", "non_mapping_job", "non_sft", "non_str_provider", "bad_model_options"],
+    ids=[
+        "empty",
+        "non_mapping_job",
+        "missing_schema_version",
+        "wrong_schema_version",
+        "non_str_provider",
+        "bad_model_options",
+    ],
 )
 def test_export_training_checkpoint_rejects_bad_headers(tmp_path, monkeypatch, bad_header, msg, expect_error):
     ckpt = tmp_path / "fake_ckpt"
@@ -308,7 +318,7 @@ def test_export_training_checkpoint_rejects_bad_headers(tmp_path, monkeypatch, b
 @pytest.mark.parametrize(
     "bad_lora, pat",
     [
-        ({"r": 4}, "invalid sft_config.lora"),
+        ({"r": 4}, "invalid lora metadata"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "use_rslora": "false"}, "use_rslora"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": False}, "dropout"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": None}, "dropout"),
@@ -320,11 +330,10 @@ def test_export_training_checkpoint_rejects_bad_lora_headers(tmp_path, monkeypat
     (ckpt / "state").mkdir(parents=True)
     hdr = {
         "job": {
-            "training_config": {
-                "model_source": str(tmp_path),
-                "sft_config": {"model": {"provider": "hf"}, "lora": bad_lora},
-            },
-            "transformer_config": {"max_sequence_length": 32},
+            "schema_version": 1,
+            "strategy": "sft",
+            "model": {"source": str(tmp_path), "provider": "hf", "max_sequence_length": 32},
+            "lora": bad_lora,
         }
     }
     monkeypatch.setattr(dcp, "is_complete", lambda p: str(p).endswith("/state"))
@@ -356,8 +365,10 @@ def test_export_training_checkpoint_path_and_non_hf_provider_guards(tmp_path, mo
 
     non_hf_header = {
         "job": {
-            "training_config": {"model_source": None, "sft_config": {"model": {"provider": "no_hf"}}},
-            "transformer_config": {"max_sequence_length": 32},
+            "schema_version": 1,
+            "strategy": "sft",
+            "model": {"source": None, "provider": "no_hf", "max_sequence_length": 32},
+            "lora": None,
         }
     }
     with monkeypatch.context() as mp:
@@ -490,11 +501,16 @@ def test_export_training_checkpoint_supports_registered_custom_model_provider(hf
 
     ckpt = tmp_path / "custom-ckpt-step-1"
     identity = {
-        "training_config": {
-            "model_source": "custom/model",
-            "sft_config": {"model": {"provider": "custom_export_prov", "options": {}}, "lora": None},
+        "schema_version": 1,
+        "strategy": "sft",
+        "model": {
+            "source": "custom/model",
+            "provider": "custom_export_prov",
+            "options": {},
+            "model_type": None,
+            "max_sequence_length": 32,
         },
-        "transformer_config": {"model_type": None, "max_sequence_length": 32},
+        "lora": None,
     }
     _write_minimal_dcp_state(ckpt / "state", {"step": 1, "job": identity})
 
@@ -564,20 +580,23 @@ def test_export_training_checkpoint_host_lora_dispatches_to_peft(hf_dir, tmp_pat
     config_only = _make_config_only_hf(hf_dir, tmp_path)
     lora_ckpt = tmp_path / "lora-ckpt-step-2"
     lora_identity = {
-        "training_config": {
-            "model_source": "meta-llama/Llama-3.2-1B",
-            "sft_config": {
-                "model": {"provider": "hf", "revision": "rev-1", "options": {}},
-                "lora": {
-                    "r": 4,
-                    "alpha": 8.0,
-                    "dropout": 0.05,
-                    "target_modules": ["q_proj", "v_proj"],
-                    "use_rslora": True,
-                },
-            },
+        "schema_version": 1,
+        "strategy": "sft",
+        "model": {
+            "source": "meta-llama/Llama-3.2-1B",
+            "provider": "hf",
+            "revision": "rev-1",
+            "options": {},
+            "model_type": None,
+            "max_sequence_length": 32,
         },
-        "transformer_config": {"model_type": None, "max_sequence_length": 32},
+        "lora": {
+            "r": 4,
+            "alpha": 8.0,
+            "dropout": 0.05,
+            "target_modules": ["q_proj", "v_proj"],
+            "use_rslora": True,
+        },
     }
     _write_minimal_dcp_state(lora_ckpt / "state", {"step": 2, "job": lora_identity})
     (lora_ckpt / "trainer_state.json").write_text(json.dumps({"base_model": "custom/base"}), encoding="utf-8")

@@ -34,6 +34,7 @@ from ttml.common.utils import resolve_str_path, validate_non_empty_str
 from .checkpoint import IDENTITY, STATE_DIR, TRAINER_STATE
 from .model import HfModelProvider, ModelSettings, build_model_provider
 from .plugins import load_plugins
+from .strategies.sft import JOB_HEADER_SCHEMA_VERSION
 
 
 def _resolve_state_dir(checkpoint: str | os.PathLike) -> tuple[Path, Path]:
@@ -53,54 +54,47 @@ def _resolve_state_dir(checkpoint: str | os.PathLike) -> tuple[Path, Path]:
     )
 
 
-def _sft_blocks(identity: Any, state: Path) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
+def _job_blocks(identity: Any, state: Path) -> tuple[Mapping[str, Any], Any]:
     if not isinstance(identity, Mapping):
         raise ValueError(f"{state} header has invalid {IDENTITY!r} identity (expected a mapping)")
-    training = identity.get("training_config")
-    transformer = identity.get("transformer_config")
-    sft = training.get("sft_config") if isinstance(training, Mapping) else None
-    source = sft.get("model") if isinstance(sft, Mapping) else None
+    version = identity.get("schema_version")
+    if version != JOB_HEADER_SCHEMA_VERSION:
+        raise ValueError(
+            f"{state} header.{IDENTITY} has unsupported schema_version {version!r} "
+            f"(expected {JOB_HEADER_SCHEMA_VERSION})"
+        )
+    model = identity.get("model")
     if not (
-        isinstance(training, Mapping)
-        and isinstance(transformer, Mapping)
-        and isinstance(sft, Mapping)
-        and isinstance(source, Mapping)
-        and isinstance(source.get("provider"), str)
-        and source["provider"].strip()
-        and "max_sequence_length" in transformer
+        isinstance(model, Mapping)
+        and isinstance(model.get("provider"), str)
+        and model["provider"].strip()
+        and "max_sequence_length" in model
     ):
         raise ValueError(
-            f"{state} was not saved by an SFT ttml.jobs run (header.{IDENTITY} is missing SFT model metadata)"
+            f"{state} was not saved by a compatible ttml.jobs run (header.{IDENTITY} is missing model metadata)"
         )
-    raw_options = source.get("options")
+    raw_options = model.get("options")
     if raw_options is not None and not isinstance(raw_options, Mapping):
         raise ValueError(
-            f"{state} header.{IDENTITY} has invalid sft_config.model.options "
+            f"{state} header.{IDENTITY} has invalid model.options "
             f"(expected a mapping or None, got {type(raw_options).__name__})"
         )
-    return training, sft, transformer
+    return model, identity.get("lora")
 
 
-def _provider(
-    training: Mapping[str, Any],
-    sft: Mapping[str, Any],
-    transformer: Mapping[str, Any],
-    *,
-    hf_source_dir: Optional[str | os.PathLike] = None,
-) -> Any:
+def _provider(model: Mapping[str, Any], *, hf_source_dir: Optional[str | os.PathLike] = None) -> Any:
     """The provider of the model the run trained, as its state's header records it, made with no device."""
     from ttml.common.config import DeviceConfig
 
     from .device import plan_mesh
 
-    source = sft["model"]
     settings = ModelSettings(
-        provider=source["provider"],
-        name=training.get("model_source"),
-        max_sequence_length=transformer["max_sequence_length"],
-        revision=source.get("revision"),
-        options=dict(source.get("options") or {}),
-        model_type=transformer.get("model_type"),
+        provider=model["provider"],
+        name=model.get("source"),
+        max_sequence_length=model["max_sequence_length"],
+        revision=model.get("revision"),
+        options=dict(model.get("options") or {}),
+        model_type=model.get("model_type"),
     )
     mesh = plan_mesh(DeviceConfig({}))
     if settings.provider == "hf":
@@ -124,36 +118,31 @@ def _export_lora_checkpoint(
     state: Path,
     ckpt_root: Path,
     provider: Any,
-    training: Mapping[str, Any],
-    sft: Mapping[str, Any],
+    model: Mapping[str, Any],
+    lora: Any,
     out_dir: str | os.PathLike,
     *,
     dtype: Any,
 ) -> Path:
     from ttml.formats import peft
 
-    lora = sft.get("lora")
     if not isinstance(lora, Mapping) or "target_modules" not in lora or "alpha" not in lora:
         raise ValueError(
-            f"{state} header.{IDENTITY} has invalid sft_config.lora (expected a mapping with target_modules and alpha)"
+            f"{state} header.{IDENTITY} has invalid lora metadata (expected a mapping with target_modules and alpha)"
         )
     base_model = (
         _recorded_base_model(ckpt_root)
         or getattr(provider, "base_model", None)
-        or (training.get("model_source") if isinstance(training.get("model_source"), str) else None)
+        or (model.get("source") if isinstance(model.get("source"), str) else None)
     )
     if not isinstance(base_model, str) or not base_model.strip():
         raise ValueError(f"{state} has no base_model_name_or_path to write into adapter_config.json")
     raw_rslora = lora.get("use_rslora", False)
     raw_dropout = lora.get("dropout", 0.0)
     if not isinstance(raw_rslora, bool):
-        raise ValueError(
-            f"{state} header.{IDENTITY} has invalid sft_config.lora.use_rslora (expected bool, got {raw_rslora!r})"
-        )
+        raise ValueError(f"{state} header.{IDENTITY} has invalid lora.use_rslora (expected bool, got {raw_rslora!r})")
     if isinstance(raw_dropout, bool) or not isinstance(raw_dropout, (int, float)):
-        raise ValueError(
-            f"{state} header.{IDENTITY} has invalid sft_config.lora.dropout (expected float, got {raw_dropout!r})"
-        )
+        raise ValueError(f"{state} header.{IDENTITY} has invalid lora.dropout (expected float, got {raw_dropout!r})")
     return peft.export_peft_from_checkpoint(
         state,
         provider.hf_spec(None),
@@ -163,7 +152,7 @@ def _export_lora_checkpoint(
         lora["alpha"],
         use_rslora=raw_rslora,
         lora_dropout=float(raw_dropout),
-        revision=sft["model"].get("revision"),
+        revision=model.get("revision"),
         dtype=np.float32 if dtype is None else dtype,
     )
 
@@ -209,18 +198,16 @@ def export_training_checkpoint(
     identity = dcp.read_header(str(state)).get(IDENTITY)
     if identity is None:
         raise ValueError(f"no ttml.jobs run saved {state}")
-    training, sft, transformer = _sft_blocks(identity, state)
+    model, lora = _job_blocks(identity, state)
     load_plugins(plugins)
-    provider = _provider(training, sft, transformer, hf_source_dir=source_override)
+    provider = _provider(model, hf_source_dir=source_override)
     if not getattr(provider, "exports_hf", False) or not callable(getattr(provider, "hf_spec", None)):
-        raise ValueError(
-            f"the {sft['model']['provider']!r} model provider has no HuggingFace form to export the model to"
-        )
-    if sft.get("lora") is not None:
-        return _export_lora_checkpoint(state, ckpt_root, provider, training, sft, resolved_out, dtype=dtype)
+        raise ValueError(f"the {model['provider']!r} model provider has no HuggingFace form to export the model to")
+    if lora is not None:
+        return _export_lora_checkpoint(state, ckpt_root, provider, model, lora, resolved_out, dtype=dtype)
     resolved_source = (
         getattr(provider, "hf_source_dir", None)
-        if sft["model"]["provider"] == "hf" or source_override is None
+        if model["provider"] == "hf" or source_override is None
         else os.path.expanduser(source_override)
     )
     return hf.export_from_checkpoint(
