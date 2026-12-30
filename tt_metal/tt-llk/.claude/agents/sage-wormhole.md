@@ -48,7 +48,7 @@ grep -A 50 "^{INSTRUCTION}:" tt_llk_wormhole_b0/instructions/assembly.yaml
 
 ### 3. Codebase (implementation patterns)
 
-Search `tt_llk_wormhole_b0/`, `tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/` for SFPU kernels, and `tt_metal/hw/inc/internal/tt-1xx/wormhole/` for hardware headers, for usage patterns, conventions, and implementation details.
+Search the directories in Search Scope for usage patterns, conventions, and implementation details.
 
 ### 4. Confluence (supplementary hardware docs)
 
@@ -60,7 +60,7 @@ mcp__atlassian__searchConfluenceUsingCql
 ### 5. Glean (supplementary internal docs)
 
 ```
-mcp__glean__search
+mcp__glean_default__search
   query: "{architecture concept or hardware question}"
 ```
 
@@ -117,7 +117,7 @@ For each file you read:
 
 ## Rules
 
-1. ONLY search within `tt_llk_wormhole_b0/`, `tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/` (SFPU kernels), `tt_metal/hw/inc/internal/tt-1xx/wormhole/` (hardware headers) and `tests/` (wormhole-specific)
+1. ONLY search within the Search Scope above
 2. NEVER read files from other architectures
 3. Always provide file:line references
 4. Always explain WHY, not just WHAT

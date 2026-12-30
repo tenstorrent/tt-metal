@@ -65,7 +65,7 @@ These tend to bloat without informing:
 
 This is where docstrings earn their keep. LLK functions come in `_init_` / execute /
 `_uninit_` families, and every register touched in `_init_` must be restored in
-`_uninit_`. Encode that contract in a `@note` (with `@ref` links) so a caller can't get
+`_uninit_` (transient-state exception: `common-errors.md`, Reconfig Escape). Encode that contract in a `@note` (with `@ref` links) so a caller can't get
 the ordering wrong. State both halves — the `_init_` that must run before and the
 `_uninit_` that must run after — as an **imperative**, in a single note:
 
@@ -85,12 +85,6 @@ the ordering wrong. State both halves — the `_init_` that must run before and 
  */
 ```
 
-Why `@note` and not `@pre`/`@post`: in standard Doxygen, `@pre`/`@post` are conditions
-*guaranteed* to hold around the call. Ours is the opposite — an imperative the *caller*
-must satisfy. Phrasing it as a `@note` ("call X before this and Y after") says exactly
-that without overloading tag semantics. Write it loosely and plainly; the goal is that a
-reader (or AI) can't misread it as an automatic guarantee.
-
 ## Cross-thread referencing
 
 A Tensix compute op runs on **three TRISC threads in lockstep** — T0 (unpack), T1
@@ -108,8 +102,7 @@ signature which unpack init feeds it. Spell it out:
  *
  * @tparam type: Reduction op, values = <SUM/AVG/MAX>
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
- * @note On the unpack thread, pair with @ref _llk_unpack_reduce_init_ (single operand)
- *       or @ref _llk_unpack_AB_reduce_init_ (with scaler operand).
+ * @note On the unpack thread, pair with @ref _llk_unpack_AB_reduce_init_.
  * @ref _llk_math_reduce_  is the matching execute call on this thread.
  */
 ```
@@ -168,14 +161,3 @@ to spend effort:
   - Fill `Valid Range` only when there's a genuine constraint (e.g. CB IDs `0–31`,
     `{true, false}`); leave it minimal otherwise.
   - Omit the table entirely for zero-parameter functions — just prose + the contract.
-
-## Rule of thumb
-
-- `@brief` on everything public.
-- `@param`/`@tparam` for everything the caller passes.
-- `@note` (with `@ref`) to encode the init/execute/uninit ordering contract as an
-  imperative, and to pair up the per-thread halves of an op when the pairing isn't obvious.
-- Never use `@pre`/`@post` — phrase the contract as an imperative `@note` instead.
-- Reach for the body paragraph or extra `@note` lines only when the *why* isn't obvious.
-- Compute API: keep the published prose+table format; carry the contract in prose.
-- Everything else: leave it out.

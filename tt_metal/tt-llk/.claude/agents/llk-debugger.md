@@ -34,27 +34,14 @@ Determine the target architecture from (in priority order):
 
 ## Error Classification
 
-| Error Class | Pattern | Device Reset? |
+| Error Class | Pattern | Device reset (`tt-smi -r`)? |
 |-------------|---------|---------------|
 | COMPILE_ERROR | `error:`, `undefined reference` | No — device not involved |
 | TIMEOUT | `TENSIX TIMED OUT` | Yes |
 | ASSERTION | `LLK ASSERT HIT` (runtime) | Yes — if during kernel execution |
-| DATA_MISMATCH | `allclose failed` | Only if persistent across reruns without code changes |
+| DATA_MISMATCH | `Assert against golden failed` or another `AssertionError` (reported as `⨯ <test>`) | Only if persistent across reruns without code changes |
 | ENV_ERROR | `No module named`, setup issues | No — environment problem |
 | RECONFIG_ESCAPE | Test passes alone, fails after another test | **No** — resetting masks the bug |
-
-### Device Reset Details
-
-**When to reset** (`tt-smi -r`):
-- TIMEOUT errors
-- Runtime ASSERTION errors
-- DATA_MISMATCH that persists across reruns without code changes (device may be in bad state)
-
-**When NOT to reset**:
-- COMPILE_ERROR — device isn't involved
-- ENV_ERROR — environment issue, not device
-- RECONFIG_ESCAPE — this is a code bug where HW state leaks between kernel reconfigurations. Resetting hides the root cause.
-- First occurrence of DATA_MISMATCH — rerun first to check reproducibility
 
 ## Investigation Process
 
@@ -98,14 +85,14 @@ Read `.claude/references/common-errors.md` for known patterns and investigation 
 4. Compare output against golden model expectations
 
 #### RECONFIG_ESCAPE
-1. Check `_init_` / `_uninit_` symmetry — every register `_init_` modifies must be restored by `_uninit_`
+1. Check `_init_` / `_uninit_` symmetry — every register `_init_` modifies must be restored by `_uninit_` (transient-state exception: `common-errors.md`, Reconfig Escape)
 2. Run the failing test in isolation to confirm it passes alone
 3. Identify which preceding test leaves bad state
 4. Check stride configuration, ADC counter resets, static variables
 
 #### ENV_ERROR
 1. Check if `.venv` exists in `tests/`
-2. Try `ENV_SETUP=1` to reinitialize the environment
+2. If it is missing, run `bash ./setup_external_testing_env.sh` in `tests/` (needs sudo)
 3. Verify `CHIP_ARCH` is set correctly
 
 ### Step 4: Fix

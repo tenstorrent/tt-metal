@@ -87,11 +87,10 @@ the exact CI invocations, for reference.
 The consumer combines per-worker files into
 `perf_data/runs/<tag>/<module>/<module>.csv`, `<module>.post.csv` and, for
 counter runs, `<module>.counters.csv`; `perf_data/latest` points at the
-newest run. After an aborted run, partial per-worker files are in
-`/tmp/tt-llk-build-<uid>/temp_perf_data/`. No report at all usually means the
+newest run. No report at all usually means the
 consumer never reached session finish, or every selected test was skipped
-(`RUN_LLK_TESTS_PERF_REPORT === none`). Details:
-[perf-facts](../perf-test/references/perf-facts.md), "Where reports land".
+(`RUN_LLK_TESTS_PERF_REPORT === none`). Details, and the per-worker files an
+aborted run leaves behind: [perf-facts](../perf-test/references/perf-facts.md), "Where reports land".
 
 ## 4. Validate the artifact
 
@@ -101,14 +100,13 @@ consumer never reached session finish, or every selected test was skipped
 2. **Row count.** Reconcile rather than assert equality. Start from
    `selected variants × markers` (`INIT`, `TILE_LOOP`, `KERNEL`, plus any
    module zones such as `UNINIT`), then
-   subtract skipped or deselected variants; duplicate keys are rejected,
-   never merged. A counter run's `.counters.csv` has only `INIT` and
+   subtract skipped or deselected variants. A counter run's `.counters.csv` has only `INIT` and
    `TILE_LOOP`. An unexplained shortfall means an aborted or partly skipped
    sweep.
-3. **Duplicate keys.** `combine_perf_reports()` warns when it collapses rows
-   sharing a (sweep, marker) key. Differing metrics on a collapsed key are
-   either run-to-run variation or a parameter that changes the kernel
-   without being recorded as a column. Resolve which before shipping.
+3. **Duplicate keys.** `combine_perf_reports()` raises `PerfSchemaError` when
+   rows share a (sweep, marker) key; it never merges them. Either a parameter
+   that varies is not recorded as a column, or two sweep points record the
+   same value. Fix the test.
 4. **Plausibility** of `marker == TILE_LOOP`. This is the checklist every
    perf skill uses.
    - Failure signals: values near 2048, 4096 or 8192; an isolate orders of
@@ -139,8 +137,7 @@ consumer never reached session finish, or every selected test was skipped
    one: read it under the new name.
 7. **Completeness, by report kind.** A timing report has a
    `mean(<run type>)` column for every requested run type and a
-   `TEXT_SIZE(<run type>)` column for `L1_TO_L1`, `UNPACK_ISOLATE`,
-   `MATH_ISOLATE` and `PACK_ISOLATE`. A counter report adds the
+   `TEXT_SIZE(<run type>)` column for each of them. A counter report adds the
    `<RUN_TYPE>_..._pct` counter columns; compare its means only with other
    counter reports.
 
@@ -175,7 +172,7 @@ Report back, and keep alongside the CSV when it is archived:
 - [ ] Ran through `run-test --perf`; both phases completed.
 - [ ] Build kind deliberate and uniform (speed of light, counters, asserts).
 - [ ] The report read is the run just done (`RUN_LLK_TESTS_PERF_REPORT`).
-- [ ] Single schema, row count reconciled, duplicate warnings reviewed.
+- [ ] Single schema, row count reconciled, no duplicate keys.
 - [ ] `TILE_LOOP` plausibility and determinism checked.
 - [ ] Columns match the current test sweep.
 - [ ] Provenance recorded.

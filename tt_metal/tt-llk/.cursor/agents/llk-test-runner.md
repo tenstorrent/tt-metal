@@ -22,7 +22,7 @@ You are a test-running specialist for the LLK repository.
 ## Inputs You Receive
 
 The rule passes you:
-- `test_file` (e.g. `test_sfpu_square_quasar.py`)
+- `test_file` (e.g. `test_sfpu_square_trisc3_quasar.py`)
 - `arch` (`quasar`, `blackhole`, `wormhole`)
 - `command` (`count` | `compile` | `simulate` | `run`)
 - options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`, `--timeout`, `--speed-of-light`, and the perf options `--perf`, `--op`, `--run-tag`, `--keep-runs`, `--consumer-jobs`, `--perf-counters`, `--dump-perf-counters`, `--keep-asserts`)
@@ -88,33 +88,23 @@ Use a blocking shell invocation with a sufficiently high timeout (~30 minutes) s
 | `--no-split`        | `run --no-split`  | combined compile+run in one pytest invocation               |
 | variant counting    | `count`           | outputs integer to stdout; collection log to stderr         |
 
-## Reading the Outcome (fast path)
+## Reading the Outcome
 
-The script emits a single-line verdict marker at the very end of each phase:
+Read the exit code first, then look for `=== FAILURES =`, pytest's own section
+listing every failed variant and its reason.
 
-```
-=== RUN_LLK_TESTS_VERDICT === <VERDICT> (exit <N>, phase=<compile|simulate>, test=…, arch=…)
-```
-
-**Always start by tailing the output for this line** instead of scanning the
-full pytest stream. It tells you the outcome (and which phase produced it)
-without reading megabytes of `[gwN] PASSED` progress noise.
-
-For deeper context, look for these blocks (each appears at most once):
-- `RUN_LLK_TESTS_HANG: watchdog tripped` — full hang diagnosis incl. `tt-triage` (HANG only)
-- `=== FAILURES =` — pytest's own failures section listing every failed variant + reason (FAIL/HANG)
-- `ERROR | conftest:pytest_runtest_makereport:… - TENSIX TIMED OUT …` — live logger line per hung variant (HANG)
+This script has no hang watchdog and never resets the device. A hung kernel
+shows up as `TENSIX TIMED OUT` in a normal failure (exit 1).
 
 ## Exit Code Diagnosis
 
 | Code | Verdict      | Action                                                                |
 |------|--------------|-----------------------------------------------------------------------|
 | 0    | PASS         | Report PASS                                                           |
-| 1    | FAIL         | Surface failing variants from `= FAILURES =` section                  |
+| 1    | FAIL         | Surface failing variants from `= FAILURES =` section. If they include `TENSIX TIMED OUT`, report HANG and do **not** retry: the device may still be wedged and needs `tt-smi -r` first. Compile errors under `--perf` can also exit 1 |
 | 2    | COMPILE_FAIL | Surface compile error from compile phase output                       |
 | 3    | ENV_ERROR    | Likely venv missing or `flock` timeout. Report root cause; do **not** retry blindly |
 | 4    | BAD_ARGS     | Bug in the rule/agent invocation, or with `--perf`: no perf variants selected or an invalid/reused `--run-tag`. Surface the `ERROR:` line and stop |
-| 5    | HANG         | Watchdog tripped or post-mortem detected `TENSIX TIMED OUT`. Surface the `RUN_LLK_TESTS_HANG` block (includes `tt-triage` output if available). Device has already been reset (`tt-smi -r`) and any stale `pytest --compile-consumer` killed. Do **not** retry — report HANG with the failing variant and the triage summary. |
 
 The script does not persist logs to disk — pytest output is captured by the
 shell. Redirect to a file yourself if you need a persistent log.
@@ -137,7 +127,7 @@ PASS — perf_pack_l1_acc.py (arch=wormhole, command=run, perf, speed-of-light)
 ```
 
 ```
-FAIL — test_sfpu_square_quasar.py (arch=quasar, command=run)
+FAIL — test_sfpu_square_trisc3_quasar.py (arch=quasar, command=run)
 - 32 variants, 3 failed
 - Failing: formats:(Float16_b, Float16_b, SyncFull) — DATA_MISMATCH
 ```
@@ -152,12 +142,8 @@ ENV_ERROR — test_eltwise_binary_quasar.py (arch=quasar)
 HANG — test_matmul.py (arch=blackhole, command=run)
 - Cause: TENSIX TIMED OUT during simulate phase
 - Failing variant(s): <variant id from longrepr>
-- tt-triage:
-    <one-paragraph summary of the triage block from the script's stderr —
-     which RISC, mailbox state, NoC, anything notable. Do NOT paste the
-     whole block; quote the key lines.>
-- Device reset: tt-smi -r ran after detection
-- Next: re-run debug-kernel rule with the variant id (don't retry the run — same hang will reappear)
+- Device: NOT reset; it may need `tt-smi -r` before the next run
+- Next: debug-kernel rule with the variant id (don't retry the run — same hang will reappear)
 ```
 
 ## Limits

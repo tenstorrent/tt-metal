@@ -10,8 +10,9 @@ makes a broken kernel pass or a correct one fail.
 ## Reference-model (golden) correctness — the top concern
 
 - **Replicate HW numerics, not ideal math.** The golden must model what the
-  hardware actually does: math-fidelity mantissa truncation (e.g. LoFi/HiFi2
-  mask the operand, `element &= 0xFFFE`), the real format bit-widths (TF32 is
+  hardware actually does: math-fidelity mantissa truncation (each
+  fidelity phase masks the operands' mantissas, `FP_FIDELITY_ITER_MASK` in
+  `tests/python_tests/helpers/golden_generators.py`), the real format bit-widths (TF32 is
   **19** bits, not 32; bfp8/bfp4 block exponent + mantissa), and `dest_acc`/fp32
   accumulation effects. A golden that ignores `math_fidelity` or `dest_acc` is
   wrong even if it looks mathematically correct.

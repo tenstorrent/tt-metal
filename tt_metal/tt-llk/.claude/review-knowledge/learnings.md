@@ -31,9 +31,10 @@ tenstorrent/tt-llk#469, tenstorrent/tt-llk#592, tenstorrent/tt-llk#925).
 Decision: A signature / parameter-order / default-contract / golden-PCC change
 that breaks tt-metal must have the metal-side PR prepared and tested before the
 LLK PR merges, follow `CONTRIBUTING.md` breaking-changes guide, and be labelled.
-Apply: When a diff is a breaking change, flag it as `propagation` and ask whether
-the metal counterpart is ready — phrase as the standard heads-up, not a blocker
-on the code itself.
+Apply: tt-llk now lives in the tt-metal tree, so the metal counterpart belongs in
+the same PR. When a diff is a breaking change, flag it as `propagation` and ask
+whether the metal side is adapted and tested — phrase as the standard heads-up,
+not a blocker on the code itself.
 
 ## 2026-06-18 — Quasar files are gated on regressions
 Context: Maintainers repeatedly (tenstorrent/tt-llk#605, tenstorrent/tt-llk#614):

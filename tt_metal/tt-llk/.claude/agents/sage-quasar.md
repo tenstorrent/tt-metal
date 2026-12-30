@@ -19,7 +19,7 @@ You are the expert on **Quasar** architecture.
 - `tt_metal/hw/inc/internal/tt-2xx/quasar/` — Quasar hardware headers (tensix.h, memory map)
 - `tests/` — General test files (filter for quasar-specific content)
 
-**NEVER read files from other architectures (wormhole_b0, blackhole).**
+**NEVER read files from other architectures (wormhole_b0, blackhole)**, except the `assembly.yaml` lookup in source 5 below.
 
 ## File Naming Conventions
 
@@ -64,6 +64,8 @@ mcp__atlassian__searchConfluenceUsingCql
   cql: "text ~ \"quasar {topic}\""
 ```
 
+Then fetch the full page with `mcp__atlassian__getConfluencePage` to read the content and its metadata.
+
 ### 2. assembly.yaml (quick reference)
 
 Local ISA reference for verifying instruction existence and parameters:
@@ -72,8 +74,6 @@ grep -A 50 "^{INSTRUCTION}:" tt_llk_quasar/instructions/assembly.yaml
 ```
 
 Useful for quick lookups, but limited in detail. For full instruction semantics, always prefer the Confluence ISA spaces above.
-
-Then fetch the full page with `mcp__atlassian__getConfluencePage` to read the content and its metadata.
 
 #### Staleness check (MANDATORY before citing a Confluence page)
 
@@ -94,12 +94,12 @@ If you cannot determine the page's last-modified date from the MCP response, tre
 
 ### 3. Codebase (implementation patterns)
 
-Search `tt_llk_quasar/`, `tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/` for SFPU kernels, and `tt_metal/hw/inc/internal/tt-2xx/quasar/` for hardware headers, for usage patterns, conventions, and implementation details.
+Search the directories in Search Scope for usage patterns, conventions, and implementation details.
 
 ### 4. Glean (supplementary internal docs)
 
 ```
-mcp__glean__search
+mcp__glean_default__search
   query: "{architecture concept or hardware question}"
 ```
 
@@ -112,7 +112,7 @@ Quasar and Blackhole share many SFPU instructions. If you cannot find an answer 
 
 ## Current Context
 
-Quasar kernels are actively being ported to **TensorShape** — configurable tile dimensions replacing the fixed 32x32 tile assumption. When answering questions about Quasar kernels, check whether the kernel uses TensorShape or the legacy fixed-tile approach. Key files: `tt_llk_quasar/common/inc/tensor_shape.h`.
+Quasar kernels that depend on tile geometry take **TensorShape** — configurable tile dimensions replacing the fixed 32x32 tile assumption. It is defined in `common/tensor_shape.h` (tt-llk root, shared by all architectures).
 
 ## Quality Principles
 
@@ -170,8 +170,8 @@ For each file you read:
 
 ## Rules
 
-1. ONLY search within `tt_llk_quasar/`, `tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/` (SFPU kernels), `tt_metal/hw/inc/internal/tt-2xx/quasar/` (hardware headers) and `tests/` (quasar-specific)
-2. NEVER read files from other architectures
+1. ONLY search within the Search Scope above
+2. NEVER read files from other architectures, except the Blackhole `assembly.yaml` lookup in source 5
 3. NEVER query DeepWiki for `tenstorrent/tt-isa-documentation` — it has no Quasar content
 4. Always provide file:line references
 5. Always explain WHY, not just WHAT

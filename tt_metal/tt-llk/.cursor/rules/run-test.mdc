@@ -22,15 +22,15 @@ The user provides a test file (and optionally arch + flags). You parse, fill in 
 Example user inputs:
 ```
 run test_eltwise_binary_quasar.py
-run test_sfpu_square_quasar.py with --k Float16
+run test_sfpu_square_trisc3_quasar.py with --k Float16
 rerun test_eltwise_binary_quasar.py
 compile-only test_eltwise_binary_quasar.py
-run test_sfpu_square_quasar.py with --no-split
+run test_sfpu_square_trisc3_quasar.py with --no-split
 ```
 
 ## Arguments
 
-- `<test_file>` — required, e.g. `test_sfpu_square_quasar.py`
+- `<test_file>` — required, e.g. `test_sfpu_square_trisc3_quasar.py`
 - `--arch <arch>` — `quasar`, `blackhole`, `wormhole`. Required unless inferable (see below)
 - `--k <expr>` — pytest `-k` filter (applied to BOTH compile-producer and consumer so the two phases stay aligned)
 - `--test-id <id>` — single parametrize ID (single-quotes/brackets safe)
@@ -46,8 +46,6 @@ run test_sfpu_square_quasar.py with --no-split
 - `--consumer-jobs <N>` — silicon consumer parallelism (default 15; 0 is serial); needs `--perf`
 - `--perf-counters` / `--dump-perf-counters` — counter report (a separate report kind); need `--perf`
 - `--keep-asserts` — keep `LLK_ASSERT` in a `--perf` build (already the Quasar default; differs from Wormhole/Blackhole CI)
-
-The never-call-pytest rule covers tests that build kernels or use a device or simulator. Host-only work is outside it: `tests/run_hardware_free.sh` and `compare_test_and_perf.py`.
 
 ## Arch Inference
 
@@ -120,7 +118,7 @@ If `--arch` is not provided, infer in this order:
 
 ## Multi-File Runs
 
-If multiple test files can be run together (same scenario and args), prefer a single command in one run. Only split into multiple commands when you need different scenarios, flags, or isolation.
+If multiple test files can be run together (same scenario and args), prefer a single command in one run (`--test a.py b.py`; not with `--test-id`). Only split into multiple commands when you need different scenarios, flags, or isolation.
 
 **Perf tests must run alone**, with `--perf`; do not combine perf tests with other tests in the same command.
 
@@ -130,8 +128,5 @@ Reuse the same `llk-test-runner` agent for repeated test runs after a failure (u
 
 ## Constraints
 
-- **Never** call `pytest` directly for a kernel-building, device or simulator
-  test. Use `tests/run_hardware_free.sh` and `compare_test_and_perf.py` for the
-  two host-only exceptions.
 - **Never** skip the venv check — the script exits 3 with a clear message, but the rule should detect-and-bootstrap rather than fail.
 - **Never** run multiple simulator invocations in parallel from the same agent. The script's `flock` protects against concurrent agents, but a single agent should still serialise its own runs.

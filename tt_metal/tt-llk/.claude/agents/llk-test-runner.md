@@ -21,10 +21,10 @@ You are a test-running specialist for the LLK repository.
 ## Inputs You Receive
 
 The skill passes you:
-- `test_file` (e.g. `test_sfpu_square_quasar.py`)
+- `test_file` (e.g. `test_sfpu_square_trisc3_quasar.py`)
 - `arch` (`quasar`, `blackhole`, `wormhole`)
 - `command` (`count` | `compile` | `simulate` | `run`)
-- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`, `--timeout`, `--speed-of-light`, and the perf options `--perf`, `--op`, `--run-tag`, `--keep-runs`, `--consumer-jobs`, `--perf-counters`, `--dump-perf-counters`, `--keep-asserts`)
+- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`, `--timeout`, `--speed-of-light`, `--progress`, `--progress-interval`, and the perf options `--perf`, `--op`, `--run-tag`, `--keep-runs`, `--consumer-jobs`, `--perf-counters`, `--dump-perf-counters`, `--keep-asserts`)
 
 The `run-test` skill maps the user-facing `--count` flag to `command: count`;
 the script takes `count` as its subcommand, not as an option.
@@ -55,6 +55,7 @@ bash .claude/scripts/run_test.sh <command> \
     --test <test_file> \
     [--maxfail N] [--k EXPR] [--test-id ID] \
     [--no-split] [--timeout SECS] [--speed-of-light] \
+    [--progress [--progress-interval SECS]] \
     [--perf [--op OP] [--run-tag TAG] [--keep-runs N] [--consumer-jobs N] \
             [--perf-counters] [--dump-perf-counters] [--keep-asserts]]
 ```
@@ -84,20 +85,21 @@ Use `timeout: 1800000` (30 min) on the Bash tool call — synchronous, never `ru
 
 ## Reading the Outcome (fast path)
 
-The script emits a single-line verdict marker at the very end of each phase:
+`compile`, `simulate` and `run` emit one single-line verdict marker at the very
+end (`count`, and a run rejected during argument or environment validation, do not):
 
 ```
-=== RUN_LLK_TESTS_VERDICT === <VERDICT> (exit <N>, phase=<compile|simulate>, test=…, arch=…)
+=== RUN_LLK_TESTS_VERDICT === <VERDICT> (exit <N>, phase=<compile|simulate|run>, test=…, arch=…)
 ```
 
 **Always start by tailing the output for this line** instead of scanning the
-full pytest stream. It tells you the outcome (and which phase produced it)
+full pytest stream. It tells you the outcome (`phase` is the subcommand you ran)
 without reading megabytes of `[gwN] PASSED` progress noise.
 
 For deeper context, look for these blocks (each appears at most once):
-- `RUN_LLK_TESTS_HANG: watchdog tripped` — full hang diagnosis incl. `tt-triage` (HANG only)
+- `RUN_LLK_TESTS_HANG: watchdog tripped` — hang reason, plus `llk-triage` on BH/WH (HANG only)
 - `=== FAILURES =` — pytest's own failures section listing every failed variant + reason (FAIL/HANG)
-- `ERROR | conftest:pytest_runtest_makereport:… - TENSIX TIMED OUT …` — live logger line per hung variant (HANG)
+- `ERROR | helpers.llk_pytest_plugin:pytest_runtest_makereport:… - TENSIX TIMED OUT …` — live logger line per hung variant (HANG)
 
 ## Exit Code Diagnosis
 
@@ -108,7 +110,7 @@ For deeper context, look for these blocks (each appears at most once):
 | 2    | COMPILE_FAIL | Surface compile error from compile phase output                       |
 | 3    | ENV_ERROR    | Likely venv missing or `flock` timeout. Report root cause; do **not** retry blindly |
 | 4    | BAD_ARGS     | Bug in the skill/agent invocation, or with `--perf`: no perf variants selected or an invalid/reused `--run-tag`. Surface the `ERROR:` line and stop |
-| 5    | HANG         | Surface the `RUN_LLK_TESTS_HANG` block (includes `tt-triage` for BH/WH). Do **not** retry — report HANG with the failing variant; the script has already cleaned up. |
+| 5    | HANG         | Surface the `RUN_LLK_TESTS_HANG` block (includes `llk-triage` for BH/WH). Do **not** retry — report HANG with the failing variant; the script has already cleaned up. |
 
 ## Output Format
 
@@ -128,9 +130,9 @@ PASS — perf_pack_l1_acc.py (arch=wormhole, command=run, perf, speed-of-light)
 ```
 
 ```
-FAIL — test_sfpu_square_quasar.py (arch=quasar, command=run)
-- 32 variants, 3 failed
-- Failing: formats:(Float16_b, Float16_b, SyncFull) — DATA_MISMATCH
+FAIL — test_sfpu_square_trisc3_quasar.py (arch=quasar, command=run)
+- 24 variants, 3 failed
+- Failing: test_sfpu_square_trisc3_quasar[format_variant:...-dest_sync:Full-input_dimensions:[32, 32]] — DATA_MISMATCH
 ```
 
 ```
@@ -143,9 +145,9 @@ ENV_ERROR — test_eltwise_binary_quasar.py (arch=quasar)
 HANG — test_matmul.py (arch=blackhole, command=run)
 - Cause: TENSIX TIMED OUT during simulate phase
 - Failing variant(s): <variant id from longrepr>
-- tt-triage (BH/WH only — QSR hangs have no triage block):
+- llk-triage (BH/WH only — QSR hangs have no triage block):
     <one-paragraph summary of the triage block from the script's stderr —
-     which RISC, mailbox state, NoC, anything notable. Do NOT paste the
+     which RISC, mailbox state, PC, anything notable. Do NOT paste the
      whole block; quote the key lines.>
 - Cleanup: BH/WH → tt-smi -r ran after detection; QSR → emu-quasar killed
 - Next: `/debug-kernel` with the variant id (don't retry the run — same hang will reappear)
@@ -153,4 +155,4 @@ HANG — test_matmul.py (arch=blackhole, command=run)
 
 ## Limits
 
-Cap at 10 test run invocations runs per session. If more are needed, ask before continuing.
+Cap at 10 test run invocations per session. If more are needed, ask before continuing.

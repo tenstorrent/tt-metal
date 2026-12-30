@@ -56,15 +56,14 @@ comparison.
   bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
   `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
   overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
-  end, but an `UNINIT` that only some threads record (a kernel whose uninit
+  end (on Quasar, the first thread's start with the last thread's end), but an
+  `UNINIT` that only some threads record (a kernel whose uninit
   has instructions on one thread only, for example a pack-only zone) takes its
   `L1_TO_L1` value from the threads that have it, from their earliest start to
   their latest end. A thread with nothing to uninit need not open the zone,
   and a zone that holds no instruction measures nothing.
-  A zone empty on every thread times only skew and can report a negative
-  `L1_TO_L1`, which the runner rejects. End `UNINIT` with `PROFILER_SYNC()`
-  like every other zone; without the sync, the previous zone's undrained work
-  lands in `UNINIT`.
+  The kernel rules for zones (`PROFILER_SYNC()`, empty zones) are in
+  `perf-test`, "Zone rules".
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
   `TILE_LOOP` down significantly even when its instructions are unchanged.
@@ -100,8 +99,8 @@ comparison.
   therefore measures the approximate path, not the WH/BH `approx_mode=No`
   Sqrt kernel; do not pair the two on `approx_mode`.
 - `quasar_variant` is a run-level setting (chosen by the environment, the same
-  for every id in a run). It is recorded in the `quasar_variant` CSV column and
-  in the compile-artefact suffix (`TestConfig._quasar_variant_suffix`), and is
+  for every id in a run). It is recorded in the `quasar_variant` CSV column of
+  `perf_matmul_quasar` and in the compile-artefact suffix (`TestConfig._quasar_variant_suffix`), and is
   deliberately not part of the pytest ids, which stay stable across variants.
 - A `tile_cnt` accounting change makes rows incomparable without a version
   bump. When `tile_cnt` counts both operand tiles of a two-operand kernel,
@@ -121,8 +120,9 @@ comparison.
   modules use one `loop_factor`, because the loop's fixed cost is amortized
   over `loop_factor x tile_cnt`. `perf_reduce` and `perf_reduce_quasar` share
   Quasar's `PERF_LOOP_FACTOR_QUASAR` (32, `helpers/llk_params.py`). Other pairs still
-  differ (`perf_unpack_tilize` 256, `perf_pack_untilize` 64, the WH/BH SFPU
-  modules 16, against 32 on Quasar), so check the factor before comparing.
+  differ (`perf_unpack_tilize` 256, `perf_sfpu_reduce` 50, the WH/BH unary,
+  typecast and ternary SFPU modules 16, against 32 on Quasar), so check the
+  factor before comparing.
   Changing a module's value moves every published number and needs a baseline
   re-pin.
 - A comparison with few or no matched points is inconclusive
@@ -137,7 +137,7 @@ module runs (`test_*.py`, or the perf module itself where it passes
 `TILE_COUNT` directly). `rt`, `ct`, `kt` are the tile-grid dims of the output
 rows, output columns and the contraction.
 
-`perf_fused`, `perf_fused_quasar`, `perf_sfpu_sdpa_fw`,
+`perf_fused`, `perf_fused_quasar`, `perf_sfpu_sdpa_fw`, `perf_sfpu_add_rsqrt`,
 `perf_custom_mm_reuse_dest_srcb` and `perf_sdpa_custom_mm_reuse_dest_srcb`
 have no `tile_cnt` column in their schema. `postprocess_tile_loop` fills a
 missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
@@ -158,7 +158,8 @@ Differences that matter when comparing architectures:
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile
   cycles are about half a result tile.
 - `tile_cnt` is not always operand A: `perf_sdpa_weighted_reduce` counts the
-  qk operand tiles and `perf_rmsnorm_clear_product_tile` the output tiles.
+  qk operand tiles and `perf_mul_reduce_scalar_clear_product_tile` the output
+  tiles.
 - With `acc_to_dest`, `num_tiles_in_block` is the output-based value (WH/BH
   computes it from the accumulated output dimensions; the Quasar eltwise
   binary test also passes the output value unsuffixed), so
@@ -211,8 +212,8 @@ Differences that matter when comparing architectures:
   speed of light for the scheduled run, `TT_LLK_DISABLE_ASSERTS=1`. The
   consumer stops at the first failure (`-x`, `LLK_PERF_EXITFIRST`); local
   `run_test.sh --perf` does not.
-- Quasar perf CI (`build-quasar-perf.yml`) keeps `LLK_ASSERT`; local
-  `run_test.sh --perf --arch quasar` does too.
+- Quasar perf CI (`build-quasar-perf.yml`) only compiles the perf ELFs; it
+  does not measure or gate them.
 - CI cuts the perf sweep into groups of equal estimated time. It prefers
   measured per-test durations from earlier runs (`LLK_SPLIT_DURATIONS`,
   summed by `perf/sum_split_durations.py`) and otherwise falls back to the
@@ -225,22 +226,12 @@ Differences that matter when comparing architectures:
   points.
 - The perf gates and `perf_compare_commits.sh` share
   `perf/regression_compare.py`: a point regresses only when it is slower by
-  both more than the threshold and more than the cycle floor. Thresholds
-  differ by architecture, gate and build kind, and some gates give modules
-  their own. Each gate calls `llk-perf-gate-impl.yaml`; read the values at
-  the call site:
-  - Speed-of-light nightly gate: the `gate` job in
-    `.github/workflows/llk-perf.yaml`, a per-architecture `include` matrix
-    (`threshold`, `module_thresholds`) and a literal `min_cycles`.
-  - PR gate: the `llk-perf-gate` job in `.github/workflows/llk-perf-gate.yaml`,
-    a per-architecture `threshold` matrix (no module thresholds) and a
-    literal `min_cycles`.
-  - Normal-build nightly gate: the `nightly-gate` job in the same file, a
-    per-architecture matrix with `module_thresholds` and a literal
-    `min_cycles`.
-  - Merge gate: the `thresholds` output and the literal `min_cycles` in
-    `.github/workflows/merge-gate.yaml`.
-  - Local comparisons: the `perf_compare_commits.sh` defaults (`--help`).
+  both more than the threshold and more than the cycle floor. Every gate reads
+  its `threshold`, `min_cycles` and `module_thresholds` per architecture from
+  `perf/gate_policy.json` (`pr`, `merge`, `nightly`, `nightly_sol`);
+  `docs/tests/perf_ci.md` says what each gate measures and which ones block.
+  Local comparisons use the `perf_compare_commits.sh` defaults (`--help`),
+  which are not the gates' values.
 
   When reproducing a gate verdict locally, match its build kind and pass its
   values to `perf_compare_commits.sh` with `--threshold` (the module's own

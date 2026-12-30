@@ -29,7 +29,7 @@ perf-only `_PERF_AXES`, and the C++ `BinaryOp` or kernel path.
 | Name pairing | One QSR perf versus six functional names | Split wrappers |
 | Axis packaging | `formats_dest_acc` versus `formats` + `dest_acc`; tuple `binary_op_mathop_approx` versus `mathop` + `approx_mode` | Unbundle to BH names |
 | Enum alias | QSR `SfpuElwmulInt` versus BH `SfpuMulInt32` | Sweep `SfpuMulInt32` on both; `MATH_OP` maps the Int32 members to the Quasar `BinaryOp` enumerators |
-| Real ISA | the Quasar int sweep has no shifts; BH int SUB; BH `bcast_dim` | Keep the difference |
+| Real ISA | BH int SUB; BH `broadcast_type` on the float family | Keep the difference |
 | Family split | BH `div`/`atan2` are separate tests; QSR lumps them into `float` | Split QSR only if the kernel exists; do not invent BH families |
 
 ## 2. Unbundle onto Blackhole names
@@ -67,13 +67,11 @@ enumerator comes from `MATH_OP(mathop=mathop)`, never from a sweep axis.
 ## 3. Shared aliases, not Quasar-only enum members
 
 `SfpuGtInt` / `SfpuLtInt` / `SfpuLeInt` / `SfpuGeInt` remain in
-`helpers/llk_params.py` as aliases. They are not sweep values; sweeps use
+`helpers/llk_params.py`. They are not sweep values; sweeps use
 `SfpuElwLt/Gt/Le/Ge` on every architecture. Quasar sweeps
 `SfpuMulInt32` / `SfpuMaxInt32` / `SfpuMinInt32` like WH/BH; `MATH_OP` emits
 their `BinaryOp::MUL` / `MAX` / `MIN` enumerators on Quasar. `SfpuCopyDest`
-(`COPY_DEST`) is declared only on Quasar. Leave `MathOpType.SFPU_BINARY` as
-it is, and keep a guard that `COPY_DEST` is absent from the WH/BH `BinaryOp`
-enums.
+(`COPY_DEST`) is swept on every architecture.
 
 ## 4. Blackhole versus Quasar perf
 
@@ -85,9 +83,10 @@ Equalize only packaging. Typical remaining differences after a good unbundle:
   `approx_mode` when atan2 stays in the Quasar float family.
 - **different `mathop`**: the intersection is the portable ops; the extras
   are ISA.
-- **one architecture only**: `bcast_dim`, `dest_sync`, tagged `[B]` or `[Q]`.
+- **one architecture only**: `broadcast_type`, `unpack_to_dest`, tagged `[B]`
+  or `[Q]`.
 
-Do not add a dummy `bcast_dim=[None_]`. Do not shrink both mathop lists to
+Do not add a dummy `broadcast_type=[None_]`. Do not shrink both mathop lists to
 the intersection. Do not add Bfp8_b to DIV perf: unpack expands it to BF16
 before the SFPU, so the extra rows do not change the math kernel.
 
@@ -96,8 +95,9 @@ Blackhole family name (`div`, `atan2`) when both have the kernel.
 
 ## 5. CI check
 
-Workflow **LLK perf** (`llk-perf.yaml`) takes `architecture=all|blackhole|quasar`
-and `speed-of-light`. Use `speed-of-light=false` when comparing against a
+Workflow **LLK perf** (`llk-perf.yaml`) takes
+`architecture=all|wormhole|blackhole|quasar` and `speed-of-light`; Quasar is
+compiled, not measured. Use `speed-of-light=false` when comparing against a
 normal-build baseline, and never mix the two kinds
 ([perf-facts](../../perf-test/references/perf-facts.md), "Build kinds").
 
@@ -107,16 +107,12 @@ gh workflow run "LLK perf" --ref <branch> -f architecture=all -f speed-of-light=
 
 ## Do not
 
-- flatten `QuasarSfpuVariant` in `compare_test_and_perf.py` instead of
-  unbundling the tests;
 - add Quasar mathops missing from the `tt_llk_quasar` `ckernel_defs.h`
   `BinaryOp`;
-- add Quasar `bcast_dim` without a kernel path;
-- rename Quasar-only families (`quant`, `bf16_rne`, `max_min_*`) to
-  Blackhole names (axes follow `perf-test`, "Canonical axis names");
+- add a Quasar broadcast axis without a kernel path;
+- rename Quasar-only families (`max_min_*`) to Blackhole names (axes follow `perf-test`, "Canonical axis names");
 - put `approx_mode` on the Quasar global `_PERF_AXES` when a family already
-  constrains it;
-- apply a Yes/No `approx_mode` product to kernels that ignore it.
+  constrains it.
 
 Stand-in and accounting facts that affect cross-architecture numbers (zeroed
 SrcB stand-ins, `tile_cnt` counting both operand tiles) are in

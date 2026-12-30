@@ -20,7 +20,7 @@ user_invocable: true
 2. Infer the kernel type from the path:
    - `llk_api/llk_sfpu/` or `common/inc/sfpu/` → sfpu
    - `llk_lib/llk_math_` → math
-   - `llk_lib/llk_pack_` → pack
+   - `llk_lib/llk_pack` → pack
    - `llk_lib/llk_unpack_` → unpack
 3. Infer the architecture from the path:
    - `tt_llk_wormhole_b0/` or `ckernels/wormhole_b0/` → wormhole

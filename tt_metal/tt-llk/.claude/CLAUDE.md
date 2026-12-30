@@ -11,6 +11,8 @@ Specialized processing unit for AI workloads containing five 32-bit RISC-V cores
 - **T1 (Math)**: Matrix multiplication, element-wise operations (FPU), and 32-lane SIMD (SFPU/Vector Unit)
 - **T2 (Pack)**: Data movement from register files to L1 with format conversion
 
+This is the Wormhole/Blackhole layout. Quasar has a fourth TRISC (T3), used for isolated SFPU kernels.
+
 Execution model: RISC-V cores push instructions to corresponding coprocessor threads. Each thread has an independent frontend pipeline; the shared backend executes across threads with re-ordering.
 
 ### Key Directories
@@ -53,6 +55,10 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 | Analyzing performance-report CSV parameter impact | `perf-parameter-impact` (`.claude/skills/perf-parameter-impact/SKILL.md`) | Builds paired, bottleneck-aware Canvas reports for formats, fidelity, dimensions, accumulation, indexing, and related parameters |
 | Capturing or reading hardware perf counters (Tensix, RISC-V, NoC, router, DRAM, Ethernet, telemetry) | `perf-counters` (`.claude/skills/perf-counters/SKILL.md`) | Picks the counter family for the question, captures it at the metal level (profiler, tracy) or the LLK level (perf harness), and turns counts into busy %, stall causes and the bounding engine or thread |
 | Writing, trimming, or reviewing code comments | `code-comments` (`.claude/skills/code-comments/SKILL.md`) | Keeps comments to durable why/constraint/invariant, grounds hardware claims, scopes TODOs; defers docstrings to `doxygen-style.md` |
+| Race and hazard audit of an LLK change | `race-audit-all` (`.claude/skills/race-audit-all/SKILL.md`) | Runs the nine single-hazard `*-audit` skills plus a cross-class pass; invoke one of them directly when only its surface changed |
+| Wasted cycles in SFPU/Tensix kernel code | `perf-optimization-audit` (`.claude/skills/perf-optimization-audit/SKILL.md`) | Performance audit, not a correctness audit |
+| Full or area-wide bug audit | `bug-audit` (`.claude/skills/bug-audit/SKILL.md`) | Resumable audit in which every candidate is adversarially verified |
+| Reproducing a flaky, timing-dependent kernel failure | `perturb` (`.claude/skills/perturb/SKILL.md`) | Injects NOPs/delays until the failure is frequent enough to isolate |
 | TensorShape / tile-size API conversion or coverage | `tensor-shape` (`.claude/skills/tensor-shape/SKILL.md`) | Plumbs `TensorShape` through lib/API, TRISC coverage, review checklist |
 
 Trigger examples for `arch-lookup`:
@@ -100,9 +106,9 @@ documented exception: their `--ulp-emit`, `--ulp-measure`, and accuracy
 - Target architecture, first match: `CHIP_ARCH` if set; else the simulator's `soc_descriptor.yaml` when `--run-simulator` is on the command line or in `PYTEST_ADDOPTS` (this includes a `--compile-producer` step); else the card the harness runs on (UMD logical device 0); else that descriptor on a host with no card. The card wins over `TT_METAL_SIMULATOR` / `TT_UMD_SIMULATOR_PATH` unless `--run-simulator` is passed, so a producer on a card host still needs `CHIP_ARCH` or `--run-simulator` to target the simulator
 - Under `--run-simulator` the descriptor is the only answer: with none, the run stops instead of compiling for the card. A ttsim `.so` that ships no descriptor (UMD reads its architecture out of the image) is the one case that needs `CHIP_ARCH` there
 - `CHIP_ARCH` is not a way to retarget a run. A session that will touch a device fails at `pytest_configure` if `CHIP_ARCH` disagrees with the card (or, under `--run-simulator`, the descriptor) it is about to run on. Set it where nothing is there to answer: hardware-free runs, the cross-arch host tools, and `--compile-producer` for a simulator on a card host
-- Tests run from the `tests/` directory
+- Tests run from `tests/python_tests/` (`tests/python_tests/quasar/` for Quasar); `run_test.sh` changes there itself
 - Test isolation: tests can affect each other via HW state leaking between kernel reconfigurations (reconfig escapes)
-- Key files: `tests/python_tests/conftest.py`, `tests/python_tests/helpers/test_config.py`
+- Key files: `tests/python_tests/helpers/llk_pytest_plugin.py` (harness), `tests/python_tests/conftest.py`, `tests/python_tests/helpers/test_config.py`
 
 ### Device Reset
 When tests fail with `TENSIX TIMED OUT`, the device may be hung. Reset with:

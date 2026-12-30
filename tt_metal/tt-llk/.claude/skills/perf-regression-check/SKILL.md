@@ -35,9 +35,8 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.
 - **baseline / current**: any refs. Default: baseline = `git merge-base origin/main HEAD`,
   current = `HEAD`. If the user names commits ("compare abc123 and def456"), pass both.
-- **threshold**: `--threshold`, default `0.02` (2%). CI gate thresholds differ by
-  architecture and gate; [perf-facts](../perf-test/references/perf-facts.md), "CI",
-  says where they are defined.
+- **threshold**: `--threshold`, default `0.02` (2%). The CI gates use their own values;
+  [perf-facts](../perf-test/references/perf-facts.md), "CI", says where they are defined.
 - **min cycles**: `--min-cycles`, default `30`. A point is a regression only when it is
   **both** more than `--threshold` slower **and** more than `--min-cycles` slower. The
   percentage clause alone fires on small markers such as `INIT`; the cycle clause alone
@@ -118,8 +117,7 @@ change, typically to the idle threads' code, moves it between levels. Signs:
 - `loop_factor` 128 and 512 agree with each other, while 8 differs (startup dominates);
 - the sum over configs barely moves (about ±1%) while single configs move ±8%;
 - normal mode moves more than `--speed-of-light`, because its runtime-parameter struct and
-  loads change layout too. The PR and merge perf gates measure the normal build; only the
-  nightly **LLK perf** run uses speed of light.
+  loads change layout too.
 
 Before calling such a delta a regression, prove whether the measured code changed. Work
 from `tests/python_tests` with `tests/.venv`; the commands below are building blocks, not

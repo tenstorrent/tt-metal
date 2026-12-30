@@ -2,8 +2,8 @@
 # run_test.sh — centralised LLK test runner for codegen agents.
 #
 # Encapsulates the two-step compile-then-simulate flow, flock-based simulator
-# serialisation, stale-process cleanup, and temp-file lifecycle so agents never
-# have to manage any of that themselves.
+# serialisation, and temp-file lifecycle so agents never have to manage any of
+# that themselves. Stale simulation hosts are killed by SimulationServer.
 #
 # Usage:
 #   run_test.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [OPTIONS]
@@ -20,10 +20,11 @@
 #   --worktree DIR    Absolute path to the LLK working directory
 #                     (contains tests/ and tt_llk_<arch>/ as direct children)
 #   --arch     ARCH   Target architecture (quasar, blackhole, ...)
-#   --test     FILE   Test file name, e.g. test_sfpu_square_quasar.py
+#   --test     FILE   Test file name, e.g. test_sfpu_square_trisc3_quasar.py
 #
 # Optional:
-#   --maxfail  N      Stop after N failures (simulate/run; omit for verification) (default: 10)
+#   --maxfail  N      Stop after N failures (simulate/run; default: 10, or no limit
+#                     with --perf). 0 means no limit; use it for verification.
 #   --k        EXPR   pytest -k filter expression
 #   --op       OP     SFPU op filter for --perf sweeps (pytest --op; repeatable)
 #   --test-id  ID     Full parametrize ID for a single variant run
@@ -86,14 +87,15 @@
 # Exit codes:
 #   0  All tests passed (or count written to stdout successfully)
 #   1  One or more tests failed
-#   2  Compile step failed  (only from the 'run' command)
+#   2  Compile step failed. 'run' always maps to 2; 'compile' returns pytest's
+#      own code, which is 2 (-x under xdist), or 1 with --perf (no -x)
 #   3  Environment error (flock timeout, venv missing)
 #   4  Usage / validation error (missing required options). With --perf also:
 #      an invalid or already used --run-tag, or no perf variants selected
 #   5  Hang detected by watchdog. Both modes watch the consumer's stdout
 #      cadence via a heartbeat file's mtime; if it goes quiet past the per-mode
 #      threshold (QSR=120s, silicon=300s) the watchdog kills the consumer tree.
-#      Silicon additionally runs tt-triage.py and tt-smi -r.
+#      Silicon additionally runs llk_triage.py and tt-smi -r.
 #      See _watchdog_emu / _watchdog_silicon.
 #
 # Agents invoke this via the Bash tool with timeout: 1800000 (synchronous,
@@ -107,22 +109,23 @@
 # Examples:
 #   # Count variants before deciding --maxfail
 #   VARIANT_COUNT=$(bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" count \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py)
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py)
 #
 #   # Compile + simulate, stop after 5 failures
 #   bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" run \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py \
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
 #       --maxfail 5
 #   RUN_EXIT=$?
 #
-#   # Verification run — full matrix, no maxfail
+#   # Verification run — full matrix, no failure limit
 #   bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" run \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
+#       --maxfail 0
 #
 #   # Single variant by parametrize ID (single-quotes and brackets are safe)
 #   bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" simulate \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py \
-#       --test-id "test_sfpu_square_quasar.py::test_sfpu_square_quasar[formats:(..., 'SyncFull', ...)]"
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
+#       --test-id "test_sfpu_square_trisc3_quasar.py::test_sfpu_square_trisc3_quasar[format_variant:...-dest_sync:Full-input_dimensions:[32, 32]]"
 #
 #   # Perf report, speed-of-light build as the nightly LLK perf run measures.
 #   # A run tag is single-use: pick a new one for every run.
@@ -364,8 +367,8 @@ _perf_env_prefix() {
 #     even when the remote model is healthy, so a CPU-tick signal produces
 #     false positives. SSH output cadence (model-load INFO lines, xtor
 #     init, pytest progress) is the only reliable local signal.
-#   * BH/WH (silicon): same heartbeat signal. On stall, run tt-triage.py to
-#     capture device callstacks/NoC state, dump them to HANG_LOG, and
+#   * BH/WH (silicon): same heartbeat signal. On stall, _do_simulate
+#     runs llk_triage.py (mailbox, RISC and Tensix CFG state, to stderr) and
 #     tt-smi -r afterwards.
 
 HANG_POLL_SECS=5
@@ -498,9 +501,9 @@ _watchdog_emu() {
 #   2. Heartbeat mtime hasn't advanced past HANG_STALL_SILICON seconds — pytest
 #      itself is wedged with no output at all (kernel hang where the Python
 #      side never gets its own timeout).
-# On trip: write HANG_LOG (with tt-triage output if available), kill the
-# consumer tree, return. _do_simulate runs tt-smi -r after wait so it doesn't
-# race with the still-running consumer.
+# On trip: write the reason to HANG_LOG, kill the consumer tree, return.
+# _do_simulate runs llk_triage.py and tt-smi -r after wait so they don't race
+# with the still-running consumer.
 _watchdog_silicon() {
   local consumer_pid="$1" hang_log="$2" heartbeat="$3"
   local now mtime quiet_for tensix_line
@@ -665,9 +668,8 @@ _do_compile() {
 # ── simulate ──────────────────────────────────────────────────────────────────
 # Runs the consumer step under a per-arch flock so only one agent at a time
 # uses the resource for that arch — the UMD simulator for quasar, or the
-# physical card for blackhole / wormhole. All internals (temp-script lifecycle,
-# stale-process cleanup, lock acquisition) are handled here; callers just read
-# the exit code.
+# physical card for blackhole / wormhole. All internals (temp-script lifecycle
+# and lock acquisition) are handled here; callers just read the exit code.
 
 _do_simulate() {
   _validate
@@ -838,7 +840,7 @@ _do_simulate() {
   # This is the common path on silicon: pytest's failures section emits the
   # longrepr only at end of run, so the watchdog's live grep usually fires too
   # late to kill pytest — but the device is still wedged from the last failing
-  # variant, so tt-triage can still read meaningful state.
+  # variant, so llk_triage.py can still read meaningful state.
   if [[ ! -s "$hang_log" && $sim_exit -ne 0 && "$MODE" == "hardware" ]]; then
     if grep -q "TENSIX TIMED OUT" "$heartbeat" 2>/dev/null; then
       _dump_hang_diagnosis "$hang_log" \

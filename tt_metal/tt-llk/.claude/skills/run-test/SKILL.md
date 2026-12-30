@@ -24,12 +24,12 @@ Examples:
 ```
 /run-test test_eltwise_binary_quasar.py --arch quasar --count
 /run-test test_eltwise_binary_quasar.py --arch quasar
-/run-test test_sfpu_square_quasar.py --arch quasar --k Float16
+/run-test test_sfpu_square_trisc3_quasar.py --arch quasar --k Float16
 /run-test test_eltwise_binary_quasar.py --arch quasar --rerun
 /run-test test_eltwise_binary_quasar.py --arch quasar --compile-only
-/run-test test_sfpu_square_quasar.py --arch quasar --no-split
+/run-test test_sfpu_square_trisc3_quasar.py --arch quasar --no-split
 /run-test test_eltwise_binary_quasar.py --arch quasar --maxfail 5
-/run-test test_matmul_quasar.py --arch quasar --test-id 'test_matmul_quasar.py::test_matmul[math_fidelity:LoFi-...-format:Float16->Float16-...]'
+/run-test test_matmul_quasar.py --arch quasar --test-id 'test_matmul_quasar.py::test_matmul[...-formats:Float16->Float16-math_fidelity:LoFi-...]'
 # --run-tag is single-use; choose a fresh value for every invocation.
 /run-test perf_pack_l1_acc.py --arch wormhole --perf --speed-of-light --run-tag pack-l1-acc-sol-1
 /run-test perf_matmul_quasar.py --arch quasar --perf --perf-counters
@@ -37,7 +37,7 @@ Examples:
 
 ## Arguments
 
-- `<test_file>` — required, e.g. `test_sfpu_square_quasar.py`
+- `<test_file>` — required, e.g. `test_sfpu_square_trisc3_quasar.py`
 - `--arch <arch>` — `quasar`, `blackhole`, `wormhole`. Required unless inferable (see below)
 - `--count` — collect the selected variants through the runner without
   compiling or opening a device. Reports compile-producer and consumer pytest
@@ -52,7 +52,7 @@ Examples:
 - `--k <expr>` — pytest `-k` filter (applied to both compile-producer and consumer so the two phases stay aligned)
 - `--test-id <id>` — single parametrize ID (single-quotes/brackets safe)
 - `--op <op>` — with `--perf`, keep only SFPU sweep variants for that `MathOperation` name (repeatable; applied to count, compile and consumer)
-- `--maxfail <N>` — stop after N failures
+- `--maxfail <N>` — stop after N failures (default 10, or no limit with `--perf`; 0 means no limit)
 - `--rerun` — skip compile, simulate only (uses prior compile-producer artifacts)
 - `--compile-only` — compile-producer only, no simulate
 - `--no-split` — combined compile+run in one pytest invocation (issue-solver tests)
@@ -95,7 +95,8 @@ If `--arch` is not provided, infer in this order:
        command:   {compile|simulate|run|count}
        options:   {whatever applies from --k / --test-id / --maxfail / --no-split / --timeout /
                    --speed-of-light / --perf / --op / --run-tag / --keep-runs / --consumer-jobs /
-                   --perf-counters / --dump-perf-counters / --keep-asserts}
+                   --perf-counters / --dump-perf-counters / --keep-asserts /
+                   --progress / --progress-interval}
    ```
 
 4. **Relay** both labeled ELF and runtime totals for `--count`; no PASS verdict
@@ -117,13 +118,18 @@ Output appears in the `RUN_LLK_TESTS_HANG` block as:
 === LLK TRIAGE ===
 Arch:     blackhole
 Location: 0,0
+Device:   0
 == Mailbox state ==
-  Unpacker @ 0x...  = 0x000000FF (KERNEL_COMPLETE)
-  Math     @ 0x...  = 0x00000000 (incomplete)
+  Unpacker       @ 0x...  =  0x000000FF  (KERNEL_COMPLETE)
+  Math           @ 0x...  =  0x00000000  (KERNEL_STARTED)
   ...
-Hung kernel threads: Math
-== Tensix state (per RISC) ==
-  { ... PC, soft-reset, status per RISC ... }
+Kernel threads past entry, not yet complete: Math (stuck @ 0x...)
+== RISC debug state ==
+  TRISC1   in_reset=False  halted=False  ebreak=False  pc=0x...  pc2=0x... (no change)
+  ...
+== Tensix CFG registers ==
+  { ... ALU, unpack, pack, relu config, GPRs, counters ... }
+=== END LLK TRIAGE ===
 --- end llk-triage ---
 ```
 
