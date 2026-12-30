@@ -47,10 +47,10 @@ void check_support(const MatmulReduceScatterParams& attrs, const Tensor& input_t
 // output_tensor.
 void check_output_tensors(const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t);
 
-// Whether the call runs the strip program (the Python's _strip_call rule and a strip plan).
 // The strip plan when the call takes the strip path, else null.
 std::shared_ptr<const planner::StripPlan> strip_path_plan(
     const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t);
+// Whether the call runs the strip program (the Python's _strip_call rule and a strip plan).
 bool uses_strip_path(const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t);
 
 }  // namespace ttnn::operations::matmul_reduce_scatter
