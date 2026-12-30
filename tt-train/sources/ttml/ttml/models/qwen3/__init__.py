@@ -241,6 +241,9 @@ class Qwen3(AbstractModuleBase):
 
         return memory_snapshot(x, fwd_label, bwd_label)
 
+    def project_logits(self, hidden: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        return self.fc(hidden)
+
     def forward(
         self,
         input: ttml.autograd.Tensor,
@@ -248,6 +251,7 @@ class Qwen3(AbstractModuleBase):
         past_key_values=None,
         new_tokens: Optional[int] = None,
         unpadded_token_positions: Optional[ttml.autograd.Tensor] = None,
+        return_hidden: bool = False,
     ) -> ttml.autograd.Tensor:
         """``unpadded_token_positions``: [B, S] UINT32 ROW_MAJOR, sharded like input, ids < max_position_embeddings."""
         TILE_SIZE = 32
@@ -297,7 +301,9 @@ class Qwen3(AbstractModuleBase):
 
         out = self.ln_fc(out)
         out = self._snapshot(out, "AFTER_NORM_FWD", "AFTER_NORM_BWD")
-        logits = self.fc(out)
+        if return_hidden:
+            return out
+        logits = self.project_logits(out)
         logits = self._snapshot(logits, "AFTER_LM_HEAD_FWD", "AFTER_LM_HEAD_BWD")
         return logits
 
