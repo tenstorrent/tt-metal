@@ -70,22 +70,40 @@ def check_rank_zero(caller: str) -> None:
         return
     if os.environ.get("TT_METAL_MPI_INIT") == "never":
         return
+    # Reject any nonzero launcher rank first (e.g. `srun --mpi=pmix` sets PMIX_RANK without PMIX_SIZE).
+    for rank_var in ("OMPI_COMM_WORLD_RANK", "PMIX_RANK"):
+        raw_rank = os.environ.get(rank_var)
+        if not raw_rank:
+            continue
+        try:
+            rank = int(raw_rank)
+        except ValueError:
+            continue
+        if rank != 0:
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} via {rank_var}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
+    # Fail closed when a multi-rank world size is set without an explicit rank=0 variable.
     for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
         raw_size = os.environ.get(size_var)
         if not raw_size:
             continue
         try:
             size = int(raw_size)
-            rank = int(os.environ.get(rank_var) or "0")
         except ValueError:
             continue
         if size > 1:
+            raw_rank = os.environ.get(rank_var)
+            try:
+                rank = int(raw_rank) if raw_rank else None
+            except ValueError:
+                rank = None
             if rank != 0:
                 raise RuntimeError(
-                    f"{caller} writes from rank 0 only (called on rank {rank} of {size} via {size_var}/{rank_var}); "
+                    f"{caller} writes from rank 0 only ({size_var}={size} with {rank_var}={raw_rank!r}); "
                     "guard the call with `if rank == 0:` or run offline in a single process"
                 )
-            return
 
 
 def export_dtype(

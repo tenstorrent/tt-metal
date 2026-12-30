@@ -235,23 +235,37 @@ def test_check_rank_zero_handles_initialized_context_and_mpi_env_edge_cases(tmp_
         mp.setenv("OMPI_COMM_WORLD_RANK", "1")
         check_rank_zero("test_caller")
 
-    # Uninitialized host process checks OMPI and falls through OMPI_SIZE=1 to PMIX_SIZE=2; blank rank defaults to 0.
+    # Uninitialized host process catches PMIX_RANK without PMIX_SIZE, OMPI=1 -> PMIX=2, and fails closed on blank rank.
     with monkeypatch.context() as mp:
         mp.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
         mp.delenv("TT_METAL_MPI_INIT", raising=False)
+        for var in ("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK", "PMIX_SIZE", "PMIX_RANK"):
+            mp.delenv(var, raising=False)
+
+        mp.setenv("PMIX_RANK", "1")
+        with expect_error(RuntimeError, "PMIX_RANK"):
+            check_rank_zero("test_caller")
+        mp.delenv("PMIX_RANK", raising=False)
+
         mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
         mp.setenv("OMPI_COMM_WORLD_RANK", "1")
         with expect_error(RuntimeError, "rank 0 only"):
             export_training_checkpoint(tmp_path / "missing", tmp_path / "out")
 
-        mp.setenv("OMPI_COMM_WORLD_SIZE", "1")
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
         mp.setenv("OMPI_COMM_WORLD_RANK", "")
         mp.setenv("PMIX_SIZE", "2")
         mp.setenv("PMIX_RANK", "1")
-        with expect_error(RuntimeError, "PMIX_SIZE/PMIX_RANK"):
+        with expect_error(RuntimeError, "PMIX_RANK"):
             check_rank_zero("test_caller")
 
+        mp.delenv("OMPI_COMM_WORLD_SIZE", raising=False)
+        mp.delenv("OMPI_COMM_WORLD_RANK", raising=False)
         mp.setenv("PMIX_RANK", "")
+        with expect_error(RuntimeError, "PMIX_SIZE=2"):
+            check_rank_zero("test_caller")
+
+        mp.setenv("PMIX_RANK", "0")
         check_rank_zero("test_caller")
 
 
@@ -442,6 +456,64 @@ def test_hf_model_provider_for_export_validates_options_and_excludes_weights_on_
                 ModelSettings(provider="hf", name=str(config_only), max_sequence_length=32, options=bad_opts),
                 empty_mesh,
             )
+
+    # check_hf(..., check_checkpoint=False) still requires tp_size for tensor-parallel strategies.
+    from ttml.models import check_hf
+    from ttml.parallel import TPStrategy
+
+    with expect_error(ValueError, "check_hf requires tp_size"):
+        check_hf(config_only, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR, check_checkpoint=False)
+
+
+def test_export_training_checkpoint_supports_registered_custom_model_provider(hf_dir, tmp_path, monkeypatch):
+    from jobs_test_helpers import restore_registries, snapshot_registries
+    from ttml.formats import hf as hf_mod
+    from ttml.jobs import EmptyOptions, register_model_provider
+    from ttml.models import check_hf
+
+    config_only = _make_config_only_hf(hf_dir, tmp_path)
+    custom_spec = check_hf(config_only, max_sequence_length=32, check_checkpoint=False).hf_spec
+    override_dir = tmp_path / "override_hf"
+    override_dir.mkdir()
+
+    class _CustomExportProvider:
+        Options = EmptyOptions
+        exports_hf = True
+        base_model = "custom/model"
+        tokenizer = None
+
+        def __init__(self, settings, mesh):
+            self.hf_source_dir = str(config_only)
+
+        def hf_spec(self, _names=None):
+            return custom_spec
+
+    ckpt = tmp_path / "custom-ckpt-step-1"
+    identity = {
+        "training_config": {
+            "model_source": "custom/model",
+            "sft_config": {"model": {"provider": "custom_export_prov", "options": {}}, "lora": None},
+        },
+        "transformer_config": {"model_type": None, "max_sequence_length": 32},
+    }
+    _write_minimal_dcp_state(ckpt / "state", {"step": 1, "job": identity})
+
+    seen: dict = {}
+
+    def _fake_hf_export(state, spec, out_dir, *, hf_source_dir, max_shard_size, dtype):
+        seen.update(state=state, spec=spec(None), hf_source_dir=hf_source_dir)
+        return Path(out_dir)
+
+    saved = snapshot_registries()
+    try:
+        register_model_provider("custom_export_prov", _CustomExportProvider)
+        with monkeypatch.context() as mp:
+            mp.setattr(hf_mod, "export_from_checkpoint", _fake_hf_export)
+            export_training_checkpoint(ckpt, tmp_path / "custom_out", hf_source_dir=override_dir)
+    finally:
+        restore_registries(saved)
+    assert seen["state"] == ckpt / "state" and seen["spec"] is custom_spec
+    assert seen["hf_source_dir"] == str(override_dir)
 
 
 def test_export_cli_forwards_flags_and_rejects_module_colon_plugin(hf_dir, tmp_path, monkeypatch, capsys, expect_error):

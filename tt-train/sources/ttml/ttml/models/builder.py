@@ -177,7 +177,7 @@ def check_hf(
         lora=lora,
         model_type=model_type,
         overrides=overrides,
-        require_tp_size=check_checkpoint,
+        require_tp_size=True,
         check_checkpoint=check_checkpoint,
     )
 
