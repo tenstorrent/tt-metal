@@ -59,6 +59,7 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 | Wasted cycles in SFPU/Tensix kernel code | `perf-optimization-audit` (`.claude/skills/perf-optimization-audit/SKILL.md`) | Performance audit, not a correctness audit |
 | Full or area-wide bug audit | `bug-audit` (`.claude/skills/bug-audit/SKILL.md`) | Resumable audit in which every candidate is adversarially verified |
 | Reproducing a flaky, timing-dependent kernel failure | `perturb` (`.claude/skills/perturb/SKILL.md`) | Injects NOPs/delays until the failure is frequent enough to isolate |
+| Writing, cleaning up, or reviewing skills, agents and references in `.claude` / `.cursor` | `write-skill` (`.claude/skills/write-skill/SKILL.md`) | Picks the owning file, checks every statement against the code, wires the skill up, finds dead references |
 | TensorShape / tile-size API conversion or coverage | `tensor-shape` (`.claude/skills/tensor-shape/SKILL.md`) | Plumbs `TensorShape` through lib/API, TRISC coverage, review checklist |
 
 Trigger examples for `arch-lookup`:
