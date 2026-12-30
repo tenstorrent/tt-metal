@@ -726,7 +726,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FanInGather) {
     const uint32_t buf_a = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
     const uint32_t dram_src = MetalContext::instance().hal().get_dev_addr(HalDramMemAddrType::UNRESERVED);
-    const uint32_t dram_gather = dram_src + 64u * stride;  // gather region well past the per-node src slots
+    // The gather region starts past every node's src slot, so no node's gather write lands on another's seed.
+    const uint32_t dram_gather = dram_src + (g.x * g.y * stride);
     auto sig_of = [&](uint32_t x, uint32_t y) { return 0xb000u + x + y * g.x; };
 
     // Seed each node's own DRAM source slot with a value unique to its coordinates, and pre-fill
