@@ -75,12 +75,20 @@ def test_sdpa_decode_fp32_half_sync_cross_core_reduction(device):
 
 
 @pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+@pytest.mark.parametrize("cores_per_head", [1, 4])
 @pytest.mark.parametrize(
     "num_masked, mask_value",
-    [(32, float("-inf")), (64, float("-inf")), (80, float("-inf")), (96, float("-inf")), (80, -1e9)],
-    ids=["one-chunk", "two-chunks", "left-pad", "three-chunks", "left-pad-finite"],
+    [
+        (32, float("-inf")),
+        (64, float("-inf")),
+        (80, float("-inf")),
+        (96, float("-inf")),
+        (128, float("-inf")),
+        (80, -1e9),
+    ],
+    ids=["one-chunk", "two-chunks", "left-pad", "three-chunks", "every-key", "left-pad-finite"],
 )
-def test_sdpa_decode_neg_inf_mask_merged_chunks(device, num_masked, mask_value, fp32_dest_acc_en):
+def test_sdpa_decode_neg_inf_mask_merged_chunks(device, num_masked, mask_value, cores_per_head, fp32_dest_acc_en):
     """Merging two cores that saw only -inf scores formed exp(-inf - -inf) and zeroed the whole output."""
     torch.manual_seed(0)
     heads, kv_heads, head_dim, chunk_size, cache = 8, 2, 64, 32, 128
@@ -103,7 +111,7 @@ def test_sdpa_decode_neg_inf_mask_merged_chunks(device, num_masked, mask_value, 
             compute_with_storage_grid_size=(4, 2),
             q_chunk_size=32,
             k_chunk_size=chunk_size,
-            max_cores_per_head_batch=4,  # One chunk per core: chunks 0 and 1 are merged first.
+            max_cores_per_head_batch=cores_per_head,  # With 4, one chunk per core: chunks 0 and 1 are merged first.
             exp_approx_mode=False,
         ),
         compute_kernel_config=ttnn.WormholeComputeKernelConfig(
@@ -113,12 +121,17 @@ def test_sdpa_decode_neg_inf_mask_merged_chunks(device, num_masked, mask_value, 
             packer_l1_acc=False,
         ),
     )
-    ref = torch.nn.functional.scaled_dot_product_attention(
-        q.permute(1, 2, 0, 3),
-        k.repeat_interleave(heads // kv_heads, dim=1),
-        v.repeat_interleave(heads // kv_heads, dim=1),
-        attn_mask=mask.permute(1, 2, 0, 3),
-    )
+    v = v.repeat_interleave(heads // kv_heads, dim=1)
+    if num_masked == cache:
+        # torch gives NaN; equal scores give the mean of V, as with a finite mask
+        ref = v.mean(dim=2, keepdim=True)
+    else:
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q.permute(1, 2, 0, 3),
+            k.repeat_interleave(heads // kv_heads, dim=1),
+            v,
+            attn_mask=mask.permute(1, 2, 0, 3),
+        )
     assert_with_pcc(ref.permute(2, 0, 1, 3), ttnn.to_torch(out)[:, :, :heads], 0.999)
 
 
