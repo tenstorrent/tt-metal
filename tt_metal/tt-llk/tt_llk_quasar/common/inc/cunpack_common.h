@@ -131,7 +131,7 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_quasar_unpack_reco
         // -------------------------------------------------------------------------
         // INT32 — INT32 (Dest/SrcS only)
         case DataFormat::Int32:
-            return dst == DataFormat::Int32 && unpack_to_dest;
+            return (dst == DataFormat::Int32) && unpack_to_dest;
 
         // -------------------------------------------------------------------------
         // UINT8 — UINT8
@@ -160,7 +160,7 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_quasar_unpack_reco
         // -------------------------------------------------------------------------
         // UINT4 — INT8, UINT8
         case DataFormat::UInt4:
-            return dst == DataFormat::Int8 || dst == DataFormat::UInt8;
+            return (dst == DataFormat::Int8) || (dst == DataFormat::UInt8);
 
         default:
             return false;

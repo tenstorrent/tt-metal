@@ -21,7 +21,7 @@ inline constexpr std::uint64_t df_bit(DataFormat df)
 
 inline constexpr bool _is_mxfp4x2_src_fmt_(const DataFormat fmt)
 {
-    return fmt == DataFormat::MxFp4_2x_A || fmt == DataFormat::MxFp4_2x_B;
+    return (fmt == DataFormat::MxFp4_2x_A) || (fmt == DataFormat::MxFp4_2x_B);
 }
 
 // Set of Source register DataFormats compatible with Float32 Dest register format
@@ -31,7 +31,7 @@ inline constexpr std::uint64_t kFp32DestCompatibleMask = df_bit(DataFormat::Floa
 
 inline constexpr bool _is_int8x2_src_fmt_(const DataFormat fmt)
 {
-    return fmt == DataFormat::Int8_2x || fmt == DataFormat::UInt8_2x;
+    return (fmt == DataFormat::Int8_2x) || (fmt == DataFormat::UInt8_2x);
 }
 
 // Set of Source register DataFormats compatible with Int32 Dest register format

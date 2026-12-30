@@ -25,7 +25,7 @@ inline void _llk_unpack_binary_operands_mop_config_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
 {
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
-    if (num_faces != NUM_FACES && num_faces != 1)
+    if ((num_faces != NUM_FACES) && (num_faces != 1))
     {
         // construct_buf_desc maps two-face SW tiles to one-face HW tiles (z_dim=1);
         // the descriptor cannot encode z_dim=2. Unpack each face separately.

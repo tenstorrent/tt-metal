@@ -67,7 +67,7 @@ inline void _llk_unpack_reduce_mop_config_(
     ckernel_template temp(num_tiles, num_faces, unpack_data_face);
     // A full 16-row face unpack rewrites every data row the math reads (SrcA, or SrcB when the operands are swapped),
     // so the clear is only needed for partial faces and for clear_data_src (MxFp4_2x).
-    if (tensor_shape.face_r_dim < MAX_FACE_R_DIM || clear_data_src)
+    if ((tensor_shape.face_r_dim < MAX_FACE_R_DIM) || clear_data_src)
     {
         const std::uint32_t clear_data_bank =
             TT_OP_UNPACR_NOP(data_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);

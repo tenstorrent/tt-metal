@@ -37,7 +37,7 @@ inline void _llk_unpack_hw_configure_(const DataFormat reg_data_format)
 
     // RT: make defines to aggregate the source format address, to make the below a single function
     // Program src formats
-    if constexpr (UNP_SEL == p_unpacr::UNP_A || UNP_SEL == p_unpacr::UNP_DEST)
+    if constexpr ((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_DEST))
     {
         cfg_rmw(THCON_UNPACKER0_REG0_OUT_DATA_FORMAT_RMW, static_cast<std::uint8_t>(reg_data_format));
     }

@@ -161,9 +161,9 @@ inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
 
                 for (std::uint32_t tile = 0; tile < num_hw_tiles; tile++)
                 {
-                    const bool last_tile             = tile + 1 == num_hw_tiles;
+                    const bool last_tile             = (tile + 1) == num_hw_tiles;
                     const std::uint32_t dst_tile_inc = last_tile ? 0 : dst_face_stride;
-                    const std::uint32_t src_tile_inc = last_tile && !advance_to_next_tile ? 0 : 1;
+                    const std::uint32_t src_tile_inc = (last_tile && !advance_to_next_tile) ? 0 : 1;
                     const std::uint32_t set_dvalid   = last_tile ? 1 : 0;
                     if constexpr (UNP_SEL == p_unpacr::UNP_A)
                     {
@@ -212,7 +212,7 @@ inline void _llk_unpack_matmul_variable_tile_mop_config_(
                 : _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false /* TRANSPOSE_EN */>(reuse_replay_len, buf_desc_id_0, src_b_shape, true);
     const std::uint32_t stream_replay = TT_OP_REPLAY(reuse_replay_len, stream_replay_len, 0, 0, 0, 0);
 
-    if (!reuse_a && kt_dim > 1)
+    if (!reuse_a && (kt_dim > 1))
     {
         const std::uint32_t stream_tile_inc   = _llk_unpack_matmul_src_tile_scale_(src_b_shape) * (kt_dim - 1);
         const std::uint32_t stream_inc_instrn = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, stream_tile_inc);
@@ -269,7 +269,7 @@ inline void _llk_unpack_matmul_init_(
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, TRANSPOSE_EN);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
 
-    if (src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.total_num_faces() == NUM_FACES)
+    if ((src_b_shape.total_num_faces() == NUM_FACES) && (src_a_shape.total_num_faces() == NUM_FACES))
     {
         _llk_unpack_matmul_mop_config_<TRANSPOSE_EN>(buf_desc_id_0, buf_desc_id_1, ct_dim, rt_dim, kt_dim);
     }

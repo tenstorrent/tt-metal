@@ -647,7 +647,7 @@ inline void _llk_math_eltwise_di_binary_mop_config_(const MathFidelitySchedule f
         0,
         [&]()
         {
-            for (std::uint32_t i = 0; i < REPLAY_BUF_LEN - 1; ++i)
+            for (std::uint32_t i = 0; i < (REPLAY_BUF_LEN - 1); ++i)
             {
                 eltwise_di_binary_func<ELTWISE_BINARY_TYPE>(
                     p_elwise::CLR_NONE,

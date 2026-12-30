@@ -32,7 +32,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_mop_config_(
     const std::uint32_t idx_inc         = ckernel::unpack::UNPACR_STRIDE_MAX_ROWS * tensor_shape.num_faces_c_dim * full_ct_dim;
     const std::uint32_t num_faces       = tensor_shape.total_num_faces();
     const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
-    const std::uint32_t replay_buf_len  = 4 * num_faces - 1;
+    const std::uint32_t replay_buf_len  = (4 * num_faces) - 1;
 
     load_replay_buf(
         0 /*start_idx*/,
@@ -42,7 +42,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_mop_config_(
         0 /*last*/,
         [buf_desc_id_0, idx_inc, num_faces, num_faces_c_dim]
         {
-            const auto face_start = [idx_inc, num_faces_c_dim](const std::uint32_t f) { return (f / num_faces_c_dim) * 2 * idx_inc + (f % num_faces_c_dim); };
+            const auto face_start = [idx_inc, num_faces_c_dim](const std::uint32_t f) { return ((f / num_faces_c_dim) * 2 * idx_inc) + (f % num_faces_c_dim); };
 
             // Face 0
             TT_UNPACR0_STRIDE(ckernel::unpack::UNPACR_STRIDE_MAX_ROWS /*Src_Reg_Y_Cntr_Incr*/, 0, 0, 0, 0, buf_desc_id_0, 0 /*Set Dvalid*/);
@@ -145,7 +145,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
     cfg[THCON_UNPACKER0_REG1_UNPACK_TILIZE_SRC_Z_STRIDE_ADDR32] = unpk_cfg.val[0];
     cfg[THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_ADDR32]     = unpk_cfg.val[2];
 
-    if (tensor_shape.face_r_dim == FACE_R_DIM || tensor_shape.total_num_faces() == NUM_FACES)
+    if ((tensor_shape.face_r_dim == FACE_R_DIM) || (tensor_shape.total_num_faces() == NUM_FACES))
     {
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);

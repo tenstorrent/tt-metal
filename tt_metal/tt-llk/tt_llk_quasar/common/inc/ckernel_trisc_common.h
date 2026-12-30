@@ -334,7 +334,7 @@ template <std::uint32_t WaitRes0 = p_stall::NOTHING, std::uint32_t WaitRes1 = p_
 inline void t6_semaphore_post(const std::uint8_t index)
 {
     // Each slot is independently optional: emit the stall whenever any resource is named.
-    if constexpr (WaitRes0 != p_stall::NOTHING || WaitRes1 != p_stall::NOTHING || WaitRes2 != p_stall::NOTHING)
+    if constexpr ((WaitRes0 != p_stall::NOTHING) || (WaitRes1 != p_stall::NOTHING) || (WaitRes2 != p_stall::NOTHING))
     {
         TTI_STALLWAIT(p_stall::STALL_SYNC, WaitRes2, WaitRes1, WaitRes0);
     }
@@ -348,7 +348,7 @@ template <std::uint32_t WaitRes0 = p_stall::NOTHING, std::uint32_t WaitRes1 = p_
 inline void t6_semaphore_get(const std::uint8_t index)
 {
     // Each slot is independently optional: emit the stall whenever any resource is named.
-    if constexpr (WaitRes0 != p_stall::NOTHING || WaitRes1 != p_stall::NOTHING || WaitRes2 != p_stall::NOTHING)
+    if constexpr ((WaitRes0 != p_stall::NOTHING) || (WaitRes1 != p_stall::NOTHING) || (WaitRes2 != p_stall::NOTHING))
     {
         TTI_STALLWAIT(p_stall::STALL_SYNC, WaitRes2, WaitRes1, WaitRes0);
     }
@@ -362,7 +362,7 @@ template <std::uint32_t WaitRes0 = p_stall::NOTHING, std::uint32_t WaitRes1 = p_
 inline void t6_semaphore_init(const std::uint8_t index, const std::uint8_t min_value, const std::uint8_t max_value)
 {
     // Each slot is independently optional: emit the stall whenever any resource is named.
-    if constexpr (WaitRes0 != p_stall::NOTHING || WaitRes1 != p_stall::NOTHING || WaitRes2 != p_stall::NOTHING)
+    if constexpr ((WaitRes0 != p_stall::NOTHING) || (WaitRes1 != p_stall::NOTHING) || (WaitRes2 != p_stall::NOTHING))
     {
         TTI_STALLWAIT(p_stall::STALL_SYNC, WaitRes2, WaitRes1, WaitRes0);
     }
@@ -422,7 +422,7 @@ struct srcs_dims
 // Unpack-to-SrcS cannot convert fp16 to TF32, so Tf32 is not a legal unpack_S_dst here.
 inline constexpr bool _is_srcs_32bit_mode_(const DataFormat unpack_S_dst_format)
 {
-    return unpack_S_dst_format == DataFormat::Float32 || unpack_S_dst_format == DataFormat::Int32 || unpack_S_dst_format == DataFormat::Tf32;
+    return (unpack_S_dst_format == DataFormat::Float32) || (unpack_S_dst_format == DataFormat::Int32) || (unpack_S_dst_format == DataFormat::Tf32);
 }
 
 /**
