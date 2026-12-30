@@ -424,6 +424,41 @@ TEST_F(Fabric2DFixture, TestUnicastRaw) {
     }
 }
 
+// Every pair of neighbouring chips has a router on each requested plane, and packets sent over them arrive.
+void RunTestRoutingPlanesConnectNeighbors(BaseFabricFixture* fixture, size_t num_routing_planes) {
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    size_t num_neighbors = 0;
+    for (const auto& device : fixture->get_devices()) {
+        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(device->get_device_ids()[0]);
+        for (const auto direction :
+             {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
+            if (control_plane.get_intra_chip_neighbors(node, direction).empty()) {
+                continue;
+            }
+            ++num_neighbors;
+            EXPECT_EQ(
+                control_plane.get_active_fabric_eth_channels_in_direction(node, direction).size(), num_routing_planes)
+                << node << " direction " << enchantum::to_string(direction);
+        }
+    }
+    ASSERT_GT(num_neighbors, 0u);
+    if (::testing::Test::HasFailure()) {
+        return;
+    }
+    for (uint32_t i = 0; i < 10; i++) {
+        RunTestUnicastRaw(fixture);
+        ASSERT_FALSE(::testing::Test::IsSkipped()) << "two chips of the mesh have no route between them";
+    }
+}
+
+TEST_F(Fabric2DOneRoutingPlaneFixture, ConnectsNeighbors) {
+    RunTestRoutingPlanesConnectNeighbors(this, num_routing_planes);
+}
+
+TEST_F(Fabric2DTwoRoutingPlanesFixture, ConnectsNeighbors) {
+    RunTestRoutingPlanesConnectNeighbors(this, num_routing_planes);
+}
+
 TEST_F(Fabric2DFixture, TestUnicastRaw_3N) {
     RunTestUnicastRaw2D(this, 3, RoutingDirection::N, 0, RoutingDirection::E);
 }

@@ -272,6 +272,44 @@ protected:
     static void TearDownTestSuite() { BaseFabricFixture::DoTearDownTestSuite(); }
 };
 
+// FABRIC_2D on NumRoutingPlanes planes. Skips where two connected chips have fewer links than that.
+template <uint8_t NumRoutingPlanes>
+class Fabric2DRoutingPlanesFixture : public BaseFabricFixture {
+public:
+    static constexpr uint8_t num_routing_planes = NumRoutingPlanes;
+
+protected:
+    inline static bool should_skip_ = false;
+
+    static void SetUpTestSuite() {
+        const auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+        for (const ChipId chip : cluster.all_chip_ids()) {
+            for (const auto& [_, eth_cores] : cluster.get_ethernet_cores_grouped_by_connected_chips(chip)) {
+                should_skip_ |= eth_cores.size() < NumRoutingPlanes;
+            }
+        }
+        if (!should_skip_) {
+            BaseFabricFixture::DoSetUpTestSuite(tt::tt_fabric::FabricConfig::FABRIC_2D, NumRoutingPlanes);
+        }
+    }
+
+    static void TearDownTestSuite() {
+        if (!should_skip_) {
+            BaseFabricFixture::DoTearDownTestSuite();
+        }
+    }
+
+    void SetUp() override {
+        if (should_skip_) {
+            GTEST_SKIP() << "Needs " << +NumRoutingPlanes << " links between every two connected chips";
+        }
+        BaseFabricFixture::SetUp();
+    }
+};
+
+using Fabric2DOneRoutingPlaneFixture = Fabric2DRoutingPlanesFixture<1>;
+using Fabric2DTwoRoutingPlanesFixture = Fabric2DRoutingPlanesFixture<2>;
+
 class Fabric2DUDMModeFixture : public BaseFabricFixture {
 private:
     inline static bool should_skip_ = false;
