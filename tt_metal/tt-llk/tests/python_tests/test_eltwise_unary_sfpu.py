@@ -1110,16 +1110,15 @@ def _bitwise_golden(mathop, input_words, input_format):
     return result & mask
 
 
-@parametrize(**UNARY_BITWISE_SWEEP)
-def test_eltwise_unary_sfpu_bitwise(
-    mathop: MathOperation,
-    formats: InputOutputFormat,
-    dest_acc: DestAccumulation,
-    vector_mode: VectorMode,
-    iterations: int,
-    input_dimensions: list[int],
+def _run_bitwise(
+    mathop, formats, dest_acc, vector_mode, iterations, input_dimensions, input_offset=0
 ):
-    """Every output word equals the operation on the input word: a bitwise result is exact."""
+    """Run *mathop* and compare every word of the tile with the golden: a bitwise result is exact.
+
+    With *input_offset* the op reads the tile that many tiles after its output tile and writes
+    only that one; the other tiles keep the datacopied input, and so do the lanes a partial
+    *vector_mode* or fewer than 8 *iterations* skip.
+    """
     src_A = _bitwise_input_words(formats.input_format, input_dimensions)
 
     res_from_L1 = eltwise_unary_sfpu(
@@ -1135,18 +1134,88 @@ def test_eltwise_unary_sfpu_bitwise(
         src_B=src_A.clone(),
         twos_complement=True,
         check_golden=False,
+        input_offset=input_offset,
     )
 
     mask = (1 << (16 if formats.input_format == DataFormat.UInt16 else 32)) - 1
     res_tensor = torch.tensor(res_from_L1, dtype=torch.int64) & mask
-    golden = _bitwise_golden(mathop, src_A, formats.input_format)
+    # Line each tile's result up with the tile that reads it.
+    golden = _bitwise_golden(
+        mathop,
+        src_A.roll(-input_offset * MAX_TILE_ELEMENTS),
+        formats.input_format,
+    )
+    if input_offset or iterations <= 8:
+        lane = torch.arange(golden.numel())
+        written = torch.ones_like(lane, dtype=torch.bool)
+        if input_offset:
+            written &= lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+        if iterations <= 8:
+            face = lane % MAX_TILE_ELEMENTS // MAX_FACE_ELEMENTS
+            written &= torch.isin(face, torch.tensor(_UNARY_FACES[vector_mode]))
+            # An iteration is 32 lanes, and each pair of them fills four rows.
+            written &= lane % MAX_FACE_ELEMENTS < 32 * iterations
+        golden = torch.where(written, golden, src_A.to(torch.int64) & mask)
     assert res_tensor.shape == golden.shape, "Result and golden differ in length"
     mismatch = torch.nonzero(res_tensor != golden).flatten()
     assert (
         mismatch.numel() == 0
     ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
-        f"[{i}] in {int(src_A[i]) & mask:#x} want {int(golden[i]):#x} got {int(res_tensor[i]):#x}"
+        f"[{i}] want {int(golden[i]):#x} got {int(res_tensor[i]):#x}"
         for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
+@parametrize(**UNARY_BITWISE_SWEEP)
+def test_eltwise_unary_sfpu_bitwise(
+    mathop: MathOperation,
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+):
+    _run_bitwise(mathop, formats, dest_acc, vector_mode, iterations, input_dimensions)
+
+
+# The bitwise ops that are llk::sfpu op classes read one Dest tile and write another. Functional
+# only: test_perf_eltwise_unary_sfpu_bitwise already measures the same loop.
+@skip_for_quasar
+@parametrize(
+    **{
+        **UNARY_BITWISE_SWEEP,
+        # The tiles after and before the output. Before it, the row offset is negative and has to
+        # wrap around Dest.
+        "input_offset": [1, -1],
+        "vector_mode": [
+            VectorMode.RC,
+            VectorMode.R,
+            VectorMode.C,
+            VectorMode.None_,
+        ],
+        # Fewer than 8 stop short of the face's last row.
+        "iterations": lambda vector_mode: (
+            [8, 4, 2] if vector_mode == VectorMode.R else [8]
+        ),
+    }
+)
+def test_eltwise_unary_sfpu_bitwise_out_of_place(
+    mathop: MathOperation,
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+    input_offset: int,
+):
+    _run_bitwise(
+        mathop,
+        formats,
+        dest_acc,
+        vector_mode,
+        iterations,
+        input_dimensions,
+        input_offset,
     )
 
 

@@ -30,8 +30,6 @@
 #include "llk_sfpu/ckernel_sfpu_binary_max_min.h"
 #include "llk_sfpu/ckernel_sfpu_binary_remainder.h"
 #include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
-#include "llk_sfpu/ckernel_sfpu_bitwise.h"
-#include "llk_sfpu/ckernel_sfpu_bitwise_not.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
 #include "llk_sfpu/ckernel_sfpu_celu.h"
@@ -140,7 +138,9 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/bitwise_not.h"
 #include "sfpu/macro/prelu.h"
+#include "sfpu/macro/unary_bitwise.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -724,6 +724,14 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
     {
         llk::sfpu::Prelu::init();
+    }
+    else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
+    {
+        llk::sfpu::UnaryBitwise::init();
+    }
+    else if constexpr (OPERATION == SfpuType::bitwise_not)
+    {
+        llk::sfpu::BitwiseNot::init();
     }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
@@ -1439,47 +1447,43 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::bitwise_not)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_bitwise_not, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr bool WHOLE_TILE = ITERATIONS == 32;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::BitwiseNot::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET); });
     }
     else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
     {
         // bitwise_{and,or,xor}_tile take the Dest format as a template argument; the harness reads it at run time.
         // The scalar matches UNARY_BITWISE_SCALAR in sfpu_dispatch_constants.py.
-        constexpr ckernel::sfpu::UnaryBitwiseOp BITWISE_OP = OPERATION == SfpuType::bitwise_and  ? ckernel::sfpu::UnaryBitwiseOp::AND
-                                                             : OPERATION == SfpuType::bitwise_or ? ckernel::sfpu::UnaryBitwiseOp::OR
-                                                                                                 : ckernel::sfpu::UnaryBitwiseOp::XOR;
+        constexpr llk::sfpu::UnaryBitwiseMode BITWISE_MODE = OPERATION == SfpuType::bitwise_and  ? llk::sfpu::UnaryBitwiseMode::And
+                                                             : OPERATION == SfpuType::bitwise_or ? llk::sfpu::UnaryBitwiseMode::Or
+                                                                                                 : llk::sfpu::UnaryBitwiseMode::Xor;
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr bool WHOLE_TILE = ITERATIONS == 32;
+        const auto run            = [&](auto format) __attribute__((always_inline))
+        {
+            llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
+                WHOLE_TILE ? VectorMode::RC : vector_mode,
+                [&](auto shape) __attribute__((always_inline))
+                {
+                    llk::sfpu::UnaryBitwise::execute<BITWISE_MODE, decltype(format)::value, DST_SYNC_MODE, decltype(shape)::value>(
+                        dst_index, dst_index + SFPU_INPUT_OFFSET, 0x70FF00F5u /* scalar */);
+                });
+        };
         if (math_format == ckernel::to_underlying(DataFormat::UInt16))
         {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_unary_bitwise,
-                (APPROX_MODE, BITWISE_OP, DataFormat::UInt16, ITERATIONS),
-                dst_index,
-                vector_mode,
-                0x70FF00F5u /* scalar */);
+            run(std::integral_constant<DataFormat, DataFormat::UInt16> {});
         }
         else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
         {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_unary_bitwise,
-                (APPROX_MODE, BITWISE_OP, DataFormat::UInt32, ITERATIONS),
-                dst_index,
-                vector_mode,
-                0x70FF00F5u /* scalar */);
+            run(std::integral_constant<DataFormat, DataFormat::UInt32> {});
         }
         else
         {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_unary_bitwise,
-                (APPROX_MODE, BITWISE_OP, DataFormat::Int32, ITERATIONS),
-                dst_index,
-                vector_mode,
-                0x70FF00F5u /* scalar */);
+            run(std::integral_constant<DataFormat, DataFormat::Int32> {});
         }
     }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
