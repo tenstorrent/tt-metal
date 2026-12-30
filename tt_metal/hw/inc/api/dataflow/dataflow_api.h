@@ -102,7 +102,7 @@ bool is_l1_address(uint64_t addr) { return ((addr & 0xFFFFFFFF) < NOC_REG_SPACE_
  *
  * | Argument       | Description                                                             | Type     | Valid Range | Required |
  * |----------------|-------------------------------------------------------------------------|----------|-------------|----------|
- * | arg_idx        | Unique Runtime argument index                                           | uint32_t | 0 to 341    | True     |
+ * | arg_idx        | Unique Runtime argument index                                           | int      | 0 to (number of unique runtime arguments for this core) - 1 | True     |
  */
 // clang-format on
 static FORCE_INLINE uintptr_t get_arg_addr(int arg_idx) {
