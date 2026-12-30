@@ -30,6 +30,7 @@ constexpr uint32_t kDevices = 2U;
 constexpr uint32_t kSq = 256U;
 constexpr uint32_t kSk = 512U;
 constexpr uint32_t kTile = 32U;
+constexpr float kMaxRelL2 = 1e-2F;
 constexpr std::array<const char*, 5> kOutputs = {"output", "LSE", "dQ", "dK", "dV"};
 
 class Mesh1x2SpanMaskTest : public ttml::test_utils::Mesh1x2SuiteFixture {};
@@ -104,10 +105,11 @@ void expect_close(
         const auto want = ttml::core::to_xtensor(expected[i], ttml::core::IdentityComposer{});
         ASSERT_EQ(got.size(), kDevices);
         ASSERT_EQ(want.size(), kDevices);
-        // The inputs are replicated, so only the masks can make the devices differ.
-        EXPECT_GT(ttml::test_utils::relative_l2(want[0], want[1]), 1e-1F) << label << ": " << kOutputs[i];
+        // The inputs are replicated, so only the masks make the devices differ: enough that the other device's result
+        // would fail the check below.
+        EXPECT_GT(ttml::test_utils::relative_l2(want[0], want[1]), kMaxRelL2) << label << ": " << kOutputs[i];
         for (uint32_t d = 0; d < kDevices; ++d) {
-            EXPECT_LT(ttml::test_utils::relative_l2(got[d], want[d]), 1e-2F)
+            EXPECT_LT(ttml::test_utils::relative_l2(got[d], want[d]), kMaxRelL2)
                 << label << ": " << kOutputs[i] << " on device " << d;
         }
     }
