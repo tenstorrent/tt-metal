@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
+#include <tt-metalium/experimental/tensor_serialization_support.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/cleanup.hpp>
@@ -27,6 +28,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/operations/functions.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn_test_fixtures.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 
@@ -157,6 +159,90 @@ TEST_F(TensorSerializationFlatbufferTest, ReplicatedTensorDifferentDataTypes) {
     }
 }
 
+// The tile's face shape decides where each value sits in the tile buffer, so a tensor loaded with the default faces
+// would read its values from the wrong positions.
+TEST_F(TensorSerializationFlatbufferTest, CustomTileFaceShapeRoundtrip) {
+    const std::vector<std::pair<Tile::TileShape, std::optional<Tile::FaceShape>>> tiles{
+        {{16, 32}, Tile::FaceShape{8, 16}},
+        {{16, 16}, Tile::FaceShape{16, 8}},
+        {{16, 32}, std::nullopt},
+    };
+    for (const auto& [tile_shape, face_shape] : tiles) {
+        const Tile tile = face_shape.has_value() ? Tile(tile_shape, *face_shape) : Tile(tile_shape);
+        SCOPED_TRACE(fmt::format("tile {} face {}", tile.get_tile_shape(), tile.get_face_shape()));
+        const ttnn::Shape shape{tile_shape[0], tile_shape[1]};
+        std::vector<uint32_t> test_data(shape.volume());
+        std::iota(test_data.begin(), test_data.end(), 0u);
+        const Tensor original_tensor = Tensor::from_vector(
+            test_data,
+            TensorSpec(shape, TensorLayout(DataType::UINT32, PageConfig(Layout::TILE, tile), MemoryConfig{})));
+
+        TemporaryFile test_file("custom_face.tensorbin");
+        dump_tensor_flatbuffer(test_file.string(), original_tensor);
+        const Tensor loaded_tensor = load_tensor_flatbuffer(test_file.string());
+
+        EXPECT_EQ(loaded_tensor.tensor_spec().tile(), tile);
+        EXPECT_EQ(loaded_tensor.tensor_spec().tile().get_face_shape(), tile.get_face_shape());
+        EXPECT_THAT(loaded_tensor.to_vector<uint32_t>(), Pointwise(testing::Eq(), test_data));
+    }
+}
+
+// Files written before the face shape was stored have no face fields in their Tile table; the face shape is then
+// derived from the tile shape. These are the metadata bytes such a writer produced for a 16x32 UINT32 tile tensor.
+TEST_F(TensorSerializationFlatbufferTest, TileWithoutFaceShapeLoadsDerivedFaces) {
+    constexpr std::array<uint8_t, 384> legacy_metadata{
+        0x78, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00,
+        0x16, 0x00, 0x04, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x0c, 0x00, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00,
+        0x6c, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00,
+        0x04, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x26, 0xff, 0xff, 0xff, 0x04, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x0c, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0xff, 0xff,
+        0xff, 0xff, 0x52, 0xff, 0xff, 0xff, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x62, 0xff, 0xff, 0xff, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x07, 0x00,
+        0x08, 0x00, 0x0c, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x14, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xaa, 0xff, 0xff, 0xff, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x0e, 0x00, 0x04, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x14, 0x00, 0x06, 0x00, 0x07, 0x00, 0x08, 0x00, 0x0c, 0x00,
+        0x10, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x1c, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,
+        0x30, 0x00, 0x00, 0x00, 0x04, 0x00, 0x06, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x08, 0x00,
+        0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x08, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const Tile tile({16, 32});
+    ASSERT_EQ(tile.get_face_shape(), (Tile::FaceShape{16, 16}));
+    std::vector<uint32_t> expected(16 * 32);
+    std::iota(expected.begin(), expected.end(), 0u);
+    // The data region holds the tile in face order: all of face 0 (columns 0-15), then face 1 (columns 16-31).
+    std::vector<uint32_t> tile_data;
+    tile_data.reserve(expected.size());
+    for (uint32_t face = 0; face < 2; ++face) {
+        for (uint32_t row = 0; row < 16; ++row) {
+            for (uint32_t col = 0; col < 16; ++col) {
+                tile_data.push_back(expected[(row * 32) + (face * 16) + col]);
+            }
+        }
+    }
+
+    TemporaryFile test_file("legacy_tile.tensorbin");
+    {
+        std::ofstream out(test_file.string(), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(legacy_metadata.data()), legacy_metadata.size());
+        out.write(reinterpret_cast<const char*>(tile_data.data()), tile_data.size() * sizeof(uint32_t));
+    }
+    const Tensor loaded_tensor = load_tensor_flatbuffer(test_file.string());
+
+    EXPECT_EQ(loaded_tensor.logical_shape(), ttnn::Shape({16, 32}));
+    EXPECT_EQ(loaded_tensor.tensor_spec().tile(), tile);
+    EXPECT_EQ(loaded_tensor.tensor_spec().tile().get_face_shape(), tile.get_face_shape());
+    EXPECT_THAT(loaded_tensor.to_vector<uint32_t>(), Pointwise(testing::Eq(), expected));
+}
+
 // Range lockstep lives on the MemoryConfig, so it has to survive serialization: any path that
 // rebuilds a spec from its stored form -- a warm tensor cache, for instance -- would otherwise
 // silently drop it and the buffer would revert to a chip-wide allocation scan.
@@ -238,6 +324,40 @@ TEST_F(TensorSerializationFlatbufferTest, WithMemoryConfig) {
         EXPECT_EQ(loaded_tensor.layout(), original_tensor.layout());
         EXPECT_TRUE(loaded_tensor.storage_type() == ttnn::StorageType::DEVICE);
         EXPECT_TRUE(loaded_tensor.memory_config() == original_tensor.memory_config());
+    }
+}
+
+// Files written before MemoryConfig rejected it can hold an INTERLEAVED config with a shard spec. Loading drops the
+// spec allocation ignores, so a shape-changing reshape, which rebuilds the config from its specs, doesn't throw.
+TEST_F(TensorSerializationFlatbufferTest, InterleavedWithShardSpecLoadsWithoutIt) {
+    TemporaryFile test_file("flatbuffer_interleaved_shard_spec.tensorbin");
+    std::vector<float> test_data(32 * 64);
+    std::iota(test_data.begin(), test_data.end(), 0.0f);
+
+    const MemoryConfig interleaved{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    const MemoryConfig legacy = tt::tt_metal::create_memory_config_with_prepopulated_shard_specs({
+        .memory_layout = TensorMemoryLayout::INTERLEAVED,
+        .buffer_type = BufferType::DRAM,
+        .shard_spec = tt::tt_metal::ShardSpec(
+            CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0))), {32, 32}, ShardOrientation::ROW_MAJOR),
+        .nd_shard_spec = std::nullopt,
+        .created_with_nd_shard_spec = false,
+        .per_core_allocation = false,
+        .range_lockstep_allocation = false,
+    });
+    const Tensor original_tensor = Tensor::from_vector(
+        test_data,
+        tt::tt_metal::TensorSpec(ttnn::Shape{1, 1, 32, 64}, TensorLayout(DataType::FLOAT32, Layout::TILE, legacy)));
+    ASSERT_TRUE(original_tensor.memory_config().shard_spec().has_value());
+    dump_tensor_flatbuffer(test_file.string(), original_tensor);
+
+    const Tensor loaded_tensor = load_tensor_flatbuffer(test_file.string(), mesh_device_.get());
+    EXPECT_EQ(loaded_tensor.memory_config(), interleaved);
+
+    const Tensor reshaped = ttnn::reshape(loaded_tensor, ttnn::Shape{1, 1, 64, 32});
+    EXPECT_EQ(reshaped.logical_shape(), (ttnn::Shape{1, 1, 64, 32}));
+    for (const Tensor& shard : ttnn::distributed::get_device_tensors(reshaped)) {
+        EXPECT_THAT(shard.to_vector<float>(), Pointwise(FloatEq(), test_data));
     }
 }
 

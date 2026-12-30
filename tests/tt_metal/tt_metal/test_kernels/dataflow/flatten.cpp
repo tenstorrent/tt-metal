@@ -4,36 +4,36 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     // Kernel args
-    uint32_t src_addr = get_arg_val<uint32_t>(0);
-    uint32_t src_bank_id = get_arg_val<uint32_t>(1);
-    uint32_t num_tiles_r = get_arg_val<uint32_t>(2);
-    uint32_t num_tiles_c = get_arg_val<uint32_t>(3);
+    uint32_t src_addr = get_arg(args::src_addr);
+    uint32_t src_bank_id = get_arg(args::src_bank_id);
+    uint32_t num_tiles_r = get_arg(args::num_tiles_r);
+    uint32_t num_tiles_c = get_arg(args::num_tiles_c);
 
     // How many bytes along a row in the original tensor
-    uint32_t num_bytes_per_tensor_row = get_arg_val<uint32_t>(4);
+    uint32_t num_bytes_per_tensor_row = get_arg(args::num_bytes_per_tensor_row);
 
     /*
         Constants
         Since I am 'constexpr'ing here, I can multiply
     */
-    constexpr uint32_t cb_id_in0 = 0;
     constexpr uint32_t num_bytes_per_tile_row = 64;  // 32 bfloat16, each 2 bytes
     constexpr uint32_t num_bytes_for_sending_eight_tile_rows = num_bytes_per_tile_row * 8;
     constexpr uint32_t num_bytes_for_sending_seven_tile_rows = num_bytes_per_tile_row * 7;
     constexpr uint32_t num_bytes_for_sending_twenty_four_tile_rows = num_bytes_per_tile_row * 24;
 
     // Initialize experimental API objects
-    CircularBuffer cb(cb_id_in0);
+    DataflowBuffer cb(dfb::out);
     Noc noc;
     constexpr AllocatorBankType bank_type = AllocatorBankType::DRAM;
     AllocatorBank<bank_type> src_dram;
 
-    std::uint32_t num_bytes_per_tile = cb.get_tile_size();
+    std::uint32_t num_bytes_per_tile = cb.get_entry_size();
 
     // Variables
     std::uint32_t start_dram_addr_offset_for_tensor_row = 0;

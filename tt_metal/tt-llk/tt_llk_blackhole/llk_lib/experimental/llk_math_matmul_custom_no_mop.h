@@ -10,11 +10,44 @@
 #include "ckernel_ops.h"
 #include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/nop.h"
+#include "hal/replay.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
-#include "llk_math_matmul.h" // tile-shape-aware matmul_configure_addrmod reused for 16x32 tiny-tile support
+#include "llk_math_matmul.h" // tiny-tile addrmods: tile-shape-aware matmul_configure_addrmod reused for 16x32 tiny tiles
 
 using namespace ckernel;
+
+namespace hal_lib
+{
+
+// The MVMUL releasing SrcA when reuse_a, else SrcB, chosen at runtime
+template <hal::AddressModifier AddrMode>
+inline __attribute__((always_inline)) void no_mop_mvmul_release(const bool reuse_a)
+{
+    if (reuse_a)
+    {
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcA>();
+    }
+    else
+    {
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcB>();
+    }
+}
+
+// Reset SrcA/SrcB/Dest and the fidelity phase, releasing one source.
+template <hal::counters::rwc::Src Flip>
+inline __attribute__((always_inline)) void no_mop_reset_abd_f_release()
+{
+    namespace rwc = hal::counters::rwc;
+    constexpr rwc::MathCounter c {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = Flip, .clear_fidelity = true};
+    rwc::set<c>();
+}
+
+} // namespace hal_lib
 
 // Helper functions for math fidelity
 constexpr int get_math_num_fidelity_phases(const MathFidelity math_fidelity)
@@ -47,105 +80,9 @@ inline void matmul_configure_addrmod_no_mop(
 {
     static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 5, "THROTTLE_LEVEL must be in range [0, 5]");
 
-    // For 16x32 tiny tiles (or any non-full-tile geometry) delegate to the tile-shape-aware regular
-    // matmul address-modifier programming. That path programs the SrcB cr-reset / reduced increments
-    // so the fixed no-mop replay stays confined to the tile's actual face-rows (mirrors the WH no-mop
-    // path, which likewise delegates to matmul_configure_addrmod). The hardcoded full-32x32 addrmods
-    // below are retained unchanged for the common full-tile case.
-    const bool is_full_tile = (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) &&
-                              (in1_tile_c_dim == TILE_C_DIM) && !partial_face;
-    if (!is_full_tile)
-    {
-        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-        return;
-    }
-
-    constexpr bool high_fidelity     = math_fidelity != MathFidelity::LoFi;
-    constexpr int fidelity_increment = high_fidelity ? 1 : 0;
-
-    // MVMUL does D = B*A
-
-    // Inner Loop --> 32/8 = 4 times for the full 32x16 face
-    // DEST -- 8 rows are calculated each time
-    // SRCB -- 8 rows are needed
-    // SRCA -- full 16x16 gets used -- hardware will pair cols of A with rows of B
-    // D[8,16] = B[8,16] * A[16,16]
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 8, .clr = 0, .cr = 0},
-        .dest = {.incr = 8, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_0);
-
-    // reset all, increment fidelity if we have more fidelity phases
-    addr_mod_t {
-        .srca     = {.incr = 0, .clr = 1, .cr = 1},
-        .srcb     = {.incr = 0, .clr = 1, .cr = 1},
-        .dest     = {.incr = 0, .clr = 1, .cr = 1},
-        .fidelity = {.incr = fidelity_increment, .clr = 0},
-    }
-        .set(ADDR_MOD_5);
-
-    if constexpr (THROTTLE_LEVEL)
-    {
-        // reset all, including fidelity
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
-            .dest     = {.incr = 0, .clr = 1, .cr = 1},
-            .fidelity = {.incr = 0, .clr = 1},
-        }
-            .set(ADDR_MOD_6);
-    }
-
-    if (transpose)
-    {
-        addr_mod_t {
-            .srca = {.incr = 32, .clr = 0, .cr = 0},
-            .srcb = {.incr = 0, .clr = 0, .cr = 1},
-            .dest = {.incr = 8, .clr = 0, .cr = 0},
-        }
-            .set(ADDR_MOD_1);
-    }
-    else
-    {
-        addr_mod_t {
-            //.srca = {.incr = srca_increment, .clr = 0, .cr = 0},
-            .srca = {.incr = 16, .clr = 0, .cr = 0},
-            .srcb = {.incr = 0, .clr = 0, .cr = 1},
-            .dest = {.incr = 8, .clr = 0, .cr = 0},
-        }
-            .set(ADDR_MOD_1);
-    }
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 1},
-        .srcb = {.incr = 32, .clr = 0, .cr = 1},
-        .dest = {.incr = 8, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_2);
-
-    if (transpose)
-    {
-        addr_mod_t {
-            .srca = {.incr = 16, .clr = 0, .cr = 1},
-            .srcb = {.incr = 48, .clr = 0, .cr = 1}, // cr=32 before, cr+48=16 after wrapping
-            .dest = {.incr = 0, .clr = 0, .cr = 1},
-            // .bias = {.incr = 1},
-        }
-            .set(ADDR_MOD_4);
-    }
-    else
-    {
-        addr_mod_t {
-            .srca = {.incr = 32, .clr = 0, .cr = 1},
-            //.srca = {.incr = srca_set, .clr = 0, .cr = 1},
-            .srcb = {.incr = 48, .clr = 0, .cr = 1}, // cr=32 before, cr+48=16 after wrapping
-            .dest = {.incr = 0, .clr = 0, .cr = 1},
-            // .bias = {.incr = 1},
-        }
-            .set(ADDR_MOD_4);
-    }
+    // Same MVMUL sequences as the per-tile MOP matmul, so the same address mods
+    matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*ROW_MOP*/>(
+        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0>
@@ -157,11 +94,9 @@ inline void matmul_configure_addrmod_reinit(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    // Reinit must restore the address-modifier contract used by replay. For tiny tiles this
-    // re-establishes the shape-aware addrmods (see matmul_configure_addrmod_no_mop); for full tiles
-    // it restores the hardcoded 32x32 addrmods. transpose affects ADDR_MOD_1/4, fidelity uses ADDR_MOD_5/6.
-    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    // Reinit must restore the address mods the replay buffer was recorded for; it does not record the replay buffer again.
+    // Slot 6 is the throttled execute's counter reset, programmed in the execute itself.
+    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 // Number of MVMULs (including the trailing fidelity/clear op) in the no-mop replay image for the given
@@ -176,10 +111,11 @@ inline std::uint32_t matmul_no_mop_replay_len(
 {
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
-    const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
-    const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
-    return (is_in0_16x32 && is_in1_32x16) ? 4
-                                          : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16);
+    if (matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+    {
+        return 16;
+    }
+    return (is_in0_16x32 && (is_in1_32x16 || partial_face)) ? 4 : 8;
 }
 
 template <MathFidelity math_fidelity>
@@ -201,8 +137,8 @@ inline void matmul_configure_mop_custom(
     // if col major layout faces are ordered as f0,f2,f1,f3
     //
     // 16x32 / 32x16 tiny tiles record a shorter, face-row-confined MVMUL sequence (identical to the proven
-    // regular matmul_configure_mop) so the replay never marches SrcB into non-existent faces; full 32x32
-    // tiles keep the original 16-MVMUL 4-face walk. The no-mop path drives this via direct lltt::replay.
+    // regular matmul_configure_mop) so the replay never marches SrcB into non-existent faces. The no-mop path
+    // drives this via direct TT_REPLAY.
 
     constexpr bool high_fidelity = math_fidelity != MathFidelity::LoFi;
 
@@ -211,93 +147,85 @@ inline void matmul_configure_mop_custom(
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
-    const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
     const std::uint32_t replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        replay_buf_len,
+    const bool full_tiles = matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+
+    hal::replay::record(
+        hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len},
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, full_tiles]
         {
-            if (is_in1_32x16)
+            if (full_tiles)
+            {
+                matmul_full_tile_mvmuls();
+            }
+            else if (is_in1_32x16)
             {
                 if (is_in0_16x32)
                 {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B0A0 // srca+=16,  srcb+=8,  dest=0
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
                 }
                 else
                 {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B0A0 // srca+=16,  srcb+=8,  dest=0
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A1 // srca=srca, srcb+=8,  dest=+8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // B1A1 // srca=0,    srcb+=8,  dest=16 (addr_mod_4), bias=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B1A1 // srca=0,    srcb+=8,  dest=16 (addr_mod_4), bias=0
 
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B2A0 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B2A0 // srca+=16,  srcb+=8,  dest=16
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B3A1 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B2A0 // srca+=16,  srcb+=8,  dest=16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A1 // srca=srca, srcb+=8,  dest+=8
                 }
             }
             else if (is_in0_16x32 || is_in0_32x16)
             {
                 if (partial_face)
                 {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B0A0 // srca+=16,  srcb=0,   dest=+16
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // B0A1 // srca+=16,  srcb+=16, dest=0 (addr_mod_4), bias=0
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B1A2 // srca+=16,  srcb=0,   dest=+16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest=+16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16,  srcb+=16, dest=0 (addr_mod_4), bias=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A2 // srca+=16,  srcb=0,   dest=+16
                 }
                 else
                 {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B0A0 // srca+=16,  srcb=0,   dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A1 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // B0A1 // srca+=16/=0, srcb=16, dest=0/+=8 (addr_mod_4) // srca=0 dest+=8 if in0_32x16
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A2 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B1A2 // srca+=16,  srcb=16,  dest+=8/24 // dest+=24 if transposed
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A3 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16/=0, srcb=16, dest=0/+=8 (addr_mod_4) // srca=0 dest+=8 if
+                                                                             // in0_32x16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8/24 // dest+=24 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
                 }
             }
-            else
+            else // in1 16x32
             {
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A1 // srca=srca, srcb+=8,  dest+=8  // A1 -> A2 if transposed
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B0A1 // srca=0,    srcb=32,  dest+=8  // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8  // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A1 // srca=0,    srcb=32,  dest+=8  // A1 -> A2 if transposed
 
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B2A0 // srca=srca, srcb+=8,  dest+=8
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
-                if (!is_in1_16x32)
-                {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // B2A1 // srca=32/16,srcb=16,  dest=0 (addr_mod_4) // A1 -> A2 && srca=16 if transposed
-
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B1A2 // srca+=16,  srcb=16,  dest+=8 // A2 -> A1 if transposed
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A3 // srca=srca, srcb+=8,  dest+=8
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B1A3 // srca=32,   srcb=48,  dest+=8
-
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B3A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B3A2 // srca+=16,  srcb=0,   dest+=8 // A2 -> A1 if transposed
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B3A3 // srca=srca, srcb+=8,  dest+=8
-                }
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
             }
 
             if constexpr (high_fidelity)
             {
-                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // reset srca/srcb/dest, increment phase (addr_mod_5)
+                matmul_last_mvmul<hal::fpu::SourceRelease::None>(full_tiles);
             }
             else
             {
                 if (reuse_a)
                 {
-                    TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0); // reset + increment phase (addr_mod_5), clear src A
+                    matmul_last_mvmul<hal::fpu::SourceRelease::SrcA>(full_tiles);
                 }
                 else
                 {
-                    TTI_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0); // reset + increment phase (addr_mod_5), clear src B
+                    matmul_last_mvmul<hal::fpu::SourceRelease::SrcB>(full_tiles);
                 }
             }
         });
@@ -311,82 +239,82 @@ void run_throttled_sequence_no_mop();
 template <>
 void run_throttled_sequence_no_mop<1>()
 {
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
 }
 
 template <>
 void run_throttled_sequence_no_mop<2>()
 {
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
 }
 
 template <>
 void run_throttled_sequence_no_mop<3>()
 {
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
 }
 
 template <>
 void run_throttled_sequence_no_mop<4>()
 {
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_NOP;
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal::nop::thread();
 }
 
 template <>
 void run_throttled_sequence_no_mop<5>()
 {
-    TTI_NOP;
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-    TTI_NOP;
-    TTI_NOP;
-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-    TTI_NOP;
-    TTI_NOP;
+    hal::nop::thread();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal::nop::thread();
+    hal::nop::thread();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal::nop::thread();
+    hal::nop::thread();
 }
 
 /*
@@ -416,9 +344,7 @@ inline void matmul_configure_mop_throttled_no_mop()
 
     constexpr std::uint32_t replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
 
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        replay_buf_len,
+    hal::replay::record<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>(
         // Lambda function to load reply buffer
         [] { run_throttled_sequence_no_mop<THROTTLE_LEVEL>(); });
 
@@ -436,8 +362,7 @@ inline void _llk_math_matmul_init_no_mop_(
     const std::uint32_t ct_dim         = 1,
     const std::uint32_t rt_dim         = 1)
 {
-    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     if constexpr (THROTTLE_LEVEL > 0)
     {
         matmul_configure_mop_throttled_no_mop<THROTTLE_LEVEL>();
@@ -446,7 +371,11 @@ inline void _llk_math_matmul_init_no_mop_(
     {
         matmul_configure_mop_custom<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     }
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
+
+    // A preceding datacopy, transpose_dest or reduce may leave the Src zero flag set (keep), and a same-format
+    // reconfig doesn't clear it. Reset it so MVMUL reads exponent-0 Src data as zero.
+    math::_configure_default_zero_flag_state_();
 }
 
 inline void _llk_math_matmul_uninit_no_mop_()
@@ -465,6 +394,18 @@ inline void _llk_math_matmul_no_mop_(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
+    LLK_ASSERT(
+        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
+        "no-MOP matmul: Src zero flag does not hold the operand-driven value; denormal Src results will differ");
+
+    if constexpr (THROTTLE_LEVEL > 0)
+    {
+        // The throttled sequence's last MVMUL resets all counters, including fidelity, through ADDR_MOD_6.
+        constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
+            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity>();
+    }
+
     const bool reuse_a                = ct_dim >= rt_dim;
     const std::uint32_t t_dim         = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t rut_dim       = reuse_a ? ct_dim : rt_dim; // reuse-dim
@@ -487,7 +428,7 @@ inline void _llk_math_matmul_no_mop_(
     {
         for (std::uint32_t rut = 0; rut < rut_dim; rut++)
         {
-            math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
+            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
 
             if constexpr (THROTTLE_LEVEL > 0)
             {
@@ -503,29 +444,29 @@ inline void _llk_math_matmul_no_mop_(
                             // inner loop (2 iterations for standard tiles)
                             for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
-                                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // inner loop continuation
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, last outer
                                 }
                             }
                         }
                         // Final clear
                         if (reuse_a)
                         {
-                            TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                            hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
                         }
                         else
                         {
-                            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                            hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
                         }
                     }
                     else
@@ -533,26 +474,26 @@ inline void _llk_math_matmul_no_mop_(
                         // Not high fidelity, outer_loops = 2
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
                             }
                             else
                             {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
                             }
                         }
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
                             }
                             else
                             {
-                                TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5>(reuse_a);
                             }
                         }
                     }
@@ -567,18 +508,18 @@ inline void _llk_math_matmul_no_mop_(
                         {
                             for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
-                                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // inner loop continuation
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_6, 0); // last inner, last outer
+                                    hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod6>(reuse_a); // last inner, last outer
                                 }
                             }
                         }
@@ -588,14 +529,14 @@ inline void _llk_math_matmul_no_mop_(
                         // Not high fidelity, outer_loops = 1
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
                             }
                             else
                             {
-                                TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5>(reuse_a);
                             }
                         }
                     }
@@ -609,22 +550,22 @@ inline void _llk_math_matmul_no_mop_(
                     // Replay num_fidelity_phases times
                     for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                     {
-                        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                        hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                     }
                     // Final clear after all fidelity phases
                     if (reuse_a)
                     {
-                        TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
                     }
                     else
                     {
-                        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
                     }
                 }
                 else
                 {
                     // Just replay once
-                    lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                    hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                 }
             }
 
@@ -633,13 +574,19 @@ inline void _llk_math_matmul_no_mop_(
             {
                 if (reuse_a)
                 {
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                    hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
                 }
                 else
                 {
-                    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                    hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
                 }
             }
         }
+    }
+
+    if constexpr (THROTTLE_LEVEL > 0)
+    {
+        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+        hal_lib::addr_mod::restore_addr_mod6();
     }
 }

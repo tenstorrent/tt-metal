@@ -4,7 +4,7 @@
 
 // Kernel for testing RISCV atomics with L1 using gcc built-in Functions
 // Kernel is only launched on archs that support atomics: Quasar and BH
-// While QSR supports both Zaamo and Zalrsc, BH only supports Zaamo
+// QSR and BH support Zaamo; QSR DM targets do not support Zalrsc
 // On BH, the RISCs always execute Zaamo aq/rl variants as if both bits were set
 // So relaxed/release/acquire/seq-cst collapse to the same hardware behavior,
 // though ELF disassembly shows the gcc built-ins generate stronger code for seq-cst
@@ -72,19 +72,8 @@ void test_atomic_add_fetch(atomic_type* l1_counter_ptr, const uint32_t increment
 }
 #endif  // TEST_ATOMIC_ADD_FETCH
 
-#if defined(TEST_ATOMIC_CAS) && defined(ARCH_QUASAR)
-void test_compare_and_swap_atomic(atomic_type* l1_counter_ptr, const uint32_t increment_times) {
-    for (uint32_t i = 0; i < increment_times; i++) {
-        atomic_type expected_read = __atomic_load_n(l1_counter_ptr, __ATOMIC_SEQ_CST);
-        while (!__atomic_compare_exchange_n(
-            l1_counter_ptr, &expected_read, expected_read + 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-        }
-    }
-}
-#endif  // TEST_ATOMIC_CAS
-
 void kernel_main() {
-    // Base L1 address shared by all DMs: used as a counter (add/CAS) or value + result slots (load/store)
+    // Base L1 address shared by all DMs: used as a counter or value + result slots (load/store)
     atomic_type* l1_counter_ptr =
         reinterpret_cast<atomic_type*>(static_cast<uintptr_t>(get_arg(args::l1_counter_addr)));
     const uint32_t increment_times = get_arg(args::increment_times);
@@ -95,11 +84,9 @@ void kernel_main() {
     test_atomic_load_store(shared_value_ptr, result_ptr);
 #elif TEST_ATOMIC_ADD_FETCH
     test_atomic_add_fetch(l1_counter_ptr, increment_times);
-#elif TEST_ATOMIC_CAS && defined(ARCH_QUASAR)
-    test_compare_and_swap_atomic(l1_counter_ptr, increment_times);
 #endif
 
-#if defined(ARCH_QUASAR) && (defined(TEST_ATOMIC_ADD_FETCH) || defined(TEST_ATOMIC_CAS))
+#if defined(ARCH_QUASAR) && defined(TEST_ATOMIC_ADD_FETCH)
     // Flush the cache so host readback sees the updated L1
     flush_l2_cache_line(reinterpret_cast<uintptr_t>(l1_counter_ptr));
 #endif

@@ -1,0 +1,24 @@
+# A Float16_b op writes SrcA, then a reuse-Dest Elwadd runs with a Float16 Dest.
+# With a 16-bit Dest, Elwadd with DEST_TO_SRCA takes the move-free path: the unpacker zero-clears SrcA and the add accumulates SrcB into Dest.
+# SrcA keeps the format of its last write, so stage 1 leaves it tagged Float16_b and stage 2 runs on a Float16 Dest.
+# The datacopy of stage 2 puts `seed` in Dest; the add then gives seed + b, which fails if the cleared SrcA reads as non-zero.
+supported_archs: [quasar]
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16_b}
+  - {name: stage1_out, dims: [32, 32], format: Float16_b}
+  - {name: seed, dims: [32, 32], format: Float16}
+  - {name: b, dims: [32, 32], format: Float16}
+  - {name: out, dims: [32, 32], format: Float16}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, math_fidelity: LoFi}
+    pack:
+      - {output: stage1_out, packer: Packer}
+
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: seed, math_fidelity: LoFi}
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerA, in0: b, reuse_dest: DEST_TO_SRCA, math_fidelity: LoFi}
+    pack:
+      - {output: out, packer: Packer}

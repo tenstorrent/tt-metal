@@ -27,6 +27,13 @@ import ttnn
 from models.experimental.ops.quasar.tests.vad_variant_ops import op_utils as U
 
 Q, E = U.NUM_QUERY, U.EMBED
+
+
+def _add():
+    """ttnn.add, or its Quasar port on Quasar (mainline binary_ng builds legacy DataMovementKernels)."""
+    return ttnn.experimental.quasar.add if U.is_quasar() else ttnn.add
+
+
 HS_Q = ("hs", (512, E))  # [1, 10000, 256] height-sharded 20 cores -> 512-row shards
 
 # fmt: off
@@ -68,10 +75,13 @@ INTERLEAVED_CASES = [
 @U.with_default_mesh()
 @pytest.mark.parametrize("a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu", SHARDED_CASES)
 def test_add_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu):
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
+    if relu:
+        U.xfail_bf16_mx_activation_on_quasar(a_dt, b_dt)
     pcc = 0.99 if "bfp8" in (a_dt, b_dt) else 0.999
     U.run_binary(
         ttnn_mesh_device,
-        ttnn.add,
+        _add(),
         lambda x, y: x + y,
         a_shape,
         b_shape,
@@ -88,9 +98,10 @@ def test_add_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt
 @U.with_default_mesh()
 @pytest.mark.parametrize("a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem", INTERLEAVED_CASES)
 def test_add(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem):
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
     pcc = 0.99 if "bfp8" in (a_dt, b_dt) else 0.999
     U.run_binary(
-        ttnn_mesh_device, ttnn.add, lambda x, y: x + y, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, pcc=pcc
+        ttnn_mesh_device, _add(), lambda x, y: x + y, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, pcc=pcc
     )
 
 
@@ -104,7 +115,7 @@ def test_add(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem,
 def test_add_fp32_row_major(ttnn_mesh_device, reset_seeds, a_shape):
     U.run_binary(
         ttnn_mesh_device,
-        ttnn.add,
+        _add(),
         lambda x, y: x + y,
         a_shape,
         a_shape,

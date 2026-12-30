@@ -39,13 +39,13 @@ from regression_compare import (  # noqa: E402
     MODULE_COL,
     _medians,
     _module_thresholds,
+    _naming_history,
     _params,
     _read_frames,
     _run_type_of,
 )
 
 POSITIONS = ("p0", "p4", "p20", "p36", "p52")
-DEFAULT_CAP = 1000
 _STATS = ("current", "baseline", "delta_pct", "delta_cycles", "marker", "run_type")
 
 
@@ -68,7 +68,12 @@ def _config_key(module, run_type, pairs):
 
 
 def read_window_map(paths):
-    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files."""
+    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files.
+
+    A column the catalog marks as derived is left out, as it is in a point's key: with it the key of a module
+    that has one matches no candidate, and every regression of that module reads as not re-measured.
+    """
+    derived = _naming_history()[3]
     out = {}
     for path in paths:
         frame = pd.read_csv(path, low_memory=False)
@@ -82,10 +87,11 @@ def read_window_map(paths):
             and c != "nodeid"
         ]
         for rec in frame.to_dict("records"):
+            module = _module_of_node(rec["nodeid"])
             key = _config_key(
-                _module_of_node(rec["nodeid"]),
+                module,
                 rec["window_run_type"],
-                ((c, rec[c]) for c in config),
+                ((c, rec[c]) for c in config if c not in derived.get(module, ())),
             )
             entry = out.setdefault(key, {"nodeid": rec["nodeid"]})
             entry[rec["window_thread"]] = rec["window_hash"]
@@ -296,7 +302,7 @@ _SECTIONS = (
         "Slower at some code positions only: the move follows where the code sits, not what it does. For a "
         "TILE_LOOP row, the loop code also did not change. This is real hardware behaviour (branch predictor, "
         "instruction fetch or similar), reported so it is not hidden.",
-        False,
+        True,
     ),
     (
         "not-reproduced",
@@ -332,13 +338,15 @@ def render(results, arch, limit_note=""):
         verdict = "ℹ️ no confirmed regression, code-placement effects only"
     else:
         verdict = "✅ no confirmed regression"
-    head = "| test | configuration | run type | change at positions +0 / +4 / +20 / +36 / +52 B | loop code changed in |"
+    at = " / ".join(f"+{p[1:]}" for p in POSITIONS)
+    head = f"| test | configuration | run type | change at positions {at} B | loop code changed in |"
     rule = "|---|---|---|---|---|"
     lines = [
         f"## {name}: {verdict}",
         "",
         "Stage 2 measured every stage-1 regression again with the TRISC code at 5 positions, on the base "
-        "and on the head.",
+        "and on the head. All of the code moves together, so the positions of functions relative to each other "
+        "do not change.",
         "",
         f"- {len(results)} stage-1 regression(s)",
     ]
@@ -368,11 +376,9 @@ def render(results, arch, limit_note=""):
             + [head, rule]
             + [_row(r, fixed.get(r["module"], ())) for r in rows[:_TOP_N]]
         )
-        if folded:
-            lines += ["", "<details>", f"<summary>{caption}</summary>", ""] + table
-            lines += ["", "</details>"]
-        else:
-            lines += ["", f"### {caption}", ""] + table
+        details = "<details>" if folded else "<details open>"
+        lines += ["", details, f"<summary>{caption}</summary>", ""] + table
+        lines += ["", "</details>"]
     return "\n".join(lines)
 
 
@@ -421,13 +427,38 @@ def gate(results_by_leg, legs, stage1, gate_base, leg_bases):
     return results, notes
 
 
+def write_blocking(stage1, results, notes, out):
+    """The stage-1 rows the gate blocks on, as a stage-1 CSV, for the Slack post. With a note, stage 2 cleared
+    nothing reliably, so every row stays."""
+    # Confirmed regressions first, so the Slack post lists them and reproduces one of them.
+    rank = {
+        _row_key(r): BLOCKING.index(r["outcome"])
+        for r in results
+        if r["outcome"] in BLOCKING
+    }
+    with open(stage1, newline="") as fh:
+        reader = csv.DictReader(fh)
+        rows = list(reader)
+    kept = [
+        (rank.get(_row_key(c), len(BLOCKING)), i, row)
+        for i, (row, c) in enumerate(zip(rows, read_candidates(stage1)))
+        if notes or _row_key(c) in rank
+    ]
+    with open(out, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        writer.writerows(row for _, _, row in sorted(kept, key=lambda k: k[:2]))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     n = sub.add_parser("nodes")
     n.add_argument("--candidates", required=True)
     n.add_argument("--map", required=True)
-    n.add_argument("--cap", type=int, default=DEFAULT_CAP)
+    n.add_argument(
+        "--cap", type=int, required=True, help="PLACEMENT_CAP in llk-perf-gate.yaml"
+    )
     n.add_argument("--out", required=True)
     d = sub.add_parser("decide")
     d.add_argument("--candidates", required=True)
@@ -437,6 +468,11 @@ def main(argv=None):
     d.add_argument("--min-cycles", type=float, default=DEFAULT_MIN_CYCLES)
     d.add_argument("--module-threshold", default="")
     d.add_argument("--arch", default="")
+    d.add_argument(
+        "--positions",
+        default="",
+        help="the code shifts both sides measured at, e.g. '0 4 20 36 52'",
+    )
     d.add_argument(
         "--over-cap", default="", help="file of candidate indices left out by the cap"
     )
@@ -462,7 +498,15 @@ def main(argv=None):
     g.add_argument("--bases", required=True, help="glob of the legs' stage2.base files")
     g.add_argument("--arch", default="")
     g.add_argument("--report", required=True)
+    g.add_argument(
+        "--blocking-csv",
+        default="",
+        help="write the stage-1 rows the gate blocks on here",
+    )
     a = ap.parse_args(argv)
+    if getattr(a, "positions", ""):
+        global POSITIONS
+        POSITIONS = tuple(f"p{shift}" for shift in a.positions.split())
     if a.cmd == "gate":
         paths = sorted(glob.glob(a.results, recursive=True))
         results, notes = gate(
@@ -475,6 +519,8 @@ def main(argv=None):
                 for b in sorted(glob.glob(a.bases, recursive=True))
             ],
         )
+        if a.blocking_csv and Path(a.stage1).exists():
+            write_blocking(a.stage1, results, notes, a.blocking_csv)
         report = render(results, a.arch)
         if notes:
             report += "\n\n" + "\n".join(f"> ⚠️ {n}" for n in notes)

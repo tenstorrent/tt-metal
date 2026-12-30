@@ -22,19 +22,6 @@ namespace sfpu {
 template <typename T>
 constexpr bool is_supported_relu_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
-template <bool APPROXIMATION_MODE>
-inline void _calculate_lrelu_(const int iterations, std::uint32_t slope) {
-    const sfpi::vFloat slope_v = Converter::as_float(slope);
-#pragma GCC unroll 8
-    for (int d = 0; d < iterations; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
-        v_if(v < 0.0f) { v = v * slope_v; }
-        v_endif;
-        sfpi::dst_reg[0] = v;
-        sfpi::dst_reg++;
-    }
-}
-
 // relu_max(x) = max(min(x, threshold), 0): two SFPSWAP min/max folds in place of two predicated
 // v_if blocks. On Wormhole each block was an SFPMAD subtract (+SFPNOP) and SFPSETCC, or a bare
 // SFPSETCC, then SFPMOV/SFPENCC; the replayed row goes from 11 to 5 instructions (load, two
@@ -131,6 +118,7 @@ inline void _relu_max_(T threshold) {
 // load it with _sfpu_load_imm32_ first, which the raw-TTI body cannot express in its signature.
 // SFPLOAD_INSTR_MOD has to stay a template parameter because it feeds an immediate asm operand:
 // as a runtime argument it compiles only while the optimiser folds it, and fails at -O0.
+// See tenstorrent/tt-metal#67147.
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore SFPLOAD_INSTR_MOD>
 inline void _relu_min_impl_(const int iterations) {
     static_assert(
@@ -359,13 +347,6 @@ inline void relu_max(uint uint_threshold) {
         dst_reg[0] = a;
         dst_reg++;
     }
-}
-
-inline void lrelu_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_lrelu(const uint slope) {
-    _calculate_lrelu_<APPROXIMATION_MODE>(ITERATIONS, slope);
 }
 
 }  // namespace sfpu

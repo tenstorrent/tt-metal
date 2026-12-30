@@ -11,14 +11,13 @@
 #include "concat_s2s_tiled_program_factory.hpp"
 #include "concat_s2s_rm_program_factory.hpp"
 #include "concat_s2s_multi_program_factory.hpp"
-#include "concat_s2i_program_factory.hpp"
 #include "concat_block_sharded_program_factory.hpp"
 #include "concat_tiled_unaligned_program_factory.hpp"
 
 #include "concat_device_operation_types.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/operation.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::prim {
 
@@ -32,7 +31,6 @@ struct ConcatDeviceOperation {
         ConcatS2STiledProgramFactory,
         ConcatS2SRMProgramFactory,
         ConcatS2SMultiProgramFactory,
-        ConcatS2IProgramFactory,
         ConcatBlockShardedProgramFactory,
         ConcatTiledUnalignedProgramFactory>;
 
@@ -46,6 +44,18 @@ struct ConcatDeviceOperation {
 
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
+
+    // A zero-volume output has nothing to write, and the program factories divide by its empty dims.
+    static bool skip_launch(
+        const operation_attributes_t& operation_attributes,
+        const tensor_args_t& tensor_args,
+        const tensor_return_value_t& output) {
+        if (output.logical_shape().volume() != 0) {
+            return false;
+        }
+        validate_on_program_cache_miss(operation_attributes, tensor_args);
+        return true;
+    }
 
     static tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> create_op_performance_model(
         const std::vector<Tensor>& input_tensors,
@@ -74,5 +84,9 @@ Tensor concat_impl(
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const std::optional<ttnn::CoreRangeSet>& sub_core_grids = std::nullopt);
+
+// Max buffer alignment across inputs and the resolved output buffer type (RM width-concat NOC rule).
+uint32_t rm_width_concat_common_alignment(
+    const std::vector<Tensor>& tensors, const tt::tt_metal::MemoryConfig& output_mem_config);
 
 }  // namespace ttnn::operations::data_movement

@@ -5,10 +5,14 @@
 #pragma once
 
 #include "ttnn/tensor/tensor.hpp"
-#include "tt-metalium/kernel_types.hpp"
-#include <tt-metalium/tile.hpp>
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include <tt-metalium/data_formats/tile.hpp>
 
 namespace ttnn::prim {
+
+inline uint32_t tilize_shard_width(const Tensor& tensor) {
+    return tensor.shard_spec().has_value() ? tensor.shard_spec()->shape[1] : tensor.nd_shard_spec()->shard_shape[-1];
+}
 
 struct TilizeParams {
     tt::tt_metal::MemoryConfig output_mem_config;

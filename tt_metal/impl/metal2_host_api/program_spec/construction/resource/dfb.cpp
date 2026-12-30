@@ -13,14 +13,14 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/tt_backend_api_types.hpp>  // fmt::formatter<tt::DataFormat> for TT_FATAL messages
+#include <tt-metalium/data_formats/data_format.hpp>  // fmt::formatter<tt::DataFormat> for TT_FATAL messages
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
 #include "impl/metal2_host_api/helpers.hpp"
 #include "impl/metal2_host_api/llk_metadata.hpp"
 
-namespace tt::tt_metal::experimental {
+namespace tt::tt_metal {
 
 namespace {
 
@@ -79,7 +79,8 @@ tt::tt_metal::DataflowBufferBindingHandleMap MakeDataflowBufferBindingHandles(
     const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_prefetcher_pipe_id,
     const std::unordered_map<DFBSpecName, const DataflowBufferSpec*>& dfb_by_name,
     const DFBNameToIdMap& dfb_name_to_id,
-    const DFBNameToPatternsMap& dfb_name_to_patterns) {
+    const DFBNameToPatternsMap& dfb_name_to_patterns,
+    const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_trisc_roles) {
     tt::tt_metal::DataflowBufferBindingHandleMap out;
     out.reserve(kernel_spec.dfb_bindings.size());
     for (const auto& dfb_binding : kernel_spec.dfb_bindings) {
@@ -97,6 +98,7 @@ tt::tt_metal::DataflowBufferBindingHandleMap MakeDataflowBufferBindingHandles(
         const DFBSidePatterns& patterns = dfb_name_to_patterns.at(dfb_binding.dfb_spec_name);
         handle.pap = patterns.pap;
         handle.cap = patterns.cap;
+        handle.trisc_roles = dfb_name_to_trisc_roles.at(dfb_binding.dfb_spec_name);
         if (!handle.is_relay) {
             handle.llk_metadata = LLKMetadataFromDfb(*dfb_by_name.at(dfb_binding.dfb_spec_name));
         }
@@ -124,11 +126,12 @@ namespace {
 experimental::dfb::DataflowBufferConfig MakeDataflowBufferConfig(
     const DataflowBufferSpec* dfb_spec,
     const CollectedSpecData::DFBEndpointInfo& dfb_endpoint_info,
-    const KernelRiscMaskMap& kernel_to_risc_mask) {
+    const KernelRiscMaskMap& kernel_to_risc_mask,
+    tt::ARCH arch) {
     // With multi-binding, all same-role KernelSpecs share kind (DM/compute), access_pattern,
     // num_threads, and risc_mask. The first three are enforced in ValidateProgramSpec; the
     // fourth is solver-guaranteed on Gen2 (the coupling-group equivalence-class constraint)
-    // and user-validated on Gen1 (see Step 2b in MakeProgramFromSpec). So any
+    // and user-validated on Gen1 (see Step 2b in the Program constructor). So any
     // representative producer/consumer gives the correct DFB config — we take the first.
     const KernelSpec* producer = dfb_endpoint_info.producers.front().kernel;
     const KernelSpec* consumer = dfb_endpoint_info.consumers.front().kernel;
@@ -194,13 +197,9 @@ experimental::dfb::DataflowBufferConfig MakeDataflowBufferConfig(
         }
         return any_dm && !disabled;
     };
-    TT_FATAL(
-        dfb_spec->advanced_options.prefetcher_pipe_relays.empty() ||
-            (producer_access_pattern != experimental::dfb::AccessPattern::BLOCKED &&
-             consumer_access_pattern != experimental::dfb::AccessPattern::BLOCKED),
-        "DFB '{}': a PrefetcherPipe relay DFB does not support the BLOCKED access pattern on either side yet; bind "
-        "the relay's producer and consumer as STRIDED or ALL.",
-        dfb_spec->unique_id);
+    const bool is_relay = !dfb_spec->advanced_options.prefetcher_pipe_relays.empty();
+    const bool blocked_relay_producer =
+        is_relay && producer_access_pattern == experimental::dfb::AccessPattern::BLOCKED;
     return experimental::dfb::DataflowBufferConfig{
         .entry_size = dfb_spec->entry_size,
         .num_entries = dfb_spec->num_entries,
@@ -212,20 +211,24 @@ experimental::dfb::DataflowBufferConfig MakeDataflowBufferConfig(
         .num_consumers = static_cast<uint8_t>(consumer->num_threads),
         .cap = consumer_access_pattern,
         .consumer_block_size = consumer_binding->block_size,
-        .enable_producer_implicit_sync = side_implicit_sync_enabled(dfb_endpoint_info.producers),
+        .enable_producer_implicit_sync =
+            !blocked_relay_producer && side_implicit_sync_enabled(dfb_endpoint_info.producers),
         .enable_consumer_implicit_sync = side_implicit_sync_enabled(dfb_endpoint_info.consumers),
         .data_format = dfb_spec->data_format_metadata.value_or(tt::DataFormat::Invalid),
         .tile = dfb_spec->tile_format_metadata,
         .tensix_scope = tensix_scope,
+        .unpack_on_trisc3 = is_gen2_arch(arch) &&
+                            ComputeKernelUsesSfpuPipeline(*consumer, dfb_spec->unique_id, DFBEndpointType::CONSUMER),
+        .pack_on_trisc3 = is_gen2_arch(arch) &&
+                          ComputeKernelUsesSfpuPipeline(*producer, dfb_spec->unique_id, DFBEndpointType::PRODUCER),
         // DFB externally placed storage is declared at program creation time.
         // The actual backing memory L1 address is attached at runtime: from the borrowed
         // TensorParameter's MeshTensor, an SRAMArenaParameter's allocation, or (relay) from the
         // PrefetcherPipe ring the relay aliases.
         .borrows_memory = dfb_spec->borrowed_from.has_value() ||
-                          dfb_spec->advanced_options.allocation_override.has_value() ||
-                          !dfb_spec->advanced_options.prefetcher_pipe_relays.empty(),
+                          dfb_spec->advanced_options.allocation_override.has_value() || is_relay,
         // A PrefetcherPipe relay is lane-interleaved (producer h owns entries h, h+P, ...).
-        .is_relay = !dfb_spec->advanced_options.prefetcher_pipe_relays.empty()};
+        .is_relay = is_relay};
 }
 
 }  // namespace
@@ -234,6 +237,7 @@ DataflowBufferHandles RegisterDataflowBuffers(
     const ProgramSpec& spec,
     const CollectedSpecData& collected,
     const KernelRiscMaskMap& kernel_to_risc_mask,
+    tt::ARCH arch,
     detail::ProgramImpl& program_impl) {
     // Create DataflowBuffers and build name -> ID map.
     // NOTE: Iterate over spec.dataflow_buffers (not collected.dfb_endpoints) to ensure
@@ -241,22 +245,25 @@ DataflowBufferHandles RegisterDataflowBuffers(
     DFBNameToIdMap dfb_name_to_id;
     DFBNameToSlotMap dfb_name_to_slot;
     std::unordered_map<DFBSpecName, bool> dfb_name_to_is_relay;
+    std::unordered_map<DFBSpecName, uint8_t> dfb_name_to_trisc_roles;
     for (const auto& dfb_spec : spec.dataflow_buffers) {
         const DFBSpecName& dfb_name = dfb_spec.unique_id;
         const auto& dfb_endpoint_info = collected.dfb_endpoints.at(dfb_name);
         const experimental::dfb::DataflowBufferConfig config =
-            MakeDataflowBufferConfig(&dfb_spec, dfb_endpoint_info, kernel_to_risc_mask);
+            MakeDataflowBufferConfig(&dfb_spec, dfb_endpoint_info, kernel_to_risc_mask, arch);
 
         // Add the DFB to the ProgramImpl, and register the name -> handle mapping.
-        // Allocation nodes are derived from binding kernels' WorkUnitSpec membership.
+        // Allocation nodes use the DFB's effective placement.
         // (For externally placed DFB storage, config.borrows_memory was set in MakeDataflowBufferConfig;
         // the device-side runtime uses that to skip regular L1 allocation.)
-        uint32_t dfb_id = program_impl.add_dataflow_buffer(collected.dfb_node_set.at(dfb_name), config);
+        const auto& placement = collected.dfb_placements.at(dfb_name);
+        uint32_t dfb_id = program_impl.add_dataflow_buffer(placement.configuration, config, placement.allocation);
         program_impl.register_dfb_spec_name(dfb_name.get(), dfb_id);
         dfb_name_to_id[dfb_name] = dfb_id;
         const auto& created_config = program_impl.get_dataflow_buffer(dfb_id)->config;
         dfb_name_to_slot[dfb_name] = program_impl.get_dataflow_buffer(dfb_id)->device_slot;
         dfb_name_to_is_relay[dfb_name] = created_config.is_relay;
+        dfb_name_to_trisc_roles[dfb_name] = experimental::dfb::detail::tensix_trisc_mask_for(created_config);
 
         if (const auto& tensor = dfb_spec.borrowed_from) {
             program_impl.register_dfb_storage_binding({.dfb_id = dfb_id, .source = *tensor});
@@ -271,7 +278,8 @@ DataflowBufferHandles RegisterDataflowBuffers(
         .slot = std::move(dfb_name_to_slot),
         .is_relay = std::move(dfb_name_to_is_relay),
         .relay_pipe_id = {},
-        .patterns = MakeDFBNameToPatterns(collected)};
+        .patterns = MakeDFBNameToPatterns(collected),
+        .trisc_roles = std::move(dfb_name_to_trisc_roles)};
 }
 
 void WireDFBAliases(const ProgramSpec& spec, const DFBNameToIdMap& dfb_name_to_id, detail::ProgramImpl& program_impl) {
@@ -303,4 +311,4 @@ void WireDFBAliases(const ProgramSpec& spec, const DFBNameToIdMap& dfb_name_to_i
     }
 }
 
-}  // namespace tt::tt_metal::experimental
+}  // namespace tt::tt_metal

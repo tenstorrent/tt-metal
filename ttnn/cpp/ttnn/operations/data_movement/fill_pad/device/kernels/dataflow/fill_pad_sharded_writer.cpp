@@ -89,7 +89,7 @@ void kernel_main() {
     // ---- Phase 2: write-back loop ----
     // Tiles arrive in the same order as the reader and compute kernels.
     //
-    // Local-L1 self-write via the LocalTensorAccessor endpoint (a loopback to this core) at a
+    // Self-write to this core's SRAM via the LocalTensorAccessor endpoint (a loopback to this core) at a
     // byte offset into the shard. CB wait/pop and the writes-flushed barrier use the Device 2.0 API.
 
     if (has_bottom_pad_core) {

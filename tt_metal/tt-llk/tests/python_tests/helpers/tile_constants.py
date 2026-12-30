@@ -95,10 +95,23 @@ SUPPORTED_TILE_SIZES = [
     (32, 16),
 ]
 
+# One 1x16 face: the single-PACR tile of the Blackhole block-contiguous pack. Kept out of
+# SUPPORTED_TILE_SIZES so the shared op sweeps do not grow; validate_tile_dimensions accepts it.
+SINGLE_FACE_TINY_TILE_SIZES = [(1, 16)]
+
 # Supported tile dimensions for MX format for FPU ops
 MX_SUPPORTED_TILE_SIZES = [
     (16, 16),
     (32, 32),
+]
+
+# One-face Nx16 tiny tiles (Quasar). Each tile takes one 8-row Dest slot, so they are kept out of
+# SUPPORTED_TILE_SIZES and run only in the tests that opt in to them.
+TINY_NX16_TILE_SIZES = [
+    (8, 16),
+    (4, 16),
+    (2, 16),
+    (1, 16),
 ]
 
 
@@ -110,13 +123,17 @@ def validate_tile_dimensions(tile_dimensions):
         tile_dimensions: List or tuple of [rows, cols]
 
     Raises:
-        ValueError: If tile dimensions are not in SUPPORTED_TILE_SIZES
+        ValueError: If tile dimensions are in none of SUPPORTED_TILE_SIZES,
+            SINGLE_FACE_TINY_TILE_SIZES or TINY_NX16_TILE_SIZES
     """
     tile_tuple = tuple(tile_dimensions)
-    if tile_tuple not in SUPPORTED_TILE_SIZES:
+    if (
+        tile_tuple
+        not in SUPPORTED_TILE_SIZES + SINGLE_FACE_TINY_TILE_SIZES + TINY_NX16_TILE_SIZES
+    ):
         raise ValueError(
             f"Unsupported tile dimensions: {tile_dimensions}. "
-            f"Supported sizes are: {SUPPORTED_TILE_SIZES}"
+            f"Supported sizes are: {SUPPORTED_TILE_SIZES + SINGLE_FACE_TINY_TILE_SIZES + TINY_NX16_TILE_SIZES}"
         )
 
 
@@ -126,6 +143,7 @@ def get_tile_params(tile_dimensions):
 
     Supported tile dimensions:
     - [16, 16] -> face_r_dim=16, num_faces=1, num_faces_r_dim=1, num_faces_c_dim=1
+    - [1, 16]  -> face_r_dim=1,  num_faces=1, num_faces_r_dim=1, num_faces_c_dim=1
     - [1, 32]  -> face_r_dim=1,  num_faces=2, num_faces_r_dim=1, num_faces_c_dim=2
     - [2, 32]  -> face_r_dim=2,  num_faces=2, num_faces_r_dim=1, num_faces_c_dim=2
     - [4, 32]  -> face_r_dim=4,  num_faces=2, num_faces_r_dim=1, num_faces_c_dim=2
@@ -133,6 +151,7 @@ def get_tile_params(tile_dimensions):
     - [16, 32] -> face_r_dim=16, num_faces=2, num_faces_r_dim=1, num_faces_c_dim=2
     - [32, 32] -> face_r_dim=16, num_faces=4, num_faces_r_dim=2, num_faces_c_dim=2
     - [32, 16] -> face_r_dim=16, num_faces=2, num_faces_r_dim=2, num_faces_c_dim=1
+    - [N, 16] for N in 1, 2, 4, 8 -> face_r_dim=N, num_faces=1, num_faces_r_dim=1, num_faces_c_dim=1
 
     Args:
         tile_dimensions: List or tuple of [rows, cols]

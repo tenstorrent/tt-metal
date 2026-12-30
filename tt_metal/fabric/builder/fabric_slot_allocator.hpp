@@ -14,14 +14,19 @@
 // The stages:
 //   0. N = buffer bytes / slot size. Every channel gets at least min_slots; minimums that do not fit are an error.
 //   1. Receivers first, at their depth x f, f = min(1, N / every channel's depth), rounded to the nearest power of 2;
-//      on a VC with bubble flow control, at least min_bubble_flow_control_receiver_slots. They go first because the
-//      router derives rules from the receiver count (index wrap, completion groups, transaction IDs, bubble flow
-//      control).
+//      on a VC with bubble flow control, at least a floor. They go first because the router derives rules from the
+//      receiver count (index wrap, completion groups, transaction IDs, bubble flow control).
 //   2. Senders split the B slots left at their depth x f', f' = min(1, B / the senders' depths), by largest remainder.
 //      A VC's forwarding channels are one unit with one count; each worker is a unit of its own.
 //   3. Leftover slots go to the groups of the leftover order in turn, in whole steps: receivers to their next power of
 //      2 (all of a group's or none, up to max_receiver_slots_from_leftovers), senders +1 a unit at a time. A step that
 //      does not fit passes the rest on.
+//
+// Where the buffer is short of the full-rate depths, VC0's bubble-flow-control floor then doubles (stages 1-3 rerun)
+// while that deepens VC0's forwarding path, min(receiver, forwarding channel): a forwarded packet takes a slot in each.
+// Measured on a Blackhole 4x4 torus, ring all-gather (straight-through traffic): with 6,304 B slots 16/10
+// (receiver/forwarding) ran 3.5% faster than 8/12 and 32/6 3% slower; with 12,448 B slots 16/3 ran 15% slower than
+// 8/5.
 //
 // Contract with the router: it keeps one downstream buffer count per VC (router_downstream.hpp,
 // DownstreamTraits::num_slots), so every forwarding channel of a VC has the same count.
@@ -138,7 +143,7 @@ struct Limits {
     // Stage 1 gives a bubble-flow-control receiver no fewer than this (when the senders' minimums leave room): an
     // injection channel sends only with two of its far receiver's slots free, so a small receiver leaves forwarded
     // traffic little room. Measured with large packets (14,400 B) on a Blackhole 2x2 torus: 4-slot receivers ran 45%
-    // slower than 8-slot ones.
+    // slower than 8-slot ones. allocate_slots() may double VC0's (see above).
     std::size_t min_bubble_flow_control_receiver_slots = 8;
 };
 
