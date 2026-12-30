@@ -77,6 +77,7 @@ from helpers.golden_generator.heavyweight.operations import (
     SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
+    SfpuMulBcastScalar,
     SfpuReduce,
     SfpuSpec,
     SnakeBeta,
@@ -4151,3 +4152,32 @@ def test_cumprod_multiplies_down_each_column_of_each_tile(model):
     expected[:3] = 2.0
     assert torch.equal(out[0], expected)
     assert torch.equal(out[1], torch.ones(32, 32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_mul_bcast_scalar_multiplies_the_data_tiles_by_element_0_0(model):
+    """Tiles 1 and 3 take element [0, 0] of tile 0, and tiles 0 and 2 come
+    back as they were."""
+    tiles = _bcast_tiles(4)
+    tiles[0][0, 0] = 1.5
+    op = SfpuMulBcastScalar(scalar_tile=0, data_tiles=(1, 3))
+    out = _bcast(op, tiles, DataFormat.Float32, model)
+    for tile in (1, 3):
+        assert torch.equal(out[tile], (tiles[tile] * 1.5).to(torch.float32).double())
+    for tile in (0, 2):
+        assert torch.equal(out[tile], tiles[tile])
+
+
+def test_mul_bcast_scalar_runs_only_the_named_vectors():
+    """Two vectors of the R faces: face rows 0 to 3 of faces 0 and 1."""
+    tiles = _bcast_tiles(5)[:2]
+    tiles[0][0, 0] = 2.0
+    op = SfpuMulBcastScalar(
+        scalar_tile=0, data_tiles=(1,), iterations=2, vector_mode=VectorMode.R
+    )
+    granular = _bcast(op, tiles, DataFormat.Float32, SfpuModel.Granular)
+    simplified = _bcast(op, tiles, DataFormat.Float32, SfpuModel.Simplified)
+    expected = tiles[1].clone()
+    expected[:4] = expected[:4] * 2.0
+    assert torch.equal(granular[1], expected)
+    assert torch.equal(simplified[1], expected)

@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 """SFPU column broadcast: the entry points of ``ckernel_sfpu_binary_bcast.h``
 on Quasar, a binop against column 0 of a second Dest tile and the fused
-normalisations built on it.
+normalisations built on it, and the parked-scalar multiply of
+``ckernel_sfpu_bcast_scalar.h`` that reuses its broadcast.
 
 Each runs band by band, four tile rows at a time. Column 0 of a statistics
 tile reaches the 8 lanes of each row through a bit mask, rotates and ORs,
@@ -15,14 +16,15 @@ values on whole tiles in torch.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Sequence
+from typing import TYPE_CHECKING, Dict, List, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import BcastKernel, MathOperation
+from helpers.llk_params import BcastKernel, MathOperation, VectorMode
 
 from ...data_transfer_blocks.l1_support import Geometry
 from ...data_transfer_blocks.units.sfpu import (
+    ConfigMod1,
     MadMod1,
     Mod0,
     MovMod1,
@@ -363,4 +365,144 @@ class SfpuBinaryBcast:
         return faces.reshape(-1).to(dtype)
 
 
-__all__ = ["SfpuBinaryBcast"]
+# The parked scalar, programmable constant LReg[14].
+_PARKED = 14
+# Dest address units of one SFPU vector, and the vectors of a face.
+_VECTOR_STRIDE = 2
+_FACE_VECTORS = 8
+# The Dest address offset of each face a vector mode runs, within a tile.
+_SCALAR_FACES: Dict[VectorMode, Tuple[int, ...]] = {
+    VectorMode.RC: (0, _FACE, 2 * _FACE, 3 * _FACE),
+    VectorMode.R: (0, _FACE),
+    VectorMode.C: (0, 2 * _FACE),
+}
+
+
+@dataclass(frozen=True)
+class SfpuMulBcastScalar:
+    """``_sfpu_bcast_scalar_load_`` of Dest tile `scalar_tile`, then
+    ``_calculate_mul_bcast_scalar_<iterations>`` on each of `data_tiles` in
+    place, from ``ckernel_sfpu_bcast_scalar.h``.
+
+    The load parks element [0, 0] in every lane of LReg[14] through the column
+    broadcast, which copies it bit for bit, so -0.0 and a NaN reach the
+    multiply as they are. The multiply is one SFPMUL with a zero addend,
+    rounded once to fp32, so a zero product is +0.0. It runs the faces
+    `vector_mode` names and the first `iterations` vectors of each, where
+    vector k is face rows 4 * (k // 2) to + 3 on the even or odd columns.
+    Every other datum keeps its bits. `apply_block` returns every tile of the
+    run, as Dest holds them after. The kernel is fp32 Dest only.
+    """
+
+    scalar_tile: int
+    data_tiles: Tuple[int, ...]
+    iterations: int = _FACE_VECTORS
+    vector_mode: VectorMode = VectorMode.RC
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.iterations <= _FACE_VECTORS:
+            raise ValueError(
+                f"the scalar multiply runs 1 to {_FACE_VECTORS} vectors per face, "
+                f"got {self.iterations}"
+            )
+        if self.vector_mode not in _SCALAR_FACES:
+            raise ValueError(
+                f"the scalar multiply runs under RC, R or C, got {self.vector_mode.name}"
+            )
+        if not self.data_tiles:
+            raise ValueError("the scalar multiply needs a data tile")
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
+    def block_tiles(self, tiles: int, dest_format: DataFormat) -> int:
+        """Every tile at once, as the scalar outlives each multiply."""
+        needed = max(self.scalar_tile, *self.data_tiles) + 1
+        if tiles < needed:
+            raise ValueError(
+                f"the scalar multiply reads Dest tiles up to {needed - 1}, "
+                f"got {tiles} tiles"
+            )
+        return tiles
+
+    def apply_block(
+        self,
+        blocks: "DataTransferBlocks",
+        tiles: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> List[torch.Tensor]:
+        """The Dest tiles holding `tiles` in `dest_format`, once the kernel
+        has run."""
+        if dest_format != DataFormat.Float32:
+            raise ValueError(
+                f"the scalar multiply is fp32 Dest only, got {dest_format}"
+            )
+        self.block_tiles(len(tiles), dest_format)
+        _check_32x32(geometry, "the SFPU scalar multiply")
+        if model == SfpuModel.Simplified:
+            return self._simplified(tiles)
+        return self._granular(blocks, tiles, dest_format)
+
+    def _granular(
+        self,
+        blocks: "DataTransferBlocks",
+        tiles: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+    ) -> List[torch.Tensor]:
+        dst = blocks.sfpu_dst()
+        vu = blocks.sfpu_vector_unit(dst, 1)
+        harness_boot(vu)
+        _config_reset(vu)
+        for k, tile in enumerate(tiles):
+            dst.write_values(tile, dest_format, row=k * _DEST_TILE_ROWS)
+        # Row 0 of LReg[0] is element [0, 0] in every column once broadcast,
+        # and SFPCONFIG takes row 0 into every lane of LReg[14].
+        vu.sfpload(0, Mod0.SRCB, SfpuBinaryBcast._address(self.scalar_tile, 0))
+        SfpuBinaryBcast._fold(vu, 0)
+        vu.sfpconfig(0, _PARKED, ConfigMod1(0))
+        for tile in self.data_tiles:
+            for face in _SCALAR_FACES[self.vector_mode]:
+                for group in range(0, self.iterations, _BAND):
+                    vectors = range(group, min(group + _BAND, self.iterations))
+                    addresses = [
+                        SfpuBinaryBcast._address(tile, face + k * _VECTOR_STRIDE)
+                        for k in vectors
+                    ]
+                    for lreg, address in enumerate(addresses):
+                        vu.sfpload(lreg, Mod0.SRCB, address)
+                    for lreg in range(len(addresses)):
+                        vu.sfpmad(lreg, _PARKED, _ZERO, lreg, MadMod1(0))
+                    for lreg, address in enumerate(addresses):
+                        vu.sfpstore(lreg, Mod0.SRCB, address)
+        return [_read_dest_tile(dst, dest_format, k) for k in range(len(tiles))]
+
+    def _touched(self) -> torch.Tensor:
+        """The datums the multiply writes, as [row, column] of a tile."""
+        face = torch.zeros(_FACE, _FACE, dtype=torch.bool)
+        for k in range(self.iterations):
+            face[_BAND * (k // 2) : _BAND * (k // 2) + _BAND, k % 2 :: 2] = True
+        touched = torch.zeros(_TILE_ROWS, _TILE_ROWS, dtype=torch.bool)
+        for offset in _SCALAR_FACES[self.vector_mode]:
+            index = offset // _FACE
+            row, column = _FACE * (index // 2), _FACE * (index % 2)
+            touched[row : row + _FACE, column : column + _FACE] = face
+        return touched
+
+    def _simplified(self, tiles: Sequence[torch.Tensor]) -> List[torch.Tensor]:
+        scalar = SfpuBinaryBcast._tile_rows(tiles[self.scalar_tile])[0, 0]
+        touched = self._touched()
+        out = list(tiles)
+        for k in self.data_tiles:
+            rows = SfpuBinaryBcast._tile_rows(tiles[k])
+            product = _mad(rows, scalar.expand_as(rows), torch.zeros_like(rows))
+            stored = torch.where(
+                touched, _store_rule(product, DataFormat.Float32), rows
+            )
+            out[k] = SfpuBinaryBcast._from_rows(stored, tiles[k].dtype)
+        return out
+
+
+__all__ = ["SfpuBinaryBcast", "SfpuMulBcastScalar"]

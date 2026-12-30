@@ -43,7 +43,7 @@ that runs them.
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
-| `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h` |
+| `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h`, and `SfpuMulBcastScalar`, the scalar multiply of `ckernel_sfpu_bcast_scalar.h` |
 | `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
 | `pipelines/sfpu_cumsum.py` | `Cumsum`, the column-wise cumulative sum of `ckernel_sfpu_cumsum.h` in one Dest tile, or with `Scan.PRODUCT` the cumulative product |
 | `pipelines/sfpu_reshuffle_rows.py` | `ReshuffleRows`, `ckernel_sfpu_reshuffle_rows.h`: each row of an input Dest tile added into the accumulator-tile row a mask names |
