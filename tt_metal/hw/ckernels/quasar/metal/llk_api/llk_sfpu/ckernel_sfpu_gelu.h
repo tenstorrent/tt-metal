@@ -5,11 +5,14 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"  // _float_to_int32_for_exp_21f_ (BF16 CDF path)
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_tanh.h"  // _sfpu_tanh_fp32_accurate_ for gelu_tanh
@@ -32,6 +35,35 @@ namespace ckernel::sfpu {
 // Values carried between passes are pinned through l_reg[] so the recorded body ends in the state it
 // starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
 // =============================================================================
+
+// Approximate GELU math: 0.5 * x + f(|x|), f from the SFPU LUT. init_op() overwrites the SFPU constants in LReg9-14
+// with the table: no sfpi code that needs them may run between it and the rows.
+struct GeluAppxMath {
+    using value_type = sfpi::vFloat;
+
+    // 0.5, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat half;
+    };
+
+    static void init_op() {
+        // Segment slopes/intercepts, packed hi/lo the way SFPLUTFP32's FP16 6-entry mode 1 reads
+        // them. Same values as the Blackhole table (l_reg0 = 0x37E7322B, l_reg4 = 0xB12286D8, ...).
+        sfpi::lut_init(
+            sfpi::sLut16si(0.1928f, -0.00010443f),
+            sfpi::sLut16si(0.4939f, -0.1604f),
+            sfpi::sLut16si(0.6188f, -0.2795f),
+            sfpi::sLut16si(0.6099f, -0.2635f),
+            sfpi::sLut16si(0.5402f, -0.1194f),
+            sfpi::sLut16si(0.5000f, 0.0f));
+    }
+
+    sfpi_inline static Setup setup() { return {0.5f}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        return in * setup.half + sfpi::lut<sfpi::LutMode::Fp16x6_HWM3>(in, sfpi::LutSign::Update);
+    }
+};
 
 inline constexpr sfpi::LRegs GELU_APPX_HALF_LREG = sfpi::LRegs::LReg0;
 inline constexpr sfpi::LRegs GELU_APPX_RESULT_LREG = sfpi::LRegs::LReg1;
@@ -170,7 +202,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
         v_and(x > 2.78125f);
         result = x;
     }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -232,6 +264,9 @@ struct GeluFp32LRegs {
     sfpi::vFloat h0, h1, h2, h3;
 };
 
+// No coefficient kept in an LReg: slots 3..6 are loaded on each pass. For rows that hold x in an LReg (SrcS).
+struct GeluFp32NoLRegs {};
+
 template <int SLOT>
 sfpi_inline sfpi::vFloat gelu_fp32_coeff(const GeluFp32LRegs& r) {
     if constexpr (SLOT == 0) {
@@ -253,6 +288,19 @@ sfpi_inline sfpi::vFloat gelu_fp32_coeff(const GeluFp32LRegs& r) {
     }
 }
 
+template <int SLOT>
+sfpi_inline sfpi::vFloat gelu_fp32_coeff(const GeluFp32NoLRegs&) {
+    if constexpr (SLOT == 0) {
+        return sfpi::vConstFloatPrgm1;
+    } else if constexpr (SLOT == 1) {
+        return sfpi::vConstFloatPrgm2;
+    } else if constexpr (SLOT == 2) {
+        return sfpi::vConstFloatPrgm3;
+    } else {
+        return gelu_fp32_slot_v<SLOT>;
+    }
+}
+
 // Horner step I adds the next coefficient to both chains; Q has one more step, its constant 1. The two chains
 // alternate so no SFPMAD waits on the one right before it.
 template <int I>
@@ -269,6 +317,107 @@ sfpi_inline void gelu_fp32_horner(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi
         gelu_fp32_horner<I + 1>(numer, denom, t, r);
     }
 }
+
+// Horner step I of gelu_fp32_rational and the steps after it, for the coefficients of REGS (GeluFp32LRegs or
+// GeluFp32NoLRegs). A step adds the next coefficient to both chains; Q has one more step, its constant 1. The two
+// chains alternate so no SFPMAD waits on the one right before it.
+template <int I, typename REGS>
+sfpi_inline void gelu_fp32_rational_step(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi::vFloat t, const REGS& r) {
+    if constexpr (I < GELU_FP32_DEN_TERMS) {
+        denom = denom * t + gelu_fp32_coeff<2 * I + 1>(r);
+    } else if constexpr (I == GELU_FP32_DEN_TERMS) {
+        denom = denom * t + 1.0f;  // 1.0 is a constant register, no load
+    }
+    if constexpr (I < GELU_FP32_NUM_TERMS) {
+        numer = numer * t + gelu_fp32_coeff<2 * I>(r);
+    }
+    if constexpr (I < GELU_FP32_DEN_TERMS || I + 1 < GELU_FP32_NUM_TERMS) {
+        gelu_fp32_rational_step<I + 1, REGS>(numer, denom, t, r);
+    }
+}
+
+// First float above -5.54259443 (0xc0b15cef), the first x where libm erff=-1.0; x below it gives 0.
+constexpr float GELU_FP32_SAT_NEXT = -5.54259396f;  // 0xc0b15cee
+
+// The P and Q chains at t = min(x^2, 200). Clamping x^2 at 200 clamps |x/√2| at 10, where erf is already +-1, and
+// keeps the chains finite for inf.
+template <typename REGS>
+sfpi_inline void gelu_fp32_rational(sfpi::vFloat t, const REGS& r, sfpi::vFloat& numer, sfpi::vFloat& denom) {
+    denom = gelu_fp32_coeff<1>(r) * t + gelu_fp32_coeff<3>(r);
+    numer = gelu_fp32_coeff<0>(r) * t + gelu_fp32_coeff<2>(r);
+    gelu_fp32_rational_step<2, REGS>(numer, denom, t, r);
+}
+
+// The CDF phi from numer = x * P(t) and denom = Q(t).
+sfpi_inline sfpi::vFloat gelu_fp32_cdf(sfpi::vFloat numer, sfpi::vFloat denom) {
+    // Q >= 1, so 1/Q needs no 0 / inf / NaN guard. Two Newton steps on the LUT seed.
+    sfpi::vFloat y = sfpi::approx_recip(denom);
+    y = y * (sfpi::vConstFloatPrgm0 - denom * y);
+    y = y * (sfpi::vConstFloatPrgm0 - denom * y);
+
+    // numer * y = 0.5 * erf(x/√2), so phi = 0.5 + numer * y is the CDF, from one SFPMAD. Blackhole
+    // rounds erf_val to fp32 first, which puts phi on a 2^-25 grid, and guards the level where it
+    // rounds erf to -1.0 with
+    //   v_if (erf_val == -1.0f) { result = x * 2^-25; }
+    // Without the rounded erf_val, the negative tail here is not bit-identical to Blackhole or
+    // torch fp32. The 2^-25 floor still gives Blackhole's x * 2^-25 where phi falls below it, and
+    // min(phi, 1) stands in for Blackhole's clamp of erf_val at 1.
+    constexpr float HALF_ULP_AT_1 = 2.9802322387695313e-08f;  // 2^-25
+    sfpi::vFloat phi = numer * y + 0.5f;
+    phi = sfpi::max(phi, HALF_ULP_AT_1);  // phi < 2^-25: Blackhole's erf_val == -1 level
+    phi = sfpi::min(phi, 1.0f);           // erf_val >= 1, and x > 10*sqrt(2), where t is clamped but x is not
+    return phi;
+}
+
+// Accurate GELU math. IS_FP32: the fp32 rational-erf path; false takes the piecewise CDF and rounds to bf16.
+template <bool IS_FP32>
+struct GeluMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // FP32 accurate mode: Newton's 2.0 in Prgm0, and the first three erf coefficients in Prgm1..3.
+            _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
+            sfpi::vConstFloatPrgm1 = gelu_fp32_slot_v<0>;
+            sfpi::vConstFloatPrgm2 = gelu_fp32_slot_v<1>;
+            sfpi::vConstFloatPrgm3 = gelu_fp32_slot_v<2>;
+        } else {
+            // BF16 accurate mode: the full-fp32 coefficients of calculate_gelu_piecewise.
+            sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;
+            sfpi::vConstFloatPrgm1 = GELU_CDF_CORE_C3;
+            sfpi::vConstFloatPrgm2 = GELU_CDF_CORE_C5;
+            sfpi::vConstFloatPrgm3 = GELU_EXP_Q0;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        if constexpr (IS_FP32) {
+            // FP32 accurate mode: GELU(x) = x * (0.5 + 0.5 * erf(x/√2)) with an 8/8 rational in t = x^2 from
+            // Blackhole's ERF_LUT (see above); test_gelu_accurate_fp32_bounds holds it to FP64.
+            // x stays in an LReg here, so no coefficient does: see SfpuDestOp<GeluMath<true>> for the Dest loop that
+            // keeps four.
+            sfpi::vFloat t = sfpi::min(x * x, 200.0f);
+            sfpi::vFloat numer, denom;
+            gelu_fp32_rational(t, GeluFp32NoLRegs{}, numer, denom);
+            sfpi::vFloat phi = gelu_fp32_cdf(numer * x, denom);
+            sfpi::vFloat result = x * phi;
+            v_if(x < GELU_FP32_SAT_NEXT) { result = 0.0f; }  // x <= -5.54259443: torch saturation
+            v_endif;
+            return result;
+        } else {
+            // BF16 accurate mode: piecewise CDF with Max ULP=1 vs true GELU.
+            sfpi::vFloat result = calculate_gelu_piecewise(x);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            return result;
+        }
+    }
+};
+
+/** @brief Math of op::Gelu<APPROXIMATION_MODE> on Dest and SrcS: the LUT math, or the accurate one of the layout. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Gelu<APPROXIMATION_MODE>, LAYOUT> {
+    using type = std::conditional_t<APPROXIMATION_MODE, GeluAppxMath, GeluMath<LAYOUT == sfpi::DataLayout::F32>>;
+};
 
 /**
  * @brief Program the constants the selected GELU implementation reads.
@@ -328,8 +477,7 @@ inline void calculate_gelu() {
         // Blackhole's ERF_LUT (see above gelu_init); test_gelu_accurate_fp32_bounds holds it to FP64.
         // First float above -5.54259443 (0xc0b15cef), the first x where libm erff=-1.0; x below it gives 0.
         constexpr float GELU_SAT_NEXT = -5.54259396f;  // 0xc0b15cee
-        const GeluFp32LRegs r = {
-            gelu_fp32_slot_v<3>, gelu_fp32_slot_v<4>, gelu_fp32_slot_v<5>, gelu_fp32_slot_v<6>};
+        const GeluFp32LRegs r = {gelu_fp32_slot_v<3>, gelu_fp32_slot_v<4>, gelu_fp32_slot_v<5>, gelu_fp32_slot_v<6>};
         // Unrolled so the coefficients above stay in LRegs; the compiler replays one pass.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
@@ -364,7 +512,7 @@ inline void calculate_gelu() {
             sfpi::vFloat xr = sfpi::dst_reg[0];
             sfpi::vFloat result = xr * phi;
             v_if(xr < GELU_SAT_NEXT) { result = 0.0f; }  // x <= -5.54259443: torch saturation
-            v_endif;
+            v_endif
             sfpi::dst_reg[0] = result;
             sfpi::dst_reg++;
         }
@@ -381,6 +529,86 @@ inline void calculate_gelu() {
         }
     }
 }
+
+/** @brief Dest approximate GELU op type: its own pipelined ADDR_MOD_6 loop. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<GeluAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<GeluAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() {
+        // row_loop() stores through ADDR_MOD_6: Dest += SFP_ROWS per pass.
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
+
+        GeluAppxMath::init_op();
+    }
+
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. Passes are pipelined (4 slots each) and the store advances Dest through ADDR_MOD_6.
+    // calculate() only calls it: run() takes the address of calculate(), and a calculate() that holds the loop is also
+    // emitted out of line.
+    static void row_loop() {
+        static_assert(ITERATIONS >= 1, "approximate GELU needs at least one pass");
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+
+        const auto setup = math_setup<GeluAppxMath>();
+        sfpi::vFloat result = GeluAppxMath::apply(setup, Input{}.load(0));
+        // Pass r: load pass r+1, store pass r (Dest += SFP_ROWS), lut pass r+1, mad pass r+1.
+#pragma GCC unroll 8
+        for (int d = 1; d < ITERATIONS; d++) {
+            sfpi::vFloat in = Input{}.load(1);
+            Output{}.store(0, result);
+            result = GeluAppxMath::apply(setup, in);
+        }
+        Output{}.store(0, result);
+    }
+};
+
+/** @brief Dest accurate fp32 GELU op type: its own row loop, which keeps coefficients in LRegs. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<GeluMath<true /*IS_FP32*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<GeluMath<true /*IS_FP32*/>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { GeluMath<true /*IS_FP32*/>::init_op(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        // The math of GeluMath<true>::apply with four more coefficients in LRegs across the rows.
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const Operand io{};
+        const GeluFp32LRegs r = {gelu_fp32_slot_v<3>, gelu_fp32_slot_v<4>, gelu_fp32_slot_v<5>, gelu_fp32_slot_v<6>};
+        // Unrolled so the coefficients above stay in LRegs; the compiler replays one pass.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = io.load(0);
+            sfpi::vFloat t = sfpi::min(x * x, 200.0f);
+            sfpi::vFloat numer, denom;
+            gelu_fp32_rational(t, r, numer, denom);
+
+            // x is read again from Dest instead of kept in an LReg, which frees one for a coefficient.
+            numer = numer * io.load(0);
+            sfpi::vFloat phi = gelu_fp32_cdf(numer, denom);
+
+            sfpi::vFloat xr = io.load(0);
+            sfpi::vFloat result = xr * phi;
+            v_if(xr < GELU_FP32_SAT_NEXT) { result = 0.0f; }  // x <= -5.54259443: torch saturation
+            v_endif;
+            io.store_noinc(0, result);
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 // x * exp(t), t = -x^2 / 2, for the GELU derivative's tail x in (-13.375, -3). x is multiplied in before
 // the 2^k scaling, so the product stays normal where exp(t) alone would underflow.
@@ -415,7 +643,7 @@ sfpi_inline sfpi::vFloat x_times_exp_negative_tail(sfpi::vFloat x, sfpi::vFloat 
     // Flush to zero when the scaled product underflows
     sfpi::vFloat result = 0.0f;
     v_if(new_exp > 0) { result = sfpi::setexp(x_poly, new_exp); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -459,14 +687,23 @@ inline void calculate_gelu_tanh() {
     }
 }
 
-// The BF16 DEST kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads none of the state _init_tanh_fp32_accurate_ writes.
-template <bool is_fp32_dest_acc_en = true>
+// The two arms share the constant registers and fill them with different values: _init_tanh_fp32_accurate_
+// writes Prgm0-2 with tanh coefficients, and the BF16 kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads Prgm0-3
+// as its own. So calculate_gelu_tanh<D> is correct only after gelu_tanh_init<D>. The parameter has no default
+// for that reason: a mismatched pair must fail to compile rather than quietly read the wrong coefficients.
+template <bool is_fp32_dest_acc_en>
 inline void gelu_tanh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     if constexpr (is_fp32_dest_acc_en) {
         // initialise constants for _sfpu_tanh_fp32_accurate_ (Quasar's tanh_init loads the polynomial
         // coefficients instead)
         _init_tanh_fp32_accurate_();
+    } else {
+        // Four of the BF16 kernel's 32-bit coefficients, each two SFPLOADIs per row as a literal.
+        sfpi::vConstFloatPrgm0 = GELU_TANH_BF16_G1;
+        sfpi::vConstFloatPrgm1 = GELU_TANH_BF16_G0;
+        sfpi::vConstFloatPrgm2 = GELU_TANH_BF16_W3;
+        sfpi::vConstFloatPrgm3 = GELU_TANH_BF16_W2;
     }
 }
 
@@ -601,12 +838,15 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // is odd and can be written as x * h(x²). Degree-8 in u=x² (~12 ops vs ~32).
     v_elseif(x >= -3.0f) {
         sfpi::vFloat u = is_fp32_dest_acc_en ? x2 : x * x;
+        // The lowest coefficients come from the constant registers gelu_derivative_polynomial_init
+        // programs; the rest are literals, as there is no register left to hold them. The exact path
+        // spends Prgm0 on the reciprocal's Newton constant, so only the approximation gets a fourth.
         sfpi::vFloat h = PolynomialEvaluator::eval(
             u,
-            GELU_DERIV_H0,
-            GELU_DERIV_H1,
-            GELU_DERIV_H2,
-            GELU_DERIV_H3,
+            sfpi::vConstFloatPrgm1,
+            sfpi::vConstFloatPrgm2,
+            sfpi::vConstFloatPrgm3,
+            APPROXIMATION_MODE ? sfpi::vFloat(sfpi::vConstFloatPrgm0) : sfpi::vFloat(GELU_DERIV_H3),
             GELU_DERIV_H4,
             GELU_DERIV_H5,
             GELU_DERIV_H6,
@@ -644,7 +884,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
         }
     }
     // For x <= -13.375, saturate to 0
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -671,7 +911,16 @@ inline void gelu_derivative_polynomial_init() {
         // _sfpu_reciprocal_<N> reads. Not keyed on is_fp32_dest_acc_en: N only selects the
         // Newton step count (2 for FP32, 1 for BF16).
         _init_reciprocal_<false>();
+    } else {
+        // The approximation never reaches _sfpu_reciprocal_, so Prgm0 is free on this path and
+        // takes the fourth coefficient the exact path has to leave as a literal.
+        sfpi::vConstFloatPrgm0 = GELU_DERIV_H3;
     }
+    // The lowest h coefficients, which the core region reads on every row. Each costs two SFPLOADIs
+    // as a literal, where a constant register costs nothing.
+    sfpi::vConstFloatPrgm1 = GELU_DERIV_H0;
+    sfpi::vConstFloatPrgm2 = GELU_DERIV_H1;
+    sfpi::vConstFloatPrgm3 = GELU_DERIV_H2;
 }
 
 }  // namespace ckernel::sfpu

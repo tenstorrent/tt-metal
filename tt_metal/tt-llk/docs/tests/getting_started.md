@@ -456,9 +456,10 @@ SFPI is the compiler and the SFPU headers every test variant is built with. It i
 
 - `tests/install_sfpi.sh [--dest DIR]` installs the release this tree pins (`tests/sfpi-version`, which is tt-metal's `sfpi-version`). `setup_testing_env.sh` sets up pre-commit and then runs it. The default destination is `tests/sfpi`.
 - The harness takes the toolchain from `$LLK_SFPI_ROOT` when that is set, and from nowhere else then. Otherwise it looks in `$LLK_HOME/tests/sfpi` and then in `/opt/tenstorrent/sfpi`, where the SFPI deb and rpm packages install. The root is the directory that holds `compiler/` and `include/`.
-- It reads the release from the compiler (`riscv-tt-elf-g++ --version`), logs it when a session starts, and refuses one older than `MIN_SFPI_VERSION` in `helpers/toolchain.py`: a `--compile-producer` run before it starts, any other session where it first compiles, with a warning at the start (a consumer and host-only tests never compile). There is no upper limit.
-- A release other than the one `$LLK_HOME/tests/sfpi-version` pins is a warning, and an error with `LLK_SFPI_STRICT=1`. A `--compile-consumer` run reports the same way when the ELFs it is about to run were built with another release.
-- `LLK_SFPI_STRICT=1` passes only a toolchain that is shown to be the pinned release. A build without a release number (`7.96.0-rc1`), which is otherwise a warning, is an error under it, and so is an `LLK_HOME` whose `tests/sfpi-version` is missing or names no `MAJOR.MINOR.MICRO` release.
+- It reads the build from the compiler (`riscv-tt-elf-g++ --version`), logs it when a session starts, and refuses one older than `MIN_SFPI_VERSION` in `helpers/toolchain.py`: a `--compile-producer` run before it starts, any other session where it first compiles, with a warning at the start (a consumer and host-only tests never compile). There is no upper limit.
+- Releases are not the only builds SFPI ships. A trial toolchain is named for the release it was built from (`8.7.0-commute`), or for no release at all (`replay-69849`). That name is what `sfpi-version` pins and what the compiler reports, so builds are told apart by name; the release that orders one against the minimum is read out of the name, and for the pin out of `sfpi_base` when the name holds none. A build that names no release is ordered by nothing, and so is never refused as too old.
+- A build other than the one `$LLK_HOME/tests/sfpi-version` pins is a warning, and an error with `LLK_SFPI_STRICT=1`. A `--compile-consumer` run reports the same way when the ELFs it is about to run were built with another one.
+- `LLK_SFPI_STRICT=1` passes only the pinned build, and an `LLK_HOME` whose `tests/sfpi-version` is missing or names no `sfpi_version` is an error under it as well.
 - SFPI is built for Linux only: x86_64 (Debian and Fedora families) and aarch64 (Debian family).
 
 ## Invoking pytest
@@ -478,7 +479,7 @@ There are few custom `pytest` command line arguments exposed that enable alterin
 |:----|:----|
 | `--coverage` | Instructs compiler to: add coverage counters to kernel binary, generate `.gcno` counter tables for every `elf` file and link every `elf` with [debug L1 layout](infra_architecture.md#debug). Furthermore, instructs test infrastrucre runtime to pull coverage data from device at the end of the kernel and store it to variant's folder for later processing |
 | `--compile-producer` | Only compile enumerated test variants |
-| `--compile-consumer` | Only execute already compiled enumerated test variants. If `--coverage` is passed, generated coverage information is processed and merged into  `/tmp/tt-llk-build/merged_coverage.info` file |
+| `--compile-consumer` | Only execute already compiled enumerated test variants. If `--coverage` is passed, generated coverage information is processed and merged into  `/tmp/tt-llk-build-<uid>/merged_coverage.info` file |
 | `--speed-of-light` | All parameters passed to `TestConfig` or `ProfilerConfig` objects are treated as compile time arguments |
 | `--record-test-order[=./path/to/dest/file.json]` | Tracks which test variants executed on what core alongside dumping `Tensix` state after each variant finished. Default path is `./tt-llk/../run_order_[month]_[day]_[hour]_[minute]_[second].json` |
 | `--test-order-file=./path/to/order/file.json` | Tests names present in the file are executed in the exact order in which they are written. [Read this](debugging_guide.md#test-flakyness) for more details. This feature is still work in progress |
@@ -543,8 +544,8 @@ For collecting code coverage data, you just pass `--coverage` flag to both `pyte
 
 # Where do my compilation artifacts end up?
 
-Default build directory is at `/tmp/tt-llk-build/`. Your test's artifacts will be at the same path as the one provided in the `test_name` argument in the `TestConfig`/`ProfilerConfig` object. All variants will be placed in folders corresponding to the hash of their compile time arguments. Header file `build.h` generated using passed configuration parameters is placed in its variant's folder.
-If coverage is enabled, all coverage data is merged at the end of execution of tests and placed in the `/tmp/tt-llk-build/merged_coverage.info` file. For more details consult [this section](infra_architecture.md#file-and-artefact-paths)
+Default build directory is `/tmp/tt-llk-build-<uid>/` (your user id, mode 0700), or `$RUNNER_TEMP/tt-llk-build/` when `RUNNER_TEMP` is set. Your test's artifacts will be at the same path as the one provided in the `test_name` argument in the `TestConfig`/`ProfilerConfig` object. All variants will be placed in folders corresponding to the hash of their compile time arguments. Header file `build.h` generated using passed configuration parameters is placed in its variant's folder.
+If coverage is enabled, all coverage data is merged at the end of execution of tests and placed in the `/tmp/tt-llk-build-<uid>/merged_coverage.info` file. For more details consult [this section](infra_architecture.md#file-and-artefact-paths)
 
 # How do I see what code did my tests cover?
 
@@ -595,7 +596,7 @@ An external pytest suite should:
    `add_include_dirs` is header `-I`. `add_src_include_dirs` is the `tests/helpers/src` role (`#include <trisc.cpp>`), not the test driver path. Extra src-include dirs are prepended ahead of in-tree `helpers/src`.
    `-I` is not recursive: `llk_tree_include_roots` expands one `tt_llk_<arch>` tree into `llk_lib`, `common/inc`, and `common/inc/sfpu` (Quasar has no `common/inc/sfpu`). Extra dirs are prepended so they win over in-tree `experimental/` copies. Eltwise SFPU kernels (`ckernel_sfpu_<op>.h`) belong in `tt_metal/hw/ckernels/<arch>/metal/llk_api/llk_sfpu/`, which the harness puts on every test's include path, not in `common/inc/sfpu`, which is for shared SFPU helpers and `experimental/`.
 
-3. Point `TestConfig` at an out-of-tree C++ driver with an **absolute** `test_name`. Relative names still mean `tests/<name>` inside tt-llk. Absolute paths are quote-included; artefacts are stored under `/tmp/tt-llk-build/sources/<basename>/` so the harness never `mkdir`s through the `.cpp` file.
+3. Point `TestConfig` at an out-of-tree C++ driver with an **absolute** `test_name`. Relative names still mean `tests/<name>` inside tt-llk. Absolute paths are quote-included; artefacts are stored under `/tmp/tt-llk-build-<uid>/sources/<basename>/` so the harness never `mkdir`s through the `.cpp` file.
 
 The C++ driver must follow the usual `LLK_TRISC_UNPACK` / `MATH` / `PACK` + `run_kernel()` contract and call the underscored LLK APIs. Reuse the existing venv (`tests/.venv`) and build with the SFPI release the LLK tree pins (see [The SFPI toolchain](#the-sfpi-toolchain)); do not introduce a second compiler.
 

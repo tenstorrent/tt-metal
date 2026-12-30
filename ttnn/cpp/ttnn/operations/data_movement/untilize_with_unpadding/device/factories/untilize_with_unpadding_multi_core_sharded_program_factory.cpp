@@ -275,6 +275,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
                 "num_rows",
                 "matrix_h_padded",
                 "matrix_h_logical",
+                "num_matrices",
                 "block_row_size",
                 "row_size_unpadded",
                 "ntiles_per_row"}};
@@ -416,6 +417,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         // boundaries, so there is no unbatched restriction.
         const uint32_t matrix_h_padded = a.padded_shape()[-2];
         const uint32_t matrix_h_logical = output.logical_shape()[-2];
+        const uint32_t num_matrices = a.physical_volume() / (uint64_t{matrix_h_padded} * a.padded_shape()[-1]);
         const uint32_t shard_height = shard_spec.shape[0];
         const uint32_t buffer_row_size = shard_spec.shape[1] * output.element_size();  // row stride (padded width)
         const uint32_t row_size_unpadded =
@@ -431,6 +433,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
                  {"num_rows", shard_height},
                  {"matrix_h_padded", matrix_h_padded},
                  {"matrix_h_logical", matrix_h_logical},
+                 {"num_matrices", num_matrices},
                  {"block_row_size", buffer_row_size},
                  {"row_size_unpadded", row_size_unpadded},
                  {"ntiles_per_row", ntiles_per_block}});

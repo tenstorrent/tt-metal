@@ -529,7 +529,7 @@ top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 // laziness (x_rings are only derived for express meshes) rather than a property of the derivation --
 // X closes on this fixture, so the ordinary derivation would answer here. The non-express X
 // flow-control answer comes from the topology token (see
-// FabricContext::need_deadlock_avoidance_support's fallthrough), not from these predicates.
+// FabricContext::axis_has_protected_ring's fallthrough), not from these predicates.
 TEST(AxisRouteTopologyTest, NoExpressTopologyYieldsNoRingState) {
     MeshGraph mesh_graph(
         tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,

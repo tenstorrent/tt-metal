@@ -107,6 +107,7 @@ void two_pass_fuse_pre_add(
             constexpr uint32_t pre_add_second_residual_dst = 3;
             dfb_in_fp32_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
             dfb_inb_fp32_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
+            reconfig_data_format_srca(dfb_in_fp32);
             copy_init(dfb_in_fp32);
             for (uint32_t i = 0; i < block.local().size(); i += 2) {
                 const bool has_second_tile = i + 1 < block.local().size();
@@ -896,6 +897,7 @@ void kernel_main() {
                 constexpr uint32_t mean_col_dst = 2;
                 constexpr uint32_t inv_std_col_dst = 3;
                 constexpr auto first_input_dfb = fused_pre_add_replay ? dfb_x_replay : dfb_in_fp32;
+                reconfig_data_format_srca(first_input_dfb);
                 copy_init(first_input_dfb);
                 // Reuse each mean/inverse-standard-deviation load for two tiles
                 // whenever the data is already materialised as a single stream.

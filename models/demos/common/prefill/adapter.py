@@ -98,6 +98,8 @@ class PrefillRunParams:
     loop_passes: Optional[tuple] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
+    # The chunk record carries the engine's M-RoPE offset: media on a supports_rope_offset model.
+    rope_offset: bool = False
     # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
     indexer_cache_dtype: Optional[ttnn.DataType] = None
 
@@ -162,6 +164,9 @@ class PrefillModelAdapter(ABC):
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
+    # Positions media by M-RoPE: with media, prefill_chunk takes the chunk's rope_offset and, on a later rank, the first
+    # rank's media_grids, which a first rank exposes as runtime.media_grids.
+    supports_rope_offset: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
     builds_missing_weight_cache: bool = False
@@ -181,6 +186,8 @@ class PrefillModelAdapter(ABC):
     # Whether prefill_forward runs MTP over a packed forward (one lookahead block and one provided-levels count per
     # chunk). Otherwise the runner refuses PREFILL_MTP_LEVELS > 0 at F > 1.
     supports_packed_forward_mtp: bool = False
+    # A traced packed forward carries the DFlash FC partial as a separate segment and writes each chunk by slot.
+    supports_packed_forward_dflash: bool = False
     # Whether a pipeline split can hand indexer indices from one rank to the next (cross-layer indexer reuse).
     passes_indexer_indices: bool = False
     # Fail PCC verification unless the producer drained exactly one completion per layer per chunk.
@@ -190,7 +197,7 @@ class PrefillModelAdapter(ABC):
     d2d_relay_default: bool = False
     # The MoE the model's prefill blocks build (deepseek_v3_d_p/tt/moe_impl.py): "ttmoe" (TtMoe) or "block" (the MoE
     # block, ttnn.experimental.moe_block: its dims from model_config's fields, its weights from the two methods below).
-    # $MOE_IMPL and a caller's moe_impl override it.
+    # Only explicit moe_impl arguments can select TtMoe for a block adapter.
     moe_impl: str = "ttmoe"
     # The MoE block's persistent words' slab a core (bytes, in L1_SMALL: the model's L1_SMALL_SIZE holds it); None:
     # MoEBlockConfig.words_slab_bytes.
@@ -332,10 +339,6 @@ class PrefillModelAdapter(ABC):
     mla_ref_cache_env: Optional[str] = None
     moe_pcc_threshold: float = 0.999
     mla_pcc_threshold: float = 0.999
-    # Gate hidden-state PCCs on the per-token RMS-normalised score instead of the raw one. Set True
-    # for a model with massive activation channels, where a raw whole-tensor PCC measures a few
-    # hundred outliers rather than the layer (Mistral Small 4: absmax/rms ~150 by layer 30).
-    gate_hidden_states_on_npcc: bool = False
     supports_pretrained: bool = True
     # Model layer whose ``self_attn.*`` holds the MLA weights; None if no checkpoint is reachable.
     pretrained_mla_layer: Optional[int] = 0
@@ -410,7 +413,8 @@ class PrefillModelAdapter(ABC):
 ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
-    # GLM-5.4: GLM-5.3 with L27-54 looped twice (damp gates, two-bank pass 2); reads GLM-5.3's weights and cache.
+    # GLM-5.4 runs layers 27-54 twice (damp gates, two-bank attention on pass 2).
+    # It defaults to GLM-5.4 BF16. An explicit GLM-5.3 checkpoint selects the legacy benchmark.
     "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
@@ -420,8 +424,6 @@ ADAPTER_PATHS = {
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
-    # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
-    "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}

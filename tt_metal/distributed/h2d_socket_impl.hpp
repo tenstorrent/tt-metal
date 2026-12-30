@@ -101,6 +101,8 @@ public:
     MeshDevice* get_mesh_device() const { return mesh_device_; }
     H2DMode get_h2d_mode() const { return h2d_mode_; }
     const MeshCoreCoord& get_recv_core() const { return recv_core_; }
+    // Whether the receiver core is a Tensix core, and not a DRAM core or an L2CPU tile.
+    bool recv_core_is_tensix() const { return recv_core_type_ == RecvCoreType::Tensix && !is_l2cpu_; }
 
     bool has_space(std::optional<uint32_t> num_bytes_to_check);
     bool acked_past(uint32_t watermark);

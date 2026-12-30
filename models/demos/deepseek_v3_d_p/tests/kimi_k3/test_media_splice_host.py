@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import struct
 from collections import Counter
 from pathlib import Path
@@ -100,7 +101,7 @@ def test_media_manifest_serves_the_longest_video_of_the_smallest_served_segments
     minimum is smaller: one chunk of those segments (57 refs) fits, and four do not, so the engine holds chunks back
     from such a forward."""
     from models.demos.common.prefill.prefill_chunk import decode_media_refs, pack_forward_metadata, validate_media_refs
-    from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
+    from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
 
     env = _manifest_env("kimi_k3_1_media")
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
@@ -440,7 +441,6 @@ def test_kimi_adapters_take_media():
 
     assert get_adapter("kimi_k3").supports_media
     assert get_adapter("kimi_k3_1").supports_media
-    assert not get_adapter("mistral_small_4").supports_media
 
 
 # --- The adapter opens the reader as MiniMax-M3's does, so a deployment's media settings carry over ---
@@ -1003,8 +1003,9 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     into the persistent record takes the leading words through one slice, freed after, and a message already the
     record's width is copied as it is. A message of any other width, or a wide one on a rank without media refs, is
     refused before any device op. The warm message is as wide as the received one, so the slice compiles before the
-    capture."""
-    from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
+    capture. With rope_offset the record also holds the offset word, and a later rank's message also carries the image
+    grids, which the copy leaves out."""
+    from models.demos.common.prefill.prefill_chunk import media_grid_word_count, metadata_size_bytes
     from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as shared
 
     ops = []
@@ -1020,7 +1021,7 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 3))
     runtime._trace_metadata = SimpleNamespace(scalars=())
     wide = metadata_size_bytes(1, 4) // 4
-    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4)
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4, rope_offset=False)
     runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
     assert ops == [("slice", wide, 3), ("copy", 3), ("free", 3)]
     del ops[:]
@@ -1030,7 +1031,7 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     with expect_error(ValueError, f"metadata message of {wide + 1} words: the traced record holds 3"):
         runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide + 1)))
     for first, refs in ((False, 4), (True, 0)):
-        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs, rope_offset=False)
         with expect_error(ValueError, f"metadata message of {wide} words: the traced record holds 3"):
             runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
     assert ops == []
@@ -1038,8 +1039,20 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     made = []
     monkeypatch.setattr(shared.TtPrefillRuntime, "_meta_words_dev", lambda self, vals: made.append(vals) or vals)
     for first, refs, want in ((True, 4, wide), (True, 0, 3), (False, 4, 3)):
-        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs, rope_offset=False)
         assert runtime._warm_metadata_msg((0, 0, 32)) == (0, 0, 32) + (0,) * (want - 3)
+
+    # A later MTP rank's record: the chunk, the offset, the provided-levels word.
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 5))
+    runtime.config = SimpleNamespace(is_first_rank=False, media_max_refs=2, rope_offset=True)
+    received = 5 + media_grid_word_count(2)
+    assert runtime._warm_metadata_msg((0, 0, 32, 0, 0)) == (0, 0, 32, 0, 0) + (0,) * (received - 5)
+    del ops[:]
+    runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, received)))
+    assert ops == [("slice", received, 5), ("copy", 5), ("free", 5)]
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 4))
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=2, rope_offset=True)
+    assert len(runtime._warm_metadata_msg((0, 0, 32, 0))) == metadata_size_bytes(1, 2, True) // 4
 
 
 def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect_error):
@@ -1089,7 +1102,6 @@ def test_only_k31_takes_traced_media():
     k31, k3 = get_adapter("kimi_k3_1"), get_adapter("kimi_k3")
     assert k31.supports_traced_media and k31.supports_packed_forward_trace and k31.supports_packed_forward_d2h_acks
     assert not getattr(k3, "supports_traced_media", False)
-    assert not getattr(get_adapter("mistral_small_4"), "supports_traced_media", False)
 
 
 def test_traced_replays_match_a_fresh_splice_over_a_sequence_of_forwards(monkeypatch):
@@ -1382,7 +1394,6 @@ def _runner_gate(name):
         ("kimi_k3_1", 4, True, 1, "0", False),  # one chunk per forward without D2H acks: refused as packed is
         ("kimi_k3_1", 4, True, 4, "0", False),  # no D2H acks: refused (the gate requires them)
         ("kimi_k3", 4, True, 4, "1", False),  # K3: no runner-driven packed trace
-        ("mistral_small_4", 4, True, 4, "1", False),  # no traced splice at all
     ],
 )
 def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, forward_chunks, d2h, passes):
@@ -1398,10 +1409,54 @@ def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, f
     assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
 
 
-@pytest.mark.parametrize("media, dflash, passes", [(4, False, True), (0, True, True), (4, True, False)])
-def test_runner_refuses_media_with_the_dflash_drafter_at_import(media, dflash, passes):
-    env = {"MEDIA_MAX_REFS": media, "DFLASH_ENABLED": dflash}
-    assert bool(eval(_runner_gate("MEDIA_MAX_REFS and DFLASH_ENABLED"), env)) is passes
+def _dflash_media_env(monkeypatch):
+    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    for key, value in _manifest_env("kimi_k3_1_dflash").items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PREFILL_FORWARD_TOKENS_BUDGET", "2560")
+    monkeypatch.setenv("PREFILL_MEDIA_MAX_REFS", "40")
+
+
+def test_k31_dflash_media_keeps_refs_on_the_first_rank(monkeypatch):
+    from models.demos.common.prefill.prefill_chunk import forward_metadata_words, pack_forward_metadata
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    _dflash_media_env(monkeypatch)
+    config = runpy.run_path(runner.__file__)
+    assert config["DFLASH_ENABLED"] and config["USE_TRACE"] and config["FORWARD_CHUNKS"] == 1
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda tensor: [tensor])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda tensor: tensor)
+
+    chunk = config["CHUNK_SIZE"]
+    image = MediaRef(0, chunk - 32, chunk + 32, stub_media_key(64, 0))
+    for i, refs in enumerate(([image], [image], [])):
+        chunks = [PrefillChunk(1, i * chunk, (i + 1) * chunk)]
+        raw = pack_forward_metadata(chunks, 1, refs, 40)
+        assert len(raw) == config["H2D_METADATA_SIZE_BYTES"]
+        received = torch.frombuffer(bytearray(raw), dtype=torch.int32)
+        meta = config["_decode_metadata"](received, with_media=True)
+        assert meta["media_refs"] == refs
+        forwarded = config["_metadata_record_words"](meta)
+        assert forwarded.flatten().tolist() == forward_metadata_words(chunks, 1)
+        assert forwarded.nbytes == config["D2D_METADATA_SIZE_BYTES"] == config["CHUNK_METADATA_SIZE_BYTES"]
+
+
+@pytest.mark.parametrize(
+    "key, value, error, message",
+    [
+        ("PREFILL_FORWARD_TOKENS_BUDGET", "5120", ValueError, "PREFILL_DFLASH=1"),
+        ("PREFILL_USE_TRACE", "0", AssertionError, "PREFILL_DFLASH=1 requires PREFILL_USE_TRACE=1"),
+        ("PREFILL_LAYER_ACK_D2H", "0", AssertionError, "PREFILL_LAYER_ACK_D2H=1"),
+        ("PREFILL_MODEL", "kimi_k3", AssertionError, "splices under trace"),
+    ],
+)
+def test_dflash_media_rejects_incompatible_forwards(monkeypatch, expect_error, key, value, error, message):
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    _dflash_media_env(monkeypatch)
+    monkeypatch.setenv(key, value)
+    with expect_error(error, message):
+        runpy.run_path(runner.__file__)
 
 
 def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):

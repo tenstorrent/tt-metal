@@ -44,14 +44,19 @@ struct Seat {
     tt::umd::CoreCoord translated;
     SeatId id;
     uint8_t noc2axi_mask;  // NIUs DRISC firmware leaves in NOC2AXI mode; the kernel never drives these
-    uint64_t bank_size;    // NoC-addressable bytes of the bank (dram_view_size)
+    // GDDR6 MC MPFE ports (1..3, mirrored on channels 4..7) managed by this seat, in MPFE slot order (free,
+    // NoC1-endpoint, NoC0-endpoint tile). Only the NoC1 seat writes MC registers (SYSIP-400); the
+    // NoC0 seat carries {0, 0, 0}.
+    std::array<uint8_t, num_mpfe_ports> mpfe_ports{};
+    uint64_t bank_size;                                          // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     uint32_t bank_endpoint;  // the bank's endpoint for `noc`, packed as abi::noc_xy() packs it
 };
 
-// The two seats of DRAM view `bank`, as named by dram_sender_logical_cores: [0] is the bank's NOC1-endpoint DRISC,
-// running on NoC0; [1] is its free DRISC, running on NoC1. Throws when `bank` is not one of the chip's DRAM views,
-// whatever dram_sender_logical_cores throws, or when a seat's NoC is one its NIU must keep in NOC2AXI mode.
+// The two seats of DRAM view `bank`, named for the NoC they run on: [0], the NoC0 seat, sits on the bank's
+// NoC1-endpoint tile, and [1], the NoC1 seat, on its free tile (dram_sender_logical_cores). Throws when `bank` is not
+// one of the chip's DRAM views, whatever dram_sender_logical_cores throws, or when a seat's NoC is one its NIU must
+// keep in NOC2AXI mode.
 std::array<Seat, num_nocs> bank_seats(
     tt::umd::Cluster& cluster, ChipId chip, const metal_SocDescriptor& soc, uint32_t bank);
 
@@ -84,7 +89,9 @@ public:
         tt::umd::Cluster& cluster,
         const Seat& seat,
         const ll_api::ElfFile& image,
-        IssuePath issue_path = IssuePath::Window);
+        IssuePath issue_path = IssuePath::Window,
+        MpfeWeights mpfe_weights = {},
+        std::optional<DeviceControlPage> device_page = std::nullopt);
 
     ~SeatClientImpl();
 
@@ -108,8 +115,8 @@ public:
     // done().
     uint32_t in_flight() const;
 
-    // Commands the kernel has completed (a CMD_BATCH counts once), from the control page in host memory. 32-bit, so it
-    // wraps.
+    // Commands the kernel has completed (a CMD_BATCH counts once), from the control page in host memory; 0 on a seat
+    // attached with a device control page. 32-bit, so it wraps.
     uint32_t done_count() const;
 
     // Commands completed so far (a CMD_BATCH counts once). 64-bit, so it does not wrap.
@@ -118,8 +125,12 @@ public:
     // True once the command behind `ticket` has completed. Does not block.
     bool done(uint64_t ticket) const { return completed() >= ticket; }
 
+    // SeatClient::detach().
+    bool detach();
+
     // Spins until in_flight() is 0. Throws at `deadline`, with the counters, the seat's state and heartbeat, and the
-    // slot words. Client::drain() passes one deadline to all its seats.
+    // slot words. Client::drain() passes one deadline to all its seats. Throws at once on a seat attached with a device
+    // control page.
     void drain_until(std::chrono::steady_clock::time_point deadline) const;
 
     // abi::ServiceState, from L1 over PCIe.
@@ -127,11 +138,16 @@ public:
 
     // The kernel's slot-scan heartbeat, from the control page in host memory: the kernel publishes it at least every
     // abi::CONTROL_PAGE_HEARTBEAT_TICKS while this client is attached, so a value that stops changing means the kernel
-    // stopped. 0 until the first publish. Costs no PCIe read and stays readable when the chip hangs, unlike the live
-    // counter in L1 (l1_heartbeat()), which the client reads only before attach and in describe_state().
+    // stopped. 0 until the first publish, and always on a seat attached with a device control page. Costs no PCIe read
+    // and stays readable when the chip hangs, unlike the live counter in L1 (l1_heartbeat()), which the client reads
+    // only before attach and in describe_state().
     uint32_t heartbeat() const;
 
-    // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
+    // abi::MPFE_STATUS_* words [0..2] from L1 over PCIe.
+    std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
+
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
+    // messages.
     std::string describe_state() const;
 
     // `endpoint` as this seat's commands name it: through the tile's endpoint for the seat's NoC.
@@ -147,10 +163,17 @@ public:
     // True when this client booted the kernel rather than joining it.
     bool launched() const { return launched_; }
 
+    DeviceSeat device_seat() const;
+
+    // SeatClient::run_count().
+    int32_t run_count() const;
+
 private:
     friend class Client;
     enum class Kernel { Stopped, Running, Hung };
     Kernel classify() const;
+    // Throws once detach() ran.
+    void check_attached() const;
     void join(const ll_api::ElfFile& image);
     void launch(const ll_api::ElfFile& image, uint32_t slot);
     void request_attach(uint32_t slot);
@@ -187,7 +210,11 @@ private:
     bool launched_ = false;
     uint64_t issued_ = 0;
     IssuePath issue_path_;
+    MpfeWeights mpfe_weights_{};
+    std::optional<DeviceControlPage> device_page_;
     bool window_tried_ = false;
+    // What detach() returned, once it ran.
+    std::optional<bool> detached_;
     // IssuePath::Window's mapping, made on the first post(); null on Shared, past the cap, or when no TLB was free.
     std::unique_ptr<tt::umd::IoWindow> window_;
     // Last, so it fires before the host buffers the kernel writes into are freed. A pointer, so it can be leaked.
