@@ -52,10 +52,6 @@ void kernel_main() {
     const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    // Sticks of a row at a global column index >= logical_w go out as zeros (0: no masking).
-    const uint32_t logical_w = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t device_w_offset = get_arg_val<uint32_t>(arg_idx++);
-    const bool do_w_masking = (logical_w > 0);
 
     uint32_t read_size = stick_size;
     const auto src_accessor = TensorAccessor(src_ct_args, input_tensor_address);
@@ -79,11 +75,7 @@ void kernel_main() {
                 for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
                     cb_output.reserve_back(1);
 
-                    if (do_w_masking && device_w_offset + iter >= logical_w) {
-                        zeroPad<stick_size>(noc_obj, cb_output);
-                    } else {
-                        noc_obj.async_read(src_accessor, cb_output, read_size, {.page_id = src_stick_id}, {});
-                    }
+                    noc_obj.async_read(src_accessor, cb_output, read_size, {.page_id = src_stick_id}, {});
 
                     src_stick_id++;
 
@@ -111,11 +103,7 @@ void kernel_main() {
                 for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
                     cb_output.reserve_back(1);
 
-                    if (do_w_masking && device_w_offset + iter >= logical_w) {
-                        zeroPad<stick_size>(noc_obj, cb_output);
-                    } else {
-                        noc_obj.async_read(src_accessor, cb_output, read_size, {.page_id = src_stick_id}, {});
-                    }
+                    noc_obj.async_read(src_accessor, cb_output, read_size, {.page_id = src_stick_id}, {});
 
                     src_stick_id++;
 
