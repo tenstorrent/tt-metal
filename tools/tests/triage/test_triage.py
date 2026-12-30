@@ -37,7 +37,7 @@ from serializers import strip_rich_markup
 from ttexalens.context import Context, NocId
 from ttexalens.tt_exalens_init import init_ttexalens
 from ttexalens.coordinate import OnChipCoordinate
-from ttexalens.tt_exalens_lib import parse_elf
+from ttexalens.tt_exalens_lib import parse_elf, read_from_device
 
 
 triage.progress_disabled = True  # Disable progress bars for tests
@@ -46,11 +46,6 @@ triage.progress_disabled = True  # Disable progress bars for tests
 def logged_errors() -> list[str]:
     """The failed checks reported so far, formatted the way triage prints them."""
     return [check.formatted_message for check in triage.CHECKS if check.type is CheckType.ERROR]
-
-
-def preview(values: list) -> list:
-    """The Values column: the first 8 values, then "..." if there are more."""
-    return values[:8] + (["..."] if len(values) > 8 else [])
 
 
 def assert_same_values(actual, expected, where: str) -> None:
@@ -1074,6 +1069,21 @@ class TestMeshSocketTriage:
         assert len(receivers_by_config_addr[fanout_senders[0].downstream_config_addr]) == 2
 
 
+def memory_value(location: OnChipCoordinate, data_type: str, address: str):
+    """The value at an address dump_tensors shows: of a block float, at its byte (and half) and its exponent's."""
+    if data_type == "UINT32":
+        return struct.unpack("<I", read_from_device(location, int(address, 16), num_bytes=4))[0]
+    match = re.fullmatch(r"(0x[0-9a-f]+)( lo| hi)? \(exp (0x[0-9a-f]+)\)", address)
+    assert match, address
+    byte = read_from_device(location, int(match[1], 16), num_bytes=1)[0]
+    code = {" lo": byte & 0xF, " hi": byte >> 4, None: byte}[match[2]]
+    exponent = read_from_device(location, int(match[3], 16), num_bytes=1)[0]
+    bits = 8 if data_type == "BFLOAT8_B" else 4
+    sign, mantissa = code >> (bits - 1), code & ((1 << (bits - 1)) - 1)
+    # The mantissa's top bit is worth 2 ** (exponent - 127).
+    return (-1) ** sign * mantissa * 2.0 ** (exponent - 127 - (bits - 2))
+
+
 def op_params_tensors(parameters: str) -> list[dict[str, str]]:
     """The tensors of dump_running_operations' Op Params, each as its top-level key -> value."""
     tensors: list[dict[str, str]] = []
@@ -1145,7 +1155,7 @@ class TestTensorsTriage:
         """Rows of dump_tensors for every tensor the app planted, keyed by (name, logical Loc, shard), then device."""
         ids = self.ids()
         names_by_id = {tensor_id: name for name, tensor_id in ids.items()}
-        result = self.run_dump(*(f"--tensor-id={tensor_id}" for tensor_id in ids.values()), *argv)
+        result = self.run_dump(*(f"--tensor-id={tensor_id}" for tensor_id in ids.values()), "--all-values", *argv)
 
         rows: dict = {}
         for check in result:
@@ -1187,20 +1197,15 @@ class TestTensorsTriage:
         banks = self.dram_banks()
         return {(banks[core], shard): shard_values for (core, shard), shard_values in shards.items()}
 
-    def test_interleaved_tensors(self, noc):
+    def test_values(self, noc):
         rows = self.dump("--max-tensor-values=100000")
         for case in cases.INTERLEAVED:
             expected = cases.values(case)
-            # A whole tensor is one row, with its padding removed.
+            # A whole tensor is one row, without its padding.
             for device, row in rows[(case.name, None, None)].items():
                 where = f"{case.name} on device {device}, over {noc.name}"
-                expected_row = (case.data_type, list(case.shape), False, None)
-                assert (row.data_type, row.shape, row.padded, row.file) == expected_row, where
-                assert_same_values(row.all_values, expected, where)
-                assert row.values == preview(expected), where
-
-    def test_sharded_tensors(self, noc):
-        rows = self.dump("--max-tensor-values=100000")
+                assert (row.data_type, row.shape, row.shard_shape) == (case.data_type, list(case.shape), None), where
+                assert_same_values(row.values, expected, where)
         for case in cases.SHARDED:
             expected = self.expected_shards(case)
             shards = {(core, shard) for name, core, shard in rows if name == case.name}
@@ -1209,14 +1214,59 @@ class TestTensorsTriage:
             for (core, shard), (shape, values) in expected.items():
                 for device, row in rows[(case.name, core, shard)].items():
                     where = f"{case.name}, core {core}, shard {shard}, device {device}, over {noc.name}"
-                    assert (row.data_type, row.shape, row.padded) == (case.data_type, shape, True), where
-                    assert_same_values(row.all_values, values, where)
+                    assert (row.data_type, row.shape, row.shard_shape) == (
+                        case.data_type,
+                        list(case.shape),
+                        shape,
+                    ), where
+                    assert_same_values(row.values, values, where)
             if case.buffer == "L1":
                 # Per-core allocation gives a core its own address; the other tensors have one on every core.
-                first_shards = [rows[(case.name, core, 0)] for core, shard in expected if shard == 0]
+                first_on_core = {core: shard for core, shard in sorted(expected, reverse=True)}
+                first_shards = [rows[(case.name, core, shard)] for core, shard in first_on_core.items()]
                 for device in first_shards[0]:
                     addresses = {by_device[device].address for by_device in first_shards}
                     assert (len(addresses) > 1) == case.per_core, f"Addresses of {case.name} on device {device}"
+
+    def test_addresses_hold_their_values(self):
+        # DRAM banks with several shards, an L1 interleaved tensor (each address gives its core), and block floats,
+        # one with padding inside its tiles.
+        names = [
+            "dram_nd_sharded_tiles",
+            "l1_uint32_transposed_32x16_tiles",
+            "l1_bfloat8_padded_tiles",
+            "dram_bfloat4_tiles",
+        ]
+        ids = self.ids()
+        result = self.run_dump("--all-values", "--max-tensor-values=100000", *(f"--tensor-id={ids[n]}" for n in names))
+        assert {check.result.tensor_id for check in result} == {ids[name] for name in names}
+        for check in result:
+            row, device = check.result, check.device_description.device
+            assert len(row.addresses) == len(row.values), row.tensor_id
+            for value, address in list(zip(row.values, row.addresses))[::37]:  # a sample
+                core, _, address = address.rpartition(":")  # an interleaved row's address gives its core
+                location = OnChipCoordinate.create(core, device, "noc0") if core else row.location
+                assert memory_value(location, row.data_type, address) == value, f"{row.tensor_id} at {address}"
+
+    def test_include_padding_shows_whole_shards(self):
+        # The second shard on core 0,0 holds data only in its first 32 rows and columns.
+        case = next(case for case in cases.SHARDED if case.name == "l1_nd_wide_edge_tiles")
+        rows = self.dump("--include-padding", "--max-tensor-values=100000")
+        height, width = case.shard_shape
+        for (core, shard), ((held_rows, columns), values) in cases.shards(case).items():
+            for row in rows[(case.name, core, shard)].values():
+                assert row.shard_shape == [height, width]
+                kept = [value for i in range(held_rows) for value in row.values[i * width : i * width + columns]]
+                assert_same_values(kept, values, f"shard {shard} on {core}")
+                for value, address in list(zip(row.values, row.addresses))[::37]:  # a sample, also of the padding
+                    assert memory_value(row.location, row.data_type, address) == value, address
+        # An interleaved tensor of 2x3 matrices of 33x65: whole tiles.
+        for row in rows[("dram_uint32_batched_tiles", None, None)].values():
+            assert (row.shape, row.shard_shape, len(row.values)) == ([2, 3, 64, 96], None, 2 * 3 * 64 * 96)
+        # An address in that padding finds the shard.
+        last = next(iter(rows[(case.name, "0,0", 3)].values())).addresses[-1]
+        found = self.run_dump("--include-padding", f"--address={last}")
+        assert (self.ids()[case.name], 3) in {(check.result.tensor_id, check.result.shard) for check in found}
 
     def test_lifetime(self):
         assert any(
@@ -1235,15 +1285,13 @@ class TestTensorsTriage:
         assert {name for name, _, _ in rows} == printed - gone, "Only existing tensors whose memory is allocated"
         # Each shows the values it holds now: written after it was made, or the result an op put in its place.
         expected = {
-            cases.COPIED: (cases.SMALL.shape, cases.copied_values()),
-            cases.VIEW: (cases.VIEW_SHAPE, cases.values(cases.SMALL)),
-            cases.WRITTEN_VIEW: (cases.VIEW_SHAPE, cases.copied_values()),
+            cases.WRITTEN_VIEW: (cases.VIEW_SHAPE, cases.written_values()),
             cases.ACCUMULATED: (cases.ACCUMULATED_SHAPE, cases.accumulated_values()),
         }
         for name, (shape, values) in expected.items():
             for device, row in rows[(name, None, None)].items():
                 assert row.shape == list(shape), f"{name} on device {device}"
-                assert_same_values(row.all_values, values, f"{name} on device {device}")
+                assert_same_values(row.values, values, f"{name} on device {device}")
         # The view's spare core holds no data and has no row: one row of its owner on each of the first cores.
         owner_shards = cases.shards(cases.PER_CORE_VIEW_OWNER).items()
         view_shards = {
@@ -1252,8 +1300,8 @@ class TestTensorsTriage:
         assert {(core, shard) for name, core, shard in rows if name == cases.PER_CORE_VIEW} == set(view_shards)
         for (core, shard), (shape, values) in view_shards.items():
             for device, row in rows[(cases.PER_CORE_VIEW, core, shard)].items():
-                assert row.shape == shape, f"{cases.PER_CORE_VIEW}, core {core}, device {device}"
-                assert_same_values(row.all_values, values, f"{cases.PER_CORE_VIEW}, core {core}, device {device}")
+                assert row.shard_shape == shape, f"{cases.PER_CORE_VIEW}, core {core}, device {device}"
+                assert_same_values(row.values, values, f"{cases.PER_CORE_VIEW}, core {core}, device {device}")
 
     def test_names(self):
         ids = self.ids()
@@ -1295,29 +1343,30 @@ class TestTensorsTriage:
             (cases.RUNNING_OUTPUT.name, "output", cases.values(cases.RUNNING_OUTPUT)),
         ]
 
-    def test_op_params_give_each_tensor_its_id(self):
-        ids = self.ids()
-        tensors = op_params_tensors(self.running_op().operation_parameters)
-        expected = self.expected_tensors()
-        assert [(t["id"], t["role"]) for t in tensors] == [(str(ids[name]), role) for name, role, _ in expected]
-
     def test_without_a_filter_the_running_op_tensors_are_dumped(self):
         ids = self.ids()
         op = self.running_op()
         label = f"op {op.host_assigned_id} {op.operation_name}"
-        rows = [check.result for check in self.run_dump()]
         expected = self.expected_tensors()
+        # Op Params give each tensor its id.
+        tensors = op_params_tensors(op.operation_parameters)
+        assert [(t["id"], t["role"]) for t in tensors] == [(str(ids[name]), role) for name, role, _ in expected]
+        checks = self.run_dump()
+        rows = [check.result for check in checks]
         # Also the tensors whose addresses its kernel gets as named args: a plain one and a blaze-style one.
         named = [cases.NAMED_ARG, cases.BLAZE_NAMED_ARG]
-        # One row per tensor: on the first device, the shard that holds its first values.
-        assert sorted(row.tensor_id for row in rows) == sorted(
-            [ids[name] for name, _, _ in expected] + [ids[case.name] for _, case in named]
+        # Every row on each device the op runs on, which is every device: one per tensor, or per shard if sharded.
+        tensor_ids = [ids[name] for name, _, _ in expected] + [ids[case.name] for _, case in named]
+        tensor_ids += [ids[cases.PER_CORE_VIEW_OWNER.name]] * (len(cases.shards(cases.PER_CORE_VIEW_OWNER)) - 1)
+        assert sorted((check.result.tensor_id, check.device_description.device.id) for check in checks) == sorted(
+            (tensor_id, device) for tensor_id in tensor_ids for device in self.exalens_context.devices
         )
         counts = {"input": 0, "output": 0}
         for name, role, values in expected:
             row = next(row for row in rows if row.tensor_id == ids[name])
             assert row.location is None or (row.location.to_str("logical"), row.shard) == ("0,0", 0), name
-            assert str(row.values) == str(preview(values)), f"Values of {name}"  # str: NaN != NaN
+            shown = values[:8] + (["..."] if len(values) > 8 else [])  # the first 8, then "..." if there are more
+            assert str(row.values) == str(shown), f"Values of {name}"  # str: NaN != NaN
             # Used by: the op's id and name, and the tensor's place among its inputs or outputs.
             assert row.used_by == [f"{label}, {role} {counts[role]}"], name
             counts[role] += 1
@@ -1325,6 +1374,9 @@ class TestTensorsTriage:
             row = next(row for row in rows if row.tensor_id == ids[case.name])
             assert row.used_by == [f"{label}, arg {arg_name}"], case.name
             assert row.names == [arg_name], f"Name of {case.name}: {row.names}"
+        # --all-tensors: one row per tensor.
+        everything = [check.result.tensor_id for check in self.run_dump("--all-tensors")]
+        assert set(tensor_ids) <= set(everything) and len(everything) == len(set(everything))
 
     def test_made_by_names_the_op_that_wrote_the_tensor(self):
         ids = self.ids()

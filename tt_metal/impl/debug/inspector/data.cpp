@@ -655,8 +655,9 @@ void Data::rpc_get_tensors(rpc::Inspector::GetTensorsResults::Builder& results) 
                 if (mesh_device_data.mesh_device != nullptr && mesh_device_data.mesh_device->is_initialized()) {
                     open_meshes.insert(mesh_id);
                 }
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
                 // Part way through a close: not open.
+                log_debug(tt::LogInspector, "Mesh {} is not open: {}", mesh_id, e.what());
             }
         }
     }

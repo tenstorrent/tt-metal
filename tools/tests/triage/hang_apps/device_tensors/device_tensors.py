@@ -19,12 +19,13 @@ import device_tensor_cases as cases
 
 HOLD_SECONDS = 1800
 # Takes L1 on core 0,0 alone, so that a per-core allocated tensor gets another address there than on its other cores.
-SPACER = cases.Case("spacer", "UINT32", "ROW_MAJOR", (1, 40), "L1", "HEIGHT_SHARDED", (1, 40), (1, 1), per_core=True)
+# INT32, so that its values are not those of that tensor's first shard.
+SPACER = cases.Case("spacer", "INT32", "ROW_MAJOR", (1, 40), "L1", "HEIGHT_SHARDED", (1, 40), (1, 1), per_core=True)
 
 
 def types(data_type: str) -> tuple:
-    """The torch and ttnn types of a data type as triage prints it. A bfloat16 tensor is made from float32."""
-    torch_type = "float32" if data_type == "BFLOAT16" else data_type.lower()
+    """The torch and ttnn types of a data type as triage prints it. A bfloat16 or block float one is made from float32."""
+    torch_type = "float32" if data_type in ("BFLOAT16", "BFLOAT8_B", "BFLOAT4_B") else data_type.lower()
     return getattr(torch, torch_type), getattr(ttnn, data_type.lower())
 
 
@@ -168,7 +169,8 @@ def start_running_op(mesh, per_core) -> list:
     running_input = plant(mesh, cases.RUNNING_INPUT)
     added = announce(cases.ADDED, ttnn.add(running_input, running_input))
     # A new id, as ttnn's logging mode gives every op output: the op below still lists it by the id it was made with.
-    added.tensor_id = cases.NEW_ID + 1
+    added.tensor_id = cases.NEW_ID
+    announce(cases.RENAMED_NEW_ID, added)
     reshaped = announce(cases.RESHAPED, ttnn.reshape(ttnn.add(running_input, running_input), cases.RESHAPED_SHAPE))
     nan_values = torch.tensor(cases.running_nan_values(), dtype=torch.float32).reshape(cases.RUNNING_NAN.shape)
     nan_input = ttnn.from_torch(nan_values, dtype=ttnn.float32, device=mesh)
@@ -205,27 +207,17 @@ def main() -> None:
     ttnn.deallocate(freed)
     tensors.append(freed)
     plant(mesh, cases.SMALL, cases.DELETED)  # dropped right away
-    renamed = announce(cases.RENAMED, allocate(mesh, cases.SMALL))
-    renamed.tensor_id = cases.NEW_ID
-    tensors.append(announce(cases.RENAMED_NEW_ID, renamed))
-
-    # New values written into its buffer after it was made, as blaze writes weights: the dump must show them.
-    copied = plant(mesh, cases.SMALL, cases.COPIED)
-    torch_type, ttnn_type = types(cases.SMALL.data_type)
-    new_values = torch.tensor(cases.copied_values(), dtype=torch_type).reshape(cases.SMALL.shape)
-    ttnn.copy_host_to_device_tensor(ttnn.from_torch(new_values, dtype=ttnn_type), copied)
-    tensors.append(copied)
 
     # A reshape view owns no memory: it is dumped while the memory it reads is allocated.
-    live_owner = allocate(mesh, cases.SMALL)
-    tensors += [live_owner, announce(cases.VIEW, ttnn.reshape(live_owner, cases.VIEW_SHAPE))]
     owner = allocate(mesh, cases.SMALL)
     tensors.append(announce(cases.VIEW_OF_FREED, ttnn.reshape(owner, cases.VIEW_SHAPE)))
     ttnn.deallocate(owner)
+    # New values written through it after it was made, as blaze writes weights: the dump must show them.
     written_owner = allocate(mesh, cases.SMALL)
     written_view = announce(cases.WRITTEN_VIEW, ttnn.reshape(written_owner, cases.VIEW_SHAPE))
-    view_values = ttnn.from_torch(new_values.reshape(cases.VIEW_SHAPE), dtype=ttnn_type)
-    ttnn.copy_host_to_device_tensor(view_values, written_view)
+    torch_type, ttnn_type = types(cases.SMALL.data_type)
+    new_values = torch.tensor(cases.written_values(), dtype=torch_type).reshape(cases.VIEW_SHAPE)
+    ttnn.copy_host_to_device_tensor(ttnn.from_torch(new_values, dtype=ttnn_type), written_view)
     tensors += [written_owner, written_view]
 
     # The op replaces the storage of its out= tensor with its result's.

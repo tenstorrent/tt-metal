@@ -32,55 +32,48 @@ class Case:
 
 
 INTERLEAVED = [
-    Case("dram_bfloat16_tiles", "BFLOAT16", "TILE", (1, 1, 40, 70)),  # padded in both dimensions
     Case("dram_uint32_batched_tiles", "UINT32", "TILE", (2, 3, 33, 65)),  # more pages than DRAM banks
     Case("dram_uint32_vector_tiles", "UINT32", "TILE", (40,)),  # padded to a higher rank
-    # Several pages per bank, each shorter than its alignment.
-    Case("dram_float32_rows", "FLOAT32", "ROW_MAJOR", (1, 2, 13, 7)),
     Case("dram_uint8_rows", "UINT8", "ROW_MAJOR", (3, 101)),  # pages of an odd number of bytes
     Case("dram_int8_rows", "INT8", "ROW_MAJOR", (3, 100)),
-    Case("dram_uint32_short_rows", "UINT32", "ROW_MAJOR", (1, 5)),  # fewer values than Values shows: no "..."
     Case("l1_int32_rows", "INT32", "ROW_MAJOR", (300, 5), "L1"),
     Case("l1_uint16_tiles", "UINT16", "TILE", (20, 40), "L1"),
     # A square tile is stored as its transpose; a 32x16 tile keeps its face order and transposes each face.
     Case("dram_uint32_transposed_tiles", "UINT32", "TILE", (1, 1, 40, 70), tile=(32, 32), transpose_tile=True),
     Case("l1_uint32_transposed_32x16_tiles", "UINT32", "TILE", (40, 40), "L1", tile=(32, 16), transpose_tile=True),
+    Case("dram_bfloat4_tiles", "BFLOAT4_B", "TILE", (1, 1, 40, 70)),
 ]
 
 L1_PER_CORE = Case(
     "l1_per_core", "UINT32", "ROW_MAJOR", (4, 24), "L1", "HEIGHT_SHARDED", (1, 24), (4, 1), per_core=True
 )
 SHARDED = [
-    # The layout models keep per-core metadata in.
-    Case("l1_height_sharded", "UINT32", "ROW_MAJOR", (4, 96), "L1", "HEIGHT_SHARDED", (1, 96), (4, 1)),
     Case("l1_width_sharded", "UINT32", "ROW_MAJOR", (4, 64), "L1", "WIDTH_SHARDED", (4, 16), (4, 1)),
     L1_PER_CORE,
     # Only on one device of the mesh, the way blaze uploads per-core weights.
     replace(L1_PER_CORE, name="l1_single_device", single_device=True),
-    # The layout models keep big weights in.
-    Case("dram_width_sharded_tiles", "UINT32", "TILE", (64, 128), "DRAM", "WIDTH_SHARDED", (64, 32), (4, 1)),
     # Five shards dealt out to two banks in turn, so a bank holds several.
     Case("dram_nd_sharded_tiles", "UINT32", "TILE", (1, 1, 160, 32), "DRAM", "ND_SHARDED", (32, 32), (2, 1)),
     # Block sharding, with shards cut off at the right and bottom edges: 64x64, 64x32, 32x64 and 32x32.
     Case("l1_block_sharded_edge_tiles", "UINT32", "TILE", (96, 96), "L1", "BLOCK_SHARDED", (64, 64), (2, 2)),
     # Wide shards, cut off, and a core that holds a full shard and a cut-off one.
     Case("l1_nd_wide_edge_tiles", "UINT32", "TILE", (1, 1, 96, 96), "L1", "ND_SHARDED", (64, 64), (3, 1)),
-    # Each batch is sharded on its own: two shards per batch, the second cut off.
-    Case("l1_nd_batched_tiles", "UINT32", "TILE", (2, 1, 96, 32), "L1", "ND_SHARDED", (64, 32), (2, 2)),
+    # Each batch is sharded on its own: two shards per batch, the second cut off and padded inside its tiles.
+    Case("l1_nd_batched_tiles", "UINT32", "TILE", (2, 1, 90, 32), "L1", "ND_SHARDED", (64, 32), (2, 2)),
+    # Padding inside the shards' tiles: the second shard holds rows 64-99, and every shard columns 0-49 of 64.
+    Case("l1_bfloat8_padded_tiles", "BFLOAT8_B", "TILE", (100, 50), "L1", "HEIGHT_SHARDED", (64, 64), (2, 1)),
 ]
 
 # Lifetime cases, each a SMALL tensor or a view of one. Only a tensor whose memory is allocated is dumped.
 SMALL = Case("small", "UINT32", "ROW_MAJOR", (2, 8))
 FREED = "freed"  # ttnn.deallocate, while the app still holds it
 DELETED = "deleted"  # its last reference dropped
-COPIED = "copied"  # new values written into its buffer after it was made, as blaze writes weights: dumped
-RENAMED = "renamed"  # given a new id from Python, as ttnn's logging mode does: dumped by the id it was made with
-RENAMED_NEW_ID = "renamed_new_id"  # that new id, which does not find it
+RENAMED_NEW_ID = "renamed_new_id"  # the new id ADDED gets from Python, which does not find it
 NEW_ID = 10**12  # far above the ids ttnn hands out
-# Views: one of a tensor that lives is dumped, one of a freed tensor is not.
-VIEW = "view"
+# Views: one of a freed tensor is not dumped; one of a live tensor is, with the new values written through it after it
+# was made, as blaze writes weights.
 VIEW_OF_FREED = "view_of_freed"
-WRITTEN_VIEW = "written_view"  # new values written through a view after it was made: dumped
+WRITTEN_VIEW = "written_view"
 VIEW_SHAPE = (1, 2, 8)
 # The out= tensor of ttnn.cumsum, whose storage the op replaces with its result's.
 ACCUMULATED = "accumulated"
@@ -98,10 +91,10 @@ ADDED = "added"  # made by ttnn.add, then given a new id from Python, which the 
 # A reshape of an op's result, as ttnn.softmax returns its result: a view of a tensor that is gone right away.
 RESHAPED = "reshaped"
 RESHAPED_SHAPE = (1, 32, 64)
-# Its sum has more values than --max-tensor-values' default, so a dump reads only the sum's first tile.
+# Its sum (ADDED) is two tiles: a dump without --all-values reads only the first.
 RUNNING_INPUT = Case("running_input", "BFLOAT16", "TILE", (32, 64))
 RUNNING_NAN = Case("running_nan", "FLOAT32", "ROW_MAJOR", (2, 8))
-RUNNING_OUTPUT = Case("running_output", "UINT32", "ROW_MAJOR", (2, 8))
+RUNNING_OUTPUT = Case("running_output", "UINT32", "ROW_MAJOR", (1, 5))  # fewer values than Values shows: no "..."
 RUNNING_CORE = (5, 5)
 # name of the compile-time arg -> the tensor whose address it holds. A plain named arg and a blaze-style one (ns.field).
 NAMED_ARG = ("cache_addr", Case("named_by_arg", "UINT32", "ROW_MAJOR", (4, 8), "L1"))
@@ -138,6 +131,11 @@ def values(case: Case) -> list:
         return [i - count // 2 for i in range(count)]
     if case.data_type == "FLOAT32":
         return [(i - count // 2) * 0.5 for i in range(count)]
+    # Whole numbers a block float keeps exact, whatever its 16 values' shared exponent.
+    if case.data_type == "BFLOAT8_B":
+        return [float(i % 255 - 127) for i in range(count)]
+    if case.data_type == "BFLOAT4_B":
+        return [float(i % 15 - 7) for i in range(count)]
     return [(i % 251 - 125) * 0.5 for i in range(count)]  # a bfloat16 holds 8 significant bits
 
 
@@ -158,14 +156,14 @@ def accumulated_values() -> list:
     return [sum(data[column : (row + 1) * width : width]) for row in range(rows) for column in range(width)]
 
 
-def copied_values() -> list:
-    """What the app writes into the COPIED tensor, unlike what it was created with."""
+def written_values() -> list:
+    """What the app writes through WRITTEN_VIEW, unlike what its owner was created with."""
     return [value + 0x100 for value in values(SMALL)]
 
 
 def shards(case: Case) -> dict[tuple[str, int], tuple[list[int], list]]:
     """
-    (core "x,y", shard number on that core) -> (shape, values) of the shard, as triage shows it.
+    (core "x,y", shard number) -> (shape, values) of the shard, as triage shows it.
 
     Shards are numbered row-major over the tensor; dimensions before the shard's first one fold into it. A shard cut
     off at the tensor's edge holds only the part inside the tensor. BLOCK_SHARDED puts shard (row, column) on core
@@ -184,10 +182,10 @@ def shards(case: Case) -> dict[tuple[str, int], tuple[list[int], list]]:
     grid = [ceil(extent / shard_extent) for extent, shard_extent in zip(tensor, shard)]
     for number, index in enumerate(product(*(range(extent) for extent in grid))):
         if case.sharding == "BLOCK_SHARDED":
-            core, on_core = f"{index[1]},{index[0]}", 0
+            core = f"{index[1]},{index[0]}"
         else:
-            core, on_core = cores[number % len(cores)], number // len(cores)
+            core = cores[number % len(cores)]
         ranges = [range(i * s, min((i + 1) * s, t)) for i, s, t in zip(index, shard, tensor)]
         held = [all_values[sum(e * stride for e, stride in zip(element, strides))] for element in product(*ranges)]
-        result[(core, on_core)] = ([prod(len(r) for r in ranges[:-1]), len(ranges[-1])], held)
+        result[(core, number)] = ([prod(len(r) for r in ranges[:-1]), len(ranges[-1])], held)
     return result

@@ -5,7 +5,7 @@
 
 """
 Usage:
-    dump_tensors [--tensor-id=<id>]... [--address=<address>]... [--arg-name=<name>]... [--all-tensors] [--tensor-dump-directory=<dir>] [--max-tensor-values=<count>]
+    dump_tensors [--tensor-id=<id>]... [--address=<address>]... [--arg-name=<name>]... [--all-tensors] [--all-values] [--include-padding] [--tensor-dump-directory=<dir>] [--max-tensor-values=<count>]
 
 Options:
     --tensor-id=<id>                Dump the tensor with this id, as Op Params shows it. Repeatable.
@@ -16,16 +16,19 @@ Options:
                                     them, e.g. cache.metadata_addr. A name up to a dot or a bracket, e.g.
                                     cache, takes all of the args it starts. Repeatable.
     --all-tensors                   Dump every device tensor the Inspector holds, one row each.
-    --tensor-dump-directory=<dir>   Write rows with more values than the table takes, and the raw pages of
-                                    types that are not decoded, to files in this directory.
-    --max-tensor-values=<count>     Rows with more values than this do not get All Values. [default: 1024]
+    --all-values                    Show all of a row's values and their addresses, not the first 8.
+    --include-padding               Show whole tiles and shards as stored, also past the tensor's edge.
+    --tensor-dump-directory=<dir>   Write the values of rows the table shows only some of, and the raw pages
+                                    of types that are not decoded, to files in this directory.
+    --max-tensor-values=<count>     --all-values shows the first 8 of a row with more values. [default: 1024]
 
 Description:
     Values of device tensors, read from device memory. The Inspector records every device tensor ttnn creates, while its
-    memory is allocated. Without a filter: the running ops' tensors (in their Op Params or named kernel args), one row
-    each: the first device, and if sharded the shard with the first values (with --loc, every row on those cores).
-    --all-tensors: every tensor, the same way. --tensor-id, --arg-name: all of a tensor's rows; --address: the rows that
-    hold it. A tensor that cannot be read fails its check; without a filter, or if added by --all-tensors, it warns.
+    memory is allocated. Without a filter: all rows of the running ops' tensors (in their Op Params or named kernel
+    args), on the devices the op is still running on (hung, or waiting for one that hung). --all-tensors: every tensor,
+    one row each: the first device and, if sharded, the shard with the first values (with --loc, every row on those
+    cores). --tensor-id, --arg-name: all of a tensor's rows; --address: the rows that hold it. A tensor that cannot be
+    read fails its check; without a filter, or if added by --all-tensors, it warns.
 
     Used by: the running op and the tensor's role ("op 58 MatmulDeviceOperation, input 1"), or the kernel arg holding
     its address. Name: kernel args, of any program ttnn launched that still exists, whose value is where the tensor
@@ -33,16 +36,20 @@ Description:
     DRAM tensor's). Made by: the newest of the Inspector's last 8192 ops that returned the tensor or the one it views (a
     reshape of an op's result is a view); none if written from the host. Id: ttnn's id when it made it, not a later one.
 
-    Interleaved: a row per device, without padding. Sharded: a row per device and shard, with padding; Loc is the
-    shard's core (DRAM: its bank's endpoint for NOC0), Shard its number there. Address: the first page, with the DRAM
-    bank's offset. -v adds All Values. Files hold the values (little-endian, for numpy.fromfile), or the raw pages of
-    types that are not decoded (block float, FP8, MX). BFLOAT16 is shown and written as float32. DRAM is read through
-    each bank's endpoint for the NOC in use (--noc-id).
+    Interleaved: a row per device. Sharded: a row per device and shard; Loc is the shard's core (DRAM: its bank's
+    endpoint for NOC0), Shard its number in the tensor, row-major. Memory: buffer, memory layout and page layout (the
+    tile if not 32x32). Shape: the tensor's. Shard Shape: that of the row's shard, cut off at the tensor's edge; 2D, its
+    dimensions but the last folded into rows. Both are without padding unless --include-padding. Addresses: where each
+    value shown is, with the DRAM bank's offset, after the core (noc0) on an interleaved row; of a block float, its byte
+    ("lo"/"hi" half for BFLOAT4_B) and its shared exponent's. Files hold the values (little-endian, for numpy.fromfile),
+    or the raw pages of types that are not decoded (FP8, MX). BFLOAT16 and block floats are shown and written as
+    float32. DRAM is read through each bank's endpoint for the NOC in use (--noc-id).
 
 Owner:
     fmarkovicTT
 """
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import ceil, prod
@@ -58,11 +65,13 @@ from dispatcher_data import run as get_dispatcher_data
 from operation_provider import BLOCK_TYPES_TO_CHECK, run as get_operation_provider
 from run_checks import run as get_run_checks
 from tensor_decoder import (
+    BLOCK_FLOAT_BITS,
+    block_float_offsets,
     box_positions,
     decode_values,
     element_size,
-    remove_padding,
     shard_box,
+    unpack_block_float,
     untilize,
     untranspose_tiles,
 )
@@ -70,7 +79,6 @@ from triage import (
     ScriptConfig,
     ScriptPriority,
     collection_serializer,
-    hex_serializer,
     log_check_device,
     log_warning,
     log_warning_device,
@@ -117,19 +125,23 @@ class TensorRow:
     names: list[str] = triage_field("Name", collection_serializer("\n"))  # escaped when made
     used_by: list[str] = triage_field("Used by", collection_serializer("\n"))
     made_by: str | None = triage_field("Made by")  # escaped when made
-    shard: int | None = triage_field("Shard")
-    address: int = triage_field("Address", hex_serializer)
     data_type: str = triage_field("Type")
-    shape: list[int] | None = triage_field("Shape")
+    memory: str = triage_field("Memory")
+    shard: int | None = triage_field("Shard")
+    shape: list[int] = triage_field("Shape")
+    shard_shape: list[int] | None = triage_field("Shard Shape")
     count: int | None = triage_field("Count")
     values: list | None = triage_field("Values", values_serializer)
+    addresses: list[str] = triage_field("Addresses")
     file: str | None = triage_field("File", text_serializer)
-    padded: bool | None = triage_field("Padded", verbose=1)
-    layout: str = triage_field("Layout", verbose=1)
-    buffer: str = triage_field("Buffer", verbose=1)
-    memory: str = triage_field("Memory", verbose=1)
-    num_bytes: int = triage_field("Bytes", verbose=1)
-    all_values: list | None = triage_field("All Values", values_serializer, verbose=1)
+    address: int = 0  # where the row starts, which names its file; not shown: Addresses starts with it
+
+
+class _Options(NamedTuple):
+    dump_dir: str | None
+    max_tensor_values: int
+    all_values: bool
+    include_padding: bool
 
 
 class _Page(NamedTuple):
@@ -137,10 +149,11 @@ class _Page(NamedTuple):
     in_region: int  # its position in the region
     slot: int  # its position among its core's pages
     address: int
+    host_page: int  # its position among the tensor's pages, row-major over the physical shape
 
 
 class _RowPages(NamedTuple):
-    shard: int | None  # the shard's number on its core
+    shard: int | None  # the shard's number in the tensor
     pages: list[_Page]  # row-major
     box: list[int] | None  # the shard's extent in pages; None if interleaved or not known
 
@@ -174,27 +187,43 @@ def _plan_pages(record, regions: list, below: int | None = None) -> dict[int, _P
             count = min(count, max(0, ceil((below - start) / stride))) if stride else min(count, int(start < below))
         for i in range(count):
             address = int(region.address) + i * aligned_page_size
-            pages[start + i * stride] = _Page(r, i, int(region.devicePage) + i, address)
+            pages[start + i * stride] = _Page(r, i, int(region.devicePage) + i, address, start + i * stride)
     return pages
 
 
-def _interleaved_pages_needed(record, max_tensor_values: int, complete: bool) -> int | None:
+def _interleaved_pages_needed(record, options: _Options) -> int | None:
     """How many first pages of an interleaved tensor a row reads: None for all of them."""
     element_bytes = element_size(str(record.dataType))
-    if complete:
+    if options.dump_dir is not None:
         return None
     if element_bytes is None:
         return 1  # nothing is decoded: only where it starts is shown
-    count = prod(int(v) for v in record.logicalShape)
-    if count <= max_tensor_values:
+    count = prod(int(v) for v in (record.paddedShape if options.include_padding else record.logicalShape))
+    if options.all_values and count <= options.max_tensor_values:
         return None
-    if _in_first_tile(record, False, count):
-        return 1
-    return _preview_pages(record, _RowPages(None, [], None), False, count, element_bytes)
+    return _preview_pages(record, _RowPages(None, [], None), False, count, element_bytes, options.include_padding)
 
 
-def _row_pages(record, is_shard: bool, pages: dict[int, _Page]) -> list[_RowPages]:
-    """The rows of a core's pages: one per shard, or one in tensor order if interleaved or of unknown shard shape."""
+def _shard_number(record, first_page: int, shard_shape: list[int]) -> int:
+    """The number, row-major over the tensor, of the shard that starts at this tensor page. The tensor's dimensions
+    before the shard's first one fold into it."""
+    page_height = int(record.tileShape[0]) if record.layout == "TILE" else 1
+    pages_per_row = int(record.numPages) * page_height // int(record.physicalShape[0])
+    padded = [int(v) for v in record.paddedShape]
+    # The tensor in pages, without the first of the shard's dimensions: a number needs no limit there.
+    tensor = [*padded[:-2], padded[-2] // page_height if len(padded) >= 2 else 1, pages_per_row]
+    tensor = tensor[len(tensor) - len(shard_shape) + 1 :]
+    number, shards_before = 0, 1
+    for extent, shard_extent in zip(reversed(tensor), reversed(shard_shape)):
+        first_page, index = divmod(first_page, extent)
+        number += index // shard_extent * shards_before
+        shards_before *= ceil(extent / shard_extent)
+    return number + first_page // shard_shape[0] * shards_before
+
+
+def _row_pages(record, is_shard: bool, pages: dict[int, _Page], include_padding: bool) -> list[_RowPages]:
+    """The rows of a core's pages: one per shard, or one in tensor order if interleaved or of unknown shard shape. With
+    include_padding, a shard's row has all the pages its memory has room for, also those past the tensor's edge."""
     shard_shape = [int(v) for v in record.shardShapeInPages]
     if not is_shard or not shard_shape:
         return [_RowPages(None, [pages[host_page] for host_page in sorted(pages)], None)]
@@ -208,8 +237,15 @@ def _row_pages(record, is_shard: bool, pages: dict[int, _Page]) -> list[_RowPage
         box = shard_box(held, shard_shape)
         positions = box_positions(box, shard_shape)
         if sorted(positions) != sorted(held):
-            raise ValueError(f"Shard {shard} does not hold its pages in a box at its start")
-        rows.append(_RowPages(shard, [held[position] for position in positions], box))
+            raise ValueError(f"Shard {shard} of the core does not hold its pages in a box at its start")
+        if include_padding:  # the regions list only the tensor's pages; a shard's pages follow each other in memory
+            first, step = held[0], int(record.alignedPageSize)
+            box, positions = shard_shape, list(range(pages_per_shard))
+            held = {
+                i: first._replace(in_region=first.in_region + i, address=first.address + i * step) for i in positions
+            }
+        number = _shard_number(record, held[0].host_page, shard_shape)
+        rows.append(_RowPages(number, [held[position] for position in positions], box))
     return rows
 
 
@@ -243,42 +279,73 @@ def _read_pages(record, regions: list, pages: list[_Page], device: Device) -> by
     return b"".join(read[(page.region, page.in_region)] for page in pages)
 
 
-def _row_shape(record, row: _RowPages, is_shard: bool, element_bytes: int | None) -> tuple[list[int] | None, bool]:
-    """The shape of a row's values, and whether it may include padding. None if not known."""
-    if not is_shard:
-        return [int(v) for v in record.logicalShape], False
-    # All dimensions but the last fold into rows, as tt-metal folds tensors to 2D; unknown shards are stacked.
-    page_rows, page_columns = (prod(row.box[:-1]), row.box[-1]) if row.box else (len(row.pages), 1)
+def _page_shape(record, element_bytes: int | None) -> tuple[int, int]:
+    """Rows and columns of values in a page: a tile, or a row segment (not known if not decoded)."""
     if record.layout == "TILE":
-        tile_height, tile_width = (int(v) for v in record.tileShape)
-        return [page_rows * tile_height, page_columns * tile_width], True
-    if element_bytes is None:
-        return None, True
-    return [page_rows, page_columns * (int(record.pageSize) // element_bytes)], True  # a page is one row segment
+        return int(record.tileShape[0]), int(record.tileShape[1])
+    return 1, int(record.pageSize) // element_bytes if element_bytes else 0
 
 
-def _in_first_tile(record, is_shard: bool, count: int) -> bool:
-    """Whether a row's first PREVIEW_VALUES values are the start of its first tile's first row."""
-    if record.layout != "TILE":
-        return False
+def _real_part(record, row: _RowPages, is_shard: bool, height: int, width: int) -> tuple[list[int], int]:
+    """
+    Which rows of a row's row-major values, height x width as stored, are not padding, and how many of their first
+    columns are not. The tensor's matrices (its last two dimensions) follow each other every padded_shape[-2] rows, as
+    in tt-metal; a shard's pages tell where in the tensor its rows and columns are.
+    """
     logical = [int(v) for v in record.logicalShape]
-    # A tile is at least 16 values wide; a shard's rows are whole tiles wide.
-    return is_shard or (logical[-1] if logical else 1) >= min(PREVIEW_VALUES, count)
+    padded = [int(v) for v in record.paddedShape]
+    logical_height, logical_width = (logical[-2] if len(logical) >= 2 else 1), (logical[-1] if logical else 1)
+    padded_height = padded[-2] if len(padded) >= 2 else 1
+    if not is_shard:
+        return [i for i in range(height) if i % padded_height < logical_height], min(width, logical_width)
+    if not row.box:
+        return list(range(height)), width  # pages of an unknown shard shape: their padding cannot be told
+    page_height, page_width = _page_shape(record, element_size(str(record.dataType)))
+    pages_per_row = int(record.physicalShape[1]) // page_width
+    # The tensor's row of each row of pages, from the page that starts it.
+    page_rows = [
+        row.pages[r * row.box[-1]].host_page // pages_per_row * page_height for r in range(-(-height // page_height))
+    ]
+    rows = [
+        i for i in range(height) if (page_rows[i // page_height] + i % page_height) % padded_height < logical_height
+    ]
+    first_column = row.pages[0].host_page % pages_per_row * page_width
+    return rows, max(0, min(width, logical_width - first_column))
 
 
-def _preview_pages(record, row: _RowPages, is_shard: bool, count: int, element_bytes: int) -> int:
-    """How many of a row's first pages hold its first PREVIEW_VALUES values, when not just the first tile."""
+def _row_shape(record, row: _RowPages, is_shard: bool, include_padding: bool) -> list[int] | None:
+    """The shape of a row's values, without padding unless include_padding. None if not known."""
+    if not is_shard:
+        return [int(v) for v in (record.paddedShape if include_padding else record.logicalShape)]
+    # All dimensions but the last fold into rows, as tt-metal folds tensors to 2D; unknown shards are stacked.
+    page_height, page_width = _page_shape(record, element_size(str(record.dataType)))
+    if not page_width:
+        return None
+    page_rows, page_columns = (prod(row.box[:-1]), row.box[-1]) if row.box else (len(row.pages), 1)
+    height, width = page_rows * page_height, page_columns * page_width
+    if include_padding:
+        return [height, width]
+    rows, columns = _real_part(record, row, True, height, width)
+    return [len(rows), columns]
+
+
+def _preview_pages(
+    record, row: _RowPages, is_shard: bool, count: int, element_bytes: int, include_padding: bool
+) -> int:
+    """How many of a row's first pages hold its first PREVIEW_VALUES values: at least one."""
     wanted = min(PREVIEW_VALUES, count)
-    if wanted == 0:
-        return 0
-    if is_shard:
-        page_columns = row.box[-1] if row.box else 1
-        row_values = page_columns * (int(record.pageSize) // element_bytes)
-        return ceil(wanted / row_values) * page_columns
-    # Interleaved: the physical row that holds the last value wanted.
     logical = [int(v) for v in record.logicalShape]
     padded = [int(v) for v in record.paddedShape]
     height, width = (logical[-2] if len(logical) >= 2 else 1), (logical[-1] if logical else 1)
+    # A tile is at least 16 values wide; a shard's rows are whole tiles wide, as are a tensor's with its padding.
+    if wanted == 0 or record.layout == "TILE" and (is_shard or include_padding or width >= wanted):
+        return 1
+    if is_shard:
+        page_columns = row.box[-1] if row.box else 1
+        width = page_columns * _page_shape(record, element_bytes)[1]
+        columns = width if include_padding else _real_part(record, row, True, 1, width)[1]
+        return ceil(wanted / columns) * page_columns if columns else len(row.pages)
+    # Interleaved: the physical row that holds the last value wanted.
     padded_height = padded[-2] if len(padded) >= 2 else 1
     matrix, rest = divmod(wanted - 1, height * width)
     physical_row = matrix * padded_height + rest // width
@@ -288,27 +355,92 @@ def _preview_pages(record, row: _RowPages, is_shard: bool, count: int, element_b
     return (physical_row // tile_height + 1) * (int(record.physicalShape[1]) // tile_width)
 
 
-def _to_row_major(
-    record, data: bytes, element_bytes: int, is_shard: bool, box: list[int] | None, complete: bool
-) -> bytes:
-    """Row-major bytes of a row's pages: of a shard, row-major over box (stacked without one); if not complete, the
-    row's first pages, in whole rows of pages."""
+def _to_row_major(record, data: bytes, element_bytes: int, page_columns: int) -> bytes:
+    """Row-major bytes of whole rows of pages, page_columns pages to a row: TILE pages are untilized."""
+    if record.layout != "TILE":
+        return data  # a page is one row, or a part of one followed by the next part
     tile_shape = (int(record.tileShape[0]), int(record.tileShape[1]))
     face_shape = (int(record.faceShape[0]), int(record.faceShape[1]))
-    physical_height, physical_width = (int(v) for v in record.physicalShape)
-    is_tile = record.layout == "TILE"
-    if is_tile and (record.transposeWithinFace or record.transposeOfFaces):
+    if record.transposeWithinFace or record.transposeOfFaces:
         transposed = (bool(record.transposeWithinFace), bool(record.transposeOfFaces))
         data = untranspose_tiles(data, element_bytes, tile_shape, face_shape, *transposed)
+    return untilize(data, element_bytes, page_columns, tile_shape, face_shape)
+
+
+def _select(data: bytes, element_bytes: int, width: int, rows: list[int], columns: int) -> bytes:
+    """The first `columns` values of each of `rows`, of row-major data `width` values wide."""
+    row_bytes, kept = width * element_bytes, columns * element_bytes
+    return b"".join(data[i * row_bytes : i * row_bytes + kept] for i in rows)
+
+
+def _read_values(
+    record,
+    row: _RowPages,
+    pages: list[_Page],
+    regions: list,
+    device: Device,
+    element_bytes: int,
+    is_shard: bool,
+    include_padding: bool,
+) -> tuple[array, array]:
+    """
+    The values of a row's first pages (its first page, or whole rows of pages), row-major and without padding unless
+    include_padding; and where each is, as its position among the pages' values as stored.
+    """
+    data_type = str(record.dataType)
+    page_height, page_width = _page_shape(record, element_bytes)
+    data = _read_pages(record, regions, pages, device)
+    if data_type in BLOCK_FLOAT_BITS:
+        data = unpack_block_float(data, data_type, int(record.pageSize), page_height * page_width)
+    # The positions go through the same steps as the values.
+    positions = array("I", range(len(data) // element_bytes)).tobytes()
     if is_shard:
-        return untilize(data, element_bytes, box[-1] if box else 1, tile_shape, face_shape) if is_tile else data
-    if is_tile:
-        data = untilize(data, element_bytes, physical_width // tile_shape[1], tile_shape, face_shape)
-    if complete and len(data) != physical_height * physical_width * element_bytes:
-        raise ValueError(f"Read {len(data)} bytes of a tensor that is {physical_height} x {physical_width} on device")
-    padded_shape = [int(v) for v in record.paddedShape]
-    logical_shape = [int(v) for v in record.logicalShape]
-    return remove_padding(data, element_bytes, physical_width, padded_shape, logical_shape)
+        page_columns = row.box[-1] if row.box else 1
+    else:
+        page_columns = int(record.physicalShape[1]) // page_width
+    page_columns = min(page_columns, len(pages))  # only the first page may be read
+    width = page_columns * page_width
+    data = _to_row_major(record, data, element_bytes, page_columns)
+    positions = _to_row_major(record, positions, 4, page_columns)
+    if not include_padding:
+        rows, columns = _real_part(record, row, is_shard, len(positions) // (4 * width), width)
+        data = _select(data, element_bytes, width, rows, columns)
+        positions = _select(positions, 4, width, rows, columns)
+    return decode_values(data, data_type), array("I", positions)
+
+
+def _addresses(record, regions: list, pages: list[_Page], positions, device: Device, is_shard: bool) -> list[str]:
+    """Where each value is, from its position among the pages' values as stored (see _read_values)."""
+    data_type = str(record.dataType)
+    element_bytes = element_size(data_type)
+    page_height, page_width = _page_shape(record, element_bytes)
+    page_values = page_height * page_width
+    cores: dict[int, str] = {}
+    addresses = []
+    for position in positions:
+        page = pages[position // page_values]
+        k = position % page_values
+        if data_type in BLOCK_FLOAT_BITS:
+            value, half, exponent = block_float_offsets(k, data_type, int(record.pageSize), page_values)
+            part = "" if half is None else (" lo", " hi")[half]
+            address = f"{page.address + value:#x}{part} (exp {page.address + exponent:#x})"
+        else:
+            address = f"{page.address + k * element_bytes:#x}"
+        if not is_shard:  # its core, which Loc does not give
+            if page.region not in cores:
+                cores[page.region] = _shard_location(regions[page.region], device).to_str("noc0")
+            address = f"{cores[page.region]}:{address}"
+        addresses.append(address)
+    return addresses
+
+
+def _memory(record) -> str:
+    """Buffer, memory layout and page layout, with the tile if not 32x32: e.g. L1 HEIGHT_SHARDED TILE 32x16."""
+    layout = str(record.layout)
+    tile = [int(v) for v in record.tileShape]
+    if layout == "TILE" and tile != [32, 32]:
+        layout += f" {tile[0]}x{tile[1]}"
+    return f"{record.bufferType} {record.memoryLayout} {layout}"
 
 
 def _write_file(dump_dir: str, device: Device, row: TensorRow, data: bytes) -> str | None:
@@ -332,63 +464,59 @@ def _row(
     row_pages: _RowPages,
     regions: list,
     device: Device,
-    dump_dir: str | None,
-    max_tensor_values: int,
+    options: _Options,
 ) -> TensorRow:
     """The row of a whole interleaved tensor, or of one shard. Reads only the pages it shows or writes."""
     data_type = str(record.dataType)
-    element_bytes = element_size(data_type)
     is_shard = location is not None
-    shape, padded = _row_shape(record, row_pages, is_shard, element_bytes)
+    row_shape = _row_shape(record, row_pages, is_shard, options.include_padding)
+    start = row_pages.pages[0].address
+    core = "" if is_shard else f"{_shard_location(regions[row_pages.pages[0].region], device).to_str('noc0')}:"
     row = TensorRow(
         location=location,
         tensor_id=int(record.tensorId),
         names=[],
         used_by=[],
         made_by=None,
-        shard=row_pages.shard,
-        address=row_pages.pages[0].address,
         data_type=data_type,
-        shape=shape,
-        count=prod(shape) if shape is not None else None,
+        memory=_memory(record),
+        shard=row_pages.shard,
+        shape=[int(v) for v in (record.paddedShape if options.include_padding else record.logicalShape)],
+        shard_shape=row_shape if is_shard else None,
+        count=prod(row_shape) if row_shape is not None else None,
         values=None,
+        addresses=[f"{core}{start:#x}"],
         file=None,
-        padded=padded,
-        layout=str(record.layout),
-        buffer=str(record.bufferType),
-        memory=str(record.memoryLayout),
-        # An interleaved row may have only the pages it reads planned: it holds all of them.
-        num_bytes=(len(row_pages.pages) if is_shard else int(record.numPages)) * int(record.pageSize),
-        all_values=None,
+        address=start,
     )
 
+    element_bytes = element_size(data_type)
     if element_bytes is None or row.count is None:
         # Not decodable: the raw pages, if files are written.
-        if dump_dir is not None:
-            row.file = _write_file(dump_dir, device, row, _read_pages(record, regions, row_pages.pages, device))
+        if options.dump_dir is not None:
+            row.file = _write_file(options.dump_dir, device, row, _read_pages(record, regions, row_pages.pages, device))
         return row
 
     # Every value is read only if it is shown or written; otherwise the pages that hold the first ones.
-    complete = dump_dir is not None or row.count <= max_tensor_values
-    if not complete and _in_first_tile(record, is_shard, row.count):
-        data = _read_pages(record, regions, row_pages.pages[:1], device)
-        tile = _to_row_major(record, data, element_bytes, True, None, False)  # one tile, as a one-tile shard
-        values = decode_values(tile[: min(PREVIEW_VALUES, row.count) * element_bytes], data_type)
-    else:
-        pages = row_pages.pages
-        if not complete:
-            pages = pages[: _preview_pages(record, row_pages, is_shard, row.count, element_bytes)]
-        data = _read_pages(record, regions, pages, device)
-        row_major = _to_row_major(record, data, element_bytes, is_shard, row_pages.box, complete)
-        values = decode_values(row_major, data_type)
+    show_all = options.all_values and row.count <= options.max_tensor_values
+    complete = show_all or options.dump_dir is not None
+    pages = row_pages.pages
+    if not complete:
+        pages = pages[: _preview_pages(record, row_pages, is_shard, row.count, element_bytes, options.include_padding)]
+    reading = (regions, device, element_bytes, is_shard, options.include_padding)
+    values, positions = _read_values(record, row_pages, pages, *reading)
+    if len(values) < min(PREVIEW_VALUES, row.count) and len(pages) < len(row_pages.pages):
+        pages = row_pages.pages  # padding took the first pages' room
+        values, positions = _read_values(record, row_pages, pages, *reading)
     if complete and len(values) != row.count:
         raise ValueError(f"Decoded {len(values)} values; the shape holds {row.count}")
+    shown = len(values) if show_all else min(PREVIEW_VALUES, len(values))
     # "..." marks the values cut off, as in dump_running_operations' core lists.
-    row.values = values[:PREVIEW_VALUES].tolist() + (["..."] if row.count > PREVIEW_VALUES else [])
-    if row.count <= max_tensor_values:
-        row.all_values = values.tolist()
-    elif dump_dir is not None:
-        row.file = _write_file(dump_dir, device, row, values.tobytes())
+    more = ["..."] if shown < row.count else []
+    row.values = values[:shown].tolist() + more
+    row.addresses = _addresses(record, regions, pages, positions[:shown], device, is_shard) + more
+    if options.dump_dir is not None and shown < row.count:
+        row.file = _write_file(options.dump_dir, device, row, values.tobytes())
     return row
 
 
@@ -398,16 +526,15 @@ def _dump_tensor(
     metal_device_id: int,
     locations: list[str],
     addresses: list[int],
-    dump_dir: str | None,
-    max_tensor_values: int,
-    one_row: bool,
+    options: _Options,
+    first_row_only: bool,
+    warn: bool,
 ) -> list[TensorRow]:
     """
     The rows of one tensor on one device, which holds it. Of a sharded one, only those on `locations` and the shards
-    that hold one of `addresses`, if given (in L1, an address is on every core). With `one_row` and no `locations`,
-    only the row that holds the first page; with `one_row`, a failure is only a warning.
+    that hold one of `addresses`, if given (in L1, an address is on every core). With `first_row_only`, only the
+    row that holds the first page; with `warn`, a failure is only a warning.
     """
-    first_row_only = one_row and not locations
     wanted = {OnChipCoordinate.create(location, device) for location in locations}
     rows: list[TensorRow] = []
     for location, regions in _group_by_core(record, metal_device_id, device):
@@ -415,13 +542,11 @@ def _dump_tensor(
             continue
         where = "" if location is None else f" on {location.to_user_str()}"
         try:
-            below = (
-                None if location is not None else _interleaved_pages_needed(record, max_tensor_values, bool(dump_dir))
-            )
+            below = None if location is not None else _interleaved_pages_needed(record, options)
             planned = _plan_pages(record, regions, below)
-            row_pages = _row_pages(record, location is not None, planned)
+            row_pages = _row_pages(record, location is not None, planned, options.include_padding)
         except Exception as e:
-            _log_failure(device, record, where, e, one_row)
+            _log_failure(device, record, where, e, warn)
             continue
         for one in row_pages:
             if location is not None and addresses and not _pages_hold(record, regions, one.pages, addresses):
@@ -429,11 +554,11 @@ def _dump_tensor(
             if first_row_only and one.pages[0] != planned.get(0):
                 continue
             try:
-                rows.append(_row(record, location, one, regions, device, dump_dir, max_tensor_values))
+                rows.append(_row(record, location, one, regions, device, options))
             except TimeoutDeviceRegisterError:
                 raise
             except Exception as e:
-                _log_failure(device, record, where if one.shard is None else f"{where}, shard {one.shard}", e, one_row)
+                _log_failure(device, record, where if one.shard is None else f"{where}, shard {one.shard}", e, warn)
     return rows
 
 
@@ -459,14 +584,18 @@ def _pages_hold(record, regions: list, pages: list, addresses: list[int]) -> boo
     return any(_holds(record, regions[p.region], p.address, p.address + size, a) for p in pages for a in addresses)
 
 
-def holds_address(record, address: int) -> bool:
-    """Whether the tensor's memory holds the address, on any of its banks or cores."""
+def holds_address(record, address: int, include_padding: bool) -> bool:
+    """Whether the tensor's memory holds the address, on any of its banks or cores: with include_padding, also the part
+    of a shard past the tensor's edge."""
     size = int(record.alignedPageSize)
+    shard_pages = prod(int(v) for v in record.shardShapeInPages) if include_padding else 1  # 1 if not sharded
     regions = [*record.regions, *(region for chip in record.chipRegions for region in chip.regions)]
-    return any(
-        _holds(record, r, int(r.address) - int(r.devicePage) * size, int(r.address) + int(r.numPages) * size, address)
-        for r in regions
-    )
+    for region in regions:
+        start = int(region.address) - int(region.devicePage) * size
+        pages = ceil((int(region.devicePage) + int(region.numPages)) / shard_pages) * shard_pages
+        if _holds(record, region, start, start + pages * size, address):
+            return True
+    return False
 
 
 def _parse_number(option: str, text: str, example: str) -> int:
@@ -617,23 +746,28 @@ def _named_by_args(
     return found
 
 
-def _op_uses(args, context: Context, records: list) -> tuple[dict[int, list[str]], dict[int, str], dict[int, set]]:
+def _op_uses(
+    args, context: Context, records: list
+) -> tuple[dict[int, list[str]], dict[int, str], dict[int, set], dict]:
     """Tensor id -> the running ops that use it (as an op tensor, or through a named kernel arg), the op that made it
-    last, and the running kernels' arg names that point at it. Empty if not known."""
+    last, the running kernels' arg names that point at it, and the devices those ops run on (as Dev shows them). Empty
+    if not known."""
     try:
         bundle = get_operation_provider(args, context)
     except Exception as e:
         log_warning(f"Cannot tell which operations use or made the tensors: {escape(str(e))}")
-        return {}, {}, {}
+        return {}, {}, {}, {}
     index = _address_index(records)
     used_by: dict[int, list[str]] = {}
     arg_names: dict[int, set] = {}
+    running_on: dict[int, set[str]] = {}
     for op_id, op in sorted(bundle.aggregations.items()):
         label = _op_label(op_id, op.operation_name, op.trace_id)
         launch = bundle.runtime_id_to_operation.lookup(op_id)
         op_ids = set()
         for tensor_id, is_output, position in launch.tensors if launch is not None else []:
             op_ids.add(tensor_id)
+            running_on.setdefault(tensor_id, set()).update(op.device_labels)
             used_by.setdefault(tensor_id, []).append(f"{label}, {'output' if is_output else 'input'} {position}")
         recorded = launch.tensors_recorded if launch is not None else None
         program = next((p for p in _launched_programs(args, context) if int(p.runtimeId) == op_id), None)
@@ -643,6 +777,7 @@ def _op_uses(args, context: Context, records: list) -> tuple[dict[int, list[str]
         cores = _named_arg_cores(args, context).get(op_id, [])
         for arg_name, tensor_id in _named_by_args(args, context, cores, index, recorded, mesh_id):
             arg_names.setdefault(tensor_id, set()).add(arg_name)
+            running_on.setdefault(tensor_id, set()).update(op.device_labels)
             if tensor_id in op_ids:
                 continue  # listed as one of the op's tensors already, as a Metal 2.0 tensor:: arg is
             entry = f"{label}, arg {escape(arg_name)}"
@@ -663,7 +798,7 @@ def _op_uses(args, context: Context, records: list) -> tuple[dict[int, list[str]
         mem = root.get(tensor_id, tensor_id)
         newest[mem] = max(writer, newest.get(mem, writer))
     made_by = {tensor_id: newest[r][1] for tensor_id, r in root.items() if r in newest}
-    return used_by, made_by, arg_names
+    return used_by, made_by, arg_names, running_on
 
 
 def _on_cores(core: tuple[int, int], cores: set, core_ranges: list) -> bool:
@@ -726,13 +861,13 @@ def _tensors_named(names: dict[int, set[str]], wanted_names: list[str]) -> set[i
 
 def run(args, context: Context):
     dump_dir: str | None = args["--tensor-dump-directory"] or None
-    max_tensor_values = int(args["--max-tensor-values"])
     locations: list[str] = args["--loc"] or []
     tensor_ids = {_parse_number("--tensor-id", tensor_id, "1201") for tensor_id in args["--tensor-id"] or []}
     addresses = [_parse_number("--address", address, "0x16dfc0") for address in args["--address"] or []]
 
     wanted_names: list[str] = args["--arg-name"] or []
     dump_all = bool(args["--all-tensors"])
+    include_padding = bool(args["--include-padding"])
 
     # Without --tensor-id, --address, --arg-name or --all-tensors: the running ops' tensors, which are found first,
     # as are the names --arg-name asks for. Otherwise the ops are looked at only after the tensors asked for are read,
@@ -740,21 +875,20 @@ def run(args, context: Context):
     by_ops = not tensor_ids and not addresses and not wanted_names and not dump_all
     records = list(get_inspector_data(args, context).getTensors().tensors)
     ops_first = by_ops or bool(wanted_names)
-    used_by, made_by, names = _op_uses(args, context, records) if ops_first else ({}, {}, {})
+    used_by, made_by, names, running_on = _op_uses(args, context, records) if ops_first else ({}, {}, {}, {})
     if by_ops and not used_by:
         return None  # nothing to look up
     if ops_first:
         _program_arg_names(args, context, records, names)
     by_name = _tensors_named(names, wanted_names)
-    # Each tensor to dump, the addresses that picked it ([] for all of its rows), and whether it gets one row only.
-    # A tensor asked for gets all of its rows, also with --all-tensors. The others get one row each, and one that cannot
-    # be read is only a warning.
+    # Each tensor to dump, the addresses that picked it ([] for all of its rows), and whether a failure is only a warning:
+    # for one not asked for, which also gets one row with --all-tensors.
     selected: list[tuple] = []
     for record in records:
         tensor_id = int(record.tensorId)
         if tensor_id in tensor_ids or tensor_id in by_name:
             selected.append((record, [], False))
-        elif held := [address for address in addresses if holds_address(record, address)]:
+        elif held := [address for address in addresses if holds_address(record, address, include_padding)]:
             selected.append((record, held, False))
         elif dump_all or by_ops and tensor_id in used_by:
             selected.append((record, [], True))
@@ -775,16 +909,20 @@ def run(args, context: Context):
                 f"Cannot write to --tensor-dump-directory={escape(dump_dir)}: {escape(str(e))}. No files are written."
             )
             dump_dir = None
+    options = _Options(dump_dir, int(args["--max-tensor-values"]), bool(args["--all-values"]), include_padding)
 
     run_checks = get_run_checks(args, context)
     id_mapping = get_metal_device_id_mapping(args, context)
     results: list = []
-    for record, held, one_row in selected:
+    for record, held, warn in selected:
+        first_row_only = dump_all and warn and not locations
         tried: list[Device] = []  # devices that hold this tensor, tried before
 
         def dump(device: Device) -> list[TensorRow]:
-            # One row per tensor: the first device that holds it, even if it fails there.
-            if one_row and not locations and tried:
+            if by_ops:  # only the devices the op runs on, labeled as Dev shows them
+                if not {str(device.id), hex(device.unique_id)} & running_on.get(int(record.tensorId), set()):
+                    return []
+            elif first_row_only and tried:  # only the first device that holds it, even if it fails there
                 return []
             if not id_mapping.has_unique_id(device.unique_id):
                 return []
@@ -792,12 +930,12 @@ def run(args, context: Context):
             if metal_device_id not in record.chipIds:
                 return []
             tried.append(device)
-            return _dump_tensor(device, record, metal_device_id, locations, held, dump_dir, max_tensor_values, one_row)
+            return _dump_tensor(device, record, metal_device_id, locations, held, options, first_row_only, warn)
 
         # One check per tensor: a read that breaks a device keeps the rows of the tensors read before it.
         results += run_checks.run_per_device_check(dump) or []
     if not ops_first:
-        used_by, made_by, names = _op_uses(args, context, records)
+        used_by, made_by, names, _ = _op_uses(args, context, records)
         _program_arg_names(args, context, records, names)
     for result in results:
         result.result.names = [escape(name) for name in sorted(names.get(result.result.tensor_id, set()))]

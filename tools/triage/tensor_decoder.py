@@ -5,7 +5,9 @@
 """
 Helpers for dump_tensors that turn the bytes of a tensor read from a device back into values.
 
-A ROW_MAJOR page is one row. A TILE page is one tile, stored as its faces one after another, each row-major.
+A ROW_MAJOR page is one row. A TILE page is one tile, stored as its faces one after another, each row-major. A block
+float tile (BFLOAT8_B, BFLOAT4_B) stores the shared exponents of its values first, a byte per 16 values in that order,
+then the values: a sign and a mantissa each, a byte (BFLOAT4_B: half a byte, the low half first).
 """
 
 from array import array
@@ -13,9 +15,12 @@ from collections.abc import Iterable
 from itertools import product
 from math import prod
 
-# DataType -> array typecode (BFLOAT16: its raw bits). Block float, FP8 and microscaling formats are not decoded.
+# DataType -> array typecode (BFLOAT16: its raw bits; block float: once unpack_block_float made it float32). FP8 and
+# microscaling formats are not decoded.
 _ARRAY_TYPECODES: dict[str, str] = {
     "BFLOAT16": "H",
+    "BFLOAT8_B": "f",
+    "BFLOAT4_B": "f",
     "UINT8": "B",
     "INT8": "b",
     "UINT16": "H",
@@ -25,6 +30,9 @@ _ARRAY_TYPECODES: dict[str, str] = {
 }
 # Element size -> array typecode, to move whole elements around.
 _ELEMENT_TYPECODES = {1: "B", 2: "H", 4: "I"}
+# Block float type -> bits of a value: a sign, the rest mantissa.
+BLOCK_FLOAT_BITS = {"BFLOAT8_B": 8, "BFLOAT4_B": 4}
+_SHARED_EXPONENT_VALUES = 16
 
 
 def element_size(data_type: str) -> int | None:
@@ -122,35 +130,6 @@ def untilize(
     return b"".join(rows)
 
 
-def remove_padding(
-    physical_bytes: bytes,
-    element_size_bytes: int,
-    physical_width: int,
-    padded_shape: list[int],
-    logical_shape: list[int],
-) -> bytes:
-    """
-    Cut row-major data of the physical 2D shape down to logical_shape.
-
-    Same walk as tt-metal's decode: a dimension a shape lacks counts as 1, and the logical matrices
-    (last two dimensions) follow each other every padded_shape[-2] rows.
-    physical_bytes may hold only the first whole rows; the result then holds the logical rows among them.
-    """
-    logical_height = logical_shape[-2] if len(logical_shape) >= 2 else 1
-    logical_width = logical_shape[-1] if logical_shape else 1
-    padded_height = padded_shape[-2] if len(padded_shape) >= 2 else 1
-    row_bytes = physical_width * element_size_bytes
-    kept_bytes = logical_width * element_size_bytes
-    rows: list[bytes] = []
-    for matrix in range(prod(logical_shape[:-2])):
-        for row in range(logical_height):
-            start = (matrix * padded_height + row) * row_bytes
-            if start >= len(physical_bytes):
-                return b"".join(rows)  # the data was the tensor's first rows only
-            rows.append(physical_bytes[start : start + kept_bytes])
-    return b"".join(rows)
-
-
 def decode_values(data: bytes, data_type: str) -> array:
     """Decode the bytes of a data type element_size() knows."""
     values = array(_ARRAY_TYPECODES[data_type], data)
@@ -158,3 +137,44 @@ def decode_values(data: bytes, data_type: str) -> array:
         # A bfloat16 is the upper 16 bits of a float32.
         return array("f", array("I", (half << 16 for half in values)).tobytes())
     return values
+
+
+def _block_float_bits(code: int, exponent: int, bits: int) -> int:
+    """The float32 bits of a block float value, as tt-metal unpacks it (bfloat8.cpp, bfloat4.cpp)."""
+    mantissa_bits = bits - 1
+    sign, mantissa = code >> mantissa_bits, code & ((1 << mantissa_bits) - 1)
+    if mantissa == 0:
+        return sign << 31
+    shift = mantissa_bits - mantissa.bit_length()  # until its top bit is set, which a float32 leaves out
+    if shift > exponent:
+        return 0  # flushed to zero
+    mantissa = (mantissa << (shift + 1)) & ((1 << mantissa_bits) - 1)
+    return sign << 31 | (exponent - shift) << 23 | mantissa << (23 - mantissa_bits)
+
+
+def unpack_block_float(data: bytes, data_type: str, page_size: int, tile_values: int) -> bytes:
+    """Whole tiles of a block float type as float32, in the order the tiles store their values."""
+    bits = BLOCK_FLOAT_BITS[data_type]
+    exponent_bytes = page_size - tile_values * bits // 8
+    tables: dict[int, list[int]] = {}  # exponent -> the bits of each value code
+    unpacked = array("I")
+    for start in range(0, len(data), page_size):
+        exponents, codes = data[start : start + exponent_bytes], data[start + exponent_bytes : start + page_size]
+        for k in range(tile_values):
+            exponent = exponents[k // _SHARED_EXPONENT_VALUES]
+            if exponent not in tables:
+                tables[exponent] = [_block_float_bits(code, exponent, bits) for code in range(1 << bits)]
+            code = codes[k] if bits == 8 else codes[k // 2] >> 4 * (k % 2) & 0xF
+            unpacked.append(tables[exponent][code])
+    return unpacked.tobytes()
+
+
+def block_float_offsets(k: int, data_type: str, page_size: int, tile_values: int) -> tuple[int, int | None, int]:
+    """Where value k of a block float tile is, from the tile's start: its byte, which half of it (0 low, 1 high; None if
+    all of it), and its shared exponent's byte."""
+    bits = BLOCK_FLOAT_BITS[data_type]
+    exponent_bytes = page_size - tile_values * bits // 8
+    exponent = k // _SHARED_EXPONENT_VALUES
+    if bits == 8:
+        return exponent_bytes + k, None, exponent
+    return exponent_bytes + k // 2, k % 2, exponent
