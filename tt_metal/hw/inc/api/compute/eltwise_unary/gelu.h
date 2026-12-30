@@ -60,22 +60,25 @@ ALWI void gelu_tanh_tile_init() {
  * Intended as a fused-activation drop-in for matmuls that need the
  * tanh-GELU (e.g. F.gelu(approximate="tanh")).
  *
- * fast = false evaluates it in FP32 with the accurate tanh on Wormhole and with FP32 DEST. On Blackhole and Quasar
- * with BF16 DEST (is_fp32_dest_acc_en false) it runs a fitted kernel instead (ckernel_sfpu_gelu_tanh_bf16.h): the
- * same function as x / (1 + exp(-2u)), below 1 BF16 ULP of the exact value (max 0.51 ULP, measured on Blackhole)
- * except at inputs at or below -10.0625 and results within 2^-12 above the smallest normal, where it may give 0.
- * Wormhole and Blackhole give different bits there.
+ * With u = sqrt(2/pi) * (x + 0.044715 * x^3), the same function is x / (1 + exp(-2u)), which does not cancel for
+ * negative x.
  *
- * fast = true, for BF16 outputs, computes the same function as x / (1 + exp(-2u)) with a polynomial exp and
- * two Newton steps on the reciprocal: within 1 BF16 ULP of the FP32 tanh form where |GELU| >= 1e-3, and
- * without its cancellation in the negative tail.
+ * fast = false with FP32 DEST evaluates that form in FP32 on Wormhole and Blackhole, and the tanh form with the
+ * accurate tanh on Quasar. With BF16 DEST (is_fp32_dest_acc_en false), Wormhole runs the fast kernel with a scaled
+ * exponential that keeps the negative tail. Blackhole and Quasar run a fitted kernel (ckernel_sfpu_gelu_tanh_bf16.h):
+ * below 1 BF16 ULP of the exact value (max 0.51 ULP, measured on Blackhole) except at inputs at or below -10.0625
+ * and results within 2^-12 above the smallest normal, where it may give 0. Wormhole and Blackhole give different
+ * bits there.
+ *
+ * fast = true, for BF16 outputs, uses a polynomial exp and two Newton steps on the reciprocal: within 1 BF16 ULP of
+ * the FP32 tanh form where |GELU| >= 1e-3.
  *
  * Return value: None
  *
  * | Argument         | Description                                                                | Type     | Valid Range                                           | Required |
  * |------------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | tile_index       | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | fast             | x / (1 + exp(-2u)) instead of the FP32 tanh form                           | bool     |                                                       | False    |
+ * | fast             | BF16-grade x / (1 + exp(-2u)) without the scaled exponential               | bool     |                                                       | False    |
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool fast = false>

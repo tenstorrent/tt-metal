@@ -32,15 +32,9 @@ _VARIANTS = {
 # Per-(variant, dtype) ULP bound + tolerated-inputs list.
 #   tolerated_inputs = specific input values where +1 ULP above the bound is allowed.
 #
-# Tanh FP32 (400):
-#   The kernel uses `0.5 * x * (1 + tanh(scaled))`, which is torch's
-#   CPU FP32 implementation. The `(1 + tanh)` step is a `1 - tiny` cancellation
-#   that loses ~9-10 bits of FP32 precision: the result inherits the absolute
-#   precision of tanh at magnitude 1.0 (~1 FP32 ULP = 6e-8) regardless of how
-#   small `(1 + tanh)` actually is. For inputs like x = -3.117 the
-#   `(1 + tanh) ~ 1.6e-3`, where the ULP is 1.9e-10, so 6e-8 absolute = ~300
-#   FP32 ULPs. Computing via the sigmoid identity `x * sigmoid(2*scaled)`
-#   avoids cancellation but diverges from torch by a similar magnitude.
+# Tanh FP32:
+#   Wormhole and Blackhole evaluate x / (1 + exp(-2u)), which does not cancel for negative x, and are held to
+#   _TANH_FP32_ULP. The 400 in the table covers architectures that still evaluate 0.5 * x * (1 + tanh(u)).
 #
 # Tanh negative tail:
 #   Held to the same ULP bound as every other input. Below x = -10.06 the exact
@@ -55,6 +49,7 @@ _THRESHOLDS = {
     ("tanh", "fp32"): (400, []),
 }
 
+_TANH_FP32_ULP = 161
 _TANH_TAIL_OUTPUT_THRESHOLD = 5.0e-3
 _TANH_TAIL_ABS_TOLERANCE = 5.0e-7
 
@@ -129,7 +124,7 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     variant_enum, torch_approximate = _VARIANTS[variant_name]
     ulp_threshold, tolerated_inputs = _THRESHOLDS[(variant_name, dtype_name)]
     if (variant_name, dtype_name) == ("tanh", "fp32") and (is_wormhole_b0() or is_blackhole()):
-        ulp_threshold = 161
+        ulp_threshold = _TANH_FP32_ULP
 
     input_tensor, finite_mask = _all_inputs(torch_dtype)
 
@@ -452,16 +447,9 @@ def test_gelu_tanh_fast_param_inf_nan_and_saturation(device):
 def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     """Check GELU tanh near the end of the normal-output negative tail.
 
-    The kernel used to return exactly 0 below x = -6 and up to 200% off in [-6, -4]. The reference is the
-    cancellation-free x / (1 + exp(-2u)) in float64. The rounded float32 result
-    is checked through the final normal-output samples.
-
-    bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
-
-    | dtype | check                                    |
-    |-------|------------------------------------------|
-    | fp32  | relative error <= 2e-5 and <= 161 ULP on Wormhole and Blackhole |
-    | bf16  | <= 1 ULP from the correctly rounded value |
+    The reference is the cancellation-free x / (1 + exp(-2u)) in float64, checked through the final
+    normal-output samples. bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
+    float32 is held to a relative error of 2e-5 and to _TANH_FP32_ULP, bfloat16 to 1 ULP.
     """
     if torch_dtype == torch.bfloat16 and not (is_blackhole() or is_wormhole_b0()):
         pytest.skip("This architecture uses the original bfloat16 GELU tanh")
@@ -481,7 +469,7 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
         relative_error = (actual.double() - expected.double()).abs() / expected.double().abs()
         assert relative_error.max() <= 2e-5, f"max relative error {relative_error.max()}"
         if is_wormhole_b0() or is_blackhole():
-            assert int(ulp_distance(expected, actual).max()) <= 161
+            assert int(ulp_distance(expected, actual).max()) <= _TANH_FP32_ULP
     else:
         assert int(ulp_distance(expected, actual).max()) <= 1
 
