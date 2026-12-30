@@ -110,7 +110,10 @@ void kernel_main() {
                     off /*tile_dst_ct_offset*/,
                     false /*dense*/,
                     rt /*block_rt_dim*/>(
-                    out.template back<Out>(), c, off /*tile_dst_rt_offset*/, at_once ? r * full : 0);
+                    out.template back<Out>(),
+                    c /*block_c_index*/,
+                    off /*tile_dst_rt_offset*/,
+                    at_once ? r * full : 0 /*output_tile_index*/);
                 ckernel::tile_regs_release();
                 in.pop_front(rt * block / entry);
             }
@@ -137,7 +140,11 @@ void kernel_main() {
             for (std::uint32_t c = 0; c < full / block; ++c) {
                 if constexpr (at_once) {
                     ex::pack_untilize_src_to_dest_block<block, full>(
-                        in.template front<In>(), out.template back<Out>(), c, r * full + c * block, r * full);
+                        in.template front<In>(),
+                        out.template back<Out>(),
+                        c /*block_c_index*/,
+                        r * full + c * block /*input_tile_index*/,
+                        r * full /*output_tile_index*/);
                 } else {
                     in.wait_front(block / entry);
                     ex::pack_untilize_src_to_dest_block<block, full>(

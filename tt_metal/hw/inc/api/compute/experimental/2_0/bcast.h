@@ -86,7 +86,8 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
           false /*acc_to_dest*/,
           exact_col_bcast>()));
     if constexpr (bcast_type != BroadcastType::COL || exact_col_bcast || !keep_zero_sign) {
-        // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
+        // Program the Src zero-flag policy, as copy_init does: with keep_zero_sign the copy keeps bf16 -0.0, without
+        // it -0.0 becomes +0.0. Skipped only for the default COL broadcast (an add with zero) with keep_zero_sign.
         MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<
               LLKOperand<Format, Shape>::descriptor,
               DST_ACCUM_MODE,

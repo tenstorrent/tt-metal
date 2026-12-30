@@ -199,10 +199,14 @@ void run_reduce_case(distributed::MeshDevice& device, const ReduceCase& c) {
         want = rows;
     }
     const bool scalar_sum = c.dim == SCALAR && c.pool != MAX;  // 1024 bf16 partial sums
-    // An MX output rounds the result to its element width (MxFp8: 3 or 2 mantissa bits).
+    // An MX float output rounds the result to its mantissa: half a step is 1/8 of the value with 2 mantissa bits
+    // (MxFp8P), 1/16 with 3 (MxFp6R). MxInt8 is off by at most one step of its block scale, which is inside the
+    // absolute bound for inputs in [-1, 1).
     float rtol = scalar_sum ? 0.05f : 0.02f;
-    if (c.mx_out) {
+    if (c.mx_out && c.fmt == tt::DataFormat::MxFp8P) {
         rtol = 0.13f;
+    } else if (c.mx_out && c.fmt == tt::DataFormat::MxFp6R) {
+        rtol = 0.07f;
     }
     EXPECT_TRUE(tiles_close(got, want, rtol, scalar_sum ? 0.5f : 0.08f));
 }
