@@ -211,6 +211,7 @@ def test_isunique_sharded_input(case, dim, dtype, device):
     check(out, reference(x, dim, False))
 
 
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16])
 @pytest.mark.parametrize("dim", [None, 0, -1])
 @pytest.mark.parametrize(
     "shape, memory_config",
@@ -222,9 +223,9 @@ def test_isunique_sharded_input(case, dim, dtype, device):
     ],
     ids=["height", "width", "block", "nd"],
 )
-def test_isunique_sharded_tile_input(shape, memory_config, dim, device):
-    x = make_input(shape, dim, ttnn.int32)
-    out = run(x, ttnn.int32, device, dim, layout=ttnn.TILE_LAYOUT, input_memory_config=memory_config)
+def test_isunique_sharded_tile_input(shape, memory_config, dim, dtype, device):
+    x = make_input(shape, dim, dtype)
+    out = run(x, dtype, device, dim, layout=ttnn.TILE_LAYOUT, input_memory_config=memory_config)
     check(out, reference(x, dim, False))
 
 
