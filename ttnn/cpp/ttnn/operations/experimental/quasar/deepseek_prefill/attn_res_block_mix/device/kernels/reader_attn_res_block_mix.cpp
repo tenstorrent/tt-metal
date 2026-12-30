@@ -9,63 +9,72 @@
 // they never exist outside L1. Between groups it writes out the odd groups' partials, on its
 // own NoC.
 
+#include <array>
+#include <optional>
+#include <tuple>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_mix/device/kernels/attn_res_block_mix_items.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_mix/device/kernels/attn_res_block_mix_partials.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tile_column_dataflow.hpp"
 
 void kernel_main() {
-    constexpr uint32_t num_candidates = get_named_compile_time_arg_val("num_candidates");
-    constexpr uint32_t num_partials = get_named_compile_time_arg_val("num_partials");
-    constexpr uint32_t Ht = get_named_compile_time_arg_val("Ht");
-    constexpr uint32_t num_sites = get_named_compile_time_arg_val("num_sites");
-    constexpr uint32_t sites_per_group = get_named_compile_time_arg_val("sites_per_group");
-    constexpr uint32_t num_groups = get_named_compile_time_arg_val("num_groups");
-    constexpr uint32_t num_closed_sites = get_named_compile_time_arg_val("num_closed_sites");
-    constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
-    constexpr auto stats_args = TensorAccessorArgs<0>();
-    constexpr auto sealed_args = TensorAccessorArgs<stats_args.next_compile_time_args_offset()>();
-    constexpr auto partials_args = TensorAccessorArgs<sealed_args.next_compile_time_args_offset()>();
-    constexpr auto closed_args = TensorAccessorArgs<partials_args.next_compile_time_args_offset()>();
+    constexpr uint32_t num_candidates = get_arg(args::num_candidates);
+    constexpr uint32_t num_partials = get_arg(args::num_partials);
+    constexpr uint32_t Ht = get_arg(args::Ht);
+    constexpr uint32_t num_sites = get_arg(args::num_sites);
+    constexpr uint32_t sites_per_group = get_arg(args::sites_per_group);
+    constexpr uint32_t num_groups = get_arg(args::num_groups);
+    constexpr uint32_t num_closed_sites = get_arg(args::num_closed_sites);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr auto candidate_snapshot = get_arg(args::candidate_snapshot);
+    constexpr auto candidate_first_page = get_arg(args::candidate_first_page);
 
-    // Common args: the statistics, the partials, the closed sites' reads, then one
-    // (address, first page) pair per candidate.
-    constexpr uint32_t kCandidateArgs = 3;
+    // One accessor configuration reads every snapshot (the device operation checks that they agree), so a
+    // candidate's read differs from another's only in its snapshot's binding address.
+    constexpr auto sealed_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::sealed)>>::args;
+    const auto snapshot_addresses = std::apply(
+        [](auto... snapshot) {
+            return std::array<uint32_t, sizeof...(snapshot)>{
+                get_common_arg_val<uint32_t>(decltype(snapshot)::addr_crta_offset / sizeof(uint32_t))...};
+        },
+        tensor::sealed);
 
-    constexpr uint32_t cb_stats = get_named_compile_time_arg_val("cb_stats");
-    constexpr uint32_t cb_exp = get_named_compile_time_arg_val("cb_exp");
-    constexpr uint32_t cb_values = get_named_compile_time_arg_val("cb_values");
-    constexpr uint32_t cb_weights = get_named_compile_time_arg_val("cb_weights");
-    constexpr uint32_t cb_closed_mask = get_named_compile_time_arg_val("cb_closed_mask");
-    constexpr uint32_t cb_partials_odd = get_named_compile_time_arg_val("cb_partials_odd");
+    constexpr uint32_t cb_stats = dfb::stats;
+    constexpr uint32_t cb_values = dfb::values;
+    constexpr uint32_t cb_weights = dfb::weights;
     constexpr uint32_t stats_tile_bytes = get_tile_size(cb_stats);
     constexpr uint32_t value_tile_bytes = get_tile_size(cb_values);
 
     Noc noc;
-    CircularBuffer cb_stats_obj(cb_stats);
-    CircularBuffer cb_exp_obj(cb_exp);
-    CircularBuffer cb_values_obj(cb_values);
-    CircularBuffer cb_weights_obj(cb_weights);
-    CircularBuffer cb_partials_odd_obj(cb_partials_odd);
-    auto stats_accessor = TensorAccessor(stats_args, get_common_arg_val<uint32_t>(0));
-    auto partials_accessor = TensorAccessor(partials_args, get_common_arg_val<uint32_t>(1));
-    auto closed_accessor = TensorAccessor(closed_args, get_common_arg_val<uint32_t>(2));
+    DataflowBuffer cb_stats_obj(dfb::stats);
+    DataflowBuffer cb_exp_obj(dfb::exps);
+    DataflowBuffer cb_values_obj(dfb::values);
+    DataflowBuffer cb_weights_obj(dfb::weights);
+    DataflowBuffer cb_partials_odd_obj(dfb::partials_odd);
+    std::optional<DataflowBufferAnyPattern> cb_mask_obj;
+    auto stats_accessor = TensorAccessor(tensor::stats);
+    auto partials_accessor = TensorAccessor(tensor::partials);
+    auto closed_accessor = TensorAccessor(tensor::closed);
 
     if constexpr (num_closed_sites > 0) {
         // 1.0f in every row of a closed site's column (1 + r for site r), 0 elsewhere. Compute
         // holds it for every row.
-        CircularBuffer cb_mask_obj(cb_closed_mask);
-        cb_mask_obj.reserve_back(1);
-        dataflow_kernel_lib::zero_tile(cb_mask_obj);
+        constexpr uint32_t cb_closed_mask =
+            num_closed_sites > 0 ? uint32_t{*dfb::get_token_if_present<"closed_mask">()} : 0;
+        cb_mask_obj.emplace(*dfb::get_token_if_present<"closed_mask">());
+        cb_mask_obj->reserve_back(1);
+        dataflow_kernel_lib::zero_tile(*cb_mask_obj);
         for (uint32_t col = 1; col <= num_closed_sites; ++col) {
             dataflow_kernel_lib::fill_tile_column<cb_closed_mask, uint32_t>(
-                cb_mask_obj.get_write_ptr(), col, 0x3F800000);
+                cb_mask_obj->get_write_ptr(), col, 0x3F800000);
         }
-        cb_mask_obj.push_back(1);
+        cb_mask_obj->push_back(1);
     }
 
     for_each_attn_res_block_mix_item([&](const AttnResBlockMixItem& item) {
@@ -93,13 +102,11 @@ void kernel_main() {
         for (uint32_t i = 0; i < item.num_tiles(); ++i) {
             const uint32_t w = item.begin + i;
             for (uint32_t c = 0; c < num_candidates; ++c) {
-                const uint32_t address = get_common_arg_val<uint32_t>(kCandidateArgs + 2 * c);
-                const uint32_t first_page = get_common_arg_val<uint32_t>(kCandidateArgs + 2 * c + 1);
                 noc.async_read(
-                    TensorAccessor(sealed_args, address),
+                    TensorAccessor(sealed_args, snapshot_addresses[candidate_snapshot[c]]),
                     cb_values_obj,
                     value_tile_bytes,
-                    {.page_id = first_page + item.row * Wt + w},
+                    {.page_id = candidate_first_page[c] + item.row * Wt + w},
                     {.offset_bytes = offset});
                 offset += value_tile_bytes;
             }

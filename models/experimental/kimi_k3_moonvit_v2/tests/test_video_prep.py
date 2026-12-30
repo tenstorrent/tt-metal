@@ -123,7 +123,8 @@ def test_segments_resize_each_frame_as_an_image_at_the_frame_limit(config):
     assert [s.frame_indices for s in segments] == plan.chunks == [(0, 1, 3, 4), (5, 6, 8, 9)]
     assert [s.timestamp for s in segments] == ["00:00:00.000", "00:00:00.500"]
     assert [(s.first, s.last) for s in segments] == [(True, False), (False, True)]
-    size = (plan.frame.grid_w * 14, plan.frame.grid_h * 14)
+    p = config.patch_size
+    size = (plan.frame.grid_w * p, plan.frame.grid_h * p)
     for segment, grid in zip(segments, grids):
         assert (segment.size, segment.source_size, segment.n_tokens) == (size, (300, 200), plan.chunk_tokens)
         assert grid.shape == (4, size[1], size[0], 3)
@@ -191,8 +192,9 @@ def test_frames_resize_to_a_quarter_of_an_image(config):
     """The same 4K picture: as an image it keeps 156x276 patches, as a video frame it shrinks to 98x172."""
     picture = np.zeros((2160, 3840, 3), np.uint8)
     (segment,), (grid,) = _grids(picture[None], 30.0, config)
-    assert segment.size == (172 * 14, 98 * 14) and segment.n_tokens == 49 * 86
-    assert grid.shape == (1, 98 * 14, 172 * 14, 3)
+    p = config.patch_size
+    assert segment.size == (172 * p, 98 * p) and segment.n_tokens == 49 * 86
+    assert grid.shape == (1, 98 * p, 172 * p, 3)
     image = image_prep.resize_plan(3840, 2160, config)
     assert (image.grid_h, image.grid_w) == (156, 276)
 

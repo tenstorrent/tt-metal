@@ -6,6 +6,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -100,12 +101,17 @@ autograd::TensorPtr clip_grad_norm(
     if (groups.empty()) {
         throw std::logic_error("clip_grad_norm: no gradients to clip");
     }
-    // The gathers and error_if_nonfinite's read-back have only run on one host's mesh, so a mesh with devices on other
-    // hosts is refused rather than clipped by a norm that could miss their pieces.
+    // A replicated gradient needs no gather: every device sums its own copy, so data parallelism across hosts still
+    // gives every device the norm of the whole model. The gathers of sharded gradients have only run within one host's
+    // mesh, so on a mesh with devices on other hosts a sharded gradient is refused rather than risk a norm that misses
+    // pieces.
     const auto* mesh = groups.begin()->second.front().device();
-    if (distributed::spans_several_hosts(mesh->shape(), mesh->get_view().get_local_mesh_coord_range())) {
+    const bool any_sharded =
+        std::any_of(groups.begin(), groups.end(), [](const auto& group) { return !group.first.first.empty(); });
+    if (any_sharded && distributed::spans_several_hosts(mesh->shape(), mesh->get_view().get_local_mesh_coord_range())) {
         throw std::logic_error(
-            "clip_grad_norm: the gradients' mesh has devices on other hosts, which clipping does not support yet");
+            "clip_grad_norm: a gradient is sharded on a mesh with devices on other hosts, which clipping does not "
+            "support yet; replicated gradients (data parallelism across hosts) are supported");
     }
 
     // Each group's Sum[|g|^p] per device, gathered over the axes its gradients are sharded on: the gathered pieces add
@@ -134,7 +140,9 @@ autograd::TensorPtr clip_grad_norm(
     }
 
     if (error_if_nonfinite) {
-        // The norm alone (clip_grads without gradients), checked on every device before anything is scaled.
+        // The norm alone (clip_grads without gradients), checked on every device before anything is scaled. On a mesh
+        // over several hosts, reading it back gathers the other hosts' norms on the host, so every process must call
+        // clip_grad_norm, as data-parallel training does.
         const auto norms =
             core::to_xtensor(metal::clip_grads({}, pow_sums, max_norm, p_norm_type), core::IdentityComposer{});
         for (size_t device = 0; device < norms.size(); ++device) {

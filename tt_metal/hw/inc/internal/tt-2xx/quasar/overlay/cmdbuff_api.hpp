@@ -368,11 +368,15 @@ inline __attribute__((always_inline)) void idma_setup_as_atomic_accum_cmdbuf(boo
  *
  * @param fmt L1 atomic data format
  * @param disable_saturation Disable saturation of the accumulated result
- * @param atomic_op L1 atomic operation
+ * @param atomic_op L1 atomic operation; only L1_ATOMIC_OP_ACCUMULATE is allowed
  */
+// AIHWE-2605: through a command buffer only the accumulate operation works. The other L1 atomics (compare-and-swap,
+// swap, ...) need a request type this path cannot issue, and their error code cannot be returned.
+constexpr uint32_t L1_ATOMIC_OP_ACCUMULATE = 0x9;
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void l1_atomic_instr_cmdbuf(
     uint32_t fmt, bool disable_saturation, uint32_t atomic_op) {
+    ASSERT(atomic_op == L1_ATOMIC_OP_ACCUMULATE);
     TT_ROCC_CMD_BUF_L1_ACCUM_CFG_reg_u l1_atomic_instr;
     l1_atomic_instr.val = TT_ROCC_CMD_BUF_L1_ACCUM_CFG_REG_DEFAULT;
 
@@ -1571,8 +1575,15 @@ inline __attribute__((always_inline)) void idma_copy_cmdbuf(
  * @param len_bytes Length in bytes
  * @param trid Transaction ID
  * @param fmt L1 atomic data format
- * @param atomic_op L1 atomic operation
+ * @param atomic_op L1 atomic operation (see l1_atomic_instr_cmdbuf)
  */
+template <CmdBuf CMDBUF>
+inline __attribute__((always_inline)) bool idma_acked_cmdbuf(uint32_t trid);
+
+// AIHWE-6651: an iDMA copy and an iDMA accumulate in flight together on one VC are written to L1 with each other's
+// mode. The accumulate therefore runs alone: it starts only once every earlier iDMA transfer of both command buffers
+// is acked, and it is acked before this function returns. A transfer issued without wrapping keeps the transaction ID
+// it was given (0 by default), so the wait covers every ID, not only each buffer's own range.
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint64_t src_addr,
@@ -1580,7 +1591,11 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
+    for (uint32_t pending_trid = 0; pending_trid <= TT_ROCC_CMD_BUF_TR_ID_DATA_MASK; pending_trid++) {
+        while (!(idma_acked_cmdbuf<CMDBUF_0>(pending_trid) && idma_acked_cmdbuf<CMDBUF_1>(pending_trid))) {
+        }
+    }
     reset_cmdbuf<CMDBUF>();
     idma_setup_as_atomic_accum_cmdbuf<CMDBUF>();
     l1_atomic_instr_cmdbuf<CMDBUF>(fmt, /*disable_saturation=*/false, atomic_op);
@@ -1591,6 +1606,8 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     set_dest_cmdbuf<CMDBUF>(dest_addr);
     set_len_cmdbuf<CMDBUF>(len_bytes);
     issue_cmdbuf<CMDBUF>();
+    while (!idma_acked_cmdbuf<CMDBUF>(trid)) {
+    }
 }
 
 /*
@@ -2515,7 +2532,7 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_0(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
     return idma_l1_atomic_accum_cmdbuf<CMDBUF_0>(src_addr, dest_addr, len_bytes, trid, fmt, atomic_op);
 }
 inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_1(
@@ -2524,7 +2541,7 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_1(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
     return idma_l1_atomic_accum_cmdbuf<CMDBUF_1>(src_addr, dest_addr, len_bytes, trid, fmt, atomic_op);
 }
 inline __attribute__((always_inline)) void noc_atomic_increment_cmdbuf_0(

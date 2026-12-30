@@ -9,7 +9,6 @@
 #include "ttnn/operations/experimental/quasar/matmul/device/matmul_device_operation_types.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/matmul_1d_type.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::prim::qsr {
 

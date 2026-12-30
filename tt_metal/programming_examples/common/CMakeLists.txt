@@ -1,0 +1,4 @@
+add_library(programming_examples_common INTERFACE)
+add_library(ProgrammingExamples::Common ALIAS programming_examples_common)
+
+target_include_directories(programming_examples_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

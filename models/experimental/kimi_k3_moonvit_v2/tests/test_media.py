@@ -31,7 +31,7 @@ from models.experimental.kimi_k3_moonvit_v2.service.media import (
     _stub_rows,
     tokenizer_source,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+from models.experimental.kimi_k3_moonvit_v2.tests.media_helpers import (
     MEDIA_CONFIG,
     MEDIA_PAD,
     random_array,
@@ -39,7 +39,6 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     video_info,
     write_synthetic_tokenizer,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
 from models.experimental.kimi_k3_moonvit_v2.tt import video_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
@@ -271,6 +270,41 @@ def test_video_expansion(media):
     assert [token for segment_runs in runs for token, _ in segment_runs] == media.tokenizer.encode("".join(texts))
     slot = media.placeholder_token_ids["video"]
     assert [token for token, _ in runs[0]].count(slot) == 1 and slot != pad
+
+
+def mode_image(mode: str, width: int, height: int, transparency: bool = False, seed: int = 0) -> Image.Image:
+    """A random image of `mode`, optionally with the transparency information Pillow reads from a PNG tRNS chunk."""
+    rng = np.random.default_rng(seed)
+    if mode == "1":
+        image = Image.fromarray(rng.integers(0, 2, (height, width), dtype=np.uint8) * 255).convert("1")
+    elif mode == "I;16":
+        image = Image.frombytes(mode, (width, height), rng.bytes(2 * width * height))
+    else:
+        bands = len(Image.new(mode, (1, 1)).getbands())
+        image = Image.frombytes(mode, (width, height), rng.bytes(bands * width * height))
+    if mode in ("P", "PA"):
+        image.putpalette(rng.bytes(768))
+    if transparency:
+        # A palette alpha table, or a color key (one gray level for L, a three-channel tuple for RGB).
+        image.info["transparency"] = rng.bytes(256) if mode == "P" else image.getpixel((0, 0))
+    return image
+
+
+# (mode, transparency) of `mode_image`.
+NON_RGB = (
+    ("RGBA", False),
+    ("LA", False),
+    ("PA", False),
+    ("P", True),
+    ("L", True),
+    ("RGB", True),
+    ("L", False),
+    ("P", False),
+    ("1", False),
+    ("CMYK", False),
+    ("I;16", False),
+)
+NON_RGB_IDS = [f"{mode}{'+tRNS' if transparency else ''}" for mode, transparency in NON_RGB]
 
 
 @pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])
