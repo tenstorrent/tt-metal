@@ -583,7 +583,6 @@ inline void noc_async_read(
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..NOC_MAX_BURST_SIZE                    | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)                        | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                        | False    |
- * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number                      | False    |
  * | use_vc (template argument)        | Enable custom VC usage                             | bool      | True or False                            | False    |
  */
 // clang-format on
