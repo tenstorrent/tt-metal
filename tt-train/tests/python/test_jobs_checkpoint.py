@@ -271,7 +271,7 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     out.mkdir()
     ckpts = Checkpoints(CheckpointSettings(output_dir=str(out), format="tt", keep_last=1), {"k": 1}, fake_provider)
 
-    # Symlinked state/ and trainer_state.json are rejected by latest_state() and _is_complete_checkpoint().
+    # Symlinked state/ and trainer_state.json are rejected by _is_complete_checkpoint() and find_resume().
     ext = tmp_path / "external"
     ext.mkdir()
     (ext / "index.json").write_text("{}")
@@ -282,14 +282,16 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     sym_state.mkdir()
     (sym_state / "trainer_state.json").write_text("{}")
     (sym_state / "state").symlink_to(ext)
-    assert ckpts.latest_state() is None and not ckpts._is_complete_checkpoint(sym_state)
+    assert not ckpts._is_complete_checkpoint(sym_state)
+    with expect_error(ValueError, "no resumable state in newest checkpoint ckpt-step-10"):
+        ckpts.find_resume(20)
 
     sym_marker = out / "ckpt-step-11"
     sym_marker.mkdir()
     (sym_marker / "state").mkdir()
     (sym_marker / "state" / "index.json").write_text("{}")
     (sym_marker / "trainer_state.json").symlink_to(ext_marker)
-    assert ckpts.latest_state() is None and not ckpts._is_complete_checkpoint(sym_marker)
+    assert not ckpts._is_complete_checkpoint(sym_marker) and not ckpts._has_marker(sym_marker)
 
     # Pre-overwrite invalidation: trainer_state.json as directory raises ValueError; failing save unlinks old marker.
     bad_marker_dir = out / "ckpt-step-2"
@@ -312,7 +314,7 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     (existing / "state" / "index.json").write_text("{}")
     (existing / "state.partial-killed").mkdir()
     (existing / "trainer_state.json").write_text('{"step": 3}')
-    assert ckpts.latest_state() == str(existing)
+    assert ckpts._is_complete_checkpoint(existing)
 
     peft_fail = Checkpoints(
         CheckpointSettings(output_dir=str(out), format="peft", resume_state=True, keep_last=1),
@@ -331,7 +333,7 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     assert not (existing / "trainer_state.json").exists(), "failed overwrite must not commit trainer_state.json"
     assert not (existing / "state.partial-killed").exists(), "whole-dir cleanup removes killed state.partial-* dirs"
     assert (older / "trainer_state.json").is_file(), "older complete checkpoint must survive failed save"
-    assert peft_fail.latest_state() == str(older)
+    assert not peft_fail._is_complete_checkpoint(existing) and peft_fail._is_complete_checkpoint(older)
 
     # keep_last=1 rotation unlinks old trainer_state.json BEFORE shutil.rmtree runs, reserves one slot for the
     # just-saved step even when higher-step checkpoints exist, deletes all other complete checkpoints, leaves
@@ -688,10 +690,13 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     fresh_ckpts.clear_for_fresh()
     assert not (peft_only_dir / "ckpt-step-300").exists()
 
-    # TrainingJob.setup() with fresh=True preserves prior checkpoints on pre-device failure and clears them on success.
+    # TrainingJob.setup() with fresh=True preserves prior checkpoints on pre-device/build/source-overlap failures
+    # and clears + logs them only after build_trainer succeeds.
     fresh_job_dir = tmp_path / "fresh_job"
     (fresh_job_dir / "ckpt-step-8").mkdir(parents=True)
     (fresh_job_dir / "ckpt-step-8" / "trainer_state.json").write_text('{"step": 8}')
+    src_inside = fresh_job_dir / "base_model"
+    src_inside.mkdir()
     fresh_events: list[str] = []
 
     class _FreshMesh:
@@ -705,6 +710,8 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
         name = "fresh_test"
         config_key = "fresh_test_config"
         fail_prepare = True
+        fail_build = False
+        hf_source_dir: str | None = None
 
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fresh_test")
@@ -718,17 +725,24 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
             )
             if self.fail_prepare:
                 raise ValueError("pre-device check failed")
+
+            def _build_model():
+                if self.fail_build:
+                    raise RuntimeError("model build failed")
+                return BuiltModel(model="m", base="m", hf_source_dir=self.hf_source_dir)
+
             return PreparedRun(
                 strategy=self,
                 config=cfg,
                 seed=0,
                 mesh=_FreshMesh(),
-                model_provider=SimpleNamespace(tokenizer=None, build=lambda: BuiltModel(model="m", base="m")),
+                model_provider=SimpleNamespace(tokenizer=None, build=_build_model),
                 total_steps=1,
                 checkpoints=ck,
             )
 
         def build_trainer(self, prepared, built, callbacks):
+            fresh_events.append(f"build_trainer:exists={(fresh_job_dir / 'ckpt-step-8').exists()}")
             return SimpleNamespace(train=lambda: None)
 
     fresh_strat = _FreshStrat()
@@ -737,11 +751,65 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     with expect_error(ValueError, "pre-device check failed"):
         fj.setup({"training_config": {"fresh_test_config": {}}})
     assert (fresh_job_dir / "ckpt-step-8").is_dir(), "pre-device failure must not wipe checkpoints"
+
     fresh_strat.fail_prepare = False
-    fj.setup({"training_config": {"fresh_test_config": {}}})
+    fresh_strat.fail_build = True
+    with expect_error(RuntimeError, "model build failed"):
+        fj.setup({"training_config": {"fresh_test_config": {}}})
     fj.cleanup()
-    assert fresh_events == ["open:exists=False", "close"]
+    assert (fresh_job_dir / "ckpt-step-8").is_dir(), "failed model build must not wipe checkpoints"
+
+    fresh_strat.fail_build = False
+    fresh_strat.hf_source_dir = str(src_inside)
+    with expect_error(ValueError, "is inside training_config.checkpoint_dir"):
+        fj.setup({"training_config": {"fresh_test_config": {}}})
+    fj.cleanup()
+    assert (fresh_job_dir / "ckpt-step-8").is_dir(), "source inside checkpoint_dir must fail before fresh delete"
+
+    fresh_strat.hf_source_dir = None
+    fresh_events.clear()
+    with caplog.at_level(logging.INFO, logger="ttml.jobs.checkpoint"):
+        fj.setup({"training_config": {"fresh_test_config": {}}})
+    fj.cleanup()
+    assert fresh_events == ["open:exists=True", "build_trainer:exists=True", "close"]
     assert not (fresh_job_dir / "ckpt-step-8").exists()
+    assert any(
+        "checkpoint.fresh is true; clearing 1 prior checkpoint(s)" in r.getMessage() and "ckpt-step-8" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # _hash_examples iterates via range(len(split)), so a lazy dataset that ignores IndexError terminates cleanly;
+    # sft_run_config includes loss and model_save_interval for resume change logging.
+    from ttml.jobs.data import Examples
+    from ttml.jobs.strategies.sft import _hash_examples
+
+    class _LazyNoStopSplit:
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> dict:
+            return {"input_ids": [1, 2, idx], "labels": [-100, 2, idx]}
+
+    digest = _hash_examples(Examples(_LazyNoStopSplit(), None, 1))
+    assert len(digest) == 64
+    run_cfg_logged = sft_run_config(
+        read_config(
+            {
+                **job_config(out=tt_dir, fmt="tt", lora=False, model_save_interval=5),
+                "training_config": {
+                    **job_config(out=tt_dir, fmt="tt", lora=False, model_save_interval=5)["training_config"],
+                    "sft_config": {
+                        **job_config(out=tt_dir, fmt="tt", lora=False, model_save_interval=5)["training_config"][
+                            "sft_config"
+                        ],
+                        "loss": {"type": "cross_entropy", "options": {}},
+                    },
+                },
+            }
+        )
+    )
+    assert run_cfg_logged["model_save_interval"] == 5
+    assert run_cfg_logged["loss"] == {"type": "cross_entropy", "options": {}}
 
     # SFTStrategy.prepare() fails fast on mismatched resume state BEFORE building/loading the dataset provider.
     from ttml.jobs.strategies import get_strategy

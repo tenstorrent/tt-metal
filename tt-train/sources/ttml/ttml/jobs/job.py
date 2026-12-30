@@ -156,10 +156,6 @@ class TrainingJob:
         )
         self.total_steps = prepared.total_steps
 
-        # Clear prior checkpoints only after all pre-device checks passed and before opening hardware.
-        if prepared.checkpoints is not None and prepared.checkpoints.settings.fresh:
-            prepared.checkpoints.clear_for_fresh()
-
         # Open the device mesh, ensure gradients are enabled, then build the model (when provided) and trainer.
         prepared.mesh.open()
         self._mesh = prepared.mesh
@@ -172,6 +168,9 @@ class TrainingJob:
         if prepared.checkpoints is not None:
             prepared.checkpoints.built = self.built
         trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
+        # Clear prior checkpoints only after device open, model build, and trainer build all succeed.
+        if prepared.checkpoints is not None and prepared.checkpoints.settings.fresh:
+            prepared.checkpoints.clear_for_fresh()
         if prepared.resume_path is not None:
             step = trainer.load_checkpoint(prepared.resume_path)
             logger.info("resumed from %s at step %d", prepared.resume_path, step)

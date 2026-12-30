@@ -266,8 +266,10 @@ def _hash_examples(examples: "Examples") -> str:
         if split is None:
             digest.update(b"\x00")
             continue
-        digest.update(len(split).to_bytes(8, "little"))
-        for ex in split:
+        n = len(split)
+        digest.update(n.to_bytes(8, "little"))
+        for idx in range(n):
+            ex = split[idx]
             ids = np.asarray(ex["input_ids"], dtype=np.int64)
             lbs = np.asarray(ex["labels"], dtype=np.int64)
             digest.update(ids.size.to_bytes(8, "little"))
@@ -293,6 +295,8 @@ def sft_run_config(config: SFTSettings) -> dict[str, Any]:
         "lr_schedule_steps": run.lr_schedule_steps,
         "validation_batch_size": config.data.validation_batch_size,
         "optimizer": dict(config.optimizer),
+        "loss": {"type": config.loss.type, "options": dict(config.loss.options)} if config.loss is not None else None,
+        "model_save_interval": config.checkpoint.every if config.checkpoint is not None else 0,
         "checkpoint_format": config.checkpoint.format if config.checkpoint is not None else None,
     }
 

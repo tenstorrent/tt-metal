@@ -73,8 +73,9 @@ def _resolve_output_dir(value: Any) -> str:
 
 class CheckpointFormat(Block):
     """``sft_config.checkpoint`` fields: format (``peft``, ``hf`` or ``tt``), ``save_last``, ``resume_state``,
-    ``keep_last``, ``fresh`` (clear prior checkpoints instead of resuming or refusing), and optional
-    ``base_model_name_or_path``."""
+    ``keep_last``, ``fresh`` (clears all prior ``ckpt-step-*`` checkpoints in ``checkpoint_dir`` on every start —
+    including restarts after a crash, even with ``resume_state: true`` — instead of resuming or refusing them), and
+    optional ``base_model_name_or_path``."""
 
     format: Literal["peft", "hf", "tt"]
     save_last: StrictBool = True
@@ -405,19 +406,25 @@ class Checkpoints:
                 return False
         return True
 
-    def latest_state(self) -> Optional[str]:
-        """The newest committed checkpoint with a complete dcp state (excluding symlinks), or None."""
-        for _, path in reversed(self.checkpoints()):
-            state_dir = path / STATE_DIR
-            if self._has_marker(path) and not state_dir.is_symlink() and dcp.is_complete(str(state_dir)):
-                return str(path)
-        return None
-
     def clear_for_fresh(self) -> None:
-        """Remove existing ``ckpt-step-*`` directories when ``checkpoint.fresh: true`` was requested."""
+        """Remove existing ``ckpt-step-*`` directories when ``checkpoint.fresh: true`` was requested.
+
+        Runs on every start (after device open and trainer build), refuses ``hf_source_dir`` inside ``output_dir``
+        first, and logs the directories removed."""
         if not self.settings.fresh:
             return
-        for _, path in self.checkpoints():
+        if self.built is not None:
+            _check_source_not_in_output_dir(self.built.hf_source_dir, self.output_dir)
+        existing = [path for _, path in self.checkpoints()]
+        if not existing:
+            return
+        logger.info(
+            "checkpoint.fresh is true; clearing %d prior checkpoint(s) in %s: %s",
+            len(existing),
+            self.output_dir,
+            ", ".join(path.name for path in existing),
+        )
+        for path in existing:
             _remove_checkpoint_dir(path, strict=True)
 
     def warn_if_finished(self, resume_path: str, total_steps: int) -> None:

@@ -106,9 +106,6 @@ def validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], direc
         raise ValueError(f"checkpoint header in {directory!r} does not match expected header: " + "; ".join(mismatches))
 
 
-_validate_header = validate_header
-
-
 @dataclass
 class DcpCheckpointing:
     """Save and resume ``SFTTrainer`` runs into a checkpoint directory with dcp.
