@@ -7,7 +7,7 @@ Used by `.claude/scripts/run_test.sh` on a silicon hang. Also runnable
 standalone:
 
     python3 .claude/scripts/llk_triage.py --arch blackhole \
-        [--location 0,0] [--device-id 0]
+        [--location 0,0 | --workers N] [--device-id 0]
 
 Why a separate triage from tt-metal's tt-triage:
 tt-metal/tools/tt-triage.py reads device state through Metal's Inspector
@@ -70,7 +70,7 @@ from dataclasses import asdict
 KERNEL_COMPLETE = 0xFF
 KERNEL_STARTED = 0x00  # RESET_VAL written by BRISC/TRISC at kernel entry
 HOST_RESET = 0xA3  # written by reset_mailboxes() before each TRISC-boot test
-KERNEL_THREAD_MAILBOXES = {"Unpacker", "Math", "Packer", "Sfpu"}
+MAX_HUNG_REPORTS = 4  # full reports printed for a --workers scan
 
 # Maps each kernel-thread mailbox name to the RISC core that runs it.
 # Used to look up the right PC field when classifying "running vs stuck".
@@ -276,23 +276,14 @@ def _print_mailbox_state(
     for mb in mailbox_cls:
         try:
             val = read_word(location, mb.value, device_id=device_id)
-            if mb.name in KERNEL_THREAD_MAILBOXES:
-                # Kernel-thread mailbox: classify against the KERNEL_COMPLETE /
-                # RESET_VAL / HOST_RESET sentinels.
-                tag = _classify_mailbox(val)
-                print(f"  {mb.name:<14} @ 0x{mb.value:08X}  =  0x{val:08X}  ({tag})")
-                if tag == "KERNEL_STARTED":
-                    started.append(mb.name)
-                elif tag == "HOST_RESET":
-                    never_started.append(mb.name)
-                elif tag == "UNKNOWN":
-                    unknown.append(mb.name)
-            else:
-                # Not a kernel-thread mailbox, so not a completion sentinel. The
-                # current Mailboxes enums have only kernel-thread mailboxes.
-                print(
-                    f"  {mb.name:<14} @ 0x{mb.value:08X}  =  0x{val:08X}  (BRISC protocol)"
-                )
+            tag = _classify_mailbox(val)
+            print(f"  {mb.name:<14} @ 0x{mb.value:08X}  =  0x{val:08X}  ({tag})")
+            if tag == "KERNEL_STARTED":
+                started.append(mb.name)
+            elif tag == "HOST_RESET":
+                never_started.append(mb.name)
+            elif tag == "UNKNOWN":
+                unknown.append(mb.name)
         except Exception as exc:
             print(f"  {mb.name:<14} @ 0x{mb.value:08X}  =  READ_ERROR: {exc}")
     print()
@@ -323,6 +314,26 @@ def _print_tensix_cfg(location: str, device_id: int, get_tensix_state) -> None:
         print(f"  get_tensix_state failed: {exc}")
 
 
+def _find_hung_locations(
+    mailbox_cls, locations: list[str], device_id: int, read_word
+) -> list[str]:
+    """Return the cores where some kernel thread did not reach KERNEL_COMPLETE.
+    A core whose mailboxes cannot be read counts as hung."""
+    hung: list[str] = []
+    for location in locations:
+        try:
+            done = all(
+                read_word(location, mb.value, device_id=device_id) == KERNEL_COMPLETE
+                for mb in mailbox_cls
+            )
+        except Exception as exc:
+            print(f"  {location}: mailbox READ_ERROR: {exc}")
+            done = False
+        if not done:
+            hung.append(location)
+    return hung
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="LLK device triage via ttexalens (no Metal/Inspector required).",
@@ -339,6 +350,13 @@ def main() -> int:
         "--location",
         default="0,0",
         help="Tensix logical location 'x,y' (default: 0,0 — matches TestConfig)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Scan the cores of the first N xdist workers instead of --location, "
+        "and report the ones that did not finish",
     )
     parser.add_argument(
         "--device-id",
@@ -381,29 +399,51 @@ def main() -> int:
 
     print("=== LLK TRIAGE ===")
     print(f"Arch:     {args.arch}")
-    print(f"Location: {args.location}")
-    print(f"Device:   {args.device_id}")
-    print()
-
-    # Collect per-RISC debug state once up front. Two PC samples + the
-    # status flags are shared between the mailbox classifier (verdict per
-    # KERNEL_STARTED thread) and the dedicated `RISC debug state` section.
-    try:
-        risc_states = _collect_risc_states(
-            args.arch, args.location, args.device_id, check_context, convert_coordinate
+    locations = [args.location]
+    if args.workers > 0:
+        # The same worker-to-core map as the harness (tensix_location_for_worker).
+        from helpers.device import (  # type: ignore[import-not-found]
+            get_functional_tensix_locations,
         )
-    except Exception as exc:
-        print(f"[llk-triage] failed to collect per-RISC state: {exc}", file=sys.stderr)
-        risc_states = {}
 
-    _print_mailbox_state(
-        mailbox_cls, args.location, args.device_id, read_word_from_device, risc_states
-    )
-    print()
-    _print_risc_states(risc_states)
-    print()
-    _print_tensix_cfg(args.location, args.device_id, get_tensix_state)
-    print()
+        check_context()
+        scanned = get_functional_tensix_locations(args.device_id)[: args.workers]
+        hung = _find_hung_locations(
+            mailbox_cls, scanned, args.device_id, read_word_from_device
+        )
+        print(f"Scanned:  {len(scanned)} worker core(s)")
+        print(f"Unfinished cores: {', '.join(hung) or '(none)'}")
+        if len(hung) > MAX_HUNG_REPORTS:
+            print(f"Reporting the first {MAX_HUNG_REPORTS} of {len(hung)}")
+        locations = hung[:MAX_HUNG_REPORTS]
+
+    for location in locations:
+        print(f"Location: {location}")
+        print(f"Device:   {args.device_id}")
+        print()
+
+        # Collect per-RISC debug state once up front. Two PC samples + the
+        # status flags are shared between the mailbox classifier (verdict per
+        # KERNEL_STARTED thread) and the dedicated `RISC debug state` section.
+        try:
+            risc_states = _collect_risc_states(
+                args.arch, location, args.device_id, check_context, convert_coordinate
+            )
+        except Exception as exc:
+            print(
+                f"[llk-triage] failed to collect per-RISC state: {exc}",
+                file=sys.stderr,
+            )
+            risc_states = {}
+
+        _print_mailbox_state(
+            mailbox_cls, location, args.device_id, read_word_from_device, risc_states
+        )
+        print()
+        _print_risc_states(risc_states)
+        print()
+        _print_tensix_cfg(location, args.device_id, get_tensix_state)
+        print()
     print("=== END LLK TRIAGE ===")
     return 0
 

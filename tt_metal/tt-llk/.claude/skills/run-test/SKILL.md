@@ -37,7 +37,7 @@ Examples:
 
 ## Arguments
 
-- `<test_file>` — required, e.g. `test_sfpu_square_trisc3_quasar.py`
+- `<test_file>` — required, e.g. `test_sfpu_square_trisc3_quasar.py`. Several files that share arch and options can go in one run (not with `--test-id`); run perf tests alone
 - `--arch <arch>` — `quasar`, `blackhole`, `wormhole`. Required unless inferable (see below)
 - `--count` — collect the selected variants through the runner without
   compiling or opening a device. Reports compile-producer and consumer pytest
@@ -127,11 +127,10 @@ changing and on the last result. Work from the tt-llk root.
 | 1 | FAIL | Read the failing variants, then debug with `debug-kernel` |
 | 2 | COMPILE_FAIL | Read the first compiler error, then debug with `debug-kernel` |
 | 3 | ENV_ERROR | Missing environment, or the lock was not free in time. Fix the cause before a retry |
-| 4 | BAD_ARGS | Fix the invocation named in the `ERROR:` line. With `--perf` also: no perf variants selected, or a reused `--run-tag` |
+| 4 | BAD_ARGS | Fix what the `ERROR:` line names: the invocation, a selection without variants, or a reused `--run-tag` |
 | 5 | HANG | Read the `RUN_LLK_TESTS_HANG` block. The script has already killed the run and, on silicon, reset the card. Rerun only after changing something: the same hang comes back |
 
-`count` prints no verdict; report both the ELF and the runtime totals. `compile` returns
-pytest's own exit code.
+`count` prints no verdict; report both the ELF and the runtime totals.
 
 With `--perf`, report the directory from the `RUN_LLK_TESTS_PERF_REPORT` line. `partial`
 there means it is not a valid report. PASS does not mean the numbers are plausible: check
@@ -144,7 +143,8 @@ their error, and what you did not run.
 
 When `run_test.sh` detects a silicon hang (exit 5), after killing the
 consumer tree and before resetting the device, it runs `.claude/scripts/llk_triage.py`.
-Output appears in the `RUN_LLK_TESTS_HANG` block as:
+For a parallel `--perf` consumer it scans the core of every worker and reports
+the unfinished ones. Output appears in the `RUN_LLK_TESTS_HANG` block as:
 
 ```
 --- llk-triage ---
