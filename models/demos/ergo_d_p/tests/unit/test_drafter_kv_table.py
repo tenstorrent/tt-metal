@@ -22,8 +22,7 @@ from types import SimpleNamespace
 import ttnn
 from loguru import logger
 
-from models.demos.ergo_d_p.tests.common import MODEL_DIR
-from models.demos.ergo_d_p.tests.unit.test_drafter_kv_reference import DSPARK_DIR
+from models.demos.ergo_d_p.tests.common import DSPARK_DIR, MODEL_DIR
 from models.demos.ergo_d_p.tt.config import DsparkConfig, ErgoConfig
 from models.demos.ergo_d_p.tt.kv_migration import WindowRings, build_window_kv_chunk_table
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache, build_layer_map

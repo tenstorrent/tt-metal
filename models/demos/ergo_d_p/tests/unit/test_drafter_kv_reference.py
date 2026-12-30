@@ -24,25 +24,23 @@ Run (no device; the conftest is not needed):
 """
 
 import os
-from pathlib import Path
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.demos.ergo_d_p.tests.common import TRACE_DIR, num_tokens, trace_streams
+from models.demos.ergo_d_p.tests.common import DSPARK_DIR, TRACE_DIR, num_tokens, trace_streams
 from models.demos.ergo_d_p.tt.config import DsparkConfig
 from models.demos.ergo_d_p.tt.drafter import drafter_weights, dspark_tensors, pair_order
 from models.demos.ergo_d_p.tt.rope import ergo_cos_sin
 
-DSPARK_DIR = Path(os.environ.get("ERGO_DSPARK_PATH", "/mnt/weka/model-cache/scratch/amazon-fmr/Ergo-dspark"))
 TP = 8
 # Last 218 positions of a 102,400-token prompt.
 LATE_END = 102400
 # Exact: float64 on both sides, but the RoPE table's inverse frequencies are fp32.
 EXACT_PCC, EXACT_MAX_ABS = 0.999999, 1e-9
-# Device rounding: below the lowest measured (0.999992 bf16, 0.999963 bfp8).
+# Device rounding: margin under bf16 and bfp8 floors.
 DEVICE_PCC, BFP8_PCC = 0.99995, 0.9998
 
 

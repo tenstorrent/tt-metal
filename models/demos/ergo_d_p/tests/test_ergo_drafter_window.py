@@ -22,9 +22,17 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.ergo_d_p.tests.common import CACHE_ROOT, DEVICE_PARAMS, MESH_SHAPE, MODEL_DIR, TRACE_DIR, Prefill
+from models.demos.ergo_d_p.tests.common import (
+    CACHE_ROOT,
+    DEVICE_PARAMS,
+    DSPARK_DIR,
+    MESH_SHAPE,
+    MODEL_DIR,
+    TRACE_DIR,
+    Prefill,
+)
 from models.demos.ergo_d_p.tests.common import num_tokens, trace_streams
-from models.demos.ergo_d_p.tests.unit.test_drafter_kv_reference import BFP8_PCC, DSPARK_DIR, LATE_END, compare
+from models.demos.ergo_d_p.tests.unit.test_drafter_kv_reference import BFP8_PCC, LATE_END, compare
 from models.demos.ergo_d_p.tests.unit.test_drafter_kv_reference import reference_kv
 from models.demos.ergo_d_p.tt.config import DsparkConfig, ErgoConfig
 from models.demos.ergo_d_p.tt.drafter import (

@@ -35,6 +35,7 @@ from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 MODEL_DIR = Path(os.environ.get("ERGO_MODEL_PATH", "/mnt/weka/model-cache/scratch/amazon-fmr/Ergo-bf16"))
+DSPARK_DIR = Path(os.environ.get("ERGO_DSPARK_PATH", "/mnt/weka/model-cache/scratch/amazon-fmr/Ergo-dspark"))
 TRACE_DIR = Path(os.environ.get("ERGO_TRACE", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/trace-218"))
 LONG_TRACE_DIR = Path(os.environ.get("ERGO_LONG_TRACE", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/longdoc-15k"))
 CACHE_ROOT = Path(os.environ.get("ERGO_PREFILL_CACHE", "/mnt/weka/model-cache/scratch/ergo-prefill"))
