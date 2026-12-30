@@ -29,7 +29,7 @@ namespace ttml::ops::distributed {
  *
  * @param query Local query tensor (B, H, S_local, D)
  * @param key Local key tensor (B, G, S_local, D)
- * @param value Local value tensor (B, G, S_local, D)
+ * @param value Local value tensor (B, G, S_local, D_v); D_v may differ from D
  * @param mask Optional attention mask with shape (1, 1, S_local, S_full)
  *             where S_full = S_local * cp_size. Each device's mask contains
  *             attention values for its Q chunk attending to ALL K positions.
@@ -47,7 +47,7 @@ namespace ttml::ops::distributed {
  *             layer's.
  * The CP sharding is the ParallelismContext's (ContextParallelConfig::sharding), the same one RoPE and the token order
  * use. ZigZag requires mask_type Causal, S_local % 64 == 0, and tokens in zig-zag order.
- * @return Attention output tensor (B, H, S_local, D)
+ * @return Attention output tensor (B, H, S_local, D_v)
  *
  * Note: KV is passed in the ring (rather than Q) because in GQA, num_groups << num_heads,
  * making KV typically lighter to transfer.
