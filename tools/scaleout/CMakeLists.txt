@@ -326,9 +326,8 @@ if(ENABLE_DISTRIBUTED)
 
     target_link_libraries(run_mpi_stress_test PRIVATE OpenMPI::MPI)
 
-    # tt-run-rank: the wrapper tt-run starts each rank in (it stops the job when its rank dies), the guard tt-run starts
-    # next to the launcher (it stops the job when tt-run itself is killed), and the PMIx tool tt-run signals every rank
-    # with (PRRTE job control). Always built; the graceful parts need PMIx, taken from the MPI install that launches the
+    # tt-run-rank wraps each workload process. tt-run-guard watches the launcher and signals the MPI job.
+    # Always built; the graceful parts need PMIx, taken from the MPI install that launches the
     # job: the ULFM install tt_metal/distributed links, else the MPI it falls back to (find_package(MPI): every Open
     # MPI 5 installs its PMIx with it), else the distribution's libpmix. Header and library come from the same install.
     # Without PMIx it still wraps and guards, and tt-run forces a stop through the launcher instead of a graceful one.
@@ -361,40 +360,54 @@ if(ENABLE_DISTRIBUTED)
             NO_CACHE
         )
     endif()
-    add_executable(tt-run-rank)
-    target_sources(tt-run-rank PRIVATE src/tt_run_rank.cpp)
-    target_link_libraries(tt-run-rank PRIVATE Threads::Threads) # the guard's stderr drain
-    set_target_properties(
-        tt-run-rank
-        PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY
-                ${Metalium_BINARY_DIR}/tools/scaleout
-    )
-    if(TT_RUN_RANK_PMIX_INCLUDE AND TT_RUN_RANK_PMIX_LIB)
-        message(STATUS "tt-run-rank: PMIx from ${TT_RUN_RANK_PMIX_LIB}")
-        get_filename_component(_tt_run_rank_pmix_dir ${TT_RUN_RANK_PMIX_LIB} DIRECTORY)
-        target_compile_definitions(tt-run-rank PRIVATE TT_RUN_RANK_HAS_PMIX)
-        target_include_directories(tt-run-rank SYSTEM PRIVATE ${TT_RUN_RANK_PMIX_INCLUDE})
-        target_link_libraries(tt-run-rank PRIVATE ${TT_RUN_RANK_PMIX_LIB})
+    add_executable(tt-run-rank src/tt_run_rank.cpp)
+    add_executable(tt-run-guard src/tt_run_guard.cpp)
+    # Build both launcher tools when building the rank wrapper explicitly.
+    add_dependencies(tt-run-rank tt-run-guard)
+    foreach(tool IN ITEMS tt-run-rank tt-run-guard)
+        target_sources(
+            ${tool}
+            PRIVATE
+                src/tt_run_common.cpp
+                tt_run/rank_report_json.cpp
+        )
+        target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(
+            ${tool}
+            PRIVATE
+                Threads::Threads
+                nlohmann_json::nlohmann_json
+        )
         set_target_properties(
-            tt-run-rank
+            ${tool}
             PROPERTIES
-                BUILD_RPATH
-                    "${_tt_run_rank_pmix_dir}"
-                INSTALL_RPATH
-                    "${_tt_run_rank_pmix_dir}"
+                RUNTIME_OUTPUT_DIRECTORY
+                    ${Metalium_BINARY_DIR}/tools/scaleout
         )
-    else()
-        message(
-            WARNING
-            "tt-run-rank built without PMIx (no pmix_tool.h / libpmix in the MPI install): a failed rank is still named, "
-            "but the job is not stopped gracefully, a slow rank can be killed mid-close, and tt-run forces every stop"
-        )
+        if(TT_RUN_RANK_PMIX_INCLUDE AND TT_RUN_RANK_PMIX_LIB)
+            get_filename_component(_tt_run_rank_pmix_dir ${TT_RUN_RANK_PMIX_LIB} DIRECTORY)
+            target_compile_definitions(${tool} PRIVATE TT_RUN_RANK_HAS_PMIX)
+            target_include_directories(${tool} SYSTEM PRIVATE ${TT_RUN_RANK_PMIX_INCLUDE})
+            target_link_libraries(${tool} PRIVATE ${TT_RUN_RANK_PMIX_LIB})
+            set_target_properties(
+                ${tool}
+                PROPERTIES
+                    BUILD_RPATH
+                        "${_tt_run_rank_pmix_dir}"
+                    INSTALL_RPATH
+                        "${_tt_run_rank_pmix_dir}"
+            )
+        endif()
+    endforeach()
+    target_link_libraries(tt-run-rank PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT (TT_RUN_RANK_PMIX_INCLUDE AND TT_RUN_RANK_PMIX_LIB))
+        message(WARNING "tt-run tools built without PMIx: graceful MPI job control is unavailable")
     endif()
     if(TT_INSTALL)
         install(
             TARGETS
                 tt-run-rank
+                tt-run-guard
             RUNTIME
                 DESTINATION ${CMAKE_INSTALL_BINDIR}
                 COMPONENT metalium-runtime

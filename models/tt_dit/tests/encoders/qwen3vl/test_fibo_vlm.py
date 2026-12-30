@@ -15,7 +15,6 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.common.tt_ccl import default_topology
 from models.tt_dit.encoders.mrope import mrope_position_ids
 from models.tt_dit.parallel.config import EncoderParallelConfig, ParallelFactor
 from models.tt_dit.parallel.manager import CCLManager
@@ -53,7 +52,7 @@ def test_generation(
 ) -> None:
     tp_axis = 1
 
-    ccl_manager = CCLManager(mesh_device, topology=default_topology(mesh_device) or ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
     parallel_config = EncoderParallelConfig(
         tensor_parallel=ParallelFactor(factor=mesh_device.shape[tp_axis], mesh_axis=tp_axis),
     )

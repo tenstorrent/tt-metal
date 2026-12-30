@@ -9,18 +9,13 @@ SCHEDULE is 5 layers whose layers 1-2 run twice: 7 positions,
     position  0      1      2      3      4      5      6
     (layer,k) (0,0)  (1,1)  (2,1)  (1,2)  (2,2)  (3,0)  (4,0)
 
-so loop pass 1 is positions [1, 3), pass 2 is [3, 5), and pass 2 of layer L acks as L + 5.
+so loop pass 1 is positions [1, 3), pass 2 is [3, 5), and every pass acks its position.
 """
 
 import pytest
 
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
-from models.demos.common.prefill.runners.pass_schedule import (
-    PassSchedule,
-    RankSlice,
-    builds_kv_chunk_table,
-    loop_ack_id,
-)
+from models.demos.common.prefill.runners.pass_schedule import PassSchedule, RankSlice, builds_kv_chunk_table
 
 SCHEDULE = PassSchedule(passes=((0, 0), (1, 1), (2, 1), (1, 2), (2, 2), (3, 0), (4, 0)), num_layers=5)
 # Four ranks: prelude, loop pass 1, loop pass 2, coda (the GLM-5.4 placement in small).
@@ -69,21 +64,6 @@ def test_rank_slice_rejects_a_cut_loop_pass(first, count, match, expect_error):
         SCHEDULE.rank_slice(first, count)
 
 
-def test_ack_ids_give_each_later_pass_its_own_ids():
-    assert [loop_ack_id(1, k, 5) for k in (0, 1, 2, 3)] == [1, 1, 6, 11]
-    assert SCHEDULE.ack_ids(0, 7) == [0, 1, 2, 6, 7, 3, 4]
-    assert [SCHEDULE.ack_ids(*rank) for rank in SPLIT] == [[0], [1, 2], [6, 7], [3, 4]]
-    # A completion reader takes layer ids in [0, bound): the bound covers pass 2's ids.
-    assert SCHEDULE.ack_id_bound == 8
-
-
-# The runner logs each rank's ack ids as these runs (acks=), which the CI summary times its stages by.
-def test_ack_ranges_are_runs_of_consecutive_ids_in_run_order():
-    assert [SCHEDULE.ack_ranges(*rank) for rank in SPLIT] == [[(0, 1)], [(1, 3)], [(6, 8)], [(3, 5)]]
-    # One rank over every position (GLM-5.4 SC1): pass 2 jumps past the layers, the coda comes back.
-    assert SCHEDULE.ack_ranges(0, 7) == [(0, 3), (6, 8), (3, 5)]
-
-
 def test_a_looped_model_publishes_no_kv_table(expect_error):
     """A plain model always builds the KV chunk table; a looped one never does, and refuses a run that asks for
     KV migration rather than leaving it silently unmigrated."""
@@ -97,18 +77,47 @@ def test_a_looped_model_publishes_no_kv_table(expect_error):
 @pytest.mark.parametrize("mtp_levels", [0, 1], ids=["trunk", "mtp1"])
 def test_looped_layer_completion_layout_per_rank(mtp_levels):
     """Every position acks once per chunk, under its ack id, ranks in position order; the last rank's extra rows
-    (MTP) take ids from num_layers on."""
+    (MTP) take ids from the end of the schedule."""
     layouts = [layer_completion_layout(SPLIT, r, extra_layers=mtp_levels, pass_schedule=SCHEDULE) for r in range(4)]
     assert {lay.completions_per_chunk for lay in layouts} == {7 + mtp_levels}
     assert [lay.rank_first_record for lay in layouts] == [0, 1, 3, 5]
     assert [lay.rank_record_count for lay in layouts] == [1, 2, 2, 2 + mtp_levels]
-    assert [lay.rank_layer_ids for lay in layouts] == [[0], [1, 2], [6, 7], [3, 4] + [5] * mtp_levels]
+    assert all(not lay.rank_layer_ids for lay in layouts)  # dense, from rank_first_record
 
 
-def test_extra_rows_must_not_reach_the_loop_ack_ids(expect_error):
-    # Two extra rows take ids 5 and 6; 6 is pass 2 of layer 1.
-    with expect_error(AssertionError, r"extra rows \[6\] collide with loop pass ack ids"):
-        layer_completion_layout(SPLIT, 3, extra_layers=2, pass_schedule=SCHEDULE)
+def test_single_stage_extra_rows_follow_every_pass():
+    layout = layer_completion_layout([(0, 7)], 0, extra_layers=2, pass_schedule=SCHEDULE)
+    assert layout.rank_first_record == 0 and layout.rank_record_count == 9
+    assert not layout.rank_layer_ids
+
+
+def test_mtp_after_a_shortened_trunk(monkeypatch):
+    """Run six of seven positions. Two extra records at IDs 7 and 8 need a bound of nine."""
+    from models.demos.common.prefill.runners import prefill_producer as producer
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import ChunkCoverage, Completion
+
+    monkeypatch.setattr(producer, "PASS_SCHEDULE", SCHEDULE)
+    monkeypatch.setattr(producer, "NUM_LAYERS", 6)
+    monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 6)
+    monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 2)
+    layout = layer_completion_layout([(0, 6)], 0, extra_layers=2, pass_schedule=SCHEDULE)
+    assert layout.rank_layer_ids == [0, 1, 2, 3, 4, 5, 7, 8]
+    count = producer._completion_layers_per_chunk(None)
+    bound = producer._completion_layer_bound(count)
+    assert count == layout.completions_per_chunk == 8 and bound == 9
+    coverage = ChunkCoverage((0, 0, 32))
+    for position in layout.rank_layer_ids:
+        coverage.add_span(Completion(0, 0, 32, position, position + 1, 0), bound)
+    assert coverage.is_complete(count)
+
+
+def test_shortened_final_rank_keeps_global_ids():
+    # The first three ranks cover positions 0–4. Skip the last coda position (6).
+    split = [*SPLIT[:-1], (5, 1)]
+    last = layer_completion_layout(split, 3, extra_layers=2, pass_schedule=SCHEDULE)
+    assert (last.rank_first_record, last.rank_record_count) == (5, 3)
+    assert last.rank_layer_ids == [5, 7, 8]
+    assert last.completions_per_chunk == 8
 
 
 def test_a_looped_layout_acks_every_position(expect_error):

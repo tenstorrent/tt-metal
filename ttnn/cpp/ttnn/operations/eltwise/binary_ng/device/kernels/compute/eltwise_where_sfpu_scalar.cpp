@@ -10,17 +10,18 @@
 #include "eltwise_utils_sfpu.hpp"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    const uint32_t scalar_value = get_arg_val<uint32_t>(3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t scalar_value = get_arg(args::scalar);
     const auto scalar_val = reinterpret_cast<const float*>(&scalar_value);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
-    DataflowBuffer dfb_in0(tt::CBIndex::c_0);
-    DataflowBuffer dfb_in1(tt::CBIndex::c_1);
-    DataflowBuffer dfb_out(tt::CBIndex::c_2);
+    DataflowBuffer dfb_in0(dfb::in_a);
+    DataflowBuffer dfb_in1(dfb::in_b);
+    DataflowBuffer dfb_out(dfb::out);
 
     compute_kernel_hw_startup(dfb_in0.get_id(), dfb_out.get_id());
     copy_init(dfb_in0.get_id());

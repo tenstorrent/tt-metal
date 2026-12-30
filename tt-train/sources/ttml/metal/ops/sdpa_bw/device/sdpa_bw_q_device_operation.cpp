@@ -145,6 +145,13 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         qS,
         kS);
 
+    const uint32_t heads_per_item = operation_attributes.heads_per_item;
+    TT_FATAL(
+        heads_per_item == 0U || (qH / kH) % heads_per_item == 0U,
+        "SDPABackwardQ: heads_per_item {} must divide the {} query heads per key/value head",
+        heads_per_item,
+        qH / kH);
+
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
     // Validate attn_output shape: must match grad_output (B, H, S, vE)
@@ -366,6 +373,7 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
     const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    uint32_t heads_per_item,
     const std::vector<uint32_t>& tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
@@ -382,6 +390,7 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .u_scaler = true,
             .grad_gate = gate.has_value(),
             .gated_grad_output = gate.has_value()}),
+        .heads_per_item = heads_per_item,
         .tile_ranges = tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{

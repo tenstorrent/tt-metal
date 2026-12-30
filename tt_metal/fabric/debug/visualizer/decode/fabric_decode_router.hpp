@@ -4,7 +4,8 @@
 
 // The router stage: one router decoded from its capture in one walk of its regions. Each region is read as its type,
 // decoded into a typed DecodedRegion variant, counted in the router's coverage, and checked for findings. Then the
-// router's analyses: activity, directions, handshakes, code profiling timers, telemetry statistics, and header slots.
+// router's analyses: activity, directions, handshakes, code profiling timers, telemetry statistics, header slots, and
+// slot states.
 
 #pragma once
 
@@ -29,6 +30,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_slot_states.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_uncredited_at_peer.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
@@ -212,9 +214,19 @@ struct RouterAnalysis {
 
 // A sender channel's analysis.
 struct SenderChannelAnalysis {
+    // From the channel progress log. Null when the router was built with the log off, or the channel has no slots or
+    // no ERISC with a log runs it.
+    std::optional<SenderSlots> slots;
     // From the rank's uncredited at peer analysis. Null where the channel isn't fed by a sibling of this rank, or it
     // has none.
     std::optional<UncreditedAtPeer> uncredited_at_peer;
+};
+
+// A receiver channel's analysis.
+struct ReceiverChannelAnalysis {
+    // From the channel progress log. Null when the router was built with the log off, or the channel has no slots or
+    // no ERISC with a log runs it.
+    std::optional<ReceiverSlots> slots;
 };
 
 // Everything decode produces for one router, written under decoded.routers[<path>].
@@ -227,6 +239,8 @@ struct DecodedRouterData {
     RouterAnalysis analysis;
     // Indexed [vc][channel], matching manifest::RouterChannels::senders. decode_rank fills uncredited_at_peer.
     std::vector<std::vector<SenderChannelAnalysis>> sender_channel_analyses;
+    // Indexed [vc][channel], matching manifest::RouterChannels::receivers.
+    std::vector<std::vector<ReceiverChannelAnalysis>> receiver_channel_analyses;
     // Each ERISC's handshake whose region capture read in full.
     std::vector<EriscHandshake> handshakes;
     // Each ERISC's code profiling timers that are on, where it has a code_profiling region.
@@ -246,8 +260,8 @@ struct DecodedRouter {
     // The router's manifest entry, in the facts the rank was decoded from.
     const manifest::Router* router = nullptr;
     DecodedRouterData data;
-    // What decode found about the router: what capture recorded, then its regions', then its directions'. decode_rank
-    // moves them into the rank's findings.
+    // What decode found about the router: what capture recorded, then its regions', then its directions' and its slot
+    // states'. decode_rank moves them into the rank's findings.
     std::vector<Finding> findings;
 };
 

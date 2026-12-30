@@ -127,7 +127,8 @@ inline uint32_t prepare_worker_completion_signal(
 
     if (wait_for_go) {
         WAYPOINT("FGW");
-        while (current_go_message(mailboxes)->signal != RUN_MSG_GO);
+        while (current_go_message(mailboxes)->signal != RUN_MSG_GO) {
+        }
         WAYPOINT("FGD");
     }
 

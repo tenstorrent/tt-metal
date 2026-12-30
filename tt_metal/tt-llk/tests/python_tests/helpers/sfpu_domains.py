@@ -1222,6 +1222,10 @@ _BINARY_SPECIALS_NOT_READY: frozenset[MathOperation] = frozenset(
         MathOperation.SfpuAtan2,
         # A Blackhole kernel only: the nightly edges sweep builds every board.
         MathOperation.SfpuGegluTanh,
+        MathOperation.SfpuClampedSiluGlu,
+        MathOperation.SfpuSituGlu,
+        # Also writes the score over operand A, which the edges driver does not model.
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
         MathOperation.SfpuLogaddexp,
         MathOperation.SfpuLogaddexp2,
         MathOperation.SfpuMask,

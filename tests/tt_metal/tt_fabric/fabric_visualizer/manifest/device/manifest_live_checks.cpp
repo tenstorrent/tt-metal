@@ -149,15 +149,27 @@ void expect_diagnostic_buffer(
     EXPECT_EQ(member->num_elements * member->element_size, region.size_bytes);
 }
 
-// The diagnostic buffers the kernel is fed are where the builder's buffer map puts them, and the router records a
-// channel trimming capture exactly when the builder allocated one. notify_worker_src is where the builder's config puts
-// it.
+// The config the builder built a router from, as the router builder picks it (compute_mesh_router_builder.cpp): with
+// the tensix MUX extension, a router that gets a tensix builder (any not on a dispatch link) has its direction's
+// config, and every other router the shared one.
+const FabricEriscDatamoverConfig& get_router_config(const RouterEntry& entry) {
+    const FabricTensixConfig tensix_config = control_plane().get_fabric_tensix_config();
+    const bool gets_tensix_builder = tensix_config != FabricTensixConfig::DISABLED && !entry.router->link.dispatch_link;
+    return builder_context().get_fabric_router_config(
+        gets_tensix_builder ? tensix_config : FabricTensixConfig::DISABLED,
+        manifest::parse_router_path(entry.path).key.direction);
+}
+
+// The diagnostic buffers the kernel is fed are where the buffer map of the router's config puts them, and the router
+// records a channel trimming capture and a channel progress log exactly when that config allocated them.
+// notify_worker_src is where the config puts it.
 void check_router_diagnostics(const std::vector<RouterEntry>& routers) {
-    const auto& context = builder_context();
-    const auto buffers = context.get_telemetry_and_metadata_buffer_map();
-    const auto notify_address = context.get_fabric_router_config().notify_worker_of_read_counter_update_src_address;
-    const bool capture = buffers.channel_trimming_capture.is_enabled();
     for (const auto& entry : routers) {
+        const FabricEriscDatamoverConfig& config = get_router_config(entry);
+        const auto buffers = config.get_telemetry_and_metadata_buffer_map();
+        const auto notify_address = config.notify_worker_of_read_counter_update_src_address;
+        const bool capture = buffers.channel_trimming_capture.is_enabled();
+        const bool progress_log = buffers.channel_progress_log.is_enabled();
         const auto& fields_by_erisc = entry.router->fields;
         for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
             SCOPED_TRACE(fmt::format("{} erisc{}", entry.path, erisc));
@@ -168,6 +180,11 @@ void check_router_diagnostics(const std::vector<RouterEntry>& routers) {
             if (capture) {
                 expect_diagnostic_buffer(
                     fields.channel_trimming_capture, "channel_trimming_capture", buffers.channel_trimming_capture);
+            }
+            EXPECT_EQ(fields.channel_progress_log_enabled, progress_log);
+            if (progress_log) {
+                expect_diagnostic_buffer(
+                    fields.channel_progress_log, "channel_progress_log", buffers.channel_progress_log);
             }
             if (notify_address == 0) {
                 EXPECT_FALSE(fields.notify_worker_src.has_value());

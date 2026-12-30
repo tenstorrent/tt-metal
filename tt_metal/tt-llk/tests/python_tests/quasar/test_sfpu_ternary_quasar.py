@@ -18,12 +18,13 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
-    QuasarSfpuVariant,
     _resolve_quasar_fpu_sfpu_variant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -36,6 +37,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    SFPU_TERNARY_SCALAR,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -118,6 +120,10 @@ def get_valid_formats_dest_acc():
     )
 
 
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+WHERE_FLOAT_VARIANTS = get_valid_formats_dest_acc()
+
+
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
 # Condition regimes are data patterns, not distinct MOPs; pin mixed.
 # Lists (not tuples): helpers.param_config.parametrize treats a tuple as one value.
@@ -129,6 +135,9 @@ SFPU_WHERE_INPUT_DIMENSIONS = [[64, 64], [128, 64]]
 
 # Dest tile (relative to DST_INDEX) that where writes and PACK reads when it is not in0.
 SFPU_WHERE_SEPARATE_OUT_TILE = 3
+# where ignores the addcmul/addcdiv scalar. It is the float ternary rows' 2.0f (fp32 bits), so the
+# where and float ternary perf rows of perf_sfpu_ternary_quasar.py share one CSV schema.
+_SFPU_TERNARY_SCALAR_BITS = 0x40000000
 
 
 @dataclass
@@ -243,6 +252,7 @@ def _run_where_quasar(
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
             SFPU_WHERE_OUT_TILE(out_tile),
+            SFPU_TERNARY_SCALAR(_SFPU_TERNARY_SCALAR_BITS),
         ],
         "runtimes": [
             # Result tiles: perf normalizes per result tile, as on Wormhole/Blackhole.
@@ -311,13 +321,15 @@ def _run_where_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
 def test_sfpu_ternary_quasar(
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     test_case,
     vector_mode,
     input_dimensions,
@@ -346,8 +358,9 @@ def test_sfpu_ternary_quasar(
     keep the cond tile (`out_tile` 0) or cleared Dest (`out_tile` != 0), which
     is asserted to read 0.
     """
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
+    format_variant = select_quasar_sfpu_variant(
+        WHERE_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     torch_format_in = format_dict[formats.input_format]
 
     torch.manual_seed(42)
@@ -394,17 +407,19 @@ def test_sfpu_ternary_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
 def test_sfpu_ternary_out_tile_quasar(
-    format_variant, test_case, vector_mode, input_dimensions
+    formats, dest_acc, unpack_to_dest, test_case, vector_mode, input_dimensions
 ):
     """Same checks as `test_sfpu_ternary_quasar`, with where writing a separate Dest tile."""
     test_sfpu_ternary_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
         input_dimensions,
@@ -414,10 +429,12 @@ def test_sfpu_ternary_out_tile_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
+def test_sfpu_where_mcw_quasar(
+    formats, dest_acc, unpack_to_dest, vector_mode, out_tile=0
+):
     """
     Deterministic where test — alternating 0/1 condition pattern with
     known true/false scalars (2 and 11) for easy debugging.
@@ -426,8 +443,10 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
     kernel's TILE_COUNT and the buffer tile counts come from the same operand data. The
     test uses Dest index 0 because the unary Unpack-to-Dest API always starts at Dest[0].
     """
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    torch_format_in = format_dict[format_variant.formats.input_format]
+    format_variant = select_quasar_sfpu_variant(
+        WHERE_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
+    torch_format_in = format_dict[formats.input_format]
     height, width = 32, 32
 
     pattern = torch.arange(height * width) % 2
@@ -447,13 +466,17 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_where_mcw_out_tile_quasar(format_variant, vector_mode):
+def test_sfpu_where_mcw_out_tile_quasar(formats, dest_acc, unpack_to_dest, vector_mode):
     """Same checks as `test_sfpu_where_mcw_quasar` (half the lanes take the false branch), with where writing a separate Dest tile."""
     test_sfpu_where_mcw_quasar(
-        format_variant, vector_mode, out_tile=SFPU_WHERE_SEPARATE_OUT_TILE
+        formats,
+        dest_acc,
+        unpack_to_dest,
+        vector_mode,
+        out_tile=SFPU_WHERE_SEPARATE_OUT_TILE,
     )
 
 
@@ -485,7 +508,7 @@ _INT32_EDGE_VALUES = [
 
 def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
     """Random Int32 operand over the full range (INT_MIN excluded: sign-magnitude has no encoding for it),
-    with the edge values placed at the start so every face of the 32x32 tile sees some of them.
+    with the edge values placed at the start so every face of every tile sees some of them.
     """
     generator = torch.Generator().manual_seed(seed)
     values = torch.randint(
@@ -504,26 +527,51 @@ def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
     return values.to(torch.int32)
 
 
+def get_valid_int32_formats():
+    """Int32 `where` variants (condition, true and false values all Int32)."""
+    return generate_quasar_sfpu_format_variants(
+        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
+    )
+
+
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+WHERE_INT32_VARIANTS = get_valid_int32_formats()
+
+
 @pytest.mark.quasar
 @parametrize(
-    format_variant=generate_quasar_sfpu_format_variants(
-        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
-    ),
+    **quasar_sfpu_variant_axes(WHERE_INT32_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+    input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
-def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode, out_tile=0):
+def test_sfpu_ternary_int32_quasar(
+    formats,
+    dest_acc,
+    unpack_to_dest,
+    test_case,
+    vector_mode,
+    input_dimensions,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+    out_tile=0,
+):
     """
     Ternary `where(condition, true_val, false_val)` on Int32 data (condition, true and false values all Int32).
 
-    Same C++ harness and Dest layout as `test_sfpu_ternary_quasar`. The operands are full-range Int32 with
-    negative values and values above 2^24 (not exactly representable as float32), and the result is compared
-    bit-exactly, so a kernel that loads/stores Dest in the float mode is caught. Condition regimes:
-    `mixed` (zeros and non-zeros, negative included), `all_ones`, `all_zeros`, and `large_cond` (non-zero
+    Same C++ harness, Dest layout and `input_dimensions` as `test_sfpu_ternary_quasar`. The operands are
+    full-range Int32 with negative values and values above 2^24 (not exactly representable as float32), and the
+    result is compared bit-exactly, so a kernel that loads/stores Dest in the float mode is caught. Condition
+    regimes: `mixed` (zeros and non-zeros, negative included), `all_ones`, `all_zeros`, and `large_cond` (non-zero
     conditions only, with the bit patterns of denormal floats and of values above 2^24).
     """
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    num_elements = 32 * 32
+    format_variant = select_quasar_sfpu_variant(
+        WHERE_INT32_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
+    num_elements = input_dimensions[0] * input_dimensions[1]
 
     true_val = _int32_where_operand(43, num_elements)
     false_val = _int32_where_operand(44, num_elements)
@@ -554,23 +602,31 @@ def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode, out_t
         false_val,
         twos_complement=True,
         bit_exact=True,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
         out_tile=out_tile,
     )
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=generate_quasar_sfpu_format_variants(
-        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
-    ),
+    **quasar_sfpu_variant_axes(WHERE_INT32_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+    input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
-def test_sfpu_ternary_int32_out_tile_quasar(format_variant, test_case, vector_mode):
+def test_sfpu_ternary_int32_out_tile_quasar(
+    formats, dest_acc, unpack_to_dest, test_case, vector_mode, input_dimensions
+):
     """Same checks as `test_sfpu_ternary_int32_quasar`, with where writing a separate Dest tile."""
     test_sfpu_ternary_int32_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
+        input_dimensions,
         out_tile=SFPU_WHERE_SEPARATE_OUT_TILE,
     )

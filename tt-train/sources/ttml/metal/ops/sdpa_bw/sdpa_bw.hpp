@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/ops/sdpa_bw/sdpa_bw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal {
@@ -39,6 +40,7 @@ sdpa_bw(
     const std::optional<ttnn::Tensor>& preallocated_grad_gate =
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
     const SDPABackwardGrads& grads = {},
+    const SDPABackwardProgramConfig& program_config = {},
     // Key-tile ranges per query tile, as given to sdpa_fw (4 values per query tile); empty visits every tile.
     const std::vector<uint32_t>& kv_tile_ranges = {});
 

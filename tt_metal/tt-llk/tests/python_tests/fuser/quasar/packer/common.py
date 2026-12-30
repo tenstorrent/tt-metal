@@ -76,7 +76,6 @@ def packer_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -
         if operation.dest_sync == DestSync.Half:
             code += (
                 f"_update_dest_register_offset_<{config.dest_acc.cpp_enum_value}>();\n"
-                "_llk_stall_cfg_on_<p_stall::PACK0>();\n"
                 f"_set_packer_dest_registers_<p_pacr::PACK0, {operation.dest_sync.cpp_enum_value}>();\n"
             )
         return code
