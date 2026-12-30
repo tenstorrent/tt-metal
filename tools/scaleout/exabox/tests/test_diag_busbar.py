@@ -484,6 +484,17 @@ class TestStage(BusbarCase):
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
 
+    def test_a_part_that_ran_past_its_time_keeps_its_reboot_window_open_by_its_beat(self):
+        leg = {"leg": "chunk1m", "run": str(self.dir / "logs"), "boot_id": "boot-old", "until": 1}
+        beat = self.dir / "logs" / "chunk1m" / "beat"
+        beat.parent.mkdir(parents=True)
+        for last, want in ((time.time(), FAIL), (1, WARN)):  # booted soon after the last beat, booted long after it
+            with self.subTest(last=last):
+                (self.dir / "leg.json").write_text(json.dumps(leg))
+                beat.write_text("launch 7")
+                os.utime(beat, (last, last))
+                self.assertEqual(self.run_stage(STEPS)[1]["busbar_reboot"].status, want)
+
     def test_a_leg_of_an_earlier_run_is_carried_over_not_this_runs_reboot(self):
         for run in (str(self.dir / "earlier-logs"), None):  # another run's leg, and a leg that names no run
             with self.subTest(run=run):

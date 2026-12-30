@@ -184,12 +184,12 @@ def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None
     return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
 
 
-def beating(out: Path) -> bool:
-    """True while the part in *out* renews its beat file: past its time it is slow, not hung. A load ends by itself."""
+def beat_until(out: Path) -> float:
+    """The time until which a part counts as moving by its beat file (<out>/beat), 0 without one."""
     try:
-        return time.time() - (out / "beat").stat().st_mtime < BEAT_S
-    except OSError:  # a part that writes none has its time bound only
-        return False
+        return (out / "beat").stat().st_mtime + BEAT_S
+    except OSError:
+        return 0
 
 
 def ccl_error(lines: list[str]) -> bool:
@@ -367,7 +367,9 @@ def check_last_boot(phase: Phase, logs_dir: Path) -> None:
         return
     if leg.get("boot_id") and leg["boot_id"] != boot_id():
         name = leg.get("leg", "?")
-        if boot_time() > leg.get("until", float("inf")):
+        # a part that still beat past its time ran on: its window ends with its last beat
+        until = max(leg.get("until", float("inf")), beat_until(Path(leg.get("run", "")) / name) + BOOT_S)
+        if boot_time() > until:
             why = f"host booted after {name}'s window; see SEL"
             _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
         elif leg.get("run") != str(logs_dir):
@@ -495,7 +497,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             # a part runs from its program's dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
             cwd = Path(cmd[1]).parent if st.argv else tt_metal
             limit_s = st.load_s + BRINGUP_S + HANG_GRACE_S
-            moving = lambda: beating(logs_dir / st.name)
+            moving = lambda: time.time() < beat_until(logs_dir / st.name)
             status, proc = run_group(cmd, env, limit_s, log_path, stop, cwd, STOP_GRACE_S, tick, moving)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, part_warns, tail = [], [], text.splitlines()[-TAIL_LINES:]
