@@ -33,7 +33,7 @@ class OpTestBase:
     # --didt-vf-sweep / --sweep-iterations for each test, so every didt test gets the sweep without signature changes.
     vf_sweep_defaults = {"freqs": None, "sweep_iterations": None, "vdd_offsets": None, "devices": None}
     # On replicated inputs every device computes the same thing, so healthy devices produce bit-identical outputs and
-    # a VF sweep takes each reference from the cross-device majority (_majority_reference). None derives it: True only
+    # each reference comes from the cross-device majority (_majority_reference). None derives it: True only
     # while the inputs go through this class's own ReplicateTensorToMesh path (see _outputs_identical). A subclass
     # that feeds its devices another way sets True (still replicated) or False (devices get different data).
     outputs_identical_across_devices = None
@@ -713,7 +713,7 @@ class OpTestBase:
                     for k in differs.nonzero().flatten().tolist():
                         num_nd_outputs[output_id] += 1
                         cores = self._log_nd_tiles(
-                            output_id, hashed[k], num_nd_outputs[output_id], ref, got[k], act, at_clock
+                            output_id, f"iteration {hashed[k]}", num_nd_outputs[output_id], ref, got[k], act, at_clock
                         )
                         if step is not None:
                             step["nd"][output_id] += 1
@@ -729,7 +729,7 @@ class OpTestBase:
             logger.debug(f"Iteration = {i - 1}, done!")
         return checks
 
-    def _log_nd_tiles(self, output_id, iteration, failures, ref, got, act, at_clock=""):
+    def _log_nd_tiles(self, output_id, run, failures, ref, got, act, at_clock=""):
         """Count one hash mismatch against the cores that own its tiles, for the end-of-run ND summary. Returns those
         cores."""
         device_idx = self.device_ids[output_id]
@@ -747,10 +747,24 @@ class OpTestBase:
         if failures <= MAX_ND_TILE_LINES:
             where = " ".join(f"({x},{y})x{n}" for (x, y), n in sorted(cores.items())) or "no core mapping"
             logger.warning(
-                f"Device {device_idx} tile hashes differ at iteration {iteration}: {int((ref != got).sum())} tiles; "
+                f"Device {device_idx} tile hashes differ at {run}: {int((ref != got).sum())} tiles; "
                 f"tiles per core: {where}{at_clock}"
             )
         return cores
+
+    def _log_nd_reference(self, output_id, act, ref, got, queue, attribute):
+        """Name the cores that made an outvoted reference output wrong, as for a failed check in the loop."""
+        device_idx = self.device_ids[output_id]
+        try:  # diagnostics only: the ND verdict must still be reached
+            if queue:
+                self._log_nd_tiles(output_id, f"reference run {act}", 1, ref, got, act)
+                return
+            _, pcc = comp_pcc(ref, got)
+            logger.warning(f"Device {device_idx} PCC: {pcc} (reference run {act})")
+            if attribute:
+                self.log_nd_cores(device_idx, ref, got, self.nd_reference_layouts.get(act))
+        except Exception as e:
+            logger.warning(f"ND core attribution failed on device {device_idx}: {e!r}")
 
     @staticmethod
     def _bitwise_equal(a, b):
@@ -763,8 +777,8 @@ class OpTestBase:
         """Replace the outputs that differ from the strict cross-device majority in place; return their indices.
 
         A non-deterministic device can corrupt its own reference output, after which every later check against it
-        fails at every clock and voltage. With identical outputs expected on every device, the majority is the right
-        reference. Without a strict majority nothing is replaced."""
+        fails, its good outputs too. With identical outputs expected on every device, the majority is the right
+        reference. Without a strict majority nothing is replaced and the result is None."""
         try:
             keys = [
                 (
@@ -775,15 +789,15 @@ class OpTestBase:
                 for o in outputs
             ]
         except Exception as e:  # outputs that are not plain tensors
-            logger.debug(f"VF sweep: no cross-device reference for output {act}: {e!r}")
-            return []
+            logger.debug(f"No cross-device reference for output {act}: {e!r}")
+            return None
         key, count = Counter(keys).most_common(1)[0]
         if count * 2 <= len(outputs):
             logger.warning(
-                f"VF sweep: reference output {act}: no majority across {len(outputs)} devices (largest group "
+                f"Reference output {act}: no majority across {len(outputs)} devices (largest group "
                 f"{count}), each device keeps its own reference"
             )
-            return []
+            return None
         majority = outputs[keys.index(key)]
         replaced = [i for i, k in enumerate(keys) if k != key]
         for i in replaced:
@@ -895,6 +909,7 @@ class OpTestBase:
             reference_out = None
             queue = self._nd_queue()
             reference_hash = [None] * num_activation_tensors
+            voted_references = 0
             if self.determinism_check_enabled:
                 num_nd_outputs = [0] * num_devices
                 reference_out = [None for _ in range(num_activation_tensors)]
@@ -914,11 +929,12 @@ class OpTestBase:
                 # determinism checking is unchanged (different inputs, match reference per activation).
                 identical = self._outputs_identical()
                 derived = self.outputs_identical_across_devices is None  # not a subclass's deliberate setting
-                if clock is not None and derived and not identical and num_devices > 2:
+                if derived and not identical and num_devices > 2:
                     logger.info(
-                        "VF sweep: inputs not known to be replicated across devices, so each device keeps its own "
+                        "Inputs not known to be replicated across devices, so each device keeps its own "
                         "reference outputs (set outputs_identical_across_devices to opt in)"
                     )
+                references = reference_hash if queue else reference_out
                 for act in range(num_activation_tensors):
                     self.activations = self.convert_activations_to_memory_config(a_t[act])
                     # A captured layout is observed once, on the last reference run: the first conv2d call also
@@ -939,14 +955,22 @@ class OpTestBase:
                     else:
                         reference_out[act] = self.read_outputs(output, pool)
                     self.release_output(output)
-                    if clock is not None and identical and num_devices > 2:
-                        for output_id in self._majority_reference(
-                            reference_hash[act] if queue else reference_out[act], act
-                        ):
+                    if identical and num_devices > 2:
+                        own = list(references[act])
+                        outvoted = self._majority_reference(references[act], act)
+                        # A sweep reports failures per clock and voltage point, and a reference belongs to none
+                        count = clock is None and outvoted is not None
+                        voted_references += count
+                        for output_id in outvoted or []:
                             logger.warning(
-                                f"VF sweep: device {self.device_ids[output_id]} reference output {act} differs from "
+                                f"Device {self.device_ids[output_id]} reference output {act} differs from "
                                 f"the cross-device majority; checking it against the majority's"
                             )
+                            if count:
+                                num_nd_outputs[output_id] += 1
+                                self._log_nd_reference(
+                                    output_id, act, references[act][output_id], own[output_id], queue, attribute
+                                )
                     for output_id, failed in enumerate(self.output_failures(reference_out[act]) or []):
                         if failed:
                             logger.warning(f"Device {self.device_ids[output_id]} reference output {act} failed")
@@ -1028,7 +1052,7 @@ class OpTestBase:
                         if attribute:
                             self.nd_reference_layouts[current_act_tensor] = check_layout
                         if clock is not None and self._outputs_identical() and num_devices > 2:
-                            for output_id in self._majority_reference(outputs, current_act_tensor):
+                            for output_id in self._majority_reference(outputs, current_act_tensor) or []:
                                 logger.warning(
                                     f"VF sweep: device {self.device_ids[output_id]} reference output "
                                     f"{current_act_tensor} differs from the cross-device majority; checking it "
@@ -1116,7 +1140,7 @@ class OpTestBase:
         catch_nd_on_fail = True
         if self.determinism_check_enabled:
             self.log_nd_core_summary(
-                checks,
+                checks + voted_references,
                 {self.device_ids[i]: n for i, n in enumerate(num_nd_outputs)},
             )
             for nd_output_id in range(num_devices):
