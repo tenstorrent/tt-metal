@@ -1599,7 +1599,7 @@
     cd "${TT_METAL_HOME}"
     exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54
   test_type: prefill_runner_perf
-  test_tags: [glm_5_4, runner, mtp]
+  test_tags: [glm_5_4, runner, mtp, glm54_sc4_perf]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1619,7 +1619,33 @@
   budget_type: demo
   sp_config: sc4
 
-# Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
+# The same model, weights, prompt and MTP on eight 4x4 stages, 2,560-token chunks, on the [RING,RING] carve: stages 2-5
+# run both loop passes (tt/glm54/visits.md). Checks completions and finite output, and gates throughput, TTFT and chunk
+# time at every probe, as GLM-5.3's [RING,RING] leg does. No KV PCC: this placement has no golden trace.
+- name: "(GLM-5.4-744B) disaggregated prefill 8x[4,4] [RING,RING] perf 1M@2.5k, SC4"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc4_rr
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_sc4_perf]
+  test_group: disagg_prefill
+  skus:
+    bh_sc4:
+      # The SC4 leg's bound: the launcher's readiness wait, stall watchdog and diagnostics are the same.
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc4
+
+# Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the 8x4 SC4 leg
 # above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary). The launcher overrides the SC4
 # slot count for SC1. Both legs check finite output and gate throughput and TTFT at @1020k.
 - name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"

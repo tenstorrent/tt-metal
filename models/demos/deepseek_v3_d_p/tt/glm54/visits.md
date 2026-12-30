@@ -41,4 +41,4 @@ Over the fabric the return would cross two busy stages, so stage 5's hosts read 
 * Visits ack layers from the host (`PREFILL_LAYER_ACK_D2H=0`), GLM-5.3 from the device. A device record has no layer ID, and its place in the sequence does not identify it when visits interleave chunks.
 * The CI summary times each visit, not each stage.
 * Media is refused.
-* No golden trace exists for this placement. The launcher checks completions and finite output, not PCC, and has no speed target.
+* No golden trace exists for this placement. The launcher checks completions, finite output and speed (`perf_baselines.json` `glm54/sc4_rr`), not PCC.
