@@ -18,8 +18,7 @@ Initialization, per loop pass k:
 * ``norm_weight`` = 1 + 0.1 * N(0, 1): a non-trivial gain, so a dropped gain (A1e) is visible; its RMS is ~1, so
   it barely changes the spread.
 
-A shared direction across tokens makes the mean logit sensitive to the seed. The GLM-5.3 activation test
-checks that the 2nd to 98th percentiles of beta fall within 0.1–0.3 for pass 1 and 0.8–0.97 for pass 2.
+A shared direction across tokens makes the mean logit sensitive to the seed.
 Weights are drawn in fp32 and cast to bf16.
 """
 

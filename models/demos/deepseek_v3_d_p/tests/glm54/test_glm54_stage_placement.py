@@ -173,7 +173,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
         assert torch.all(gate["norm_weight"] == 1)
         assert torch.equal(gate["proj_weight"], tensors[f"loop_region_gate_1_{i}.weight"])
         assert torch.equal(gate["proj_bias"], tensors[f"loop_region_gate_1_{i}.bias"])
-    assert adapter.test_prefill_trace_default is None
+    assert adapter.test_prefill_trace_default.endswith("/vllm-glm54-indexer-kcache-55k")
     with expect_error(ValueError, "PREFILL_TRACE_DIR"):
         resolve_trace_dir(adapter.prefill_trace_default)
     leaf = tmp_path / "cache" / "glm_5_4_bh_32dev" / "8x4"

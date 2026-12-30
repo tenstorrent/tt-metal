@@ -19,27 +19,22 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.real_data import REAL_DATA_LAYERS, GLM54RealData, loop_1m_topk
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
     replicated_uint32_scalar,
     reset_rows,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
-    GLM_1M_START,
-    glm_1m_topk,
-    seeded_kvpe_cache,
-)
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START, seeded_kvpe_cache
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CHUNK_TOKENS,
     CI_RUN,
     SCENARIO_CACHE_TOKENS,
-    RealData,
+    chunk_to_device,
     chunk_topk,
     fill_prefix,
-    prefix_chunk_input,
-    real_data_for,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import BankA, Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
@@ -51,7 +46,6 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapte
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
-from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 from tt_py_test_utils_common.measure.timing import free
 
 SENTINEL = 0xFFFFFFFF
@@ -59,7 +53,6 @@ LOOP_LAYERS = (1, 2)  # The dispatch comparison runs a single full/shared pair.
 FIRST_GROUP = (1, 2, 3)  # Leader, timed follower, pre-send destination.
 LOOP_GROUPS = ((26, 27, 28, 29), (30, 31))  # Adjacent pass-1 groups for synthetic and 1M cases.
 KV_FORMAT = "scaled_fp8"
-CAPTURE_MODEL = "glm_5_3"
 FILL_VARIANTS = 4  # Cycle through seeded chunks when filling bank A.
 # Only warm and long have synthetic timing targets. The 1M request ends at 1,044,480 tokens.
 PRIOR_SCENARIO = dict(
@@ -132,9 +125,10 @@ def _device_tensors(t: ttnn.Tensor) -> list[torch.Tensor]:
     return [ttnn.to_torch(x) for x in ttnn.get_device_tensors(ttnn.from_device(t))]
 
 
-def boundary_groups(target: RealData):
+def boundary_groups(target: GLM54RealData):
     """Place the other capture immediately before the measured leader so the pre-send changes routes."""
-    previous = real_data_for(CAPTURE_MODEL, "L58-median" if target.layer == 42 else "L42-max")
+    (previous_layer,) = set(REAL_DATA_LAYERS.values()) - {target.layer}
+    previous = GLM54RealData(previous_layer)
     if reason := previous.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     layer = target.layer
@@ -187,8 +181,8 @@ class TwoBankSparseSdpaPerfCase:
     """Set up one or two top-k groups over a single user's KV cache.
 
     Each group shares a pass-1 top-k set. Boundaries switch to the next group's recorded routes.
-    For GLM-5.3 captures, the full MLA Block uses pretrained weights. Its captured input
-    stands in for the pass-2 inputs. Shared MLA Blocks use random weights.
+    For captures, the full MLA Block uses pretrained weights: its pass-1 input fills bank A and
+    selects the top-k, its pass-2 input is timed. Shared MLA Blocks use random weights.
 
     Synthetic cases use seeded inputs and weights with generated top-k or recorded
     1M top-k. The saved KV is synthetic. TransformerBlocks take the raw input
@@ -200,11 +194,11 @@ class TwoBankSparseSdpaPerfCase:
         mesh_device,
         prior: int,
         topk_profile: str = "median",
-        real_data: RealData | None = None,
+        real_data: GLM54RealData | None = None,
         staged_topk_layer: int | None = None,
         *,
         groups=(FIRST_GROUP,),
-        second_real_data: RealData | None = None,
+        second_real_data: GLM54RealData | None = None,
         module_factory=None,
         raw_input: bool = False,
         distinct_bank_a: bool = False,
@@ -219,7 +213,7 @@ class TwoBankSparseSdpaPerfCase:
         self.timed_group = len(self.groups) - 1
         if staged_topk_layer is not None:
             assert real_data is None and prior == GLM_1M_START, "the staged 1M top-k is the last chunk of the request"
-            self.profile = f"GLM-5.3 1M L{staged_topk_layer}"
+            self.profile = f"GLM-5.4 1M L{staged_topk_layer}"
         if real_data is not None:
             self.profile = f"real {real_data.layer}" + (f", {second_real_data.layer}" if second_real_data else "")
         assert (second_real_data is None) or len(self.groups) == 2
@@ -293,7 +287,7 @@ class TwoBankSparseSdpaPerfCase:
             g = torch.Generator().manual_seed(4242)
             self.hidden = self._to_device(torch.randn(1, 1, CHUNK_TOKENS, self.config.hidden_size, generator=g))
         else:
-            self.hidden = self._chunk_input(timed_data, prior)
+            self.hidden = self._chunk_input(timed_data, 2, prior)
         self.hidden_raw = self._raw_chunk_input(timed_data, prior) if raw_input else None
         t0 = time.perf_counter()
         # Accuracy-only mirror for an independent dense gather. Preserve the
@@ -334,7 +328,7 @@ class TwoBankSparseSdpaPerfCase:
         rows, topk = self.topk_rows
         if self.staged_layer is not None:
             # Keep the reported 1M profile fixed. Each group records a separate physical plan.
-            indices = glm_1m_topk(self.staged_layer, required=CI_RUN)
+            indices = loop_1m_topk(self.staged_layer, required=CI_RUN)
             return topk_to_device(self.mesh, indices.reshape(CHUNK_TOKENS, topk).astype(np.int32), self.prior)
         host = synthetic_topk(self.prior, self.sp, self.tp, rows, topk, self.profile, seed=17 + 100 * group)
         return ttnn.from_torch(
@@ -356,17 +350,16 @@ class TwoBankSparseSdpaPerfCase:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=self.shard_dims),
         )
 
-    def _chunk_input(self, data: RealData, start: int) -> ttnn.Tensor:
+    def _chunk_input(self, data: GLM54RealData, loop_pass: int, start: int) -> ttnn.Tensor:
         """Load normalized MLA input. At whole-chunk boundaries, SP shards are already in device order."""
         assert start % CHUNK_TOKENS == 0, start
-        return prefix_chunk_input(
-            self.mesh, self.config, start, chunk=CHUNK_TOKENS, shard_dims=self.shard_dims, real_data=data
-        )
+        hidden = data.layer_input(self.config, start, start + CHUNK_TOKENS, loop_pass)
+        return chunk_to_device(self.mesh, hidden, self.shard_dims)
 
-    def _raw_chunk_input(self, data: RealData | None, start: int) -> ttnn.Tensor:
-        """Load the decoder input before normalization and rotate it into chip order."""
+    def _raw_chunk_input(self, data: GLM54RealData | None, start: int) -> ttnn.Tensor:
+        """Load the pass-2 decoder input before normalization and rotate it into chip order."""
         assert data is not None, "a TransformerBlock's input is the real prompt's captured layer input"
-        h = read_sharded_rows(data.captured, data.captured.name, start, start + CHUNK_TOKENS)
+        h = data.raw_input(start, start + CHUNK_TOKENS, loop_pass=2)
         return self._to_device(h.reshape(1, 1, CHUNK_TOKENS, -1)[:, :, _flat_chip_order(self.sp, start)])
 
     def distinct_rows_chip0(self, roles) -> dict[str, dict[str, int]]:
@@ -484,7 +477,7 @@ class TwoBankSparseSdpaPerfCase:
             dtype=ttnn.bfloat8_b,
             tp_axis=TP_AXIS,
         )
-        chunk_input = functools.partial(self._chunk_input, data)
+        chunk_input = functools.partial(self._chunk_input, data, 1)
         fill_prefix(
             mla,
             self.cache,

@@ -3,7 +3,7 @@
 
 """Check two-bank dispatch against a dense gather and time each step at 1M tokens.
 
-Only the top-k comes from GLM-5.3 (L14 median, L62 max). Both paths use the same
+Only the top-k is captured (a median and a max loop layer). Both paths use the same
 synthetic cache and queries. The dense path gathers the entire slot and runs
 sparse_sdpa on the original joint list.
 
@@ -21,13 +21,14 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check  # noqa: E402
+from models.demos.deepseek_v3_d_p.tests.glm54.real_data import LOOP_1M_LAYERS, loop_1m_topk
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     LOOP_LAYERS,
     topk_to_device,
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.trace import segmented_traced_us
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START, glm_1m_topk
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 from tt_py_test_utils_common.measure.timing import free
@@ -96,7 +97,7 @@ def _dense_indices(case):
     assert case.prior % chunk == 0 and case.prior >= window
     offsets = np.arange(chunk)[:, None] + np.arange(1 - window, 1)
     rows = case.capacity + offsets % (2 * chunk)
-    topk = glm_1m_topk(case.staged_layer, required=True).reshape(chunk, -1)
+    topk = loop_1m_topk(case.staged_layer, required=True).reshape(chunk, -1)
     joint = np.concatenate((rows, topk), axis=1).astype(np.int32)
     return topk_to_device(case.mesh, joint, case.prior)
 
@@ -121,7 +122,7 @@ def _dense_reference(case, layer, q_copy, joint):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
-@pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
+@pytest.mark.parametrize("layer", LOOP_1M_LAYERS.values(), ids=LOOP_1M_LAYERS)
 def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_device, device_params, layer, presend):
     case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,), distinct_bank_a=True)
     recorded, wrong_bank_a = _attention_outputs(case, presend)
@@ -184,17 +185,16 @@ DISPATCH_STEPS = (
     "attention + bank A dispatch on sub-devices",
 )
 # Use the faster of two 14 kW Galaxy runs per step plus 10%, rounded up to 0.1 us.
-# Attention keeps the tighter of this limit and its existing budget.
 DISPATCH_CEILINGS_US = {
-    14: dict(zip(DISPATCH_STEPS, (136.1, 31.7, 206.1, 57.1, 442.2, 546.9))),
-    62: dict(zip(DISPATCH_STEPS, (142.4, 32.2, 636.2, 57.8, 564.0, 985.4))),
+    38: dict(zip(DISPATCH_STEPS, (137.5, 32.6, 486.7, 57.9, 558.1, 845.0))),
+    46: dict(zip(DISPATCH_STEPS, (142.8, 31.9, 630.3, 56.9, 585.2, 982.0))),
 }
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
-@pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
+@pytest.mark.parametrize("layer", LOOP_1M_LAYERS.values(), ids=LOOP_1M_LAYERS)
 def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_params, layer):
     """Time the six dispatch steps as mean host time per traced replay.
 

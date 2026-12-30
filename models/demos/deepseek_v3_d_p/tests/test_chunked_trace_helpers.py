@@ -15,6 +15,9 @@ from models.demos.common.prefill.runners.runner_utils import (
     load_trace_token_ids,
     resolve_trace_dir,
 )
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
+from models.demos.deepseek_v3_d_p.tests.glm54.golden_trace import cache_positions, pass2_positions, snapshot_streams
 from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import _load_golden_index_k, _load_golden_kv_post
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 
@@ -169,3 +172,27 @@ def test_index_k_rope_rebase_uses_absolute_position(tmp_path, position0):
     )
     g = _load_golden_index_k(tmp_path, 0, n, rope_layout="half_split", hf_config=hf_config, position0=position0)
     torch.testing.assert_close(g, rope(key, interleave=True), rtol=1e-4, atol=1e-4)
+
+
+def test_golden_positions_follow_the_execution_order():
+    """GLM-5.4's trace numbers layer passes: 0..53 prelude and loop pass 1, 54..81 pass 2, 82..105 coda (54..77)."""
+    glm54 = glm_5_4_hf_config()
+    streams = snapshot_streams(glm54, 78)
+    assert len(streams) == 105 + 2  # every pass but the kv-only last layer, plus two damp gates
+    assert {k: streams[k] for k in ("layer_0", "layer_53", "gate1", "layer_26.pass2", "layer_53.pass2", "gate2")} == {
+        "layer_0": "decoder_output_layer_0",
+        "layer_53": "decoder_output_layer_53",
+        "gate1": "decoder_input_layer_54",
+        "layer_26.pass2": "decoder_output_layer_54",
+        "layer_53.pass2": "decoder_output_layer_81",
+        "gate2": "decoder_input_layer_82",
+    }
+    assert streams["layer_54"] == "decoder_output_layer_82" and streams["layer_76"] == "decoder_output_layer_104"
+    assert cache_positions(glm54, 78) == [*range(54), *range(82, 106)]
+    assert pass2_positions(glm54, 78) == list(range(54, 82))
+    # A stack that stops before the loop, and a model without one, use the layer index.
+    for config, layers in ((glm54, 10), (glm_5_3_hf_config(), 78)):
+        assert snapshot_streams(config, layers) == {
+            f"layer_{i}": f"decoder_output_layer_{i}" for i in range(layers - 1)
+        }
+        assert cache_positions(config, layers) == list(range(layers)) and pass2_positions(config, layers) == []

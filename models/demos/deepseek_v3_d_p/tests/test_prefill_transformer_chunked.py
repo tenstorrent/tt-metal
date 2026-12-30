@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Chunked prefill accuracy and performance for GLM and Kimi K3.
+Chunked prefill accuracy and performance for GLM-5.3, GLM-5.4 and Kimi K3.
 Override the trace directory with PREFILL_TRACE_DIR.
 
 Capturing a real prompt's layer outputs: see LayerOutputCapture.
 """
 
+import contextlib
 import copy
 import gc
 import json
@@ -16,6 +17,7 @@ import os
 import statistics
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,6 +30,7 @@ from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_count
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -35,8 +38,16 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.glm54.golden_trace import (
+    cache_positions,
+    pass2_positions,
+    seed_window_kv,
+    snapshot_streams,
+    window_kv_pccs,
+)
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import REAL_DATA_CASES
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     full_indexer_rank,
@@ -86,8 +97,10 @@ SEQ_CACHE = 55 * 1024  # 56320 KV cache length (1 user)
 # updated(seq_cache=...). Kept separate from SEQ_CACHE so the PCC tests (which assert against 55*1024)
 # are untouched.
 SEQ_CACHE_NOPCC = 100 * 1024  # 102400 KV cache length (1 user)
-# The real-data capture (LayerOutputCapture): one chunk past a 512K cache.
+# The real-data capture (LayerOutputCapture): layer outputs up to one chunk past a 512K cache. GLM-5.4's runs on to the
+# end of the 1M prompt for the last chunk's top-k.
 CAPTURE_CHUNKS = 101
+CAPTURE_CHUNKS_1M = 204
 
 # GLM rows only; the Kimi rows keep their own device params.
 GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
@@ -300,11 +313,6 @@ def _load_layer_rows(
         return f.get_slice(key)[start:end].to(torch.float32)
 
 
-def _ref_layer_slice(trace_dir: Path, layout: str, layer: int, start: int, end: int) -> torch.Tensor:
-    """Read decoder_output_layer_{layer}[start:end] from the trace (partial read, natural order)."""
-    return _load_layer_rows(trace_dir, layout, "hidden_states", layer, f"decoder_output_layer_{layer}", start, end)
-
-
 def _record_kv_cache_pcc(
     trace_dir,
     layout,
@@ -401,6 +409,7 @@ def _record_indexer_k_cache_pcc(
     start=0,
     sp_axis=0,
     chunk_size=CHUNK,
+    golden_layers=None,
 ):
     """Gather the device DSA indexer-K cache, un-rotate the block-cyclic layout, and PCC each captured
     layer's valid region [start:total_len] against the golden dsa/indexer_k trace. The index_head_dim key is
@@ -409,10 +418,12 @@ def _record_indexer_k_cache_pcc(
     (verified on device: the half-split reindex gives ~0 PCC, direct gives ~0.9999). Same gather/un-rotate
     as the KVPE cache (caller-owned tensor, ConcatMesh2dToTensor dims=(2,1), blockcyclic_positions).
     indexer_k is captured for a subset of layers (glm_5_3: 0-2 + every 4th) — layers without
-    a golden are skipped. GLM DSA variants only."""
+    a golden are skipped. `golden_layers` gives each layer's index in the golden (GLM-5.4: its trace position);
+    None means the layer's own index. GLM DSA variants only."""
     logger.info("Device indexer-K cache vs golden dsa/indexer_k:")
     cache_full, stripes = gather_cache_natural(tt_index_kv_cache, mesh_device, tp_shard_kv, sp_axis)  # [slots, T, D]
-    layers = [i for i in range(num_layers) if (trace_dir / "dsa" / f"indexer_k_layer_{i}").exists()]
+    golden_layers = golden_layers or list(range(num_layers))
+    layers = [i for i in range(num_layers) if (trace_dir / "dsa" / f"indexer_k_layer_{golden_layers[i]}").exists()]
     if not layers:
         logger.info("  (no indexer_k golden layers present -- skipping)")
         return
@@ -424,7 +435,7 @@ def _record_indexer_k_cache_pcc(
         # Matches the indexer's own write addressing.
         dev_cache = unrotate_cache_layer(cache_full[full_indexer_rank(config, i)], p, total_len)[start:]
         dev_cache = rotate_index_keys(config, dev_cache)  # into the golden's natural basis
-        g = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", start, total_len)
+        g = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{golden_layers[i]}", start, total_len)
         # Keep the vLLM gate separate from matched CPU gates. This trace includes upstream drift.
         result = measure_index_keys(
             g,
@@ -502,6 +513,7 @@ def _preload_kvpe_prefix_from_trace(
     host_layout,
     tp_shard_kv=False,
     chunk_size=CHUNK,
+    golden_layers=None,
 ):
     """Preload the first `preload_isl` tokens of each layer's prior KV into the block-cyclic device KVPE
     cache, so a chunk measured at KV depth preload_isl attends to REAL prior KV (representative MoE routing)
@@ -512,7 +524,9 @@ def _preload_kvpe_prefix_from_trace(
     Rows past `trace_len` (the trace only goes so deep) are filled with RANDOM KV so we can still exercise
     KV depths beyond the trace — random keeps the MoE gate non-degenerate (unlike a zero prefix), which is
     all this no-PCC timing run needs. The indexer key cache is preloaded separately from the golden
-    dsa/indexer_k trace (see _preload_indexer_k_prefix_from_trace)."""
+    dsa/indexer_k trace (see _preload_indexer_k_prefix_from_trace). `golden_layers` as in
+    _record_indexer_k_cache_pcc."""
+    golden_layers = golden_layers or list(range(num_layers))
     real_len = min(preload_isl, trace_len)
     rand_len = preload_isl - real_len
     logger.info(
@@ -536,7 +550,8 @@ def _preload_kvpe_prefix_from_trace(
     for i in range(num_layers):
         kv_prior = torch.randn(preload_isl, kvpe_dim, generator=gen).to(torch.bfloat16)
         if real_len > 0:
-            real = _load_layer_rows(trace_dir, layout, "kv_cache", i, f"kv_post_transform_layer_{i}", 0, real_len)
+            g = golden_layers[i]
+            real = _load_layer_rows(trace_dir, layout, "kv_cache", g, f"kv_post_transform_layer_{g}", 0, real_len)
             real[:, kv_lora:] = interleave_pe(real[:, kv_lora:])
             kv_prior[:real_len] = real.to(torch.bfloat16)
         bc = blockcyclic_cache_host(kv_prior, stripes, chunk_size, seq_len_cache, kvpe_dim)[0, 0]  # [seq, D]
@@ -582,6 +597,7 @@ def _preload_indexer_k_prefix_from_trace(
     sp_axis,
     tp_shard_kv=False,
     chunk_size=CHUNK,
+    golden_layers=None,
 ):
     """Preload the first `preload_isl` tokens of the DSA indexer key cache from the golden dsa/indexer_k
     trace, so a measured chunk at KV depth preload_isl has a REAL indexer prefix (representative top-k
@@ -593,7 +609,8 @@ def _preload_indexer_k_prefix_from_trace(
     the index cache's basis (rotate_index_keys) before writing it; no RoPE re-interleave is needed (unlike KVPE's k_pe
     half-split -> interleaved). Rows past the trace are random (timing-representative). Mirrors
     _preload_kvpe_prefix_from_trace otherwise."""
-    full_layers = [i for i in range(num_layers) if (trace_dir / "dsa" / f"indexer_k_layer_{i}").exists()]
+    golden_layers = golden_layers or list(range(num_layers))
+    full_layers = [i for i in range(num_layers) if (trace_dir / "dsa" / f"indexer_k_layer_{golden_layers[i]}").exists()]
     if not full_layers:
         logger.info(f"no indexer_k golden in trace {trace_dir}; leaving the indexer prefix zero")
         return
@@ -618,7 +635,7 @@ def _preload_indexer_k_prefix_from_trace(
     for i in full_layers:
         idx_prior = torch.randn(preload_isl, index_head_dim, generator=gen).to(torch.bfloat16)
         if real_len > 0:
-            real = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", 0, real_len)
+            real = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{golden_layers[i]}", 0, real_len)
             idx_prior[:real_len] = real.to(torch.bfloat16)
         idx_prior = rotate_index_keys(config, idx_prior)
         slot = full_indexer_rank(config, i)
@@ -673,7 +690,7 @@ _PADDED_MODES = ["notrace", "traced"]
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@pytest.mark.parametrize("variant", ["glm_5_3", "glm_5_4"], indirect=True, ids=["glm53", "glm54"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_glm_prefill_transformer_chunked_padded(
@@ -687,7 +704,7 @@ def test_glm_prefill_transformer_chunked_padded(
     num_links,
     mode,
 ):
-    """Padded/rotated chunked prefill for GLM-5.3, traced vs untraced (see _PADDED_MODES)."""
+    """Padded/rotated chunked prefill for GLM-5.3 and GLM-5.4, traced vs untraced (see _PADDED_MODES)."""
     topology = per_axis_topology(device_params["fabric_config"])
     run_chunked_transformer_padded_trace(
         variant,
@@ -720,8 +737,11 @@ def test_glm_prefill_transformer_chunked_padded(
 # ONE test, both trace modes, ONE driver — so the two modes do exactly the same device work and their PCCs
 # are directly comparable. WHAT EACH MODE CHECKS:
 #
-#   notrace : per-layer decoder-output PCC  +  KVPE cache PCC  +  indexer-K cache PCC (glm_5_3)
-#   traced  :                                 KVPE cache PCC  +  indexer-K cache PCC (glm_5_3)
+#   notrace : per-layer decoder-output PCC  +  KVPE cache PCC  +  indexer-K cache PCC
+#   traced  :                                 KVPE cache PCC  +  indexer-K cache PCC
+#
+# GLM-5.4 also checks loop pass 2: its layers' and both damp gates' outputs (notrace), and the 128-position KV window
+# each of its layers keeps (both modes). See tests/glm54/golden_trace.py for how its trace is numbered.
 #
 # The per-layer check is untraced-only by construction, not by preference: it needs
 # return_intermediates=True, which snapshots each layer to host in the middle of forward(), and a host
@@ -807,7 +827,7 @@ def test_glm_prefill_transformer_chunked_padded(
 # sparse path has exactly one cache layout (SP*TP-striped) and run_chunked_transformer_updated derives it
 # from the config, so there is nothing for a test to select. The torus row covers the snake RING route;
 # the fabric2d row covers the open PATH, where no cycle closes.
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@pytest.mark.parametrize("variant", ["glm_5_3", "glm_5_4"], indirect=True, ids=["glm53", "glm54"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_glm_prefill_transformer_chunked(
@@ -871,43 +891,92 @@ def _kv_divergence_by_iteration(det_copies, chips):
 
 
 class LayerOutputCapture:
-    """A real prompt's decoder-layer outputs, captured during an untraced prefill for the sparse MLA real-data perf test
-    (tests/sparse_mla/perf_cases.py RealData). Opt in with TT_PREFILL_DUMP_LAYERS="41,57" (layers) and
-    TT_PREFILL_DUMP_DIR; the outputs land in the golden traces' chunked_group_a_v1 layout."""
+    """A real prompt's decoder-layer outputs, captured during an untraced prefill for the sparse MLA real-data perf tests
+    (tests/sparse_mla/perf_cases.py RealData, tests/glm54/real_data.py). Opt in with TT_PREFILL_DUMP_LAYERS="41,57"
+    (golden stream numbers: layers, or a looped model's positions) and TT_PREFILL_DUMP_DIR; the outputs land in the
+    golden traces' chunked_group_a_v1 layout. TT_PREFILL_DUMP_TOPK="34,42" adds those full layers' top-k indices of the
+    chunk after each REAL_DATA_CASES cache and of the last chunk."""
 
-    def __init__(self, layers: list[int], out_dir: Path, start: int, n_rows: int, hidden: int):
-        self.out_dir, self.start = out_dir, start
-        self.rows = {i: torch.zeros(n_rows, hidden, dtype=torch.bfloat16) for i in layers}
+    def __init__(
+        self, names: dict[int, str], topk_layers: list[int], out_dir: Path, start: int, n_rows: int, hidden: int
+    ):
+        self.names, self.out_dir, self.start, self.n_rows = names, out_dir, start, n_rows
+        self.rows = {i: torch.zeros(n_rows, hidden, dtype=torch.bfloat16) for i in names}
+        self.topk = {layer: {} for layer in topk_layers}
 
     @classmethod
-    def from_env(cls, *, num_layers: int, prompt_tokens: int, traced: bool, start: int, n_rows: int, hidden: int):
-        layers = [int(v) for v in os.environ.get("TT_PREFILL_DUMP_LAYERS", "").split(",") if v]
+    def from_env(cls, *, streams: dict, prompt_tokens: int, traced: bool, start: int, n_rows: int, hidden: int):
+        layers, topk_layers = (
+            [int(v) for v in os.environ.get(f"TT_PREFILL_DUMP_{kind}", "").split(",") if v]
+            for kind in ("LAYERS", "TOPK")
+        )
         if not layers:
             return None
         assert not traced, "capturing layer outputs needs host snapshots, impossible under trace"
         # The last layer runs kv-only and snapshots nothing.
-        assert all(0 <= i < num_layers - 1 for i in layers), f"capture layers {layers} need 0 <= i < {num_layers - 1}"
+        snapshots = {stream: name for name, stream in streams.items()}
+        unknown = [i for i in layers if f"decoder_output_layer_{i}" not in snapshots]
+        assert not unknown, f"no snapshot holds decoder_output_layer {unknown}"
         assert prompt_tokens >= start + n_rows, (
             f"the capture needs a real prompt of {start + n_rows} tokens, not {prompt_tokens} "
             "(set PREFILL_TRACE_DIR to a longer one)"
         )
-        return cls(layers, Path(os.environ["TT_PREFILL_DUMP_DIR"]), start, n_rows, hidden)
+        names = {i: snapshots[f"decoder_output_layer_{i}"] for i in layers}
+        n_rows = min(n_rows, CAPTURE_CHUNKS * CHUNK)
+        return cls(names, topk_layers, Path(os.environ["TT_PREFILL_DUMP_DIR"]), start, n_rows, hidden)
+
+    def wants_outputs(self, offset: int) -> bool:
+        return offset < self.n_rows
 
     def record(self, offset: int, natural_pos: torch.Tensor, layer_outputs: dict) -> None:
         """One chunk's snapshots: rows `offset + natural_pos` (the chunk's rotated order undone)."""
         for i, rows in self.rows.items():
-            rows[offset + natural_pos] = layer_outputs[f"layer_{i}"][0].to(torch.bfloat16)
+            rows[offset + natural_pos] = layer_outputs[self.names[i]][0].to(torch.bfloat16)
+
+    @contextlib.contextmanager
+    def recording_topk(self, transformer, start: int, natural_pos: torch.Tensor, last: bool):
+        """Read back the top-k each requested layer plans its KV dispatch from, in natural row order."""
+        if not self.topk or not (last or start in REAL_DATA_CASES.values()):
+            yield
+            return
+
+        def recording(layer, plan):
+            def wrapped(indices, *args):
+                if start not in self.topk[layer]:
+                    chips = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(indices)]
+                    rows = torch.cat([c.reshape(-1, c.shape[-1]) for c in chips]).to(torch.int32)
+                    self.topk[layer][start] = torch.empty_like(rows)
+                    self.topk[layer][start][natural_pos] = rows
+                return plan(indices, *args)
+
+            return wrapped
+
+        with contextlib.ExitStack() as stack:
+            for layer in self.topk:
+                mla = transformer.layers[layer].mla
+                stack.enter_context(
+                    patch.object(mla, "_sparse_dispatch_plan", recording(layer, mla._sparse_dispatch_plan))
+                )
+            yield
 
     def save(self, token_ids: torch.Tensor) -> None:
-        end = self.start + next(iter(self.rows.values())).shape[0]
+        end = self.start + self.n_rows
         for i, rows in self.rows.items():
             key = f"decoder_output_layer_{i}"
             write_sharded_rows(self.out_dir / "decoder_io" / key, key, self.start, rows)
+        for layer, chunks in self.topk.items():
+            key = f"dsa_topk_indices_layer_{layer}"
+            for start, rows in chunks.items():
+                write_sharded_rows(self.out_dir / "dsa" / key, key, start, rows)
+                end = max(end, start + rows.shape[0])
         (self.out_dir / "metadata.json").write_text(json.dumps({"token_ids": token_ids[:end].tolist()}))
         # safetensors writes owner-only and the shared umask drops other-read; CI reads these as another user.
         for path in [self.out_dir, *self.out_dir.rglob("*")]:
             path.chmod(0o755 if path.is_dir() else 0o644)
-        logger.info(f"captured layers {list(self.rows)} rows [{self.start}, {end}) to {self.out_dir}")
+        logger.info(
+            f"captured outputs {self.names} rows [{self.start}, {self.start + self.n_rows}) and top-k of layers "
+            f"{list(self.topk)} to {self.out_dir}"
+        )
 
 
 def run_chunked_transformer_updated(
@@ -1133,9 +1202,15 @@ def run_chunked_transformer_updated(
     # Per-layer PCC state. `layout_layer_pcc` is resolved up front (unlike the cache-PCC block, which
     # resolves it lazily) because it is needed inside the chunk loop.
     emb_dim = config.hidden_size
-    # Filled lazily, keyed by the layers actually compared: kv_only_last_layer leaves the last layer with
+    # Snapshot name -> golden stream for every output the forward returns, and the golden index of each layer's cache
+    # slots. A looped model (GLM-5.4) numbers its golden by position in the execution order, not by layer.
+    looped = loop_count(config) > 0
+    golden_streams = snapshot_streams(config, num_layers)
+    golden_layers = cache_positions(config, num_layers)
+    window_positions = pass2_positions(config, num_layers)
+    # Filled lazily, keyed by the snapshots actually compared: kv_only_last_layer leaves the last layer with
     # no output snapshot, and pre-seeding it with 1.0 would report a perfect score for a layer never checked.
-    layer_min_pcc: dict[int, float] = {}
+    layer_min_pcc: dict[str, float] = {}
     layout_layer_pcc = variant.prefill_trace_layout if check_layer_pcc else None
 
     iteration_chunk_times: list[list[float]] = []
@@ -1185,6 +1260,9 @@ def run_chunked_transformer_updated(
         model_cfg=variant.model_config,
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
+    # The damp gates are host weights, never in the TTNN cache.
+    state_dict = {"loop_gates": variant.loop_gate_weights(config)} if looped else {}
+
     profiler.start("tt_transformer_creation")
     transformer = acquire_transformer(
         transformer_cls,
@@ -1192,7 +1270,7 @@ def run_chunked_transformer_updated(
         variant,
         config,
         model_cfg=variant.model_config,
-        state_dict={},
+        state_dict=state_dict,
         num_layers=num_layers,
         seq_len=chunk_size,  # per-chunk size -> MoE/FFN dispatch buffers
         max_seq_len=seq_cache,  # KV ring buffer + RoPE cos/sin cache = the caller's full cache length
@@ -1286,6 +1364,7 @@ def run_chunked_transformer_updated(
             cache_format.storage_layout,
             tp_shard_kv=tp_shard_kv,
             chunk_size=chunk_size,
+            golden_layers=golden_layers,
         )
         if tt_index_kv_cache is not None:
             _preload_indexer_k_prefix_from_trace(
@@ -1303,6 +1382,16 @@ def run_chunked_transformer_updated(
                 sp_axis,
                 tp_shard_kv=tp_shard_kv,
                 chunk_size=chunk_size,
+                golden_layers=golden_layers,
+            )
+        _seed_window()
+
+    def _seed_window():
+        """Loop pass 2 attends the last 128 positions of its own KV, which each forward overwrites."""
+        if preload_isl > 0 and window_positions:
+            assert preload_isl <= trace_native_len, "loop pass 2 has no history past the golden trace"
+            seed_window_kv(
+                transformer, config, trace_dir, window_positions, preload_isl, _write_scaled_fp8_cache_from_host
             )
 
     _seed_preload()
@@ -1315,7 +1404,7 @@ def run_chunked_transformer_updated(
     # permutation has exactly one derivation.
     chunk_local_pos = []
     capture = LayerOutputCapture.from_env(
-        num_layers=num_layers,
+        streams=golden_streams,
         prompt_tokens=trace_native_len,
         traced=use_trace,
         start=preload_isl,
@@ -1450,6 +1539,7 @@ def run_chunked_transformer_updated(
         # A zero-segment capture would make every replay a no-op: the timings would collapse and any
         # check_pcc would compare the warm pass's (correct) KV. Fail instead of reporting that.
         assert trace_controller.num_segments > 0, "use_trace captured 0 segments — nothing to replay"
+        _seed_window()
 
     profiler.start("tt_forward")
     for it in range(num_iters):
@@ -1493,41 +1583,49 @@ def run_chunked_transformer_updated(
             # intermediates dict, or None when none were requested -- no first_token: the transformer has
             # no norm / LM-head / sampling tail.
             reset_fused_ring_host_timing()
-            layer_outputs = transformer.forward(
-                tt_tokens,
-                tt_kvpe_cache,
-                actual_isl=chunk_size,
-                actual_start=kv_actual,
-                actual_end=kv_actual + chunk_size,
-                cache_user_id=0,
-                return_intermediates=check_layer_pcc or (capture is not None and it == 0),
-                index_kv_cache=tt_index_kv_cache,
-            )
+            capture_outputs = capture is not None and it == 0 and capture.wants_outputs(c * chunk_size)
+            with (
+                capture.recording_topk(transformer, kv_actual, chunk_local_pos[c], last=c == n_chunks - 1)
+                if capture and it == 0
+                else contextlib.nullcontext()
+            ):
+                layer_outputs = transformer.forward(
+                    tt_tokens,
+                    tt_kvpe_cache,
+                    actual_isl=chunk_size,
+                    actual_start=kv_actual,
+                    actual_end=kv_actual + chunk_size,
+                    cache_user_id=0,
+                    return_intermediates=check_layer_pcc or capture_outputs,
+                    index_kv_cache=tt_index_kv_cache,
+                )
             ttnn.synchronize_device(mesh_device)
-            if capture and it == 0:
+            if capture_outputs:
                 capture.record(c * chunk_size, chunk_local_pos[c], layer_outputs)
             if check_layer_pcc:
                 # min over every chunk (and iteration, though accuracy callers pass num_iters=1 since
                 # each iteration replays the same chunks into the same cache region).
                 local_pos = chunk_local_pos[c]
-                for i in range(num_layers):
+                for i, (name, stream) in enumerate(golden_streams.items()):
                     # kv_only_last_layer=True strips the LAST layer's output path (it writes KV and
-                    # nothing else), so no "layer_{num_layers-1}" snapshot exists. That stripping is what
+                    # nothing else), so golden_streams leaves it out. That stripping is what
                     # makes the forward device-only and therefore capturable, and it is set for BOTH modes
                     # so the two stay comparable -- so this is a structural gap, not a missing check. The
                     # last layer's correctness is still covered, by the KVPE cache PCC below.
-                    if f"layer_{i}" not in layer_outputs:
+                    if name not in layer_outputs:
                         continue
                     # host snapshot [1, chunk_size, emb] (SP-seq + TP-hidden concatenated); [0] -> [chunk_size, emb].
-                    out_flat = layer_outputs[f"layer_{i}"][0].to(torch.float32)
+                    out_flat = layer_outputs[name][0].to(torch.float32)
                     natural = torch.zeros(chunk_size, emb_dim, dtype=torch.float32)
                     natural[local_pos] = out_flat  # un-rotate block-cyclic -> natural chunk order
-                    ref = _ref_layer_slice(trace_dir, layout_layer_pcc, i, kv_actual, kv_actual + chunk_size)
+                    ref = _load_layer_rows(
+                        trace_dir, layout_layer_pcc, "hidden_states", i, stream, kv_actual, kv_actual + chunk_size
+                    )
                     _, pcc = comp_pcc(ref, natural)
-                    layer_min_pcc[i] = min(layer_min_pcc.get(i, 1.0), pcc)
-                    logger.info(f"  chunk {c} layer {i} PCC: {pcc:.6f}")
+                    layer_min_pcc[name] = min(layer_min_pcc.get(name, 1.0), pcc)
+                    logger.info(f"  chunk {c} {name} PCC: {pcc:.6f}")
                     if pcc < LAYER_PCC_THRESHOLD:
-                        logger.warning(f"  chunk {c} layer {i} PCC {pcc:.6f} below {LAYER_PCC_THRESHOLD}")
+                        logger.warning(f"  chunk {c} {name} PCC {pcc:.6f} below {LAYER_PCC_THRESHOLD}")
             fused_host_calls, fused_host_seconds = get_fused_ring_host_timing()
             ttnn.deallocate(tt_tokens)
             chunk_seconds = time.time() - chunk_start
@@ -1675,13 +1773,13 @@ def run_chunked_transformer_updated(
     # golden trace, and enabling it makes one mandatory.
 
     if check_layer_pcc:
-        # kv_only_last_layer strips the LAST layer's output, so exactly num_layers - 1 layers can be
+        # kv_only_last_layer strips the LAST layer's output, so every step but that one can be
         # compared -- which is ZERO at num_layers == 1, where the only layer is also the last one. That is
         # a structural property of the configuration, not a silently skipped comparison, so it must not
         # assert. Anything between those two cases IS a real gap (a missing intermediate key) and does.
-        expected_compared = max(num_layers - 1, 0)
+        expected_compared = len(golden_streams)
         assert len(layer_min_pcc) == expected_compared, (
-            f"check_layer_pcc=True compared {len(layer_min_pcc)} layers but expected {expected_compared} "
+            f"check_layer_pcc=True compared {len(layer_min_pcc)} outputs but expected {expected_compared} "
             f"(num_layers={num_layers} minus the kv_only last layer) -- an intermediate layer's output is "
             f"missing, which would otherwise let the threshold check pass on a partial set"
         )
@@ -1690,9 +1788,9 @@ def run_chunked_transformer_updated(
                 f"Per-layer PCC skipped: num_layers={num_layers} and kv_only_last_layer leaves no layer "
                 "with a decoder output. The cache PCCs below still cover this run."
             )
-        logger.info(f"Per-layer min PCC across chunks ({len(layer_min_pcc)}/{num_layers} layers compared):")
-        for i in sorted(layer_min_pcc):
-            logger.info(f"  layer {i}: {layer_min_pcc[i]:.6f}")
+        logger.info(f"Per-layer min PCC across chunks ({len(layer_min_pcc)} outputs compared):")
+        for name, pcc in layer_min_pcc.items():
+            logger.info(f"  {name}: {pcc:.6f}")
         if layer_min_pcc:
             overall_min = min(layer_min_pcc.values())
             assert overall_min >= LAYER_PCC_THRESHOLD, f"min per-layer PCC {overall_min:.6f} < {LAYER_PCC_THRESHOLD}"
@@ -1735,7 +1833,9 @@ def run_chunked_transformer_updated(
             # slot != layer on a hybrid model: Kimi-K3's 24 layers occupy 6 cache slots holding
             # layers 3/7/11/15/19/23, and the golden names its files by LAYER. None keeps the dense
             # identity mapping for every other variant.
-            slot_layer_ids=getattr(variant, "kv_slot_layer_ids", lambda n: None)(num_layers),
+            slot_layer_ids=(
+                golden_layers if looped else getattr(variant, "kv_slot_layer_ids", lambda n: None)(num_layers)
+            ),
             # NoPE models have no rotation in the second half to re-base.
             pe_interleave=getattr(variant, "kv_pe_interleave", True),
         )
@@ -1755,7 +1855,14 @@ def run_chunked_transformer_updated(
                 config,
                 tp_shard_kv=tp_shard_kv,
                 sp_axis=sp_axis,
+                golden_layers=golden_layers,
             )
+        if window_positions:
+            window_pccs = window_kv_pccs(transformer, config, trace_dir, window_positions, total_len)
+            window_min = min(window_pccs.values())
+            logger.info(f"Loop pass 2 KV min PCC across {len(window_pccs)} layers: {window_min:.6f}")
+            threshold = TRACE_KV_CACHE_PCC_THRESHOLD if kv_pcc_threshold is None else kv_pcc_threshold
+            assert window_min >= threshold, f"loop pass 2 KV min PCC {window_min:.6f} < {threshold}"
 
     # Release the captured trace + the sub-device managers that own its buffers BEFORE the mesh
     # closes. Without this the MeshTraceBuffers are freed via SubDeviceManager's dtor after the
@@ -1902,8 +2009,17 @@ def test_kimi_k3_prefill_transformer_chunked(
 )
 @pytest.mark.parametrize(
     "n_chunks",
-    [1, 2, 5, 10, 11, 20, CAPTURE_CHUNKS],
-    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20", f"chunks{CAPTURE_CHUNKS}"],
+    [1, 2, 5, 10, 11, 20, CAPTURE_CHUNKS, CAPTURE_CHUNKS_1M],
+    ids=[
+        "chunks1",
+        "chunks2",
+        "chunks5",
+        "chunks10",
+        "chunks_eleven",
+        "chunks20",
+        f"chunks{CAPTURE_CHUNKS}",
+        "capture_1m",
+    ],
 )
 # preload_isl (multiple of CHUNK): pretend the cache already holds this many prior KV tokens so the
 # measured chunks run at KV depth [preload_isl, preload_isl + n_chunks*CHUNK) WITHOUT first running prefill
@@ -1982,7 +2098,7 @@ def test_kimi_k3_prefill_transformer_chunked(
     indirect=["mesh_device", "device_params"],
 )
 # KV dedup on the perf path: same sp*tp cache striping the accuracy test asserts PCC for, measured here.
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@pytest.mark.parametrize("variant", ["glm_5_3", "glm_5_4"], indirect=True, ids=["glm53", "glm54"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.skipif(
     not (is_high_power() or os.environ.get("DS_PERF_IGNORE_POWER") == "1"),
@@ -2006,8 +2122,11 @@ def test_glm_prefill_transformer_chunked_no_pcc(
     chunk_size,
 ):
     topology = per_axis_topology(device_params["fabric_config"])
-    if n_chunks == CAPTURE_CHUNKS and (use_trace or num_iters > 1 or chunk_size != CHUNK):
-        pytest.skip(f"chunks{CAPTURE_CHUNKS} is the real-data capture (LayerOutputCapture): untraced, once, 8x4")
+    is_capture = n_chunks in (CAPTURE_CHUNKS, CAPTURE_CHUNKS_1M)
+    if is_capture and (use_trace or num_iters > 1 or chunk_size != CHUNK):
+        pytest.skip(f"{n_chunks} chunks is the real-data capture (LayerOutputCapture): untraced, once, 8x4")
+    if variant.name == "glm_5_4" and not is_capture:
+        pytest.skip("GLM-5.4 runs only the real-data capture here; the prefill runner jobs time the model")
     seq_cache = max(SEQ_CACHE_NOPCC, n_chunks * chunk_size)
     if preload_isl + n_chunks * chunk_size > seq_cache:
         pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {seq_cache}-token cache")
@@ -2113,9 +2232,16 @@ def run_chunked_transformer_padded_trace(
     logger.info(_pad_overrun_summary(seq_len_cache, pad_overruns))
     token_ids_full = _load_metadata_token_ids(trace_dir, total_len, require_full=True)
 
+    # As in run_chunked_transformer_updated: a looped model (GLM-5.4) numbers its golden by position.
+    looped = loop_count(config) > 0
+    golden_streams = snapshot_streams(config, num_layers)
+    golden_layers = cache_positions(config, num_layers)
+    window_positions = pass2_positions(config, num_layers)
+
     effective_cache_path = weight_cache_path / f"{sp}x{tp}"
     experts_per_chip = variant.model_config.NUM_ROUTED_EXPERTS // (sp * tp)
-    assert TtPrefillTransformer.check_cache_complete(
+    transformer_cls = getattr(variant, "transformer_cls", TtPrefillTransformer)
+    assert transformer_cls.check_cache_complete(
         effective_cache_path,
         num_layers,
         experts_per_chip=experts_per_chip,
@@ -2124,12 +2250,13 @@ def run_chunked_transformer_padded_trace(
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
     transformer = acquire_transformer(
-        TtPrefillTransformer,
+        transformer_cls,
         mesh_device,
         variant,
         config,
         model_cfg=variant.model_config,
-        state_dict={},
+        # The damp gates are host weights, never in the TTNN cache.
+        state_dict={"loop_gates": variant.loop_gate_weights(config)} if looped else {},
         num_layers=num_layers,
         seq_len=CHUNK,
         max_seq_len=seq_len_cache,
@@ -2197,6 +2324,7 @@ def run_chunked_transformer_padded_trace(
                 cache_format.storage_dtype,
                 cache_format.storage_layout,
                 tp_shard_kv=kv_dedup,
+                golden_layers=golden_layers,
             )
         return cache
 
@@ -2233,8 +2361,16 @@ def run_chunked_transformer_padded_trace(
                 mesh_device,
                 sp_axis,
                 tp_shard_kv=has_indexer,
+                golden_layers=golden_layers,
             )
         return index_cache
+
+    def _seed_window():
+        """Loop pass 2 attends the last 128 positions of its own KV, which each forward overwrites."""
+        if preload_isl > 0 and window_positions:
+            seed_window_kv(
+                transformer, config, trace_dir, window_positions, preload_isl, _write_scaled_fp8_cache_from_host
+            )
 
     sp_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=(0, None))
     rep_mapper = ttnn.ReplicateTensorToMesh(mesh_device)
@@ -2265,6 +2401,7 @@ def run_chunked_transformer_padded_trace(
                 None if assert_full_depth else (GATED_LAYER_DEPTH if num_layers > GATED_LAYER_DEPTH else None)
             ),
             tp_shard_kv=kv_dedup,
+            slot_layer_ids=golden_layers if looped else None,
         )
         # REQUIRED on the sparse path, not best-effort: GLM has two device caches and checking only the
         # KVPE one would leave the indexer's keys -- which decide top-k, i.e. WHICH latents attention
@@ -2289,27 +2426,34 @@ def run_chunked_transformer_padded_trace(
                 config,
                 tp_shard_kv=has_indexer,
                 start=preload_isl,
+                golden_layers=golden_layers,
             )
+        if window_positions:
+            window_pccs = window_kv_pccs(transformer, config, trace_dir, window_positions, total_len)
+            window_min = min(window_pccs.values())
+            logger.info(f"Loop pass 2 KV min PCC across {len(window_pccs)} layers: {window_min:.6f}")
+            threshold = LAYER_PCC_THRESHOLD if kv_pcc_threshold is None else kv_pcc_threshold
+            assert window_min >= threshold, f"loop pass 2 KV min PCC {window_min:.6f} < {threshold}"
         logger.info(f"[padded-trace] {tag}: cache PCC recorded")
 
     # ---- SCALAR mode: untraced scalar path (host actual_start/actual_end), asserted vs GOLDEN. ----
     if mode == "scalar":
         cache = _make_cache()
         index_cache = _make_index_cache()
+        _seed_window()
         # UNTRACED ONLY: also PCC each layer's DECODER OUTPUT, not just the KV cache. This needs
         # return_intermediates=True, whose _to_host(h) + synchronize_device is a host readback and so
         # cannot live inside a trace capture — which is why the metadata/traced modes below assert KV
         # PCC alone. Running it here keeps the stronger check on the untraced reference rather than
         # losing it entirely.
         #
-        # Layers 0..num_layers-2 only: the transformer is built kv_only_last_layer=True, so the LAST
+        # Every output but the last layer's: the transformer is built kv_only_last_layer=True, so the LAST
         # layer is kv_only (attn_norm + the KV branch) and never produces a hidden state — the loop
         # returns before snapshotting it (tt_prefill_transformer: `if self.kv_only_last_layer and
         # i == len(self.layers)-1: return intermediates`). Its correctness is covered by the KV PCC
         # below.
         emb_dim = config.hidden_size
-        n_decoder_layers = num_layers - 1
-        layer_min_pcc = {i: 1.0 for i in range(n_decoder_layers)}
+        layer_min_pcc = dict.fromkeys(golden_streams, 1.0)
         for c, ((ks, e), tok) in enumerate(zip(starts, chunk_tok_host)):
             isl = e - ks
             # Same rotated layout _padded_chunk_tok gathered with: recomputed here (cheap, host-side)
@@ -2340,36 +2484,37 @@ def run_chunked_transformer_padded_trace(
             )
             ttnn.deallocate(tt_tokens)
             ttnn.synchronize_device(mesh_device)
-            for i in range(n_decoder_layers):
+            for i, (name, stream) in enumerate(golden_streams.items()):
                 # host snapshot [1, CHUNK, emb] (SP-seq + TP-hidden concatenated); [0] -> [CHUNK, emb].
-                out_flat = layer_outputs[f"layer_{i}"][0].to(torch.float32)
+                out_flat = layer_outputs[name][0].to(torch.float32)
                 natural = torch.zeros(isl, emb_dim, dtype=torch.float32)
                 natural[dst] = out_flat[src]  # un-rotate valid rows -> natural [ks, e)
-                ref = _ref_layer_slice(trace_dir, layout, i, ks, e)
+                ref = _load_layer_rows(trace_dir, layout, "hidden_states", i, stream, ks, e)
                 _, pcc = comp_pcc(ref, natural)
                 # Log nPCC on a sample to limit the host cost. Gate on full-resolution PCC.
                 _, npcc = comp_pcc(token_normalized(ref[::8]), token_normalized(natural[::8]))
                 score = pcc
-                layer_min_pcc[i] = min(layer_min_pcc[i], score)
+                layer_min_pcc[name] = min(layer_min_pcc[name], score)
                 logger.info(
-                    f"  chunk {c} (kv_actual={ks} isl={isl}) layer {i} decoder "
+                    f"  chunk {c} (kv_actual={ks} isl={isl}) {name} decoder "
                     f"PCC: {pcc:.6f} nPCC: {npcc:.6f} (pcc gated)"
                 )
                 if score < LAYER_PCC_THRESHOLD:
-                    logger.warning(f"  chunk {c} layer {i} decoder score {score:.6f} below {LAYER_PCC_THRESHOLD}")
+                    logger.warning(f"  chunk {c} {name} decoder score {score:.6f} below {LAYER_PCC_THRESHOLD}")
         ttnn.synchronize_device(mesh_device)
 
         logger.info("[padded-trace] NOTRACE per-layer min decoder-output PCC across chunks:")
-        for i in range(n_decoder_layers):
-            logger.info(f"  layer {i}: {layer_min_pcc[i]:.6f}")
+        for name, pcc in layer_min_pcc.items():
+            logger.info(f"  {name}: {pcc:.6f}")
         if layer_min_pcc:
             logger.info(
                 f"[padded-trace] NOTRACE decoder-output min PCC across all layers = {min(layer_min_pcc.values()):.6f}"
             )
             # Same depth policy as the KV gate: on dense L61 any change in attention rounding order
             # (e.g. SDPA k_chunk 640 -> 320) moves the deep-layer PCC by several points.
-            gate_depth = n_decoder_layers if assert_full_depth else min(n_decoder_layers, GATED_LAYER_DEPTH)
-            decoder_min = min(layer_min_pcc[i] for i in range(gate_depth))
+            scores = list(layer_min_pcc.values())
+            gate_depth = len(scores) if assert_full_depth else min(len(scores), GATED_LAYER_DEPTH)
+            decoder_min = min(scores[:gate_depth])
             assert (
                 decoder_min >= LAYER_PCC_THRESHOLD
             ), f"decoder-output min PCC {decoder_min:.6f} < {LAYER_PCC_THRESHOLD} (layers < {gate_depth})"
@@ -2446,6 +2591,7 @@ def run_chunked_transformer_padded_trace(
         # pass left in it, and the KV PCC below would compare that stale-but-correct data against the
         # golden and succeed — a green run that exercised no trace at all.
         assert controller.num_segments > 0, "traced mode captured 0 segments — nothing was recorded to replay"
+        _seed_window()  # the warmup and capture passes replaced the preloaded history with their own
 
         for c, (ks, e) in enumerate(starts):
             ttnn.copy_host_to_device_tensor(tok_host_tt[c], trace_input)
@@ -2462,6 +2608,7 @@ def run_chunked_transformer_padded_trace(
         transformer.set_trace_controller(None)
     else:
         logger.info("[padded-trace] EAGER metadata (eager mode): per-split forward, no capture")
+        _seed_window()
         for c, (ks, e) in enumerate(starts):
             ttnn.copy_host_to_device_tensor(tok_host_tt[c], trace_input)
             write_chunk_metadata(

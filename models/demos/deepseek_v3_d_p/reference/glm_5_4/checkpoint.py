@@ -124,10 +124,9 @@ class GLM54Checkpoint:
             dtype=torch.float32,
         )
 
-    def layer(self, layer_idx: int) -> dict:
-        """Read a decoder or MTP layer in the shared TtPrefillBlock writer's layout."""
-        prefix = f"model.language_model.layers.{layer_idx}."
-        attn = prefix + "self_attn."
+    def attention_weights(self, layer_idx: int) -> dict[str, torch.Tensor]:
+        """A decoder or MTP layer's attention tensors in ttMLA's names, with the indexer's on the layers that have one."""
+        attn = f"model.language_model.layers.{layer_idx}.self_attn."
         attention = {
             name + ".weight": attn + name + ".weight"
             for name in (
@@ -146,13 +145,18 @@ class GLM54Checkpoint:
             for name in ("wq_b", "wk", "k_norm", "weights_proj"):
                 attention[f"indexer.{name}.weight"] = attn + f"indexer.{name}.weight"
             attention["indexer.k_norm_bias.weight"] = attn + "indexer.k_norm.bias"
+        return self.tensors(attention)
+
+    def layer(self, layer_idx: int) -> dict:
+        """Read a decoder or MTP layer in the shared TtPrefillBlock writer's layout."""
+        prefix = f"model.language_model.layers.{layer_idx}."
         layer = self.tensors(
             {
                 "attn_norm_weight": prefix + "input_layernorm.weight",
                 "ffn_norm_weight": prefix + "post_attention_layernorm.weight",
             }
         )
-        layer["mla_weights"] = self.tensors(attention)
+        layer["mla_weights"] = self.attention_weights(layer_idx)
         mlp = prefix + "mlp."
         projections = ("gate_proj", "up_proj", "down_proj")
         if layer_idx < self.config["first_k_dense_replace"]:

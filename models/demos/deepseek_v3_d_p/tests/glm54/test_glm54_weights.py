@@ -3,9 +3,9 @@
 
 """CPU tests for the GLM-5.4 tier-1 test weights (tests/glm54_weights.py) and the synthetic damp gates.
 
-``test_gate_beta_on_glm53_activations`` reads the GLM-5.3 golden trace on Weka (read only). It skips where the trace
-is absent off CI (a skip is not evidence for it) and fails where it is absent in CI, so its leg cannot pass green
-without running it.
+``test_released_gates_match_glm54_trace`` reads the GLM-5.4 golden trace and the released gates on Weka (read only). It
+skips where they are absent off CI (a skip is not evidence for it) and fails where they are absent in CI, so its leg
+cannot pass green without running it.
 """
 
 import math
@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors import safe_open
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference, glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import (
@@ -22,7 +21,6 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import (
     GATE_LOGIT_STD,
     GLM54_SYNTHETIC_SEED,
     synthetic_gate_weights,
-    synthetic_gates,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
@@ -30,22 +28,13 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 HIDDEN = GLM54Config.EMB_SIZE
-GOLDEN = Path(GLM53Adapter.test_prefill_trace_default) / "decoder_io"
+RELEASED_BETA_MAX_ABS_ERR = 0.01  # as test_glm54_damp_gate
+RELEASED_GATE_OUTPUT_MAX_ROW_ERR = 0.02
 ON_CI = os.environ.get("CI") == "true" or "TT_GH_CI_INFRA" in os.environ
-needs_golden = pytest.mark.skipif(not ON_CI and not GOLDEN.is_dir(), reason="GLM-5.3 golden trace absent")
-
-
-def _golden_rows(layer: int, rows) -> torch.Tensor:
-    """Rows of the vLLM decoder output of ``layer`` (GLM-5.3, 56320-token prompt) as float32 [len(rows), hidden]."""
-    name = f"decoder_output_layer_{layer}"
-    with safe_open(str(GOLDEN / name / "rows_00000000_00056320.safetensors"), "pt") as f:
-        s = f.get_slice(name)
-        if isinstance(rows, slice):
-            return s[rows].float()
-        return torch.stack([s[int(i) : int(i) + 1][0] for i in rows]).float()
 
 
 # --- synthetic gates ------------------------------------------------------------------------------------------
@@ -90,21 +79,44 @@ def test_gate_spread_on_independent_unit_rms_inputs():
     assert 0.11 < lo < 0.12 and 0.32 < hi < 0.34  # 0.112, 0.330
 
 
-@needs_golden
-def test_gate_beta_on_glm53_activations():
-    """The documented tier-2 range (synthetic_gates docstring): gate 1 on x0 = layer-25 output with h1 = layer-53
-    output, gate 2 on x1 = gate-1 output, 8192 rows spread over the 56320-token golden prompt."""
-    assert GOLDEN.is_dir(), f"GLM-5.3 golden trace absent at {GOLDEN}: in CI this test must run, not skip"
-    rows = torch.linspace(0, 56319, 8192).long()
-    x0, h1 = _golden_rows(25, rows), _golden_rows(53, rows)
-    g1, g2 = synthetic_gates(HIDDEN, 2, seed=GLM54_SYNTHETIC_SEED)
-    x1, beta1 = damp_gate_reference(x0, h1, eps=1e-5, **g1)
-    _, beta2 = damp_gate_reference(x1, x1, eps=1e-5, **g2)  # beta2 reads x1 only; h2 is not in any trace
-    q = torch.tensor([0.02, 0.5, 0.98])
-    b1, b2 = torch.quantile(beta1.flatten(), q).tolist(), torch.quantile(beta2.flatten(), q).tolist()
-    print(f"beta1 q02/50/98 {[round(v, 3) for v in b1]}, beta2 {[round(v, 3) for v in b2]}")
-    assert 0.1 <= b1[0] and b1[2] <= 0.3 and 0.15 <= b1[1] <= 0.25
-    assert 0.8 <= b2[0] and b2[2] <= 0.97 and 0.87 <= b2[1] <= 0.93
+# --- released gates -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "gate, pass_input, pass_output, gate_output",
+    # The trace numbers its streams by position in the execution order: loop pass 1 ends at 53, pass 2 at 81.
+    [
+        (1, "decoder_output_layer_25", "decoder_output_layer_53", "decoder_input_layer_54"),
+        (2, "decoder_input_layer_54", "decoder_output_layer_81", "decoder_input_layer_82"),
+    ],
+    ids=["gate1", "gate2"],
+)
+def test_released_gates_match_glm54_trace(gate, pass_input, pass_output, gate_output):
+    """The released damp gates on GLM-5.4's own activations reproduce vLLM's beta and gate output, on the first and
+    the last 2048 rows of the 56320-token golden prompt."""
+    adapter = GLM54Adapter()
+    trace = Path(adapter.test_prefill_trace_default or "")
+    present = adapter.test_prefill_trace_default and trace.is_dir() and Path(adapter.hf_model_path).is_dir()
+    if not present and not ON_CI:
+        pytest.skip("GLM-5.4 golden trace or checkpoint absent")
+    assert present, f"GLM-5.4 golden trace {trace} or checkpoint absent: in CI this test must run, not skip"
+
+    def rows(group, key):
+        return torch.cat([read_sharded_rows(trace / group / key, key, s, s + 2048) for s in (0, 56320 - 2048)])
+
+    config = adapter.load_hf_config()
+    weights = adapter.loop_gate_weights(config)[gate - 1]
+    x, h, want = (rows("decoder_io", key) for key in (pass_input, pass_output, gate_output))
+    want_beta = rows("loop", f"loop_gate_beta_pass_{gate}").reshape(-1, 1)
+    out, beta = damp_gate_reference(x, h, eps=config.loop_gate_eps, **weights)
+    beta_err = float((beta - want_beta).abs().max())
+    row_err = (out - want).norm(dim=-1) / want.norm(dim=-1)
+    print(
+        f"gate {gate}: beta {float(want_beta.min()):.3f}..{float(want_beta.max()):.3f}, max |beta error| "
+        f"{beta_err:.2e}, gate output row error median {float(row_err.median()):.2e} max {float(row_err.max()):.2e}"
+    )
+    assert beta_err <= RELEASED_BETA_MAX_ABS_ERR
+    assert float(row_err.max()) <= RELEASED_GATE_OUTPUT_MAX_ROW_ERR
 
 
 # --- tier 1 ---------------------------------------------------------------------------------------------------
