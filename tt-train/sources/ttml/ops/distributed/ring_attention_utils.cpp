@@ -9,7 +9,7 @@
 
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
-#include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
@@ -18,14 +18,8 @@
 
 namespace ttml::ops::distributed {
 
-ttnn::Tensor pad_lse_to_intermediates_layout(const ttnn::Tensor& lse) {
-    const ttsl::SmallVector<ttnn::operations::data_movement::PadSpecDim> padding = {
-        {0, 0},  // batch
-        {0, 0},  // heads
-        {0, 0},  // seq_len
-        {0, 31}  // width: pad 31 zeros on the right (1 -> 32)
-    };
-    return ttnn::pad(lse, padding, 0.0F, false, std::nullopt);
+ttnn::Tensor lse_to_intermediates_layout(const ttnn::Tensor& lse) {
+    return ttnn::repeat(lse, ttnn::Shape{1U, 1U, 1U, 32U});
 }
 
 ttnn::Tensor slice_seq(const ttnn::Tensor& tensor, uint32_t begin, uint32_t end, std::optional<uint32_t> width) {
@@ -65,7 +59,7 @@ ttnn::Tensor make_intermediates(const ttnn::Tensor& query, uint32_t seq_len) {
 
 ttnn::Tensor make_no_contrib_intermediates(const ttnn::Tensor& query, uint32_t seq_len) {
     const auto& shape = query.logical_shape();
-    return pad_lse_to_intermediates_layout(ttnn::full(
+    return lse_to_intermediates_layout(ttnn::full(
         ttnn::Shape{shape[0], shape[1], seq_len, 1U},
         -std::numeric_limits<float>::infinity(),
         ttnn::DataType::FLOAT32,

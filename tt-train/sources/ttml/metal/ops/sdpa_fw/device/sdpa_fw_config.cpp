@@ -74,7 +74,10 @@ SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChun
         .mm_out = rows * shape.vWt,
         .output = rows * shape.vWt,
         .reduction_scaler = 1U,
-        .matmul_reduce = 1U};
+        .matmul_reduce = 1U,
+        // The row reduce goes one DST pass of rows at a time: at most 4 fp32 tiles.
+        .sum_reduce = std::min(rows, 4U),
+        .exact_scores = shape.high_precision ? rows * Sk : 0U};
 }
 
 std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
@@ -102,6 +105,8 @@ std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& 
         {kCurMmOutCbIndex, fp32, t.mm_out},
         {kOutputCbIndex, bf16, t.output},
         {kGateCbIndex, bf16, t.gate},
+        {kSumReduceCbIndex, fp32, t.sum_reduce},
+        {kExactScoresCbIndex, fp32, t.exact_scores},
     }};
 }
 
@@ -144,7 +149,8 @@ SDPAForwardShape shape_of(
     const ttnn::Tensor& value,
     AttentionMaskType mask_type,
     bool has_gate,
-    bool return_intermediates) {
+    bool return_intermediates,
+    bool high_precision) {
     const auto [qB, qNH, qS, qE] = query.padded_shape().to_array_4D();
     return SDPAForwardShape{
         .batch = qB,
@@ -156,7 +162,8 @@ SDPAForwardShape shape_of(
         .vWt = value.padded_shape()[-1] / tt::constants::TILE_WIDTH,
         .mask_type = mask_type,
         .has_gate = has_gate,
-        .return_intermediates = return_intermediates};
+        .return_intermediates = return_intermediates,
+        .high_precision = high_precision};
 }
 
 std::vector<CoreItemRuns> split_work(
