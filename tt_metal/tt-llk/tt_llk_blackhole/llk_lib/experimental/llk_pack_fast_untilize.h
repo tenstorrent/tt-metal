@@ -294,20 +294,13 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
 
     adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
 
-    // Strides for our row/block/phase advance scheme. A compile-time Bfp8_b source with a 16-bit Dest is packed with
-    // In_data_format Float16_b, which packs the same output faster: the Dest datums under a Bfp8_b pack source are
-    // BF16 and the early-conversion stage is lossless for them. With a 32-bit Dest that stage would round FP32 to
-    // BF16 instead of E8M6 and change the output, so In_data_format stays Bfp8_b. Read_32b_data, set by
-    // hw-configure/reconfig, tells the two apart (for a Bfp8_b source it is set exactly when Dest is 32-bit). The
-    // packer divides its byte strides by the In_data_format datum size, so the strides follow the same choice. The
-    // uninit restores In_data_format.
+    // Strides for our row/block/phase advance scheme. A compile-time Bfp8_b source branches between two immediate
+    // stride sequences instead of assembling them from the recorded Bfp8_b choice at runtime.
     const std::uint32_t masked_src_format = pack_src_format & 0xfu;
     if (__builtin_constant_p(masked_src_format) && masked_src_format == to_underlying(DataFormat::Bfp8_b))
     {
-        if (cfg::read<cfg::Access::MMIO, cfg::PckDestRdCtrl::Read_32b_data, cfg::Sec::S0>() == 0)
+        if (ckernel::packer::packer_reads_bfp8_b_as_float16_b() != 0)
         {
-            sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
-            cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].In_data_format, cfg::Sec::S0>(to_underlying(DataFormat::Float16_b));
             _llk_pack_fast_untilize_program_strides_(2);
         }
         else
@@ -317,10 +310,7 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
     }
     else
     {
-        const std::uint32_t bytes_per_datum = (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float32)   ? 4
-                                              : (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float16) ? 2
-                                                                                                                       : 1;
-        _llk_pack_fast_untilize_program_strides_(bytes_per_datum);
+        _llk_pack_fast_untilize_program_strides_(ckernel::packer::packer_src_datum_size_in_bytes(pack_src_format));
     }
 
     constexpr bool is_strided_row = full_ct_dim > block_ct_dim;
@@ -475,12 +465,6 @@ inline void _llk_pack_fast_untilize_block_strided_(
 
 inline void _llk_pack_fast_untilize_uninit_(const std::uint32_t pack_src_format)
 {
-    // Undo the init's Bfp8_b -> Float16_b In_data_format (a no-op write when the init kept Bfp8_b).
-    if ((pack_src_format & 0xfu) == to_underlying(DataFormat::Bfp8_b))
-    {
-        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
-        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Thcon[hal::cfg::Reg1].In_data_format, hal::cfg::Sec::S0>(to_underlying(DataFormat::Bfp8_b));
-    }
     // set_packer_strides also zeroes the channel-1 Y stride the strided path programs.
     hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
     // init owns the X counter and sets it itself; strides are restored just above, so skip them in init.

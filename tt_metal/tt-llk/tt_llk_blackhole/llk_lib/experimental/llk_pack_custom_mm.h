@@ -7,6 +7,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "cpack_common.h"
 #include "experimental/llk_custom_mm_common.h"
 #include "hal/cfg.h"
 
@@ -17,7 +18,7 @@ namespace ckernel
 // pack source datum size (see set_packer_strides). A DEST row is FACE_C_DIM datums.
 inline std::uint32_t custom_mm_pack_row_bytes(const std::uint32_t pack_src_format)
 {
-    return FACE_C_DIM * datum_size_in_bytes(pack_src_format);
+    return FACE_C_DIM * ckernel::packer::packer_src_datum_size_in_bytes(pack_src_format);
 }
 
 /**

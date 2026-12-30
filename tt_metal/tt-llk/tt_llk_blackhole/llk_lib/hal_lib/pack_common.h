@@ -38,6 +38,11 @@ namespace cfg  = hal::cfg;
 namespace sync = hal::sync;
 namespace adc  = hal::counters::adc;
 
+using ckernel::packer::normalize_pack_hw_src_format;
+using ckernel::packer::pack_bfp8_b_choice;
+using ckernel::packer::packer_src_datum_size_in_bytes;
+using ckernel::packer::record_pack_bfp8_b_choice;
+
 // Place a value into field F of its CFG word, like the (v << SHAMT) & MASK of the raw defines.
 template <const cfg::Field& F, cfg::Sec S = cfg::Sec::S0>
 constexpr std::uint32_t place(const std::uint32_t value)
@@ -78,8 +83,9 @@ inline void packer_addr_counter_init()
     adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0, .w = 0}, .channel1 = {.y = 0, .z = 0, .w = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
+// Program the packer strides for an In_data_format datum size in bytes.
 template <PackMode pack_mode = PackMode::Default>
-inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
+inline void set_packer_strides_from_datum_size(const std::uint32_t x_stride, const std::uint32_t tile_c_dim)
 {
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
@@ -96,9 +102,6 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     static_assert(Ch0WstrideHiByte.shamt(cfg::Sec::S0) == Ch0.Wstride.shamt(cfg::Sec::S0) + 8);
     static_assert(FACE_C_DIM == 16 && FACE_R_DIM == 16 && TILE_NUM_FACES == 4, "single-byte stride slices assume 16x16 faces and 4 faces/tile");
 
-    // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
-    // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
-    const std::uint32_t x_stride    = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
     const std::uint32_t y_stride_lo = x_stride << 4;
 
     // Untilize mode has 2 packer interfaces active, so z counter needs to jump by 2
@@ -119,6 +122,35 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     cfg::write<cfg::Access::TensixCfgUnit, Ch0YstrideLoByte, cfg::Sec::S0>(y_stride_lo);
     cfg::write<cfg::Access::TensixCfgUnit, Ch0ZstrideHiByte, cfg::Sec::S0>(z_stride_hi);
     cfg::write<cfg::Access::TensixCfgUnit, Ch0WstrideHiByte, cfg::Sec::S0>(w_stride_hi);
+}
+
+// Strides for a pack source format under the recorded Bfp8_b choice (see packer_src_datum_size_in_bytes): a
+// compile-time format other than Bfp8_b keeps the stride RMWCIBs immediate instructions.
+template <PackMode pack_mode = PackMode::Default>
+inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
+{
+    const std::uint32_t masked_fmt = masked_data_format(pack_src_format);
+    if (__builtin_constant_p(masked_fmt) && masked_fmt == to_underlying(DataFormat::Bfp8_b))
+    {
+        // Compile-time Bfp8_b: branch between two immediate stride sequences instead of assembling them at runtime.
+        if (ckernel::packer::packer_reads_bfp8_b_as_float16_b() != 0)
+        {
+            set_packer_strides_from_datum_size<pack_mode>(2, tile_c_dim);
+        }
+        else
+        {
+            set_packer_strides_from_datum_size<pack_mode>(1, tile_c_dim);
+        }
+        return;
+    }
+    set_packer_strides_from_datum_size<pack_mode>(packer_src_datum_size_in_bytes(pack_src_format), tile_c_dim);
+}
+
+// Strides for a masked pack source format under the Bfp8_b choice hw-configure or reconfig just made.
+template <PackMode pack_mode = PackMode::Default>
+inline void set_packer_strides_with(const std::uint32_t masked_src_format, const std::uint32_t bfp8_b_as_float16_b, const std::uint32_t tile_c_dim)
+{
+    set_packer_strides_from_datum_size<pack_mode>(ckernel::packer::packer_src_datum_size_in_bytes_with(masked_src_format, bfp8_b_as_float16_b), tile_c_dim);
 }
 
 // Compile-time form of reconfigure_packer_l1_acc(pack_l1_acc); the only caller passes 0.
@@ -226,8 +258,11 @@ inline void set_packer_config(
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
-    const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+    // Normalize the Dstacc select (shared with the Dstacc write) instead of selecting on the normalized format, so
+    // GCC computes the Fp8_e4m3 select once; Float16 is never Bfp8_b, so the result is the same.
+    const std::uint32_t pack_hw_src_format = normalize_pack_hw_src_format(
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format,
+        pack_bfp8_b_choice<is_fp32_dest_acc_en>(num_faces, partial_face));
 
     // Packer config words 0 and 2 (word 1 is L1_Dest_addr, set up on every pack)
     const std::uint32_t exp_section_size =
@@ -301,10 +336,12 @@ inline void configure_pack(
     sync::wait::stall<sync::StallTarget::Pack, sync::StallCondition::PackerIdle>();
     sync::wait::thread_idle();
 
+    const std::uint32_t bfp8_b_as_float16_b = pack_bfp8_b_choice<is_fp32_dest_acc_en>(num_faces, partial_face);
+    record_pack_bfp8_b_choice(bfp8_b_as_float16_b);
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
 
-    set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
+    set_packer_strides_with<pack_mode>(pack_output_src_format, bfp8_b_as_float16_b, tile_c_dim);
 
     // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. It is
     // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
@@ -424,7 +461,18 @@ template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT,
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     const bool is_fp8_e4m3                     = may_be_fp8 && (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Fp8_e4m3);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
-    const std::uint32_t pack_hw_src_format = is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+    std::uint32_t pack_hw_src_format = is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+    // A Bfp8_b source keeps the Bfp8_b choice hw-configure recorded (see pack_bfp8_b_choice): In_data_format and
+    // strides follow it, and the stride helpers of later inits read the same record.
+    bool bfp8_b_as_float16_b = false;
+    if constexpr (may_contain_format(src_formats, DataFormat::Bfp8_b))
+    {
+        if (__builtin_expect(pack_output_src_format == to_underlying(DataFormat::Bfp8_b), 0))
+        {
+            bfp8_b_as_float16_b = ckernel::packer::packer_reads_bfp8_b_as_float16_b() != 0;
+            pack_hw_src_format -= (is_fp8_e4m3 || !bfp8_b_as_float16_b) ? 0u : 1u;
+        }
+    }
 
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_output_src_format), static_cast<DataFormat>(pack_output_dst_format)),
@@ -484,8 +532,21 @@ template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT,
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
         is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
 
-    // Set packer strides
-    set_packer_strides<PackMode::Default>(pack_output_src_format, tile_c_dim);
+    // Set packer strides. Branching on the datum size (low two format bits: 0 -> 4 B, 1 -> 2 B, 2/3 -> 1 B) into
+    // immediate stride writes fetches fewer instructions than assembling the stride RMWCIBs at runtime.
+    const std::uint32_t datum_size_sel = pack_output_src_format & 0x3u;
+    if (datum_size_sel == 1 || bfp8_b_as_float16_b)
+    {
+        set_packer_strides_from_datum_size<PackMode::Default>(2, tile_c_dim);
+    }
+    else if (datum_size_sel == 0)
+    {
+        set_packer_strides_from_datum_size<PackMode::Default>(4, tile_c_dim);
+    }
+    else
+    {
+        set_packer_strides_from_datum_size<PackMode::Default>(1, tile_c_dim);
+    }
 
     // Program the packer X (datum) counter. _llk_pack_init_ owns this counter ("inits own SETADCXX"),
     // but reconfig also programs it here: a reconfig is not always followed by an init, and on Blackhole
