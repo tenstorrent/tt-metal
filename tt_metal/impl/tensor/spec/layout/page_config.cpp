@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
@@ -53,13 +54,14 @@ Alignment create_default_alignment_tile(const TilePageConfig& config, DataType, 
 }
 
 Alignment create_default_alignment_rm(const RowMajorPageConfig&, DataType, const MemoryConfig& memory_config) {
+    // An empty tensor can have a shard width of 0, but an alignment is a divisor and can't be 0: 1 is no alignment.
     if (memory_config.shard_spec().has_value()) {
         const auto& shard_spec = memory_config.shard_spec().value();
-        return Alignment({shard_spec.shape[1]});
+        return Alignment({std::max(shard_spec.shape[1], 1u)});
     }
     if (memory_config.nd_shard_spec().has_value()) {
         const auto& nd_shard_spec = *memory_config.nd_shard_spec();
-        return Alignment({nd_shard_spec.shard_shape[-1]});
+        return Alignment({std::max(nd_shard_spec.shard_shape[-1], 1u)});
     }
     return Alignment({1});
 }
@@ -92,8 +94,9 @@ void validate_alignment_rm(
     if (memory_config.shard_spec().has_value() && memory_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         const auto& physical_shard_shape = memory_config.shard_spec().value().shape;
         const auto physical_shard_width = physical_shard_shape[1];
+        // The default alignment is never 0, so check the shard width it is taken from.
         TT_FATAL(
-            width_alignment > 0,
+            physical_shard_width > 0,
             "Row Major width alignment must be greater than 0; a sharded tensor takes it from the shard width ({})",
             physical_shard_width);
         TT_FATAL(

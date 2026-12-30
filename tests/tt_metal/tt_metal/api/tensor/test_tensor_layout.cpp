@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <array>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <initializer_list>
 #include <memory>
@@ -612,6 +613,22 @@ TEST(TensorLayoutTests, FromPaddedShapeAcceptsEmptyTensors) {
 
     const MemoryConfig nd_sharded(BufferType::L1, NdShardSpec{.shard_shape = Shape{4, 32}, .grid = grid});
     EXPECT_EQ(padded_shape(Shape{3, 0}, Shape{4, 0}, nd_sharded), Shape({4, 0}));
+}
+
+// The width alignment a ROW_MAJOR tensor takes from a zero shard width is 1, so it can be passed back as a custom one.
+TEST(TensorLayoutTests, DefaultAlignmentOfZeroShardWidthIsOne) {
+    const CoreRangeSet grid(CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}});
+    const std::array memory_configs{
+        MemoryConfig{
+            TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, ShardSpec(grid, {32, 0}, ShardOrientation::ROW_MAJOR)},
+        MemoryConfig(BufferType::L1, NdShardSpec{.shard_shape = Shape{32, 0}, .grid = grid})};
+    for (const auto& memory_config : memory_configs) {
+        const TensorLayout layout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), memory_config);
+        EXPECT_EQ(layout.get_alignment(), tt::tt_metal::Alignment({1}));
+        const TensorLayout reused = tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+            DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), memory_config, layout.get_alignment());
+        EXPECT_EQ(reused.get_alignment(), tt::tt_metal::Alignment({1}));
+    }
 }
 
 // A sharded memory config without a shard spec is rejected, not dereferenced.
