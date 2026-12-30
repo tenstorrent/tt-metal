@@ -229,8 +229,9 @@ void kernel_main() {
     static_assert(!merge || (dest_res > 0 && NP >= 2), "first-pass merge: DEST-resident plans with >= 2 pieces");
     // the pending-finish machinery: a finish lag, or the merge's piece 1 waiting for its arrival
     constexpr bool lagged = finish_lag > 0 || merge;
-    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::compute_rt::I_R);
-    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::compute_rt::I_C);
+    const uint32_t core = get_arg_val<uint32_t>(mrs_args::compute_rt::CORE);
+    const uint32_t i_r = core & mrs_args::core_word::FIELD_MASK;
+    const uint32_t i_c = (core >> mrs_args::core_word::I_C_SHIFT) & mrs_args::core_word::FIELD_MASK;
     // Blackhole row MOP (host: half sync and the resident core block; every matmul_block_k passes the init's ct_dim /
     // rt_dim)
 #ifdef ARCH_BLACKHOLE

@@ -119,6 +119,18 @@ bool mrs_is_stream_sender(const planner::MatmulCore& c, const planner::Half& hal
     return false;
 }
 
+namespace cw = mrs_args::core_word;
+
+// The words of core_word every matmul-core kernel has.
+uint32_t mrs_core_word(const planner::MatmulCore& c) {
+    TT_FATAL(
+        c.i_r <= cw::FIELD_MASK && c.i_c <= cw::FIELD_MASK,
+        "matmul_reduce_scatter: core ({}, {}) in a packed argument",
+        c.i_r,
+        c.i_c);
+    return c.i_r | (c.i_c << cw::I_C_SHIFT);
+}
+
 struct MrsModeGroup {
     std::vector<const planner::MatmulCore*> cores;
     bool dynamic = false;
@@ -688,18 +700,16 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
             }
             for (const auto* c : mg.cores) {
                 std::vector<uint32_t> args(mrs_args::reader_rt::COUNT, 0u);
-                args[mrs_args::reader_rt::I_R] = c->i_r;
-                args[mrs_args::reader_rt::I_C] = c->i_c;
-                args[mrs_args::reader_rt::LINK] = c->link;
-                args[mrs_args::reader_rt::K_GLOBAL] = c->k;
-                args[mrs_args::reader_rt::LANDED0] = arrived_addr[0];
-                args[mrs_args::reader_rt::LANDED1] = arrived_addr[1];
+                TT_FATAL(c->k <= cw::FIELD_MASK, "matmul_reduce_scatter: core index {} in a packed argument", c->k);
+                args[mrs_args::reader_rt::CORE] = mrs_core_word(*c) | (c->k << cw::K_GLOBAL_SHIFT);
                 reader.runtime_args.emplace_back(CoreCoord(c->x, c->y), std::move(args));
             }
             {
                 KernelDescriptor::RTArgList common;
                 common.push_back(stream_t.buffer());  // reader_common::STREAM_ADDR
                 common.push_back(scratch_buf);        // reader_common::SCRATCH_ADDR
+                common.push_back(arrived_addr[0]);    // reader_common::LANDED0
+                common.push_back(arrived_addr[1]);    // reader_common::LANDED1
                 common.append(table);                 // reader_common::TABLE
                 reader.emplace_common_runtime_args(common);
             }
@@ -738,10 +748,32 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 {"ff_ahead", plan.ff_ahead},
                 {"merge", plan.merge},
             });
+            // port (d, l) of this half's cores: its xy, the cores it serves and its staging ring
+            std::vector<uint32_t> port_words(
+                2 * mrs_args::writer_common::PORT_LINKS * mrs_args::writer_common::WORDS_PER_PORT, 0u);
+            TT_FATAL(L <= mrs_args::writer_common::PORT_LINKS, "matmul_reduce_scatter: {} links", L);
+            for (uint32_t d = 0; d < 2; ++d) {
+                const std::vector<uint32_t> hs = plan.ring ? std::vector<uint32_t>{d} : live;
+                for (uint32_t l = 0; l < L; ++l) {
+                    const CoreCoord pv = virt(plan.ports[d][l].cell);
+                    const auto n_c = static_cast<uint32_t>(mrs_port_list(plan, hs, l).size());
+                    const uint32_t base =
+                        mrs_args::writer_common::WORDS_PER_PORT * ((mrs_args::writer_common::PORT_LINKS * d) + l);
+                    port_words[base] = static_cast<uint32_t>(pv.x | (pv.y << 16));
+                    port_words[base + 1] = (n_c << 8) | (n_entries << 16);
+                }
+            }
             for (const auto* c : mg.cores) {
                 std::vector<uint32_t> args(mrs_args::writer_rt::COUNT, 0u);
-                args[mrs_args::writer_rt::I_R] = c->i_r;
-                args[mrs_args::writer_rt::I_C] = c->i_c;
+                TT_FATAL(
+                    c->i_r <= cw::W_FIELD_MASK && c->i_c <= cw::W_FIELD_MASK,
+                    "matmul_reduce_scatter: core ({}, {}) in a packed argument",
+                    c->i_r,
+                    c->i_c);
+                // other_ok: this core's writer may issue on NoC 0 (never on a stream sender, never dedicated)
+                const uint32_t other_ok = (!mg.dynamic || mrs_is_stream_sender(*c, half, plan)) ? 0u : 1u;
+                uint32_t word = c->i_r | (c->i_c << cw::W_I_C_SHIFT) | (c->link << cw::W_LINK_SHIFT) |
+                                (other_ok << cw::W_OTHER_OK_SHIFT);
                 for (uint32_t d = 0; d < 2; ++d) {
                     const std::vector<uint32_t> hs = plan.ring ? std::vector<uint32_t>{d} : live;
                     const auto lst = mrs_port_list(plan, hs, c->link);
@@ -752,14 +784,10 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                             break;
                         }
                     }
-                    const CoreCoord pv = virt(plan.ports[d][c->link].cell);
-                    const uint32_t base = mrs_args::writer_rt::DIR0 + (d * mrs_args::writer_rt::WORDS_PER_DIR);
-                    args[base] = k * mrs_args::MAILBOX_STRIDE;
-                    args[base + 1] = static_cast<uint32_t>(pv.x | (pv.y << 16));
-                    args[base + 2] = k | (static_cast<uint32_t>(lst.size()) << 8) | (n_entries << 16);
+                    TT_FATAL(k < mrs_args::MAX_PORT_CORES, "matmul_reduce_scatter: port list index {}", k);
+                    word |= k << (cw::W_INDEX_SHIFT + (8 * d));
                 }
-                // other_ok: this core's writer may issue on NoC 0 (never on a stream sender, never dedicated)
-                args[mrs_args::writer_rt::OTHER_OK] = (!mg.dynamic || mrs_is_stream_sender(*c, half, plan)) ? 0u : 1u;
+                args[mrs_args::writer_rt::CORE] = word;
                 writer.runtime_args.emplace_back(CoreCoord(c->x, c->y), std::move(args));
             }
             {
@@ -768,6 +796,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 common.push_back(out.buffer());       // writer_common::OUT_ADDR
                 common.push_back(mailbox_buf);        // writer_common::MAILBOX_ADDR
                 common.push_back(out_hi.buffer());    // writer_common::OUT_HI_ADDR
+                common.append(port_words);            // writer_common::PORT0
                 common.append(table);                 // writer_common::TABLE
                 writer.emplace_common_runtime_args(common);
             }
@@ -807,8 +836,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
         });
         for (const auto& c : plan.cores[h]) {
             std::vector<uint32_t> args(mrs_args::compute_rt::COUNT, 0u);
-            args[mrs_args::compute_rt::I_R] = c.i_r;
-            args[mrs_args::compute_rt::I_C] = c.i_c;
+            args[mrs_args::compute_rt::CORE] = mrs_core_word(c);
             compute.runtime_args.emplace_back(CoreCoord(c.x, c.y), std::move(args));
         }
         compute.common_runtime_args = table;  // compute_common::TABLE
@@ -1313,7 +1341,13 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
         v[ct::NUM_BANKS] = num_banks;
     }
     TensorAccessorArgs(*t.input_tensor.buffer()).append_to(mm_reader.compile_time_args);
-    mm_reader.emplace_common_runtime_args({t.input_tensor.buffer(), flag_buf});  // A_ADDR, FLAG_ADDR
+    {
+        KernelDescriptor::RTArgList common;
+        common.push_back(t.input_tensor.buffer());  // strip_mm_reader_common::A_ADDR
+        common.push_back(flag_buf);                 // strip_mm_reader_common::FLAG_ADDR
+        common.append(targets);                     // strip_mm_reader_common::TARGETS
+        mm_reader.emplace_common_runtime_args(common);
+    }
     mm_reader.config = DataMovementConfigDescriptor{
         .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
 
@@ -1342,7 +1376,7 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
     if (w_split) {
         mm_writer.defines.emplace_back("MRS_W_SPLIT", "1");
     }
-    mm_writer.emplace_common_runtime_args({t.weight.buffer()});  // W_ADDR
+    mm_writer.emplace_common_runtime_args({t.weight.buffer(), s});  // W_ADDR, S
     mm_writer.config = DataMovementConfigDescriptor{
         .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
 
@@ -1369,17 +1403,18 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
         for (uint32_t j = 0; j < mm_cols; ++j) {
             const CoreCoord core(p.mm_logical_x[j], i);
             const uint32_t rounds = j < Nt ? (Nt - j + mm_cols - 1) / mm_cols : 0;
-            std::vector<uint32_t> rd(mrs_args::strip_mm_reader_rt::TARGETS, 0u);
-            rd[mrs_args::strip_mm_reader_rt::BAND_ROW0] = i * m_band;
-            rd[mrs_args::strip_mm_reader_rt::ROUNDS] = rounds;
-            rd[mrs_args::strip_mm_reader_rt::COL_J] = j;
-            rd[mrs_args::strip_mm_reader_rt::FLAG_SLOT] = (i * mm_cols) + j;
-            rd.insert(rd.end(), targets.begin(), targets.end());
+            const uint32_t band_row0 = i * m_band;
+            TT_FATAL(
+                band_row0 < (1U << 16) && rounds < (1U << 16),
+                "matmul_reduce_scatter: band row {} or {} rounds in a packed argument",
+                band_row0,
+                rounds);
+            std::vector<uint32_t> rd(mrs_args::strip_mm_reader_rt::COUNT, 0u);
+            rd[mrs_args::strip_mm_reader_rt::BAND] = band_row0 | (rounds << 16);
+            rd[mrs_args::strip_mm_reader_rt::COL] = j | (((i * mm_cols) + j) << 16);
             mm_reader.runtime_args.emplace_back(core, std::move(rd));
             std::vector<uint32_t> wr(mrs_args::strip_mm_writer_rt::COUNT, 0u);
-            wr[mrs_args::strip_mm_writer_rt::S] = s;
-            wr[mrs_args::strip_mm_writer_rt::COL_J] = j;
-            wr[mrs_args::strip_mm_writer_rt::ROUNDS] = rounds;
+            wr[mrs_args::strip_mm_writer_rt::COL] = j | (rounds << 16);
             mm_writer.runtime_args.emplace_back(core, std::move(wr));
             std::vector<uint32_t> cp(mrs_args::strip_compute_rt::COUNT, 0u);
             cp[mrs_args::strip_compute_rt::COUNT_ARG] = rounds;

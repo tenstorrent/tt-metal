@@ -117,9 +117,12 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::OUT_ADDR);
     const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::MAILBOX_ADDR);
     const uint32_t out_hi_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::OUT_HI_ADDR);
-    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::writer_rt::I_R);
-    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::writer_rt::I_C);
-    // per direction d: [mailbox offset, port xy, push word (i | n_c << 8 | R << 16)]
+    namespace core_word = mrs_args::core_word;
+    const uint32_t core = get_arg_val<uint32_t>(mrs_args::writer_rt::CORE);
+    const uint32_t i_r = core & core_word::W_FIELD_MASK;
+    const uint32_t i_c = (core >> core_word::W_I_C_SHIFT) & core_word::W_FIELD_MASK;
+    const uint32_t link = (core >> core_word::W_LINK_SHIFT) & 1;
+    // per direction d: this core's port (d, link) and its index in that port's core list
     uint64_t mailbox_noc[2];
     uint64_t stage_noc[2];
     uint32_t push_i[2], push_n[2], push_r[2], push_init[2];
@@ -127,12 +130,12 @@ void kernel_main() {
     // the port's staging ring ends where cb_finished ends (the port core holds no matmul CB below it: free L1)
     const uint32_t fin_end = get_read_ptr(cb_finished) + d_fin * P * out_tile_bytes;
     for (uint32_t d = 0; d < 2; ++d) {
-        const uint32_t dir0 = mrs_args::writer_rt::DIR0 + (mrs_args::writer_rt::WORDS_PER_DIR * d);
-        const uint32_t off = get_arg_val<uint32_t>(dir0);
-        const uint32_t xy = get_arg_val<uint32_t>(dir0 + 1);
-        const uint32_t pw = get_arg_val<uint32_t>(dir0 + 2);
-        mailbox_noc[d] = get_noc_addr(xy & 0xFFFF, xy >> 16, mailbox_addr + off);
-        push_i[d] = pw & 0xFF;
+        const uint32_t port = mrs_args::writer_common::PORT0 +
+                              mrs_args::writer_common::WORDS_PER_PORT * (mrs_args::writer_common::PORT_LINKS * d + link);
+        const uint32_t xy = get_common_arg_val<uint32_t>(port);
+        const uint32_t pw = get_common_arg_val<uint32_t>(port + 1);
+        push_i[d] = (core >> (core_word::W_INDEX_SHIFT + 8 * d)) & 0xFF;
+        mailbox_noc[d] = get_noc_addr(xy & 0xFFFF, xy >> 16, mailbox_addr + push_i[d] * mrs_args::MAILBOX_STRIDE);
         push_n[d] = (pw >> 8) & 0xFF;
         push_r[d] = pw >> 16;
         // entries free at the start: this core's sequence numbers k * n_c + i below R
@@ -270,7 +273,7 @@ void kernel_main() {
     constexpr uint32_t fs_d = get_named_compile_time_arg_val("fs_d");
     static_assert(fs_d >= 1 && fs_n <= fs_d, "fs_n of fs_d tiles on NoC 0");
     constexpr uint8_t other_noc = 1 - noc_index;
-    const bool other_ok = rd_split && get_arg_val<uint32_t>(mrs_args::writer_rt::OTHER_OK) != 0;
+    const bool other_ok = rd_split && ((core >> core_word::W_OTHER_OK_SHIFT) & 1) != 0;
     auto trid_of = [](uint32_t w) { return (rd_split ? 5 : 1) + (w & 3); };
     // packed4_feed knobs (host plan): res_spread = the resident K-blocks spread over the K loop (mrs::res_block);
     // sh_ahead = D > 0: the streamed K-suffix (cb_shared_str) is software-pipelined like the stream feed: its

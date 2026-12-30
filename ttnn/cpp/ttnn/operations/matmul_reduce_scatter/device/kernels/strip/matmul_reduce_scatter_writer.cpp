@@ -91,9 +91,10 @@ void kernel_main() {
         McastArgs<get_named_compile_time_arg_val("wgt2_ct_offset"), get_named_compile_time_arg_val("wgt2_rt_offset")>();
 #endif
     const uint32_t w_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_writer_common::W_ADDR);
-    const uint32_t s = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::S);  // my position on the ring
-    const uint32_t col_j = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::COL_J);
-    const uint32_t rounds = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::ROUNDS);
+    const uint32_t s = get_common_arg_val<uint32_t>(mrs_args::strip_mm_writer_common::S);  // my position on the ring
+    const uint32_t col_word = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::COL);
+    const uint32_t col_j = col_word & 0xFFFF;
+    const uint32_t rounds = col_word >> 16;
 
     const uint32_t w_tile_bytes = get_tile_size(cb_weight_block);
     const uint32_t slot_bytes = Kt * w_tile_bytes;

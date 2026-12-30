@@ -32,22 +32,48 @@ constexpr uint32_t FIN_ACK_COUNT = 2;
 
 // Matmul-core reader (NCRISC). Positional compile-time args: TensorAccessorArgs(stream operand), then
 // TensorAccessorArgs(scratch, or the null placeholder). Named compile-time args as in the kernel.
+// Per-core args are sent again to every core on every call, so each matmul-core kernel takes one packed word (CORE)
+// and everything the cores share is a common arg.
+namespace core_word {
+// every kernel: i_r | i_c << 8; reader: | k_global << 16
+constexpr uint32_t I_C_SHIFT = 8;
+constexpr uint32_t K_GLOBAL_SHIFT = 16;
+constexpr uint32_t FIELD_MASK = 0xFF;
+// writer: i_r | i_c << 6 | link << 12 | other_ok << 13 | list index of direction 0 << 16 | of direction 1 << 24
+constexpr uint32_t W_FIELD_MASK = 0x3F;
+constexpr uint32_t W_I_C_SHIFT = 6;
+constexpr uint32_t W_LINK_SHIFT = 12;
+constexpr uint32_t W_OTHER_OK_SHIFT = 13;
+constexpr uint32_t W_INDEX_SHIFT = 16;  // + 8 d
+}  // namespace core_word
+
 namespace reader_common {
-enum : uint32_t { STREAM_ADDR, SCRATCH_ADDR, TABLE, COUNT_FIXED = TABLE };  // TABLE: piece table + chunk table follow
+// LANDED0 / LANDED1: the cores' arrival counter of stream 0 / 1 (global semaphore addresses, per-mesh state)
+// TABLE: piece table + chunk table follow
+enum : uint32_t { STREAM_ADDR, SCRATCH_ADDR, LANDED0, LANDED1, TABLE, COUNT_FIXED = TABLE };
 }  // namespace reader_common
 namespace reader_rt {
-// LANDED0 / LANDED1: this core's arrival counter of stream 0 / 1 (global semaphore addresses, per-mesh state)
-enum : uint32_t { I_R, I_C, LINK, K_GLOBAL, LANDED0, LANDED1, COUNT };
+enum : uint32_t { CORE, COUNT };  // core_word
 }  // namespace reader_rt
 
 // Matmul-core writer (BRISC). Positional compile-time args: TensorAccessorArgs(shared operand), (out), (out hi; the
 // output itself without a split).
 namespace writer_common {
-enum : uint32_t { SHARED_ADDR, OUT_ADDR, MAILBOX_ADDR, OUT_HI_ADDR, TABLE, COUNT_FIXED = TABLE };
+// per port (d, l): [PORT_XY (x | y << 16), PUSH_WORD (n_c << 8 | R << 16)] at PORT0 + 2 (2 d + l)
+enum : uint32_t {
+    SHARED_ADDR,
+    OUT_ADDR,
+    MAILBOX_ADDR,
+    OUT_HI_ADDR,
+    PORT0,
+    PORT_LINKS = 2,
+    WORDS_PER_PORT = 2,
+    TABLE = PORT0 + (2 * PORT_LINKS * WORDS_PER_PORT),
+    COUNT_FIXED = TABLE
+};
 }  // namespace writer_common
 namespace writer_rt {
-// per direction d: [MAILBOX_OFF, PORT_XY (x | y << 16), PUSH_WORD (i | n_c << 8 | R << 16)] at DIR0 + 3 d
-enum : uint32_t { I_R, I_C, DIR0, WORDS_PER_DIR = 3, OTHER_OK = DIR0 + (2 * WORDS_PER_DIR), COUNT };
+enum : uint32_t { CORE, COUNT };  // core_word (W_ fields)
 }  // namespace writer_rt
 
 // Matmul-core compute. Common args: the piece table + chunk table from slot TABLE (0).
@@ -55,7 +81,7 @@ namespace compute_common {
 enum : uint32_t { TABLE, COUNT_FIXED = TABLE };
 }  // namespace compute_common
 namespace compute_rt {
-enum : uint32_t { I_R, I_C, COUNT };
+enum : uint32_t { CORE, COUNT };  // core_word
 }  // namespace compute_rt
 
 // Port sender (BRISC). Positional compile-time args: TensorAccessorArgs(scratch, or the null placeholder).
@@ -140,11 +166,12 @@ enum : uint32_t {
 };
 }  // namespace strip_mm_reader_ct
 namespace strip_mm_reader_common {
-enum : uint32_t { A_ADDR, FLAG_ADDR, COUNT };
+// TARGETS: 4 x num_links (x, y) pairs: ports (d * L + l), then final cores
+enum : uint32_t { A_ADDR, FLAG_ADDR, TARGETS };
 }  // namespace strip_mm_reader_common
 namespace strip_mm_reader_rt {
-// TARGETS: 4 x num_links (x, y) pairs: ports (d * L + l), then final cores
-enum : uint32_t { BAND_ROW0, ROUNDS, COL_J, FLAG_SLOT, TARGETS };
+// BAND: first tile row of the band | rounds << 16; COL: core column | flag slot << 16
+enum : uint32_t { BAND, COL, COUNT };
 }  // namespace strip_mm_reader_rt
 
 // Matmul writer (strip/writer, !MRS_PORT): TensorAccessorArgs(W) at COUNT.
@@ -167,10 +194,10 @@ enum : uint32_t {
 };
 }  // namespace strip_mm_writer_ct
 namespace strip_mm_writer_common {
-enum : uint32_t { W_ADDR, COUNT };
+enum : uint32_t { W_ADDR, S, COUNT };  // S: this chip's position on the ring
 }  // namespace strip_mm_writer_common
 namespace strip_mm_writer_rt {
-enum : uint32_t { S, COL_J, ROUNDS, COUNT };
+enum : uint32_t { COL, COUNT };  // core column | rounds << 16
 }  // namespace strip_mm_writer_rt
 
 // Matmul compute (strip/compute, !MRS_PORT).

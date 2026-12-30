@@ -86,15 +86,17 @@ void kernel_main() {
 
     const uint32_t stream_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::STREAM_ADDR);
     const uint32_t scratch_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::SCRATCH_ADDR);
-    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::reader_rt::I_R);
-    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::reader_rt::I_C);
-    const uint32_t link = get_arg_val<uint32_t>(mrs_args::reader_rt::LINK);
-    const uint32_t k_global = get_arg_val<uint32_t>(mrs_args::reader_rt::K_GLOBAL);
+    namespace core_word = mrs_args::core_word;
+    const uint32_t core = get_arg_val<uint32_t>(mrs_args::reader_rt::CORE);
+    const uint32_t i_r = core & core_word::FIELD_MASK;
+    const uint32_t i_c = (core >> core_word::I_C_SHIFT) & core_word::FIELD_MASK;
+    [[maybe_unused]] const uint32_t k_global = (core >> core_word::K_GLOBAL_SHIFT) & core_word::FIELD_MASK;
 
     const auto stream_acc = TensorAccessor(stream_args, stream_addr, t_stream);
     // this core's arrival counters, one per stream (global semaphores: same L1 address on every matmul core)
     const uint32_t landed_addr[2] = {
-        get_arg_val<uint32_t>(mrs_args::reader_rt::LANDED0), get_arg_val<uint32_t>(mrs_args::reader_rt::LANDED1)};
+        get_common_arg_val<uint32_t>(mrs_args::reader_common::LANDED0),
+        get_common_arg_val<uint32_t>(mrs_args::reader_common::LANDED1)};
     volatile tt_l1_ptr uint32_t* landed[2] = {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr[0]),
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr[1])};

@@ -93,17 +93,18 @@ void kernel_main() {
 
     const uint32_t a_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_reader_common::A_ADDR);
     const uint32_t flag_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_reader_common::FLAG_ADDR);
-    const uint32_t band_row0 =
-        get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::BAND_ROW0);  // first tile row of my band
-    const uint32_t rounds = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::ROUNDS);
-    const uint32_t col_j = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::COL_J);
-    const uint32_t flag_slot = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::FLAG_SLOT);
-    size_t a = mrs_args::strip_mm_reader_rt::TARGETS;
+    const uint32_t band_word = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::BAND);
+    const uint32_t band_row0 = band_word & 0xFFFF;  // first tile row of my band
+    const uint32_t rounds = band_word >> 16;
+    const uint32_t col_word = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::COL);
+    const uint32_t col_j = col_word & 0xFFFF;
+    const uint32_t flag_slot = col_word >> 16;
+    size_t a = mrs_args::strip_mm_reader_common::TARGETS;
     // flag targets: [0 .. 2L) ports (d * L + l), [2L .. 4L) final cores, each as (x, y)
     uint64_t target[4 * num_links];
     for (uint32_t k = 0; k < 4 * num_links; ++k) {
-        const uint32_t x = get_arg_val<uint32_t>(a++);
-        const uint32_t y = get_arg_val<uint32_t>(a++);
+        const uint32_t x = get_common_arg_val<uint32_t>(a++);
+        const uint32_t y = get_common_arg_val<uint32_t>(a++);
         target[k] = get_noc_addr(x, y, flag_addr + 4 * flag_slot);
     }
 
