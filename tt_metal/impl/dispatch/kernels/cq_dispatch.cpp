@@ -593,7 +593,8 @@ void process_write_linear(uint32_t num_mcast_dests) {
                         NCRISC_WR_CMD_BUF,
                         /*flush_last_transfer=*/false,
                         CQ_NOC_SEND,
-                        /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, die_dests, noc_index);
+                        /*set_ret_mid=*/true>(
+                        static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, die_dests, noc_index);
                     noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
                     noc_increment_nonposted_writes_acked(noc_index, die_dests * num_noc_packets_written);
                 });
