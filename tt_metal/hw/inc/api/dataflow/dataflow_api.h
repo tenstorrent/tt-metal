@@ -121,7 +121,7 @@ static FORCE_INLINE uintptr_t get_arg_addr(int arg_idx) {
  *
  * | Argument       | Description                                                             | Type     | Valid Range | Required |
  * |----------------|-------------------------------------------------------------------------|----------|-------------|----------|
- * | arg_idx        | Common Runtime argument index                                           | uint32_t | 0 to 341    | True     |
+ * | arg_idx        | Common Runtime argument index                                           | int      | 0 to (number of common runtime arguments) - 1 | True     |
  */
 // clang-format on
 static FORCE_INLINE uintptr_t get_common_arg_addr(int arg_idx) {
