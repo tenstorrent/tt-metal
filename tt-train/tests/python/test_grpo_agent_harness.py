@@ -6,21 +6,40 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import pathlib
+import sys
 import threading
+import time
 import types
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List
 
-from ttml.trainers.grpo_trainer import grpo_ttml_model
-from ttml.trainers.grpo_trainer.remote_rollout import (
-    agent_harness,
-    agent_orchestrator,
-    disaggregated_weight_bridge,
-    http_client,
-)
+from ttml.trainers.grpo_trainer import GRPOConfig, GRPOTrainer, HttpRolloutConfig, grpo_ttml_model
+from ttml.trainers.grpo_trainer.remote_rollout import disaggregated_weight_bridge, http_client
+from ttml.trainers.grpo_trainer.remote_rollout.async_http_rollout_client import AsyncHttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import HttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
+
+_AGENT_HARNESS_DIR = pathlib.Path(__file__).resolve().parents[2] / "sources" / "examples" / "grpo" / "agent_harness"
+
+
+def _load_example_module(module_name: str):
+    if str(_AGENT_HARNESS_DIR) not in sys.path:
+        sys.path.insert(0, str(_AGENT_HARNESS_DIR))
+    spec = importlib.util.spec_from_file_location(module_name, _AGENT_HARNESS_DIR / f"{module_name}.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+agent_harness = _load_example_module("agent_harness")
+agent_orchestrator = _load_example_module("agent_orchestrator")
 
 
 def test_agent_harness_calculator_http_lifecycle(expect_error):
@@ -343,3 +362,315 @@ def test_http_rollout_client_turn_weight_versions_sync_vs_async(expect_error):
         srv.shutdown()
         srv.server_close()
         thr.join(timeout=5.0)
+
+
+def test_agent_harness_session_reaping_and_non_object_json(expect_error):
+    srv, rt = agent_harness.start_harness_server("127.0.0.1", 0, session_ttl_s=0.05, max_sessions=2)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        client = agent_harness.AgentHarnessClient(base)
+        s1 = client.create_session(env_id="calc")["session_id"]
+        s2 = client.create_session(env_id="calc")["session_id"]
+        assert rt.active_sessions == 2
+        # Exceeding max_sessions evicts the oldest session.
+        s3 = client.create_session(env_id="calc")["session_id"]
+        assert rt.active_sessions == 2
+        with expect_error(RuntimeError, "404"):
+            client.close_session(s1)
+        # Idle sessions older than session_ttl_s are reaped on next create_session.
+        time.sleep(0.08)
+        s4 = client.create_session(env_id="calc")["session_id"]
+        assert rt.active_sessions == 1
+        with expect_error(RuntimeError, "404"):
+            client.close_session(s2)
+        with expect_error(RuntimeError, "404"):
+            client.close_session(s3)
+        assert client.close_session(s4)["status"] == "closed"
+
+        # Non-object JSON body returns HTTP 400 rather than 500.
+        req = urllib.request.Request(
+            f"{base}/v1/sessions",
+            data=b"[1, 2, 3]",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with expect_error(urllib.error.HTTPError, "400"):
+            opener.open(req, timeout=5.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
+
+
+def test_orchestrator_pause_drains_active_episode():
+    encode_fn = lambda s: [ord(ch) for ch in s]
+    decode_fn = lambda ids: "".join(chr(i) for i in ids)
+
+    harness_srv, _harness_rt = agent_harness.start_harness_server("127.0.0.1", 0)
+    h_thr = threading.Thread(target=harness_srv.serve_forever, daemon=True)
+    h_thr.start()
+    harness_url = f"http://127.0.0.1:{harness_srv.server_address[1]}"
+
+    entered_turn = threading.Event()
+    release_turn = threading.Event()
+
+    class _SlowWorkerHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            entered_turn.set()
+            release_turn.wait(timeout=5.0)
+            out_ids = encode_fn("done")
+            resp = {
+                "output_ids": out_ids,
+                "meta_info": {
+                    "output_token_logprobs": [[-0.1, tid] for tid in out_ids],
+                    "weight_version": 0,
+                },
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    w_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowWorkerHandler)
+    w_thr = threading.Thread(target=w_srv.serve_forever, daemon=True)
+    w_thr.start()
+    worker_url = f"http://127.0.0.1:{w_srv.server_address[1]}"
+
+    orch_srv, orch_rt = agent_orchestrator.start_orchestrator_server(
+        inference_url=worker_url,
+        harness_url=harness_url,
+        encode_fn=encode_fn,
+        decode_fn=decode_fn,
+    )
+    o_thr = threading.Thread(target=orch_srv.serve_forever, daemon=True)
+    o_thr.start()
+
+    try:
+        ep_done = threading.Event()
+        ep_result = {}
+
+        def _run_ep():
+            ep_result["out"] = orch_rt.run_episode(
+                prompt_ids=encode_fn("hi"),
+                sampling_params={"temperature": 1.0},
+                env_id="calc",
+                max_turns=2,
+                max_completion_length=32,
+            )
+            ep_done.set()
+
+        ep_thr = threading.Thread(target=_run_ep, daemon=True)
+        ep_thr.start()
+        assert entered_turn.wait(timeout=5.0)
+        assert orch_rt.active_episodes == 1
+
+        pause_done = threading.Event()
+        pause_res = {}
+
+        def _pause():
+            pause_res["out"] = orch_rt.pause_episodes()
+            pause_done.set()
+
+        p_thr = threading.Thread(target=_pause, daemon=True)
+        p_thr.start()
+        time.sleep(0.05)
+        assert not pause_done.is_set()
+
+        release_turn.set()
+        assert pause_done.wait(timeout=5.0)
+        assert ep_done.wait(timeout=5.0)
+        assert pause_res["out"]["active_episodes"] == 0
+        assert orch_rt.paused is True
+        orch_rt.resume_episodes()
+        assert orch_rt.paused is False
+    finally:
+        release_turn.set()
+        for srv, thr in ((orch_srv, o_thr), (w_srv, w_thr), (harness_srv, h_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=5.0)
+
+
+def test_async_http_rollout_client_forwards_agent_loss_mask():
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            if self.path == "/v1/rollout/episode":
+                obj = {
+                    "output_ids": [10, 11, 90, 91, 12],
+                    "logprobs": [-0.2, -0.3, 0.0, 0.0, -0.1],
+                    "loss_mask": [1.0, 1.0, 0.0, 0.0, 1.0],
+                    "weight_version": 0,
+                    "turn_weight_versions": [0, 0],
+                }
+            else:
+                obj = {"status": "ok", "landing_slot": 0}
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _fake_send_weights(*_a, dst_slot=0, **_k):
+        return disaggregated_weight_bridge.WeightTransferStats(
+            migration_id=1,
+            dst_slot=dst_slot,
+            total_bytes=1024,
+            num_chunks=1,
+            pad_copy_s=0.01,
+            migrate_rpc_s=0.02,
+            total_s=0.03,
+            rpc_gbps=1.0,
+            effective_gbps=1.0,
+            response={"status": "SUCCESSFUL"},
+        )
+
+    http_rollout = HttpRolloutClient(
+        worker_url=base,
+        agent_orchestrator_url=base,
+        weight_sender=types.SimpleNamespace(send_weights=_fake_send_weights, close=lambda: None),
+        num_generations=2,
+        max_completion_length=8,
+    )
+    async_client = AsyncHttpRolloutClient(
+        http_client=http_rollout,
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=types.SimpleNamespace(decode=lambda ids, **kw: "ok"),
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=2,
+        max_completion_length=8,
+        rollout_queue_capacity=1,
+    )
+    try:
+        async_client.send_weights({}, version=0)
+        scored = async_client.pop()
+        assert scored is not None
+        rb = scored.rollout
+        assert rb.loss_mask is not None
+        assert rb.loss_mask.shape == (2, 8)
+        assert rb.loss_mask[0, :5].tolist() == [1.0, 1.0, 0.0, 0.0, 1.0]
+        assert rb.loss_mask[0, 5:].tolist() == [0.0, 0.0, 0.0]
+    finally:
+        async_client.shutdown()
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
+
+
+def test_http_rollout_config_agent_fields_and_trainer_wiring(tmp_path, expect_error, monkeypatch):
+    wt_path = str(tmp_path / "wt.pb")
+    cfg = HttpRolloutConfig(
+        worker_url="http://127.0.0.1:8000",
+        weight_transfer_url="http://127.0.0.1:9000",
+        weight_table_path=wt_path,
+        agent_orchestrator_url="http://127.0.0.1:30500",
+    )
+    assert cfg.env_id is None
+    assert cfg.max_turns == 4
+
+    with expect_error(ValueError, "max_turns"):
+        HttpRolloutConfig(
+            worker_url="http://127.0.0.1:8000",
+            weight_transfer_url="http://127.0.0.1:9000",
+            weight_table_path=wt_path,
+            max_turns=0,
+        )
+
+    captured = {}
+    ready_urls = []
+
+    class _FakeSender:
+        def __init__(self, *, pb_path=None, **_kwargs):
+            if pb_path:
+                with open(pb_path, "wb") as f:
+                    f.write(b"fake-pb")
+
+        def wait_ready(self, **_kwargs):
+            return {"status": "ok"}
+
+        def close(self):
+            pass
+
+    class _FakeTrainer(GRPOTrainer):
+        def __init__(self):
+            self.config = GRPOConfig(
+                epsilon=0.2,
+                per_device_train_batch_size=1,
+                num_generations=2,
+                max_completion_length=16,
+                num_iterations=1,
+                gradient_accumulation_steps=1,
+                logging_steps=1,
+                output_dir=str(tmp_path),
+                checkpointing=False,
+                checkpoint_interval=10,
+                prompts_to_train=1,
+                temperature=1.0,
+                warmup_steps=0,
+                rollout_backend="http_remote_sync",
+                http_rollout=HttpRolloutConfig(
+                    worker_url="http://127.0.0.1:8000",
+                    weight_transfer_url="http://127.0.0.1:9000",
+                    weight_table_path=wt_path,
+                    agent_orchestrator_url="http://127.0.0.1:30500",
+                    env_id="my-env",
+                    max_turns=6,
+                ),
+            )
+            self.model = object()
+            self.model_source = "dummy/model"
+            self.tokenizer = None
+            self.transformer_config = None
+
+    monkeypatch.setattr(grpo_ttml_model, "weights_ref_hf_dict", lambda m: {"w": m})
+    monkeypatch.setattr(
+        "ttml.trainers.grpo_trainer.remote_rollout.disaggregated_weight_bridge.DisaggregatedWeightSender",
+        _FakeSender,
+    )
+    monkeypatch.setattr(
+        "ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client.wait_for_worker_ready",
+        lambda url, **_k: ready_urls.append(url),
+    )
+    monkeypatch.setattr(
+        "ttml.trainers.grpo_trainer.grpo_trainer._validate_http_worker_info",
+        lambda *_a, **_k: "dummy/model",
+    )
+
+    def _capture_client(**kwargs):
+        captured.update(kwargs)
+        return types.SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(
+        "ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client.HttpRolloutClient",
+        _capture_client,
+    )
+    trainer = _FakeTrainer()
+    trainer._build_rollout_client(None)
+    assert ready_urls == ["http://127.0.0.1:8000", "http://127.0.0.1:30500"]
+    assert captured["agent_orchestrator_url"] == "http://127.0.0.1:30500"
+    assert captured["env_id"] == "my-env"
+    assert captured["max_turns"] == 6

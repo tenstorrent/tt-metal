@@ -40,8 +40,12 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .agent_harness import AgentHarnessClient
-from .http_rollout_codec import generate_tokens
+try:
+    from .agent_harness import AgentHarnessClient
+except ImportError:  # pragma: no cover - direct script execution
+    from agent_harness import AgentHarnessClient
+
+from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_codec import generate_tokens
 
 logger = logging.getLogger("agent_orchestrator")
 
@@ -306,7 +310,15 @@ def make_orchestrator_handler(runtime: AgentOrchestratorRuntime):
             if length <= 0:
                 return {}
             body = self.rfile.read(length)
-            return json.loads(body.decode("utf-8")) if body.strip() else {}
+            if not body.strip():
+                return {}
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON request body: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"request body must be a JSON object, got {type(parsed).__name__}")
+            return parsed
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
@@ -348,6 +360,8 @@ def make_orchestrator_handler(runtime: AgentOrchestratorRuntime):
                     self._send_json(200, runtime.resume_episodes())
                     return
                 self._send_json(404, {"error": f"unknown path {self.path}"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
                 logger.exception("ORCH POST %s failed", self.path)
                 self._send_json(500, {"error": str(exc)})

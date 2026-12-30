@@ -271,7 +271,14 @@ class HttpRolloutConfig:
             val = getattr(self, field_name)
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"http_rollout_config: '{field_name}' must be a non-empty string, got {val!r}")
-        for opt_field in ("control_url", "manifest_path", "receiver_id", "model_name", "agent_orchestrator_url", "env_id"):
+        for opt_field in (
+            "control_url",
+            "manifest_path",
+            "receiver_id",
+            "model_name",
+            "agent_orchestrator_url",
+            "env_id",
+        ):
             val = getattr(self, opt_field)
             if val is not None and (not isinstance(val, str) or not val.strip()):
                 raise ValueError(f"http_rollout_config: '{opt_field}' must be a non-empty string when set, got {val!r}")

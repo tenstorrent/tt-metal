@@ -107,7 +107,8 @@ class _HarnessSession:
     session_id: str
     env_id: str
     metadata: Dict[str, Any] = field(default_factory=dict)
-    created_at: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=time.monotonic)
+    last_active_at: float = field(default_factory=time.monotonic)
     step_count: int = 0
     history: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -129,9 +130,23 @@ class AgentHarnessRuntime:
         ]
     }
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_ttl_s: float = 3600.0, max_sessions: int = 1024) -> None:
+        if float(session_ttl_s) <= 0:
+            raise ValueError(f"session_ttl_s must be > 0, got {session_ttl_s!r}")
+        if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 1:
+            raise ValueError(f"max_sessions must be an int >= 1, got {max_sessions!r}")
         self._lock = threading.Lock()
         self._sessions: Dict[str, _HarnessSession] = {}
+        self._session_ttl_s = float(session_ttl_s)
+        self._max_sessions = max_sessions
+
+    def _reap_sessions_locked(self, now: float) -> None:
+        expired = [sid for sid, sess in self._sessions.items() if now - sess.last_active_at > self._session_ttl_s]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+        while len(self._sessions) >= self._max_sessions:
+            oldest_sid = min(self._sessions, key=lambda sid: self._sessions[sid].last_active_at)
+            self._sessions.pop(oldest_sid, None)
 
     @property
     def active_sessions(self) -> int:
@@ -142,8 +157,16 @@ class AgentHarnessRuntime:
         if env_id not in self.TOOLS_BY_ENV:
             raise ValueError(f"unknown env_id {env_id!r}; supported: {sorted(self.TOOLS_BY_ENV)}")
         sid = uuid.uuid4().hex
-        sess = _HarnessSession(session_id=sid, env_id=env_id, metadata=dict(metadata or {}))
+        now = time.monotonic()
+        sess = _HarnessSession(
+            session_id=sid,
+            env_id=env_id,
+            metadata=dict(metadata or {}),
+            created_at=now,
+            last_active_at=now,
+        )
         with self._lock:
+            self._reap_sessions_locked(now)
             self._sessions[sid] = sess
         return {
             "session_id": sid,
@@ -165,6 +188,7 @@ class AgentHarnessRuntime:
             if sess is None:
                 raise KeyError(f"unknown session_id {session_id!r}")
             sess.step_count += 1
+            sess.last_active_at = time.monotonic()
             step_idx = sess.step_count
 
         args = dict(arguments or {})
@@ -235,7 +259,15 @@ def make_harness_handler(runtime: AgentHarnessRuntime):
             if length <= 0:
                 return {}
             body = self.rfile.read(length)
-            return json.loads(body.decode("utf-8")) if body.strip() else {}
+            if not body.strip():
+                return {}
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON request body: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"request body must be a JSON object, got {type(parsed).__name__}")
+            return parsed
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
@@ -338,8 +370,14 @@ class AgentHarnessClient:
         return self._req("DELETE", f"/v1/sessions/{session_id}")
 
 
-def start_harness_server(host: str = "127.0.0.1", port: int = 0) -> Tuple[ThreadingHTTPServer, AgentHarnessRuntime]:
-    runtime = AgentHarnessRuntime()
+def start_harness_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    *,
+    session_ttl_s: float = 3600.0,
+    max_sessions: int = 1024,
+) -> Tuple[ThreadingHTTPServer, AgentHarnessRuntime]:
+    runtime = AgentHarnessRuntime(session_ttl_s=session_ttl_s, max_sessions=max_sessions)
     server = ThreadingHTTPServer((host, port), make_harness_handler(runtime))
     return server, runtime
 
