@@ -19,6 +19,7 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
+#include <tt_stl/assert.hpp>
 
 #include "device/matmul_reduce_scatter_device_operation_types.hpp"
 #include "matmul_reduce_scatter.hpp"
@@ -137,7 +138,14 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> call_matmul_reduce_scatter(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<int32_t> split_width,
     const std::optional<tt::tt_metal::MemoryConfig>& split_memory_config,
+    const std::optional<Tensor>& output_tensor,
     const std::vector<std::optional<Tensor>>& output_tensors) {
+    TT_FATAL(
+        !output_tensor.has_value() || output_tensors.empty(),
+        "matmul_reduce_scatter: pass output_tensor (one output) or output_tensors (one per output), not both");
+    // output_tensor is the single-output spelling of output_tensors=[output_tensor]
+    const std::vector<std::optional<Tensor>> outputs =
+        output_tensor.has_value() ? std::vector<std::optional<Tensor>>{output_tensor} : output_tensors;
     PlanOverrides overrides = read_plan_overrides();
     const nb::gil_scoped_release release;
     return ttnn::matmul_reduce_scatter(
@@ -152,7 +160,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> call_matmul_reduce_scatter(
         split_width,
         split_memory_config,
         overrides,
-        output_tensors);
+        outputs);
 }
 
 }  // namespace
@@ -182,6 +190,7 @@ void bind_matmul_reduce_scatter_operation(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the output's placement (DRAM or L1 interleaved); default DRAM.
             split_width (int, optional): split each device's output at this column (multiple of 32) into two outputs.
             split_memory_config (ttnn.MemoryConfig, optional): the second output's placement; default memory_config.
+            output_tensor (ttnn.Tensor, optional): the preallocated output of a call without split_width.
             output_tensors (list[ttnn.Tensor | None], optional): preallocated outputs, one per output in return order.
 
         Returns:
@@ -204,6 +213,7 @@ void bind_matmul_reduce_scatter_operation(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("split_width") = nb::none(),
             nb::arg("split_memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none(),
             nb::arg("output_tensors") = std::vector<std::optional<Tensor>>{}));
 }
 
