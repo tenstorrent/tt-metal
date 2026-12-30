@@ -502,8 +502,8 @@ inline void wake_trisc0_if_parked() {
 
 inline void run_triscs(uint32_t enables) {
     // Wait for init_sync_registers to complete. A parked TRISC0 may have missed the request, so after a long wait,
-    // wake it. Checking only here, after the wait, keeps the check off normal launches (+45 ns per traced
-    // single-core launch on Blackhole when done with the request).
+    // wake it. Checking only here, after the wait, keeps the check off normal launches (checking right after storing
+    // the request cost +45 ns per traced single-core launch on Blackhole).
     [[maybe_unused]] uint32_t wait_polls = 0;
     while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
         if constexpr (TRISC0_PARKS_WHEN_IDLE) {

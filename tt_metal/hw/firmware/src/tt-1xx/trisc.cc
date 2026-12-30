@@ -96,7 +96,8 @@ using namespace ckernel;
 
 // Parks this TRISC on a read of its own PC buffer until BRISC pushes to it. The read blocks while the buffer is empty,
 // and the clock gater then stops the clock (TensixTile/ClockGating.md). The next instruction must not be a branch, or
-// instruction fetch keeps the clock running, so it uses the loaded value.
+// instruction fetch keeps the clock running, so it uses the loaded value. The push only wakes the TRISC: what to do
+// next is read from subordinate_sync.
 inline __attribute__((always_inline)) void park_on_pc_buf() {
     uint32_t doorbell;
     asm volatile(
@@ -109,6 +110,7 @@ inline __attribute__((always_inline)) void park_on_pc_buf() {
 
 // Invalidates this TRISC's own instruction cache. BRISC's invalidate doesn't reach a TRISC whose clock is stopped, so
 // on Blackhole a woken TRISC ran the previous launch's kernel and hung. Loading the register back waits for the write.
+// No padding is needed: instructions already fetched are firmware, unchanged between launches (InstructionCache.md).
 inline __attribute__((always_inline)) void invalidate_own_icache() {
     volatile tt_reg_ptr uint32_t* const ic_invalidate =
         reinterpret_cast<volatile tt_reg_ptr uint32_t*>(TENSIX_CFG_BASE) + RISCV_IC_INVALIDATE_InvalidateAll_ADDR32;
@@ -186,8 +188,8 @@ int main(int argc, char* argv[]) {
             // TRISC0 also clears the sync registers after every launch, so it polls while launches keep coming and
             // parks only after TRISC0_IDLE_POLLS idle polls (parking between launches cost +30 ns per launch).
             // No lost wakeup: TRISC0 sets trisc0_parked, then checks for a message; BRISC stores the message, then
-            // checks the flag. Each waits for its store to land first, so at least one sees the other's. An extra
-            // push only makes a later park return at once.
+            // checks the flag (for INIT, only at the next launch: run_triscs). Each waits for its store to land
+            // first, so at least one sees the other's. An extra push only makes a later park return at once.
             constexpr uint32_t TRISC0_IDLE_POLLS = 32768;
             uint32_t idle_polls = 0;
             while (true) {
