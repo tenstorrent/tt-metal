@@ -1,0 +1,25 @@
+# Two SyncHalf operations in different Dest formats: the first leaves Float16 in Dest bank 0, the
+# second writes Float16_b to bank 1 and runs an SFPU op on it. The SFPU op must use bank 1's format.
+
+dest_acc: false
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16}
+  - {name: b, dims: [32, 32], format: Float16}
+  - {name: c, dims: [32, 32], format: Float16_b}
+  - {name: d, dims: [32, 32], format: Float16_b}
+  - {name: e, dims: [32, 32], format: Float16_b}
+  - {name: f, dims: [32, 32], format: Float16_b}
+
+operations:
+  - dest_sync: SyncHalf
+    math:
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerAB, math_fidelity: LoFi, in0: a, in1: b, block_tiles: [1, 1]}
+    pack:
+      - {output: c, packer: Packer, block_tiles: [1, 1]}
+  - dest_sync: SyncHalf
+    math:
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerAB, math_fidelity: LoFi, in0: d, in1: e, block_tiles: [1, 1]}
+      - {type: UnarySfpu, operation: Neg, iterations: tile, block_tiles: [1, 1]}
+    pack:
+      - {output: f, packer: Packer, block_tiles: [1, 1]}

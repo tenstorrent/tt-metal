@@ -14,6 +14,7 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
+#include "tensor_shape.h"
 
 namespace ckernel::packer
 {
@@ -587,9 +588,9 @@ inline void set_packer_config(
     cache_exponential_section_sizes_in_gprs<false>(num_faces, partial_face);
 }
 
-inline void set_packer_l1_offset(const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM)
+inline void set_packer_l1_offset(const std::uint32_t pack_dst_format, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
-    const std::uint32_t face_dim = face_r_dim * FACE_C_DIM;
+    const std::uint32_t face_dim = tensor_shape.face_r_dim * FACE_C_DIM;
 
     std::uint32_t l1_offset_1 = IS_BFP_FORMAT(pack_dst_format)
                                     ? 1
@@ -661,17 +662,31 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 // the template's first-phase name lookup (ADL cannot find it from a std::uint32_t argument).
 __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint32_t expected, const std::uint32_t nop_count = 10);
 
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
 __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
-    const std::uint32_t tile_size  = 0,
-    const std::uint32_t face_r_dim = FACE_R_DIM,
-    const std::uint32_t num_faces  = 4,
-    const bool partial_face        = false)
+    const std::uint32_t tile_size           = 0,
+    const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const bool partial_face                 = false)
 {
     // Packer strides for standard tiled dest layout (PackMode::Default). Untilize uses configure_pack with PackMode::Untilize.
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    constexpr bool may_be_lf8_or_int8 = may_contain_format(
+        dst_formats,
+        [](const std::uint32_t format)
+        { return masked_data_format(format) == to_underlying(DataFormat::Lf8) || masked_data_format(format) == to_underlying(DataFormat::Int8); });
+    constexpr bool may_be_32b = may_contain_format(src_formats, DataFormat::Int32) || may_contain_format(src_formats, DataFormat::UInt32) ||
+                                may_contain_format(src_formats, DataFormat::Float32);
+    constexpr bool may_be_int8     = may_contain_format(src_formats, DataFormat::Int8) || may_contain_format(src_formats, DataFormat::UInt8);
+    constexpr bool may_be_unsigned = may_contain_format(dst_formats, DataFormat::UInt8);
+    constexpr bool may_be_float16  = may_contain_format(src_formats, DataFormat::Float16);
+    constexpr bool may_be_bfp      = may_contain_format(dst_formats, IS_BFP_FORMAT);
+    constexpr bool may_be_bfp_a    = may_contain_format(dst_formats, IS_BFP_A_FORMAT);
+    constexpr bool may_be_bfp8     = may_contain_format(dst_formats, DataFormat::Bfp8) || may_contain_format(dst_formats, DataFormat::Bfp8_b);
+    constexpr bool may_be_bfp4     = may_contain_format(dst_formats, DataFormat::Bfp4) || may_contain_format(dst_formats, DataFormat::Bfp4_b);
+    constexpr bool may_be_bfp2     = may_contain_format(dst_formats, DataFormat::Bfp2) || may_contain_format(dst_formats, DataFormat::Bfp2_b);
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format), static_cast<DataFormat>(pack_dst_format)),
         "Unsupported packer to L1 conversion.");
@@ -699,19 +714,19 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     dest_rd_ctrl_u dest_rd_ctrl;
     dest_rd_ctrl.val = 0;
 
-    bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
-                         pack_src_format == to_underlying(DataFormat::Float32);
-    bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
+    bool is_32b_format  = may_be_32b && (pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
+                                        pack_src_format == to_underlying(DataFormat::Float32));
+    bool is_int8_format = may_be_int8 && (pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8));
 
     dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
     dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
 
-    if (pack_dst_format == to_underlying(DataFormat::UInt8))
+    if (may_be_unsigned && pack_dst_format == to_underlying(DataFormat::UInt8))
     {
         dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_unsigned = 1;
     }
     // Round to 10 bit mantissa from fp32 dest
-    if (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16)))
+    if (is_fp32_dest_acc_en && may_be_float16 && (pack_src_format == to_underlying(DataFormat::Float16)))
     {
         dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
     }
@@ -720,7 +735,7 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     // covers every dest_rd_ctrl field.
     cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(dest_rd_ctrl.val);
 
-    if (IS_BFP_FORMAT(pack_dst_format))
+    if (may_be_bfp && IS_BFP_FORMAT(pack_dst_format))
     {
         cache_exponential_section_sizes_in_gprs<true>(num_faces, partial_face);
 
@@ -729,26 +744,32 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
 
         // Override exp section size for packers 1,2,3
         TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP0_SEC_SIZE_BFP);
-        if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8_b))
+        if (may_be_bfp8 && ((pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp8) ||
+                            (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp8_b)))
         {
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP1_SEC_SIZE_BFP8);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP2_SEC_SIZE_BFP8);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP3_SEC_SIZE_BFP8);
         }
-        else if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp4) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp4_b))
+        else if (
+            may_be_bfp4 && ((pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp4) ||
+                            (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp4_b)))
         {
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP1_SEC_SIZE_BFP4);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP2_SEC_SIZE_BFP4);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP3_SEC_SIZE_BFP4);
         }
-        else if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp2) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp2_b))
+        else if (
+            may_be_bfp2 && ((pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp2) ||
+                            (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Bfp2_b)))
         {
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP1_SEC_SIZE_BFP2);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP2_SEC_SIZE_BFP2);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP3_SEC_SIZE_BFP2);
         }
     }
-    else if ((pack_dst_format == to_underlying(DataFormat::Lf8)) || (masked_data_format(pack_dst_format) == to_underlying(DataFormat::Int8)))
+    else if (
+        may_be_lf8_or_int8 && ((pack_dst_format == to_underlying(DataFormat::Lf8)) || (masked_data_format(pack_dst_format) == to_underlying(DataFormat::Int8))))
     {
         TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr::ZERO);
         TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr::ZERO);
@@ -757,11 +778,12 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     }
 
     // Set l1 address offset
-    set_packer_l1_offset(pack_dst_format, face_r_dim);
+    set_packer_l1_offset(pack_dst_format, tensor_shape);
 
     TT_SETDMAREG(0, LOWER_HALFWORD(tile_size), 0, LO_16(p_gpr_pack::TILE_HEADER));
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_dst_format);
+    // Every output other than BFP-A clears the threshold and its enable, so Float16_b stands in for them.
+    reconfigure_exp_threshold<is_fp32_dest_acc_en>(may_be_bfp_a ? pack_dst_format : to_underlying(DataFormat::Float16_b));
 
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG2_Dstacc_RMW>(pack_src_format);
 
@@ -778,15 +800,14 @@ inline void configure_pack(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size           = 0,
-    const std::uint32_t face_r_dim          = FACE_R_DIM,
-    const std::uint32_t num_faces           = 4,
+    const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     const bool partial_face                 = false,
-    [[maybe_unused]] const bool narrow_tile = false,
     const std::uint32_t relu_config         = 0)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize,
         "Wormhole B0 pack hardware configuration supports only PackMode::Default and PackMode::Untilize");
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format), static_cast<DataFormat>(pack_dst_format)),
@@ -830,7 +851,7 @@ inline void configure_pack(
 
     set_packer_config<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, num_faces, partial_face);
 
-    set_packer_l1_offset(pack_dst_format, face_r_dim);
+    set_packer_l1_offset(pack_dst_format, tensor_shape);
 
     // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. Its value
     // is pack_mode-dependent (Untilize packs a single face row, Default a full face) and hw-configure

@@ -532,13 +532,6 @@ def test_export_peft_guards_dtypes_overflow_and_atomic_overwrite(tmp_path, monke
 # ── Device: against transformers + peft ──
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
 # Relative L2 tolerance on the BF16 adapter logit delta vs. float32 PEFT merge: passing BF16 runs sit around 1-3%,
 # whereas skipping RopePermute or swapping fused blocks exceeds 50%.
 MAX_DELTA_ERROR = 0.06

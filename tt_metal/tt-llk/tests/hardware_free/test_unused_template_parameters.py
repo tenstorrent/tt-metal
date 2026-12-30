@@ -82,7 +82,6 @@ SFPU_TARGETS = {
         "calculate_dequant_int32": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_relu.h": {
-        "_calculate_lrelu_": ("APPROXIMATION_MODE",),
         "_relu_max_impl_": ("APPROXIMATION_MODE", "ITERATIONS"),
         "_relu_min_impl_": ("APPROXIMATION_MODE", "ITERATIONS"),
     },
@@ -199,6 +198,8 @@ def test_unused_llk_template_parameters_are_unnamed(architecture):
                 "diagonal",
             )
         }
+        # The Blackhole _llk_pack_ branches on Dst.
+        targets["llk_lib/llk_pack.h"] = {"_llk_pack_": ("is_fp32_dest_acc_en",)}
     _assert_no_failures(_check_targets(TT_LLK / f"tt_llk_{architecture}", targets))
 
 

@@ -110,13 +110,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
     const std::uint32_t num_faces = params.num_faces;
+    // One 4-face tile is untilized as two 2-face tiles side by side.
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces / 2);
 
     // Run 0: dense pack-untilize into scratch.
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(formats.pack_src, formats.pack_dst, 0 /* tile_size */);
     _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
-    _llk_pack_untilize_init_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, TILE_C_DIM, true>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces / 2);
+    _llk_pack_untilize_init_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, TILE_C_DIM, true>(formats.pack_src, formats.pack_dst, tensor_shape);
     _llk_packer_wait_for_math_done_();
-    _llk_pack_untilize_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, 0, true>(L1_ADDRESS(dense_untilize_scratch), num_faces / 2, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, 0, true>(L1_ADDRESS(dense_untilize_scratch), tensor_shape, 0 /*tile_dst_rt_offset*/);
     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
     _llk_pack_untilize_uninit_(formats.pack_src);
 
@@ -125,7 +127,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // Run 1: restore a normal packer and write the checked output.
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-        formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces, FACE_R_DIM, TILE_C_DIM, num_faces);
+        formats.pack_src,
+        formats.pack_dst,
+        FACE_R_DIM * FACE_C_DIM * num_faces,
+        ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, TILE_C_DIM, num_faces));
     _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
         formats.pack_src, FACE_R_DIM, TILE_C_DIM, num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
     // Preserve the Dest half selected by run 0; reinit would desynchronize pack from math.

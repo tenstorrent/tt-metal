@@ -163,6 +163,46 @@ inline constexpr std::uint32_t masked_data_format(std::uint32_t data_format)
     return data_format & DATA_FORMAT_CONFIG_MASK;
 }
 
+// Low bits that tell the formats a CB can hold apart. One bit wider than the hardware field, see DATA_FORMAT_CONFIG_MASK.
+constexpr std::uint32_t DATA_FORMAT_ENCODING_MASK = 0x1F;
+
+// Set of data formats, one bit per DATA_FORMAT_ENCODING_MASK encoding. Skips the Invalid entries of unconfigured CBs.
+// Lets a caller that knows which formats a kernel uses fold the branches for the others.
+constexpr std::uint32_t ANY_DATA_FORMAT = 0xFFFFFFFF;
+
+template <typename T, std::size_t N>
+constexpr std::uint32_t data_format_set(const T (&formats)[N])
+{
+    std::uint32_t set = 0;
+    for (const T format : formats)
+    {
+        if (static_cast<std::uint32_t>(format) != to_underlying(DataFormat::Invalid))
+        {
+            set |= 1u << (static_cast<std::uint32_t>(format) & DATA_FORMAT_ENCODING_MASK);
+        }
+    }
+    return set;
+}
+
+// True when the set may hold a format that satisfies the predicate.
+template <typename Predicate>
+constexpr bool may_contain_format(const std::uint32_t set, const Predicate predicate)
+{
+    for (std::uint32_t format = 0; format <= DATA_FORMAT_ENCODING_MASK; format++)
+    {
+        if (((set >> format) & 1) && predicate(format))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr bool may_contain_format(const std::uint32_t set, const DataFormat format)
+{
+    return (set >> (to_underlying(format) & DATA_FORMAT_ENCODING_MASK)) & 1;
+}
+
 constexpr std::uint32_t GET_L1_HEADERLESS_TILE_SIZE(std::uint32_t format)
 {
     switch (masked_data_format(format))

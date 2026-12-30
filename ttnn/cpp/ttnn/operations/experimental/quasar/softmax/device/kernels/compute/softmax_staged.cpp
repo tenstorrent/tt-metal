@@ -44,14 +44,16 @@
 // Defines: NUMERIC_STABLE, MASK_PADDED_DATA, IN_RESIDENT, EXP_APPROX (0 / 1)
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
+//
+// SFPU: exp runs on the SFPU TRISC (TRISC3), on Dest lent by the MATH TRISC.
 
 #include <cstdint>
 
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/experimental/sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
@@ -101,6 +103,15 @@ void kernel_main() {
 #ifdef MASK_PADDED_DATA
     constexpr auto dfb_mask = dfb::mask;
     constexpr auto dfb_inm = dfb::inm;
+#endif
+
+    // exp on the Dest tiles of a block: in - rowmax, or a copy of in.
+    constexpr uint32_t in_id = dfb::in;
+#ifdef NUMERIC_STABLE
+    constexpr uint32_t rowmax_id = dfb::rowmax;
+    using ExpOp = SfpuOp<op::Exp<exp_approx>, SfpuReg::Dest, Dest<in_id, rowmax_id>>;
+#else
+    using ExpOp = SfpuOp<op::Exp<exp_approx>, SfpuReg::Dest, Dest<in_id>>;
 #endif
 
     // One object per buffer for the whole kernel (the drains run in ~DataflowBuffer, so no locals).
@@ -264,7 +275,6 @@ void kernel_main() {
                 reconfig_data_format_srca(dfb_in);
                 copy_init(dfb_in);
 #endif
-                exp_tile_init<exp_approx>();
             }
             const auto n_in = static_cast<uint16_t>(blk - i0);
             if (n_in > 0) {
@@ -278,9 +288,15 @@ void kernel_main() {
                 }
                 in.pop_front(n_in);
             }
-            for (uint32_t i = 0; i < blk; ++i) {
-                exp_tile<exp_approx>(i);
+            tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+            if (p == 0) {
+                // Once per row, inside the loan: recip_tile_init on the MATH TRISC sets the same SFPU config.
+                ExpOp::init();
             }
+            for (uint32_t i = 0; i < blk; ++i) {
+                ExpOp::tile(i);
+            }
+            tile_regs_return<DstClient::MATH, DstClient::SFPU>();
             tile_regs_commit();
             pack_block(dfb_exps, exps);
         }

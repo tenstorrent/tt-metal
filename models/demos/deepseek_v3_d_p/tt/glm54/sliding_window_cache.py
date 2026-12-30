@@ -111,7 +111,7 @@ class SlidingWindowCache:
             semaphore=self.semaphore,
         )
 
-    def write(self, values, metadata, tp_axis):
+    def write(self, values, metadata, tp_axis, *, sub_core_grids=None):
         latent, rope = values if isinstance(values, tuple) else (values, None)
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             self.active_kv,
@@ -124,4 +124,5 @@ class SlidingWindowCache:
             cluster_axis=self.sp_axis,
             tp_axis=tp_axis,
             rope=rope,
+            sub_core_grids=sub_core_grids,
         )
