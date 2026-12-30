@@ -188,9 +188,23 @@ _QUANT = (
     | {_M.SfpuRequant}
 )
 # The ops whose kernel reads Int32 Dest words as sign-magnitude when
-# SIGN_MAGNITUDE_FORMAT is set.
+# SIGN_MAGNITUDE_FORMAT is set. All but the quant ops cast the words to two's
+# complement, run the Int32 op and cast the result back.
 _SIGN_MAGNITUDE_OPS = (
-    frozenset({_M.SfpuElwadd, _M.SfpuMulInt32, _M.SfpuMulSmShift23}) | _QUANT
+    frozenset(
+        {
+            _M.SfpuElwadd,
+            _M.SfpuMulInt32,
+            _M.SfpuMulSmShift23,
+            _M.SfpuDivInt32,
+            _M.SfpuDivInt32Floor,
+            _M.SfpuRemainderInt32,
+            _M.SfpuFmodInt32,
+        }
+    )
+    | frozenset(_BITWISE)
+    | frozenset(_INT_COMPARISONS)
+    | _QUANT
 )
 
 _FLOAT_OPS = (
@@ -547,25 +561,26 @@ class BinarySfpu:
         vu.sfpstore(_L0, mode, addr(self.dst))
 
     def _int_body(self, vu: VectorUnit, addr: Callable) -> None:
-        """The Int32 ops on 32-bit words: SFPIADD for add and rsub, with the
-        casts of SIGN_MAGNITUDE_FORMAT around add, SFPAND, SFPOR or SFPXOR,
-        and SFPSHFT behind the kernels' guard that a shift amount outside
-        [0, 31] gives 0."""
+        """The Int32 ops on 32-bit words: SFPIADD for add and rsub, SFPAND,
+        SFPOR or SFPXOR, with the casts of SIGN_MAGNITUDE_FORMAT around add
+        and the bitwise ops, and SFPSHFT behind the kernels' guard that a
+        shift amount outside [0, 31] gives 0."""
         op = self.mathop
         vu.sfpload(_L0, Mod0.INT32, addr(self.src0))
         if op != _M.SfpuCopyDest:
             vu.sfpload(_L1, Mod0.INT32, addr(self.src1))
-        if op in (_M.SfpuElwadd, _M.SfpuAddTopRow):
+        if op in (_M.SfpuElwadd, _M.SfpuAddTopRow) or op in _BITWISE:
             if self.sign_magnitude:
                 vu.sfpcast(_L0, _L0, CastMod1.SM32_TO_INT32)
                 vu.sfpcast(_L1, _L1, CastMod1.SM32_TO_INT32)
-            vu.sfpiadd(0, _L1, _L0, IaddMod1.CC_NONE)
+            if op in _BITWISE:
+                _BITWISE[op](vu, _L1, _L0)
+            else:
+                vu.sfpiadd(0, _L1, _L0, IaddMod1.CC_NONE)
             if self.sign_magnitude:
                 vu.sfpcast(_L0, _L0, CastMod1.INT32_TO_SM32)
         elif op == _M.SfpuRsubInt32:
             vu.sfpiadd(0, _L1, _L0, IaddMod1.ARG_2SCOMP_LREG_DST | IaddMod1.CC_NONE)
-        elif op in _BITWISE:
-            _BITWISE[op](vu, _L1, _L0)
         elif op in _SHIFTS:
             self._shift_body(vu)
         vu.sfpstore(_L0, Mod0.INT32, addr(self.dst))

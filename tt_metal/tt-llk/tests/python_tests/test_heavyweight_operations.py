@@ -2331,6 +2331,37 @@ def test_binary_sfpu_sign_magnitude_add_reads_and_writes_sign_magnitude_words(mo
     assert out[0].item() == -(2**31) + 2
 
 
+_SMAG = -(2**31)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "mathop, expected",
+    [
+        (MathOperation.SfpuBitwiseAnd, 3),
+        (MathOperation.SfpuBitwiseOr, _SMAG + 5),
+        (MathOperation.SfpuBitwiseXor, _SMAG + 8),
+        (MathOperation.SfpuElwGt, 0),
+        (MathOperation.SfpuElwLt, 1),
+        (MathOperation.SfpuDivInt32, _SMAG + 1),
+        (MathOperation.SfpuDivInt32Floor, _SMAG + 2),
+        (MathOperation.SfpuFmodInt32, _SMAG + 2),
+        (MathOperation.SfpuRemainderInt32, 1),
+    ],
+    ids=lambda v: v.name if isinstance(v, MathOperation) else None,
+)
+def test_binary_sfpu_sign_magnitude_int_op_runs_on_the_twos_complement_value(
+    mathop, expected, model
+):
+    """0x80000005 is -5 as a sign-magnitude word. The kernel casts it to
+    two's complement -5, runs the op with 3, and casts the result back."""
+    a = torch.full((TILE,), _SMAG + 5, dtype=torch.int32)
+    b = torch.full((TILE,), 3, dtype=torch.int32)
+    op = BinarySfpu(mathop, sign_magnitude=True)
+    out = _binary_sfpu(op, (a, b), DataFormat.Int32, model, twos_complement=True)
+    assert out[0].item() == expected
+
+
 def test_binary_sfpu_int8_input_requant_reads_operand_a_as_a_uint8_byte():
     """The kernel unbiases the byte with an XOR: 0x85 is 5, times 2 is 10.
     The byte lands in a UInt8 Dest and the scale in the Float32 one."""
