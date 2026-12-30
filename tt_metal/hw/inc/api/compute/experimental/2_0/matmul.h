@@ -31,8 +31,8 @@ namespace experimental {
 // Throttle is fixed (MM_THROTTLE); dynamic throttle is not part of this surface.
 // Quasar: the init programs the Unp1 (in0 -> SrcB) and Unp0 (in1 -> SrcA) buffer descriptors at the operands' bases,
 // their formats and the matmul MOPs; re-init when another op ran in between or the block shape changes (Quasar rule).
-// No uninit. Operands: Float16_b, Float32, MX (Quasar: two MxFp4 operands run the 2x MOP). Tile i of an operand is L1
-// tile entry_idx + i * stride_tiles of its buffer.
+// No uninit. Operands: Float16_b, Float32, MX (Quasar: two MxFp4 operands run the 2x MOP, on 32x32 tiles only,
+// compile-time checked). Tile i of an operand is L1 tile entry_idx + i * stride_tiles of its buffer.
 
 // clang-format off
 /**
