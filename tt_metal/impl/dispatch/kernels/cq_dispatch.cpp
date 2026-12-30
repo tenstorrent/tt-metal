@@ -582,16 +582,7 @@ void process_write_linear(uint32_t num_mcast_dests) {
         uint32_t xfer_size = length > available_data ? available_data : length;
 #endif
         uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE);
-        if (per_die) {
-            cq_mcast_for_each_die(
-                cq_mcast_noc_addr(dst_noc, 0), num_mcast_dests, [&](uint64_t die_dst, uint32_t die_dests) {
-                    cq_noc_async_write_with_state<CQ_NOC_sNdl, CQ_NOC_WAIT, CQ_NOC_send>(0, die_dst, 0, die_dests);
-                    cq_noc_async_write_with_state_any_len(
-                        static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, die_dests);
-                    noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
-                    noc_increment_nonposted_writes_acked(noc_index, die_dests * num_noc_packets_written);
-                });
-        } else {
+        auto write_block = [&](uint32_t num_dests) {
             // This handler owns MID: wwrite_init_state programmed it from the same dst_addr, so reprogramming it
             // per burst is what keeps a destination that crosses 4GB from writing into the previous window.
             cq_noc_async_write_with_state_any_len<
@@ -601,10 +592,19 @@ void process_write_linear(uint32_t num_mcast_dests) {
                 NCRISC_WR_CMD_BUF,
                 /*flush_last_transfer=*/false,
                 CQ_NOC_SEND,
-                /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, num_mcast_dests, noc_index);
+                /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, num_dests, noc_index);
             // Increment counters based on the number of packets that were written
             noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
-            noc_increment_nonposted_writes_acked(noc_index, num_mcast_dests * num_noc_packets_written);
+            noc_increment_nonposted_writes_acked(noc_index, num_dests * num_noc_packets_written);
+        };
+        if (per_die) {
+            cq_mcast_for_each_die(
+                cq_mcast_noc_addr(dst_noc, 0), num_mcast_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                    cq_noc_async_write_with_state<CQ_NOC_sNdl, CQ_NOC_WAIT, CQ_NOC_send>(0, die_dst, 0, die_dests);
+                    write_block(die_dests);
+                });
+        } else {
+            write_block(num_mcast_dests);
         }
         length -= xfer_size;
         data_ptr += xfer_size;
