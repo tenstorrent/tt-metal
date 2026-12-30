@@ -53,16 +53,25 @@ RECORD = os.environ.get("GLM54_IMAGE_GOLDEN_RECORD") == "1"
 SP = 8
 CHUNK = PREFILL_CHUNK_TOKENS
 KEY = bytes([1]) * 32
-# Placeholders until the first run.
+# Measured minimums over all passes (scaled FP8 and bf16 caches alike): text KV 0.868, text index 0.978; every image
+# column 0.9996 at pass 0 and 0.998 through the prelude. Past it, the image RoPE 0.904 and index keys 0.838, while its
+# latent drifts (0.42 at pass 103), so only a collapse fails there.
 TEXT_KV_PCC = 0.83
 INDEX_PCC = 0.95
 IMAGE_LAYER0_PCC = 0.99
+IMAGE_PRELUDE_PCC = 0.95
+IMAGE_PE_PCC = 0.85
+IMAGE_INDEX_PCC = 0.7
 IMAGE_FLOOR_PCC = 0.3
 
 
-def _bar(layer_pass: int, name: str) -> float:
+def _bar(layer_pass: int, prelude: int, name: str) -> float:
     if name.startswith("image"):
-        return IMAGE_LAYER0_PCC if layer_pass == 0 else IMAGE_FLOOR_PCC
+        if layer_pass == 0:
+            return IMAGE_LAYER0_PCC
+        if layer_pass < prelude:
+            return IMAGE_PRELUDE_PCC
+        return {"image pe": IMAGE_PE_PCC, "image index": IMAGE_INDEX_PCC}.get(name, IMAGE_FLOOR_PCC)
     return INDEX_PCC if name.endswith("index") else TEXT_KV_PCC
 
 
@@ -197,5 +206,6 @@ def test_glm54_image_golden(mesh_device, device_params, monkeypatch):
             keys, want = rotate_index_keys(cfg, keys), _load_golden_index_k(GOLDEN, p, length)
             pccs.update({f"{name} index": pearson(want[r], keys[r]) for name, r in regions.items()})
         logger.info(f"pass {p:3d} L{layer:2d}.{loop_pass} " + " ".join(f"{k}={v:.4f}" for k, v in pccs.items()))
-        failures += [f"pass {p} {k} {v:.4f} < {_bar(p, k)}" for k, v in pccs.items() if v < _bar(p, k)]
+        bars = {k: _bar(p, cfg.loop_first_layer, k) for k in pccs}
+        failures += [f"pass {p} {k} {v:.4f} < {bars[k]}" for k, v in pccs.items() if v < bars[k]]
     assert RECORD or not failures, failures

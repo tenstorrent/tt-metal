@@ -1184,6 +1184,33 @@
   budget_type: demo
   sp_config: sc1
 
+# GLM-5.4 prefill of a 10,240-token prompt with one image (1,914 tokens at 4,163, across the chunk boundary) against its
+# CPU KV golden (scripts/glm54_image_golden.py), all 106 layer passes on one rank: every pass's KVPE and indexer keys
+# before, at and after the image, and the M-RoPE tables after each chunk. Real weights, their TTNN cache and the golden
+# are on Weka. A skipped test fails the job. About 10 min of pytest on one BH Galaxy, warm JIT.
+- name: "(GLM-5.4-744B) prefill KV accuracy with an image 10k@5k"
+  fabric_profile: torus_xy
+  cmd: |
+    timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_image_golden.py -vvv --tb=short | tee /tmp/glm54_image_golden.out
+      ! grep -qE "[0-9]+ skipped" /tmp/glm54_image_golden.out || { echo "::error::test_glm54_image_golden.py was skipped"; exit 1; }
+    '
+  test_type: glm54_prefill_kv_golden_image
+  test_tags: [glm_5_4, transformer, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 # ===== MiniMax-M3-428B =================================================================================
 
 # MiniMax-M3 full-model real-weights prefill + per-layer KV PCC (standalone harness, not pytest).

@@ -13,7 +13,7 @@ Output, in the layout prefill_kv_validation reads, P the layer pass (0..105, the
     media/image_rows.safetensors           image_rows [image tokens, 6144] bf16
     positions.safetensors                  position_ids [3, prompt length]
     kv_cache/layer_P.safetensors           kv_post_transform_layer_P [prompt length, 576], RoPE columns half-split
-    dsa/indexer_k_layer_P/rows_0_L.safetensors  indexer_k_layer_P [L, 128], interleaved; passes with an indexer
+    dsa/indexer_k_layer_P/rows_*.safetensors   indexer_k_layer_P [L, 128], interleaved; passes with an indexer
     SHA256SUMS
 
 A run saves its state after every step under <out>/state and resumes from it; the state is removed at the end.
@@ -48,6 +48,8 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.loop import (
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.ops import damp_gate_reference, pass1_indices
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
+from models.demos.deepseek_v3_d_p.tt.mla.rope import interleaved_to_halfsplit_perm
+from models.demos.deepseek_v3_d_p.utils.test_utils import write_sharded_rows
 from models.demos.glm53_flash.multimodal.media import GLM54Media
 from models.demos.glm53_flash.tt.mm_inputs import IMAGE_END_ID, IMAGE_START_ID, IMAGE_TOKEN_ID
 from models.demos.glm53_flash.tt.vision import load_vision_weights
@@ -71,15 +73,14 @@ def prompt(text: list, image_start: int, n_image: int, length: int) -> list:
     """text with the image's tokens at [image_start, image_start + n_image), cut to length."""
     ids = text[: image_start - 1] + [IMAGE_START_ID] + [IMAGE_TOKEN_ID] * n_image + [IMAGE_END_ID]
     ids += text[image_start - 1 :]
-    if len(ids) < length or image_start + n_image >= length:
+    if image_start < 1 or len(ids) < length or image_start + n_image >= length:
         raise ValueError(f"{len(text)} text tokens and an image at {image_start} do not fill a {length}-token prompt")
     return ids[:length]
 
 
 def half_split(kvpe: torch.Tensor, kv_lora: int) -> torch.Tensor:
     """KVPE rows with the interleaved RoPE columns of the CPU reference in HF's half-split order."""
-    pe = kvpe[:, kv_lora:]
-    return torch.cat([kvpe[:, :kv_lora], pe[:, 0::2], pe[:, 1::2]], dim=-1)
+    return torch.cat([kvpe[:, :kv_lora], kvpe[:, kv_lora + interleaved_to_halfsplit_perm(kvpe.shape[1] - kv_lora)]], -1)
 
 
 def save_state(obj, path: Path) -> None:
@@ -210,8 +211,7 @@ def main() -> None:
                 state["full_topk"], kvpe = topk, kvpe[0, 0]
                 if config.indexer_types[i] == "full":
                     key = f"indexer_k_layer_{p}"
-                    (out / "dsa" / key).mkdir(parents=True, exist_ok=True)
-                    save_file({key: mla.index_cache[0].contiguous()}, out / "dsa" / key / f"rows_0_{L}.safetensors")
+                    write_sharded_rows(out / "dsa" / key, key, 0, mla.index_cache[0])
                 if step.loop_pass == 1:
                     topk1 = pass1_indices(topk, 0, config.index_topk).to(torch.int32)
                     save_state({"kvpe": kvpe.clone(), "topk": topk1}, state_dir / f"pass1_L{i}.pt")
