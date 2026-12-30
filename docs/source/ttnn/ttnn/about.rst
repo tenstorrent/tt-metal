@@ -11,6 +11,6 @@ Key features of :doc:`TT-NN </ttnn/about>` include:
 * A Tensor type that enables `different ways <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/tensor_layouts/tensor_layouts.md>`_ to represent, distribute and access data on device
 * The ability for developers to register custom operations
 * Native support for a `mesh of devices <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/Programming_Mesh_of_Devices/Programming_Mesh_of_Devices_with_TT-NN.md>`_
-* Tools to trace and `visualize <https://github.com/tenstorrent/ttnn-visualizer>`_ the computation `graph <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/ttnn/graph-tracing.md>`_
+* Tools to trace and `visualize <https://docs.tenstorrent.com/ttnn-visualizer/>`_ the computation `graph <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/ttnn/graph-tracing.md>`_
 * Utilities to cache converted parameters, significantly speeding up model loading on repeated runs
 * A `comparison mode <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/ttnn/comparison-mode.md>`_ that enables debugging of long operation sequences against a known reference

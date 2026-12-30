@@ -20,7 +20,7 @@ The ``profile_this.py`` script and its CLI options are explained under `profile_
 
 The headers for the CSV are explained under `Perf Report Headers`_.
 
-Instructions on using the performance report with `TT-NN Visualizer <https://github.com/tenstorrent/ttnn-visualizer>`_ can be found in their documentation under `Loading Data <https://docs.tenstorrent.com/ttnn-visualizer/src/installing.html#loading-data>`_.
+Instructions on using the performance report with `TT-NN Visualizer <https://docs.tenstorrent.com/ttnn-visualizer/>`_ can be found in their documentation under `Loading Data <https://docs.tenstorrent.com/ttnn-visualizer/src/running-the-application.html#loading-local-data>`_.
 
 **IMPORTANT NOTES**:
 
@@ -233,7 +233,7 @@ The perf report should be created under a folder with a timestamped name (e.g. `
 .. image:: ../_static/tracy_perf_report.png
     :alt: Tracy performance report
 
-This folder can be uploaded under the Reports tab in `TT-NN Visualizer <https://github.com/tenstorrent/ttnn-visualizer>`_:
+This folder can be uploaded under the Reports tab in `TT-NN Visualizer <https://docs.tenstorrent.com/ttnn-visualizer/>`_:
 
 .. image:: ../_static/ttnn_visualizer_perf_report_upload.png
     :alt: TT-NN Visualizer performance report upload
