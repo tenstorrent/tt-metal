@@ -533,6 +533,10 @@ FORCE_INLINE void noc_async_read_one_packet(
  * The source node can be either a DRAM bank or a Tensix core. To read from a PCIe-routed address, use
  * \a noc_async_read_pcie instead.
  *
+ * The read request uses read_req_vc on Wormhole and Blackhole in kernels whose DataMovementConfig sets noc_mode to
+ * NOC_MODE::DM_DYNAMIC_NOC, and on Quasar with NoC API v2 (the default) or v3. Otherwise it goes on the VC already
+ * set on the read command buffer: VC 1, unless noc_async_read_one_packet_set_state<true> set another.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                      | required |
@@ -541,6 +545,7 @@ FORCE_INLINE void noc_async_read_one_packet(
  * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..L1 size                       | True     |
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..L1 size                       | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                | False    |
+ * | read_req_vc                       | Which VC to use for the read request (see the note above) | uint32_t  | 0-3 (Unicast VCs); 0-7 on Quasar | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number              | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
