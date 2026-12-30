@@ -96,7 +96,13 @@ class TtDeviceResetTests(unittest.TestCase):
             FAKE_UMD=str(self.base / "umd.json"),
             FAKE_UMD_CALLS=str(self.base / "umd_calls"),
         )
-        for name in ("TT_VISIBLE_DEVICES", "TT_DEVICE_RESET_TIMEOUT", "TT_METAL_SIMULATOR", "TT_DEVICE_TIMING_LOG"):
+        for name in (
+            "TT_VISIBLE_DEVICES",
+            "TT_DEVICE_RESET_TIMEOUT",
+            "TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS",
+            "TT_METAL_SIMULATOR",
+            "TT_DEVICE_TIMING_LOG",
+        ):
             self.env.pop(name, None)
 
     def host(self, edges, pci_order, fail=False):
@@ -228,6 +234,54 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertIn("not resetting", (self.base / "stderr").read_text())
         self.assertTrue(self.flag("0-1-2-3").exists())
         other.communicate(timeout=30)
+
+    def test_a_waiting_reset_goes_before_runs_that_start_later(self):
+        # Runs that start one after the other on another ring would otherwise hold the host lock shared for ever.
+        self.host(LADDER, LADDER_PCI)
+        busy = self.run_lock("4,5,6,7", hold_s=2, reset=False)
+        time.sleep(0.5)
+        resetting = self.run_lock("0,1,2,3", then=f"echo reset-done >> {self.events}")
+        time.sleep(0.5)
+        later = self.run_lock("4,5,6,7", then=f"echo later-run >> {self.events}", reset=False)
+        for proc in (busy, resetting, later):
+            proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0)
+        events = [line.split()[0] for line in self.read(self.events)]
+        self.assertEqual(events[0], "tt-smi")
+        self.assertEqual(sorted(events[1:]), ["later-run", "reset-done"])
+
+    def test_a_run_gives_up_waiting_for_a_reset_after_its_timeout(self):
+        self.host(LADDER, LADDER_PCI)
+        turn = self.base / "locks/tt-device.turn.lock"
+        turn.touch()
+        with subprocess.Popen(["flock", "-x", str(turn), "sleep", "5"]) as holder:
+            time.sleep(0.5)
+            script = (f". {self.lock_sh}; tt_device_lock_setup; tt_device_lock_open; flock -s 9; "
+                      "tt_device_lock_chips 1; echo rc=$?")
+            out = subprocess.run(["bash", "-c", script], env=dict(self.env, TT_VISIBLE_DEVICES="0,1,2,3"),
+                                 stdout=subprocess.PIPE, text=True, timeout=4).stdout
+            holder.kill()
+        self.assertIn("rc=1", out)
+
+    def test_two_rings_that_hang_together_share_one_reset(self):
+        # The second does not wait for the first one's next test: its chips are clean already.
+        self.host(LADDER, LADDER_PCI)
+        first = self.run_lock("0,1,2,3", then="sleep 8", hold_s=0.5)
+        second = self.run_lock("4,5,6,7", then=f"echo second-goes-on >> {self.events}", hold_s=0.5)
+        started = time.monotonic()
+        out, _ = second.communicate(timeout=30)
+        self.assertLess(time.monotonic() - started, 6)
+        first.communicate(timeout=30)
+        self.assertIn("rc=0", out)
+        self.assertEqual(len(self.resets()), 1)
+
+    def test_a_whole_box_run_keeps_the_host_to_itself_after_a_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        lock = self.base / "locks/tt-device.lock"
+        out = self.reset(None, then=f"flock -s -n {lock} true && echo shared || echo kept")
+        self.assertIn("rc=0", out)
+        self.assertIn("kept", out)
+        self.assertEqual(len(self.resets()), 1)
 
     def test_no_reset_without_the_host_lock(self):
         self.host(LADDER, LADDER_PCI)
@@ -385,6 +439,20 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
         self.assertEqual(self.starts("4,5"), "clean")
         self.assertFalse(self.flag("4-5").exists())
+
+    # --- one Inspector port per run ---
+
+    def inspector(self, visible):
+        show = 'echo "${TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS-unset}"'
+        return self.run_lock(visible, then=show, reset=False).communicate(timeout=30)[0].strip()
+
+    def test_runs_on_other_chips_get_other_inspector_ports(self):
+        self.host(LADDER, LADDER_PCI)
+        self.assertEqual(self.inspector("3,2,1,0"), "localhost:50100")
+        self.assertEqual(self.inspector("4,5,6,7"), "localhost:50164")
+        self.assertEqual(self.inspector(None), "unset")
+        self.env["TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS"] = "127.0.0.1:6000"
+        self.assertEqual(self.inspector("4,5,6,7"), "127.0.0.1:6000")
 
     # --- the python that reads the links ---
 
