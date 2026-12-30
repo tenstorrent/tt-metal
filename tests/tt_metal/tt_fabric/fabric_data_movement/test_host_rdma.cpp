@@ -20,6 +20,8 @@
 #include <span>
 #include <random>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -27,6 +29,7 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include "fabric_fixture.hpp"
@@ -1541,6 +1544,111 @@ TEST_F(HostRdmaFabric2DFixture, OverlappingTransfersLandWhole) {
                 << "chip " << src->chip << " -> " << dst.chip << ": not every link was open";
         }
     }
+}
+
+// Every chip of two meshes, each opened by a process of its own (tt-run), sends transfers to every other chip: they
+// land whole, and nobody else counts on a source's link counters.
+TEST_F(HostRdmaFabric2DFixture, TransfersBetweenMeshesLandWhole) {
+    using tt::tt_metal::distributed::multihost::DistributedContext;
+    const auto& world = DistributedContext::get_current_world();
+    const auto ranks = static_cast<size_t>(*world->size());
+    if (ranks < 2) {
+        GTEST_SKIP() << "Needs a process for each mesh";
+    }
+    constexpr uint32_t transfers = 4;  // from each source to each destination
+    constexpr uint32_t write_bytes = 4352;
+    constexpr uint32_t transfer_bytes = 4 * write_bytes;
+    constexpr uint32_t transfer_words = transfer_bytes / sizeof(uint32_t);
+    struct Peer {
+        FabricNodeId node{MeshId{0}, 0};
+        tt::tt_metal::CoreCoord core;
+    };
+    using Fences = std::array<LinkFence, sabi::TRANSFER_LINKS>;  // target 0: a link the transfer did not take
+    static_assert(std::is_trivially_copyable_v<Peer> && std::is_trivially_copyable_v<Fences>);
+
+    std::vector<Peer> mine;
+    for (const auto& chip : chips_) {
+        service(chip);
+        mine.push_back({chip.node, chip.core});
+    }
+    const size_t local = mine.size();
+    std::vector<Peer> all(local * ranks);  // the chips of rank 0, then of rank 1, ...
+    world->all_gather(ttsl::make_span(mine), ttsl::make_span(all));
+    const size_t first = static_cast<size_t>(*world->rank()) * local;
+    ASSERT_LE(all.size() * transfers * transfer_bytes, kSrcOffset - kDataOffset);
+
+    const auto offset = [&](size_t src, uint32_t t) {
+        return kDataOffset + static_cast<uint32_t>(src * transfers + t) * transfer_bytes;
+    };
+    const auto data = [&](uint32_t round, size_t src, uint32_t t) {
+        return pattern(transfer_words, round * 1000 + src * transfers + t);
+    };
+    std::map<std::pair<size_t, uint32_t>, uint32_t> last_targets;  // by destination and link counter
+    for (uint32_t round = 0; round < 8; ++round) {
+        for (size_t c = 0; c < local; ++c) {
+            reset_destination(chips_[c], all.size() * transfers * transfer_words);
+            std::vector<uint32_t> source;
+            for (uint32_t t = 0; t < transfers; ++t) {
+                const auto words = data(round, first + c, t);
+                source.insert(source.end(), words.begin(), words.end());
+            }
+            write_l1(chips_[c], l1_base_ + kSrcOffset, source);
+        }
+        world->barrier();
+
+        std::vector<Fences> posted(local * all.size() * transfers);
+        for (uint32_t t = 0; t < transfers; ++t) {
+            for (size_t c = 0; c < local; ++c) {
+                for (size_t d = 0; d < all.size(); ++d) {
+                    if (d == first + c) {
+                        continue;
+                    }
+                    std::vector<WriteRequest> writes;
+                    for (uint32_t at = 0; at < transfer_bytes; at += write_bytes) {
+                        writes.push_back(WriteRequest{
+                            .src = {chips_[c].core, l1_base_ + kSrcOffset + t * transfer_bytes + at},
+                            .dst = all[d].node,
+                            .dst_at = {all[d].core, l1_base_ + offset(first + c, t) + at},
+                            .size = write_bytes});
+                    }
+                    const auto fences = service(chips_[c]).write_transfer(writes);
+                    ASSERT_LE(fences.size(), sabi::TRANSFER_LINKS);
+                    std::copy(fences.begin(), fences.end(), posted[(c * all.size() + d) * transfers + t].begin());
+                }
+            }
+        }
+        std::vector<Fences> fences(posted.size() * ranks);
+        world->all_gather(ttsl::make_span(posted), ttsl::make_span(fences));
+
+        for (size_t c = 0; c < local; ++c) {
+            for (size_t src = 0; src < all.size(); ++src) {
+                for (uint32_t t = 0; t < transfers; ++t) {
+                    const Fences& transfer = fences[(src * all.size() + first + c) * transfers + t];
+                    for (const auto& fence : transfer) {
+                        if (fence.target != 0) {
+                            wait_for_fences(std::span(&fence, 1));
+                            last_targets[{c, fence.counter}] = fence.target;
+                        }
+                    }
+                    if (HasFatalFailure()) {
+                        return;
+                    }
+                    if (src != first + c) {
+                        EXPECT_EQ(read_l1(chips_[c], l1_base_ + offset(src, t), transfer_words), data(round, src, t))
+                            << all[src].node << " -> " << chips_[c].node << " round " << round << " transfer " << t;
+                    }
+                }
+            }
+        }
+        world->barrier();
+    }
+    // Everything has landed, so a counter past its last target counted another source's writes too.
+    for (const auto& [key, target] : last_targets) {
+        const Chip& dst = chips_[key.first];
+        EXPECT_FALSE(service(dst).landed(LinkFence{.dst = dst.node, .counter = key.second, .target = target + 1}))
+            << "link counter " << key.second << " of " << dst.node << " passed its last target " << target;
+    }
+    world->barrier();
 }
 
 // Small writes that left after a large one, on the other link and from another chip, land before it: its fence must
