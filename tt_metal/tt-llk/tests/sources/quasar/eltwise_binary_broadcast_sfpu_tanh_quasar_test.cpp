@@ -39,7 +39,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(params.buffer_B[0]), formats.unpack_B_src);
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-    _llk_unpack_binary_broadcast_operands_init_<BROADCAST_TYPE>(bfd_a, bfd_b, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
+    _llk_unpack_binary_broadcast_operands_init_<BROADCAST_TYPE>(
+        bfd_a, bfd_b, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/, static_cast<DataFormat>(formats.unpack_B_src));
 
     for (std::uint32_t tile = 0; tile < params.TILE_CNT; ++tile)
     {

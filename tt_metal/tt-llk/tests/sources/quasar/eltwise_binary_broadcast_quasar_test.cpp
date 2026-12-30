@@ -34,7 +34,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B                      = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
-    const std::uint32_t num_faces           = tensor_shape.total_num_faces();
     const std::uint32_t tiles_in_block      = INPUT_NUM_TILES_IN_BLOCK;
 
     {
@@ -50,7 +49,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-        _llk_unpack_binary_broadcast_operands_init_<BROADCAST_TYPE>(bfd_a, bfd_b, tensor_shape, 1 /*num_tiles*/);
+        _llk_unpack_binary_broadcast_operands_init_<BROADCAST_TYPE>(
+            bfd_a, bfd_b, tensor_shape, 1 /*num_tiles*/, static_cast<DataFormat>(formats.unpack_B_src));
         PROFILER_SYNC();
     }
     {
@@ -60,17 +60,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            const std::uint32_t srcb_dvalids_per_tile = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 1u : num_faces;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
-                {
-                    // Real broadcast unpack emits SrcA once, then SrcB once
-                    // per broadcast face. Combining these handshakes blocks
-                    // the second SrcB face while SrcA remains valid.
-                    _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(1 /*iterations*/);
-                    _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(srcb_dvalids_per_tile);
-                }
+                _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT);
             }
         }
         else // UNPACK_ISOLATE, L1_TO_L1
@@ -128,10 +120,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     LLK_ASSERT(math_tile_shape == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
 #endif
-    const std::uint32_t num_faces = math_tile_shape.total_num_faces();
 #else
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
-    const std::uint32_t num_faces           = tensor_shape.total_num_faces();
 #endif
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -163,16 +153,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            const std::uint32_t srcb_only_clears = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 0u : num_faces - 1u;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
-                {
-                    // ROW/COL math clears SrcB after each non-final face,
-                    // then clears SrcA and the final SrcB together.
-                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(srcb_only_clears);
-                    _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(1 /*iterations*/);
-                }
+                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT);
             }
         }
         else

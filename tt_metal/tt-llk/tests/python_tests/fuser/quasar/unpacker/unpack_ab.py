@@ -33,17 +33,7 @@ class UnpackerAB(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        if compute_unit.broadcast_type == BroadcastType.None_:
-            return "_perf_unpack_loop_set_valid<true, true>(1);\n"
-        srcb_dvalids = (
-            1
-            if compute_unit.broadcast_type == BroadcastType.Scalar
-            else compute_unit.src_a.tile_shape.total_num_faces()
-        )
-        return (
-            f"_perf_unpack_loop_set_valid<true, false>(1);\n"
-            f"_perf_unpack_loop_set_valid<false, true>({srcb_dvalids});\n"
-        )
+        return "_perf_unpack_loop_set_valid<true, true>(1);\n"
 
     def perf_clear_valid(
         self,
@@ -52,18 +42,7 @@ class UnpackerAB(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        if compute_unit.broadcast_type == BroadcastType.None_:
-            return "_perf_math_loop_clear_valid<true, true>(1);\n"
-        srcb_only_clears = (
-            0
-            if compute_unit.broadcast_type == BroadcastType.Scalar
-            else compute_unit.src_a.tile_shape.total_num_faces() - 1
-        )
-        code = ""
-        if srcb_only_clears > 0:
-            code += f"_perf_math_loop_clear_valid<false, true>({srcb_only_clears});\n"
-        code += "_perf_math_loop_clear_valid<true, true>(1);\n"
-        return code
+        return "_perf_math_loop_clear_valid<true, true>(1);\n"
 
     def init(
         self,
@@ -79,11 +58,12 @@ class UnpackerAB(Unpacker):
         if compute_unit.broadcast_type != BroadcastType.None_:
             broadcast_type = compute_unit.broadcast_type.cpp_enum_value
             tensor_shape = compute_unit.src_a.tile_shape.cpp_value
+            src_b_fmt = compute_unit.src_b.data_format.cpp_enum_value
             return (
                 "{\n"
                 + bfd_program
                 + f"_llk_unpack_binary_broadcast_operands_init_<{broadcast_type}>"
-                f"(bfd_a, bfd_b, {tensor_shape}, 1);\n}}\n"
+                f"(bfd_a, bfd_b, {tensor_shape}, 1, {src_b_fmt});\n}}\n"
             )
 
         tensor_shape = compute_unit.src_a.tile_shape.cpp_value
