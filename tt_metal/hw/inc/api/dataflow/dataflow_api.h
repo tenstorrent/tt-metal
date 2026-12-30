@@ -957,6 +957,9 @@ FORCE_INLINE void noc_async_write_multicast_one_packet(
  * multicast destinations can span the full chip. Since self is not counted,
  * the maximum number of destinations is number of cores - 1.
  *
+ * The write goes on vc when max_page_size is greater than NOC_MAX_BURST_SIZE, as with the default max_page_size
+ * (NOC_MAX_BURST_SIZE + 1). With max_page_size <= NOC_MAX_BURST_SIZE, it goes on NOC_MULTICAST_WRITE_VC.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                                              | Type     | Valid Range                                | Required |
@@ -967,6 +970,7 @@ FORCE_INLINE void noc_async_write_multicast_one_packet(
  * | num_dests                         | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores -1)                    | True     |
  * | linked                            | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                               | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
+ * | vc                                | Which VC to use for the transaction (see the note above)                 | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC) | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes                            | uint32_t | Any uint32_t number                        | False    |
  */
 // clang-format on
