@@ -158,20 +158,23 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     // -----------------------------------------------------------------------
     // Dataflow buffers
     // -----------------------------------------------------------------------
-    // The output's total size has to divide evenly by the per-row stride. The two are derived from
-    // different alignments, the stride from the index and weight buffers' and the sharded total from the output
-    // shard's own, so they can disagree.
-    TT_FATAL(
-        out_dfb_total_size % chunk_size == 0,
-        "Embedding output staging buffer size {} B must be divisible by its entry size {} B",
-        out_dfb_total_size,
-        chunk_size);
-
     if (output_sharded) {
         // The reader gathers its rows straight into the output shard, one chunk_size-strided row per
         // output row, through a LocalTensorAccessor on the output tensor; there is no staging buffer
-        // and no writer kernel. Nothing on the device bounds those writes, so check here that this
-        // core's rows fit in the shard.
+        // and no writer kernel. The stride comes from the index and weight buffers' alignments and the
+        // distance between the shard's rows from the output buffer's, so they can differ. Nothing on the
+        // device checks where the rows land.
+        const auto output_row_size = output.mesh_buffer().aligned_page_size();
+        TT_FATAL(
+            chunk_size == output_row_size,
+            "Embedding writes its rows straight into the output shard, whose rows are {} B apart, but it needs them {} "
+            "B "
+            "apart to keep each {} B weight row {} B aligned. Use weights and indices in L1, or rows that are a "
+            "multiple of that alignment",
+            output_row_size,
+            chunk_size,
+            weight_page_size,
+            weight_row_alignment);
         TT_FATAL(
             num_blocks_per_core_group_1 * chunk_size <= out_dfb_total_size,
             "Embedding sharded output: {} rows of {} B do not fit in the {} B output shard",

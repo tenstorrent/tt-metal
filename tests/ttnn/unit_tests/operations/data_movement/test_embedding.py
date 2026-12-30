@@ -1342,15 +1342,13 @@ def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
 @pytest.mark.parametrize("embeddings_type", [ttnn.EmbeddingsType.GENERIC, ttnn.EmbeddingsType.PADDED])
 @pytest.mark.parametrize("embedding_dim", [8, 24, 32])
 @pytest.mark.requires_grid_size((4, 1))
-def test_embedding_narrow_dram_rows_do_not_fit_height_sharded_output(
-    device, embeddings_type, embedding_dim, expect_error
-):
+def test_embedding_narrow_dram_rows_reject_height_sharded_output(device, embeddings_type, embedding_dim, expect_error):
     # These rows are read from DRAM straight into the shard, so they need the DRAM alignment. Only 32 wide rows have it.
     if embedding_dim == 32:
         output, expected = _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
         assert_equal(expected, output)
         return
-    with expect_error(RuntimeError, "do not fit in the"):
+    with expect_error(RuntimeError, "apart to keep each"):
         _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
 
 
