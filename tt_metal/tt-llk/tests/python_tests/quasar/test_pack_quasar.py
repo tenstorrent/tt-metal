@@ -19,7 +19,6 @@ from helpers.golden_generator.heavyweight.operations import (
     PackEffects,
     get_golden,
 )
-from helpers.golden_generators import PackGolden
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
     DataCopyType,
@@ -27,6 +26,7 @@ from helpers.llk_params import (
     DestSync,
     PackerReluType,
     PerfRunType,
+    relu_config_word,
 )
 from helpers.param_config import (
     flat_axes,
@@ -290,11 +290,7 @@ def test_pack_quasar(
         unpacking_to_dest=unpack_to_dest,
     )
 
-    relu_config = PackGolden.generate_relu_config(
-        relu_type,
-        relu_threshold=0.0,
-        intermediate_format=data_formats.pack_src,
-    )
+    relu_config = relu_config_word(relu_type, 0.0, data_formats.pack_src)
 
     # What the StimuliConfig below writes to L1: the tensors, unless the golden
     # has already packed them.
@@ -322,11 +318,7 @@ def test_pack_quasar(
             if not formats.output_format.is_integer()
             else 0.0
         )
-        relu_config = PackGolden.generate_relu_config(
-            relu_type,
-            relu_threshold=tensor_average,
-            intermediate_format=data_formats.pack_src,
-        )
+        relu_config = relu_config_word(relu_type, tensor_average, data_formats.pack_src)
         golden_tensor = golden.run(
             stimuli_A,
             formats.input_format,
