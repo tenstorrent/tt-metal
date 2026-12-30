@@ -26,6 +26,7 @@ sys.path.insert(0, str(SUITE_DIR))
 from diag import eth_status  # noqa: E402
 from diag.eth_status import (  # noqa: E402
     judge_eth_status,
+    name_parts,
     parse_chip_bdfs,
     parse_eth_links,
     parse_triage_tables,
@@ -35,7 +36,7 @@ from diag.eth_status import (  # noqa: E402
     sysfs_chip_bdfs,
 )
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
-from diag.galaxy import UBB_ETH_PORTS, expected_bdf  # noqa: E402
+from diag.galaxy import UBB_ETH_PORTS, expected_bdf, format_link_end  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 
 ETH_HEADER = (
@@ -123,9 +124,11 @@ def by_name(checks) -> dict:
     return {c.name: c for c in checks}
 
 
-def judge(first_rows, second_rows=None, interval=30.0, chips_on_pcie=32) -> dict:
+def judge(first_rows, second_rows=None, interval=30.0, chips_on_pcie=32, cabled=None) -> dict:
     second = links(second_rows) if second_rows is not None else None
-    return by_name(judge_eth_status(links(first_rows), second, interval if second else None, CHIP_BDFS, chips_on_pcie))
+    return by_name(
+        judge_eth_status(links(first_rows), second, interval if second else None, CHIP_BDFS, chips_on_pcie, cabled)
+    )
 
 
 class TestParsing(unittest.TestCase):
@@ -147,6 +150,19 @@ class TestParsing(unittest.TestCase):
     def test_script_times_suffix(self):
         text = triage_text(galaxy_rows()).replace("check_eth_status.py:", "check_eth_status.py [3.21s]:")
         self.assertEqual(len(parse_eth_links(parse_triage_tables(text))), len(galaxy_rows()))
+
+
+class TestNaming(unittest.TestCase):
+    def test_link_end(self):
+        self.assertEqual(format_link_end("0000:45:00.0", 2), "0000:45:00.0 (UBB2/U5) ch2, QSFP-DD port 1")
+        self.assertEqual(format_link_end("0000:07:00.0", 2), "0000:07:00.0 (UBB1/U7) ch2, TRACE port 10")
+        self.assertEqual(format_link_end("0000:45:00.0", 11), "0000:45:00.0 (UBB2/U5) ch11")
+        self.assertEqual(format_link_end("0000:2a:00.0", 0), "0000:2a:00.0 ch0")
+
+    def test_parts_from_findings(self):
+        c = Check(name="x", status=FAIL, data={"findings": [{"text": "0000:46:00.0 (UBB2/U6) ch1: down"}] * 2})
+        self.assertEqual(name_parts(c).parts, ["0000:46:00.0 (UBB2/U6)"])
+        self.assertEqual(name_parts(Check(name="x", status=PASS)).parts, [])
 
 
 class TestHealthy(unittest.TestCase):
@@ -179,13 +195,27 @@ class TestLinkFaults(unittest.TestCase):
         rows = galaxy_rows(overrides={(1, 5, 0): {"Link": "Down"}})
         c = judge(rows, rows)["eth_status_links_down"]
         self.assertEqual(c.status, FAIL)
-        self.assertIn(f"UBB1/U5 ch0 (TRACE P1, dev {CHIP_OF[1, 5]}): link down", c.details)
+        self.assertIn("0000:05:00.0 (UBB1/U5) ch0, TRACE port 1: link down", c.details)
+        self.assertEqual(c.parts, ["0000:05:00.0 (UBB1/U5)"])
+
+    def test_qsfp_link_down_warns_unless_the_descriptor_cables_it(self):
+        rows = galaxy_rows(overrides={(1, 5, 2): {"Link": "Down"}})
+        c = judge(rows, rows)["eth_status_links_down"]
+        self.assertEqual(c.status, WARN)
+        self.assertIn("QSFP-DD port 1: link down", c.details)
+        self.assertIn("no cabling descriptor names: WARN", c.details)
+        self.assertEqual(c.data["findings"][0]["status"], WARN)
+        other_lane = frozenset({(1, 6, 2), (1, 7, 2)})
+        self.assertEqual(judge(rows, rows, cabled=frozenset({other_lane}))["eth_status_links_down"].status, WARN)
+        cabled = frozenset({frozenset({(1, 5, 2), (2, 5, 2)})})
+        self.assertEqual(judge(rows, rows, cabled=cabled)["eth_status_links_down"].status, FAIL)
 
     def test_link_gone_between_the_reads(self):
         c = judge(galaxy_rows(), galaxy_rows(drop={(4, 8, 2)}))["eth_status_links_down"]
         self.assertEqual(c.status, FAIL)
-        self.assertIn("UBB4/U8 ch2 (TRACE P16", c.details)
+        self.assertIn("0000:88:00.0 (UBB4/U8) ch2, TRACE port 16", c.details)
         self.assertIn("gone between the reads", c.details)
+        self.assertEqual(c.parts, ["0000:88:00.0 (UBB4/U8)"])
 
     def test_unreadable_core(self):
         rows = galaxy_rows(overrides={(3, 1, 4): {"Port Status": "Unreadable", "Link": "Unreadable"}})
@@ -257,27 +287,42 @@ class TestTopology(unittest.TestCase):
         checks = judge(rows, rows)
         c = checks["eth_status_builtin_links"]
         self.assertEqual(c.status, FAIL)
-        self.assertIn("UBB2 TRACE P1: U5 ch0 (on-board trace, nothing to reseat)", c.details)
+        self.assertIn("UBB2 TRACE port 1: U5 ch0 (on-board trace, nothing to reseat)", c.details)
         # A link that never came up is not listed, so it is not "down".
         self.assertEqual(checks["eth_status_links_down"].status, PASS)
 
     def test_linking_board(self):
         rows = galaxy_rows(drop={(4, 8, 4)})
-        self.assertIn("(linking board)", judge(rows, rows)["eth_status_builtin_links"].details)
+        self.assertIn("(cable cartridge (CC))", judge(rows, rows)["eth_status_builtin_links"].details)
 
-    def test_cable_linked_in_part_fails(self):
+    def test_cable_linked_in_part_warns_unless_the_descriptor_cables_it(self):
         rows = galaxy_rows(drop={(3, 2, 1)})
+        cabled = frozenset({frozenset({(3, 2, 1), (4, 2, 1)})})
+        self.assertEqual(judge(rows, rows, cabled=cabled)["eth_status_cable_lanes"].status, FAIL)
         checks = judge(rows, rows)
-        self.assertEqual(checks["eth_status_cable_lanes"].status, FAIL)
-        self.assertIn("UBB3 QSFP P4: 1 of 2 lanes", checks["eth_status_cable_lanes"].details)
+        self.assertEqual(checks["eth_status_cable_lanes"].status, WARN)
+        self.assertIn("UBB3 QSFP-DD port 4: 1 of 2 lanes", checks["eth_status_cable_lanes"].details)
         self.assertEqual(checks["eth_status_cable_trays_alike"].status, PASS)
         self.assertIn("not linked alike on every UBB", checks["eth_status_cabling"].details)
+        both = galaxy_rows(drop={(3, 2, 1), (1, 5, 2)})  # QSFP-DD port 4 on UBB3, cabled; port 1 on UBB1, not
+        findings = judge(both, both, cabled=cabled)["eth_status_cable_lanes"].data["findings"]
+        self.assertEqual([(f["status"], f["text"][:22]) for f in findings],
+                         [(WARN, "UBB1 QSFP-DD port 1: o"), (FAIL, "UBB3 QSFP-DD port 4: o")])  # fmt: skip
+
+    def test_a_port_the_descriptor_cables_with_no_lane_linked_fails(self):
+        rows = galaxy_rows(drop={(3, a, ch) for a, ch in UBB_ETH_PORTS["QSFP_DD", 4]})
+        self.assertEqual(judge(rows, rows)["eth_status_cable_lanes"].status, PASS)  # not cabled: trays_alike WARNs
+        c = judge(rows, rows, cabled=frozenset({frozenset({(3, 2, 1), (4, 2, 1)})}))["eth_status_cable_lanes"]
+        self.assertEqual(c.status, FAIL)
+        self.assertIn(
+            "1 QSFP port(s) the cabling descriptor cables with no lane linked: UBB3 QSFP-DD port 4", c.details
+        )
 
     def test_port_linked_on_some_ubbs_warns(self):
         rows = galaxy_rows(only_on={7: (1, 2, 3)})
         c = judge(rows, rows)["eth_status_cable_trays_alike"]
         self.assertEqual(c.status, WARN)
-        self.assertIn("QSFP P7: linked on UBB1, UBB2, UBB3, not on UBB4", c.details)
+        self.assertIn("QSFP-DD port 7: linked on UBB1, UBB2, UBB3, not on UBB4", c.details)
 
     def test_missing_chip_leaves_topology_unjudged(self):
         checks = judge(galaxy_rows(), galaxy_rows(), chips_on_pcie=31)
@@ -322,6 +367,7 @@ class TestPcieGate(unittest.TestCase):
         self.assertEqual(gate.status, FAIL)
         self.assertIn("0000:46:00.0 (UBB2/U6) not answering", gate.details)
         self.assertIn("0000:c3:00.0 (UBB3/U3) memory decoding off (Command=0x0004)", gate.details)
+        self.assertEqual(name_parts(gate).parts, ["0000:46:00.0 (UBB2/U6)", "0000:c3:00.0 (UBB3/U3)"])
 
     def test_unreadable_config_is_kept_and_stops_the_read(self):
         for how in ("short", "error"):
@@ -406,7 +452,7 @@ class TestRunEthStatus(unittest.TestCase):
         self.assertEqual(checks["eth_status_read"].status, PASS, checks["eth_status_read"].details)
         self.assertEqual(checks["eth_status_read"].data["chips_mapped_by"], "device_info")
         self.assertEqual(checks["eth_status_retrains"].status, FAIL)
-        self.assertIn("UBB2/U4 ch6 (TRACE P20", checks["eth_status_retrains"].details)
+        self.assertIn("0000:44:00.0 (UBB2/U4) ch6, TRACE port 20", checks["eth_status_retrains"].details)
         self.assertEqual(checks["eth_status_builtin_links"].status, PASS)
         self.assertTrue((self.logs / "eth_status_read_1.csv").is_file())
         self.assertTrue((self.logs / "eth_status_read_2.log").is_file())
@@ -438,12 +484,29 @@ class TestRunEthStatus(unittest.TestCase):
             self.assertIn(f"--inspector-log-path={self.logs / 'eth_status_no_inspector'}", read["command"])
         self.assertFalse((self.logs / "eth_status_no_inspector").exists())
 
-    def test_missing_triage_requirements_skip(self):
+    def test_missing_triage_requirements_warn(self):
         fake_sysfs(self.sys_root)
         with mock.patch.object(eth_status, "TRIAGE_IMPORTS", "import ttexalens_not_installed_here"):
             checks = self.run_phase()
-        self.assertEqual(checks["eth_status_read"].status, SKIP)
+        self.assertEqual(checks["eth_status_read"].status, WARN)
         self.assertIn("ttexalens_not_installed_here", checks["eth_status_read"].details)
+        self.assertEqual(checks["eth_status_pcie_gate"].status, PASS)
+        self.assertIn("triage cannot run", checks["eth_status_read"].data["setup_error"])
+        self.assertFalse(self.ran.exists())
+
+    def test_missing_triage_is_a_setup_error_never_a_pass(self):
+        fake_sysfs(self.sys_root)
+        (self.tt_metal / "tools" / "triage" / "triage.py").unlink()
+        phase = Phase(name="eth_status")
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            run_eth_status(self.tt_metal, phase, False, self.logs, sys_root=self.sys_root, interval_s=0)
+        phase.rollup()
+        self.assertNotEqual(phase.status, PASS)
+        read = by_name(phase.checks)["eth_status_read"]
+        self.assertEqual(read.status, SKIP)
+        self.assertEqual(
+            read.data["setup_error"], "links not read: triage is not in this tree (tools/triage/triage.py)"
+        )
         self.assertFalse(self.ran.exists())
 
     def test_falls_back_to_dev_tenstorrent_order_without_device_info(self):
@@ -501,7 +564,7 @@ class TestSummary(unittest.TestCase):
         rows = galaxy_rows(overrides={(1, 7, 2): {"Retrain Count": "5"}})
         text = judged_report(rows)
         self.assertIn("VERDICT: WARNING - nothing proven broken, worth a look (1 found)", text)
-        self.assertIn(f"- UBB1/U7 ch2 (TRACE P10, dev {CHIP_OF[1, 7]}): 5 retrains since the last reset", text)
+        self.assertIn("- 0000:07:00.0 (UBB1/U7) ch2, TRACE port 10: 5 retrains since the last reset", text)
         self.assertRegex(text, r"retrains since last reset\s+1 link\(s\) at >= 3\s+< 3 per link\s+\*\* WARNING \*\*")
 
     def test_problems_first_then_warnings(self):
@@ -514,9 +577,9 @@ class TestSummary(unittest.TestCase):
     def test_long_lists_are_cut_and_counted(self):
         rows = galaxy_rows(overrides={(1, 5, ch): {"Link": "Down"} for ch in range(10)})
         text = judged_report(rows)
-        self.assertIn("(8 found)", text)
+        self.assertIn("(6 found)", text)  # ch2,3 are QSFP-DD port 1: worth a look, not broken
         rows = galaxy_rows(overrides={(t, 5, ch): {"Link": "Down"} for t in (1, 2) for ch in range(10)})
-        self.assertIn("... and 8 more", judged_report(rows))
+        self.assertIn("... and 4 more", judged_report(rows))
 
     def test_partial_cable_in_the_cabling_lines(self):
         text = judged_report(galaxy_rows(drop={(3, 2, 1)}))

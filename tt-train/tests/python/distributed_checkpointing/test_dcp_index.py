@@ -44,7 +44,7 @@ from ttml.distributed_checkpointing._index import (
     write_header,
     write_index,
 )
-from ttml.distributed_checkpointing._layouts import Pad, fused_segments
+from ttml.distributed_checkpointing._layouts import FusedSegments, Pad, fused_segments
 from ttml.distributed_checkpointing._topology import Label, Placement, dist_coords
 
 
@@ -104,6 +104,7 @@ def _index() -> Index:
                 ChunkRecord(Box((0, 0, 32, 0), (1, 1, 32, 16)), 1, 0, 2048, 0x00000001),
             ],
             tp_split=(1, 1, 2, 1),
+            fused=FusedSegments(2, ("q", "k", "v"), (32, 16, 16)),
         ),
     }
     files = [FileRecord(data_file_name(0, 0, c), 8192, 0, 0, c) for c in dist_coords((2, 2))]
@@ -135,6 +136,9 @@ def test_index_round_trips_through_json_with_columnar_chunks():
     assert decoded.scalars == index.scalars and type(decoded.scalars["optimizer/amsgrad"]) is bool
     assert decoded.live_key_map()["model/Llama/tok_emb/weight"] == "model/Llama/fc/weight"
     assert all(entry["tp_split"] == [1, 1, 2, 1] for entry in encoded["state"].values()), "every entry records it"
+    qkv = encoded["state"]["model/Llama/blocks/0/attention/qkv_linear/weight"]
+    assert qkv["fused"] == {"dim": 2, "names": ["q", "k", "v"], "sizes": [32, 16, 16]}
+    assert "fused" not in encoded["state"]["model/Llama/fc/weight"], "only a fused weight records segments"
     # The three entries share one label: the index holds it once and the entries point at it.
     assert len(encoded["labels"]) == 1 and all(entry["label"] == 0 for entry in encoded["state"].values())
     assert len({id(entry.label) for entry in decoded.entries.values()}) == 1, "decoded once, shared"
@@ -211,6 +215,26 @@ def test_malformed_shapes_and_chunk_boxes_are_refused(field, value, message, exp
         Index.from_json(encoded)
 
 
+@pytest.mark.parametrize(
+    "fused, message",
+    [
+        (
+            {"dim": 2, "names": ["q", "k", "v"], "sizes": [32, 16, 8]},
+            r"fused segments \[q 32, k 16, v 8\] on dim 2 do not fit its global shape \[1, 1, 64, 16\]",
+        ),
+        ({"dim": 5, "names": ["q", "k", "v"], "sizes": [32, 16, 16]}, r"fused segments .* on dim 5 do not fit its"),
+        (None, "malformed fused segments"),  # a null is refused, not read as no segments
+    ],
+)
+def test_malformed_fused_segments_are_refused(fused, message, expect_error):
+    """The index refuses segments that do not fit the entry's global shape, and wraps fused_from_json's refusals
+    (tested case by case in test_dcp_layouts.py) with the entry's key."""
+    encoded = json.loads(json.dumps(_index().to_json()))
+    encoded["state"]["model/Llama/blocks/0/attention/qkv_linear/weight"]["fused"] = fused
+    with expect_error(CheckpointError, r"index entry 'model/Llama/blocks/0/attention/qkv_linear/weight': " + message):
+        Index.from_json(encoded)
+
+
 def test_index_rejects_newer_versions_and_foreign_formats(expect_error):
     encoded = _index().to_json()
     encoded["version"] = 2
@@ -258,6 +282,18 @@ def test_naming(expect_error):
     assert data_file_name(3, 1, (0,)) == "data/w003_m1_d0.safetensors"
     with expect_error(ValueError, "step must not be negative"):
         step_dir_name(-1)  # "step_-000001" would never parse back, so find_latest would not find it
+    with expect_error(TypeError, "prefix must be str"):
+        step_dir_name(1, 123)  # type: ignore[arg-type]
+    for bad_prefix, expected in (
+        ("sub/run", "path separators"),
+        ("../escape", "path separators"),
+        ("exp.partial-1", "reserved markers"),
+        ("exp.replaced-1", "reserved markers"),
+        ("foo\nbar", "control characters"),
+        ("foo\x00bar", "control characters"),
+    ):
+        with expect_error(ValueError, expected):
+            step_dir_name(1, bad_prefix)
 
 
 @pytest.mark.filterwarnings("ignore:.*left by saves that did not finish", "ignore:.*is the only copy of")
@@ -572,7 +608,14 @@ def test_overwrite_warns_if_old_checkpoint_stays(tmp_path, monkeypatch):
 
 def test_check_json(expect_error):
     """check_json returns plain JSON types and names the first value that would not read back as written."""
-    assert check_json("header", {"step": 3, "lr": 1e-3, "shape": (1, 2), "tags": ["a"], "none": None}) == {
+    from types import MappingProxyType
+
+    import ttml.distributed_checkpointing as dcp
+
+    assert dcp.check_json is check_json
+    assert check_json(
+        "header", MappingProxyType({"step": 3, "lr": np.float64(1e-3), "shape": (1, 2), "tags": ["a"], "none": None})
+    ) == {
         "step": 3,
         "lr": 1e-3,
         "shape": [1, 2],
@@ -585,3 +628,47 @@ def test_check_json(expect_error):
         check_json("scheduler", {"eta_min": float("inf")})
     with expect_error(CheckpointError, r"header at /steps\[1\]: a int64 has no JSON form"):
         check_json("header", {"steps": [1, np.int64(2)]})
+
+
+def test_overwrite_replaces_only_complete_checkpoints_or_empty_dirs(tmp_path, expect_error):
+    """``overwrite=True`` replaces a complete checkpoint or an empty directory, but refuses non-empty non-checkpoint
+    directories, regular files, live symlinks, and dangling symlinks without disturbing them."""
+    # Empty directory may be overwritten.
+    empty = tmp_path / "empty_target"
+    empty.mkdir()
+    s1 = begin_staging(str(empty), nonce=11)
+    write_index(s1, _index())
+    finalize_staging(s1, str(empty), overwrite=True)
+    assert is_complete(str(empty))
+
+    # Non-empty directory without index.json (e.g., logs or exported adapters) is refused and untouched.
+    non_ckpt = tmp_path / "run_logs"
+    non_ckpt.mkdir()
+    sentinel = non_ckpt / "train.log"
+    sentinel.write_text("keep me", encoding="utf-8")
+    s2 = begin_staging(str(non_ckpt), nonce=12)
+    write_index(s2, _index())
+    with expect_error(CheckpointError, "non-empty directory that is not a complete checkpoint"):
+        finalize_staging(s2, str(non_ckpt), overwrite=True)
+    assert sentinel.read_text(encoding="utf-8") == "keep me"
+
+    # Regular file, live symlink to a complete checkpoint, and dangling symlink are all refused.
+    reg = tmp_path / "regular_file"
+    reg.write_text("data", encoding="utf-8")
+    live_link = tmp_path / "live_link"
+    os.symlink(str(empty), str(live_link))
+    dangling_link = tmp_path / "dangling_link"
+    os.symlink(str(tmp_path / "missing_target"), str(dangling_link))
+
+    for i, target in enumerate((reg, live_link, dangling_link), start=13):
+        st = begin_staging(str(target), nonce=i)
+        write_index(st, _index())
+        with expect_error(CheckpointError, "refusing to overwrite a file or symlink"):
+            finalize_staging(st, str(target), overwrite=True)
+        assert os.path.lexists(str(target))
+    st_no_ow = begin_staging(str(dangling_link), nonce=16)
+    write_index(st_no_ow, _index())
+    with expect_error(CheckpointError, "already exists"):
+        finalize_staging(st_no_ow, str(dangling_link), overwrite=False)
+    assert os.path.lexists(str(dangling_link))
+    assert reg.read_text(encoding="utf-8") == "data" and is_complete(str(empty))

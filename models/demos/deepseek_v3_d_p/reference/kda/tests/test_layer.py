@@ -7,7 +7,7 @@ import torch
 
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.tests.helpers import make_config, random_weights
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, nrmse
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal, nrmse
 
 
 @pytest.mark.parametrize("use_full_rank_gate", [False, True])

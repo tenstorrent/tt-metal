@@ -274,6 +274,8 @@ def export_d2d_pipeline_descriptor(receivers, rank: int, service_id: str, master
 
 
 def resolve_trace_dir(path) -> Path:
+    if not path:
+        raise ValueError("Set PREFILL_TRACE_DIR to a trace captured with the selected checkpoint.")
     path = Path(path)
     if (path / "metadata.json").exists():
         return path

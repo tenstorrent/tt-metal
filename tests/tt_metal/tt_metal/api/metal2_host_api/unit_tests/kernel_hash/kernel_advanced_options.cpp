@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
@@ -22,6 +23,7 @@
 namespace tt::tt_metal::experimental {
 namespace {
 
+using distributed::H2DMode;
 using test_helpers::BindTensorParameterToKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalGen1ValidProgramSpec;
@@ -57,6 +59,40 @@ TEST_F(ProgramSpecTestGen1, CPU_TensorBindingSequenceMemberPartitionAffectsKerne
     auto hash_right = prog_right.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash();
     EXPECT_NE(hash_left, hash_right)
         << "Tensor binding sequences with different member partitions must not share a JIT cache slot.";
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_SocketTypeOfABindingAffectsKernelHash) {
+    // A kernel that binds a MeshSocket and one that binds a host-device socket must not share a JIT cache slot.
+    ProgramSpec mesh_spec = MakeMinimalGen1ValidProgramSpec();
+    mesh_spec.advanced_options.mesh_socket_parameters = {{.unique_id = MeshSocketParamName{"socket"}}};
+    mesh_spec.kernels[0].advanced_options.mesh_socket_bindings = {
+        {.mesh_socket_parameter_name = MeshSocketParamName{"socket"}, .accessor_name = "socket"}};
+    ProgramSpec host_spec = MakeMinimalGen1ValidProgramSpec();
+    host_spec.advanced_options.host_device_socket_parameters = {
+        {.unique_id = HostDeviceSocketParamName{"socket"}, .type = HostDeviceSocketParameter::D2H{}}};
+    host_spec.kernels[0].advanced_options.host_device_socket_bindings = {
+        {.host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
+    Program with_mesh_socket(*mesh_device_, mesh_spec);
+    Program with_host_device_socket(*mesh_device_, host_spec);
+    EXPECT_NE(
+        with_mesh_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash(),
+        with_host_device_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash());
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_DirectionOfAHostDeviceSocketAffectsKernelHash) {
+    // An H2DSocket binding and a D2HSocket binding with the same names give the kernel different tokens, so the two
+    // kernels must not share a JIT cache slot.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.kernels[0].advanced_options.host_device_socket_bindings = {
+        {.host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
+    spec.advanced_options.host_device_socket_parameters = {
+        {.unique_id = HostDeviceSocketParamName{"socket"}, .type = HostDeviceSocketParameter::H2D{H2DMode::HOST_PUSH}}};
+    Program with_h2d_socket(*mesh_device_, spec);
+    spec.advanced_options.host_device_socket_parameters[0].type = HostDeviceSocketParameter::D2H{};
+    Program with_d2h_socket(*mesh_device_, spec);
+    EXPECT_NE(
+        with_h2d_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash(),
+        with_d2h_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash());
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_DifferentCompileTimeVarargsProducesDifferentKernelHash) {

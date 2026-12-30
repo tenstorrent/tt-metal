@@ -245,14 +245,13 @@ ttnn::device_operation::ProgramArtifacts CreateQKVHeadsProgramFactory::create_pr
         KernelSpec::CompileTimeArgs compute_args = {
             {"num_tiles", (std::uint32_t)block_ht * num_tiles_per_group[1] * groups_per_block},  // number of K tiles
         };
-        // For FLOAT32 input, enable fp32 dest accumulation so the JIT data-format selection
-        // resolves the unpack-dst DFB to Tf32 (10-bit mantissa) instead of Float16_b (7-bit
-        // mantissa). Mirrors the per-dtype promotion in eltwise unary/binary primitives.
+        // For FLOAT32 input, unpack K straight to a 32-bit Dest (as ttnn.transpose does): through SrcA
+        // the values would lose their low 13 mantissa bits.
         const bool fp32_dest_acc_en = input_tensor.dtype() == tt_metal::DataType::FLOAT32;
         ComputeHardwareConfig compute_hw{.enable_32_bit_dest = fp32_dest_acc_en};
         if (fp32_dest_acc_en) {
-            // Float32 DFBs consumed with 32-bit Dest need an explicit mode; UnpackToSrc is the legacy default.
-            compute_hw.unpack_modes.emplace(K_PRE_TRANSPOSE, UnpackMode::UnpackToSrc);
+            // Float32 DFBs consumed with 32-bit Dest need an explicit mode.
+            compute_hw.unpack_modes.emplace(K_PRE_TRANSPOSE, UnpackMode::UnpackToDest);
             compute_hw.unpack_modes.emplace(OUT_K, UnpackMode::UnpackToSrc);
         }
         KernelSpec compute{
