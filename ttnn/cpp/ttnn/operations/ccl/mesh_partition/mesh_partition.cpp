@@ -43,6 +43,16 @@ ttnn::Tensor mesh_partition(
     if (input_tensor.layout() == Layout::TILE && input_tensor.logical_shape().rank() == 1) {
         TT_FATAL(dim == 0 || dim == -1, "dim ({}) is out of range for a rank-1 tensor", dim);
         const uint32_t length = input_tensor.logical_shape()[0];
+        const uint32_t cluster_size = operations::ccl::detail::get_cluster_axis_size(input_tensor, cluster_axis);
+        const uint32_t tile_width = input_tensor.tensor_spec().tile().get_width();
+        // The device operation slices the padded length, so a share that isn't whole tiles would start at the wrong
+        // element on every device but the first.
+        TT_FATAL(
+            length % (cluster_size * tile_width) == 0,
+            "A rank-1 TILE tensor of length {} can't be split into {} shares of whole {}-wide tiles",
+            length,
+            cluster_size,
+            tile_width);
         auto as_row = ttnn::experimental::view(input_tensor, ttnn::Shape({1, length}));
         as_row.update_tensor_topology(shift_shard_dims(input_tensor.tensor_topology(), 1));
 

@@ -419,3 +419,21 @@ def test_mesh_partition_1d_tile(mesh_device, mesh_shape, cluster_axis, length):
         index = coord[cluster_axis]
         expected = torch_input[index * share : (index + 1) * share]
         assert torch.equal(ttnn.to_torch(device_tensor), expected), f"device {coord}"
+
+
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+@pytest.mark.parametrize("length", [96, 120])
+def test_mesh_partition_1d_tile_rejects_partial_tile_share(mesh_device, mesh_shape, length, expect_error):
+    """A share of 24 or 30 elements isn't a whole tile. 120 elements are padded to 128, which splits into 32 per device:
+    every device but the first would get the wrong elements."""
+    tt_input = ttnn.from_torch(
+        torch.zeros(length),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(RuntimeError, "shares of whole 32-wide tiles"):
+        ttnn.mesh_partition(tt_input, 0, cluster_axis=1)
