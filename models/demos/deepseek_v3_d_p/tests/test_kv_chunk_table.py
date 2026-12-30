@@ -689,6 +689,16 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
             assert locs[0][0] == (bank << 32) | (layout["base_addr"] + offset * chunk_bytes), (config_id, layer)
 
 
+def _glm54_adapter(monkeypatch, tmp_path):
+    """The adapter with the config in the repo, so that no checkpoint is needed."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
+    return GLM54Adapter()
+
+
 @pytest.fixture(params=[(1, 0), (4, 0)], ids=["sc1", "sc4"])
 def glm54_table(tmp_path, monkeypatch, request):
     from models.demos.common.prefill.runners import prefill_producer
@@ -696,12 +706,11 @@ def glm54_table(tmp_path, monkeypatch, request):
     from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
     from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
     ranks, depth = request.param
     computed = int(depth > 0)
-    adapter = GLM54Adapter()
+    adapter = _glm54_adapter(monkeypatch, tmp_path)
     config = adapter.load_hf_config()
     if computed:
         enable_mtp_indexer_slot(config)
@@ -961,13 +970,12 @@ def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch)
         assert not verify()
 
 
-def test_glm54_migration_contract(expect_error, monkeypatch):
+def test_glm54_migration_contract(expect_error, monkeypatch, tmp_path):
     from models.demos.common.prefill.runners import migration_driver, prefill_producer
     from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-    adapter = GLM54Adapter()
+    adapter = _glm54_adapter(monkeypatch, tmp_path)
     for split, mesh, single_host in [
         ([(0, 105)], (8, 4), True),
         ([(0, 54), (54, 52)], (8, 4), True),
