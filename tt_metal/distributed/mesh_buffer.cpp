@@ -385,9 +385,12 @@ void MeshBuffer::initialize_device_buffers() {
     // allocator_impl() crashes on remote-only MeshDevices (sub_device_manager_tracker_ is null).
     if (std::holds_alternative<OwnedBufferState>(state_) && device_local_config_.buffer_type == BufferType::L1 &&
         mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
-        auto alloc_size = std::get<OwnedBufferState>(state_).backing_buffer->aligned_size_per_bank();
+        const auto& backing_buffer = std::get<OwnedBufferState>(state_).backing_buffer;
+        auto alloc_size = backing_buffer->aligned_size_per_bank();
+        const auto owner_lifetime = backing_buffer->impl().allocator_->allocation_lifetime();
         for (auto* device : mesh_device->impl().get_devices()) {
-            device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size);
+            device->allocator_impl()->mirror_lockstep_allocation(
+                address_, alloc_size, backing_buffer->unique_id(), owner_lifetime);
         }
     }
 }
@@ -398,6 +401,16 @@ bool MeshBuffer::is_allocated() const {
     }
     if (mesh_device_.lock() == nullptr) {
         return false;
+    }
+    if (const auto* owned_state = std::get_if<OwnedBufferState>(&state_)) {
+        return owned_state->backing_buffer->is_allocated();
+    }
+    if (unique_id_.has_value() && per_core_allocation::is_per_core_allocation(device_local_config_.sharding_args)) {
+        for (const auto& buffer : buffers_.values()) {
+            if (buffer.is_local() && buffer.value() != nullptr && !buffer.value()->is_allocated()) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -505,7 +518,8 @@ void MeshBuffer::deallocate() {
                 device_local_config_.buffer_type == BufferType::L1) {
                 for (auto* device : mesh_device->impl().get_devices()) {
                     if (device->is_initialized()) {
-                        device->allocator_impl()->unmirror_lockstep_allocation(address_);
+                        device->allocator_impl()->unmirror_lockstep_allocation(
+                            address_, std::get<OwnedBufferState>(state_).backing_buffer->unique_id());
                     }
                 }
             }
@@ -549,7 +563,7 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
     const uint64_t close_count = MeshDeviceImpl::close_count();
     if (built_device_buffers_ && cached_close_count_.load(std::memory_order_acquire) == close_count) {
         Buffer* built = built_device_buffers_[index].load(std::memory_order_acquire);
-        if (built != nullptr && built->device()->is_initialized()) {
+        if (built != nullptr && is_allocated() && built->is_allocated() && built->device()->is_initialized()) {
             return built;
         }
     }
@@ -562,7 +576,7 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
 
     // After deallocate() the address may already belong to another buffer, so no entry is returned, built or not.
     TT_FATAL(
-        !std::holds_alternative<DeallocatedState>(state_) && mesh_device != nullptr,
+        is_allocated() && mesh_device != nullptr,
         "MeshBuffer::get_device_buffer({}): the MeshBuffer is deallocated or its MeshDevice is gone",
         device_coord);
     // Checked before the device's own is_initialized(): after the devices close, another MeshDevice may have reopened

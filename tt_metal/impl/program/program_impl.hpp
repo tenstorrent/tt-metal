@@ -227,8 +227,13 @@ struct PerCoreTensorRange {
     DeviceAddr address = 0;
 };
 
-// Lightweight bind-time record captured on ProgramImpl without allocator locks or heap allocations.
-// Promoted to a full BoundTensorFootprint only when recorded into a command list.
+struct BoundTensorScope {
+    std::optional<CoreRangeSet> cores;
+    std::vector<PerCoreTensorRange> per_core_ranges;
+};
+
+// Bind-time metadata never retains allocation ownership. Only per-core and range-lockstep L1/L1_SMALL bindings
+// allocate a scope snapshot; ordinary binds need no heap allocations or allocator locks.
 struct BoundTensorBinding {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
@@ -237,9 +242,7 @@ struct BoundTensorBinding {
     std::optional<SubDeviceId> sub_device_id;
     bool per_core_allocation = false;
     bool range_lockstep_allocation = false;
-    // Populated only for per-core or range-lockstep L1/L1_SMALL buffers so command-list capture can extract core
-    // scopes and per-core addresses without paying for heap allocations on every eager Program bind.
-    std::weak_ptr<const distributed::MeshBuffer> mesh_buffer;
+    std::shared_ptr<const BoundTensorScope> scope;
 };
 
 // Lightweight bind-time record for a bound SRAMArenaParameter (zero heap allocations, zero allocator locks).

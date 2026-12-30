@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -192,10 +193,13 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(
         BankManager::AllocatorDependencies::AllocatorID allocator_id) const;
 
-    // Mirror a lockstep allocation (from the mesh-level allocator) into this allocator's lockstep sub-allocator.
-    // This marks the region as occupied so per-bank allocators avoid it.
-    void mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size);
-    void unmirror_lockstep_allocation(DeviceAddr address);
+    // Expires on bulk reset or state replacement without extending this allocator's lifetime.
+    std::weak_ptr<const void> allocation_lifetime();
+    // Mirrors reserve L1 against per-core placement. The owner's reset lifetime lets this allocator retire stale
+    // reservations locally, without taking the owning mesh allocator's mutex.
+    void mirror_lockstep_allocation(
+        DeviceAddr address, DeviceAddr size, size_t owner_id, std::weak_ptr<const void> owner_lifetime);
+    void unmirror_lockstep_allocation(DeviceAddr address, size_t owner_id);
 
     // Device-global L1 arena for allocations that outlive individual programs.
     PersistentL1Arena& persistent_l1() { return persistent_l1_; }
@@ -233,6 +237,9 @@ private:
     void record_allocation_if_unsafe(Buffer* buffer);
     void record_deallocation(size_t buffer_unique_id);
     void record_all_deallocations();
+    // Called with mutex_ held; marking buffers must not re-enter allocator deallocation.
+    void retire_allocated_buffers();
+    void prune_expired_mirrors() const;
     void retire_buffer_if_unreferenced(size_t buffer_unique_id);
     void clear_trace_allocation_state();
     bool in_corruptible_allocation_scope() const;
@@ -245,6 +252,12 @@ private:
     std::unordered_set<Buffer*> allocated_buffers_;
     std::atomic<size_t> l1_small_allocation_count_{0};
     std::atomic<size_t> owned_lockstep_l1_count_{0};
+    std::shared_ptr<const void> allocation_lifetime_;
+    struct MirroredAllocation {
+        size_t owner_id;
+        std::weak_ptr<const void> owner_lifetime;
+    };
+    mutable std::unordered_map<DeviceAddr, MirroredAllocation> mirrored_allocations_;
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.
     std::vector<AllocatorImpl*> hybrid_device_allocators_;

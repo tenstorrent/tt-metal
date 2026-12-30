@@ -147,6 +147,7 @@ void AllocatorImpl::verify_safe_allocation() const {
 
 DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     DeviceAddr address = 0;
     auto size = buffer->aligned_size();
     auto page_size = buffer->aligned_page_size();
@@ -303,6 +304,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
 
 void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!allocated_buffers_.contains(buffer)) {
+        return;
+    }
     auto address = buffer->address();
     auto buffer_type = buffer->buffer_type();
 
@@ -325,16 +329,28 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     }
 
     region(buffer_type).manager->deallocate_buffer(address);
-    const size_t erased = allocated_buffers_.erase(buffer);
-    if (erased > 0) {
-        if (buffer_type == BufferType::L1_SMALL) {
-            l1_small_allocation_count_.fetch_sub(1, std::memory_order_release);
-        } else if (buffer_type == BufferType::L1) {
-            owned_lockstep_l1_count_.fetch_sub(1, std::memory_order_release);
-        }
+    allocated_buffers_.erase(buffer);
+    if (buffer_type == BufferType::L1_SMALL) {
+        l1_small_allocation_count_.fetch_sub(1, std::memory_order_release);
+    } else if (buffer_type == BufferType::L1) {
+        owned_lockstep_l1_count_.fetch_sub(1, std::memory_order_release);
     }
     if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
+    }
+}
+
+void AllocatorImpl::retire_allocated_buffers() {
+    for (Buffer* buffer : allocated_buffers_) {
+        buffer->impl().mark_as_deallocated();
+    }
+    allocated_buffers_.clear();
+    allocation_lifetime_.reset();
+    mirrored_allocations_.clear();
+    l1_small_allocation_count_.store(0, std::memory_order_release);
+    owned_lockstep_l1_count_.store(0, std::memory_order_release);
+    if (tracking_enabled_) [[unlikely]] {
+        this->record_all_deallocations();
     }
 }
 
@@ -345,11 +361,7 @@ void AllocatorImpl::deallocate_buffers() {
             banked_region.manager->deallocate_all();
         }
     }
-    l1_small_allocation_count_.store(0, std::memory_order_release);
-    owned_lockstep_l1_count_.store(0, std::memory_order_release);
-    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
-        this->record_all_deallocations();
-    }
+    retire_allocated_buffers();
 }
 
 void AllocatorImpl::set_hybrid_device_allocators(const std::vector<AllocatorImpl*>& device_allocators) {
@@ -390,19 +402,51 @@ void AllocatorImpl::end_hybrid_allocation() {
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_allocated_ranges(
     BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     return allocator::coalesce(region(BufferType::L1).manager->get_allocated_ranges(allocator_id));
 }
 
-void AllocatorImpl::mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size) {
+std::weak_ptr<const void> AllocatorImpl::allocation_lifetime() {
     std::lock_guard<std::mutex> lock(mutex_);
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    region(BufferType::L1).manager->mark_allocated(AllocatorID{0}, address, size);
+    if (!allocation_lifetime_) {
+        allocation_lifetime_ = std::make_shared<const bool>(true);
+    }
+    return allocation_lifetime_;
 }
 
-void AllocatorImpl::unmirror_lockstep_allocation(DeviceAddr address) {
+void AllocatorImpl::prune_expired_mirrors() const {
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    for (auto it = mirrored_allocations_.begin(); it != mirrored_allocations_.end();) {
+        if (it->second.owner_lifetime.expired()) {
+            region(BufferType::L1).manager->mark_deallocated(AllocatorID{0}, it->first);
+            it = mirrored_allocations_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AllocatorImpl::mirror_lockstep_allocation(
+    DeviceAddr address, DeviceAddr size, size_t owner_id, std::weak_ptr<const void> owner_lifetime) {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
+    if (owner_lifetime.expired()) {
+        return;
+    }
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    region(BufferType::L1).manager->mark_allocated(AllocatorID{0}, address, size);
+    mirrored_allocations_.insert_or_assign(address, MirroredAllocation{owner_id, std::move(owner_lifetime)});
+}
+
+void AllocatorImpl::unmirror_lockstep_allocation(DeviceAddr address, size_t owner_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = mirrored_allocations_.find(address);
+    if (it == mirrored_allocations_.end() || it->second.owner_id != owner_id) {
+        return;
+    }
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     region(BufferType::L1).manager->mark_deallocated(AllocatorID{0}, address);
+    mirrored_allocations_.erase(it);
 }
 
 std::unordered_set<Buffer*> AllocatorImpl::get_allocated_buffers() const {
@@ -418,6 +462,7 @@ size_t AllocatorImpl::get_num_allocated_buffers() const {
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_ranges(
     BufferType buffer_type, bool exclude_corruptible) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     std::vector<std::pair<DeviceAddr, DeviceAddr>> ranges;
     switch (buffer_type) {
         case BufferType::DRAM:
@@ -444,6 +489,7 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_rang
 std::vector<ScopedL1Allocation> AllocatorImpl::get_lockstep_l1_allocations(
     bool include_unowned, bool exclude_corruptible) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     const auto ranges = region(BufferType::L1).manager->get_allocated_ranges();
     std::unordered_map<DeviceAddr, std::optional<CoreRangeSet>> owned_lockstep_cores;
     std::unordered_set<DeviceAddr> corruptible_addrs;
@@ -638,21 +684,25 @@ DeviceAddr AllocatorImpl::get_base_allocator_addr(const HalMemType& mem_type) co
 
 Statistics AllocatorImpl::get_statistics(const BufferType& buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     return region(buffer_type).manager->get_statistics();
 }
 
 MemoryBlockTable AllocatorImpl::get_memory_block_table(const BufferType& buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     return region(buffer_type).manager->get_memory_block_table();
 }
 
 void AllocatorImpl::dump_memory_blocks(const BufferType& buffer_type, std::ostream& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     region(buffer_type).manager->dump_blocks(out);
 }
 
 std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_l1_address(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     // l1_manager always sits below l1_small_manager in the address space, so there is no need to check l1_small_manager
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     auto lowest = region(BufferType::L1).manager->lowest_occupied_address(bank_id, AllocatorID{0});
@@ -709,11 +759,7 @@ void AllocatorImpl::clear() {
             banked_region.manager->clear();
         }
     }
-    l1_small_allocation_count_.store(0, std::memory_order_release);
-    owned_lockstep_l1_count_.store(0, std::memory_order_release);
-    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
-        this->record_all_deallocations();
-    }
+    retire_allocated_buffers();
 }
 
 void AllocatorConfig::reset() {
@@ -741,6 +787,7 @@ AllocatorImpl::~AllocatorImpl() {
 
 AllocatorState AllocatorImpl::extract_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_mirrors();
     for (auto* buf : allocated_buffers_) {
         TT_FATAL(!buf->impl().per_core_allocation_, "extract_state does not yet support per-core L1 allocations");
     }
@@ -770,12 +817,7 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             banked_region.manager->deallocate_all();
         }
     }
-    if (tracking_enabled_ && (!unsafe_allocation_contexts_.empty() || !corruptible_buffer_ids_.empty())) [[unlikely]] {
-        this->record_all_deallocations();
-    }
-    allocated_buffers_.clear();
-    l1_small_allocation_count_.store(0, std::memory_order_release);
-    owned_lockstep_l1_count_.store(0, std::memory_order_release);
+    retire_allocated_buffers();
 
     // Apply state for each buffer type
     for (const auto& [buffer_type, type_state] : state.get_states_per_buffer_type()) {

@@ -4052,6 +4052,79 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
     }
 }
 
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_RejectsDetachedPipeWithLiveSharedAllocations) {
+    if (!is_fast_dispatch() || is_quasar()) {
+        GTEST_SKIP() << "Command lists require fast dispatch on Wormhole B0 or Blackhole";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(4); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto& device = *devices_[0];
+    auto& cq = device.mesh_command_queue();
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_size = 4 * entry_size;
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange(CoreCoord{1, 0}));
+    for (const auto source :
+         {experimental::PrefetcherPipeL1Source::PersistentArena, experimental::PrefetcherPipeL1Source::Allocator}) {
+        SCOPED_TRACE(source == experimental::PrefetcherPipeL1Source::PersistentArena ? "PersistentArena" : "Allocator");
+        auto config = one_pipe_space_config(sender, receivers, ring_size);
+        auto sibling_config =
+            one_pipe_space_config(CoreCoord{2, 0}, CoreRangeSet(CoreRange(CoreCoord{3, 0})), ring_size);
+        config.l1_source = source;
+        sibling_config.l1_source = source;
+        auto spaces = experimental::CreatePrefetcherPipeSpaces(cq, std::vector{config, sibling_config});
+        ASSERT_EQ(spaces.size(), 2u);
+        std::optional<experimental::PrefetcherPipeSpace> owner{std::move(spaces[0])};
+        auto sibling = std::move(spaces[1]);
+        auto pipe = owner->create_pipe(sender, receivers);
+        const auto record = experimental::make_prefetcher_pipe_liveness_record(pipe.impl());
+        ASSERT_EQ(owner->buffer_address(), sibling.buffer_address());
+        ASSERT_EQ(owner->config_address(), sibling.config_address());
+
+        auto kernel = make_dm_kernel("blank", blank_kernel_path);
+        bind_pipe(kernel, {pipe_param}, "out");
+        m2::ProgramSpec spec{
+            .name = "detached_pipe_command_list",
+            .kernels = {kernel},
+            .work_units = {work_unit("sender", {"blank"}, pipe.sender_cores())},
+            .advanced_options = {.prefetcher_pipe_parameters = {pipe_parameter(pipe_param, pipe, entry_size)}}};
+        Program program(device, spec);
+        m2::ProgramRunArgs args;
+        args.advanced_options.prefetcher_pipe_args = {{pipe_param, experimental::PrefetcherPipeArgument{pipe}}};
+        program.set_program_run_args(args);
+        distributed::MeshWorkload workload;
+        workload.add_program(persistent_unit_mesh_device_range(), std::move(program));
+        CommandListBuilder builder(device);
+        builder.add(cq, workload);
+        auto list = builder.build(cq);
+        ASSERT_NO_THROW(EnqueueCommandList(cq, list, /*blocking=*/true, /*check_memory_hazards=*/true));
+
+        // The sibling owns the same allocations, so only detachment can invalidate this still-live pipe.
+        owner.reset();
+        ASSERT_EQ(pipe.identity(), record.identity);
+        const auto& allocator = device.allocator_impl();
+        if (source == experimental::PrefetcherPipeL1Source::PersistentArena) {
+            EXPECT_TRUE(allocator->persistent_l1().is_allocation_live(
+                record.data_allocation_id, record.data_address, record.data_size));
+            EXPECT_TRUE(allocator->persistent_l1().is_allocation_live(
+                record.config_allocation_id, record.config_address, record.config_size));
+        } else {
+            ASSERT_TRUE(record.data_buffer_id.has_value());
+            ASSERT_TRUE(record.config_buffer_id.has_value());
+            EXPECT_TRUE(allocator->is_buffer_allocated_at(*record.data_buffer_id, record.data_buffer_address));
+            EXPECT_TRUE(allocator->is_buffer_allocated_at(*record.config_buffer_id, record.config_buffer_address));
+        }
+        try {
+            EnqueueCommandList(cq, list, /*blocking=*/true, /*check_memory_hazards=*/true);
+            FAIL() << "Checked replay accepted a detached pipe with live backing allocations";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("destroyed or detached from its space"), std::string::npos)
+                << e.what();
+        }
+    }
+}
+
 // A sender Program and a receiver Program on one pipe. update_args() must move both or neither when both are in the
 // list, and may move either when the list holds only that one.
 TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_RejectsMovingOneSideOfAPipe) {

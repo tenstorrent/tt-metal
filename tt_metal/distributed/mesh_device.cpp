@@ -325,6 +325,23 @@ std::vector<AllocatorImpl*> MeshDeviceImpl::trace_allocators(SubDeviceManagerId 
     return result;
 }
 
+std::vector<AllocatorImpl*> MeshDeviceImpl::corruptible_allocators() const {
+    std::vector<AllocatorImpl*> result;
+    const auto append_unique = [&](AllocatorImpl* allocator) {
+        if (allocator != nullptr && std::find(result.begin(), result.end(), allocator) == result.end()) {
+            result.push_back(allocator);
+        }
+    };
+    for (auto* allocator : this->trace_allocators()) {
+        append_unique(allocator);
+    }
+    // Physical allocators own per-core buffers, but do not participate in mesh trace registration.
+    for (auto* device : local_devices_) {
+        append_unique(device->allocator_impl().get());
+    }
+    return result;
+}
+
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void MeshDeviceImpl::register_active_trace(const MeshTraceId& trace_id) {
     validate_sub_device_manager_tracker();
@@ -358,14 +375,13 @@ std::unordered_map<size_t, std::string> MeshDeviceImpl::get_unsafe_tracked_ids(
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void MeshDeviceImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
     // Manager-local allocations prevent switching managers while they are live,
-    // so the owning local allocator must belong to the active manager. Global
-    // allocations are covered by the default allocator included here.
-    for (auto* allocator : this->trace_allocators()) {
+    // so default, active-local, and physical allocators cover all live owners.
+    for (auto* allocator : this->corruptible_allocators()) {
         allocator->remove_unsafe_tracked_id(buffer_unique_id);
     }
 }
 void MeshDeviceImpl::push_corruptible_allocation_scope() {
-    tt::tt_metal::push_corruptible_allocation_scope(this->trace_allocators());
+    tt::tt_metal::push_corruptible_allocation_scope(this->corruptible_allocators());
 }
 void MeshDeviceImpl::pop_corruptible_allocation_scope() { tt::tt_metal::pop_corruptible_allocation_scope(); }
 

@@ -1713,24 +1713,48 @@ void CommandListBuilderImpl::add_tensor_prefetcher_request(
     const std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>>& prefetcher_pipes,
     ttsl::optional_reference<const distributed::MeshCoordinateRangeSet> device_subset,
     const std::vector<experimental::TensorPrefetcherInput>& input_tensors) {
-    mesh_device.impl()
-        .tensor_prefetcher(&mesh_device)
-        .capture(tensor_prefetcher_requests, prefetcher_pipes, device_subset, input_tensors);
+    const std::optional<distributed::MeshCoordinateRangeSet> request_device_ranges =
+        device_subset.has_value() ? std::optional<distributed::MeshCoordinateRangeSet>(*device_subset) : std::nullopt;
+    CoreRangeSet receiver_cores;
     std::vector<experimental::PrefetcherPipeLivenessRecord> group_records;
     group_records.reserve(prefetcher_pipes.size());
     for (const auto& pipe_ref : prefetcher_pipes) {
+        receiver_cores = receiver_cores.merge(pipe_ref.get().receiver_cores());
         group_records.push_back(experimental::make_prefetcher_pipe_liveness_record(pipe_ref.get().impl()));
     }
-    request_prefetcher_pipe_records.push_back(std::move(group_records));
-    const std::optional<distributed::MeshCoordinateRangeSet> request_device_ranges =
-        device_subset.has_value() ? std::optional<distributed::MeshCoordinateRangeSet>(*device_subset) : std::nullopt;
+    const auto logical_cores = corerange_to_cores(receiver_cores);
+    std::vector<RecordedCoreUsage> request_recorded_cores;
+    if (request_device_ranges.has_value()) {
+        for (const auto& range : request_device_ranges->ranges()) {
+            request_recorded_cores.push_back({.device_range = range, .logical_cores = logical_cores});
+        }
+    } else {
+        request_recorded_cores.push_back(
+            {.device_range = MeshCoordinateRange(mesh_device.shape()), .logical_cores = logical_cores});
+    }
+    verify_no_service_cores_claimed(mesh_device, request_recorded_cores, "Command list build");
+
+    // Capture and metadata commit together; a failed addition must leave the builder reusable.
+    auto new_requests = tensor_prefetcher_requests;
+    auto new_pipe_records = request_prefetcher_pipe_records;
+    auto new_auxiliary_regions = auxiliary_buffer_regions;
+    auto new_recorded_cores = recorded_cores;
+    new_pipe_records.push_back(std::move(group_records));
+    new_recorded_cores.insert(new_recorded_cores.end(), request_recorded_cores.begin(), request_recorded_cores.end());
     for (const auto& input : input_tensors) {
-        auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.tensor.get(), request_device_ranges));
+        new_auxiliary_regions.push_back(make_bound_tensor_footprint(input.tensor.get(), request_device_ranges));
         if (input.group_selector.has_value()) {
-            auxiliary_buffer_regions.push_back(
+            new_auxiliary_regions.push_back(
                 make_bound_tensor_footprint(input.group_selector->mask.get(), request_device_ranges));
         }
     }
+    mesh_device.impl()
+        .tensor_prefetcher(&mesh_device)
+        .capture(new_requests, prefetcher_pipes, device_subset, input_tensors);
+    std::swap(tensor_prefetcher_requests, new_requests);
+    request_prefetcher_pipe_records.swap(new_pipe_records);
+    auxiliary_buffer_regions.swap(new_auxiliary_regions);
+    recorded_cores.swap(new_recorded_cores);
 }
 
 CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {

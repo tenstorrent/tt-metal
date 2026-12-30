@@ -1129,7 +1129,9 @@ detail::BoundTensorBinding detail::make_bound_tensor_binding(const MeshTensor& t
         .per_core_allocation = per_core,
         .range_lockstep_allocation = range_lockstep};
     if (is_l1_space && (per_core || range_lockstep)) {
-        binding.mesh_buffer = tensor.impl().raw_mesh_buffer();
+        auto footprint = make_bound_buffer_footprint(mesh_buffer);
+        binding.scope = std::make_shared<const BoundTensorScope>(BoundTensorScope{
+            .cores = std::move(footprint.cores), .per_core_ranges = std::move(footprint.per_core_ranges)});
     }
     return binding;
 }
@@ -1170,10 +1172,7 @@ detail::BoundTensorFootprint detail::make_bound_tensor_footprint(
 
 detail::BoundTensorFootprint detail::make_bound_tensor_footprint(
     const BoundTensorBinding& binding, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges) {
-    if (auto mesh_buf = binding.mesh_buffer.lock()) {
-        return make_bound_buffer_footprint(*mesh_buf, device_ranges);
-    }
-    return BoundTensorFootprint{
+    BoundTensorFootprint footprint{
         .buffer_type = binding.buffer_type,
         .address = binding.address,
         .size_per_bank = binding.size_per_bank,
@@ -1181,6 +1180,18 @@ detail::BoundTensorFootprint detail::make_bound_tensor_footprint(
         .sub_device_id = binding.sub_device_id,
         .device_ranges = device_ranges,
         .per_core_allocation = binding.per_core_allocation};
+    if (binding.scope) {
+        footprint.cores = binding.scope->cores;
+        for (const auto& range : binding.scope->per_core_ranges) {
+            if (!device_ranges.has_value() ||
+                std::any_of(device_ranges->ranges().begin(), device_ranges->ranges().end(), [&](const auto& devices) {
+                    return devices.contains(range.device_coord);
+                })) {
+                footprint.per_core_ranges.push_back(range);
+            }
+        }
+    }
+    return footprint;
 }
 
 void ProgramImpl::set_bound_tensor_binding(const std::string& name, detail::BoundTensorBinding binding) {

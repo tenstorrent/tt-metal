@@ -9,6 +9,8 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -21,6 +23,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -46,8 +49,14 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
+#include <internal/service/service_core_manager.hpp>
+#include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/mesh_trace.hpp"
+#include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/llrt/tt_cluster.hpp"
 #include "tests/tt_metal/distributed/utils.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tests/tt_metal/tt_metal/dispatch/sub_device_test_utils.hpp"
@@ -1490,6 +1499,213 @@ TEST_F(MeshTraceTestSuite, ReplayAllowsAcknowledgedCorruptibleL1OverlappingStati
 
     scoped_corruptible_l1.reset();
     mesh_device_->release_mesh_trace(trace_id);
+}
+
+TEST_F(MeshTraceTestSuite, ReplayAllowsCorruptibleHybridPerCoreL1OverlappingStaticCircularBuffer) {
+    if (!trace_allocation_tracking_enabled()) {
+        GTEST_SKIP() << "Requires TT_METAL_TRACE_ALLOC_TRACKING=1 at process startup";
+    }
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2 || mesh_device_->impl().get_devices().empty()) {
+        GTEST_SKIP() << "Requires two worker cores and a local device";
+    }
+    const CoreCoord target_core{0, 0};
+    const CoreCoord disjoint_core{1, 0};
+    const CoreRange target_range(target_core, target_core);
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const uint32_t l1_base = mesh_device_->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t allocatable_l1 =
+        mesh_device_->l1_size_per_core() - l1_base - mesh_device_->allocator()->get_bank_size(BufferType::L1_SMALL);
+    constexpr uint32_t page_size = 2048;
+    const uint32_t num_pages = ((allocatable_l1 / 2) / page_size) + 2;
+    const uint32_t cb_size = num_pages * page_size;
+
+    Program program = CreateProgram(*mesh_device_);
+    CircularBufferConfig cb_config(cb_size, {{CBIndex::c_0, tt::DataFormat::Float16_b}});
+    cb_config.set_page_size(CBIndex::c_0, page_size);
+    CreateCircularBuffer(program, target_range, cb_config);
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        target_range,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+    EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
+    auto release_trace = ttsl::make_cleanup([&] { mesh_device_->release_mesh_trace(trace_id); });
+    EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+    mesh_device_->end_mesh_trace(cq, trace_id);
+    const auto trace = mesh_device_->get_mesh_trace(trace_id);
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->desc, nullptr);
+    const auto& regions = trace->desc->ephemeral_l1_footprints.regions;
+    ASSERT_EQ(regions.size(), 1u);
+    const auto& cb_region = regions.front();
+    ASSERT_EQ(cb_region.end - cb_region.begin, cb_size);
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+
+    auto make_per_core_buffer = [&](const CoreCoord& core) {
+        const ShardSpecBuffer shard(
+            CoreRangeSet(CoreRange(core, core)), {num_pages, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_pages, 1});
+        auto args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(args, true);
+        return MeshBuffer::create(
+            ReplicatedBufferConfig{.size = cb_size},
+            DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::L1, .sharding_args = args},
+            mesh_device_.get());
+    };
+    auto expect_overlap_and_filter = [&](const MeshBuffer& buffer, const CoreCoord& core, bool excluded) {
+        ASSERT_TRUE(experimental::per_core_allocation::is_per_core_allocation(buffer));
+        ASSERT_EQ(buffer.aligned_size_per_bank(), cb_size);
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (!mesh_device_->impl().is_local(coord)) {
+                continue;
+            }
+            auto* device = mesh_device_->impl().get_device(coord);
+            const auto address = experimental::per_core_allocation::get_per_core_address(buffer, coord, core);
+            ASSERT_LT(address, cb_region.end) << "device " << coord;
+            ASSERT_GT(address + cb_size, cb_region.begin) << "device " << coord;
+            const auto& bank_ids = device->allocator()->get_bank_ids_from_logical_core(BufferType::L1, core);
+            ASSERT_FALSE(bank_ids.empty());
+            const std::pair<DeviceAddr, DeviceAddr> allocation{address, address + cb_size};
+            const auto& allocator = device->allocator_impl();
+            EXPECT_THAT(
+                allocator->get_l1_per_core_allocations(bank_ids.front(), /*exclude_corruptible=*/false),
+                ::testing::Contains(allocation));
+            const auto filtered =
+                allocator->get_l1_per_core_allocations(bank_ids.front(), /*exclude_corruptible=*/true);
+            if (excluded) {
+                EXPECT_THAT(filtered, ::testing::Not(::testing::Contains(allocation)));
+            } else {
+                EXPECT_THAT(filtered, ::testing::Contains(allocation));
+            }
+        }
+    };
+    const auto expect_rejection = [&] {
+        EXPECT_THAT(
+            [&] { mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true); },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+                ::testing::HasSubstr("Trace replay static CB/DFB/scratchpad region"),
+                ::testing::HasSubstr("per-core L1 allocation"))));
+    };
+
+    // Equal numerical ranges on another bank must remain live and unacknowledged.
+    auto disjoint = make_per_core_buffer(disjoint_core);
+    expect_overlap_and_filter(*disjoint, disjoint_core, /*excluded=*/false);
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+
+    auto overlapping = make_per_core_buffer(target_core);
+    expect_overlap_and_filter(*overlapping, target_core, /*excluded=*/false);
+    expect_rejection();
+    ASSERT_TRUE(overlapping->unique_id().has_value());
+    trace_allocation_tracker::remove_unsafe_tracked_id(mesh_device_.get(), *overlapping->unique_id());
+    expect_overlap_and_filter(*overlapping, target_core, /*excluded=*/true);
+    expect_overlap_and_filter(*disjoint, disjoint_core, /*excluded=*/false);
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    overlapping.reset();
+
+    std::shared_ptr<MeshBuffer> scoped;
+    {
+        trace_allocation_tracker::push_corruptible_allocation_scope(mesh_device_.get());
+        auto pop_scope =
+            ttsl::make_cleanup([&] { trace_allocation_tracker::pop_corruptible_allocation_scope(mesh_device_.get()); });
+        scoped = make_per_core_buffer(target_core);
+    }
+    expect_overlap_and_filter(*scoped, target_core, /*excluded=*/true);
+    expect_overlap_and_filter(*disjoint, disjoint_core, /*excluded=*/false);
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    scoped.reset();
+
+    auto replacement = make_per_core_buffer(target_core);
+    expect_overlap_and_filter(*replacement, target_core, /*excluded=*/false);
+    expect_rejection();
+    replacement.reset();
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+}
+
+TEST_F(MeshTraceTestSuite, ReplayRejectsBufferOnlyCoreClaimedAfterCaptureAndRecovers) {
+    if (!trace_allocation_tracking_enabled()) {
+        GTEST_SKIP() << "Requires TT_METAL_TRACE_ALLOC_TRACKING=1 at process startup";
+    }
+    auto& context = mesh_device_->impl().metal_context();
+    const auto& cluster = context.get_cluster();
+    if (!context.rtoptions().get_fast_dispatch() ||
+        (!cluster.is_ubb_galaxy() && cluster.arch() != tt::ARCH::BLACKHOLE)) {
+        GTEST_SKIP() << "Service-core claims require fast dispatch on Blackhole or UBB Galaxy";
+    }
+    const auto& local_devices = mesh_device_->impl().get_devices();
+    if (local_devices.empty()) {
+        GTEST_SKIP() << "Requires a local device";
+    }
+    auto* device = local_devices.front();
+    auto& svc = context.get_service_core_manager();
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    std::vector<CoreCoord> claimable_cores;
+    try {
+        claimable_cores = svc.get_claimable_cores(device);
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()).find("No claimable dispatch-column cores") == std::string::npos) {
+            throw;
+        }
+        GTEST_SKIP() << error.what();
+    }
+    std::optional<CoreCoord> receiver_core;
+    for (const auto& core : claimable_cores) {
+        if (core.x < grid.x && core.y < grid.y) {
+            receiver_core = core;
+            break;
+        }
+    }
+    if (!receiver_core.has_value()) {
+        GTEST_SKIP() << "No claimable service core inside worker grid";
+    }
+    std::optional<CoreCoord> kernel_core;
+    for (uint32_t y = 0; y < grid.y && !kernel_core.has_value(); ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            const CoreCoord core{x, y};
+            if (core != *receiver_core) {
+                kernel_core = core;
+                break;
+            }
+        }
+    }
+    if (!kernel_core.has_value()) {
+        GTEST_SKIP() << "Requires a kernel core distinct from the buffer-only destination";
+    }
+
+    Program program = CreateProgram(*mesh_device_);
+    CircularBufferConfig cb_config(2048, {{CBIndex::c_0, tt::DataFormat::Float16_b}});
+    cb_config.set_page_size(CBIndex::c_0, 2048);
+    CreateCircularBuffer(program, CoreRange(*receiver_core, *receiver_core), cb_config);
+    // The destination is absent from kernel placement, so only buffer metadata can record it.
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        *kernel_core,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
+    auto release_trace = ttsl::make_cleanup([&] { mesh_device_->release_mesh_trace(trace_id); });
+    EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+    mesh_device_->end_mesh_trace(cq, trace_id);
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+
+    {
+        svc.claim(device, {*receiver_core});
+        auto release_core = ttsl::make_cleanup([&] { svc.release(device, {*receiver_core}); });
+        EXPECT_THAT(
+            [&] { mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true); },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+                ::testing::HasSubstr("Trace replay targets core"), ::testing::HasSubstr("claimed as a service core"))));
+    }
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
 }
 
 }  // namespace

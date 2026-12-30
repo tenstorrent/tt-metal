@@ -11,6 +11,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,6 +23,8 @@
 #include <vector>
 
 #include <tt_stl/cleanup.hpp>
+#include <internal/mesh_device.hpp>
+#include <internal/service/service_core_manager.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/command_list.hpp>
@@ -94,7 +97,10 @@ protected:
 
 // A K-row-major weight with one receiver per bank, so ring position == bank, and the pipes that deliver it.
 struct PrefetchCase {
-    explicit PrefetchCase(tt::tt_metal::distributed::MeshDevice* device) {
+    explicit PrefetchCase(
+        tt::tt_metal::distributed::MeshDevice* device,
+        CoreCoord first_receiver = CoreCoord(0, 0),
+        std::optional<CoreCoord> unused_receiver = std::nullopt) {
         const uint32_t num_banks = device->dram_grid_size().x;
         ring_size = num_banks;
         const uint32_t k = ring_size * kKBlockTiles * TILE_HEIGHT;
@@ -102,9 +108,13 @@ struct PrefetchCase {
 
         CoreRangeSet receiver_domain;
         for (uint32_t bank = 0; bank < num_banks; ++bank) {
-            const CoreRangeSet receiver(CoreRange(CoreCoord(bank, 0), CoreCoord(bank, 0)));
+            const CoreCoord core = bank == 0 ? first_receiver : CoreCoord(bank, 0);
+            const CoreRangeSet receiver(CoreRange(core, core));
             bank_to_receivers.emplace_back(bank, receiver);
             receiver_domain = receiver_domain.merge(receiver);
+        }
+        if (unused_receiver.has_value()) {
+            receiver_domain = receiver_domain.merge(CoreRangeSet(CoreRange(*unused_receiver, *unused_receiver)));
         }
 
         // Pipe rings come from the persistent L1 arena, which refuses a core a live Program holds, so carve them
@@ -159,6 +169,48 @@ struct PrefetchCase {
     std::vector<std::shared_ptr<metal_exp::PrefetcherPipe>> pipes;
     Tensor weight;
 };
+
+m2::distributed::MeshWorkload make_pipe_free_workload(m2::distributed::MeshDevice& device) {
+    const m2::KernelSpecName blank_kernel_name{"blank"};
+    const m2::ProgramSpec blank_spec{
+        .name = "request_only_prefetcher",
+        .kernels = {m2::KernelSpec{
+            .unique_id = blank_kernel_name,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            .num_threads = 1,
+            .hw_config =
+                m2::DataMovementHardwareConfig{
+                    .config_1xx =
+                        m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = m2::DataMovementProcessor::RISCV_0, .noc = m2::NOC::NOC_0}}}},
+        .work_units = {
+            m2::WorkUnitSpec{.name = "blank", .kernels = {blank_kernel_name}, .target_nodes = m2::NodeCoord{0, 0}}}};
+    return m2::distributed::MeshWorkload(device, blank_spec);
+}
+
+std::vector<CoreCoord> claimable_request_receivers(
+    m2::distributed::MeshDevice& mesh_device, m2::IDevice* physical_device) {
+    const auto grid = mesh_device.compute_with_storage_grid_size();
+    const uint32_t num_banks = mesh_device.dram_grid_size().x;
+    std::vector<CoreCoord> cores;
+    try {
+        cores = m2::internal::service_core_manager(mesh_device).get_claimable_cores(physical_device);
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()).find("No claimable dispatch-column cores") == std::string::npos) {
+            throw;
+        }
+        return {};
+    }
+    std::erase_if(cores, [&](const CoreCoord& core) {
+        return core.x >= grid.x || core.y >= grid.y || (core.y == 0 && core.x < num_banks);
+    });
+    return cores;
+}
+
+std::string service_core_diagnostic(const char* caller, CoreCoord core, m2::IDevice* device) {
+    return std::string(caller) + " targets core " + core.str() + " on device " + std::to_string(device->id()) +
+           ", which is now claimed as a service core";
+}
 
 TEST_F(CommandListTensorPrefetcherFixture, EveryReplayResendsTheRecordedRequest) {
     PrefetchCase prefetch(device_);
@@ -239,32 +291,220 @@ TEST_F(CommandListTensorPrefetcherFixture, ReplayUnderAnotherSubDeviceManagerSen
     device_->remove_sub_device_manager(other_manager);
 }
 
-TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPrefetcherPipe) {
-    auto prefetch = std::make_optional<PrefetchCase>(device_);
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedRequestOnlyPrefetcherPipe) {
+    PrefetchCase prefetch(device_);
+    ASSERT_FALSE(prefetch.pipes.empty());
+    const auto pipe_identity = prefetch.pipes.front()->identity();
+    auto blank_workload = make_pipe_free_workload(*device_);
     metal_exp::StartTensorPrefetcher(*device_, {});
+    bool running = true;
+    auto stop_prefetcher = ttsl::make_cleanup([&] {
+        if (running) {
+            EXPECT_NO_THROW(metal_exp::StopTensorPrefetcher(*device_));
+        }
+    });
     {
         CommandListBuilder builder(*device_);
-        metal_exp::AddTensorPrefetcherRequest(builder, prefetch->pipe_refs(), std::nullopt, prefetch->inputs());
-        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
-            device_,
-            prefetch->weight,
-            /*num_layers=*/1,
-            /*print_stride=*/0,
-            prefetch->pipes,
-            prefetch->bank_to_receivers);
-        builder.add(device_->mesh_command_queue(0), validator);
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+        builder.add(device_->mesh_command_queue(0), blank_workload);
         auto command_list = builder.build(device_->mesh_command_queue(0));
 
-        // While pipes and weight are live, checked replay succeeds.
-        EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
-
-        // Destroying the pipes (even while the space or prefetcher stays active) must fail checked replay.
-        prefetch->pipes.clear();
-        EXPECT_ANY_THROW(EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+        // A missing liveness check must fail on the stopped run, never submit requests to destroyed pipes.
+        metal_exp::StopTensorPrefetcher(*device_);
+        running = false;
+        prefetch.pipes.clear();
+        EXPECT_THAT(
+            [&] {
+                EnqueueCommandList(
+                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr(
+                "Command-list replay relies on PrefetcherPipe (id " + std::to_string(*pipe_identity) +
+                ") which has been destroyed or detached from its space since build")));
     }
-    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+TEST_F(CommandListTensorPrefetcherFixture, RequestOnlyReceiverClaimsRespectEmptyScopeAndRecover) {
+    if (arch_ != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Service-core claims require Blackhole";
+    }
+    auto* physical_device = m2::internal::get_device(*device_, m2::distributed::MeshCoordinate(0, 0));
+    auto& service = m2::internal::service_core_manager(*device_);
+    const auto claimable = claimable_request_receivers(*device_, physical_device);
+    if (claimable.empty()) {
+        GTEST_SKIP() << "Requires a claimable receiver core distinct from bank-row receivers";
+    }
+    const CoreCoord receiver = claimable[0];
+    const std::optional<CoreCoord> unused_receiver =
+        claimable.size() > 1 ? std::optional<CoreCoord>(claimable[1]) : std::nullopt;
+    PrefetchCase prefetch(device_, receiver, unused_receiver);
+    auto blank_workload = make_pipe_free_workload(*device_);
+    auto& cq = device_->mesh_command_queue(0);
+    CommandListBuilder builder(*device_);
+    builder.add(cq, blank_workload);
+
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    bool running = true;
+    auto stop_prefetcher = ttsl::make_cleanup([&] {
+        if (running) {
+            EXPECT_NO_THROW(metal_exp::StopTensorPrefetcher(*device_));
+        }
+    });
+    EXPECT_THAT(
+        [&] { metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, {}); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("QueueTensorPrefetcherRequest requires at least one tensor")));
+    {
+        service.claim(physical_device, {receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(physical_device, {receiver}); });
+        EXPECT_THAT(
+            [&] {
+                metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+            },
+            ThrowsMessage<std::runtime_error>(
+                HasSubstr(service_core_diagnostic("Command list build", receiver, physical_device))));
+
+        metal_exp::StopTensorPrefetcher(*device_);
+        running = false;
+        // A rejected addition leaves neither a captured request nor receiver metadata in the builder.
+        auto unchanged_list = builder.build(cq);
+        EXPECT_NO_THROW(EnqueueCommandList(cq, unchanged_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+    }
+
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    running = true;
+    EXPECT_NO_THROW(
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs()));
+    auto command_list = builder.build(cq);
+    const m2::distributed::MeshCoordinateRangeSet empty_subset;
+    CommandListBuilder empty_builder(*device_);
+    {
+        service.claim(physical_device, {receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(physical_device, {receiver}); });
+        EXPECT_NO_THROW(metal_exp::AddTensorPrefetcherRequest(
+            empty_builder, prefetch.pipe_refs(), empty_subset, prefetch.inputs()));
+        empty_builder.add(cq, blank_workload);
+        auto empty_list = empty_builder.build(cq);
+
+        // Request-only lists have no consumer; stopped-run errors prove checks passed without submitting requests.
+        metal_exp::StopTensorPrefetcher(*device_);
+        running = false;
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+            ThrowsMessage<std::runtime_error>(
+                HasSubstr(service_core_diagnostic("Command-list replay", receiver, physical_device))));
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, empty_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("is no longer running. Rebuild the command list")));
+    }
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("is no longer running. Rebuild the command list")));
+    if (unused_receiver.has_value()) {
+        // The space reserves this core, but no request writes to it.
+        service.claim(physical_device, {*unused_receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(physical_device, {*unused_receiver}); });
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("is no longer running. Rebuild the command list")));
+    }
+    {
+        service.claim(physical_device, {receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(physical_device, {receiver}); });
+        builder.clear();
+        builder.add(cq, blank_workload);
+        auto cleared_list = builder.build(cq);
+        EXPECT_NO_THROW(EnqueueCommandList(cq, cleared_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+    }
+}
+
+class CommandListTensorPrefetcherMeshFixture : public CommandListTensorPrefetcherFixture {
+protected:
+    void SetUp() override {
+        if (!check_dispatch_mode() || arch_ != tt::ARCH::BLACKHOLE || num_devices_ < 3) {
+            GTEST_SKIP() << "Requires fast dispatch and at least three Blackhole devices";
+        }
+        device_holder_ = m2::distributed::MeshDevice::create(
+            m2::distributed::MeshDeviceConfig(std::nullopt), DEFAULT_L1_SMALL_SIZE, kTraceRegionSize);
+        device_ = device_holder_.get();
+        if (!metal_exp::IsTensorPrefetcherSupported(*device_)) {
+            GTEST_SKIP() << "Tensor prefetcher unsupported on this mesh";
+        }
+    }
+};
+
+TEST_F(CommandListTensorPrefetcherMeshFixture, RequestOnlyReceiverClaimsRespectDisjointDeviceScope) {
+    const m2::distributed::MeshCoordinateRange full_range(device_->shape());
+    const std::vector<m2::distributed::MeshCoordinate> coordinates(full_range.begin(), full_range.end());
+    if (coordinates.size() < 3) {
+        GTEST_SKIP() << "Requires three mesh coordinates";
+    }
+    if (device_->coowner_context().has_value()) {
+        GTEST_SKIP() << "Requires a fully local mesh";
+    }
+    auto* first_device = m2::internal::get_device(*device_, coordinates.front());
+    auto* excluded_device = m2::internal::get_device(*device_, coordinates[1]);
+    auto* last_device = m2::internal::get_device(*device_, coordinates.back());
+    auto& service = m2::internal::service_core_manager(*device_);
+    auto claimable = claimable_request_receivers(*device_, first_device);
+    for (auto* physical_device : {excluded_device, last_device}) {
+        const auto other_claimable = claimable_request_receivers(*device_, physical_device);
+        std::erase_if(claimable, [&](const CoreCoord& core) {
+            return std::find(other_claimable.begin(), other_claimable.end(), core) == other_claimable.end();
+        });
+    }
+    if (claimable.empty()) {
+        GTEST_SKIP() << "Requires a common claimable receiver on the selected devices";
+    }
+    const CoreCoord receiver = claimable.front();
+    PrefetchCase prefetch(device_, receiver);
+    auto blank_workload = make_pipe_free_workload(*device_);
+    auto& cq = device_->mesh_command_queue(0);
+    m2::distributed::MeshCoordinateRangeSet subset(m2::distributed::MeshCoordinateRange(coordinates.front()));
+    subset.merge(m2::distributed::MeshCoordinateRange(coordinates.back()));
+    ASSERT_EQ(subset.size(), 2u);
+    ASSERT_EQ(subset.coords().size(), 2u);
+
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    bool running = true;
+    auto stop_prefetcher = ttsl::make_cleanup([&] {
+        if (running) {
+            EXPECT_NO_THROW(metal_exp::StopTensorPrefetcher(*device_));
+        }
+    });
+    CommandListBuilder scoped_builder(*device_);
+    CommandListBuilder full_builder(*device_);
+    full_builder.add(cq, blank_workload);
+    {
+        service.claim(excluded_device, {receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(excluded_device, {receiver}); });
+        EXPECT_NO_THROW(
+            metal_exp::AddTensorPrefetcherRequest(scoped_builder, prefetch.pipe_refs(), subset, prefetch.inputs()));
+        scoped_builder.add(cq, blank_workload);
+        EXPECT_THAT(
+            [&] {
+                metal_exp::AddTensorPrefetcherRequest(
+                    full_builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+            },
+            ThrowsMessage<std::runtime_error>(
+                HasSubstr(service_core_diagnostic("Command list build", receiver, excluded_device))));
+        metal_exp::StopTensorPrefetcher(*device_);
+        running = false;
+        auto scoped_list = scoped_builder.build(cq);
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, scoped_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("is no longer running. Rebuild the command list")));
+        auto unchanged_list = full_builder.build(cq);
+        EXPECT_NO_THROW(EnqueueCommandList(cq, unchanged_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+    }
+    auto scoped_list = scoped_builder.build(cq);
+    for (auto* physical_device : {first_device, last_device}) {
+        service.claim(physical_device, {receiver});
+        auto release_core = ttsl::make_cleanup([&] { service.release(physical_device, {receiver}); });
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, scoped_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+            ThrowsMessage<std::runtime_error>(
+                HasSubstr(service_core_diagnostic("Command-list replay", receiver, physical_device))));
+    }
 }
 
 TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetcherInputAndSelectorOverlap) {

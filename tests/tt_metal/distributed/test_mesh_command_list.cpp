@@ -30,7 +30,9 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -53,6 +55,7 @@
 #include "tt_metal/impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 #include "tt_metal/impl/metal2_host_api/program_spec/program_spec_internal.hpp"
+#include "tt_metal/impl/tensor/mesh_tensor_impl.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include <internal/service/service_core_manager.hpp>
 
@@ -2652,6 +2655,133 @@ TEST_F(CommandListTest, CheckedReplayDetectsSubDeviceLocalL1Overlap) {
             ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
         disjoint_sub_buf.reset();
     }
+}
+
+void check_expired_l1_tensor_binding_before_add(
+    const std::shared_ptr<MeshDevice>& mesh_device, bool range_lockstep, bool check_device_scope = false) {
+    if (mesh_device->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    if (mesh_device->compute_with_storage_grid_size().x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    const MeshCoordinate accessed_device{0, 0};
+    const CoreCoord disjoint_core{1, 0};
+    const CoreRangeSet accessed_cores(CoreRange(kNode, kNode));
+    MemoryConfig memory_config(
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::L1,
+        ShardSpec(accessed_cores, {2, kPageSize / 2}, ShardOrientation::ROW_MAJOR));
+    if (range_lockstep) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(memory_config, true);
+    } else {
+        experimental::per_core_allocation::set_per_core_allocation(memory_config, true);
+    }
+    const TensorSpec tensor_spec(
+        Shape{2, kPageSize / 2}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), memory_config));
+    auto kernel = m2::test_helpers::MakeMinimalGen1ComputeKernel("report");
+    kernel.source = "tests/tt_metal/tt_metal/test_kernels/compute/local_tensor_accessor_compute.cpp";
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"report_addr"}};
+    BindTensorParameterToKernel(kernel, "local_t", "local_t");
+    const m2::ProgramSpec spec{
+        .name = range_lockstep ? "expired_range_lockstep_binding" : "expired_per_core_binding",
+        .kernels = {kernel},
+        .tensor_parameters = {{.unique_id = m2::TensorParamName{"local_t"}, .spec = tensor_spec}},
+        .work_units = {MakeMinimalWorkUnit("main", kNode, {"report"})}};
+    std::unordered_map<MeshCoordinateRange, m2::ProgramSpec> specs;
+    specs.emplace(MeshCoordinateRange(accessed_device), spec);
+    MeshWorkload workload(*mesh_device, specs);
+    auto& program = workload.get_programs().begin()->second;
+
+    DeviceAddr recorded_address = 0;
+    DeviceAddr recorded_size = 0;
+    std::weak_ptr<MeshBuffer> weak_buffer;
+    {
+        MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
+        weak_buffer = tensor.impl().raw_mesh_buffer();
+        const auto& buffer = tensor.mesh_buffer();
+        recorded_address =
+            range_lockstep ? buffer.address()
+                           : experimental::per_core_allocation::get_per_core_address(buffer, accessed_device, kNode);
+        recorded_size = buffer.aligned_size_per_bank();
+        ASSERT_EQ(recorded_size, 2 * kPageSize);
+        m2::ProgramRunArgs args;
+        args.kernel_run_args = {
+            {.kernel = m2::KernelSpecName{"report"},
+             .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"report_addr", kAddressA}})}};
+        args.tensor_args = {{m2::TensorParamName{"local_t"}, m2::ProgramRunArgs::TensorArgument{tensor}}};
+        program.set_program_run_args(args);
+    }
+    ASSERT_TRUE(weak_buffer.expired());
+
+    auto& cq = mesh_device->mesh_command_queue(0);
+    CommandListBuilder builder(*mesh_device);
+    // Per-node bindings cannot be patchable command-list parameters.
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+    ASSERT_TRUE(weak_buffer.expired());
+    auto replay = [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); };
+    ASSERT_NO_THROW(replay());
+    EXPECT_EQ(read_l1(mesh_device, accessed_device, kAddressA), recorded_address);
+
+    auto replacement_config = [&](const CoreCoord& core) {
+        const ShardSpecBuffer shard(
+            CoreRangeSet(CoreRange(core, core)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        auto sharding = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        if (range_lockstep) {
+            experimental::range_lockstep_allocation::set_range_lockstep_allocation(sharding, true);
+        } else {
+            experimental::per_core_allocation::set_per_core_allocation(sharding, true);
+        }
+        return DeviceLocalBufferConfig{
+            .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = sharding};
+    };
+    if (check_device_scope) {
+        const MeshCoordinate excluded_device{0, 1};
+        auto excluded = experimental::per_core_allocation::create_on_single_device(
+            ReplicatedBufferConfig{.size = kPageSize}, replacement_config(kNode), mesh_device.get(), excluded_device);
+        const auto excluded_address =
+            experimental::per_core_allocation::get_per_core_address(*excluded, excluded_device, kNode);
+        ASSERT_LT(excluded->aligned_size_per_bank(), recorded_size);
+        ASSERT_LT(excluded_address, recorded_address + recorded_size);
+        ASSERT_GT(excluded_address + excluded->aligned_size_per_bank(), recorded_address);
+        EXPECT_NO_THROW(replay());
+    }
+    auto disjoint = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize}, replacement_config(disjoint_core), mesh_device.get());
+    const auto disjoint_address = range_lockstep ? disjoint->address()
+                                                 : experimental::per_core_allocation::get_per_core_address(
+                                                       *disjoint, accessed_device, disjoint_core);
+    ASSERT_LT(disjoint->aligned_size_per_bank(), recorded_size);
+    ASSERT_LT(disjoint_address, recorded_address + recorded_size);
+    ASSERT_GT(disjoint_address + disjoint->aligned_size_per_bank(), recorded_address);
+    EXPECT_NO_THROW(replay());
+    disjoint.reset();
+
+    auto partial =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = kPageSize}, replacement_config(kNode), mesh_device.get());
+    const auto partial_address =
+        range_lockstep ? partial->address()
+                       : experimental::per_core_allocation::get_per_core_address(*partial, accessed_device, kNode);
+    ASSERT_LT(partial->aligned_size_per_bank(), recorded_size);
+    ASSERT_LT(partial_address, recorded_address + recorded_size);
+    ASSERT_GT(partial_address + partial->aligned_size_per_bank(), recorded_address);
+    EXPECT_THAT(
+        replay, ThrowsMessage<std::runtime_error>(HasSubstr(range_lockstep ? "L1 range" : "per-core L1 range")));
+    partial.reset();
+    EXPECT_NO_THROW(replay());
+}
+
+TEST_F(CommandListTest, CheckedReplayPreservesExpiredPerCoreTensorBindingBeforeAdd) {
+    check_expired_l1_tensor_binding_before_add(mesh_device_, false);
+}
+
+TEST_F(CommandListTest, CheckedReplayPreservesExpiredRangeLockstepTensorScopeBeforeAdd) {
+    check_expired_l1_tensor_binding_before_add(mesh_device_, true);
+}
+
+TEST_F(CommandListMultiDeviceTest, CheckedReplayScopesExpiredPerCoreTensorBindingToProgramDevices) {
+    check_expired_l1_tensor_binding_before_add(mesh_device_, false, true);
 }
 
 TEST_F(CommandListTest, CheckedReplayDetectsHybridPerCoreL1Hazards) {

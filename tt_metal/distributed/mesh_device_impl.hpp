@@ -271,6 +271,7 @@ private:
     void validate_sub_device_manager_tracker() const;
     std::vector<AllocatorImpl*> trace_allocators() const;
     std::vector<AllocatorImpl*> trace_allocators(SubDeviceManagerId manager_id) const;
+    std::vector<AllocatorImpl*> corruptible_allocators() const;
     // Resolves the mesh-wide device properties that are fixed once the devices are open. Called
     // during initialization and again after a reshape swaps the view.
     void establish_device_property_caches();
