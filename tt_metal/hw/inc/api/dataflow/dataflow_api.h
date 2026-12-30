@@ -398,8 +398,8 @@ bool cb_pages_reservable_at_back(int32_t operand, int32_t num_pages) {
  *
  * | Argument  | Description                           | Type     | Valid Range                                                                                       | Required |
  * |-----------|---------------------------------------|----------|---------------------------------------------------------------------------------------------------|----------|
- * | cb_id     | The index of the circular buffer (CB) | uint32_t | 0 to 31                                                                                           | True     |
- * | num_tiles | The number of free tiles to wait for  | uint32_t | It must be less or equal than the size of the CB (the total number of tiles that fit into the CB) | True     |
+ * | operand   | The index of the circular buffer (CB) | int32_t  | 0 to 31 on Wormhole, 0 to 63 on Blackhole                                                         | True     |
+ * | num_pages | The number of free tiles to wait for  | int32_t  | It must be less or equal than the size of the CB (the total number of tiles that fit into the CB) | True     |
  */
 // clang-format on
 FORCE_INLINE
