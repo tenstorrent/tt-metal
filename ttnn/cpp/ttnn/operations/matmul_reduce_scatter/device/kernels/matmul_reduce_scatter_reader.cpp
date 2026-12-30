@@ -516,5 +516,10 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(landed_addr[d]), 0u - consumed[d]);
         }
     }
+    // The last window's multicast is only issued above (CallerManaged), never waited for. In dynamic NoC mode the
+    // firmware restarts this core's software write count from the NoC's own count at the next launch, and a preloaded
+    // launch does that before the other cores of this program have finished: a write still leaving then is counted by
+    // the NoC only, and the next call's first noc_async_writes_flushed() never returns.
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }
