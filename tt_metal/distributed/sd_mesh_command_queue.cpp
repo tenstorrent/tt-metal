@@ -7,6 +7,7 @@
 #include <mutex>
 #include "sd_mesh_command_queue.hpp"
 #include "mesh_event_impl.hpp"
+#include "multihost/run_and_agree.hpp"
 #include "impl/profiler/tt_metal_profiler.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -641,10 +642,8 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
         return;
     }
     auto lock = lock_api_function_();
-    wait_idle_nolock();
-
-    // Barrier across all active hosts of the mesh
-    active_distributed_context_->barrier();
+    // Across all active hosts of the mesh: a device failure on one throws on all.
+    multihost::run_and_agree(*active_distributed_context_, [this] { wait_idle_nolock(); });
 
     this->release_held_workloads_nolock(released, finished_sub_device_ids);
 }
