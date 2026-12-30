@@ -34,6 +34,7 @@ from helpers.param_config import (
     runtime,
     select_perf_input_dimensions,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -41,7 +42,9 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     MATH_TRANSPOSE_FACES,
     NUM_BLOCKS,
     NUM_FACES,
@@ -253,6 +256,7 @@ def run_transpose_dest(
     is_perf=False,
     perf_report=None,
     transpose_block=False,
+    compile_time_math_shape=False,
 ):
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
@@ -362,7 +366,15 @@ def run_transpose_dest(
             DEST_SYNC(dest_sync),
             MATH_TRANSPOSE_FACES(math_transpose_faces),
             TRANSPOSE_BLOCK(transpose_block),
-        ],
+        ]
+        + (
+            [
+                compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+                compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+            ]
+            if is_perf or compile_time_math_shape
+            else []
+        ),
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_cnt_A),
@@ -549,4 +561,75 @@ def test_transpose_dest_block_int_quasar(
         run_types,
         loop_factor,
         transpose_block=True,
+    )
+
+
+_COMPILE_TIME_SHAPE_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_COMBINATIONS
+    if combo[0].input_format in (DataFormat.Float16_b, DataFormat.Float32)
+    and combo[0].output_format == combo[0].input_format
+]
+_COMPILE_TIME_SHAPE_BLOCK_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+    if combo[0].input_format in (DataFormat.Float16_b, DataFormat.Float32)
+    and combo[0].output_format == combo[0].input_format
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _COMPILE_TIME_SHAPE_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_compile_time_shape_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    """Golden-checks the compile-time math tile shape build that perf measures (tile mode, incl. Float16_b datacopy)."""
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        compile_time_math_shape=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _COMPILE_TIME_SHAPE_BLOCK_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_block_compile_time_shape_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    """Golden-checks the compile-time math tile shape build for transpose_block."""
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_block=True,
+        compile_time_math_shape=True,
     )

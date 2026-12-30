@@ -348,7 +348,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_in_block      = static_cast<std::uint32_t>(OUTPUT_NUM_TILES_IN_BLOCK);
     const std::uint32_t num_blocks          = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
     const DataFormat math_format            = static_cast<DataFormat>(formats.math);
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+    constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#ifndef SPEED_OF_LIGHT
+    LLK_ASSERT(tensor_shape == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+#else
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -468,7 +475,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(TENSOR_SHAPE_FROM_PARAMS(params), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, output_tiles_in_block);
+        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
         PROFILER_SYNC();
     }
     {
@@ -483,7 +490,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_(DST_INDEX, block * output_tiles_in_block /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    for (std::uint32_t i = 0; i < output_tiles_in_block; ++i)
+                    {
+                        _llk_pack_(DST_INDEX + i, block * output_tiles_in_block + i /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    }
                 }
             }
         }
@@ -494,7 +504,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
                     _llk_packer_wait_for_math_done_();
-                    _llk_pack_(DST_INDEX, block * output_tiles_in_block /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    for (std::uint32_t i = 0; i < output_tiles_in_block; ++i)
+                    {
+                        _llk_pack_(DST_INDEX + i, block * output_tiles_in_block + i /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    }
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
