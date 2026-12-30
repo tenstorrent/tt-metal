@@ -1227,6 +1227,9 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fused")
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
             from ttml.jobs import PreparedRun
 
@@ -1261,7 +1264,12 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg, *, has_dataset=False):
             return SimpleNamespace(strategy="kw_ds", has_dataset=has_dataset)
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
+            from ttml.jobs import PreparedRun
+
             return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
 
         def build_trainer(self, prepared, built, callbacks):
@@ -1274,7 +1282,12 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg, **kwargs):
             return SimpleNamespace(strategy="varkw_ds", kwargs=kwargs)
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
+            from ttml.jobs import PreparedRun
+
             return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
 
         def build_trainer(self, prepared, built, callbacks):
