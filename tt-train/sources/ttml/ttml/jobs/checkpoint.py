@@ -119,8 +119,16 @@ _CHECKPOINT_FORMATS = frozenset({"peft", "hf", "tt"})
 
 
 def _has_positive_momentum(value: Any) -> bool:
-    """Match C++ ``SGD::SGD`` (``sgd.cpp``), which allocates momentum buffers only for ``momentum > 0.0``."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
+    """Match C++ ``SGD::SGD`` (``sgd.cpp``) and ``yaml-cpp`` ``node.as<float>()``, which allocate momentum buffers
+    only for ``momentum > 0.0`` (including YAML 1.1 scientific-notation strings like ``'9e-1'``)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return False
+    return isinstance(value, (int, float)) and math.isfinite(value) and value > 0.0
 
 
 def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
@@ -286,8 +294,11 @@ def _remove_checkpoint_dir(directory: Path, *, strict: bool = False) -> None:
     else:
         try:
             _unlink_if_file(marker)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as error:
+            logger.warning("could not unlink %s during checkpoint rotation; skipping removal: %s", marker, error)
+            return
         target = directory
     failed: list[str] = []
     shutil.rmtree(target, onerror=lambda _fn, path, _exc: failed.append(path))

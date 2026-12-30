@@ -506,16 +506,40 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     ):
         assert not (tt_step / name).exists(), f"stale file {name} should be removed after TT overwrite"
 
+    # Rotation aborts before rmtree if trainer_state.json cannot be unlinked, avoiding partial-delete corruption.
+    from ttml.jobs.checkpoint import _remove_checkpoint_dir
+
+    abort_dir = tmp_path / "abort_rot" / "ckpt-step-1"
+    (abort_dir / "state").mkdir(parents=True)
+    (abort_dir / "trainer_state.json").write_text('{"step": 1}')
+    (abort_dir / "state" / "index.json").write_text("{}")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "ttml.jobs.checkpoint._unlink_if_file",
+            lambda _p: (_ for _ in ()).throw(PermissionError("cannot unlink marker")),
+        )
+        _remove_checkpoint_dir(abort_dir, strict=False)
+    assert (abort_dir / "trainer_state.json").is_file() and (abort_dir / "state" / "index.json").is_file()
+
 
 def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     tmp_path, monkeypatch, caplog, registries, expect_error
 ):
     from ttml.common.muon_optimizer import DEFAULT_ADAMW_MODULES
 
-    # SGD momentum <= 0.0 allocates no momentum buffers; SGDComposite allocates unconditionally regardless of momentum.
+    # SGD momentum <= 0.0 allocates no momentum buffers; YAML 1.1 scientific-notation strings like '9e-1' parse as
+    # positive floats in C++ yaml-cpp; SGDComposite allocates unconditionally regardless of momentum.
     assert optimizer_identity({"type": "SGD", "lr": 0.01, "momentum": 0.0}) == {"type": "SGD"}
     assert optimizer_identity({"type": "SGD", "lr": 0.01, "momentum": -0.1}) == {"type": "SGD"}
     assert optimizer_identity({"type": "SGD", "lr": 0.01, "momentum": 0.9}) == {"type": "SGD", "has_momentum": True}
+    assert optimizer_identity({"type": "SGD", "lr": "1e-2", "momentum": "9e-1"}) == {
+        "type": "SGD",
+        "has_momentum": True,
+    }
+    assert optimizer_identity(
+        {"type": "SGD", "lr": 0.01, "momentum": 0.0, "param_groups": [{"modules": ["fc"], "momentum": "9e-1"}]}
+    ) == {"type": "SGD", "param_groups": [{"modules": ["fc"], "has_momentum": True}]}
+    assert optimizer_identity({"type": "SGD", "lr": 0.01, "momentum": "0e0"}) == {"type": "SGD"}
     assert optimizer_identity({"type": "SGDComposite", "lr": 0.01, "momentum": 0.0}) == optimizer_identity(
         {"type": "SGDComposite", "lr": 0.01, "momentum": 0.9}
     )
