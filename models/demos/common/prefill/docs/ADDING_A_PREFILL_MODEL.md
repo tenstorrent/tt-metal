@@ -211,6 +211,22 @@ layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner pa
 
 ### 2.1 Packed forwards (optional)
 
+Empty chunks must trail the live chunks. Each live chunk occupies a complete slot, even when the last
+token only fills part of it. With tile-aligned chunk rows per SP shard, the runner automatically transfers
+only the live rows of each activation plane. The backing tensor keeps its full shape and plane stride.
+Treat the remaining rows as stale, including during a full trace replay with fewer live chunks. Auxiliary
+segments such as indexer indices and MTP lookahead IDs still travel in full.
+
+Use `packed_activations.py` to keep only the live rows across layers. Keep the full chunk list for routing
+and acknowledgements. Warm up each supported live count before capture and restore the packed shape for
+fixed-size consumers and pipeline outputs.
+
+Adapters using the shared MoE block accept **one to eight chunks** per forward. The block skips
+trailing empty chunks when each chunk maps to whole row blocks on the chosen mesh and split layout.
+Otherwise it runs the ordinary schedule with padding metadata. Fully occupied splits may group chunks
+when their weights and scratch buffers are compatible. The runtime warms only reachable live counts
+and keeps a full-capacity trace for fallback.
+
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
 F = `forward_tokens_budget // chunk_size` chunks (`PrefillRunParams.forward_chunks`): `forward_tokens_budget`
 rows. F = 1 is the `prefill_chunk` path above, unchanged. At F > 1 the runner calls `prefill_chunk` once per
@@ -252,16 +268,31 @@ contract, validated on the first rank (`prefill_chunk.validate_chunks`):
 
 Each layer completion names one chunk, on either path, so a consumer retires each chunk on its own.
 
-The runner refuses F > 1 at startup, before the model loads, together with `PREFILL_MTP_LEVELS > 0`,
-`PREFILL_DFLASH=1` or `PREFILL_USE_TRACE=1`, and `PREFILL_LAYER_ACK_D2H=1` with `prefill_forward`. An adapter
-whose `prefill_forward` handles them lifts the last two: `supports_packed_forward_trace = True` (it stages each
+When F > 1, the runner checks the adapter's capabilities before loading the model. Tracing requires
+`supports_packed_forward_trace = True` (the adapter stages each
 chunk's inputs before a trace replay) and `supports_packed_forward_d2h_acks = True` (it sends one 12 B
 `(slot_id, actual_start, actual_end)` record per chunk per KV-writing layer through the D2H ack service, each
-chunk's records in layer order). The runner's LayerAckService takes `open_chunks = F`: chunks may interleave, a
-layer at a time in pack order, and a chunk starts only while every chunk in progress has one record. An empty
+chunk's records in layer order). The runner's LayerAckService takes `open_chunks = F`: chunks may interleave,
+and a chunk starts only while every chunk in progress has one record. An empty
 position that a traced capture still runs sends `(INVALID_SLOT, 0, 0)`, the same marker as the packed H2D
 metadata's empty positions; the service skips those records. Any other record on `INVALID_SLOT`, or one with an
 empty range (`actual_end <= actual_start`), fails the run.
+
+Kimi K3.1 enables `supports_packed_forward_dflash` for traced MLA DFlash2 with MTP off.
+Both manifests use 2,560 tokens per chunk and reserve one private scratch slot beyond the request slots.
+
+| Manifest | Chunks per forward | Token budget | Request slots | SC4 ring/ring performance baseline |
+| --- | ---: | ---: | ---: | --- |
+| `kimi_k3_1_dflash_packed.json` | 2 | 5,120 | 97 | `sc4_rr_dflash_packed` |
+| `kimi_k3_1_dflash_packed4.json` (SC4 CI) | 4 | 10,240 | 94 | `sc4_rr_dflash_packed4` |
+
+Each non-final rank forwards its accumulated FC projection in a separate D2D segment. The final
+rank slices the local sequence rows by chunk before applying RoPE and writing the drafter's
+sliding window. Target layers acknowledge every chunk before moving to the next layer. The
+drafter acknowledges all five layers for one chunk before moving to the next chunk.
+A shorter trace skips the empty tail. If only the full capture fits, the empty position writes
+to the scratch slot and its completion records use `INVALID_SLOT`. The migration table exposes
+only request slots.
 
 A pipeline split that passes indexer indices between ranks (`passes_indexer_indices`, GLM-5.3's cross-layer reuse) is
 refused at F > 1 too, unless `supports_packed_forward_indexer_indices = True`: the runtime's
@@ -302,6 +333,9 @@ For a model whose first rank splices media embeddings into its token embeddings,
 `supports_media = True` (the runner checks the adapter's flag at startup) and the runtime takes `media_refs=` in
 `prefill_forward` / `prefill_chunk`. What the runner passes, what it refuses, the shared splice code and how to add
 a model's media module are in [`../media/README.md`](../media/README.md).
+
+A model that also sets `supports_mtp` must follow **MTP** in [`../media/README.md`](../media/README.md); the runner
+does not check it.
 
 ---
 

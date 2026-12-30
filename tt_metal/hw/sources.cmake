@@ -188,9 +188,11 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/topk_xl.h
     inc/api/compute/binary_fmod.h
     inc/api/compute/gcd.h
+    inc/api/compute/hypot.h
     inc/api/compute/isclose.h
     inc/api/compute/layernorm.h
     inc/api/compute/lcm.h
+    inc/api/compute/ldexp.h
     inc/api/compute/logaddexp.h
     inc/api/compute/logaddexp2.h
     inc/api/compute/logsigmoid.h
@@ -246,6 +248,7 @@ set(HW_JIT_API_HEADERS
     inc/api/dataflow/fabric_mux_binding_token.h
     inc/api/dataflow/global_semaphore_binding_token.h
     inc/api/dataflow/mesh_socket_binding_token.h
+    inc/api/dataflow/host_device_socket_binding_token.h
     inc/api/core_local_mem.h
     inc/api/tensor/noc_traits.h
     inc/hostdev/buf_rw_common.h
@@ -264,6 +267,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
     inc/hostdev/fabric_edm_packet_header.hpp
+    inc/hostdev/fabric_a2a_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
     inc/internal/profiler/capture_hold_back.hpp
@@ -294,6 +298,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
     inc/internal/pch.h
+    inc/internal/pch_compute.h
     inc/internal/risc_attribs.h
     inc/internal/runtime_reload.h
     inc/internal/scoped_lock_cache_ops.h

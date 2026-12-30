@@ -13,6 +13,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/normalization/whole_padding_tiles.hpp"
 
 constexpr float DEFAULT_SCALE_VALUE = 1.0f;
 
@@ -50,7 +51,7 @@ Tensor softmax(
 
     // Operation
     auto output_tensor = prim::softmax(
-        input_tensor,
+        operations::normalization::detail::on_default_tile_grid(input_tensor),
         static_cast<int8_t>(dim_calculated),
         mem_config,
         compute_kernel_config,
@@ -85,11 +86,15 @@ Tensor scale_mask_softmax(
     }
 
     // Operation
-    auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_tensor);
+    using operations::normalization::detail::mask_on_input_grid;
+    using operations::normalization::detail::on_default_tile_grid;
+    const Tensor input_on_grid = on_default_tile_grid(input_tensor);
+    auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_on_grid);
     auto output_tensor = prim::scale_mask_softmax(
         input_tensor_4D,
         scale,
-        mask,
+        mask.has_value() ? std::optional<const Tensor>(mask_on_input_grid(*mask, input_tensor, input_on_grid))
+                         : std::nullopt,
         memory_config.value_or(input_tensor.memory_config()),
         is_causal_mask,
         compute_kernel_config,

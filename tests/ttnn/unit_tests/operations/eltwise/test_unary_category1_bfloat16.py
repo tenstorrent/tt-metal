@@ -753,6 +753,23 @@ def test_digamma_small_x(device):
     assert_with_ulp(expected_result=golden, actual_result=output_tensor, ulp_threshold=2)
 
 
+@pytest.mark.parametrize(
+    "xs",
+    [
+        generate_bfloat16_bits_in_range(1.0, 102.0),
+        torch.tensor([[102.5, 150.0, 1000.0, 1e5, 1e7, float("inf")]], dtype=torch.bfloat16),
+    ],
+    ids=["fit", "large"],
+)
+def test_digamma_float32_output(device, xs):
+    """A bfloat16 input into a float32 output runs digamma's bfloat16 table on a 32-bit Dest."""
+    golden = torch.digamma(xs.to(torch.float64)).to(torch.bfloat16)
+    output_tensor = to_tt_tensor(torch.zeros(xs.shape), device, dtype=ttnn.float32)
+    ttnn.digamma(to_tt_tensor(xs, device), output_tensor=output_tensor)
+    result = ttnn.to_torch(output_tensor).to(torch.bfloat16)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2, allow_nonfinite=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # lgamma: defined for all reals except poles at 0, -1, -2, ...
 # ─────────────────────────────────────────────────────────────────────────────

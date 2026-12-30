@@ -9,7 +9,8 @@ pad, uint8) and `pixels_to_patches` (normalize and patchify, float32); `image_to
 
 This is layer 1 of the padding: the image is padded with black on the bottom and right to a multiple
 of `merge_kernel_size * patch_size` (28 px), and after normalization that black is -1.0. Those pad
-patches are real tokens. Layer 2, the zero rows up to `max_patches`, is `host_prep.prepare_host_inputs`.
+patches are real tokens. Layer 2 is the zero rows up to the length of its bucket
+(`tests.host_prep.prepare_host_inputs`).
 
 Every Pillow mode is accepted, converted as HF does: the image is resized in its own mode, and only
 then made RGB. HF leaves RGB pixels unchanged, even if a PNG names a transparent RGB color. In other
@@ -147,6 +148,17 @@ def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int, i
     t = shape[0] if len(shape) == 4 else 1
     h, w = frame[0] // config.patch_size, frame[1] // config.patch_size
     check_grid(torch.tensor([[t, h, w]]), config)
+    return t, h, w
+
+
+def check_pixel_values(
+    pixel_values: torch.Tensor, grid_thws: torch.Tensor, config: MoonViTConfig
+) -> tuple[int, int, int]:
+    """The grid (t, h, w) of `grid_thws` (`check_grid`); ValueError unless `pixel_values` is (t*h*w, C, p, p)."""
+    t, h, w = check_grid(grid_thws, config)
+    expected = (t * h * w, config.in_channels, config.patch_size, config.patch_size)
+    if tuple(pixel_values.shape) != expected:
+        raise ValueError(f"pixel_values {tuple(pixel_values.shape)} != {expected} for grid {t}x{h}x{w}")
     return t, h, w
 
 

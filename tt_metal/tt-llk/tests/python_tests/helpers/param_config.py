@@ -127,7 +127,8 @@ def max_dest_tiles(
 def quasar_dest_sync_modes(*, is_perf: bool = False) -> List[DestSync]:
     """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full.
 
-    Non-MX ``perf_matmul_quasar`` is the exception and also sweeps Full.
+    Non-MX ``perf_matmul_quasar`` is the exception: it also sweeps Full, but only for cases that
+    also run at Half (shapes that need a Full section are functional-only).
     """
     return [DestSync.Half] if is_perf else [DestSync.Half, DestSync.Full]
 
@@ -406,7 +407,12 @@ def build_param_id(parameters, value_tuple):
     parts = []
     for param, value in zip(parameters, value_tuple):
         if isinstance(value, InputOutputFormat):
-            param_value = f"{value.input_format.name}->{value.output_format.name}"
+            # Name operand B only when it differs from A, so A == B ids keep their spelling
+            # and an A != B row cannot collide with the A == B row of the same A.
+            inputs = value.input_format.name
+            if value.input_format_B != value.input_format:
+                inputs += f"+{value.input_format_B.name}"
+            param_value = f"{inputs}->{value.output_format.name}"
         elif hasattr(value, "name"):
             param_value = value.name
         elif hasattr(value, "value"):
@@ -1165,13 +1171,15 @@ PERF_INPUT_DIMENSIONS = (
     [32, 512],
 )
 
-# One representative per HW tile MOP class. Intersect with each test's functional
+# One representative per HW tile MOP class, plus (2, 32) because production Quasar
+# models run 2 x 32 tiles. Intersect with each test's functional
 # tile-size set via ``select_perf_tile_sizes`` instead of pinning a single shape.
 PERF_TILE_SIZES = (
     (32, 32),  # 4-face standard
     (16, 16),  # 1-face
     (32, 16),  # 2-face narrow
-    (1, 32),  # tiny-tile MOP (shared with 2/4/8 x 32)
+    (1, 32),  # tiny-tile MOP (shared with 4/8 x 32)
+    (2, 32),  # tiny-tile MOP, model shape
 )
 
 

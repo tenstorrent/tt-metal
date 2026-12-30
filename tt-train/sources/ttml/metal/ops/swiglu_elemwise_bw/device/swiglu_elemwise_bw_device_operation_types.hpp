@@ -16,16 +16,16 @@ struct SwigluElemwiseBwParams {
 };
 
 struct SwigluElemwiseBwInputs {
-    ttnn::Tensor linear1;
     ttnn::Tensor gate;
-    ttnn::Tensor dL_dprod;
-    std::optional<ttnn::Tensor> preallocated_dL_dlinear1 = std::nullopt;
-    std::optional<ttnn::Tensor> preallocated_dL_dgate = std::nullopt;
+    ttnn::Tensor up;
+    ttnn::Tensor dL_dh;
+    std::optional<ttnn::Tensor> preallocated_dgate = std::nullopt;
+    std::optional<ttnn::Tensor> preallocated_dup = std::nullopt;
 };
 
 struct SwigluElemwiseBwResult {
-    ttnn::Tensor dL_dlinear1;
-    ttnn::Tensor dL_dgate;
+    ttnn::Tensor dgate;
+    ttnn::Tensor dup;
 };
 
 using SwigluElemwiseBwOutputSpecs = std::vector<tt::tt_metal::TensorSpec>;

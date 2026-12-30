@@ -18,14 +18,19 @@ from models.demos.common.prefill.prefill_chunk import (
     MediaRef,
     PrefillChunk,
     decode_forward_metadata,
+    decode_media_grids,
     decode_media_refs,
     forward_metadata_words,
+    media_grid_word_count,
+    media_grid_words,
     media_refs_capacity,
     metadata_size_bytes,
     pack_forward_metadata,
     packed_forward_capabilities,
     packed_forward_refusals,
+    packed_warmup_plan,
     pad_chunks,
+    partial_chunk_counts,
     sentinel_metadata,
     validate_chunks,
     validate_media_refs,
@@ -315,6 +320,7 @@ def test_packed_forward_capabilities_name_every_flag():
         "forward_d2h_acks": False,
         "forward_indexer_indices": True,
         "forward_mtp": False,
+        "forward_dflash": False,
     }
     (reason,) = packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps)
     assert "LAYER_ACK_D2H" in reason
@@ -393,6 +399,31 @@ def test_media_refs_reject_bad_metadata(expect_error):
         validate_media_refs([MediaRef(1, 10, 60, KEY), MediaRef(0, 900 + C, 1200 + C, KEY)], packed)
 
 
+def test_rope_offset_follows_the_chunk_record(expect_error):
+    ref = MediaRef(0, 100, 676, KEY)
+    raw = pack_forward_metadata([PrefillChunk(3, 512, C)], 1, [ref], max_media_refs=2, rope_offset=-240)
+    assert as_int32_words(raw)[:5] == [3, 512, C, -240, 1]
+    assert len(raw) == metadata_size_bytes(1, max_refs=2, rope_offset=True) == 108
+    assert decode_media_refs(raw, 1, 2, rope_offset=True) == [ref]
+    assert as_int32_words(sentinel_metadata(SHUTDOWN_WORD, 1, rope_offset=True)) == [SHUTDOWN_WORD] * 4
+    with expect_error(ValueError, "one chunk per forward, not 2"):
+        metadata_size_bytes(2, rope_offset=True)
+    with expect_error(ValueError, "one chunk per forward, not 2"):
+        pack_forward_metadata([PrefillChunk(3, 512, C)], 2, rope_offset=0)
+
+
+def test_media_grid_words_round_trip(expect_error):
+    grids = ((40, 2, 3), (900, 4, 4))
+    words = media_grid_words(grids, 3)
+    assert words == [2, 40, 2, 3, 900, 4, 4, 0, 0, 0] and len(words) == media_grid_word_count(3)
+    assert decode_media_grids(words) == grids
+    assert media_grid_words((), 0) == []
+    with expect_error(ValueError, "2 image grids, the record holds 1"):
+        media_grid_words(grids, 1)
+    with expect_error(ValueError, "4 image grids, the record holds 3"):
+        decode_media_grids([4] + words[1:])
+
+
 def test_glm_adapter_packs_on_a_pipeline():
     """GLM-5.3 passes indexer indices between ranks, and its prefill_forward carries them, traced, with D2H acks:
     the manifest's PREFILL_USE_TRACE=1 + PREFILL_LAYER_ACK_D2H=1 on a multi-rank split are not refused at F > 1."""
@@ -401,3 +432,46 @@ def test_glm_adapter_packs_on_a_pipeline():
     assert GLM53Adapter.passes_indexer_indices
     caps = packed_forward_capabilities(GLM53Adapter)
     assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+
+
+def test_packed_dflash_needs_traced_adapter_and_excludes_mtp():
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
+
+    caps = packed_forward_capabilities(KimiK31Adapter)
+    assert not packed_forward_refusals(2, dflash=True, use_trace=True, d2h_acks=True, **caps)
+    assert packed_forward_refusals(2, dflash=True, **caps)
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, mtp_levels=1, **{**caps, "forward_mtp": True})
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, **{**caps, "forward_dflash": False})
+
+
+@pytest.mark.parametrize(
+    "capacity, users, per_slot, top", [(1, 1, 1, 1), (8, 1, 1, 1), (8, 2, 2, 4), (3, 2, 2, 3), (4, 1, 8, 4)]
+)
+def test_reachable_warmup_counts(capacity, users, per_slot, top):
+    cfg = SimpleNamespace(forward_chunks=capacity, num_users=users, chunk_size=C, max_seq_len=per_slot * C)
+    assert list(partial_chunk_counts(cfg)) == list(range(1, min(top + 1, capacity)))
+    for specialize in (True, False):
+        plan = packed_warmup_plan(cfg, specialize=specialize)
+        assert len(plan) == len(set(map(tuple, plan)))
+        for chunks in plan:
+            validate_chunks(chunks, **vars(cfg))
+        counts = {sum(not c.is_empty for c in chunks) for chunks in plan}
+        assert counts == (set(range(1, top + 1)) if specialize else {1, top})
+        assert any(chunks[0].actual_end - chunks[0].actual_start == C // 2 for chunks in plan)
+        if per_slot >= 2:
+            assert any(chunks[0].actual_start == C for chunks in plan)
+
+
+def test_packed_residual_can_keep_more_rows_than_the_live_prefix(expect_error):
+    from models.demos.common.prefill.packed_activations import PackedLayout
+
+    chunks = [PrefillChunk(0, 0, C), PrefillChunk(1, 0, 1), EMPTY_CHUNK]
+    eager = PackedLayout.for_forward(3, chunks=chunks)
+    assert eager == PackedLayout.for_forward(3, chunks=None, active_chunks=2)
+    assert eager.compact and eager.retained == 2
+    assert PackedLayout.for_forward(3, chunks=chunks, compact=False) == PackedLayout(3, 2, 3)
+    assert PackedLayout.for_forward(3, chunks=None) == PackedLayout(3, 3, 3)
+    with expect_error(ValueError, "live prefix"):
+        PackedLayout.for_forward(3, chunks=[chunks[0], EMPTY_CHUNK, chunks[1]])
+    with expect_error(ValueError, "active_chunks=4 outside"):
+        PackedLayout.for_forward(3, chunks=None, active_chunks=4)

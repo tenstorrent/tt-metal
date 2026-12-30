@@ -16,6 +16,7 @@
 namespace tt::tt_metal::experimental::detail {
 struct H2DSocketTryWriteAccess;
 struct H2DSocketDramRecvAccess;
+struct H2DSocketEndpointAccess;
 }  // namespace tt::tt_metal::experimental::detail
 
 namespace tt::tt_metal::distributed {
@@ -310,6 +311,7 @@ private:
 
     friend struct tt::tt_metal::experimental::detail::H2DSocketTryWriteAccess;
     friend struct tt::tt_metal::experimental::detail::H2DSocketDramRecvAccess;
+    friend struct tt::tt_metal::experimental::detail::H2DSocketEndpointAccess;
 
     // All state lives in the implementation object (tt_metal/distributed/h2d_socket_impl.hpp) so
     // this header stays free of MeshBuffer, PinnedMemory, UMD and SHM types.
