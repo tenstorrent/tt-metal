@@ -137,7 +137,8 @@ aborted run leaves behind: [perf-facts](../perf-test/references/perf-facts.md), 
    one: read it under the new name.
 7. **Completeness, by report kind.** A timing report has a
    `mean(<run type>)` column for every requested run type and a
-   `TEXT_SIZE(<run type>)` column for each of them. A counter report adds the
+   `TEXT_SIZE(<run type>)` column for each of them. Fused reports
+   (`perf_fused*.py`) have no `TEXT_SIZE` columns. A counter report adds the
    `<RUN_TYPE>_..._pct` counter columns; compare its means only with other
    counter reports.
 
