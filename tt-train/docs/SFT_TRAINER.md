@@ -126,10 +126,8 @@ SFTTrainer(
 last step trained on, as the train dataloader counts it (`InMemoryDataloader.epoch`, which a dcp checkpoint saves with
 the data position); a step whose micro-batches run past the end of an epoch is in the next one. `epoch` is `None` for
 a dataloader that counts no epochs. `trainer.metrics` holds the latest recorded values (`train_loss` every step,
-`val_loss` and `val_step` on validation) and may be extended by callbacks.
-
-`trainer.metrics` holds the latest values: `train_loss` (each step), `val_loss` and the `val_step` it was measured at
-(each validation). A callback can add its own; checkpoints record them (see [Checkpoints](#checkpoints)).
+`val_loss` and `val_step` on validation) and may be extended by callbacks; checkpoints record them (see
+[Checkpoints](#checkpoints)).
 
 ---
 

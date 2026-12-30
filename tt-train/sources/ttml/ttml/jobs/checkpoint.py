@@ -498,13 +498,15 @@ class Checkpoints:
         for path in existing:
             _remove_checkpoint_dir(path, strict=True)
 
+    def _resume_step_of(self, resume_path: str) -> int:
+        if self._resume_step is not None and self._resume_step[0] == resume_path:
+            return self._resume_step[1]
+        state_dir = os.path.join(resume_path, STATE_DIR)
+        return parse_header_step(dcp.read_header(state_dir), state_dir)
+
     def warn_if_finished(self, resume_path: str, total_steps: int) -> None:
         """Warn when *resume_path* is already at or past *total_steps* (reusing the step parsed by ``find_resume``)."""
-        if self._resume_step is not None and self._resume_step[0] == resume_path:
-            step = self._resume_step[1]
-        else:
-            state_dir = os.path.join(resume_path, STATE_DIR)
-            step = parse_header_step(dcp.read_header(state_dir), state_dir)
+        step = self._resume_step_of(resume_path)
         if step >= total_steps:
             logger.warning(
                 "%s is at step %d, and the run ends at step %d: it has nothing left to train "
@@ -594,10 +596,7 @@ class Checkpoints:
                 if self._is_complete_checkpoint(p)
             ):
                 return
-            header = dcp.read_header(os.path.join(resume_path, STATE_DIR))
-            raw_step = header.get("step")
-            if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0:
-                start_step = raw_step + 1
+            start_step = self._resume_step_of(resume_path) + 1
         if not validates:
             why = "the data has no validation examples"
         elif not (run.eval_interval or run.eval_on_end):

@@ -197,6 +197,22 @@ def validated_save(
     return last_validated and last_saved
 
 
+def _remove_dcp_dir(path: str) -> None:
+    """Uncommit a DCP directory by unlinking ``index.json`` before deleting shards, logging any failure."""
+    index_path = os.path.join(path, _index.INDEX_NAME)
+    try:
+        os.unlink(index_path)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        logger.warning("failed to unlink %s during checkpoint rotation: %s", index_path, error)
+
+    def _on_error(_func, target, exc_info) -> None:
+        logger.warning("failed to remove %s during checkpoint rotation: %s", target, exc_info[1])
+
+    shutil.rmtree(path, onerror=_on_error)
+
+
 def rotate_checkpoints(
     step_paths: Iterable[tuple[int, str | os.PathLike[str]]],
     *,
@@ -539,22 +555,18 @@ class DcpCheckpointing:
             self._metric_checked = True  # at the first save
             problem = unrecorded_metric(trainer, self.best_metric)
             if problem is None and self.best_metric == "val_loss":
-                has_measured = False
-                if getattr(trainer, "step", 0) > 1:
-                    ckpt_dir = getattr(getattr(trainer, "config", None), "checkpoint_dir", None)
+                raw_step = getattr(trainer, "step", 0)
+                step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step > 0 else 0
+                has_measured = step > 0 and measured_at(recorded_metrics(trainer), step, "val_loss") is not None
+                if not has_measured and step > 1:
+                    scan_dir = os.path.dirname(os.path.abspath(directory))
                     prefix = getattr(getattr(trainer, "config", None), "checkpoint_prefix", None) or ""
-                    if ckpt_dir is not None:
-                        for prev_step, prev_path in _list_complete_checkpoints(
-                            resolve_str_path(ckpt_dir, "checkpoint_dir"), prefix
-                        ):
-                            if measured_at(_read_header_metrics(prev_path), prev_step, "val_loss") is not None:
-                                has_measured = True
-                                break
+                    for prev_step, prev_path in _list_complete_checkpoints(scan_dir, prefix):
+                        if measured_at(_read_header_metrics(prev_path), prev_step, "val_loss") is not None:
+                            has_measured = True
+                            break
                 if not has_measured:
-                    start = getattr(trainer, "step", 1)
-                    problem = _unvalidated_val_loss_warning(
-                        trainer, start_step=start if isinstance(start, int) and start > 0 else 1
-                    )
+                    problem = _unvalidated_val_loss_warning(trainer, start_step=step + 1 if step > 0 else 1)
             if problem is not None:
                 logger.warning(problem)
         if self.keep_last is not None or self.keep_best is not None:
@@ -590,4 +602,5 @@ class DcpCheckpointing:
             best_mode=self.best_mode,
             read_metrics=_read_header_metrics,
             keep=keep,
+            remove=_remove_dcp_dir,
         )

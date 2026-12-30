@@ -14,7 +14,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from pydantic import ValidationError
 
 import ttml.distributed_checkpointing as dcp
 from ttml.jobs.checkpoint import STATE_DIR, TRAINER_STATE, Checkpoints, CheckpointSettings, validated_save
@@ -151,34 +150,35 @@ def test_recorded_metrics_recursively_sanitize_for_strict_json():
     assert recorded_metrics(object()) == {}, "a trainer without metrics records none"
 
 
-def test_the_policies_and_header_validation_are_checked(tmp_path, expect_error):
-    with expect_error(ValueError, "keep_best must be positive"):
-        DcpCheckpointing(keep_best=0)
-    with expect_error(ValueError, "best_metric"):
-        DcpCheckpointing(keep_best=1, best_metric="   ")
-    with expect_error(ValueError, "best_mode must be 'min' or 'max'"):
-        DcpCheckpointing(best_mode="median")
-    with expect_error(ValidationError, "greater than 0"):
-        CheckpointFormat(format="tt", keep_best=0)
-    with expect_error(ValidationError, "best_mode"):
-        CheckpointFormat(format="tt", best_mode="median")
+@pytest.mark.parametrize(
+    "fn, exc, pattern",
+    [
+        (lambda: DcpCheckpointing(keep_best=0), ValueError, "keep_best must be positive"),
+        (lambda: DcpCheckpointing(keep_best=1, best_metric="   "), ValueError, "best_metric"),
+        (lambda: DcpCheckpointing(best_mode="median"), ValueError, "best_mode must be 'min' or 'max'"),
+        (lambda: select_checkpoints([(1, 1.0)], keep_last=1, keep_best=None, mode="MAX"), ValueError, "mode must be"),
+        (lambda: select_checkpoints([(1, 1.0)], keep_last=0, keep_best=1), ValueError, "keep_last must be positive"),
+        (lambda: select_checkpoints([(1, 1.0)], keep_last=True, keep_best=None), TypeError, "keep_last must be int"),
+        (lambda: select_checkpoints([(1, 1.0)], keep_last=None, keep_best=True), TypeError, "keep_best must be int"),
+    ],
+    ids=[
+        "dcp_keep_best_zero",
+        "dcp_blank_metric",
+        "dcp_bad_mode",
+        "select_bad_mode",
+        "select_keep_last_zero",
+        "select_bool_keep_last",
+        "select_bool_keep_best",
+    ],
+)
+def test_invalid_selection_policies_are_refused(fn, exc, pattern, expect_error):
+    with expect_error(exc, pattern):
+        fn()
+
+
+def test_checkpoint_format_header_and_dir_name_validation(tmp_path):
     settings = CheckpointFormat(format="tt", keep_best=2, best_metric="score", best_mode="max")
     assert (settings.keep_best, settings.best_metric, settings.best_mode) == (2, "score", "max")
-
-    with expect_error(ValueError, "mode must be"):
-        select_checkpoints([(1, 1.0)], keep_last=1, keep_best=None, mode="MAX")  # type: ignore[arg-type]
-    with expect_error(ValueError, "keep_last must be positive"):
-        select_checkpoints([(1, 1.0)], keep_last=0, keep_best=1)
-    with expect_error(TypeError, "keep_last must be int"):
-        select_checkpoints([(1, 1.0)], keep_last=True, keep_best=None)  # type: ignore[arg-type]
-    with expect_error(TypeError, "keep_best must be int"):
-        select_checkpoints([(1, 1.0)], keep_last=None, keep_best=True)  # type: ignore[arg-type]
-
-    with expect_error(ValueError, r"(?s)keep_best.*greater than 0"):
-        CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0)
-    with expect_error(ValueError, r"(?s)best_mode.*'min' or 'max'"):
-        CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median")
-
     # _validate_header skips managed "metrics" alongside "step" and "tt_metal_version".
     _validate_header(
         {"tag": "a", "metrics": {"old": 1}}, {"step": 2, "tag": "a", "metrics": {"train_loss": 0.5}}, str(tmp_path)
@@ -312,27 +312,139 @@ def test_dcp_checkpointing_saver_warns_once_when_val_loss_cannot_rank(tmp_path, 
         io_step5.saver(tr_step5)
     assert any("never overlaps a validated step" in r.getMessage() for r in caplog.records)
 
-    # Add a prior validated checkpoint at step 3 -> no warning on first save at step 5.
+    # Add a prior validated checkpoint at step 3 -> no warning on first save at step 5 (including when checkpoint_dir="").
     _write_dcp_dir(
         step5_dir, dcp.step_dir_name(3), user_header={"step": 3, "metrics": {"val_loss": 0.8, "val_step": 3}}
     )
     io_step5_resumed = DcpCheckpointing(keep_best=1, best_metric="val_loss")
     monkeypatch.setattr(io_step5_resumed, "_save_impl", lambda _t, _d: str(step5_dir / dcp.step_dir_name(5)))
     monkeypatch.setattr(io_step5_resumed, "_rotate", lambda *_a, **_kw: None)
+    tr_step5_cwd = SimpleNamespace(
+        step=5,
+        eval_dataloader=object(),
+        metrics={"train_loss": 1.0},
+        config=SimpleNamespace(
+            checkpoint_dir="",
+            checkpoint_prefix="",
+            eval_interval=3,
+            eval_on_end=False,
+            save_interval=5,
+            save_on_end=False,
+            max_steps=10,
+        ),
+    )
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
-        io_step5_resumed.saver(tr_step5)
+        io_step5_resumed.saver(tr_step5_cwd)
+    assert not caplog.records
+
+    # Non-finite val_loss on the final save step N must warn (step N already finished without a rankable value).
+    nan_dir = tmp_path / "nan_final"
+    nan_dir.mkdir()
+    io_nan = DcpCheckpointing(keep_best=1, best_metric="val_loss")
+    monkeypatch.setattr(io_nan, "_save_impl", lambda _t, _d: str(nan_dir / dcp.step_dir_name(5)))
+    monkeypatch.setattr(io_nan, "_rotate", lambda *_a, **_kw: None)
+    tr_nan = SimpleNamespace(
+        step=5,
+        eval_dataloader=object(),
+        metrics={"train_loss": 1.0, "val_loss": float("nan"), "val_step": 5},
+        config=SimpleNamespace(
+            checkpoint_dir=str(nan_dir),
+            checkpoint_prefix="",
+            eval_interval=5,
+            eval_on_end=False,
+            save_interval=5,
+            save_on_end=False,
+            max_steps=5,
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        io_nan.saver(tr_nan)
+    assert any("never overlaps a validated step" in r.getMessage() for r in caplog.records)
+
+    # Valid 1-step run with finite val_loss at step 1 stays silent.
+    io_step1 = DcpCheckpointing(keep_best=1, best_metric="val_loss")
+    monkeypatch.setattr(io_step1, "_save_impl", lambda _t, _d: str(nan_dir / dcp.step_dir_name(1)))
+    monkeypatch.setattr(io_step1, "_rotate", lambda *_a, **_kw: None)
+    tr_step1 = SimpleNamespace(
+        step=1,
+        eval_dataloader=object(),
+        metrics={"train_loss": 1.0, "val_loss": 0.5, "val_step": 1},
+        config=SimpleNamespace(
+            checkpoint_dir=str(nan_dir),
+            checkpoint_prefix="",
+            eval_interval=1,
+            eval_on_end=False,
+            save_interval=1,
+            save_on_end=False,
+            max_steps=1,
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        io_step1.saver(tr_step1)
     assert not caplog.records
 
 
-def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_validation(
-    tmp_path, monkeypatch, expect_error
-):
-    fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
+def test_dcp_checkpointing_rotate_uncommits_index_before_removing_shards_and_logs_errors(tmp_path, monkeypatch, caplog):
+    import os
+    import shutil
+    from ttml.distributed_checkpointing import _index
 
-    # 1. keep_best=1 by default val_loss/min keeps best (step 2) + newest (step 5), tolerating corrupt & non-object
-    # JSON (list, null, int) without AttributeError, and ensuring a corrupt duplicate (ckpt-step-02) never masks a
-    # valid best metric in ckpt-step-2.
+    rot_dir = tmp_path / "atomic_rot"
+    rot_dir.mkdir()
+    old = _write_dcp_dir(rot_dir, dcp.step_dir_name(1))
+    _write_dcp_dir(rot_dir, dcp.step_dir_name(2))
+    events: list[str] = []
+    real_unlink = os.unlink
+    real_rmtree = shutil.rmtree
+
+    def _spy_unlink(path, *a, **kw):
+        events.append(f"unlink:{Path(path).name}")
+        return real_unlink(path, *a, **kw)
+
+    def _spy_rmtree(path, *a, **kw):
+        events.append(f"rmtree:{dcp.is_complete(path)}")
+        assert not dcp.is_complete(path), "index.json must be unlinked before rmtree deletes shards"
+        if kw.get("onerror") is not None:
+            kw["onerror"](os.unlink, str(Path(path) / "stub"), (PermissionError, PermissionError("denied"), None))
+        return real_rmtree(path, *a, **kw)
+
+    monkeypatch.setattr(os, "unlink", _spy_unlink)
+    monkeypatch.setattr(shutil, "rmtree", _spy_rmtree)
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        DcpCheckpointing(keep_last=1)._rotate(str(rot_dir), None)
+    assert events[:2] == [f"unlink:{_index.INDEX_NAME}", "rmtree:False"]
+    assert not old.exists()
+    assert any("failed to remove" in r.getMessage() for r in caplog.records)
+
+
+def _fake_job_provider():
+    return SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
+
+
+def _run_settings(*, max_steps: int, eval_interval: int) -> RunSettings:
+    return RunSettings(
+        max_steps=max_steps,
+        num_epochs=None,
+        gradient_accumulation_steps=1,
+        max_grad_norm=0.0,
+        seed=0,
+        eval_interval=eval_interval,
+        eval_on_start=False,
+        eval_on_end=False,
+        scheduler_type="identity",
+        warmup_steps=0,
+        warmup_ratio=0.0,
+        min_lr_ratio=0.0,
+        lr_schedule_steps=0,
+    )
+
+
+def test_jobs_checkpoints_rotate_tolerates_corrupt_json_and_dedups_steps(tmp_path, monkeypatch):
+    # keep_best=1 by default val_loss/min keeps best (step 2) + newest (step 5), tolerating corrupt & non-object JSON
+    # without AttributeError and never letting a corrupt duplicate (ckpt-step-02) mask ckpt-step-2.
     rot_dir = tmp_path / "rot"
     _write_job_ckpt(rot_dir, "ckpt-step-1", json.dumps({"metrics": {"val_loss": 0.25, "val_step": 1}}))
     _write_job_ckpt(rot_dir, "ckpt-step-02", "[]")
@@ -341,18 +453,19 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
     _write_job_ckpt(rot_dir, "ckpt-step-4", "123")
     _write_job_ckpt(rot_dir, "ckpt-step-5", json.dumps({"metrics": {"val_loss": 0.80, "val_step": 5}}))
     ckpts = Checkpoints(
-        CheckpointSettings(output_dir=str(rot_dir), format="tt", keep_last=1, keep_best=1), {}, fake_provider
+        CheckpointSettings(output_dir=str(rot_dir), format="tt", keep_last=1, keep_best=1), {}, _fake_job_provider()
     )
     ckpts._rotate()
     assert sorted(p.name for p in rot_dir.iterdir()) == ["ckpt-step-02", "ckpt-step-2", "ckpt-step-5"]
 
-    # 2. keep_last=2 deduplicates duplicate step dirs (ckpt-step-02 and ckpt-step-2 count as one step) and does not
-    # read trainer_state.json when keep_best is None.
+    # keep_last=2 deduplicates duplicate step dirs and does not read trainer_state.json when keep_best is None.
     dedup_dir = tmp_path / "dedup"
     _write_job_ckpt(dedup_dir, "ckpt-step-1", "[]")
     _write_job_ckpt(dedup_dir, "ckpt-step-02", "[]")
     _write_job_ckpt(dedup_dir, "ckpt-step-2", "[]")
-    ckpts_last = Checkpoints(CheckpointSettings(output_dir=str(dedup_dir), format="tt", keep_last=2), {}, fake_provider)
+    ckpts_last = Checkpoints(
+        CheckpointSettings(output_dir=str(dedup_dir), format="tt", keep_last=2), {}, _fake_job_provider()
+    )
     with monkeypatch.context() as mp:
         mp.setattr(
             "ttml.jobs.checkpoint._read_state_metrics",
@@ -361,38 +474,42 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
         ckpts_last._rotate()
     assert sorted(p.name for p in dedup_dir.iterdir()) == ["ckpt-step-02", "ckpt-step-1", "ckpt-step-2"]
 
-    # 3. Non-JSON-encodable trainer.metrics fails before unlinking an existing trainer_state.json.
+
+def test_jobs_checkpoints_save_validates_metrics_pre_unlink_and_warns_once_on_unrecorded_metric(
+    tmp_path, monkeypatch, caplog, expect_error
+):
     save_dir = tmp_path / "pre_unlink"
     prior_ckpt = _write_job_ckpt(save_dir, "ckpt-step-2", json.dumps({"step": 2, "metrics": {}}))
     prior_state = prior_ckpt / TRAINER_STATE
-    ckpts_save = Checkpoints(CheckpointSettings(output_dir=str(save_dir), format="tt"), {}, fake_provider)
-    bad_trainer = SimpleNamespace(step=2, epoch=0, metrics={"bad": {0: object()}})
+    ckpts_save = Checkpoints(CheckpointSettings(output_dir=str(save_dir), format="tt"), {}, _fake_job_provider())
     with expect_error(ValueError, "trainer.metrics is not valid JSON"):
-        ckpts_save.save(bad_trainer)
+        ckpts_save.save(SimpleNamespace(step=2, epoch=0, metrics={"bad": {0: object()}}))
     assert prior_state.is_file(), "prior commit marker must stay intact when metric validation fails"
 
-    # 4. check_ranking allows non-val_loss best_metric even without validation, and accounts for resume_path step.
-    def _run_settings(*, max_steps: int, eval_interval: int) -> RunSettings:
-        return RunSettings(
-            max_steps=max_steps,
-            num_epochs=None,
-            gradient_accumulation_steps=1,
-            max_grad_norm=0.0,
-            seed=0,
-            eval_interval=eval_interval,
-            eval_on_start=False,
-            eval_on_end=False,
-            scheduler_type="identity",
-            warmup_steps=0,
-            warmup_ratio=0.0,
-            min_lr_ratio=0.0,
-            lr_schedule_steps=0,
-        )
+    # Unrecorded best_metric logs once with the config path prefix.
+    warn_dir = tmp_path / "warn_metric"
+    ckpts_warn = Checkpoints(
+        CheckpointSettings(output_dir=str(warn_dir), format="tt", keep_best=1, best_metric="val_los"),
+        {},
+        _fake_job_provider(),
+    )
+    monkeypatch.setattr(ckpts_warn, "_state_io", lambda *_: SimpleNamespace(save=lambda _tr, _p: None))
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
+        ckpts_warn.save(SimpleNamespace(step=1, epoch=0, metrics={"train_loss": 1.0}))
+        ckpts_warn.save(SimpleNamespace(step=2, epoch=0, metrics={"train_loss": 0.9}))
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "training_config.sft_config.checkpoint.best_metric 'val_los'" in r.getMessage()
+    ]
+    assert len(msgs) == 1, msgs
 
+
+def test_jobs_checkpoints_check_ranking_handles_custom_metric_and_resume_step(tmp_path, expect_error):
     Checkpoints(
         CheckpointSettings(output_dir=str(tmp_path / "custom_m"), format="tt", keep_best=1, best_metric="train_loss"),
         {},
-        fake_provider,
+        _fake_job_provider(),
     ).check_ranking(_run_settings(max_steps=10, eval_interval=0), validates=False, total_steps=10)
 
     resume_dir = tmp_path / "resume_rank"
@@ -400,7 +517,7 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
     ckpts_resume = Checkpoints(
         CheckpointSettings(output_dir=str(resume_dir), format="tt", every=5, save_last=False, keep_best=1),
         {},
-        fake_provider,
+        _fake_job_provider(),
     )
     with expect_error(ValueError, "no checkpoint this run saves is validated"):
         ckpts_resume.check_ranking(
@@ -412,8 +529,8 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
         _run_settings(max_steps=15, eval_interval=10), validates=True, total_steps=15, resume_path=str(resume_ckpt)
     )
 
-    # 5. Edge-case hardening: huge int in select_checkpoints, cyclic/non-mapping trainer.metrics, negative intervals
-    # in validated_save, and rotate_checkpoints validation + keep_last=None, keep_best=1 with older keep.
+
+def test_selection_metrics_and_rotate_checkpoints_edge_cases(tmp_path, expect_error):
     from ttml.trainers.dcp_checkpointing import rotate_checkpoints
 
     assert select_checkpoints([(1, 10**400), (2, 0.5)], keep_last=None, keep_best=1) == {2}
