@@ -43,7 +43,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, SP_AXIS, TP_AXIS, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
@@ -136,8 +136,10 @@ def _token_rows(mesh_device, per_dev: list) -> torch.Tensor:
 class _AckSink:
     def __init__(self):
         self.layers = []
+        self.records = []
 
-    def layers_completed(self, start, end, *_):
+    def layers_completed(self, start, end, *key):
+        self.records.extend((layer, *key) for layer in range(start, end))
         self.layers += list(range(start, end))
 
 
@@ -155,13 +157,21 @@ class _Rig:
         use_trace: bool,
         names: list,
         num_users: int = 1,
+        plan=None,
+        model_cfg=GLM54ReducedConfig,
+        mtp_levels: int = 0,
     ):
         self.mesh, self.config, self.use_trace = mesh_device, config, use_trace
         schedule = pass_schedule(config)
         self.rt, self.caches, self.sinks, self.taps = {}, {}, {}, {}
         for name in names:
-            first_pos, n_pos = (0, len(schedule)) if name == "U" else STAGES[name]
-            rs = schedule.rank_slice(first_pos, n_pos)
+            if isinstance(name, int):
+                rs = plan.rank_slice(name)
+                first, last = name == 0, name + 1 == plan.num_stages
+            else:
+                first_pos, n_pos = (0, len(schedule)) if name == "U" else STAGES[name]
+                rs = schedule.rank_slice(first_pos, n_pos)
+                first, last = first_pos == 0, first_pos + n_pos == len(schedule)
             loop_passes = None if name == "U" else rs.loop_passes
             rt_config = TtGlm54RuntimeConfig(
                 num_layers=rs.num_layers,
@@ -175,26 +185,30 @@ class _Rig:
                 topology=per_axis_topology(device_params["fabric_config"]),
                 capacity_factor=8,
                 gate_fallback_mode=GateComputeMode.DEVICE_FP32,
-                model_cfg=GLM54ReducedConfig,
+                model_cfg=model_cfg,
                 moe_impl=glm54_moe_impl(),
                 routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
                 sparse_kv_cache_format=FORMAT,
                 use_trace=use_trace,
                 tp_shard_kv=True,
                 first_layer_idx=rs.first_layer,
-                is_first_rank=first_pos == 0,
-                is_last_rank=first_pos + n_pos == len(schedule),
+                is_first_rank=first,
+                is_last_rank=last,
+                visit_plan=plan if isinstance(name, int) else None,
                 loop_passes=loop_passes,
                 loop_gates=weights.gates,
+                mtp_levels=mtp_levels,
             )
             sd = weights.state_dict
             state_dict = {
+                **{k: v for k, v in sd.items() if k in ("norm_weight", "lm_head_weight")},
                 "embed_weight": sd["embed_weight"],
                 "layers": sd["layers"][rs.first_layer : rs.first_layer + rs.num_layers],
             }
             rt = TtGlm54Runtime(mesh_device, config, state_dict, rt_config)
             types = stage_indexer_types(config, loop_passes or ())
-            n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
+            n_mtp = mtp_levels if last else 0  # MTP's layer takes the slots after the stage's own.
+            n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers + n_mtp] if t == "full")
             slots = rt_config.cache_num_users
             # Pass-2 stages defer the alignment check until migration export.
             cache_seq = rt.model.kv_cache_seq_len
@@ -208,7 +222,7 @@ class _Rig:
                     mesh_shape=list(mesh_device.shape),
                     sp_axis=SP_AXIS,
                     tp_axis=TP_AXIS,
-                    num_kvpe_cache_layers=rs.num_layers,
+                    num_kvpe_cache_layers=rs.num_layers + n_mtp,
                     num_users=slots,
                     bank_aligned=aligned,
                 ),
@@ -236,7 +250,8 @@ class _Rig:
                 rt.capture_trace(self.caches[name])
             elif "U" in names:
                 taps = self.taps[name] = []
-                rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
+                for view in rt._visits.values() or [rt]:
+                    view._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
             self.rt[name] = rt
 
     def release(self):
@@ -304,21 +319,25 @@ def _check_g2_completion(rig):
         block._ffn_half = checked_ffn
 
 
-_stage_mesh = pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=GLM54Adapter.l1_small_size
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        )
-    ],
-    indirect=["mesh_device", "device_params"],
-)
+def _mesh_8x4(l1_small_size):
+    return pytest.mark.parametrize(
+        "mesh_device, device_params, num_links",
+        [
+            pytest.param(
+                (8, 4),
+                torus_xy_device_params(
+                    fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=l1_small_size
+                ),
+                2,
+                marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+                id="torus-xy-8x4",
+            )
+        ],
+        indirect=["mesh_device", "device_params"],
+    )
+
+
+_stage_mesh = _mesh_8x4(GLM54Adapter.l1_small_size)
 
 
 def _upload(mesh_device, host: ttnn.Tensor) -> ttnn.Tensor:
@@ -704,3 +723,205 @@ def test_glm54_media_stages(mesh_device, device_params, num_links):
                 feeds[trace] = run_stage(name, rig, feeds[trace], expected)
             finally:
                 rig.release()
+
+
+class _VisitConfig(GLM54ReducedConfig):
+    NUM_LAYERS = 8
+    LOOP_FIRST_LAYER = 2
+    LOOP_LAST_LAYER = 5
+    INDEX_TOPK_PATTERN = "FSFFSFFS"  # The third stage starts inside the loop's second top-k group.
+
+
+def _random_mtp(monkeypatch, tmp_path, config, model_cfg, state_dict):
+    """Seeded MTP weights for every runtime built after this, and the tail MTP needs on the last stage."""
+    from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_norm_weight, glm_random_layer_state_dict
+    from models.demos.deepseek_v3_d_p.tests.mtp_prefill.conftest import random_mtp_state_dict
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
+    from models.demos.deepseek_v3_d_p.tt.runners import weight_categories
+
+    layer = enable_mtp_indexer_slot(config)
+    mtp = MTPConfig.from_hf_config(config, num_levels=1)
+    assert mtp.mtp_layer_idx == layer
+    moe = state_dict["layers"][-1]
+    weights = {
+        "mtp": random_mtp_state_dict(mtp),
+        "layer": glm_random_layer_state_dict(
+            config, model_cfg, layer, TOKEN_SEED, experts=(moe["routed_expert_weights"], moe["shared_expert_weights"])
+        ),
+    }
+    state_dict.update(
+        norm_weight=glm_norm_weight(config.hidden_size, TOKEN_SEED), lm_head_weight=state_dict["embed_weight"]
+    )
+    build = TtGlm54Runtime._build_mtp_predictor
+
+    def build_predictor(self):
+        # The builder derives MTP's cache from the trunk's, which these stages do not have.
+        self.config.weight_cache_path = tmp_path / "trunk"
+        try:
+            build(self)
+        finally:
+            self.config.weight_cache_path = None
+
+    monkeypatch.setattr(TtGlm54Runtime, "_build_mtp_predictor", build_predictor)
+    monkeypatch.setattr(TtGlm54Runtime, "_mtp_config_and_cache", lambda self, k: (mtp, tmp_path / "mtp"))
+    monkeypatch.setattr(TtGlm54Runtime, "_can_build_missing_cache", lambda self: True)
+    monkeypatch.setattr(weight_categories, "load_mtp_state_dict", lambda *args: weights)
+
+
+def _mtp_planes(rig, name, chunks) -> list[torch.Tensor]:
+    """MTP's KV and index keys in every slot, on every chip: the last layer plane of each user."""
+    caches, users = rig.caches[name], 1 + max(slot for slot, _, _ in chunks)
+    planes = []
+    for t in _raw(caches.kvpe.storage) + _raw(caches.index):
+        t = _bits(t)
+        layers = t.shape[0] // users
+        planes += [t[slot * layers + layers - 1] for slot in range(users)]
+    return planes
+
+
+# Several models with MTP share this mesh, which takes more semaphores than the one model a serving mesh holds.
+@_mesh_8x4(2 * GLM54Adapter.l1_small_size)
+@pytest.mark.timeout(0)
+def test_glm54_visits_on_device(mesh_device, device_params, num_links, monkeypatch, tmp_path):
+    """Every eager block and MTP's KV match U. Replay both visits on one model after another lane used the same scratch."""
+    from models.demos.common.prefill.runners.visit_plan import owner_visits, streamed
+    from models.demos.deepseek_v3_d_p.tests.glm54_weights import Glm54Weights
+    from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+
+    if not is_blackhole():
+        pytest.skip("GLM DSA ops are Blackhole-only")
+    cfg = _VisitConfig
+    t0 = time.perf_counter()
+    mesh_device.enable_program_cache()
+    config = glm54_reduced_config(SEQ)
+    config.num_hidden_layers = cfg.NUM_LAYERS
+    config.loop_first_layer, config.loop_last_layer = cfg.LOOP_FIRST_LAYER, cfg.LOOP_LAST_LAYER
+    config.indexer_types = cfg.indexer_types()
+    # As in glm54_pp8, a chunk every two rounds returns to a loop stage five rounds later, so three share the loop.
+    plan = streamed(owner_visits(pass_schedule(config), config.indexer_types, (2, 4, 6)), 2, (0, 1, 2, 6, 7, 8))
+    assert plan.depth == 3
+    stages = plan.num_stages
+    weights = Glm54Weights(
+        glm_random_transformer_state_dict(config, cfg, 8, seed=TOKEN_SEED, share_experts=True),
+        GLM54Adapter().loop_gate_weights(config),
+    )
+    _random_mtp(monkeypatch, tmp_path, config, cfg, weights.state_dict)
+    _stage("visit weights ready", t0)
+    chunks = [(0, 0, CHUNK), (1, 0, CHUNK), (0, CHUNK, 2 * CHUNK), (0, 2 * CHUNK, 2 * CHUNK + 3008), (0, 0, CHUNK)]
+    gen = torch.Generator().manual_seed(TOKEN_SEED)
+    tokens = [
+        torch.randint(0, config.vocab_size, (end - start,), generator=gen).tolist() + [0] * (CHUNK - end + start)
+        for _, start, end in chunks
+    ]
+    # Each chip's last rows predict from ids past its block, the last chip's from past the chunk. A partial chunk has
+    # none: MTP then takes the token the trunk generates.
+    levels = [int(end - start == CHUNK) for _, start, end in chunks]
+    ahead = [
+        (
+            torch.randint(0, config.vocab_size, (num_mtp_tokens(1),), generator=gen).tolist()
+            if provided
+            else [MTP_PAD_TOKEN_ID] * num_mtp_tokens(1)
+        )
+        for provided in levels
+    ]
+    # The visits in the order of their rounds. The last chunk reuses slot 0, so it waits for the others in a new epoch.
+    epochs = [range(0, 4), range(4, 5)]
+    operations = [
+        (i, n % plan.depth, epoch[n])
+        for epoch in epochs
+        for _, i, n in sorted(
+            (n * plan.interval + t, i, n) for n in range(len(epoch)) for i, t in enumerate(plan.starts)
+        )
+    ]
+    args = (mesh_device, device_params, num_links, config, weights)
+    opts = dict(plan=plan, num_users=2, model_cfg=cfg, mtp_levels=1)
+    feeds, expected, caches = {}, {}, {}
+
+    def inputs(rt, i, c):
+        if not i:
+            view = rt._visits[0] if rt._visits else rt
+            return [view.make_chunk_input(tokens[c]), view.make_mtp_tokens_input(tokens[c] + ahead[c])]
+        return [_upload(mesh_device, x) for x in feeds[i - 1, c]]
+
+    # U runs its normal pre-sends. Every cut must preserve its attention grid.
+    rig = _Rig(*args, use_trace=False, names=["U", *range(stages)], **opts)
+    try:
+        _stage("eager visit owners compiled", t0, mesh_device)
+        undivided = rig.rt["U"]
+        for c, key in enumerate(chunks):
+            ids, mtp_tokens = inputs(undivided, 0, c)
+            undivided.prefill_chunk(ids, rig.caches["U"], *key, mtp_tokens=mtp_tokens, provided_levels=levels[c])
+            expected[c] = list(rig.taps["U"])
+            rig.taps["U"].clear()
+        for i, lane, c in operations:
+            v = plan.visits[i]
+            s = v.stage
+            rt = rig.rt[s]
+            out = rt.run_visit(i, lane, inputs(rt, i, c), rig.caches[s], *chunks[c], provided_levels=levels[c])
+            feeds[i, c] = [ttnn.from_device(t) for t in out]
+            taps = rig.taps[s]
+            assert len(taps) == v.stop - v.start
+            for pos, (layer, h) in enumerate(taps, v.start):
+                ref_layer, ref = expected[c][pos]
+                assert layer == ref_layer
+                for chip, (got, want) in enumerate(zip(h, ref, strict=True)):
+                    assert_equal(
+                        want, got, name=f"visit {i} chunk {c} pos {pos} layer {layer} chip {chip}", bitwise=True
+                    )
+                assert all(torch.isfinite(t.float()).all() for t in h), (i, c, pos)
+            taps.clear()
+        for s in range(stages):
+            assert all(x is None for x in rig.rt[s]._live)
+            caches[s] = _cache_bits(rig.caches[s], rig.rt[s].model)
+        for got, want in zip(*(_mtp_planes(rig, name, chunks) for name in (stages - 1, "U")), strict=True):
+            assert want.any() and torch.equal(got, want), "MTP's KV differs from the undivided model's"
+    finally:
+        rig.release()
+    del rig, rt, undivided, out
+    expected.clear()
+    gc.collect()
+    _stage("eager visits match every block", t0)
+    # Give one traced owner the mesh at a time. Feed it the actual eager wire tensors in schedule order.
+    for s in range(stages):
+        rig = _Rig(*args, use_trace=True, names=[s], **opts)
+        try:
+            rt = rig.rt[s]
+            _stage(f"stage {s} visits captured", t0, mesh_device)
+            rig.sinks[s].records.clear()
+            acks = []
+            own = [op for op in operations if plan.visits[op[0]].stage == s]
+            waiting = {}
+            for n, (i, lane, c) in enumerate(own):
+                v = plan.visits[i]
+                # The next chunk of the stage's other visit waits in that visit's input buffers meanwhile.
+                for j, _, d in own[n + 1 :]:
+                    if j != i and j not in waiting:
+                        waiting[j] = d
+                        for src, dst in zip(inputs(rt, j, d), rt.visit_inputs(j), strict=True):
+                            ttnn.copy(src, dst)
+                last = i + 1 == len(plan.visits)  # MTP completes at the position after the schedule.
+                acks.extend((pos, *chunks[c]) for pos in range(v.start, v.stop + last))
+                arrived = waiting.pop(i, None) == c
+                out = rt.run_visit(
+                    i,
+                    lane,
+                    rt.visit_inputs(i) if arrived else inputs(rt, i, c),
+                    rig.caches[s],
+                    *chunks[c],
+                    provided_levels=levels[c],
+                )
+                assert len(out) == len(feeds[i, c])
+                for j, (got, ref) in enumerate(zip(out, feeds[i, c])):
+                    want = _upload(mesh_device, ref)
+                    assert _same(_raw(got), _raw(want)), (i, c, j)
+                    del want
+                for j, d in waiting.items():
+                    for k, (got, want) in enumerate(zip(rt.visit_inputs(j), inputs(rt, j, d), strict=True)):
+                        assert _same(_raw(got), _raw(want)), f"visit {i} changed input {k} of visit {j}, chunk {d}"
+            assert rig.sinks[s].records == acks
+            assert _same(caches[s], _cache_bits(rig.caches[s], rt.model)), s
+            del rt, out
+        finally:
+            rig.release()
+        gc.collect()

@@ -132,7 +132,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
+    for knob in ("PREFILL_VISIT_PLAN", "PREFILL_LOOP_RETURN_INTERFACE", "PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -180,7 +180,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
                 # its verdict, "none" writes none.
                 verdict = os.environ.get("TEST_OUTPUT_CHECK", "ok")
                 last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
-                if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
+                terminal = int(os.environ.get("PREFILL_STAGE_HOSTS", "1").split(",")[-1])
+                if rank > last - terminal and os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and verdict != "none" and str(rank) != os.environ.get("TEST_SKIP_CHECK_RANK"):
                     f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
@@ -1353,7 +1354,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(len(producer_mpi), 1)
         self.assertEqual(producer_mpi[0]["args"][producer_mpi[0]["args"].index("-np") + 1], "1")
         producer = self.one_record(records, "producer")["env"]
-        self.assertEqual(producer["TEST_MPI_HOST"], "worker0:1,worker1:1,worker2:1,worker3:1")
+        self.assertEqual(producer["TEST_MPI_HOST"], "worker0:1")  # runner rank 0's host alone
         self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
         self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
@@ -1536,11 +1537,55 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
-    def test_glm54_runs_sc4_and_sc1_only(self):
+    def test_glm54_visits(self):
+        result, records = self.run_harness(
+            "glm54", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env={"TEST_READY_RANKS": "12"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("runner", "producer"):
+            env = self.one_record(records, name)["env"]
+            self.assertEqual(env["PREFILL_VISIT_PLAN"], "glm54_pp8")
+            self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+            self.assertEqual(env["PREFILL_MTP_LEVELS"], "1")
+            self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "7")
+        self.assertNotIn(",", env["TEST_MPI_HOST"])
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
+        self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
+        self.assertIn("PREFILL_LOOP_RETURN_INTERFACE", runner)
+
+    def test_glm54_has_no_4x4_stages_on_one_galaxy(self):
         result, records = self.run_harness("glm54", config="sc1_4x4")
         self.assertEqual(result.returncode, 2)
         self.assertIn("glm54 does not support config 'sc1_4x4'", result.stderr)
         self.assertFalse(records)
+
+    def test_glm54_4x4_stages_probe_the_cache_of_their_weights(self):
+        """The released checkpoint unless only PREFILL_HF_MODEL is set, which selects GLM-5.3 weights. The harness has
+        a GLM-5.3 cache and no GLM-5.4 one, so a launch with the released weights must stop at the probe."""
+        mine = {"PREFILL_HF_MODEL": None, "PREFILL_TTNN_CACHE": None, "TT_GLM54_PREFILL_TTNN_CACHE": "/mine"}
+        for weights in ({"PREFILL_HF_MODEL": None}, {"GLM54_HF_MODEL": "/weights/GLM-5.4"}, mine):
+            with self.subTest(weights=weights):
+                result, records = self.run_harness(
+                    "glm54",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    extra_env={"TEST_READY_RANKS": "12"} | weights,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                cache = "/mine/" if weights is mine else ""
+                self.assertIn(f"{cache}glm_5_4_bh_16dev/4x4", result.stdout + result.stderr)
+                self.assertFalse([record for record in records if record["kind"] == "runner"])
+
+    def test_glm54_requires_both_terminal_seam_hosts(self):
+        result, _ = self.run_harness(
+            "glm54",
+            config="sc4_rr",
+            hosts=self.SC4_HOSTS,
+            extra_env={"TEST_READY_RANKS": "12", "TEST_SKIP_CHECK_RANK": "10"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rank 10", result.stdout + result.stderr)
 
     def test_runner_failure_after_successful_producer_fails(self):
         result, records = self.run_harness("glm53", runner_rc=17)

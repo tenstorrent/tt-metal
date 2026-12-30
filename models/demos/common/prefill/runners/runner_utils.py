@@ -61,6 +61,16 @@ def install_crash_diagnostics() -> None:
     threading.excepthook = _thread_hook
 
 
+def exit_rank() -> None:
+    """End the process on the exception being handled, reported as an uncaught one, without any teardown.
+
+    For a host that shares its mesh: freeing devices and services is collective, and the other host is not there.
+    """
+    sys.excepthook(*sys.exc_info())
+    sys.stdout.flush()
+    os._exit(1)
+
+
 def _create_fabric_router_config(max_payload_size):
     config = ttnn._ttnn.fabric.FabricRouterConfig()
     config.max_packet_payload_size_bytes = max_payload_size

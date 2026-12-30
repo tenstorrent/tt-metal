@@ -17,7 +17,8 @@ the splice's buffers before the capture and ``prefill_chunk`` stages each chunk'
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from copy import copy
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +27,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef, PrefillChunk
+from models.demos.common.prefill.runners.visit_plan import VisitPlan
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaGrid, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
@@ -39,6 +41,7 @@ class TtGlm54RuntimeConfig(TtPrefillRuntimeConfig):
     loop_passes: Optional[tuple] = None
     # The damp gates' host weights, one dict per loop pass (reference.glm_5_4.synthetic_gates form).
     loop_gates: Optional[list] = None
+    visit_plan: Optional[VisitPlan] = None
 
     @classmethod
     def extend(cls, base: TtPrefillRuntimeConfig, **loop_fields) -> "TtGlm54RuntimeConfig":
@@ -62,6 +65,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_kv_layers = None
         self._loop_sender = None
         self._loop_handoff_in = None
+        self._visits = {}
         super().__init__(mesh_device, hf_config, state_dict, config)
         self.media_embedding_reader = self.model.media_embedding_reader = media_embedding_reader
 
@@ -77,7 +81,9 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # The gates are host bf16 weights, never in the TTNN cache; they join the (cache-only) state dict here, after
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
-        return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
+        return super()._new_model(
+            loop_passes=self.config.loop_passes, split_loop=self.config.visit_plan is not None, **kwargs
+        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
@@ -147,6 +153,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
         write_kvpe_copy(kv_caches.kvpe.storage, kvpe_rows, metadata, self._loop_handoff, **self._loop_kv_layers)
 
     def compile(self, kv_caches: MlaKvCaches) -> None:
+        if self.config.visit_plan is not None:
+            self._compile_visits(kv_caches, self.config.visit_plan)
+            self.compiled = True
+            return
         self._build_loop_handoff(kv_caches)
         cfg = self.config
         if self.media_embedding_reader is not None and cfg.is_first_rank and cfg.use_trace:
@@ -173,7 +183,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
             raise ValueError("media refs need a media_embedding_reader")
 
     def set_layer_completion_sink(self, sink) -> None:
-        super().set_layer_completion_sink(sink)
+        for view in self._visits.values():
+            view.set_layer_completion_sink(sink)
+        if not self._visits:
+            super().set_layer_completion_sink(sink)
         self.model.chunk_failure_sink = sink
 
     def set_chunk_failure_sink(self, sink) -> None:
@@ -184,6 +197,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
         """The runner's pre-close hook: the shared release, then the splice's buffers and the media embedding reader.
         Idempotent. A failed close is logged, not raised, so it cannot abort device teardown."""
         try:
+            if self._visits:
+                self.release_captures()
+                for view in self._visits.values():
+                    view.release_trace()
             super().release_trace()
         finally:
             try:
@@ -199,6 +216,163 @@ class TtGlm54Runtime(TtPrefillRuntime):
                         reader.close()
                     except Exception:
                         logger.exception("[glm54] closing the media embedding reader")
+
+    def _compile_visits(self, caches: MlaKvCaches, plan: VisitPlan) -> None:
+        """Bind one execution context per visit before capture. Blocks, weights, history and KV stay on the owner."""
+        cfg = self.config
+        if cfg.forward_chunks != 1 or cfg.dflash_enabled or self.media_embedding_reader or self.compiled:
+            raise ValueError("visits require a fresh, single-chunk GLM runtime without media")
+        stage = next(s for s in range(plan.num_stages) if plan.rank_slice(s).first_layer == cfg.first_layer_idx)
+        if cfg.loop_passes:
+            self.model.visit_gate = self.make_placeholder_activation()
+        self._retained = {}  # What each visit of a revisited stage leaves for, or takes from, its lane.
+        revisited = len(plan.local(stage)) == 2
+        kept = [*self.model.loop_index_sets, *([self.model.visit_gate] if self.model.loop_gates else [])]
+        self._saved = [[ttnn.zeros_like(t) for t in kept if revisited] for _ in range(plan.depth)]
+        self._live = [None] * plan.depth
+
+        for i, visit in enumerate(plan.visits):
+            if visit.stage != stage:
+                continue
+            # Fork before compile creates any controller, persistent input, metadata or output.
+            # The underlying layer objects are shared, so re-bind their controller before capture.
+            view = copy(self)
+            view._visits = {}
+            view.config = replace(cfg, visit_plan=None, is_first_rank=i == 0, is_last_rank=i + 1 == len(plan.visits))
+            model = view.model = copy(self.model)
+            model.is_first_rank = view.config.is_first_rank
+            model.is_last_rank = view.config.is_last_rank
+            if not model.is_last_rank:
+                model.mtp_predictor = view.mtp_predictor = None
+            model.visit = visit
+            if revisited:
+                if model.loop_gates and self._visits:
+                    # The next chunk of the first visit may wait in that visit's gate input while this one runs.
+                    model.visit_gate = self.make_placeholder_activation()
+                self._retained[i] = [*model.loop_index_sets, *([model.visit_gate] if model.loop_gates else [])]
+            model.successor = None if model.is_last_rank else plan.visits[i + 1]
+            calls = plan.schedule.passes[visit.start : visit.stop]
+            model.steps = [
+                step
+                for step in model.steps
+                if (step.layer if step.kind == "layer" else self.hf_config.loop_last_layer, step.loop_pass) in calls
+            ]
+            if tuple((s.layer, s.loop_pass) for s in model.steps if s.kind == "layer") != calls:
+                raise ValueError(f"model steps disagree with {visit}")
+            self._visits[i] = view
+            view.compile(caches)
+
+    def _dispatching_full_layers(self):
+        # Pass 2 never takes the full indexer's long-context path, so a visit skips the layers it runs only then.
+        indexed = {s.layer for s in self.model.steps if s.loop_pass != 2}
+        layers = enumerate(self.model.layers, self.config.first_layer_idx)
+        skipped = {id(block.mla) for i, block in layers if i not in indexed} if self.model.visit is not None else ()
+        yield from (mla for mla in super()._dispatching_full_layers() if id(mla) not in skipped)
+
+    def capture_trace(self, kv_caches: MlaKvCaches) -> None:
+        if not self._visits:
+            return super().capture_trace(kv_caches)
+        try:
+            for view in self._visits.values():
+                view.model.set_trace_controller(view._controller)
+                view.capture_trace(kv_caches)
+                view._extras_are_caller_filled = not view.config.is_first_rank
+                view.claim_persistent_overhang()
+                view.claim_persistent_input()
+        except BaseException:
+            self.release_captures()
+            raise
+
+    def release_captures(self) -> None:
+        for view in self._visits.values():
+            view.release_captures()
+        super().release_captures()
+
+    def visit_inputs(self, index: int) -> list:
+        """The fixed buffers a traced visit reads, in wire order. A chunk may wait in them for its turn. They exist
+        from compile() on, so no trace uses them as scratch."""
+        view = self._visits[index]
+        extras = [view._trace_mtp_tokens] if view.config.is_first_rank else view._persistent_extras()
+        gate = [view.model.visit_gate] if view.model.visit.gate_input else []
+        return [t for t in (view._trace_input, *extras, *gate) if t is not None]
+
+    def run_visit(
+        self,
+        index: int,
+        lane: int,
+        inputs: list,
+        caches: MlaKvCaches,
+        slot: int,
+        start: int,
+        end: int,
+        *,
+        provided_levels: int = 0,
+    ) -> list:
+        """Run one visit. Inputs stay the caller's. Outputs are borrowed until the next operation on this rank.
+
+        Wire order is activation, optional MTP ids, inherited indices, then gate input. MTP ids stay
+        with the chunk up to the terminal visit. Lane selects a saved copy outside the captured body.
+        """
+        view = self._visits[index]
+        model = view.model
+        visit = model.visit
+        key = (slot, start, end)
+        retained = self._retained.get(index, [])
+        returning = bool(retained) and model.steps[0].loop_pass == 2
+        if self._live[lane] != (key if returning else None):
+            raise ValueError(f"visit {index} chunk {key} conflicts with lane {lane} holding {self._live[lane]}")
+        ids = int(bool(view.config.mtp_levels)) * (1 if model.is_first_rank else 2)
+        if len(inputs) != 1 + ids + visit.num_extras:
+            raise ValueError(f"unexpected {len(inputs)} inputs for {visit}")
+        if returning:
+            for src, dst in zip(self._saved[lane], retained):
+                ttnn.copy(src, dst)
+        record = key + ((provided_levels,) if ids == 2 else ())
+        metadata = view._meta_words_dev(record) if view.config.use_trace else None
+        if view.config.use_trace:
+            buffers = self.visit_inputs(index)
+            for src, dst in zip(inputs, buffers, strict=True):
+                if src is not dst:
+                    ttnn.copy(src, dst)
+            inputs = buffers
+        else:
+            if visit.gate_input:
+                ttnn.copy(inputs[-1], model.visit_gate)
+            inputs = [ttnn.clone(t) for t in inputs]
+        out = view.prefill_chunk(
+            inputs[0],
+            caches,
+            *key,
+            metadata_msg=metadata,
+            provided_levels=provided_levels,
+            mtp_tokens=inputs[1] if ids == 1 else None,
+            mtp_id_segments=tuple(inputs[1:3]) if ids == 2 else (),
+            indexer_indices=inputs[1 + ids] if visit.seed is not None else None,
+        )
+        if returning:
+            self._live[lane] = None
+        elif retained:
+            for src, dst in zip(retained, self._saved[lane]):
+                ttnn.copy(src, dst)
+            self._live[lane] = key
+        return self._visit_segments(view, out)
+
+    @staticmethod
+    def _visit_segments(view, out) -> list:
+        """A visit's outputs in wire order."""
+        if out is None:
+            return []
+        segments = list(out) if isinstance(out, list) else [out]
+        if view.forwards_indexer_indices:
+            segments.append(view.outbound_indexer_indices)
+        if view.model.successor.gate_input:
+            segments.append(view.model.visit_gate)
+        return segments
+
+    def visit_outputs(self, index: int) -> list:
+        """The fixed buffers a traced visit leaves its outputs in, as run_visit returns them."""
+        view = self._visits[index]
+        return self._visit_segments(view, view.trace_send_segments)
 
     def _warm_chunk_kwargs(self) -> dict:
         """The eager warm-up chunk of a receiving stage takes a zero loop handoff."""

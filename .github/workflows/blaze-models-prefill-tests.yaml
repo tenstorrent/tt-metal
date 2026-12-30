@@ -288,10 +288,14 @@ jobs:
             title: "(Kimi-K3.1) DFlash2 disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
-          # sc4 alone: GLM-5.4 runs only its four-stage production placement.
+          # sc4 alone: GLM-5.4 on its four 8x4 stages, and on eight 4x4 stages on the [RING,RING] carve (sc4_rr).
           - model: glm54
             title: "(GLM-5.4-744B) disaggregated prefill SC4 perf"
             sc4_only: true
+          - model: glm54
+            title: "(GLM-5.4-744B) disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
@@ -323,9 +327,9 @@ jobs:
           "${RUNNER_TEMP}/plot-venv/bin/pip" install --quiet matplotlib
           "${RUNNER_TEMP}/plot-venv/bin/python" models/demos/common/prefill/runners/ci/plot_chunk_time.py \
             --metrics-dir perf_metrics --model "${{ matrix.model }}" --ref "${{ matrix.ref || 'sc4' }}" \
-            -o "${{ matrix.model }}_chunk_time.png"
-          if [ -f "${{ matrix.model }}_chunk_time.png" ]; then
-            echo "png=${{ matrix.model }}_chunk_time.png" >> "$GITHUB_OUTPUT"
+            -o "${{ matrix.model }}_${{ matrix.ref || 'sc4' }}_chunk_time.png"
+          if [ -f "${{ matrix.model }}_${{ matrix.ref || 'sc4' }}_chunk_time.png" ]; then
+            echo "png=${{ matrix.model }}_${{ matrix.ref || 'sc4' }}_chunk_time.png" >> "$GITHUB_OUTPUT"
           fi
       - name: Upload chunk_time@ISL plot
         id: chunk-time

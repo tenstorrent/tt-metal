@@ -154,7 +154,7 @@ def _run_media_loop(
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     forwards = [pad_chunks(f, forward_chunks) for f in sources]
     raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
@@ -234,7 +234,7 @@ def test_first_rank_decodes_media_refs_from_the_metadata_bytes(monkeypatch, expe
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     chunks = pad_chunks([PrefillChunk(3, 0, C)], forward_chunks)
 
@@ -283,7 +283,7 @@ def _configure_rope_offset(monkeypatch, mtp: int):
 @pytest.mark.parametrize("mtp", [0, 1])
 def test_d2d_record_carries_the_rope_offset_and_grids_and_acks_without_the_grids(monkeypatch, mtp):
     _configure_rope_offset(monkeypatch, mtp)
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     monkeypatch.setattr(runner, "_device_record", lambda words, dev: words)
     levels = [2] * mtp
@@ -336,7 +336,7 @@ def test_later_rank_passes_the_received_offset_and_grids_to_its_forward(monkeypa
     """The offset and grids a later rank decodes from the D2D record reach its prefill_chunk, as the first rank's
     stored values gave them."""
     _configure_rope_offset(monkeypatch, mtp)
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
     monkeypatch.setattr(runner, "_d2d_send", lambda *args, **kw: None)

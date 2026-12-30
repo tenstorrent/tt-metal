@@ -107,7 +107,7 @@ def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypat
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)
     monkeypatch.setattr(glm54_runtime.TtGlm54RuntimeConfig, "extend", classmethod(lambda cls, base, **kw: base))
     monkeypatch.setattr(GLM54Adapter, "loop_gate_weights", lambda self, hf_config: [])
-    params = _params(loop_passes=None)
+    params = _params(loop_passes=None, visit_plan=None)
     kw = dict(mesh_device=None, hf_config=None, params=params, runtime_config=None)
     GLM54Adapter()._new_runtime(**kw)
     assert built.call_args.kwargs["media_embedding_reader"] is reader
@@ -122,10 +122,19 @@ def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypat
 def _runtime(reader=True, **config):
     runtime = object.__new__(TtGlm54Runtime)
     runtime.config = SimpleNamespace(
-        **{"is_first_rank": True, "use_trace": False, "mtp_levels": 0, "chunk_size": 64, "sp_factor": 2, **config}
+        **{
+            "is_first_rank": True,
+            "use_trace": False,
+            "mtp_levels": 0,
+            "chunk_size": 64,
+            "sp_factor": 2,
+            "visit_plan": None,
+            **config,
+        }
     )
     runtime.media_embedding_reader = Mock() if reader else None
     runtime._media_tables = None
+    runtime._visits = {}
     runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
     runtime.model.fetch_images.side_effect = lambda chunks, refs: (refs, "rows_of", ())
     return runtime

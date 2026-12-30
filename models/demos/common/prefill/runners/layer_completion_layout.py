@@ -17,14 +17,15 @@ class LayerCompletionLayout:
 
 
 def layer_completion_layout(
-    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None
+    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None, visit_plan=None
 ) -> LayerCompletionLayout:
     """`layer_split` is compute_layer_split's [(first_layer, count)] per rank; `kv_slot_layer_ids`
     the global layers that write KV (None: every layer); `extra_layers` the rows the last rank
     reports past the trunk (MTP levels plus drafter layers).
 
     With a looped model's `pass_schedule` (pass_schedule.PassSchedule) the split is in pass positions: every
-    position acks once under its own ID. Extra rows follow the complete schedule."""
+    position acks once under its own ID. Extra rows follow the complete schedule. With a `visit_plan` a rank
+    reports the positions of each of its visits, so its IDs have a gap between passes."""
     first_layer_idx, num_my_layers = layer_split[rank]
     trunk_layers = sum(count for _, count in layer_split)
     last_rank = rank == len(layer_split) - 1
@@ -37,7 +38,9 @@ def layer_completion_layout(
         # The decoder labels dense records from rank_first_record. Only a shortened
         # looped trunk followed by auxiliary rows leaves a gap in the IDs.
         my_layer_ids = []
-        if last_rank and extra_layers and pass_schedule is not None and trunk_layers < len(pass_schedule):
+        if visit_plan is not None:
+            my_layer_ids = visit_plan.ack_ids(rank) + (extra_layer_ids if last_rank else [])
+        elif last_rank and extra_layers and pass_schedule is not None and trunk_layers < len(pass_schedule):
             my_layer_ids = list(range(first_layer_idx, first_layer_idx + num_my_layers))
             my_layer_ids.extend(range(len(pass_schedule), len(pass_schedule) + extra_layers))
     else:

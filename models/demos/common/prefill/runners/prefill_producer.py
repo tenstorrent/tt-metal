@@ -25,6 +25,7 @@ from models.demos.common.prefill.adapter import selected_adapter, validate_manif
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media.stub_keys import stub_media_key, stub_token_grid
 from models.demos.common.prefill.prefill_chunk import (
+    EMPTY_CHUNK,
     SHUTDOWN_WORD,
     MediaRef,
     PrefillChunk,
@@ -58,6 +59,7 @@ from models.demos.common.prefill.runners.runner_utils import (
     resolve_trace_dir,
 )
 from models.demos.common.prefill.runners.stage_layout import has_multi_host_stage, host_name_of_tag
+from models.demos.common.prefill.runners.visit_plan import configured_plan
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 
@@ -2152,6 +2154,7 @@ def main() -> None:
     if args.manifest:
         _apply_manifest_env(args.manifest)
     _load_env_config()
+    plan = configured_plan(os.environ, ADAPTER)
 
     mr_rank, world_size = _mr_config()
     if mr_rank != 0:
@@ -2159,6 +2162,8 @@ def main() -> None:
         return
 
     cfg = _config_from_env()
+    if plan and not (cfg.verify or cfg.drain_acks):
+        raise ValueError("visits need PREFILL_PRODUCER_DRAIN_ACKS=1, to wait for completions before reusing a slot")
     if world_size > 1 and not cfg.verify:
         logger.error("[producer] multi-rank requires PREFILL_PRODUCER_CHECK_PCC=1 (all ranks verify).")
         sys.exit(1)
@@ -2203,7 +2208,47 @@ def main() -> None:
 
     retire_clock = _ChunkRetireClock()
 
+    streaming, issued, slot_ends = False, 0, {}
+
+    def close_stream():
+        # An empty H2D record ends the visits' stream. It never earns a completion.
+        nonlocal streaming
+        if streaming:
+            rows, mtp, _ = _shutdown_payload()
+            _push(service, payload_bytes, rows, mtp, _pack_metadata([EMPTY_CHUNK]))
+            streaming = False
+
+    def send_shutdown():
+        if os.environ.get("PREFILL_SEND_SHUTDOWN", "0") == "1":
+            rows, mtp_rows, sentinel = _shutdown_payload()
+            assert len(sentinel) == H2D_METADATA_SIZE_BYTES
+            logger.info("[producer] sending SHUTDOWN sentinel (metadata=-1,-1,-1)")
+            _push(service, payload_bytes, rows, mtp_rows, sentinel)
+            service.barrier()
+            logger.info("[producer] exiting; SHUTDOWN sentinel sent — runner will drain and shut down.")
+        else:
+            logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
+
+    def wait_for_visits():
+        # Even after a stream closes, remote MTP completions can trail local records
+        # in the asynchronous router. Never publish an overlapping key twice.
+        close_stream()
+        service.barrier()
+        received, expected = wait_for_layer_completions(drain, chunk_layers * issued), chunk_layers * issued
+        if received != expected:
+            send_shutdown()
+            raise RuntimeError(f"stopping before slot reuse: received {received}/{expected} completions")
+        slot_ends.clear()
+
     def push_forward(pushes: list) -> float:
+        nonlocal streaming, issued
+        if plan:
+            (push,) = pushes
+            if push.actual_start < slot_ends.get(push.slot_id, 0):
+                wait_for_visits()
+            slot_ends[push.slot_id] = push.actual_end
+            streaming = True
+            issued += 1
         for p in pushes:
             logger.info(
                 f"[producer] push slot={p.slot_id} cidx={p.chunk_idx} start={p.actual_start} end={p.actual_end}"
@@ -2230,12 +2275,15 @@ def main() -> None:
             retire_clock.warmup = True
             for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
+            if plan:
+                wait_for_visits()
             service.barrier()
             wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
         stats = run_schedule(cfg, push_fn=push_forward)
+        close_stream()
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
@@ -2288,16 +2336,7 @@ def main() -> None:
             logger.info(f"[producer] rank={r}: ok={v}")
         verify_ok = all(verdicts)
 
-    if os.environ.get("PREFILL_SEND_SHUTDOWN", "0") == "1":
-        rows, mtp_rows, sentinel = _shutdown_payload()
-        assert len(sentinel) == H2D_METADATA_SIZE_BYTES
-        logger.info("[producer] sending SHUTDOWN sentinel (metadata=-1,-1,-1)")
-        _push(service, payload_bytes, rows, mtp_rows, sentinel)
-        service.barrier()
-        logger.info("[producer] exiting; SHUTDOWN sentinel sent — runner will drain and shut down.")
-    else:
-        logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
-
+    send_shutdown()
     if not verify_ok:
         sys.exit(1)
 

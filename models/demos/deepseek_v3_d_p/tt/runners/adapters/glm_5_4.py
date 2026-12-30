@@ -30,6 +30,14 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, g
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 
+# The placements that visit the loop's stages twice (tt/glm54/visits.md), by PREFILL_VISIT_PLAN: the first layers of the
+# stages after the first, and each visit's round after its chunk's admission. A chunk is admitted every two rounds, so a
+# loop stage alternates between its passes. The return through host memory has one round to arrive.
+VISIT_INTERVAL = 2
+VISIT_PLANS = {
+    "glm54_pp8": dict(cuts=(13, 26, 33, 40, 47, 54, 66), starts=(0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)),
+}
+
 
 class GLM54Adapter(GLM53Adapter):
     # --- identity & runner defaults ---
@@ -131,6 +139,17 @@ class GLM54Adapter(GLM53Adapter):
 
         return pass_schedule(self.config_builder())
 
+    def visit_plan(self, name: str):
+        from models.demos.common.prefill.runners.visit_plan import owner_visits, streamed
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
+
+        if name not in VISIT_PLANS:
+            return None
+        placement = VISIT_PLANS[name]
+        config = glm_5_4_hf_config()
+        plan = owner_visits(pass_schedule(config), config.indexer_types, placement["cuts"])
+        return streamed(plan, VISIT_INTERVAL, placement["starts"])
+
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""
         schedule = self.pipeline_schedule()
@@ -158,7 +177,10 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
-            runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
+            runtime_config,
+            loop_passes=params.loop_passes,
+            loop_gates=self.loop_gate_weights(hf_config),
+            visit_plan=params.visit_plan,
         )
         reader = _open_media_reader(hf_config, params)
         try:
