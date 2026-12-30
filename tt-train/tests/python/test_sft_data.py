@@ -507,7 +507,7 @@ def test_sft_strategy_prepare_validates_and_attaches_dataset_metadata(tmp_path, 
         good_ds = SimpleNamespace(
             train_examples=lambda: rows, validation_examples=lambda: None, metadata=lambda: {"dataset_loader": "SST2"}
         )
-        prep = get_strategy("sft").prepare(read_config(cfg), dataset=good_ds)
+        prep = get_strategy("sft").prepare(read_config(cfg, has_dataset=True), dataset=good_ds)
         assert prep.checkpoints is not None and prep.checkpoints.dataset is good_ds
     finally:
         restore_registries(saved_regs)
