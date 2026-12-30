@@ -65,7 +65,7 @@ Information relevant to programming Blackhole while it is being brought up.
 </tbody></table>
 
 > [!NOTE]
-> 14x10 is the full Blackhole die. Since [firmware v19.5.0](https://github.com/tenstorrent/tt-system-firmware/releases/tag/v19.5.0) (January 2026), every p150 card (p150a, p150b) exposes 120 Tensix cores, a 12x10 grid. With one column kept for dispatch, the compute grid is 11x10. Query the grid with `device.compute_with_storage_grid_size()` rather than hard-coding it.
+> 14x10 is the full Blackhole die. Since [firmware v19.5.0](https://github.com/tenstorrent/tt-system-firmware/releases/tag/v19.5.0) (February 2026), every p150 card (p150a, p150b) exposes 120 Tensix cores, a 12x10 grid. With one column kept for dispatch, the compute grid is 11x10. Query the grid with `device.compute_with_storage_grid_size()` rather than hard-coding it.
 
 ### L1 Data Cache
 
