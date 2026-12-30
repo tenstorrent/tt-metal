@@ -12,6 +12,7 @@ import contextlib
 import functools
 import io
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -245,6 +246,16 @@ class TestResetLoop(unittest.TestCase):
     def test_the_log_is_written_while_the_reset_runs(self):
         self._real_reset(f"echo resetting; cp {self.aux}/logs/*.log {self.aux}/seen\n")
         self.assertIn("resetting", (self.aux / "seen").read_text())
+
+    def test_a_log_that_fills_up_does_not_stop_the_reset(self):
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4096, hard))
+        try:
+            phase, text = self._real_reset("for i in $(seq 200); do printf '%0100d\\n' $i; done\necho x > $0.end\n")
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertEqual((phase.checks[0].status, len(text)), (PASS, 4096))
+        self.assertTrue((self.aux / "tt-smi.end").exists())
 
     def test_a_log_that_cannot_be_written_does_not_stop_the_reset(self):
         (self.aux / "file").write_text("a file, not a dir")

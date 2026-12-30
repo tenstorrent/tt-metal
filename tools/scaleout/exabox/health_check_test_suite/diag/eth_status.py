@@ -472,6 +472,7 @@ def _link_state_checks(
     )
 
     # Triage samples 100 ms apart, and a healthy core's base firmware can pause longer: a FAIL takes both reads.
+    # Down in the first read only is a PASS: the last read shows the core alive.
     dead = [k for k, l in now.items() if (l.heartbeat or "").lower() == "down"]
     was_dead = {k for k, l in (before or {}).items() if (l.heartbeat or "").lower() == "down"}
     stopped = [where(now[k]) for k in dead if k in was_dead]

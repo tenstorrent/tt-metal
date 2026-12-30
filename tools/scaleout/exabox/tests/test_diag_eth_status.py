@@ -232,7 +232,7 @@ class TestLinkFaults(unittest.TestCase):
         c = judge(galaxy_rows(), down)["eth_status_heartbeat"]
         self.assertEqual((c.status, c.data["stopped"], len(c.data["paused"])), (WARN, [], 1))
         self.assertEqual(c.data["findings"][0]["status"], WARN)
-        self.assertEqual(judge(down, galaxy_rows())["eth_status_heartbeat"].status, PASS)
+        self.assertEqual(judge(down, galaxy_rows())["eth_status_heartbeat"].status, PASS, "alive in the last read")
         self.assertEqual(judge(down)["eth_status_heartbeat"].status, WARN, "one read is all there is")
 
     def test_odd_port_state_warns(self):

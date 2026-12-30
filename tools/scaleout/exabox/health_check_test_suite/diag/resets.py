@@ -139,19 +139,28 @@ def _run_reset(cmd: list[str], log_path: Path | None, dry_run: bool) -> subproce
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(f"$ {shlex.join(cmd)}\n")
         f = log_path.open("a+", errors="replace")
+        # tee, not the file itself: when the disk fills, tee reports it and reads on, where tt-smi's own print would fail
+        # and end the reset half done. Its own session: it outlives a killed runner, so tt-smi's pipe stays open.
+        # Python ignores SIGXFSZ, and restore_signals=False keeps that for tee: a file-size limit is a write error too.
+        kw_tee = {"stdout": subprocess.DEVNULL, "start_new_session": True, "restore_signals": False}
+        tee = subprocess.Popen(["tee", "-a", str(log_path)], stdin=subprocess.PIPE, **kw_tee)
     except OSError as e:
         log(f"  could not write {log_path}: {e!r}")
         return run(cmd, capture_output=True, **kw)
     with f:
         start, t0, rc = f.seek(0, os.SEEK_END), time.time(), "none (cut or timed out)"
         try:
-            cp = run(cmd, stdout=f, stderr=subprocess.STDOUT, **kw)
+            cp = run(cmd, stdout=tee.stdin, stderr=subprocess.STDOUT, **kw)
             rc = cp.returncode
-            f.seek(start)
-            cp.stdout = f.read()
         finally:
+            tee.stdin.close()
+            with suppress(subprocess.TimeoutExpired):  # a child of a killed tt-smi can hold the pipe
+                tee.wait(5)
+            f.seek(start)
+            out = f.read()
             with suppress(OSError):
                 os.write(f.fileno(), f"\nrc={rc}  duration={time.time() - t0:.1f}s\n".encode())
+    cp.stdout = out
     log(f"  log:  {log_path}")
     return cp
 
