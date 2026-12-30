@@ -1252,6 +1252,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
         )
 
 
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
+            ]
+        )
+
+
 @dataclass(init=False)
 class COMPRESSED_META(TemplateParameter):
     """Perf report label plus packed metadata that contributes to the build identity."""

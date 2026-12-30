@@ -387,6 +387,7 @@ enum class CSR : std::uint16_t
     UNUSED_4            = 0xBC8,
     UNUSED_5            = 0xBC9,
     MISA                = 0x301, // Machine ISA, expected to be 0x40201123 in BH
+    VLENB               = 0xC22, // Size of a vector register in bytes
 };
 
 template <CSR csr_num, bool fence = true>
