@@ -12,7 +12,7 @@ import ttnn
 
 from ....pipelines.flux3_klein.pipeline_flux3_klein import SIZES, Flux3KleinPipeline, Flux3KleinRequest
 from ....pipelines.flux3_klein.upsampler_flux3_klein import DEVICE_PARAMS, SHARED_MESH_PARAMS, Flux3KleinUpsampler
-from ....utils.test import ring_params_8k
+from ....utils.test import preset_row
 
 REQUESTS = [
     ("A man walking his dog in the snow", None),
@@ -35,11 +35,14 @@ def test_upsampler(*, mesh_device: ttnn.MeshDevice) -> None:
 
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    "device_params", [{**ring_params_8k, "l1_small_size": 65536, **SHARED_MESH_PARAMS}], indirect=True
+    ("mesh_device", "device_params", "pipeline_config"),
+    [preset_row(Flux3KleinPipeline, (4, 8), id="mesh_device0-device_params0", device=SHARED_MESH_PARAMS)],
+    indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
-def test_pipeline_upsampled(*, mesh_device: ttnn.MeshDevice) -> None:
-    pipeline = Flux3KleinPipeline.create(mesh_device, upsample=True)
+def test_pipeline_upsampled(*, mesh_device: ttnn.MeshDevice, pipeline_config: dict) -> None:
+    pipeline = Flux3KleinPipeline.create_pipeline(
+        mesh_device=mesh_device, pipeline_config=pipeline_config, upsample=True
+    )
     pipeline.warmup()
     for size in SIZES:
         for prompt, image in REQUESTS:

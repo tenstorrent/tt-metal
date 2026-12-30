@@ -163,9 +163,11 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     # T follows the image size, and CCLManager's hyperparameters, whose worker
     # count is compiled into the gather's kernels, change at T = 512, within
     # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shapes uses the
-    # large-row ones at every T; the others keep choosing by T.
+    # large-row ones at every T; the others keep choosing by T. When T is not
+    # whole tiles, runtime_rows gives the composite gather one program for
+    # every T.
     rows = AG_LARGE_ROWS if ctx.runtime_shapes else None
-    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows)
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows, runtime_rows=ctx.runtime_shapes)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
@@ -456,6 +458,13 @@ class VaeConv2d(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "", "inner")
+
+    def inner_input_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
+        """Return the local height and width of the inner conv's input for an
+        input of local size `hw`: a sharded axis adds its halo."""
+        h = hw[0] + sum(self._h_halo) if self._h_sharded else hw[0]
+        w = hw[1] + sum(self._w_halo) if self._w_sharded else hw[1]
+        return h, w
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
         """Return the local height and width of the output for an input of local
@@ -981,13 +990,15 @@ class VaeDownBlock(Module):
         size `hw`."""
         return self.downsampler.conv.output_hw(hw) if self.downsampler is not None else hw
 
-    def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        """`hw` is as in VaeResnetBlock.forward."""
+    def forward(
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
+    ) -> ttnn.Tensor:
+        """`hw` and `padding` are as in VaeResnetBlock.forward."""
         for block in self.resnets:
-            x = block.forward(x, hw)
+            x = block.forward(x, hw, padding)
 
         if self.downsampler is not None:
-            x = self.downsampler.forward(x, hw)
+            x = self.downsampler.forward(zero_padding(x, padding), hw)
 
         return x
 

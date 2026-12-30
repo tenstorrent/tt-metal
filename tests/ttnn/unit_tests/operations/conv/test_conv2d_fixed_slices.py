@@ -34,6 +34,7 @@ def _run(
     slice_hw,
     shard,
     slice_type=None,
+    **conv_config,
 ):
     n, c, h, w = x.shape
     slice_config = ttnn.Conv2dSliceConfig(slice_height=slice_hw[0], slice_width=slice_hw[1])
@@ -65,6 +66,7 @@ def _run(
             shard_layout=shard,
             act_block_h_override=32,
             config_tensors_in_dram=True,
+            **conv_config,
         ),
         compute_config=ttnn.init_device_compute_kernel_config(device.arch(), **COMPUTE_CONFIG),
         slice_config=slice_config,
@@ -301,7 +303,9 @@ def test_conv2d_fixed_slices_rejects_stride_equal_kernel(device, hw, expect_erro
     c, kernel = 32, (2, 2)
     x = torch.randn(1, c, *hw).bfloat16()
     weight = ttnn.from_torch(torch.randn(c, c, *kernel, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
-    with expect_error(RuntimeError, "enable_kernel_stride_folding=False"):
+    with expect_error(
+        RuntimeError, "need enable_kernel_stride_folding=False for a conv whose stride equals its kernel"
+    ):
         _run(
             device,
             x,
@@ -314,6 +318,96 @@ def test_conv2d_fixed_slices_rejects_stride_equal_kernel(device, hw, expect_erro
             padding=(0, 0, 0, 0),
             slice_hw=(16, 32),
             shard=BS,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fixed_slices_rejects_folding(device, expect_error):
+    """Folding turned on for a conv whose stride equals its kernel runs on the
+    whole image, so fixed slices reject it."""
+    c, kernel = 32, (2, 2)
+    x = torch.randn(1, c, 64, 64).bfloat16()
+    weight = ttnn.from_torch(torch.randn(c, c, *kernel, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
+    with expect_error(RuntimeError, "don't support kernel-stride folding; set enable_kernel_stride_folding=False"):
+        _run(
+            device,
+            x,
+            weight,
+            None,
+            out_channels=c,
+            kernel=kernel,
+            stride=kernel,
+            dilation=(1, 1),
+            padding=(0, 0, 0, 0),
+            slice_hw=(16, 32),
+            shard=BS,
+            enable_kernel_stride_folding=True,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fixed_slices_rejects_matmul_conv(device, expect_error):
+    """A 1x1 conv with stride 1 and no padding runs as a matmul on the whole
+    image, so fixed slices reject it."""
+    c = 32
+    x = torch.randn(1, c, 64, 64).bfloat16()
+    weight = ttnn.from_torch(torch.randn(c, c, 1, 1, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
+    with expect_error(RuntimeError, "don't support a conv that runs as a matmul"):
+        _run(
+            device,
+            x,
+            weight,
+            None,
+            out_channels=c,
+            kernel=(1, 1),
+            stride=(1, 1),
+            dilation=(1, 1),
+            padding=(0, 0, 0, 0),
+            slice_hw=(16, 32),
+            shard=BS,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "slice_hw, output_layout, error",
+    [
+        ((32, 0), ttnn.TILE_LAYOUT, "need both slice_height and slice_width, got 32 and 0"),
+        ((32, 48), ttnn.TILE_LAYOUT, r"The width of fixed 2D DRAM slices \(48\) must be whole tiles"),
+        ((32, 64), ttnn.ROW_MAJOR_LAYOUT, "Fixed 2D DRAM slices need a tiled conv output"),
+    ],
+    ids=["one_side", "partial_tile_width", "row_major_output"],
+)
+def test_prepare_conv_weights_rejects_fixed_slices(device, slice_hw, output_layout, error, expect_error):
+    """prepare_conv_weights rejects a fixed slice config that conv2d could not
+    run: a single set side, a width that is not whole tiles, or a row-major
+    output."""
+    c = 64
+    slice_config = ttnn.Conv2dSliceConfig(slice_height=32, slice_width=64)
+    slice_config.slice_height, slice_config.slice_width = slice_hw
+    with expect_error(RuntimeError, error):
+        ttnn.prepare_conv_weights(
+            weight_tensor=ttnn.from_torch(torch.randn(c, c, 3, 3, dtype=torch.bfloat16), dtype=ttnn.bfloat16),
+            weights_format="OIHW",
+            input_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            input_layout=ttnn.ROW_MAJOR_LAYOUT,
+            input_dtype=ttnn.bfloat16,
+            in_channels=c,
+            out_channels=c,
+            batch_size=1,
+            input_height=64,
+            input_width=128,
+            kernel_size=(3, 3),
+            stride=(1, 1),
+            padding=(1, 1, 1, 1),
+            dilation=(1, 1),
+            groups=1,
+            device=device,
+            has_bias=False,
+            conv_config=ttnn.Conv2dConfig(
+                weights_dtype=ttnn.bfloat16, shard_layout=BS, act_block_h_override=32, output_layout=output_layout
+            ),
+            slice_config=slice_config,
         )
 
 
