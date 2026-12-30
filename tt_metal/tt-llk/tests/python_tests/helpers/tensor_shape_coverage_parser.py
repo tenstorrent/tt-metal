@@ -54,19 +54,22 @@ DEFAULT_UNPACK_HEADER = COMMON_DIR / "tensor_shape_coverage_unpack.h"
 DEFAULT_PACK_HEADER = COMMON_DIR / "tensor_shape_coverage_pack.h"
 
 DPRINT_RE = re.compile(
-    r"\[(?P<fn>[A-Za-z_][A-Za-z0-9_]*)\] tensor_shape: "
+    r"\[(?P<fn>[A-Za-z_][A-Za-z0-9_:]*)\] tensor_shape: "
     r"face_r_dim=(?P<fr>\d+) face_c_dim=(?P<fc>\d+) "
     r"num_faces_r_dim=(?P<nfr>\d+) num_faces_c_dim=(?P<nfc>\d+)"
 )
 
-SHAPE_CONST_RE = re.compile(r"TENSOR_SHAPE_FR(?P<fr>\d+)_NF(?P<nfr>\d+)x(?P<nfc>\d+)")
+SHAPE_CONST_RE = re.compile(
+    r"TENSOR_SHAPE_FR(?P<fr>\d+)(?:_FC(?P<fc>\d+))?_NF(?P<nfr>\d+)x(?P<nfc>\d+)"
+)
 PREDICATE_BODY_RE = re.compile(
     r"(?:constexpr|inline) bool (?P<name>\w+)\(const TensorShape& tensor_shape\)\s*\{(?P<body>.*?)^\}",
     re.MULTILINE | re.DOTALL,
 )
 
 # (fr, nfr, nfc) -> constexpr name for shapes defined in tensor_shape_coverage.h.
-# face_c_dim is always FACE_C_DIM by HW. Keep in sync with the named constants there.
+# face_c_dim is always FACE_C_DIM by HW, except in SFPU_REGION_NAMES. Keep in sync with the
+# named constants there.
 SHAPE_NAMES = {
     (1, 1, 1): "TENSOR_SHAPE_FR1_NF1x1",
     (1, 1, 2): "TENSOR_SHAPE_FR1_NF1x2",
@@ -84,6 +87,11 @@ SHAPE_NAMES = {
     (4, 2, 2): "TENSOR_SHAPE_FR4_NF2x2",
     (8, 2, 2): "TENSOR_SHAPE_FR8_NF2x2",
     (16, 2, 2): "TENSOR_SHAPE_FR16_NF2x2",
+}
+
+# (fr, fc, nfr, nfc) -> constexpr name for the narrower regions the SFPU op classes walk.
+SFPU_REGION_NAMES = {
+    (4, 1, 1, 1): "TENSOR_SHAPE_FR4_FC1_NF1x1",
 }
 
 # DPRINT function-name prefixes that contribute to each TRISC coverage table.
@@ -104,6 +112,7 @@ MATH_FUNCTIONS = (
     "eltwise_unary_configure_mop",
     "_llk_math_eltwise_unary_broadcast_init_",
     "_llk_math_matmul_init_",
+    "llk::sfpu::BinopScalar::execute",
 )
 
 UNPACK_FUNCTIONS = (
@@ -172,7 +181,7 @@ def _log_paths(log_dir: Path) -> list[Path]:
 
 def _shape_name(fr: int, fc: int, nfr: int, nfc: int) -> str | None:
     if fc != FACE_C_DIM:
-        return None
+        return SFPU_REGION_NAMES.get((fr, fc, nfr, nfc))
     return SHAPE_NAMES.get((fr, nfr, nfc))
 
 
@@ -259,7 +268,8 @@ def _shapes_from_predicate_body(body: str) -> list[tuple[int, int, int, int]]:
         fr = int(match.group("fr"))
         nfr = int(match.group("nfr"))
         nfc = int(match.group("nfc"))
-        shapes.add((fr, FACE_C_DIM, nfr, nfc))
+        fc = int(match.group("fc") or FACE_C_DIM)
+        shapes.add((fr, fc, nfr, nfc))
     return sorted(shapes)
 
 

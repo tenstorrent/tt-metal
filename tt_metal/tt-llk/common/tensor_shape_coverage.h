@@ -53,6 +53,9 @@ constexpr TensorShape TENSOR_SHAPE_FR2_NF2x2 = {2, MAX_FACE_C_DIM, 2, 2}; ///<  
 constexpr TensorShape TENSOR_SHAPE_FR4_NF2x2 = {4, MAX_FACE_C_DIM, 2, 2}; ///<  8x32
 constexpr TensorShape TENSOR_SHAPE_FR8_NF2x2 = {8, MAX_FACE_C_DIM, 2, 2}; ///< 16x32
 
+// Not a tile: the region an SFPU op class walks for one vector, rows 0..3 of the even columns.
+constexpr TensorShape TENSOR_SHAPE_FR4_FC1_NF1x1 = {4, 1, 1, 1}; ///<  4x1
+
 constexpr bool tensor_shape_eq(const TensorShape& lhs, const TensorShape& rhs)
 {
     return lhs == rhs;

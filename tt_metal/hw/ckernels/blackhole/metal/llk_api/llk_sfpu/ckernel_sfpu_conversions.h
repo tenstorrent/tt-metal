@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "llk_defs.h"
+#include "sfpu/micro/bf16_rne.h"
 
 // Helper function for _sfpu_binary_power_
 // This function is based on _float32_to_int32_, but expects a positive input, which simplifies the code
@@ -25,29 +26,8 @@ sfpi_inline sfpi::vInt _float_to_int32_positive_(sfpi::vFloat in) {
     return result;
 }
 
-// Convert float32 to bfloat16 using IEEE 754 Round-to-Nearest-Even (RNE)
-// This implements the "add 0x7fff + LSB" algorithm for correct tie-breaking
-sfpi_inline sfpi::vFloat float32_to_bf16_rne(sfpi::vFloat in) {
-    // Get the float32 bits as unsigned integer
-    sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(in);
-
-    // Extract the LSB of what will become the bf16 mantissa (bit 16 of float32)
-    // This is needed for the tie-breaker: round to even
-    sfpi::vUInt lsb = (bits >> 16) & 1;
-
-    // Add 0x7fff + lsb to implement RNE:
-    // - If lower 16 bits > 0x8000: overflow → rounds up
-    // - If lower 16 bits < 0x8000: no overflow → rounds down
-    // - If lower 16 bits = 0x8000 (tie) and lsb=0: 0x7fff+0=0xffff, no overflow → stays even
-    // - If lower 16 bits = 0x8000 (tie) and lsb=1: 0x7fff+1=0x8000, overflow → rounds up to even
-    bits = bits + 0x7fffU + lsb;
-
-    // Clear the lower 16 bits to get bf16 in upper 16 bits (bf16 format in float32)
-    bits = bits & 0xFFFF0000U;
-
-    // Reinterpret back as float
-    return sfpi::as<sfpi::vFloat>(bits);
-}
+// The legacy kernels name it unqualified.
+using llk::sfpu::float32_to_bf16_rne;
 
 // Rounds an fp32 result to bf16 for a Float16_b Dest, ties away from zero. A 32-bit or Float16 Dest is left to the
 // store.
