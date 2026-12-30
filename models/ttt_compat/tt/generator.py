@@ -397,6 +397,9 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         _, sampling_dp, _, _ = self._get_sampling_contract(0)
         if (
             self.data_parallel == 1
+            # Without a page table users are prefilled one by one, which batch size 1 warms.
+            and kv_cache is not None
+            and kv_cache[0] is not None
             and not getattr(self.model_args[0], "disable_batched_prefill", False)
             and (not can_sample_on_device or (sampling_dp == 1 and self._batched_prefill_samples_on_device(0)))
             and not self._overrides_prefill_capture()
@@ -1429,7 +1432,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             and all(
                 n == 0 for n in num_cached_per_user
             )  # batched path feeds full tokens; incompatible with cached prefixes
-            # The batched path writes every user's K/V through the page table.
+            # The shared attention's batched fill needs the page table.
             and page_table is not None
             # Images are fused per user, and the batched forward receives only the first user's.
             and not any(
