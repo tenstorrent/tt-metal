@@ -4,6 +4,7 @@
 
 #include "quantization.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
@@ -189,16 +190,34 @@ ttnn::Tensor widen_quantized_input_to_f32(const ttnn::Tensor& input) {
     return ttnn::dequantize(input, 1.0f, 0, /*axis=*/std::nullopt, ttnn::DataType::FLOAT32, std::nullopt, std::nullopt);
 }
 
-// Narrow composite's fp result to the output dtype through the QUANT kernel with scale 1 and zero-point 0.
-// It rounds to nearest even and saturates like the fused path: [0, 255] for uint8, [-128, 127] otherwise.
-// A typecast would truncate toward zero instead, and would not saturate.
-ttnn::Tensor narrow_composite_result(
-    const ttnn::Tensor& shifted,
+// Last step of the composite paths: add the zero-point to the rounded float32 values and narrow the sum to the
+// output dtype. It saturates like the fused path: [0, 255] for uint8, [-128, 127] otherwise.
+ttnn::Tensor add_zero_point_and_narrow(
+    const ttnn::Tensor& rounded,
+    const ttnn::Tensor& zero_point,
     ttnn::DataType c_dtype,
     const std::optional<ttnn::MemoryConfig>& memory_config,
-    std::optional<ttnn::Tensor> optional_output_tensor) {
+    const std::optional<ttnn::Tensor>& optional_output_tensor) {
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
+    constexpr ttsl::Span<const EltwiseUnaryWithParam> none{};
+    const ttnn::Tensor zero_point_f32 = zero_point.dtype() == ttnn::DataType::FLOAT32
+                                            ? zero_point
+                                            : ttnn::typecast(zero_point, ttnn::DataType::FLOAT32);
+    if (c_dtype == ttnn::DataType::INT32) {
+        // The sum is a whole number, so the add can clamp it and convert it to int32 in the same pass.
+        const std::array saturate{EltwiseUnaryWithParam{UnaryOpType::CLAMP_TSS, {-128.0f, 127.0f}}};
+        return ttnn::add(rounded, zero_point_f32, c_dtype, memory_config, optional_output_tensor, saturate, none, none);
+    }
+    // The add has no 8-bit output for float inputs: the QUANT kernel with scale 1 and zero-point 0 narrows the sum.
     return ttnn::quantize(
-        shifted, 1.0f, 0, /*axis=*/std::nullopt, c_dtype, memory_config, std::move(optional_output_tensor));
+        ttnn::add(rounded, zero_point_f32, std::nullopt, std::nullopt, std::nullopt, none, none, none),
+        1.0f,
+        0,
+        /*axis=*/std::nullopt,
+        c_dtype,
+        memory_config,
+        optional_output_tensor);
 }
 
 }  // anonymous namespace
@@ -258,10 +277,12 @@ Tensor quantize(
     // a per-channel call with a scalar zero-point gets the same single fused pass instead of the
     // slower divide+add composite.
     const auto scale_arg = reshape_per_channel_arg(scale, input_shape, axis, DataType::FLOAT32);
-    const auto zero_point_arg = reshape_per_channel_arg(zero_point, input_shape, axis, a_dtype);
+    const auto zero_point_arg = reshape_per_channel_arg(zero_point, input_shape, axis, DataType::FLOAT32);
 
     // The composite paths round x / scale to nearest even before adding the zero-point, like the fused QUANT
     // kernel and torch do. Rounding after the add gives a different result on ties when the zero-point is odd.
+    // They compute in float32 for a bfloat16 input too, as the kernel does: a bfloat16 reciprocal or sum is off by
+    // enough to change the rounded result.
     const std::array round_to_even{
         operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::ROUND, 0.0f}};
 
@@ -304,51 +325,21 @@ Tensor quantize(
                     post_activation,
                     std::nullopt);
             },
-            [&](const float scale, const Tensor& zero_point) {
-                // Multiply by the reciprocal of the scale like the fused path does.
+            [&](const auto& scale, const Tensor& zero_point) {
+                // Multiply by the reciprocal of the scale like the fused path does. It is always a float32 tensor (one
+                // element for a float scale): binary_ng would narrow a scalar operand to the input's dtype.
+                const Tensor scale_recip = [&]() -> Tensor {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scale)>, float>) {
+                        return ttnn::full_like(zero_point, 1.0f / scale, DataType::FLOAT32);
+                    } else {
+                        return ttnn::reciprocal(
+                            scale.dtype() == DataType::FLOAT32 ? scale : ttnn::typecast(scale, DataType::FLOAT32));
+                    }
+                }();
                 const Tensor input_scaled = ttnn::multiply(
-                    input_a, 1.0f / scale, std::nullopt, std::nullopt, std::nullopt, round_to_even, none, none);
-                return narrow_composite_result(
-                    ttnn::add(
-                        input_scaled,
-                        zero_point.dtype() == a_dtype ? zero_point : ttnn::typecast(zero_point, a_dtype),
-                        a_dtype,
-                        std::nullopt,
-                        std::nullopt,
-                        none,
-                        none,
-                        none),
-                    c_dtype,
-                    memory_config,
-                    optional_output_tensor);
-            },
-            [&](const Tensor& scale, const Tensor& zero_point) {
-                // Multiply by the reciprocal of the scale like the fused path does; the scale tensor is a scalar
-                // or a per-channel vector, so taking its reciprocal is cheap.
-                const Tensor scale_recip = ttnn::reciprocal(
-                    scale.dtype() == DataType::FLOAT32 ? scale : ttnn::typecast(scale, DataType::FLOAT32));
-                const Tensor input_scaled = ttnn::multiply(
-                    input_a,
-                    scale_recip.dtype() == a_dtype ? scale_recip : ttnn::typecast(scale_recip, a_dtype),
-                    a_dtype,
-                    std::nullopt,
-                    std::nullopt,
-                    round_to_even,
-                    none,
-                    none);
-                return narrow_composite_result(
-                    ttnn::add(
-                        input_scaled,
-                        zero_point.dtype() == a_dtype ? zero_point : ttnn::typecast(zero_point, a_dtype),
-                        a_dtype,
-                        std::nullopt,
-                        std::nullopt,
-                        none,
-                        none,
-                        none),
-                    c_dtype,
-                    memory_config,
-                    optional_output_tensor);
+                    input_a, scale_recip, DataType::FLOAT32, std::nullopt, std::nullopt, round_to_even, none, none);
+                return add_zero_point_and_narrow(
+                    input_scaled, zero_point, c_dtype, memory_config, optional_output_tensor);
             }},
         scale_arg,
         zero_point_arg);
@@ -450,25 +441,24 @@ Tensor requantize(
 
         const Tensor scale_recip_full =
             ttnn::divide(in_scale_full, out_scale_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
-        const Tensor in_zero_point_scaled_full = ttnn::multiply(
-            in_zero_point_full, scale_recip_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
-        const Tensor zero_point_full = ttnn::subtract(
-            out_zero_point_full, in_zero_point_scaled_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
 
-        const Tensor input_scaled = ttnn::multiply(
+        // round((q - z_in) * s_in / s_out) + z_out, like the fused REQUANT kernel. Adding z_out before rounding gives
+        // a different result on ties when z_out is odd.
+        const std::array round_to_even{
+            operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::ROUND, 0.0f}};
+        const Tensor input_centered = ttnn::subtract(
             widen_quantized_input_to_f32(input_tensor),
-            scale_recip_full,
+            in_zero_point_full,
             std::nullopt,
             std::nullopt,
             std::nullopt,
             none,
             none,
             none);
-        return narrow_composite_result(
-            ttnn::add(input_scaled, zero_point_full, std::nullopt, std::nullopt, std::nullopt, none, none, none),
-            c_dtype,
-            memory_config,
-            std::move(optional_output_tensor));
+        const Tensor input_scaled = ttnn::multiply(
+            input_centered, scale_recip_full, std::nullopt, std::nullopt, std::nullopt, round_to_even, none, none);
+        return add_zero_point_and_narrow(
+            input_scaled, out_zero_point_full, c_dtype, memory_config, optional_output_tensor);
     }
 
     return std::visit(

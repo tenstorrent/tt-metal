@@ -933,9 +933,9 @@ def check_dequant_matches_composite(composite, fused, out_dtype):
 
 
 def check_within_one_lsb(composite, fused):
-    """Quantize/requantize: both routes round to nearest even, but the composite fallback divides
-    by the scale where the fused LLK multiplies by its reciprocal, so a value next to a rounding
-    boundary can land on either side of it. The two disagree by at most 1 LSB."""
+    """Quantize/requantize: both routes round to nearest even, but the composite fallback first rounds
+    x / scale to float32 where the fused LLK rounds once, so a value next to a rounding boundary can
+    land on either side of it. The two disagree by at most 1 LSB."""
     diff = (composite.to(torch.int64) - fused.to(torch.int64)).abs().max().item()
     assert diff <= 1, f"fused and composite differ by {diff} LSB, expected at most 1"
 
@@ -1265,6 +1265,62 @@ def test_quantize_tensor_zero_point_matches_scalar(device, input_dtype, output_d
 
     fused = ttnn.to_torch(ttnn.quantize(x_tt, scale, zero_point, dtype=output_dtype)).to(torch.int32)
     composite = ttnn.to_torch(ttnn.quantize(x_tt, scale, zp_tt, dtype=output_dtype)).to(torch.int32)
+    assert torch.equal(fused, expected)
+    assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
+
+
+@pytest.mark.parametrize("scale_is_tensor", [False, True])
+@pytest.mark.parametrize(
+    "value,scale,zero_point,expected",
+    [
+        (1.0, 1 / 100.625, 0, 101),  # the reciprocal is 100.5 in bfloat16, which rounds to 100
+        (1.0, 1 / 257.0, -200, 57),  # x / scale is 257, which isn't a bfloat16 value
+        (258.0, 1.0, -201, 57),
+    ],
+)
+def test_quantize_tensor_zero_point_computes_in_float32(device, scale_is_tensor, value, scale, zero_point, expected):
+    """A bfloat16 input doesn't narrow the reciprocal of the scale, x / scale or the zero-point to bfloat16."""
+    x_tt = ttnn.from_torch(torch.full((32, 32), value), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([zero_point], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    scale_arg = scale
+    if scale_is_tensor:
+        scale_arg = ttnn.from_torch(
+            torch.tensor([scale], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+
+    fused = ttnn.to_torch(ttnn.quantize(x_tt, scale_arg, zero_point))
+    composite = ttnn.to_torch(ttnn.quantize(x_tt, scale_arg, zp_tt))
+    assert (fused == expected).all(), f"fused gives {fused[0, 0].item()}, expected {expected}"
+    assert (composite == expected).all(), f"composite gives {composite[0, 0].item()}, expected {expected}"
+
+
+@pytest.mark.parametrize("in_zero_point,out_zero_point", [(0, 7), (3, -5), (0, 0)])
+def test_requantize_per_channel_tensors_round_before_zero_point(device, in_zero_point, out_zero_point):
+    """With tensors for all parameters, a tie rounds to even before the output zero-point is added, as with scalars:
+    round(12.5) + 7 = 19, not round(19.5) = 20."""
+    channels = 32
+    in_scale, out_scale = 0.25, 0.5  # every odd q - in_zero_point is a tie
+    q = torch.arange(-128, 128, dtype=torch.int32).repeat(channels, 1)
+    expected = torch.clamp(torch.round((q - in_zero_point) * (in_scale / out_scale)) + out_zero_point, -128, 127).to(
+        torch.int32
+    )
+
+    q_tt = ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    scales = [
+        ttnn.from_torch(torch.full((channels,), v), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for v in (in_scale, out_scale)
+    ]
+    zero_points = [
+        ttnn.from_torch(
+            torch.full((channels,), v, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for v in (in_zero_point, out_zero_point)
+    ]
+
+    fused = ttnn.to_torch(ttnn.requantize(q_tt, in_scale, in_zero_point, out_scale, out_zero_point))
+    composite = ttnn.to_torch(ttnn.requantize(q_tt, scales[0], zero_points[0], scales[1], zero_points[1], axis=0))
     assert torch.equal(fused, expected)
     assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
 
