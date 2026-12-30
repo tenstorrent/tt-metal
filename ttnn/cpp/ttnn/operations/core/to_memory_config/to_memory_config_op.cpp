@@ -267,10 +267,12 @@ Tensor to_memory_config(
     const std::optional<Tensor>& output_tensor) {
     using namespace tt::tt_metal;
 
-    // Temporary until we see why buffer data not being populated
+    // Temporary until we see why buffer data not being populated.
+    // A requested dtype change must still run the conversion, so skip the no-op fast path for it.
     const auto original_memory_config = ttnn::get_memory_config(tensor);
+    const bool dtype_change_requested = dtype.has_value() && dtype.value() != tensor.dtype();
     if (original_memory_config.has_value() && original_memory_config.value() == memory_config &&
-        !output_tensor.has_value()) {
+        !output_tensor.has_value() && !dtype_change_requested) {
         return tensor;
     }
 
@@ -285,6 +287,11 @@ Tensor to_memory_config(
     TT_FATAL(
         !is_dram_block_sharded(original_memory_config) && !is_dram_block_sharded(memory_config),
         "We don't support DRAM block sharding");
+    // Sharding lays tiles out on the default tile grid, so a tensor with whole padding tiles is rebuilt on it first.
+    if (memory_config.is_sharded() && operations::data_movement::has_non_default_tile_padding(tensor)) {
+        return to_memory_config(
+            operations::data_movement::with_default_tile_padding(tensor), memory_config, dtype, output_tensor);
+    }
     std::vector<std::optional<Tensor>> optional_output_tensors;
     if (output_tensor.has_value()) {
         optional_output_tensors.push_back(output_tensor);

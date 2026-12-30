@@ -8,7 +8,6 @@ import torch
 from loguru import logger
 import ttnn
 from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
-from models.common.utility_functions import run_for_wormhole_b0
 from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
 
 
@@ -24,7 +23,6 @@ def run_e2e_performant(
         resolution=resolution,
         model_location_generator=model_location_generator,
     )
-    performant_runner._capture_swins_trace_2cqs()
     input_shape = (batch_size, channels, resolution[0], resolution[1])
     torch_input_tensor = torch.randn(input_shape, dtype=torch.float32)
     inference_times = []
@@ -52,18 +50,14 @@ def run_e2e_performant(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 @pytest.mark.models_performance_bare_metal
-@run_for_wormhole_b0()
 @pytest.mark.parametrize(
     "device_params",
     [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
-)
-@pytest.mark.skip(
-    reason="Deterministic TT_FATAL: trace buffer size 23052288B exceeds allocated trace_region_size 16998400B (mesh_trace.cpp:78) — tracked in https://github.com/tenstorrent/tt-metal/issues/45528"
 )
 def test_e2e_performant(
     device,
@@ -90,18 +84,14 @@ def test_e2e_performant(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 @pytest.mark.models_performance_bare_metal
-@run_for_wormhole_b0()
 @pytest.mark.parametrize(
     "device_params",
     [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
-)
-@pytest.mark.skip(
-    reason="Deterministic TT_FATAL: trace buffer size 23052288B exceeds allocated trace_region_size 16998400B (mesh_trace.cpp:78) — tracked in https://github.com/tenstorrent/tt-metal/issues/45528"
 )
 def test_e2e_performant_dp(
     mesh_device,

@@ -80,11 +80,17 @@ classDiagram
 
 ## Compile-Time Contract Sync
 
-Drift between the C++ decoder and the browser UI is caught automatically across three layers:
+The default native build runs `fabric_decode --emit-ts` whenever the decoder changes. The `fabric_visualizer_types` target writes `fabric_visualizer/decoded_types.d.ts` under the build directory. Its TypeScript configuration uses `rootDirs` to resolve the UI's relative imports against this file. Cross builds need a configured emulator to run the decoder. Builds with `TT_METAL_SKIP_LINKING=ON` omit this target because they produce no runnable decoder.
 
-1. **Single-source declaration emission:** `fabric_decode --emit-ts --output tt_metal/fabric/debug/visualizer/ui/js/decoded_types.d.ts` generates TypeScript interfaces and discriminated unions directly from C++ `DecodedFile`.
-2. **C++ unit-test guard:** `DecodedTypesTest.GeneratedDeclarationsMatchEmitter` in `test_decode_interpret.cpp` asserts byte-for-byte equality between the checked-in `decoded_types.d.ts` and `emit_decoded_ts()`.
-3. **Strict JS type checking & pre-commit:** Every UI module enables `// @ts-check` under strict `ui/tsconfig.json`. `model_types.d.ts` extracts tagged-union alternatives with constrained `VariantOf` / `StructAlternative` helpers so renaming or removing a `kind` literal in C++ fails `tsc` on the alias line rather than silently collapsing to `never`. `run_ui_checks.sh` runs both `tsc --noEmit` and `node --test` on pre-commit whenever UI files or tests change.
+Run the checks from the repository root with a configured build directory.
+
+```bash
+BUILD_DIR=build bash tests/tt_metal/tt_fabric/fabric_visualizer/ui/run_ui_checks.sh
+```
+
+The script builds the target before type checking and stops if generation fails. With no `BUILD_DIR`, it uses `build/` when configured. Otherwise the Node-only pre-commit hook and standalone checks use `ui/standalone/decoded_types.d.ts`. This fixture represents a supported decoder output and does not track every enum addition. When the UI requires a new wire format, refresh it with `build/tools/fabric_decode --emit-ts --output tt_metal/fabric/debug/visualizer/ui/standalone/decoded_types.d.ts`. Use a configured build to check the current C++ contract.
+
+Every UI module enables `// @ts-check` under strict `ui/tsconfig.json`. `model_types.d.ts` extracts tagged-union alternatives with constrained `VariantOf` / `StructAlternative` helpers so renaming or removing a `kind` literal in C++ fails `tsc` on the alias line rather than silently collapsing to `never`. `run_ui_checks.sh` runs both `tsc --noEmit` and `node --test` on pre-commit whenever UI files or tests change.
 
 ---
 
@@ -100,5 +106,5 @@ Drift between the C++ decoder and the browser UI is caught automatically across 
 
 ## Extending This Layer
 
-- **After changing C++ `DecodedFile`:** Regenerate `js/decoded_types.d.ts` with `fabric_decode --emit-ts --output tt_metal/fabric/debug/visualizer/ui/js/decoded_types.d.ts`, then run `bash tests/tt_metal/tt_fabric/fabric_visualizer/ui/run_ui_checks.sh` and fix any `tsc` errors in `model_types.d.ts`, `capture_model.js`, or views.
+- **After changing C++ `DecodedFile`:** Run the [configured UI checks](#compile-time-contract-sync) and fix any `tsc` errors in `model_types.d.ts`, `capture_model.js`, or views.
 - **New derived cross-rank fact:** Compute it in `buildCaptureModel`, declare its shape in `model_types.d.ts`, and cover it in `tests/tt_metal/tt_fabric/fabric_visualizer/ui/test_capture_model.mjs`.

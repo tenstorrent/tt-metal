@@ -14,8 +14,9 @@ Every transform maps an axis-aligned box of one coordinate system to a short lis
 other, each piece being a translation of the matching sub-box, splitting only at known boundaries. No transform ever
 needs a whole tensor, so resharding never materialises one.
 
-The transforms are derived from declarations the fusing layer makes (``fused_segments`` on a column-parallel weight,
-``logical_extent`` on a padded vocab weight); see ``declared_transform``.
+The transforms are derived from declarations the fusing layer makes (``fused_segments`` on a fused weight,
+``logical_extent`` on a padded vocab weight); see ``declared_transform``. A fused declaration also names its
+segments, which the checkpoint records; see ``FusedSegments``.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import ClassVar, Sequence, Union
+
+from ttml.modules.linear import read_fused_declaration
 
 from ._boxes import Box
 from ._errors import LayoutError
@@ -202,10 +205,77 @@ def transform_from_json(value: dict) -> Transform:
 DECLARATIONS = ("fused", "logical_extent")
 
 
+@dataclass(frozen=True)
+class FusedSegments:
+    """The segments of a fused weight along ``dim``, in row order: each one's name and global size.
+
+    The layer that fuses the weight declares them (``fused_segments``), named for the projection each segment holds
+    and ordered as the op that consumes the weight reads them. Save records them in the entry, at every TP size
+    (on one device too, where the transform is the identity), and load refuses a live weight declaring other ones:
+    with the same sizes in another order the rows would otherwise load, each under another segment's name."""
+
+    dim: int
+    names: tuple[str, ...]
+    sizes: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        # read_fused_declaration owns a declaration's invariants, here and for the layers; fused_from_json only
+        # unpacks. It reads pairs, so a string of names or unequal counts must be refused before they are zipped.
+        if isinstance(self.names, (str, bytes)):
+            raise LayoutError(f"segment names {self.names!r} must be a sequence of names, not one string")
+        names, sizes = tuple(self.names), tuple(self.sizes)
+        if len(names) != len(sizes):
+            raise LayoutError(f"{len(names)} names for {len(sizes)} sizes")
+        try:
+            dim, segments = read_fused_declaration((self.dim, tuple(zip(names, sizes))))
+        except ValueError as err:
+            raise LayoutError(str(err)) from None
+        if dim < 0:
+            raise LayoutError(f"dim {dim} must be non-negative")
+        object.__setattr__(self, "dim", dim)
+        object.__setattr__(self, "names", tuple(name for name, _ in segments))
+        object.__setattr__(self, "sizes", tuple(size for _, size in segments))
+
+    def describe(self) -> str:
+        return "[" + ", ".join(f"{name} {size}" for name, size in zip(self.names, self.sizes)) + f"] on dim {self.dim}"
+
+    def to_json(self) -> dict:
+        return {"dim": self.dim, "names": list(self.names), "sizes": list(self.sizes)}
+
+
+def fused_declaration(value, ndim: int, key: str = "") -> FusedSegments:
+    """A parameter's ``"fused"`` declaration, ``(dim, ((name, size), ...))``, read by ``read_fused_declaration``, as
+    ``FusedSegments`` with the dim resolved (a negative dim counts from the end, as in numpy)."""
+    where = f"{key}: " if key else ""
+    try:
+        dim, segments = read_fused_declaration(value)
+    except ValueError as err:
+        raise LayoutError(f"{where}{err}") from None
+    if not -ndim <= dim < ndim:
+        raise LayoutError(f"{where}fused_segments declares dim {dim}, out of range for a rank-{ndim} tensor")
+    return FusedSegments(dim % ndim, tuple(name for name, _ in segments), tuple(size for _, size in segments))
+
+
+def fused_from_json(value) -> FusedSegments:
+    """``FusedSegments.to_json``'s output read back; malformed is a ``LayoutError``."""
+    if (
+        not isinstance(value, dict)
+        or not {"dim", "names", "sizes"} <= value.keys()  # readers ignore fields they do not know
+        or not isinstance(value["names"], list)
+        or not isinstance(value["sizes"], list)
+    ):
+        raise LayoutError(f"malformed fused segments {value!r}")
+    try:
+        return FusedSegments(value["dim"], tuple(value["names"]), tuple(value["sizes"]))
+    except LayoutError as err:
+        raise LayoutError(f"malformed fused segments {value!r}: {err}") from None
+
+
 def check_fused_segments(sizes: Sequence[int], extent: int, shards: int) -> tuple[int, ...]:
     """``sizes`` as ints, checked as the segments of a fused dim of ``extent`` rows split across ``shards`` TP shards:
     positive, summing to ``extent``, and each divisible by ``shards``, since every shard holds an equal piece of every
-    segment. The one check of a fused declaration, which every save and load runs when it plans the checkpoint."""
+    segment. Every save and load runs it when it plans the checkpoint; ``fused_declaration`` checks the rest of a
+    declaration (its dim and its segments' names)."""
     sizes = tuple(int(s) for s in sizes)
     if not sizes or shards < 1 or any(s <= 0 for s in sizes):
         raise LayoutError(f"fused_segments: bad sizes {sizes} or shard count {shards}")
@@ -253,16 +323,21 @@ def padded_extent(dim: int, logical: int, padded: int) -> Transform:
 def declared_transform(
     global_shape: Sequence[int],
     label,
-    fused: tuple[int, Sequence[int]] | None = None,
+    fused: FusedSegments | None = None,
     logical_extent: tuple[int, int] | None = None,
     key: str = "",
+    split: Sequence[int] | None = None,
 ) -> Transform:
     """The transform for a tensor from its declarations and its sharding.
 
-    ``fused`` is ``(dim, segment sizes)`` from a fusing layer; ``logical_extent`` is ``(dim, logical rows)`` from a
-    padded vocab weight; a negative dim counts from the end, as in numpy. ``label`` is the live tensor's topology label
-    (``_topology.Label``), whose shards of the fused dim give the interleave. The declarations are checked against
-    ``global_shape`` and the label: a mismatch is a ``LayoutError`` naming ``key``, never a silent identity.
+    ``fused`` is a fusing layer's declaration as ``fused_declaration`` reads it, its dim already resolved for this rank;
+    ``logical_extent`` is ``(dim, logical rows)`` from a padded vocab weight, a negative dim counting from the end, as
+    in numpy. ``label`` is the live tensor's topology label (``_topology.Label``), whose shards of the fused dim give
+    the interleave. The declarations are checked against ``global_shape`` and the label: a mismatch is a ``LayoutError``
+    naming ``key``, never a silent identity. ``split`` is the tensor's TP split per dim (``_topology.tp_split``), the
+    label's shard counts without the FSDP axis: ``fully_shard`` cuts the weight it is given into contiguous pieces, so
+    its split of a fused dim leaves the segments in canonical order (the identity), where a tensor-parallel split
+    interleaves them. Without ``split`` every axis sharding the fused dim counts.
 
     Two combinations are refused rather than given a transform:
 
@@ -285,13 +360,11 @@ def declared_transform(
             raise LayoutError(f"{where}{what} declares dim {int(dim)}, out of range for a rank-{ndim} tensor")
         return int(dim) % ndim
 
-    if fused is not None:
-        fused = (resolve(fused[0], "fused_segments"), fused[1])
     if logical_extent is not None:
         logical_extent = (resolve(logical_extent[0], "logical_extent"), logical_extent[1])
     if fused is not None and logical_extent is not None:
         raise LayoutError(
-            f"{where}fused_segments (dim {fused[0]}) and logical_extent (dim {logical_extent[0]}) both declared; no "
+            f"{where}fused_segments (dim {fused.dim}) and logical_extent (dim {logical_extent[0]}) both declared; no "
             f"transform describes a weight that is both fused and padded"
         )
     if logical_extent is not None:
@@ -301,7 +374,7 @@ def declared_transform(
         except LayoutError as err:
             raise LayoutError(f"{where}{err}") from None
     if fused is not None:
-        dim, sizes = fused
+        dim, sizes = fused.dim, fused.sizes
         axes = label.shard_axes(dim)
         if len(axes) > 1:
             raise LayoutError(
@@ -309,9 +382,10 @@ def declared_transform(
                 f"{list(axes)}); the fused row order is defined only when the tensor-parallel axis alone shards it. "
                 f"Shard this weight with FSDP along another dim (fully_shard's default picks one)"
             )
+        shards = split[dim] if split is not None else label.shard_count(dim)
         try:
-            sizes = check_fused_segments(sizes, int(global_shape[dim]), label.shard_count(dim))
-            return fused_segments(dim, sizes, label.shard_count(dim))
+            sizes = check_fused_segments(sizes, int(global_shape[dim]), shards)
+            return fused_segments(dim, sizes, shards)
         except LayoutError as err:
             raise LayoutError(f"{where}{err}") from None
     return Identity()

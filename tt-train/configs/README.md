@@ -232,6 +232,7 @@ The optimizer is configured inline under `training_config.optimizer`.
 | `AdamWComposite` | AdamW built from individual TTNN ops (no custom kernel). Supports Kahan summation. |
 | `SGD` | Fused SGD — bf16 state, single custom kernel per step (default, recommended). |
 | `SGDComposite` | SGD built from individual TTNN ops (no custom kernel). |
+| `MuonComposite` | Muon (momentum with a Newton-Schulz orthogonalized update) built from individual TTNN ops (no custom kernel). Not supported on parameters sharded on a mesh axis. |
 | `NoOp` | No-op optimizer (no parameter updates). |
 
 ### AdamW Parameters

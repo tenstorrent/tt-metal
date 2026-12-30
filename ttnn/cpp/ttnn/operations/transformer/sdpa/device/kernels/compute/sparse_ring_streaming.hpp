@@ -310,7 +310,7 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
     while (st.s6_next < st.n_done && (final || static_cast<uint32_t>(st.cbatch[st.s6_next]) + 1u < st.batch_idx)) {
         const uint32_t g = st.s6_next;
         if (!pv_pack_fmt) {
-            sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_prev_out>();
+            pack_reconfig_data_format(cb_qkt_im, cb_prev_out);
             pv_pack_fmt = true;
         }
         if (!st.v_waited) {
@@ -322,7 +322,7 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
             UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         }
         if (!st.mm_fmt) {
-            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im>();
+            reconfig_data_format(cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im);
             st.mm_fmt = true;
         }
         st.init_cw = 0;
@@ -340,7 +340,7 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
         ++st.s6_next;
     }
     if (pv_pack_fmt) {
-        sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
+        pack_reconfig_data_format(cb_prev_out, cb_qkt_im);
     }
 }
 
@@ -359,7 +359,7 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t batch = vDHt < kDst ? vDHt : kDst;
     CircularBuffer(cb_col_identity).wait_front(1);
-    sdpa_maybe_reconfig_data_format<cb_recip_scratch, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
+    reconfig_data_format(cb_recip_scratch, cb_sum_in, cb_recip_scratch, cb_recip_scratch);
     for (uint32_t s = 0; s < Sq_chunk_t; ++s) {
         copy_init(cb_sum_in);
         CircularBuffer(cb_sum_in).wait_front(1);
@@ -369,7 +369,7 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         tile_regs_commit();
         tile_regs_wait();
         if (s > 0) {
-            sdpa_maybe_pack_reconfig_data_format<cb_out, cb_recip_scratch>();
+            pack_reconfig_data_format(cb_out, cb_recip_scratch);
         }
         configure_single_tile_pack(cb_recip_scratch);
         pack_tile(0, cb_recip_scratch);
@@ -377,7 +377,7 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         CircularBuffer(cb_recip_scratch).push_back(1);
         CircularBuffer(cb_sum_in).pop_front(1);
 
-        sdpa_maybe_reconfig_data_format<cb_sum_in, cb_col_identity, cb_recip_scratch, cb_recip_scratch>();
+        reconfig_data_format(cb_sum_in, cb_col_identity, cb_recip_scratch, cb_recip_scratch);
         matmul_block_init(cb_recip_scratch, cb_col_identity, 0, 1, 1, 1);
         CircularBuffer(cb_recip_scratch).wait_front(1);
         tile_regs_acquire();
@@ -396,9 +396,9 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         tile_regs_release();
         CircularBuffer(cb_recip_scratch).push_back(1);
 
-        sdpa_maybe_reconfig_data_format<cb_col_identity, cb_prev_out, cb_recip_scratch, cb_recip_scratch>();
+        reconfig_data_format(cb_col_identity, cb_prev_out, cb_recip_scratch, cb_recip_scratch);
         mul_bcast_cols_init(cb_prev_out, cb_recip_scratch);
-        sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_out>();
+        pack_reconfig_data_format(cb_recip_scratch, cb_out);
         CircularBuffer(cb_prev_out).wait_front(vDHt);
         CircularBuffer(cb_recip_scratch).wait_front(1);
         CircularBuffer(cb_out).reserve_back(vDHt);
@@ -419,8 +419,8 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         CircularBuffer(cb_recip_scratch).pop_front(1);
         CircularBuffer(cb_prev_out).pop_front(vDHt);
     }
-    sdpa_maybe_reconfig_data_format<cb_prev_out, cb_recip_scratch, cb_recip_scratch, cb_recip_scratch>();
-    sdpa_maybe_pack_reconfig_data_format<cb_out, cb_recip_scratch>();
+    reconfig_data_format(cb_prev_out, cb_recip_scratch, cb_recip_scratch, cb_recip_scratch);
+    pack_reconfig_data_format(cb_out, cb_recip_scratch);
 }
 
 // ---- Per-piece step ----
@@ -550,8 +550,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
-    sdpa_maybe_pack_reconfig_data_format<cb_out, cb_qkt_im>();
-    sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+    pack_reconfig_data_format(cb_out, cb_qkt_im);
+    reconfig_data_format(cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in);
 #if defined(SPARSE_RING_L1_TABLES)
     static_assert(
         sizeof(ResidentStepState<kDst, kMaxMembers>) <= 256, "the L1 scratch layout holds a 256 B step state");
@@ -607,7 +607,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
         }
         res_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxMembers>(st);
     }
-    sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+    reconfig_data_format(cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im);
     if (apply_col_bias) {
         // Pooled entry: every member one contiguous run from column 0 with its own bias tile row (the same row for
         // each of its Q tile rows), consumed one at a time (the reader pushes them in member order). Only row 0 of
@@ -896,8 +896,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
 
         // ---- S4 (rescale only). ----
         if (rescale) {
-            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_prev_out, cb_qkt_im, cb_exp_max_diff>();
-            sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_prev_out>();
+            reconfig_data_format(cb_qkt_im, cb_prev_out, cb_qkt_im, cb_exp_max_diff);
+            pack_reconfig_data_format(cb_qkt_im, cb_prev_out);
             for (uint32_t g = 0; g < n_slots; ++g) {
                 if (!slot_init(g)) {
                     continue;
@@ -905,8 +905,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                 salad_correct_fused<Sq_chunk_t, vDHt, kDst>(
                     cb_prev_out, cb_sum_in, cb_exp_max_diff, cb_prev_out, cb_sum_in, slots[g], slots[g], slots[g]);
             }
-            sdpa_maybe_reconfig_data_format<cb_prev_out, cb_qkt_im, cb_exp_max_diff, cb_qkt_im>();
-            sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
+            reconfig_data_format(cb_prev_out, cb_qkt_im, cb_exp_max_diff, cb_qkt_im);
+            pack_reconfig_data_format(cb_prev_out, cb_qkt_im);
         }
     }  // S2-S4
 
@@ -944,7 +944,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                     // (a flush may also have issued P@V matmuls, which leave init_cw at 0).
                     s5_flush(st, false);
                     if (st.mm_fmt) {
-                        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+                        reconfig_data_format(cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im);
                         st.mm_fmt = false;
                     }
                     sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_in, cw);
@@ -975,8 +975,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     // ---- S6b: the row sums P@I in batches of stat_slots_per_acq members (matmul row stride W_g, re-issued when it
     //      changes), L1-accumulated onto the Float32 sum slots: one partial sum per column, collapsed at
     //      normalization. Every S5 token has been taken by now, so all exp'd scores are in L1. ----
-    sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
-    sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
+    reconfig_data_format(cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im);
+    pack_reconfig_data_format(cb_qkt_im, cb_sum_in);
     configure_single_tile_pack(cb_sum_in);
     {
         uint32_t rs_stride = 0;
@@ -1015,8 +1015,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             tile_regs_release();
         }
     }
-    sdpa_maybe_reconfig_data_format<cb_sum_identity, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
-    sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
+    reconfig_data_format(cb_sum_identity, cb_qkt_im, cb_qkt_im, cb_qkt_im);
+    pack_reconfig_data_format(cb_sum_in, cb_qkt_im);
 
     CircularBuffer(cb_qkt_im).pop_front(qk_cap);
     CircularBuffer(cb_max_scratch).pop_front(stats_cap);
