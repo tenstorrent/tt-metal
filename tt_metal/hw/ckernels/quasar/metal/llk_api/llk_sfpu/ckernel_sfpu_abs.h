@@ -88,7 +88,7 @@ struct math_for<op::Abs, LAYOUT> {
         AbsMath>;
 };
 
-/** @brief Dest two's-complement Int32 abs op type: a replayed row body whose store advances Dest by ADDR_MOD_6. */
+/** @brief Dest two's-complement Int32 abs op type: a row body whose store advances Dest by ADDR_MOD_6. */
 template <int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<AbsIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
@@ -97,20 +97,16 @@ struct SfpuDestOp<AbsIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout:
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
     static void init_op() { abs_init(); }
     static void calculate() {
-        static_assert(ITERATIONS >= 1, "the recorded row body is replayed once per row");
         using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
         // The result is a magnitude, so its I32 store issues the SFPSTORE an M32 store would.
         using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt, ADDR_MOD_6>>;
-        // sfpi emits the row body (SFPLOAD, SFPABS, SFPSTORE: sfpi::abs(vInt) is the dedicated integer
-        // SFPABS) straight into the replay buffer. Quasar's REPLAY cannot execute while loading, so the
-        // body is recorded without executing and then replayed once per row: one RISC issue per row.
-        // The store advances Dest by one sfpi row (SFP_ROWS Dest counter rows) through ADDR_MOD_6, in
-        // place of a TTINCRWC, which would be a fourth instruction in the window.
-        TTI_REPLAY(ABS_INT32_REPLAY_SLOT, ABS_INT32_REPLAY_LEN, 0, 0, 0, 1);
         using Math = AbsIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Output{}, Input{});
+        const auto setup = math_setup<Math>();
+        // Unrolled with a store that advances Dest: every row is the same three instructions, which the compiler
+        // replays.
+#pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_REPLAY(ABS_INT32_REPLAY_SLOT, ABS_INT32_REPLAY_LEN, 0, 0, 0, 0);
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
         }
     }
 };

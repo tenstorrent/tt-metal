@@ -31,6 +31,8 @@ from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
 HIDDEN = 6144  # the tower's out_hidden_size: GLM-5.4's (and GLM-5.3's) embedding width
 # The patch counts a tower call is padded to, each compiled by load; the largest holds the processor's 8000 tokens.
 CALL_PATCHES = (*range(1024, 8192, 1024), *range(8192, 16384, 2048), *range(16384, 32769, 4096))
+# Faster attention on large images. The first blocks stay on the accurate settings: their error grows through the rest.
+TOWER_KW = {"fast_sdpa_from": 4}
 
 
 def _pad_to(n_patches: int) -> int:
@@ -187,7 +189,7 @@ class GLM54Media:
                 )
             weights = load_vision_weights(weights_path)
         try:
-            self._tower = TtVisionTower(mesh_device, cfg, weights)
+            self._tower = TtVisionTower(mesh_device, cfg, weights, **TOWER_KW)
             del weights
             for n in CALL_PATCHES:
                 grid = torch.tensor([[1, 32, n // 32]])

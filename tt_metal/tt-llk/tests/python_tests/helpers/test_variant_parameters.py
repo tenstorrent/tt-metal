@@ -1252,6 +1252,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
         )
 
 
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
+            ]
+        )
+
+
 @dataclass(init=False)
 class COMPRESSED_META(TemplateParameter):
     """Perf report label plus packed metadata that contributes to the build identity."""
@@ -2626,6 +2647,55 @@ class TILE_COUNT(RuntimeParameter):
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t TILE_CNT;", "I"
+
+
+@dataclass
+class NUM_EXECUTE_CALLS(RuntimeParameter):
+    """Split the work of a test kernel's op over back to back execute calls.
+
+    The runtime counterpart of CUSTOM_MM_CALLS, which is a build parameter and carries the rearm case
+    of the Blackhole kernel.
+
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
+                           a functional build of the test kernel holds math back before each call,
+                           so the unpacker runs ahead of math and reaches the next call while math is
+                           still on the one before. A perf build has no such wait.
+    ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
+                           calls run between one init and one uninit.
+    """
+
+    num_execute_calls: int = 1
+    init_per_call: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t NUM_EXECUTE_CALLS = {self.num_execute_calls};",
+                f"constexpr bool INIT_PER_CALL = {str(self.init_per_call).lower()};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t NUM_EXECUTE_CALLS;\nbool INIT_PER_CALL;", "I?"
+
+
+@dataclass
+class START_L1_TILE_IDX_0(RuntimeParameter):
+    """The tile of the Input 0 L1 buffer where the op of a test kernel starts to read.
+
+    The kernel passes it as the ``start_l1_tile_idx_0`` of the unpack execute, so a test can put
+    other tiles in front of Input 0 and check that the op starts at the index it is given.
+    """
+
+    start_l1_tile_idx_0: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t START_L1_TILE_IDX_0 = {self.start_l1_tile_idx_0};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t START_L1_TILE_IDX_0;", "I"
 
 
 @dataclass

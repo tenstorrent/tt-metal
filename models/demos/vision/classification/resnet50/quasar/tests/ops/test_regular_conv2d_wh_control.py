@@ -118,7 +118,8 @@ _CASES = [
         act_block_h_override=128,
         with_bias_relu=True,
     ),
-    # wide-N 4x4 + fused bias+relu -> the quasar gap_wide_n_fused_bias geometry.
+    # wide-N 4x4 + fused bias+relu -> the geometry of the quasar shapes[bias_relu-N256_k4x4] case in
+    # test_conv2d_split_program_e2e.py.
     dict(
         in_channels=32,
         out_channels=256,

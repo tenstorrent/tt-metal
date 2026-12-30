@@ -24,7 +24,7 @@ from typing import Callable
 from . import sensors
 from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_lines
 from .common import SUITE_DIR, kill_process_group, log, run_group
-from .device_tests import SLOW_DISPATCH, resolve_pytest
+from .device_tests import SETUP_ERR, SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import dev_bdfs, resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf, name_chips
@@ -51,6 +51,7 @@ VMIN_RAISED_MV = 760  # a stored vdd_min at or over this is already raised
 QUIET_CAP_S = 300
 BRINGUP_S = 600  # a load's bring-up and compile, on top of its step length
 HANG_GRACE_S = 60  # past the load's own --timeout: only a chip that never answers is a hang
+BEAT_S = 300  # a beat file this fresh: the part still moves; the longest step between beats is a first kernel compile
 VOUT_LOW_V = 12.1  # a brick still at its 12.00 V default
 LEG_FILE = Path(
     os.environ.get("HC_BUSBAR_LEG_FILE")
@@ -77,12 +78,6 @@ HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
 HARDWARE_ERR = re.compile(
     ETH_TIMEOUT + "|" + HANG_ERR.pattern, re.I
 )  # errors a crash of the test itself cannot produce
-# A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
-SETUP_ERR = re.compile(
-    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
-    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*",
-    re.I,
-)
 LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
@@ -181,6 +176,14 @@ def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None
     out.mkdir(parents=True, exist_ok=True)
     args = [a.replace("{out}", str(out)) for a in argv[1:]]
     return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
+
+
+def beat_until(out: Path) -> float:
+    """The time until which a part counts as moving by its beat file (<out>/beat), 0 without one."""
+    try:
+        return (out / "beat").stat().st_mtime + BEAT_S
+    except OSError:
+        return 0
 
 
 def ccl_error(lines: list[str]) -> bool:
@@ -358,7 +361,9 @@ def check_last_boot(phase: Phase, logs_dir: Path) -> None:
         return
     if leg.get("boot_id") and leg["boot_id"] != boot_id():
         name = leg.get("leg", "?")
-        if boot_time() > leg.get("until", float("inf")):
+        # a part that still beat past its time ran on: its window ends with its last beat
+        until = max(leg.get("until", float("inf")), beat_until(Path(leg.get("run", "")) / name) + BOOT_S)
+        if boot_time() > until:
             why = f"host booted after {name}'s window; see SEL"
             _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
         elif leg.get("run") != str(logs_dir):
@@ -485,9 +490,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
             # a part runs from its program's dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
             cwd = Path(cmd[1]).parent if st.argv else tt_metal
-            status, proc = run_group(
-                cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
-            )
+            limit_s = st.load_s + BRINGUP_S + HANG_GRACE_S
+            moving = lambda: time.time() < beat_until(logs_dir / st.name)
+            status, proc = run_group(cmd, env, limit_s, log_path, stop, cwd, STOP_GRACE_S, tick, moving)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, part_warns, tail = [], [], text.splitlines()[-TAIL_LINES:]
         if st.argv and status not in ("hang", "stopped") and "\nHANG EXIT " in "\n" + text:

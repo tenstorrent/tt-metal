@@ -102,7 +102,8 @@ struct RemainderMath {
     };
 
     // init_remainder programs the divisor and its reciprocal into vConstFloatPrgm0/1.
-    static constexpr bool init_takes_values = true;
+    static constexpr int init_values = 2;
+    static void init(const std::uint32_t value, const std::uint32_t recip) { init_remainder<false>(value, recip); }
     sfpi_inline static Setup setup() {
         sfpi::vFloat value_tmp = sfpi::vConstFloatPrgm0;
         sfpi::vFloat s = sfpi::abs(value_tmp);

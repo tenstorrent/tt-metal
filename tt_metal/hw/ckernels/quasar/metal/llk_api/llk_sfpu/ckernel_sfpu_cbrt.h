@@ -65,8 +65,7 @@ struct CbrtMath {
 
             sfpi::vFloat d = x * (y * y);
             c = d * y + -1.0f;
-            sfpi::vFloat negative_third = sfpi::addexp(setup.negative_third_256, 8);
-            sfpi::vFloat t = c * negative_third + 1.0f;
+            sfpi::vFloat t = c * -0x1.555556p-2f + 1.0f;
             d = sfpi::copysgn(d, a);
             y = d * (t * t);
         } else {

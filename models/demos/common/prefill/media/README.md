@@ -253,6 +253,9 @@ prefill and in the engine; K = 0 turns media off.
   runner refuses a K above `media_refs_capacity(forward_chunks, page_bytes)` at start.
 - **Example.** Kimi K3.1 runs four 2,560-token chunks per forward. At the encoder's default limit of 10 images per
   request, images need K = 4 x 10 = 40. The 10,240 B page holds up to 231 refs.
+- **GLM-5.4.** `glm54_mtp_kv_share_media.json` is the production manifest with K = 40, Kimi's, at one 5,120-token
+  chunk per forward: the encoder's 10 images a request need K = 10, and the 2,688 B page holds up to 60. Media
+  turns the M-RoPE offset on, so the engine also needs `prefill_rope_offset`.
 
 ## Model nuances
 

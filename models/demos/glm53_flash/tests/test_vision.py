@@ -25,7 +25,8 @@ downsample + merger tail; (2) the full tower on device vs the HF per-image featu
 over the weight dtype (bf16 default, bfp8_b option) and the mesh (1x1; 8x4 on a Galaxy: ``-k 8x4``), and
 with bf16 weights the traced tower (``multimodal.TowerTraces``: one replay per patch bucket, one image per
 chip) bit-exact against the eager per-image calls; (3) the tower with a 6144 output (GLM-5.4's hidden size) on
-synthetic weights and patches vs HF with the same config and weights (no checkpoint).
+synthetic weights and patches vs HF with the same config and weights (no checkpoint); (4) GLM-5.4's fast SDPA on
+large images vs HF and vs the default tower ($GLM54_HF_MODEL).
 """
 
 from __future__ import annotations
@@ -307,6 +308,41 @@ def test_vision_tower(mesh_device, ref, weight_dtype):
     ps = {k: pcc(a, b) for k, a, b in zip(IMAGE_NAMES, feats, ref["features"])}
     logger.info(f"served tower PCC vs HF fp32: {ps}")
     _check_images(ps, ref["floor"])
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_glm54_fast_sdpa_accuracy(mesh_device):
+    """GLM-5.4's tower with its media module's settings (``TOWER_KW``) on two images large enough for the fast SDPA:
+    close to HF fp32 and to the default tower. Needs $GLM54_HF_MODEL: synthetic weights hide the loss."""
+    from models.demos.glm53_flash.multimodal.media import TOWER_KW, GLM54Media, _pad_to
+    from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower
+    from models.demos.glm53_flash.tt.vision import FAST_SDPA_MIN_ROWS
+
+    if not os.environ.get(GLM54_ENV):
+        pytest.skip(f"GLM-5.4 needs ${GLM54_ENV}, its checkpoint directory")
+    snapshot = Path(os.environ[GLM54_ENV])
+    cfg = GLM53VisionConfig.from_snapshot(snapshot)
+    weights = load_vision_weights(snapshot)
+    media = GLM54Media({"hidden_size": cfg.out_hidden_size})
+    images = synthetic_images(1428)  # 102 x 102 patches
+    inputs = {n: media.pixel_values(media.prepare_image(images[n])) for n in ("textured_shapes", "stripes")}
+    assert all(pv.shape[0] >= FAST_SDPA_MIN_ROWS for pv, _ in inputs.values())
+
+    hf = build_hf_vision(hf_vision_config(snapshot), weights)
+    with torch.no_grad():
+        want = {n: hf(pv.float(), grid_thw=grid).pooler_output for n, (pv, grid) in inputs.items()}
+    got = {}
+    for label, kw in (("default", {}), ("fast", TOWER_KW)):
+        tower = TtVisionTower(mesh_device, cfg, weights, **kw)
+        for n, (pv, grid) in inputs.items():
+            (got[label, n],) = _tower_call(tower, pv, grid, pad_to=_pad_to(pv.shape[0]))
+        release_vision_tower(tower)
+    for n in inputs:
+        assert not torch.equal(got["default", n], got["fast", n]), "the fast SDPA did not run"
+        default, fast = (pcc(got[label, n], want[n]) for label in ("default", "fast"))
+        logger.info(f"{n}: PCC vs HF fp32, default {default:.5f}, fast {fast:.5f}")
+        assert fast >= 0.993 and default - fast <= 0.002, (n, default, fast)
 
 
 @pytest.fixture(scope="module", params=[None, 0.5], ids=["no_clamp", "clamp_0.5"])
