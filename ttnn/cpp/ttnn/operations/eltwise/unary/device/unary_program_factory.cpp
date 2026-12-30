@@ -603,9 +603,15 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
 
     const bool math_approx_mode = false;
     std::vector<uint32_t> chain_scalars;
-    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps.
-    const bool quasar_sfpu_op_types =
-        arch == tt::ARCH::QUASAR && !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
+    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps. An SfpuOp takes 32x32
+    // tiles; a lone FILL is the one program whose tiles may have another shape.
+    const auto has_32x32_tiles = [](const Tensor& tensor) {
+        const auto tile = tensor.tensor_spec().tile();
+        return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
+    };
+    const bool quasar_sfpu_op_types = arch == tt::ARCH::QUASAR &&
+                                      !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype()) &&
+                                      has_32x32_tiles(input) && has_32x32_tiles(output);
     std::map<std::string, std::string> unary_defines =
         get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars, quasar_sfpu_op_types);
     if (bf16_kernel_defines) {
@@ -622,20 +628,19 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         unary_defines = {{"PACK_RELU_CONFIG", *relu_config}};
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
-    // Quasar: a lone op with an SFPU op tag, not sharded, goes from L1 to L1 on SrcS when the formats and width allow.
-    // Not with the DRAM read work queue: the SrcS loop takes a fixed tile count, so such a program runs on Dest.
+    // Quasar: a lone op that runs as an SfpuOp, not sharded, goes from L1 to L1 on SrcS when the formats and width
+    // allow. Not FILL, which has no input for the SFPU pipeline to unpack. Not with the DRAM read work queue: the SrcS
+    // loop takes a fixed tile count, so such a program runs on Dest.
     const bool sfpu_route_srcs =
-        quasar_sfpu_op_types && ops_chain.size() == 1 && !work_queue &&
-        get_quasar_sfpu_op_tag(ops_chain[0], input.dtype()).has_value() && !has_sharding &&
+        unary_defines.contains("SFPU_OP_TAG_0") && ops_chain[0].type() != UnaryOpType::FILL && !work_queue &&
+        !has_sharding &&
         (dfb_data_format == DataFormat::Float32
              ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
                    operation_attributes.fp32_dest_acc_en && operation_attributes.preserve_fp32_precision
              : dfb_data_format == DataFormat::Float16_b && dfb_data_format_output == DataFormat::Float16_b &&
                    !operation_attributes.fp32_dest_acc_en);
     if (sfpu_route_srcs) {
-        unary_defines = {
-            {"SFPU_ROUTE_SRCS", "1"}, {"SFPU_OP_TAG_0", *get_quasar_sfpu_op_tag(ops_chain[0], input.dtype())}};
-        add_input_dtype_defines(input.dtype(), unary_defines);
+        unary_defines["SFPU_ROUTE_SRCS"] = "1";
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 

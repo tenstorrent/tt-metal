@@ -16,12 +16,11 @@
 // (WHERE_TST, WHERE_TTS) takes three DST slots per tile, so its batch holds at most 2 tiles in a 16-bit DST. The native
 // gate decides which ops run here.
 //
-// An op type (BINARY_SFPU_OP_TAG) runs on the SFPU TRISC. Dest: both operands in DST, lent per tile. SrcS
-// (BINARY_SFPU_SRCS): both operands from L1 through SrcS. Mixed (BINARY_SFPU_MIXED): the operand with an activation
-// chain in DST, the other from L1 through SrcS.
+// An op type (BINARY_SFPU_OP_TAG) runs on the SFPU TRISC. Dest: both operands in DST, lent per batch. SrcS
+// (BINARY_SFPU_SRCS): both operands from L1 through SrcS, with no DST. Mixed (BINARY_SFPU_MIXED): the operand with an
+// activation chain in DST, one tile per loan, the other from L1 through SrcS.
 
 #include <cstdint>
-#include <type_traits>
 
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
@@ -143,7 +142,9 @@ constexpr uint32_t dfb_mixed_dst_id = dfb_bin_lhs_id;
 constexpr uint32_t dfb_mixed_l1_id = dfb_bin_rhs_id;
 #else
 // b is input 0 of the op here, so the op must not depend on the operand order.
-static_assert(std::is_same_v<BINARY_SFPU_OP_TAG, op::Add<>>, "a chain on b swaps the operands: add only");
+#if !BINARY_SFPU_COMMUTATIVE
+#error "the mixed route with the chain on b swaps the operands: a commutative op only"
+#endif
 #define MIXED_DST_OPERAND RHS
 constexpr uint32_t dfb_mixed_dst_id = dfb_bin_rhs_id;
 constexpr uint32_t dfb_mixed_l1_id = dfb_bin_lhs_id;
@@ -157,12 +158,13 @@ using SfpuBinary = SfpuOp<BINARY_SFPU_OP_TAG, SfpuReg::Dest, Dest<dfb_bin_lhs_id
 
 #if BINARY_SFPU_SRCS
 // One batch on the SrcS route, one entry at a time. kernel_main holds a VALUE operand's entry.
+// dfb_pre_lhs and dfb_pre_rhs are unused here: kernel_main calls every route with the same arguments.
 template <typename DFBPreLhs, typename DFBPostLhs, typename DFBPreRhs, typename DFBPostRhs, typename DFBOut>
 FORCE_INLINE void process_sfpu_tiles(
     uint32_t n,
-    DFBPreLhs& dfb_pre_lhs,
+    [[maybe_unused]] DFBPreLhs& dfb_pre_lhs,
     DFBPostLhs& dfb_post_lhs,
-    DFBPreRhs& dfb_pre_rhs,
+    [[maybe_unused]] DFBPreRhs& dfb_pre_rhs,
     DFBPostRhs& dfb_post_rhs,
     DFBOut& dfb_out) {
     for (uint32_t i = 0; i < n; ++i) {
@@ -186,13 +188,14 @@ FORCE_INLINE void process_sfpu_tiles(
     }
 }
 #elif BINARY_SFPU_MIXED
-// One batch on the mixed route: a DST slot per tile.
+// One batch on the mixed route, one tile at a time in DST slot 0.
+// dfb_pre_lhs and dfb_pre_rhs are unused here: kernel_main calls every route with the same arguments.
 template <typename DFBPreLhs, typename DFBPostLhs, typename DFBPreRhs, typename DFBPostRhs, typename DFBOut>
 FORCE_INLINE void process_sfpu_tiles(
     uint32_t n,
-    DFBPreLhs& dfb_pre_lhs,
+    [[maybe_unused]] DFBPreLhs& dfb_pre_lhs,
     DFBPostLhs& dfb_post_lhs,
-    DFBPreRhs& dfb_pre_rhs,
+    [[maybe_unused]] DFBPreRhs& dfb_pre_rhs,
     DFBPostRhs& dfb_post_rhs,
     DFBOut& dfb_out) {
 #if HAS_ACTIVATIONS(LHS)
@@ -204,44 +207,44 @@ FORCE_INLINE void process_sfpu_tiles(
     auto& dfb_l1 = dfb_post_lhs;
     constexpr bool l1_one_entry = A_VALUE;
 #endif
-    dfb_dst.wait_front(n);
-    // kernel_main holds a VALUE operand's entry.
-    if constexpr (!l1_one_entry) {
-        dfb_l1.wait_front(n);
-    }
-    dfb_out.reserve_back(n);
-
-    tile_regs_acquire();
+    // One tile per SFPU loan. A bfloat16 copy takes no loan, so nothing holds the unpack thread while the SFPU TRISC
+    // has DST, and a loan of a whole batch hangs.
     for (uint32_t i = 0; i < n; ++i) {
+        dfb_dst.wait_front(1);
+        // kernel_main holds a VALUE operand's entry.
+        if constexpr (!l1_one_entry) {
+            dfb_l1.wait_front(1);
+        }
+        dfb_out.reserve_back(1);
+
+        tile_regs_acquire();
         // An activation's init can change the unpack and math setup, so the copy's init runs before each tile.
         copy_init(dfb_mixed_dst_id);
-        // One loan per tile: the activation works on Dest from MATH, so it cannot run under the loan.
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        copy_tile(dfb_mixed_dst_id, i, i);
+        copy_tile(dfb_mixed_dst_id, 0, 0);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        PROCESS_ACTIVATIONS(MIXED_DST_OPERAND, i);
-    }
-    // One loan to the SFPU TRISC for the batch; the op's init runs inside it, after the chain's.
-    tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
-    SfpuBinary::init();
-    for (uint32_t i = 0; i < n; ++i) {
-        // unpack() and pack() take a ring's front and back entry, so both rings step after every tile.
+        // The activation works on Dest from MATH, so it runs between the two loans.
+        PROCESS_ACTIVATIONS(MIXED_DST_OPERAND, 0);
+
+        // The chain's init sets the SFPU config, so the SFPU part of the op's init runs inside the loan, after it.
+        tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+        SfpuBinary::reinit();
         SfpuBinary::unpack(dfb_l1);
         SfpuBinary::pack(dfb_out);
-        SfpuBinary::tile(i);
+        SfpuBinary::tile(0 /*idst*/);
+        tile_regs_return<DstClient::MATH, DstClient::SFPU>();
+        tile_regs_commit();
+
+        // Packer 1 wrote the result, so packer 0 packs nothing.
+        tile_regs_wait();
+        tile_regs_release();
+
+        dfb_dst.pop_front(1);
         if constexpr (!l1_one_entry) {
             dfb_l1.pop_front(1);
         }
         dfb_out.push_back(1);
     }
-    tile_regs_return<DstClient::MATH, DstClient::SFPU>();
-    tile_regs_commit();
-
-    // Packer 1 wrote the results, so packer 0 packs nothing.
-    tile_regs_wait();
-    tile_regs_release();
-
-    dfb_dst.pop_front(n);
 }
 #else
 // The DataflowBuffer arguments are kernel_main's objects: an object built here would drain at every return.
@@ -346,20 +349,12 @@ FORCE_INLINE void process_sfpu_tiles(
 #if B_ROW && !B_FILLED
         unary_bcast<BroadcastType::ROW>(dfb_post_rhs_id, i, i * 2 + 1);
 #else
-        // One loan per tile: the binary op below works on Dest outside this loan.
+        // One loan per tile: an op without a tag works on Dest from MATH between the copies, outside this loan.
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb_post_rhs_id, b_one_entry ? 0u : i, i * 2 + 1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #endif
-#ifdef BINARY_SFPU_OP_TAG
-        // The SFPU TRISC borrows Dest for the op type. Beside an activation chain its init runs inside the loan.
-        tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
-#if HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST)
-        SfpuBinary::init();
-#endif
-        SfpuBinary::tile(i * 2 /*idst0*/, i * 2 + 1 /*idst1*/, i * 2 /*odst*/);
-        tile_regs_return<DstClient::MATH, DstClient::SFPU>();
-#else
+#ifndef BINARY_SFPU_OP_TAG
 #if HAS_ACTIVATIONS(POST)
         // Each tile's post activation runs its own SFPU init, which can overwrite what the binary op set up (a
         // TANH init rewrites the constant that divide's reciprocal reads), so the binary init runs before every tile.
@@ -370,9 +365,24 @@ FORCE_INLINE void process_sfpu_tiles(
 #else
         BINARY_SFPU_OP(i * 2, i * 2 + 1, i * 2);
 #endif
+        PROCESS_POST_ACTIVATIONS(i * 2);
 #endif
+    }
+#ifdef BINARY_SFPU_OP_TAG
+    // One loan to the SFPU TRISC for the batch. Beside an activation chain the op's init runs inside it, after the
+    // chain's; the post activations run on the results, after the loan.
+    tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+#if HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST)
+    SfpuBinary::init();
+#endif
+    for (uint32_t i = 0; i < n; ++i) {
+        SfpuBinary::tile(i * 2 /*idst0*/, i * 2 + 1 /*idst1*/, i * 2 /*odst*/);
+    }
+    tile_regs_return<DstClient::MATH, DstClient::SFPU>();
+    for (uint32_t i = 0; i < n; ++i) {
         PROCESS_POST_ACTIVATIONS(i * 2);
     }
+#endif
     reconfig_data_format_srca(dfb_post_rhs_id, dfb_post_lhs_id);
     tile_regs_commit();
 
@@ -431,7 +441,14 @@ void kernel_main() {
     pack_relu_config(ReluConfig::zero());
 #endif
 
-#if not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
+#if BINARY_SFPU_MIXED
+    // The mixed route always has a chain. Its one full init is here: no other init changes unpacker 2 and packer 1,
+    // and each tile repeats the SFPU part. The chain's inits set the SFPU config from MATH, so this one takes a loan.
+    tile_regs_acquire();
+    tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+    SfpuBinary::init();
+    tile_regs_return<DstClient::MATH, DstClient::SFPU>();
+#elif not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
 #ifdef BINARY_SFPU_OP_TAG
     SfpuBinary::init();
 #else

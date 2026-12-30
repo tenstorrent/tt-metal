@@ -40,7 +40,9 @@ struct SeluMath {
     }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
-        sfpi::vFloat result = setup.scale_alpha * expm1_cw_clamped(x);
+        // Plain Horner: with the two setup values held in registers, the split of the FP32 polynomial runs out of
+        // LRegs when they are run-time arguments.
+        sfpi::vFloat result = setup.scale_alpha * expm1_cw_clamped<PolynomialEvaluator::NoSplit>(x);
 
         v_if(x >= 0.0f) { result = setup.scale_val * x; }
         v_endif;
