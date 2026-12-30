@@ -4,6 +4,7 @@
 
 #include "quantization.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -190,20 +191,17 @@ ttnn::Tensor widen_quantized_input_to_f32(const ttnn::Tensor& input) {
     return ttnn::dequantize(input, 1.0f, 0, /*axis=*/std::nullopt, ttnn::DataType::FLOAT32, std::nullopt, std::nullopt);
 }
 
-// Last step of the composite paths: add the zero-point to the rounded float32 values and narrow the sum to the
+// Last step of the composite paths: add the float32 zero-point to the rounded float32 values and narrow the sum to the
 // output dtype. It saturates like the fused path: [0, 255] for uint8, [-128, 127] otherwise.
 ttnn::Tensor add_zero_point_and_narrow(
     const ttnn::Tensor& rounded,
-    const ttnn::Tensor& zero_point,
+    const ttnn::Tensor& zero_point_f32,
     ttnn::DataType c_dtype,
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<ttnn::Tensor>& optional_output_tensor) {
     using ttnn::operations::unary::EltwiseUnaryWithParam;
     using ttnn::operations::unary::UnaryOpType;
     constexpr ttsl::Span<const EltwiseUnaryWithParam> none{};
-    const ttnn::Tensor zero_point_f32 = zero_point.dtype() == ttnn::DataType::FLOAT32
-                                            ? zero_point
-                                            : ttnn::typecast(zero_point, ttnn::DataType::FLOAT32);
     if (c_dtype == ttnn::DataType::INT32) {
         // The sum is a whole number, so the add can clamp it and convert it to int32 in the same pass.
         const std::array saturate{EltwiseUnaryWithParam{UnaryOpType::CLAMP_TSS, {-128.0f, 127.0f}}};
@@ -326,11 +324,16 @@ Tensor quantize(
                     std::nullopt);
             },
             [&](const auto& scale, const Tensor& zero_point) {
+                const Tensor zero_point_f32 = zero_point.dtype() == DataType::FLOAT32
+                                                  ? zero_point
+                                                  : ttnn::typecast(zero_point, DataType::FLOAT32);
                 // Multiply by the reciprocal of the scale like the fused path does. It is always a float32 tensor (one
                 // element for a float scale): binary_ng would narrow a scalar operand to the input's dtype.
                 const Tensor scale_recip = [&]() -> Tensor {
                     if constexpr (std::is_same_v<std::decay_t<decltype(scale)>, float>) {
-                        return ttnn::full_like(zero_point, 1.0f / scale, DataType::FLOAT32);
+                        // A tiled template of the output's dtype keeps the fill on the device: a trace capture rejects
+                        // a write from the host.
+                        return ttnn::full_like(ttnn::to_layout(zero_point_f32, Layout::TILE), 1.0f / scale);
                     } else {
                         return ttnn::reciprocal(
                             scale.dtype() == DataType::FLOAT32 ? scale : ttnn::typecast(scale, DataType::FLOAT32));
@@ -339,7 +342,7 @@ Tensor quantize(
                 const Tensor input_scaled = ttnn::multiply(
                     input_a, scale_recip, DataType::FLOAT32, std::nullopt, std::nullopt, round_to_even, none, none);
                 return add_zero_point_and_narrow(
-                    input_scaled, zero_point, c_dtype, memory_config, optional_output_tensor);
+                    input_scaled, zero_point_f32, c_dtype, memory_config, optional_output_tensor);
             }},
         scale_arg,
         zero_point_arg);

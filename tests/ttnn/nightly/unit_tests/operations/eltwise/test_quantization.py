@@ -1296,6 +1296,30 @@ def test_quantize_tensor_zero_point_computes_in_float32(device, scale_is_tensor,
     assert (composite == expected).all(), f"composite gives {composite[0, 0].item()}, expected {expected}"
 
 
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 100000}], indirect=True)
+@pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("scale_is_tensor", [False, True])
+@pytest.mark.parametrize("zero_point_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_quantize_tensor_zero_point_in_trace(device, scale_is_tensor, input_dtype, zero_point_layout):
+    """The composite path doesn't write from the host, which a trace capture rejects."""
+    scale, zero_point = 0.5, 3
+    x_tt = ttnn.from_torch(torch.full((32, 32), 6.0), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([[zero_point]], dtype=torch.int32), dtype=ttnn.int32, layout=zero_point_layout, device=device
+    )
+    scale_arg = scale
+    if scale_is_tensor:
+        scale_arg = ttnn.from_torch(torch.tensor([scale]), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ttnn.quantize(x_tt, scale_arg, zp_tt)  # fill the program cache before the capture
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    output = ttnn.quantize(x_tt, scale_arg, zp_tt)
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    assert (ttnn.to_torch(output) == 15).all()
+    ttnn.release_trace(device, trace_id)
+
+
 @pytest.mark.parametrize("in_zero_point,out_zero_point", [(0, 7), (3, -5), (0, 0)])
 def test_requantize_per_channel_tensors_round_before_zero_point(device, in_zero_point, out_zero_point):
     """With tensors for all parameters, a tie rounds to even before the output zero-point is added, as with scalars:

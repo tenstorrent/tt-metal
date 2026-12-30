@@ -682,7 +682,8 @@ def _golden_function_quantize(input_tensor, scale, zero_point, *_, axis=None, dt
     scale = _broadcast_quantization_arg(scale, input_tensor, axis)
     zero_point = _broadcast_quantization_arg(zero_point, input_tensor, axis)
     torch_dtype = _quantized_output_dtype(dtype, output_tensor)
-    return _round_add_zp_saturate(torch.div(input_tensor, scale), zero_point, torch_dtype)
+    # ttnn computes x / scale in float32 for a BFLOAT16 input too.
+    return _round_add_zp_saturate(torch.div(input_tensor.float(), scale), zero_point, torch_dtype)
 
 
 ttnn.attach_golden_function(ttnn.quantize, golden_function=_golden_function_quantize)
