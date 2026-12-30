@@ -60,8 +60,8 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_prgm_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2
 }
 
 // Self-contained form: every constant is a literal, so it needs only sfpu_reciprocal_init's Prgm0 = 2.0f.
-// Not yet migrated to the row-loop form: calculate_clamped_silu_glu and the experimental clamped_silu /
-// silu_scaled kernels (they need only Prgm0).
+// Not yet migrated to the row-loop form: the experimental clamped_silu / silu_scaled kernels (they need only
+// Prgm0).
 template <bool is_fp32_acc_to_dest_mode = true>
 sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
     return _sfpu_sigmoid_core_<is_fp32_acc_to_dest_mode>(
@@ -94,8 +94,8 @@ inline void calculate_sigmoid() {
 // The exact path's init contract for calculate_sigmoid, and for calculate_silu (silu_init forwards here):
 //   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter and in both arms of calculate_silu)
 //   Prgm1 = 1/ln2   (both exps read it; 0x3FB8AA3B)
-// Both must survive from this init to the calculate_* call. (clamped_silu_glu_init also forwards here, but
-// calculate_clamped_silu_glu uses the literal _sfpu_sigmoid_(x) and reads only Prgm0.)
+// Both must survive from this init to the calculate_* call. (clamped_silu_glu_init also forwards here:
+// calculate_clamped_silu_glu reads both, and writes Prgm2 itself.)
 // Fused kernels (deepseek_prefill fused_swiglu, the MoE gates, minimal_matmul) run one sigmoid/silu init
 // before a loop that interleaves other SFPU code; they already keep Prgm0 intact for the reciprocal, and
 // nothing they run writes LREG13 = Prgm1.

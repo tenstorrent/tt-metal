@@ -35,6 +35,10 @@ namespace ckernel {
  * it in a default template argument fails to compile on the unpack and pack threads. A model with
  * a different limit adds a config beside it and its own thin wrapper here.
  *
+ * On Blackhole every call writes the limit to programmable constant register 2 (LREG14, sfpi's
+ * vConstFloatPrgm2) and leaves it there. A scalar parked in that register by `sfpu_bcast_scalar_load()`
+ * does not survive the call and has to be loaded again before the next `sfpu_mul_bcast_scalar()`.
+ *
  * Both operands stay in DST, so no intermediate is materialized to L1 or DRAM. The DST register
  * buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only
  * available on the compute engine.

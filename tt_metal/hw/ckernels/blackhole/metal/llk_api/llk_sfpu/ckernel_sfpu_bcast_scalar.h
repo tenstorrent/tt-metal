@@ -12,7 +12,8 @@
 // sfpi's vConstFloatPrgm2); DEST tiles are then multiplied by it in place, as many as the caller likes, without a
 // resident operand tile. The parked value is the same kind of hidden state as the column-broadcast lane mask: it
 // lives until an init that programs the constant registers LREG12..14 (exp_tile_init, sfpu_normalize_bcast_scalar
-// and the like), after which sfpu_bcast_scalar_init + sfpu_bcast_scalar_load bring it back.
+// and the like) or a call that writes LREG14 itself (clamped_silu_glu_tile does, on every call), after which
+// sfpu_bcast_scalar_init + sfpu_bcast_scalar_load bring it back.
 //
 // The load is bit-exact: lane 0 is kept by a lane-id predicate (the other lanes become +0.0) and spread over its
 // 8-lane sub-vector by rotate-by-1, 2, 4 and bitwise OR (the zero lanes contribute no bits, so -0.0, NaN payloads
