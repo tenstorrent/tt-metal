@@ -360,13 +360,23 @@ void LayerNormDeviceOperation::validate_on_program_cache_miss(
     }
     if (operation_attributes.distributed_norm_stage == DistributedLayerNormStage::PRE_ALL_GATHER ||
         operation_attributes.distributed_norm_stage == DistributedLayerNormStage::POST_ALL_GATHER) {
+        // The distributed kernels reduce a single tile row per call. More rows (a batched input, so block_h >= 2)
+        // make more than one core gather the partial results, which those kernels do not handle: they hang.
+        const auto rows = [](const Tensor& t) { return t.physical_volume() / t.padded_shape()[-1]; };
         TT_FATAL(
-            a.padded_shape()[-2] == tile_height, "Only activations with batch size = {} are supported", tile_height);
+            rows(a) == tile_height,
+            "Distributed layernorm only supports activations with {} rows (one tile row), got {} (padded shape {})",
+            tile_height,
+            rows(a),
+            a.padded_shape());
         if (b.has_value()) {
             TT_FATAL(
-                b.value().padded_shape()[-2] == tile_height,
-                "Only residual tensors with batch size = {} are supported",
-                tile_height);
+                rows(b.value()) == tile_height,
+                "Distributed layernorm only supports residual tensors with {} rows (one tile row), got {} (padded "
+                "shape {})",
+                tile_height,
+                rows(b.value()),
+                b.value().padded_shape());
         }
     }
     if (operation_attributes.distributed_norm_stage == DistributedLayerNormStage::POST_ALL_GATHER) {
