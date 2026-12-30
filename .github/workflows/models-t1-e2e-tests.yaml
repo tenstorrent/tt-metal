@@ -141,6 +141,8 @@ jobs:
       build-inplace-wheel: true
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       enable-lto: ${{ inputs.enable-lto || false }}
+      # Scratch: reuse the build of a run whose C++ equals this commit's.
+      use-artifacts-from-run: "52815495160"
   # Bakes the source tree and this run's build output into one image the test legs
   # run in, so they need no artifact download and no recursive checkout.
   # PROFILE=full because the legs read /work/build and /work/runtime; the dev base

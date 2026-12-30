@@ -32,6 +32,7 @@ from ...parallel.config import Flux2VaeParallelConfig
 from ...reference.ideogram4.latent_norm import get_latent_norm
 from ...utils import tensor
 from ...utils.padding import get_padded_vision_seq_len
+from ...utils.size_free_programs import size_free_eltwise_programs
 from ...utils.tensor import bf16_tensor, fast_device_to_host, float_to_uint8
 from ...utils.tracing import Tracer
 from .sampler import Ideogram4Sampler
@@ -1101,6 +1102,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         ttnn.synchronize_device(self.mesh_device)
 
     @torch.no_grad()
+    # With max_tokens, sizes that weren't warmed up must build no programs, also in the unary ops of
+    # shared layers and of the pipeline itself.
+    @size_free_eltwise_programs(lambda self: self._max_tokens is not None)
     def __call__(
         self,
         *,

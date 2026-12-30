@@ -111,7 +111,6 @@ def run_cases(
 ) -> tuple[BenchmarkProfiler, dict[str, list[int]]]:
     """Runs each case ``runs_per_case`` times and returns the profiler and each case's iterations."""
     benchmark_profiler = BenchmarkProfiler()
-    getattr(ttnn, "_host_time_reset", lambda: None)()  # scratch_host_time_wrapper: count requests only
     iterations = {}
     for c, case in enumerate(cases):
         iterations[case.label] = []

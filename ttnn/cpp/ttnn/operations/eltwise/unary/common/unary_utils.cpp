@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
+#include "ttnn/config.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
@@ -535,6 +536,11 @@ DramReadPlan get_dram_read_plan(
     const Tensor& input,
     const tt::tt_metal::TensorSpec& output_spec,
     const tt::tt_metal::CoreRangeSet& worker_grid) {
+    // The flow follows the pages per core, so with size-dependent programs turned off every op keeps the default
+    // path, whose program serves every row count.
+    if (!ttnn::CONFIG.get<"size_dependent_eltwise_programs">()) {
+        return {};
+    }
     const auto* device = input.device();
     // The work queue relies on how Wormhole and Blackhole dataflow buffers map to L1; the flows were measured there.
     if (device->arch() != tt::ARCH::WORMHOLE_B0 && device->arch() != tt::ARCH::BLACKHOLE) {
