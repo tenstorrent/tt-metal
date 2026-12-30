@@ -633,10 +633,9 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
         const auto& half = plan.halves[h];
         const auto& pieces = sched[h];
         const std::vector<uint32_t> table = mrs_table(pieces, half);
-        uint32_t n_arr_total = 0;
-        for (const auto& pc : pieces) {
-            n_arr_total += static_cast<uint32_t>(pc.arrs.size());
-        }
+        // Compile-time args hold only what every chip shares: a value that follows the chip's position (the arrivals of
+        // a line's end and middle chips differ) belongs in the piece table, or the chips cannot run one merged program
+        // and the host dispatches one program per chip on every call.
         const KernelDescriptor::NamedCompileTimeArgs common_geo{
             {"sd_m2", sd == -2 ? 1u : 0u},
             {"CM", CM},
@@ -690,7 +689,6 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 {"st_ahead", plan.st_ahead},
                 {"n_land_slots", plan.n_land_slots},
                 {"dyn_noc", mg.dynamic ? 1u : 0u},
-                {"n_arr_total", n_arr_total},
                 {"tile_bytes", bf16_tb},
                 {"narrow", plan.narrow},
                 {"merge", plan.merge},

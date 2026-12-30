@@ -58,7 +58,6 @@ void kernel_main() {
     constexpr uint32_t t_stream = get_named_compile_time_arg_val("t_stream");
     constexpr bool land_dram = get_named_compile_time_arg_val("land_dram") != 0;
     constexpr uint32_t n_land_slots = get_named_compile_time_arg_val("n_land_slots");
-    constexpr uint32_t n_arr_total = get_named_compile_time_arg_val("n_arr_total");
     constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("tile_bytes");  // landed partials: bf16
     constexpr auto stream_args = TensorAccessorArgs<0>();
     [[maybe_unused]] constexpr auto scratch_args = TensorAccessorArgs<stream_args.next_compile_time_args_offset()>();
@@ -503,7 +502,7 @@ void kernel_main() {
 #endif  // MRS_MS
     {
         MaybeDeviceZoneScope("rd_wait_land_tail");  // arrivals still to credit after the last window
-        while (landed_count < n_arr_total) {
+        while (land_p < NP) {  // try_land steps past a piece once all its arrivals are credited
             try_land();
         }
     }
