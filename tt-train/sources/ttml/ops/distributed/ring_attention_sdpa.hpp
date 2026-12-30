@@ -38,8 +38,8 @@ namespace ttml::ops::distributed {
  * @param mask_type The type of mask to use. With Causal, step 0 is causal over the local K/V, and the later steps
  *             depend on the CP sharding (src = the device the K/V came from):
  *             - Contiguous: full attention if src < this device, nothing if src > this device.
- *             - ZigZag: Q chunk 1 x K/V chunk 0, plus Q chunk 0 x K/V chunk 0 if src < this device, else
- *               Q chunk 1 x K/V chunk 1, all unmasked: the same work on every device.
+ *             - ZigZag: one unmasked call per step — Q full x K/V chunk 0 if src < this device, else
+ *               Q chunk 1 x K/V full: the same work on every device.
  * @param reuse_forward_kv Backward reads the forward's per-step K/V instead of ring-shifting them again.
  *             Unset: DistributedConfig::cp->reuse_forward_kv from the parallelism context (off by default).
  *             Costs 2 * (cp_size - 2) K-sized tensors per device, held until this node's backward has run.

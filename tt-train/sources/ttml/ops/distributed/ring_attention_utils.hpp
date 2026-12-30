@@ -8,7 +8,6 @@
 #include <optional>
 
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
 namespace ttml::ops::distributed {
 
@@ -23,18 +22,6 @@ ttnn::Tensor make_no_contrib_intermediates(const ttnn::Tensor& query, uint32_t s
 
 ttnn::Tensor slice_seq(
     const ttnn::Tensor& tensor, uint32_t begin, uint32_t end, std::optional<uint32_t> width = std::nullopt);
-
-struct SeqHalves {
-    ttnn::Tensor first;
-    ttnn::Tensor second;
-};
-
-SeqHalves split_seq(const ttnn::Tensor& tensor);
-
-ttnn::Tensor concat_seq(const SeqHalves& halves);
-
-SeqHalves ring_shift_halves(
-    const SeqHalves& tensor, uint32_t cp_axis, ttnn_fixed::distributed::RingShiftDirection direction);
 
 /**
  * Online-softmax merge of one ring step's partial attention result.

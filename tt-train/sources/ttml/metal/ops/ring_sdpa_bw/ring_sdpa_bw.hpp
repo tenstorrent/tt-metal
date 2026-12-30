@@ -13,7 +13,7 @@ namespace ttml::metal {
 
 using RingDirection = ttml::metal::ops::ring_sdpa_bw::RingDirection;
 
-struct RingSDPABwChunk {
+struct RingSDPABwInputs {
     ttnn::Tensor grad_output;
     ttnn::Tensor attn_output;
     ttnn::Tensor query;
@@ -25,9 +25,9 @@ struct RingSDPABwChunk {
     ttnn::Tensor grad_value;
 };
 
-// Each device writes only the grads of the chunk get_ring_step_work assigns it; other grads keep their contents.
+// Each device writes only the sequence sub-range get_ring_step_work assigns it; untouched rows keep their contents.
 void ring_sdpa_bw(
-    std::vector<RingSDPABwChunk> chunks,
+    RingSDPABwInputs inputs,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,

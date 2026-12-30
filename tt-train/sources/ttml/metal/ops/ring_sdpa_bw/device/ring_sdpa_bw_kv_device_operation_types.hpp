@@ -26,7 +26,7 @@ struct RingSDPABwKVParams {
     RingLoadBalancing load_balancing = RingLoadBalancing::None;
 };
 
-struct RingSDPABwKVChunk {
+struct RingSDPABwKVInputs {
     ttnn::Tensor grad_output;
     ttnn::Tensor query;
     ttnn::Tensor key;
@@ -34,19 +34,15 @@ struct RingSDPABwKVChunk {
     ttnn::Tensor intermediates;
     ttnn::Tensor grad_key;
     ttnn::Tensor grad_value;
-};
-
-struct RingSDPABwKVInputs {
-    std::vector<RingSDPABwKVChunk> chunks;
     ttnn::Tensor u_scaler;  // Precomputed rowsum(dO * O) from Q kernel
 };
 
-struct RingSDPABwKVChunkOutputs {
+struct RingSDPABwKVOutputs {
     ttnn::Tensor grad_key;
     ttnn::Tensor grad_value;
 };
 
-struct RingSDPABwKVChunkOutputSpecs {
+struct RingSDPABwKVOutputSpecs {
     tt::tt_metal::TensorSpec grad_key;
     tt::tt_metal::TensorSpec grad_value;
 };
@@ -54,8 +50,8 @@ struct RingSDPABwKVChunkOutputSpecs {
 using operation_attributes_t = RingSDPABwKVParams;
 using tensor_args_t = RingSDPABwKVInputs;
 
-using tensor_return_value_t = std::vector<RingSDPABwKVChunkOutputs>;
+using tensor_return_value_t = RingSDPABwKVOutputs;
 
-using spec_return_value_t = std::vector<RingSDPABwKVChunkOutputSpecs>;
+using spec_return_value_t = RingSDPABwKVOutputSpecs;
 
 }  // namespace ttml::metal::ops::ring_sdpa_bw::kv

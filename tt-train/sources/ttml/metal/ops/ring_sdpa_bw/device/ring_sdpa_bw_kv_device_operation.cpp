@@ -15,34 +15,18 @@ namespace ttml::metal::ops::ring_sdpa_bw::kv {
 using namespace tt::tt_metal;
 using namespace ttnn;
 
-// ============== Backward KV Device Operation ==============
-
 void RingSDPABwKVDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
-    const auto& chunks = tensor_args.chunks;
-    validate_ring_load_balancing(attrs, chunks.size());
-    validate_ring_attributes(attrs, chunks.front().query);
-    for (const auto& chunk : chunks) {
-        validate_ring_qkv(chunk.query, chunk.key, chunk.value);
-        validate_output_like_tensor(chunk.grad_output, "Grad output", chunk.query, chunk.value);
-        validate_intermediates_tensor(chunk.intermediates, chunk.query);
-        validate_grad_like_tensor(chunk.grad_key, "Grad key", chunk.key, chunk.query);
-        validate_grad_like_tensor(chunk.grad_value, "Grad value", chunk.value, chunk.query);
-    }
-    for (size_t c = 1; c < chunks.size(); ++c) {
-        validate_same_spec(chunks[c].grad_output, chunks.front().grad_output, "grad_output", c);
-        validate_same_spec(chunks[c].query, chunks.front().query, "query", c);
-        validate_same_spec(chunks[c].key, chunks.front().key, "key", c);
-        validate_same_spec(chunks[c].value, chunks.front().value, "value", c);
-        validate_same_spec(chunks[c].intermediates, chunks.front().intermediates, "intermediates", c);
-        validate_same_spec(chunks[c].grad_key, chunks.front().grad_key, "grad_key", c);
-        validate_same_spec(chunks[c].grad_value, chunks.front().grad_value, "grad_value", c);
-    }
+    validate_ring_attributes(attrs, tensor_args.query);
+    validate_ring_load_balancing(attrs, tensor_args.query);
+    validate_ring_qkv(tensor_args.query, tensor_args.key, tensor_args.value);
+    validate_output_like_tensor(tensor_args.grad_output, "Grad output", tensor_args.query, tensor_args.value);
+    validate_intermediates_tensor(tensor_args.intermediates, tensor_args.query);
+    validate_grad_like_tensor(tensor_args.grad_key, "Grad key", tensor_args.key, tensor_args.query);
+    validate_grad_like_tensor(tensor_args.grad_value, "Grad value", tensor_args.value, tensor_args.query);
 
-    // u_scaler comes from the bw_q op: one FP32 tile column per query row.
-    const auto& query = chunks.front().query;
-    validate_sdpa_tensor(tensor_args.u_scaler, "U scaler", query, ttnn::DataType::FLOAT32);
-    const auto [B, NH, S, E] = query.padded_shape().to_array_4D();
+    validate_sdpa_tensor(tensor_args.u_scaler, "U scaler", tensor_args.query, ttnn::DataType::FLOAT32);
+    const auto [B, NH, S, E] = tensor_args.query.padded_shape().to_array_4D();
     const ttnn::Shape expected_u_scaler_shape{1, 1, B * NH * S, tt::constants::TILE_WIDTH};
     TT_FATAL(
         tensor_args.u_scaler.logical_shape() == expected_u_scaler_shape,
@@ -53,33 +37,17 @@ void RingSDPABwKVDeviceOperation::validate_on_program_cache_miss(
 
 RingSDPABwKVDeviceOperation::spec_return_value_t RingSDPABwKVDeviceOperation::compute_output_specs(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
-    spec_return_value_t specs;
-    specs.reserve(tensor_args.chunks.size());
-    for (const auto& chunk : tensor_args.chunks) {
-        specs.push_back({.grad_key = chunk.grad_key.tensor_spec(), .grad_value = chunk.grad_value.tensor_spec()});
-    }
-    return specs;
+    return {.grad_key = tensor_args.grad_key.tensor_spec(), .grad_value = tensor_args.grad_value.tensor_spec()};
 }
 
 RingSDPABwKVDeviceOperation::tensor_return_value_t RingSDPABwKVDeviceOperation::create_output_tensors(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
-    tensor_return_value_t outputs;
-    outputs.reserve(tensor_args.chunks.size());
-    for (const auto& chunk : tensor_args.chunks) {
-        outputs.push_back({.grad_key = chunk.grad_key, .grad_value = chunk.grad_value});
-    }
-    return outputs;
+    return {.grad_key = tensor_args.grad_key, .grad_value = tensor_args.grad_value};
 }
 
 std::vector<tt::tt_metal::TensorTopology> RingSDPABwKVDeviceOperation::compute_output_topologies(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
-    std::vector<tt::tt_metal::TensorTopology> topologies;
-    topologies.reserve(2U * tensor_args.chunks.size());
-    for (const auto& chunk : tensor_args.chunks) {
-        topologies.push_back(chunk.grad_key.tensor_topology());
-        topologies.push_back(chunk.grad_value.tensor_topology());
-    }
-    return topologies;
+    return {tensor_args.grad_key.tensor_topology(), tensor_args.grad_value.tensor_topology()};
 }
 
 }  // namespace ttml::metal::ops::ring_sdpa_bw::kv
@@ -87,8 +55,7 @@ std::vector<tt::tt_metal::TensorTopology> RingSDPABwKVDeviceOperation::compute_o
 namespace ttnn::prim {
 
 ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVDeviceOperation::tensor_return_value_t ttml_ring_sdpa_bw_kv(
-    std::vector<ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk> chunks,
-    const ttnn::Tensor& u_scaler,
+    ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVInputs tensor_args,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,
@@ -97,8 +64,6 @@ ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVDeviceOperation::tensor_return_v
     ttml::metal::ops::RingLoadBalancing load_balancing) {
     using OperationType = ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVDeviceOperation;
 
-    TT_FATAL(!chunks.empty(), "Ring SDPA needs at least one chunk");
-
     auto operation_attributes = OperationType::operation_attributes_t{
         .ring_size = ring_size,
         .ring_axis = ring_axis,
@@ -106,8 +71,6 @@ ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVDeviceOperation::tensor_return_v
         .mask_type = mask_type,
         .ring_direction = ring_direction,
         .load_balancing = load_balancing};
-
-    auto tensor_args = OperationType::tensor_args_t{.chunks = std::move(chunks), .u_scaler = u_scaler};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

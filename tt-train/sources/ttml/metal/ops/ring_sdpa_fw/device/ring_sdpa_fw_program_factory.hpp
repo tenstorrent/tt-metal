@@ -14,8 +14,8 @@
 
 namespace ttml::metal::ops::ring_sdpa_fw {
 
-// The SDPA forward chunking every ring step runs with, for a per-device shard of seq_len rows.
-SDPAForwardProgramConfig ring_chunking(uint32_t seq_len);
+// The SDPA forward chunking every ring step runs with, for a per-device key/value shard of key_seq_len rows.
+SDPAForwardProgramConfig ring_chunking(uint32_t key_seq_len);
 
 // Builds one sdpa_fw program per device for this ring step, on the chunk and with the mask that device uses at this
 // step. A device that sits the step out gets an empty descriptor, which the framework skips.

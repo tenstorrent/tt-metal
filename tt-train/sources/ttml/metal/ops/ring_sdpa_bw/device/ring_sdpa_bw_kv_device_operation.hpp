@@ -40,8 +40,7 @@ struct RingSDPABwKVDeviceOperation {
 namespace ttnn::prim {
 
 ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVDeviceOperation::tensor_return_value_t ttml_ring_sdpa_bw_kv(
-    std::vector<ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk> chunks,
-    const ttnn::Tensor& u_scaler,
+    ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVInputs tensor_args,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,
