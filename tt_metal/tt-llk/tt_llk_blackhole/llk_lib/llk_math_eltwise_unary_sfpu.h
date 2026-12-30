@@ -21,7 +21,7 @@ template <SfpuType sfpu_op>
 inline void _llk_math_eltwise_unary_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();
-    hal_lib::reset_counters_abd_f();
+    math::reset_counters(p_setrwc::SET_ABD_F);
 }
 
 // Kernel-invariant SFPU init: the SFPU config register only. ADDR_MOD_7 is set to zero advance by

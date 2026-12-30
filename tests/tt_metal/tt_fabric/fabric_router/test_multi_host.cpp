@@ -522,9 +522,6 @@ TEST(MultiHost, TestDual2x4Fabric2DSanity) {
     tt::tt_metal::MetalContext::instance().initialize_fabric_config();
 }
 TEST(MultiHost, TestSplit2x2ControlPlaneInit) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     const std::filesystem::path split_2x2_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_2x2_mesh_graph_descriptor.textproto";
@@ -539,9 +536,6 @@ TEST(MultiHost, TestSplit2x2ControlPlaneInit) {
 }
 
 TEST(MultiHost, TestSplit2x2Fabric2DSanity) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
     tt::tt_metal::MetalContext::instance().initialize_fabric_config();
@@ -560,9 +554,6 @@ TEST(MultiHost, TestSplit2x2Fabric2DSanity) {
     }
 }
 TEST(MultiHost, TestBigMesh2x4ControlPlaneInit) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     const std::filesystem::path big_mesh_2x4_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_dual_host_mesh_graph_descriptor.textproto";
@@ -577,9 +568,6 @@ TEST(MultiHost, TestBigMesh2x4ControlPlaneInit) {
 }
 
 TEST(MultiHost, TestBigMesh2x4Fabric2DSanity) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
     tt::tt_metal::MetalContext::instance().initialize_fabric_config();
@@ -856,7 +844,6 @@ TEST(MultiHost, TestBHQB4x4Fabric2DSanity) {
     }
 }
 TEST(MultiHost, TestClosetBox3PodTTSwitchControlPlaneInit) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_3pod_ttswitch_mgd.textproto";
@@ -888,7 +875,6 @@ TEST(MultiHost, TestBHQB4x4RelaxedControlPlaneInit) {
 }
 
 TEST(MultiHost, TestClosetBox3PodTTSwitchAPIs) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_3pod_ttswitch_mgd.textproto";
@@ -1553,9 +1539,6 @@ TEST(MultiHost, BHDualGalaxyFabric2DSanity) {
 }
 
 TEST(MultiHost, T3K2x2AssignZDirectionControlPlaneInit) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     const std::filesystem::path t3k_2x2_assign_z_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_2x2_assign_z_direction_mesh_graph_descriptor.textproto";
@@ -1768,9 +1751,6 @@ TEST(MultiHost, T3KAssignZConflictStrictFatal) {
 
 // Same conflict under a RELAXED policy (#56762): init succeeds and both boundaries resolve zero (logical-only).
 TEST(MultiHost, T3KAssignZConflictLosingBoundaryResolvesZero) {
-    // A T3K split into 4 ranks of one N300 card each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300);
-    SKIP_UNLESS_WORLD_SIZE(4);
     const std::filesystem::path conflict_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
@@ -1839,9 +1819,6 @@ TEST(MultiHost, BHGalaxy1x1MeshChainRoutingPlanes) {
 }
 
 TEST(MultiHost, T3K2x2AssignZDirectionFabric2DSanity) {
-    // A T3K split into 2 ranks of two N300 cards each.
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300_2x2);
-    SKIP_UNLESS_WORLD_SIZE(2);
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
     tt::tt_metal::MetalContext::instance().initialize_fabric_config();
@@ -1966,7 +1943,6 @@ TEST(MultiHost, TestDual4x8ZDirectionFallbackControlPlaneInit) {
 }
 
 TEST(MultiHost, TestBHBlitzPipelineControlPlaneInit) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     const std::filesystem::path bh_blitz_pipeline_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/bh_glx_split_4x2.textproto";
@@ -1991,7 +1967,6 @@ TEST(MultiHost, TestBHBlitzPipelineControlPlaneInit) {
 }
 
 TEST(MultiHost, TestBlitzSuperpodAutoMapperControlPlaneInit) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     std::filesystem::path blitz_superpod_mesh_graph_desc_path =
         std::filesystem::path(rtoptions.get_root_dir()) /
@@ -2023,7 +1998,6 @@ TEST(MultiHost, TestBlitzSuperpodAutoMapperControlPlaneInit) {
 }
 
 TEST(MultiHost, TestBHBlitzPipelineFabric2DSanity) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
     tt::tt_metal::MetalContext::instance().initialize_fabric_config();
@@ -2043,7 +2017,6 @@ TEST(MultiHost, TestBHBlitzPipelineFabric2DSanity) {
     }
 }
 TEST(MultiHost, TestTriplePod32x4QuadBHGalaxyControlPlaneInit) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     const std::filesystem::path triple_pod_32x4_quad_bh_galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/triple_pod_32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto";
@@ -2060,7 +2033,6 @@ TEST(MultiHost, TestTriplePod32x4QuadBHGalaxyControlPlaneInit) {
 }
 
 TEST(MultiHost, TestTriplePod32x4QuadBHGalaxyFabric2DSanity) {
-    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY,
         tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);

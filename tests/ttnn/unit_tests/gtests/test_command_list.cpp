@@ -30,12 +30,11 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
-#include "ttnn/operations/generic/generic_op.hpp"
 #include "ttnn/operations/normalization/softmax/device/softmax_device_operation.hpp"
 #include "ttnn/operations/normalization/softmax/softmax.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn_test_fixtures.hpp"
 
 namespace ttnn::command_list::test {
@@ -158,22 +157,11 @@ TEST_F(CommandListTest, PadReplaysWithProgramCacheDisabled) {
 
 TEST_F(CommandListTest, LegacyOpIsRejected) {
     const Tensor input = make_input(std::vector<float>(32 * 64, 1.0f));
-    const Tensor output = ttnn::create_device_tensor(input.tensor_spec(), device_);
-    // generic_op runs a ProgramDescriptor, the legacy program path no ported op uses.
-    const CoreCoord core(0, 0);
-    const tt::tt_metal::ProgramDescriptor program{
-        .kernels = {tt::tt_metal::KernelDescriptor{
-            .kernel_source = "void kernel_main() {}",
-            .source_type = tt::tt_metal::KernelDescriptor::SourceType::SOURCE_CODE,
-            .core_ranges = CoreRangeSet(CoreRange(core, core)),
-            .config = tt::tt_metal::ReaderConfigDescriptor{},
-        }},
-    };
     CommandListBuilder builder(*device_);
     {
         auto recording = builder.record_scope();
         try {
-            (void)ttnn::generic_op({input, output}, program);
+            (void)ttnn::add(input, input);
             FAIL() << "Recording a legacy-factory op should throw";
         } catch (const std::exception& e) {
             EXPECT_THAT(std::string(e.what()), ::testing::HasSubstr("cannot be recorded into a command list"));

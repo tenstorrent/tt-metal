@@ -6,7 +6,12 @@
 
 #include "neighbor_pad_async_device_operation_types.hpp"
 #include "ttnn/distributed/types.hpp"
-#include "ttnn/metal_v2_artifacts.hpp"
+
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+
+#include <optional>
+#include <variant>
 
 namespace ttnn::experimental::prim {
 
@@ -16,21 +21,19 @@ namespace ttnn::experimental::prim {
 // hash keeps, rather than the sticks of a padded dim 0.
 bool neighbor_pad_async_is_shape_free(const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& tensor_args);
 
-// One program per coordinate: the fabric neighbours differ per device.
 struct NeighborPadAsyncMeshWorkloadFactory {
-    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const NeighborPadAsyncParams& operation_attributes,
         const NeighborPadAsyncInputs& tensor_args,
         Tensor& tensor_return_value,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // The caller's GlobalSemaphores are not part of the program hash: every cache hit rebinds them and the tensors.
-    // A shape-free hit also rewrites the run args that follow the sizes of the padded dims.
-    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
         const NeighborPadAsyncParams& operation_attributes,
         const NeighborPadAsyncInputs& tensor_args,
         Tensor& tensor_return_value,
-        const ttnn::MeshCoordinateRange& range);
+        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
 };
 
 }  // namespace ttnn::experimental::prim

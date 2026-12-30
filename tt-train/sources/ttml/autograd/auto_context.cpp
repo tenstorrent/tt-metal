@@ -62,19 +62,6 @@ GradMode AutoContext::get_gradient_mode() const {
     return m_grads_mode;
 }
 
-void AutoContext::enter_backward() {
-    ++m_backward_depth;
-}
-
-void AutoContext::exit_backward() {
-    TT_FATAL(m_backward_depth > 0U, "AutoContext::exit_backward called without a matching enter_backward");
-    --m_backward_depth;
-}
-
-bool AutoContext::is_backward_in_progress() const {
-    return m_backward_depth > 0U;
-}
-
 void AutoContext::reset_graph() {
     m_graph.reset();
 }
@@ -97,7 +84,7 @@ void AutoContext::close_profiler() {
 void AutoContext::close_device() {
     // The CCL semaphores are L1 buffers of the mesh being closed; the next mesh allocates its own, and a set kept
     // from this one would point at addresses the next mesh hands out to other buffers.
-    m_ccl_resources.clear();
+    m_ccl_resources.reset();
     // The intra-mesh sockets hold buffers of the mesh being closed too.
     if (m_socket_manager) {
         m_socket_manager->clear_intra_mesh_sockets();
@@ -141,27 +128,23 @@ tt::tt_metal::distributed::MeshShape AutoContext::get_mesh_shape() const {
 }
 
 std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> AutoContext::get_distributed_context() const {
-    // The current world, whether this AutoContext or ttnn.init_distributed_context() initialized it.
-    using tt::tt_metal::distributed::multihost::DistributedContext;
-    if (!DistributedContext::is_initialized()) {
-        throw std::runtime_error(
-            "the distributed context is not initialized: call ttnn.init_distributed_context() or "
-            "AutoContext.get_instance().initialize_distributed_context() first");
+    if (!m_distributed_context) {
+        throw std::runtime_error("DistributedContext is not initialized.");
     }
-    return DistributedContext::get_current_world();
+    return m_distributed_context;
 }
 
 void AutoContext::initialize_distributed_context(int argc, char** argv) {
-    if (m_initialized_distributed_context) {
+    if (m_distributed_context) {
         throw std::runtime_error("MPIContext is already initialized.");
     }
 
     tt::tt_metal::distributed::multihost::DistributedContext::create(argc, argv);
-    m_initialized_distributed_context = true;
+    m_distributed_context = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
 }
 
 bool AutoContext::is_distributed_context_initialized() const {
-    return tt::tt_metal::distributed::multihost::DistributedContext::is_initialized();
+    return m_distributed_context != nullptr;
 }
 
 core::TTProfiler& AutoContext::get_profiler() {
@@ -171,8 +154,11 @@ core::TTProfiler& AutoContext::get_profiler() {
     return *m_profiler;
 }
 
-[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources(std::optional<uint32_t> cluster_axis) {
-    return m_ccl_resources.try_emplace(cluster_axis).first->second;
+[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources() {
+    if (!m_ccl_resources) {
+        m_ccl_resources = std::make_unique<core::distributed::CCLResources>();
+    }
+    return *m_ccl_resources;
 }
 
 [[nodiscard]] const ttnn::Tensor& AutoContext::get_device_constant(
@@ -337,7 +323,7 @@ void AutoContext::initialize_parallelism_context(const DistributedConfig& config
     if (!config.cp.has_value()) {
         return;
     }
-    if (!is_distributed_context_initialized()) {
+    if (!m_distributed_context) {
         initialize_distributed_context(0, nullptr);
     }
     if (!m_socket_manager) {

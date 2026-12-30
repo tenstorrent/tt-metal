@@ -69,8 +69,7 @@ namespace tt::tt_metal {
 // ============================================================================
 
 // A name identifying a KernelSpec within a ProgramSpec.
-struct KernelSpecNameTag;
-using KernelSpecName = ttsl::StrongType<std::string, KernelSpecNameTag>;
+using KernelSpecName = ttsl::StrongType<std::string, struct KernelSpecNameTag>;
 
 // Maximum length of a resource binding's accessor_name (DFB, semaphore, scratchpad, tensor).
 //

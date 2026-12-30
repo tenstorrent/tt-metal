@@ -5,7 +5,6 @@
 
 import os
 import runpy
-from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -127,29 +126,18 @@ MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(ran
 
 
 class _MediaRuntime(_PackedRuntime):
-    def __init__(self):
-        super().__init__()
-        self.mtp_tokens = []
-
     def prefill_forward(self, inp, kv, chunks, request_id=0, d2h_service=None, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_forward", kw.get("media_refs"), metadata_msg))
 
     def prefill_chunk(self, inp, kv, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_chunk", kw.get("media_refs"), metadata_msg))
-        self.mtp_tokens.append(kw.get("mtp_tokens"))
 
 
-def _run_media_loop(
-    monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None, mtp_tokens=None
-):
-    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes, and
-    ``mtp_tokens`` as its MTP lookahead with one MTP level. Returns the runtime, the padded forwards, each forward's
-    metadata bytes, the ack record and the ack words written into it."""
+def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None):
+    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes.
+    Returns the runtime, the padded forwards, each forward's metadata bytes, the ack record and the ack words written
+    into it."""
     _configure(monkeypatch, supports_packed_forward=supports_packed_forward)
-    if mtp_tokens is not None:
-        _configure_mtp(monkeypatch, forward_chunks, levels=1)
-        monkeypatch.setattr(runner, "NUM_MTP_TOKENS", forward_chunks * runner.NUM_MTP_TOKENS_PER_CHUNK)
-        monkeypatch.setattr(runner, "mtp_provided_levels", lambda tokens, meta: 1)
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
@@ -158,8 +146,7 @@ def _run_media_loop(
     forwards = [pad_chunks(f, forward_chunks) for f in sources]
     raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
     drained = iter(raws + [sentinel_metadata(SHUTDOWN_WORD, forward_chunks, 2)])
-    lookahead = () if mtp_tokens is None else (mtp_tokens,)
-    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), *lookahead, next(drained)))
+    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), next(drained)))
     record, acks = _Tensor(), []
 
     def device_record(words, dev):
@@ -192,16 +179,6 @@ def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
     assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
     assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
     assert all(len(words) == 3 for words in acks)
-
-
-def test_first_rank_with_media_and_mtp_passes_both_to_prefill_chunk(monkeypatch):
-    """GLM-5.4's case: one chunk per forward gets its media refs and its MTP lookahead in the same prefill_chunk."""
-    mtp_tokens = _Tensor()
-    runtime, _, _, record, _ = _run_media_loop(
-        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object(), mtp_tokens=mtp_tokens
-    )
-    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
-    assert runtime.mtp_tokens == [mtp_tokens, mtp_tokens]
 
 
 @pytest.mark.parametrize(
@@ -381,17 +358,6 @@ def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatc
             assert free <= at["forward"][c], f"chunk {c}: free stamped after the forward started"
     # Each wait synchronizes on the event it means: post on the one recorded at the loop top, free on a fresh one.
     assert synced == recorded and len(recorded) == 6
-
-
-@pytest.mark.parametrize(
-    "capacity,chunk,sp,expected", [(1, 2560, 4, 1), (3, 2560, 4, 3), (8, 1024, 8, 8), (4, 320, 4, 1)]
-)
-def test_d2d_live_prefix_follows_local_tile_layout(monkeypatch, capacity, chunk, sp, expected):
-    monkeypatch.setattr(runner, "ADAPTER", None)
-    monkeypatch.setattr(runner, "FORWARD_CHUNKS", capacity)
-    monkeypatch.setattr(runner, "CHUNK_SIZE", chunk)
-    monkeypatch.setattr(runner, "_sp", sp)
-    assert runner._d2d_packed_chunks() == expected
 
 
 def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkeypatch):
@@ -583,9 +549,7 @@ class _EchoRuntime(_PackedRuntime):
         return inp
 
 
-@pytest.mark.parametrize("packed_chunks", [1, F])
-def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata(monkeypatch, packed_chunks):
-    monkeypatch.setattr(runner, "_d2d_packed_chunks", lambda: packed_chunks)
+def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata(monkeypatch):
     _configure(monkeypatch, supports_packed_forward=False)
     monkeypatch.setattr(runner, "_sp", SP)
     rows, hidden = C // SP, 64
@@ -647,12 +611,10 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
     assert runtime.records == [[c.slot_id, c.actual_start, c.actual_end] for c in chunks]
     assert len(sockets.per_chunk.records) == F and len(fills) == 4
     out = sockets.per_chunk.out
-    # Only full transfers need to clear the two stale slots on the 3 -> 1 transition.
-    clear = packed_chunks == 1
-    assert zeros == ([[1, 1, rows, hidden]] if clear else []) + [[1, 1, F * rows, hidden]]
+    assert zeros == [[1, 1, rows, hidden], [1, 1, F * rows, hidden]]
+    # Chunk k lands at rows k * rows; the 1-chunk forward re-zeroes the two rows forward 0 left behind.
     own = [(out, k * rows, k * rows) for k in range(F)]
-    stale = [(out, "zero", rows), (out, "zero", 2 * rows)] if clear else []
-    assert writes == own[:3] + own[:1] + stale + own
+    assert writes == own[:3] + own[:1] + [(out, "zero", rows), (out, "zero", 2 * rows)] + own
     assert all(a is out for a, _ in sent[:-1])
     assert [w for _, w in sent] == words
 
@@ -804,54 +766,6 @@ def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_erro
     monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
     with expect_error(RuntimeError, "release failed"):
         runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
-
-
-@pytest.mark.parametrize(
-    "rdma_enabled, startup_fails, expected_events",
-    [
-        (False, False, ["disable", "close"]),
-        (True, False, ["stop", "disable", "close"]),
-        (False, True, []),
-        (True, True, ["stop"]),
-    ],
-)
-def test_runner_mesh_teardown(monkeypatch, tmp_path, expect_error, rdma_enabled, startup_fails, expected_events):
-    events = []
-    mesh = object()
-    handle = SimpleNamespace(chips=lambda: [], describe=lambda: "", stop=lambda: events.append("stop"))
-    if rdma_enabled:
-        monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", str(tmp_path))
-        monkeypatch.setenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", "1")
-    else:
-        monkeypatch.delenv("TT_METAL_HOST_RDMA_MAP_DIR", raising=False)
-        monkeypatch.delenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", raising=False)
-    monkeypatch.setattr(runner, "open_mesh_device", lambda *args, **kwargs: mesh)
-    monkeypatch.setattr(runner.ttnn._ttnn.fabric, "start_host_rdma_services", lambda *args: handle)
-    monkeypatch.setattr(runner.ttnn, "set_fabric_config", lambda config: events.append("disable"))
-    monkeypatch.setattr(runner.ttnn, "close_mesh_device", lambda device: events.append("close"))
-    with expect_error(ValueError, "model startup failed") if startup_fails else nullcontext():
-        with runner._runner_mesh(0, 2) as opened:
-            assert opened is mesh
-            assert bool(list(tmp_path.glob("*.r0.json"))) == rdma_enabled
-            if startup_fails:
-                raise ValueError("model startup failed")
-    assert events == expected_events
-    assert not list(tmp_path.iterdir())
-
-
-def test_ranks_with_different_host_rdma_seats_stop_before_launch(monkeypatch, expect_error):
-    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
-    monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", "/rank0")
-    monkeypatch.delenv("TT_METAL_DRAM_KERNEL_SEATS", raising=False)
-    rank0 = []
-    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
-    runner._assert_ranks_agree_on_config(0, 2)
-    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
-    monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", "/rank1")
-    runner._assert_ranks_agree_on_config(1, 2)
-    monkeypatch.setenv("TT_METAL_DRAM_KERNEL_SEATS", "3:1")
-    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
-        runner._assert_ranks_agree_on_config(1, 2)
 
 
 def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):

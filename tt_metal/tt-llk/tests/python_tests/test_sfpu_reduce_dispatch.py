@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from helpers.golden_generators import TILE_DIM
-from helpers.llk_params import ReducePool
+from helpers.llk_params import DestAccumulation, ReducePool
 from helpers.param_config import parametrize
 from test_sfpu_reduce import (
     SfpuReduceDispatch,
@@ -10,7 +10,6 @@ from test_sfpu_reduce import (
     get_format_input_bounds,
     get_reduce_formats,
     get_supported_reduce_axioms,
-    sfpu_reduce_perf_dest_acc,
     sfpu_reduce_perf_input_dimensions,
 )
 
@@ -23,7 +22,7 @@ SFPU_REDUCE_API_DISPATCHES = [SfpuReduceDispatch.Api, SfpuReduceDispatch.ApiRein
 @parametrize(
     formats=get_reduce_formats,
     mathop=get_supported_reduce_axioms,
-    dest_acc=sfpu_reduce_perf_dest_acc,
+    dest_acc=[DestAccumulation.Yes],
     input_bounds=lambda formats: get_format_input_bounds(formats)[:1],
     pool_type=[ReducePool.Min, ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     input_dimensions=sfpu_reduce_perf_input_dimensions,

@@ -212,10 +212,8 @@ void EnqueueMeshWorkload(
         "Kernel config buffer is allocated on MeshDevice {}, but the workload is enqueued on MeshDevice {}",
         buffer.impl().mesh_device_id(),
         device.id());
-    // Short-circuit for inactive MeshDevices, forwarding to the queue so DummyMeshCommandQueue releases held workloads,
-    // matching distributed::EnqueueMeshWorkload.
+    // Short-circuit for inactive MeshDevices (no-op), as distributed::EnqueueMeshWorkload does.
     if (device.get_device_ids().empty()) {
-        mesh_cq.enqueue_mesh_workload(workload, blocking);
         return;
     }
     auto* sd_mesh_cq = dynamic_cast<distributed::SDMeshCommandQueue*>(&mesh_cq);

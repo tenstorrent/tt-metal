@@ -42,15 +42,16 @@ class DatacopyFpu(Fpu):
 
         stage = operation.stage_id
         data_copy_type = compute_unit.data_copy_type.cpp_enum_value
-        tensor_shape = operation.tile_shape.cpp_value
+        num_faces = operation.tile_shape.total_num_faces()
+        face_r_dim = operation.tile_shape.face_r_dim
+        num_rows_per_matrix = face_r_dim * num_faces
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        # ROW granularity: one execute copies the whole block row
-        num_tiles = block.block_cols
+        num_matrices = block.block_cols
 
         return alu_cfg + (
             f"// Operation {stage}: Datacopy FPU\n"
             f"_llk_math_eltwise_unary_datacopy_init_<{data_copy_type}, {en_32bit_dest}>"
-            f"({tensor_shape}, {num_tiles});\n"
+            f"({num_rows_per_matrix}, {num_matrices});\n"
         )
 
     def calculate(

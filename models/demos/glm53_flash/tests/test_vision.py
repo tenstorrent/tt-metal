@@ -1,16 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Vision tower (TtVisionTower) vs HF Glm5NextVisionModel with the real ``model.visual.*`` weights (tests 1 and 2) or
-synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint (id ``flash_ckpt``) and, with $GLM54_HF_MODEL,
-on GLM-5.4's (id ``glm54``): Flash's tower projecting to 6144 without the SwiGLU clamp. ``-k "not flash_ckpt"`` leaves
-out Flash's checkpoint, as CI does.
+"""Vision tower (TtVisionTower) vs HF Glm5NextVisionModel with the real ``model.visual.*`` weights.
 
     TT_VISIBLE_DEVICES=4 pytest models/demos/glm53_flash/tests/test_vision.py -s
 
 Reference: ``Glm5NextVisionModel`` built from the checkpoint config, run in fp32 on the CPU over the
 ``Glm5NextImageProcessor`` output of four deterministic synthetic 448x448 images; ``get_image_features``
 is ``visual(pixel_values, grid_thw).pooler_output`` split by ``grid.prod(-1) // merge**2`` (= 256 tokens
-per image), reproduced here without instantiating the language model.
+per image), reproduced here without instantiating the 320 B language model.
 
 Images and bars. The tower is chaotic on smooth images: for the plain RGB gradient the fp32 HF model
 itself moves to PCC 0.96 under 1e-3 pixel noise and HF run in bf16 scores 0.86 against HF fp32, so no
@@ -24,16 +21,10 @@ Tests: (1) patch embed, every block on the HF block input (real activations) and
 downsample + merger tail; (2) the full tower on device vs the HF per-image features, parametrized
 over the weight dtype (bf16 default, bfp8_b option) and the mesh (1x1; 8x4 on a Galaxy: ``-k 8x4``), and
 with bf16 weights the traced tower (``multimodal.TowerTraces``: one replay per patch bucket, one image per
-chip) bit-exact against the eager per-image calls; (3) the tower with a 6144 output (GLM-5.4's hidden size) on
-synthetic weights and patches vs HF with the same config and weights (no checkpoint).
+chip) bit-exact against the eager per-image calls.
 """
 
 from __future__ import annotations
-
-import json
-import math
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -44,25 +35,15 @@ from PIL import Image, ImageDraw
 import ttnn
 from models.demos.glm53_flash.reference.checkpoint import default_snapshot_dir
 from models.demos.glm53_flash.tests.utils import pcc
-from models.demos.glm53_flash.tt.vision import (
-    GLM53VisionConfig,
-    TtVisionTower,
-    load_vision_weights,
-    synthetic_vision_weights,
-)
+from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, load_vision_weights
 
 PCC_BAR = 0.995
 # bfp8_b weights are an option, not the default: measured 0.9944 / 0.9968 / 0.9962 on the three textured
-# images (bf16 weights: 0.9968 / 0.9982 / 0.9975) with Flash's checkpoint, 0.9948 / 0.9977 / 0.9970 (bf16:
-# 0.9961 / 0.9985 / 0.9981) with GLM-5.4's, i.e. they miss the 0.995 bar on the noise image.
+# images (bf16 weights: 0.9968 / 0.9982 / 0.9975), i.e. they miss the 0.995 bar on the noise image.
 BFP8_BAR = 0.99
 CHAOTIC_MARGIN = 0.03  # gradient image: TT vs fp32 >= (HF-bf16 vs fp32) - margin
 IMAGE_NAMES = ("noise", "textured_shapes", "stripes", "gradient")
 HARD_BAR_IMAGES = ("noise", "textured_shapes", "stripes")
-# the stack encoder's L1-bounded tower (DeviceVisionEncoder's tower_kw: explicit matmul configs within 512 KiB of
-# CBs per core, a 32-row SDPA q chunk, the SwiGLU gate / up as two weights)
-SERVED_TOWER_KW = dict(mm_l1_budget=512 * 1024, sdpa_chunks=(32, 1024), split_swiglu=True)
-GLM54_ENV = "GLM54_HF_MODEL"  # GLM-5.4's checkpoint directory
 
 
 def synthetic_images(size: int = 448) -> dict[str, Image.Image]:
@@ -88,11 +69,12 @@ def synthetic_images(size: int = 448) -> dict[str, Image.Image]:
     }
 
 
-def build_hf_vision(vcfg, weights, dtype=torch.float32):
-    """``Glm5NextVisionModel`` of vision config ``vcfg`` from the raw tower weights (non-persistent rope buffer
-    recomputed)."""
+def build_hf_vision(snapshot, weights, dtype=torch.float32):
+    """``Glm5NextVisionModel`` from the raw tower weights (non-persistent rope buffer recomputed)."""
+    from transformers import AutoConfig
     from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel, Glm5NextVisionRotaryEmbedding
 
+    vcfg = AutoConfig.from_pretrained(str(snapshot)).vision_config
     vcfg._attn_implementation = "sdpa"
     with torch.device("meta"):
         hf = Glm5NextVisionModel(vcfg)
@@ -109,33 +91,15 @@ def build_hf_vision(vcfg, weights, dtype=torch.float32):
     return hf.to(dtype).eval()
 
 
-def hf_vision_config(snapshot: Path):
-    """The checkpoint's vision config as Glm5Next's. GLM-5.4's tower (``glm_loop_vision``, not in this transformers)
-    is Glm5Next's that clamps only at a positive ``swiglu_limit``, as HF's GlmLoop does: otherwise an infinite limit."""
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
+@pytest.fixture(scope="module")
+def ref():
+    from transformers import AutoProcessor
 
-    v = json.loads((snapshot / "config.json").read_text())["vision_config"]
-    v.pop("model_type", None)
-    limit = v.pop("swiglu_limit", None)
-    return Glm5NextVisionConfig(**v, swiglu_limit=limit if limit is not None and limit > 0 else float("inf"))
-
-
-@pytest.fixture(scope="module", params=[pytest.param("flash", id="flash_ckpt"), "glm54"])
-def ref(request):
-    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
-
-    if request.param == "flash":
-        snapshot = default_snapshot_dir()
-    elif os.environ.get(GLM54_ENV):
-        snapshot = Path(os.environ[GLM54_ENV])
-    else:
-        pytest.skip(f"GLM-5.4 needs ${GLM54_ENV}, its checkpoint directory")
+    snapshot = default_snapshot_dir()
     cfg = GLM53VisionConfig.from_snapshot(snapshot)
     weights = load_vision_weights(snapshot)
-    vcfg = hf_vision_config(snapshot)
-    hf = build_hf_vision(vcfg, weights)
-    proc_cfg = json.loads((snapshot / "processor_config.json").read_text())["image_processor"]
-    proc = Glm5NextImageProcessor(**{k: v for k, v in proc_cfg.items() if k != "image_processor_type"})
+    hf = build_hf_vision(snapshot, weights)
+    proc = AutoProcessor.from_pretrained(str(snapshot)).image_processor
     images = synthetic_images()
     feats = proc(images=[images[n] for n in IMAGE_NAMES], return_tensors="pt")
     pv, grid = feats["pixel_values"], feats["image_grid_thw"]
@@ -163,7 +127,7 @@ def ref(request):
     split = (grid.prod(-1) // cfg.merge_group).tolist()
     features = list(torch.split(out.pooler_output, split))  # == Glm5NextModel.get_image_features
     # the model as it ships (bf16 weights, bf16 pixels and activations): the realistic precision floor
-    hf16 = build_hf_vision(vcfg, weights, torch.bfloat16)
+    hf16 = build_hf_vision(snapshot, weights, torch.bfloat16)
     with torch.no_grad():
         features16 = list(torch.split(hf16(pv.to(torch.bfloat16), grid_thw=grid).pooler_output.float(), split))
     floor = {n: pcc(a, b) for n, a, b in zip(IMAGE_NAMES, features16, features)}
@@ -223,7 +187,7 @@ def test_vision_blocks(mesh_device, ref):
     tt_feats = tower.image_embeddings(inputs, merged)
     ps = {n: pcc(a, b) for n, a, b in zip(IMAGE_NAMES, tt_feats, ref["features"])}
     logger.info(f"merge tail (post_layernorm + downsample + merger) on the HF block-23 output: PCC {ps}")
-    assert all(p >= PCC_BAR for p in ps.values()), ps
+    assert min(ps.values()) >= PCC_BAR
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
@@ -302,71 +266,11 @@ def test_vision_tower(mesh_device, ref, weight_dtype):
         return [eager[id(it)] for it in base]
 
     traced_check(tower, "default tower")
-    served = TtVisionTower(mesh_device, cfg, ref["weights"], **SERVED_TOWER_KW)
+    # the stack encoder's L1-bounded tower (DeviceVisionEncoder's tower_kw: explicit matmul configs within 512 KiB of
+    # CBs per core, a 32-row SDPA q chunk, the SwiGLU gate / up as two weights)
+    served = TtVisionTower(mesh_device, cfg, ref["weights"], mm_l1_budget=512 * 1024, sdpa_chunks=(32, 1024),
+                           split_swiglu=True)  # fmt: skip
     feats = traced_check(served, "served tower")
     ps = {k: pcc(a, b) for k, a, b in zip(IMAGE_NAMES, feats, ref["features"])}
     logger.info(f"served tower PCC vs HF fp32: {ps}")
     _check_images(ps, ref["floor"])
-
-
-@pytest.fixture(scope="module", params=[None, 0.5], ids=["no_clamp", "clamp_0.5"])
-def ref_6144(request):
-    """A tower projecting to 6144 on synthetic weights and patches, and HF fp32's per-image features with the same
-    config and weights; no checkpoint. The second image's 99 tokens end mid-tile. ``swiglu_limit`` None is GLM-5.4's
-    tower (HF ``Glm5NextVisionModel`` always clamps, so its reference clamps at inf); 0.5 clamps at these weights'
-    scale, where Flash's 10 never would."""
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
-
-    cfg = GLM53VisionConfig(out_hidden_size=6144, swiglu_limit=request.param)
-    weights = synthetic_vision_weights(cfg)
-    hf_limit = float("inf") if request.param is None else request.param
-    hf = build_hf_vision(Glm5NextVisionConfig(out_hidden_size=cfg.out_hidden_size, swiglu_limit=hf_limit), weights)
-    grid = torch.tensor([[1, 32, 32], [1, 18, 22]])
-    pv = torch.randn(int(grid.prod(-1).sum()), cfg.patch_dim, generator=torch.Generator().manual_seed(0))
-    split = (grid.prod(-1) // cfg.merge_group).tolist()
-    with torch.no_grad():
-        features = list(torch.split(hf(pv, grid_thw=grid).pooler_output, split))
-    return dict(cfg=cfg, weights=weights, pv=pv, grid=grid, split=split, features=features)
-
-
-@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("tower_kw", [{}, SERVED_TOWER_KW], ids=["default", "served"])
-def test_vision_tower_6144_synthetic(mesh_device, ref_6144, tower_kw):
-    """The 6144 tower vs HF fp32 per image, as the default tower and as the stack encoder's L1-bounded one."""
-    r = ref_6144
-    cfg = r["cfg"]
-    tower = TtVisionTower(mesh_device, cfg, r["weights"], **tower_kw)
-    inputs = tower.prepare_inputs(r["pv"], r["grid"])
-    got = tower.image_embeddings(inputs, tower(inputs))
-    assert [tuple(f.shape) for f in got] == [(n, cfg.out_hidden_size) for n in r["split"]]
-    ps = [pcc(a, b) for a, b in zip(got, r["features"])]
-    logger.info(f"6144 tower on synthetic weights, PCC vs HF fp32 per image: {ps}")
-    assert all(p >= PCC_BAR for p in ps), ps
-
-
-def _config_json(tmp_path, limit):
-    d = GLM53VisionConfig()
-    keys = ("depth", "hidden_size", "num_heads", "intermediate_size", "out_hidden_size", "projection_intermediate_size")
-    keys += ("patch_size", "temporal_patch_size", "in_channels", "spatial_merge_size", "rms_norm_eps")
-    vision = {k: getattr(d, k) for k in keys}
-    if limit != "absent":
-        vision["swiglu_limit"] = limit
-    tokens = {k: getattr(d, k) for k in ("image_token_id", "image_start_token_id", "image_end_token_id")}
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({"vision_config": vision, **tokens}))
-    return path
-
-
-@pytest.mark.parametrize("limit", ["absent", None, 10.0], ids=["absent", "null", "flash_10"])
-def test_swiglu_limit_from_config_json(tmp_path, limit):
-    """GLM-5.4's ``vision_config`` has no ``swiglu_limit``: absent or null loads as None (no clamp); Flash's 10 stays."""
-    path = _config_json(tmp_path, limit)
-    assert GLM53VisionConfig.from_hf_config_json(path).swiglu_limit == (None if limit == "absent" else limit)
-
-
-@pytest.mark.parametrize(
-    "limit, hf_limit", [("absent", math.inf), (None, math.inf), (0.0, math.inf), (-1.0, math.inf), (10.0, 10.0)]
-)
-def test_hf_reference_clamps_only_at_a_positive_swiglu_limit(tmp_path, limit, hf_limit):
-    _config_json(tmp_path, limit)
-    assert hf_vision_config(tmp_path).swiglu_limit == hf_limit

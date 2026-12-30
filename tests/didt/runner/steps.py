@@ -50,8 +50,6 @@ from .devices import (
     run_to_run_devices,
     triage_hang_devices,
 )
-from .noc_hang import noc_hang_devices, noc_hang_reason
-from .noc_report import add_noc_links
 from .status import Attempt, StepState, write
 
 REPO = Path(__file__).resolve().parents[3]
@@ -93,22 +91,21 @@ NOT_FOUND_RC = 127  # a shell's code for a program it cannot run
 
 
 # The only programs the runner starts: a command's first word must be one of these names, or a gtest binary the build
-# put under build/test or build/tools/diagnostics (the NOC integrity screens). Anything else is refused before it runs.
+# put under build/test. Anything else is refused before it runs.
 PROGRAMS = {"pytest": "pytest", "tt-smi": "tt-smi"}
-GTEST_DIRS = (REPO / "build" / "test", REPO / "build" / "tools" / "diagnostics")
+GTEST_DIR = REPO / "build" / "test"
 
 
 def _argv(cmd: str) -> list[str]:
-    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIRS."""
+    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIR."""
     words = shlex.split(cmd)
     if not words:
         raise ValueError("empty command")
     program = PROGRAMS.get(words[0])
     if program is None:
         binary = Path(words[0]).resolve()
-        if not any(binary.is_relative_to(d.resolve()) for d in GTEST_DIRS):
-            dirs = " or ".join(str(d) for d in GTEST_DIRS)
-            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {dirs})")
+        if not binary.is_relative_to(GTEST_DIR.resolve()):
+            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {GTEST_DIR})")
         program = str(binary)
     return [program, *words[1:]]
 
@@ -266,12 +263,6 @@ def _quote(args: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in args)
 
 
-def _gtest_cmd(test_id: str, opts: list[str], report: Path) -> str:
-    """A gtest step's command: its binary with the filter and a JSON report, then the opts."""
-    binary, test = test_id.split("::", 1)
-    return _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
-
-
 def _device_line(d: dict, why: str | None = None) -> str:
     """why: the failure text for a device the check names without a hang or ND result (a crash, a build error)."""
     who = " ".join([f"device {d['dev']}"] + [f"{k}={d[k]}" for k in ("bdf", "tray", "asic") if k in d])
@@ -410,8 +401,7 @@ class Runner:
             binary, test = i.split("::", 1)
             log = self.run_dir / "collect" / f"{step.key.replace(':', '_')}.log"
             if not (REPO / binary).is_file():
-                tests = ", build with --build-metal-tests" if binary.startswith("build/test/") else ""
-                gone.append(f"{i} (binary not built: {binary}{tests})")
+                gone.append(f"{i} (binary not built: {binary}, build with --build-metal-tests)")
                 continue
             cmd = f"{_quote([str(REPO / binary)])} --gtest_list_tests {_quote(['--gtest_filter=' + test])}"
             self.shell(cmd, log, base_env(), REPO, self.cfg.collect["timeout"])
@@ -481,9 +471,10 @@ class Runner:
         env = {**base_env(), **self.mesh_env(step), **extra_env}
         cmd = "pytest " + _quote(ids + opts)
         if step.runner == "gtest":
+            binary, test = ids[0].split("::", 1)
             report = d / "gtest.json"
             report.unlink(missing_ok=True)
-            cmd = _gtest_cmd(ids[0], opts, report)
+            cmd = _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
         if step.runner in ("pytest", "gtest"):
             rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, step.timeout)
         else:
@@ -536,8 +527,8 @@ class Runner:
     def classify_chips(
         self, step: StepCfg, rcs: dict[int, int], d: Path, log: Path, chips: dict[int, Chip], n_ids: int
     ):
-        """Each chip on its own: a non-empty triage CSV or a NOC hang line is a hang, else the child's pytest result
-        and ND lines. The step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
+        """Each chip on its own: a non-empty triage CSV is a hang, else the child's pytest result and ND lines. The
+        step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
         devices, warnings, whys, lines = [], [], {}, []
         hung, failed = [], []
         for dev, rc in sorted(rcs.items()):
@@ -569,18 +560,14 @@ class Runner:
     def classify_chip(
         self, dev: int, rc: int, out: Path, chips: dict[int, Chip], n_ids: int, timeout: float | None
     ) -> "ChipResult":
-        """One chip's process of an each_chip-style run: a non-empty triage CSV or the NOC integrity test's wedged-chip
-        lines are a hang, else its pytest result and ND lines, joined on dev (the child calls itself device 0)."""
+        """One chip's process of an each_chip-style run: a non-empty triage CSV is a hang, else its pytest result and
+        ND lines, joined on dev (the child calls itself device 0)."""
         csv, chip_log = out / "crash_triage.csv", out / "pytest.log"
         if csv.is_file() and csv.stat().st_size > 0:
             found, warn = triage_hang_devices(csv.read_text(errors="replace"), chips, dev_override=dev)
             devices = found or [{**identity(dev, chips), "hung": True}]
             return ChipResult(Status.HANG, f"triage {csv}", devices, warn, f"chip {dev} HANG triage {csv}")
         text = read_tail(chip_log) if chip_log.is_file() else ""
-        hung, warn = noc_hang_devices(text, chips, dev_override=dev)
-        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
-            why = noc_hang_reason(hung)
-            return ChipResult(Status.HANG, why, hung, warn, f"chip {dev} HANG {why} {chip_log}")
         timed_out = rc == TIMEOUT_RC
         if not timed_out and classify_pytest(text, n_ids).status == Status.PASS:
             return ChipResult(Status.PASS, "passed", [], [], f"chip {dev} PASS")
@@ -625,12 +612,9 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
-        text = read_tail(log) if log.is_file() else ""
-        hung, warnings = noc_hang_devices(text, chips)
-        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
-            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
+        text = read_tail(log) if log.is_file() else ""
         r = classify_pytest(text, n_ids)
         if step.check == "core_sweep" and r.status == Status.PASS:
             skipped = sweep_skipped_windows(text)
@@ -657,7 +641,6 @@ class Runner:
             return r, [], [], {}
         if step.check == "nd_report":
             devices, warnings = nd_report_devices(text, chips)
-            add_noc_links(devices, text)  # the NOC integrity test's link report, where it logged one
             return r, devices, warnings, {}
         if step.check == "run_to_run":
             return r, run_to_run_devices(text, chips), [], {}
@@ -667,22 +650,13 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
-        text = read_tail(log) if log.is_file() else ""
-        hung, warnings = noc_hang_devices(text, chips)
-        if hung:  # the C++ NOC test names its wedged chips, as the Python one does, then exits without a JSON report
-            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
         try:
             doc = json.loads(report.read_text())
         except (OSError, ValueError):
             doc = None
-        r = classify_gtest(doc, text, rc)
-        if r.status == Status.PASS or step.check != "nd_report":
-            return r, [], [], {}
-        devices, warnings = nd_report_devices(text, chips)
-        add_noc_links(devices, text)
-        return r, devices, warnings, {}
+        return classify_gtest(doc, read_tail(log) if log.is_file() else "", rc), [], [], {}
 
     def pin_core(self, step: StepCfg, fb: Fallback, state: StepState) -> None:
         """Rerun the step's per-chip test (pin_id) on each failing device of the first attempt, alone, at twice the
@@ -1012,19 +986,13 @@ class Runner:
             why = "no target chip on the bus after the reset"
             return SweepRun(Status.FAIL, why, "", log, [], warnings, dev_now, devs, opts)
         env = {**base_env(), **self.mesh_env(step), **extra_env}
-        cmd = "pytest " + _quote(step.ids + opts)
-        if step.runner == "gtest":  # the C++ NOC test: the same sweep flags and lines as OpTestBase
-            cmd = _gtest_cmd(step.ids[0], opts, d / "gtest.json")
-        rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, timeout)
+        rc = self.shell("pytest " + _quote(step.ids + opts), log, env | triage_env(self.cfg, csv), REPO, timeout)
         self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
         text = read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             hung, warn = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return SweepRun(Status.HANG, f"triage {csv}", text, log, hung, warnings + warn, dev_now, devs, opts)
-        hung, warn = noc_hang_devices(text, chips)
-        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
-            return SweepRun(Status.HANG, noc_hang_reason(hung), text, log, hung, warnings + warn, dev_now, devs, opts)
-        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV or NOC hang lines)
+        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV)
             why = f"timeout after {timeout:g} s" if timeout is not None else "timeout"
             return SweepRun(Status.FAIL, why, text, log, [], warnings, dev_now, devs, opts)
         nd, warn = nd_report_devices(text, chips)
@@ -1053,11 +1021,7 @@ class Runner:
             if others:
                 what = "hung" if run.status == Status.HANG else "ND"
                 a.details.append(f"also {what} in this run: {', '.join(others)}")
-        # A point with no check is no measurement (missing data is omitted): the step a test cut short before its
-        # first check, listed in the summary it logs on the way out (a NOC hang releases the forces and exits)
-        points = [
-            {**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev) if p["n"]
-        ]
+        points = [{**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev)]
         if run.status == Status.HANG:
             # The killed process never logs its summary: the hang point is the last step it started.
             steps = [(m, o) for m in clocks for o in offsets]

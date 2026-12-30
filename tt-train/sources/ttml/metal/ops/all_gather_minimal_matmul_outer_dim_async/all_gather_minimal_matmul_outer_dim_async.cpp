@@ -21,8 +21,7 @@ ttnn::Tensor all_gather_minimal_matmul_outer_dim_async(
     uint32_t num_links,
     bool transpose_b,
     bool gather_in0,
-    bool copy_local_stripe,
-    const std::optional<tt::tt_metal::GlobalSemaphore>& barrier_semaphore) {
+    bool copy_local_stripe) {
     return ttnn::prim::ttml_all_gather_minimal_matmul_outer_dim_async(
         input_tensor,
         gathered_tensor,
@@ -37,7 +36,6 @@ ttnn::Tensor all_gather_minimal_matmul_outer_dim_async(
         num_links,
         transpose_b,
         gather_in0,
-        copy_local_stripe,
-        barrier_semaphore);
+        copy_local_stripe);
 }
 }  // namespace ttml::metal

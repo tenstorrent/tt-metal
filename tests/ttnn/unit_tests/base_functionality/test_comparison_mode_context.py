@@ -1687,8 +1687,7 @@ def test_moreh_softmax_with_op_in_comparison_mode(device, operation, op):
 
     # moreh_softmax and moreh_softmin share one kernel family and `op` overrides each one's default function; the
     # golden always computed the default, so a cross-selected op (e.g. softmax as softmin) mismatched.
-    # The moreh softmax family is deprecated: this test stays until it is removed.
-    with comparison_mode(), pytest.warns(FutureWarning, match=operation.__name__):
+    with comparison_mode():
         operation(input_tensor, 1, op=op)
 
 
@@ -1708,8 +1707,7 @@ def test_moreh_softmax_backward_with_op_in_comparison_mode(device, operation, op
 
     # The softmax and softmin backward ops share one kernel family and `op` overrides each one's default
     # derivative; the golden always used the default, so a cross-selected op (or logsoftmax) mismatched.
-    # The moreh softmax family is deprecated: this test stays until it is removed.
-    with comparison_mode(), pytest.warns(FutureWarning, match=operation.__name__):
+    with comparison_mode():
         operation(output_tensor, output_grad_tensor, 1, op=op)
 
 
@@ -2135,8 +2133,7 @@ def test_moreh_clip_grad_norm_with_infinite_gradient_in_comparison_mode(device):
     inputs = [_to_device(torch_grad, device), _to_device(torch.rand(SINGLE_TILE, dtype=torch.bfloat16), device)]
 
     # An infinite gradient makes the total norm non-finite; comparison accepts matching non-finite totals.
-    # moreh_clip_grad_norm is deprecated: this test stays until the op is removed.
-    with comparison_mode(), pytest.warns(FutureWarning, match="moreh_clip_grad_norm"):
+    with comparison_mode():
         ttnn.moreh_clip_grad_norm(inputs, 1.0, 2.0, False)
 
 

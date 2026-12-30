@@ -58,6 +58,7 @@ void kernel_main() {
 
     constexpr uint32_t num_cols_tile_gamma_beta = get_arg(args::num_cols_tile_gamma_beta);
 
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr uint32_t per_core_N = get_arg(args::per_core_N);
     constexpr uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     constexpr uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
@@ -66,16 +67,17 @@ void kernel_main() {
     constexpr uint32_t num_batches_per_core = get_arg(args::num_batches_per_core);
 
     constexpr uint32_t num_cols_per_group = get_arg(args::num_cols_per_group);
-    const uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    constexpr uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
     constexpr uint32_t block_w_last = get_arg(args::block_w_last);
     constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_arg(args::GROUP_SIZE_IS_POWER_OF_2) == 1;
     constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_arg(args::GROUP_SIZE_SMALLER_THAN_TILE_W) == 1;
     constexpr uint32_t group_row_offset = get_arg(args::group_row_offset);
-    const uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    constexpr uint32_t num_out_blocks = get_arg(args::num_out_blocks);
 
-    const uint32_t block_h = get_arg(args::block_h);
+    constexpr uint32_t block_h = get_arg(args::block_h);
     constexpr uint32_t block_w = get_arg(args::block_w);
+    constexpr uint32_t block_hw = get_arg(args::block_hw);
 
     constexpr bool use_welford = get_arg(args::groupnorm_mode) > 0;
 
@@ -137,11 +139,11 @@ void kernel_main() {
     constexpr uint32_t MASK_GROUP_SIZE_MOD_TILE_W = num_channels_per_group % MASK_TILE_W;
 #endif
 
-    const uint32_t out_block_h_normal = block_h / num_out_blocks;
+    constexpr uint32_t out_block_h_normal = block_h / num_out_blocks;
     uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     uint32_t out_block_h_last = out_block_h_normal;
-    if (block_h % num_out_blocks != 0) {
+    if constexpr (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         const uint32_t residual = block_h - (num_out_blocks * out_block_h_normal);
         num_out_blocks_padded += (residual / out_block_h_normal + 1);

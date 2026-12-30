@@ -19,10 +19,12 @@ answers `writes_kv`, and a residual it talks to rather than carries.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack, zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -68,12 +70,21 @@ class TtKimiK3Block(LightweightModule):
         routing_use_l1_small_for_semaphores: bool = False,
         overlap_shared_expert_with_dispatch: bool = True,
         forward_chunks: int = 1,
-        norm_row_capacity: Optional[int] = None,
+        use_fused_rmsnorm: Optional[bool] = None,
         moe_impl: Optional[str] = None,  # tt/moe_impl.py: "block" (K3's default) / "ttmoe"
     ):
         super().__init__()
+        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7;
+        # PREFILL_FUSED_RMSNORM=0 opts out (a [RING,RING] seam stage, whose host cannot resolve every chip of the mesh).
+        if use_fused_rmsnorm is None:
+            use_fused_rmsnorm = (
+                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
+                and is_blackhole()
+                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
+            )
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
-        # attention runs per live chunk. One FFN call retains the full packed shape even when MoE skips an empty tail.
+        # attention runs per chunk at the per-chunk size; the FFN (ffn_norm, MoE / dense FFN) runs once over
+        # all forward_chunks * seq_len tokens, so the MoE is sized for them.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
         self.mesh_device = mesh_device
@@ -103,8 +114,7 @@ class TtKimiK3Block(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
-            use_fused=True,
-            row_capacity=norm_row_capacity,
+            use_fused=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -124,8 +134,7 @@ class TtKimiK3Block(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
-            use_fused=True,
-            row_capacity=norm_row_capacity,
+            use_fused=use_fused_rmsnorm,
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
@@ -189,7 +198,7 @@ class TtKimiK3Block(LightweightModule):
                 fuse_tp_collectives=getattr(model_cfg, "FUSE_DENSE_FFN_TP_COLLECTIVES", False),
             )
             if self.ffn.fuses_tp_collectives:
-                # Prepare the largest gather here. Eager warmup prepares each shorter height before capture.
+                # Over all forward_chunks chunks' rows at once.
                 self.ffn.prepare_fused(seq_len * forward_chunks // mesh_device.shape[sp_axis])
 
     def set_trace_controller(self, controller):
@@ -304,17 +313,18 @@ class TtKimiK3Block(LightweightModule):
         zero_pad: bool = False,
         d2h_service=None,
         ack_records: Optional[list] = None,
-        residual_chunks: Optional[int] = None,
     ) -> None:
-        """Fold a packed layer into the residual. Each SP chip holds consecutive chunk shards.
-        ``residual_chunks`` is the number of shards retained in the residual, including a partial final shard.
+        """One layer of a packed forward, folded into `residual`: ``len(ctxs)`` chunks back to back on each SP
+        chip, ``rows // len(ctxs)`` rows each.
 
         The attention (attn_norm, MLA with its KV write and pad-zero, or KDA with its slot's carry) runs once per
         non-empty chunk on that chunk's rows with that chunk's context. On K3.1 the MLA is Gated DSA: each chunk also
         writes its index keys to its slot of ``ctx.index_kv_cache`` and runs its own top-k over that slot's prefix
-        (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. Both norms
-        operate on the residual stream, which can hold just the live prefix. Only MoE needs the full capacity shape.
-        MoE can skip trailing chunks and uses ``packed_padding_config`` to exclude individual pad rows from routing.
+        (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. An empty chunk
+        contributes zeros, so its rows pass through the residual unchanged. The FFN (ffn_norm, MoE or dense FFN)
+        then runs ONCE over all rows, the MoE skipping each chunk's pad rows (``packed_padding_config``, the
+        forward's PackedPadding; None when every row is real). AttnRes reduces over the hidden dimension only, so
+        one walk serves every chunk's rows.
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
             MLA layer, its KV write and pad-zero).
@@ -332,22 +342,18 @@ class TtKimiK3Block(LightweightModule):
         if attn_input_tap is not None:
             attn_input_tap(self.local_idx, hidden)
         normed = self.attn_norm(hidden)
-        count = n if residual_chunks is None else residual_chunks
-        assert 1 <= count <= n and all(empty[count:])
-        rows = normed.shape[2] // count
-        assert rows * count == normed.shape[2], f"{normed.shape[2]} rows do not split into {count} chunks"
+        rows = normed.shape[2] // n
+        assert rows * n == normed.shape[2], f"{normed.shape[2]} rows do not split into {n} chunks"
         width = normed.shape[-1]
 
         outs = []
-        for k in range(count):
-            ctx = ctxs[k]
+        for k, ctx in enumerate(ctxs):
             if empty[k]:
                 outs.append(None)
                 continue
-            normed_k = normed if count == 1 else ttnn.slice(normed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, width))
+            normed_k = ttnn.slice(normed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, width))
             out_k = self.attention.forward(normed_k, ctx)
-            if normed_k is not normed:
-                ttnn.deallocate(normed_k)
+            ttnn.deallocate(normed_k)
             ack = None if on_layer_complete is None else (lambda layer, _k=k: on_layer_complete(layer, _k))
             record = None if d2h_service is None else ack_records[k]
             if self.attention.writes_kv:
@@ -400,7 +406,7 @@ class TtKimiK3Block(LightweightModule):
         if any(out is None for out in outs):
             zero = ttnn.zeros_like(next(out for out in outs if out is not None))
             outs = [zero if out is None else out for out in outs]
-        if count == 1:
+        if n == 1:
             attn_out = outs[0]  # the one chunk is real: nothing to concatenate and no zero block
         else:
             attn_out = ttnn.concat(outs, dim=2)
@@ -420,8 +426,6 @@ class TtKimiK3Block(LightweightModule):
             padding_side="right",
             ctx=None,
             packed=True,
-            active_chunks=empty.count(False),
-            residual_chunks=count,
             packed_padding_config=packed_padding_config,
         )
         ttnn.deallocate(ffn_norm_out)
@@ -436,22 +440,14 @@ class TtKimiK3Block(LightweightModule):
         padding_side,
         ctx,
         packed: bool = False,
-        active_chunks: Optional[int] = None,
-        residual_chunks: Optional[int] = None,
         packed_padding_config=None,
     ) -> ttnn.Tensor:
         """`ctx` is None for a packed forward (``packed``), which passes its MoE padding as ``packed_padding_config``
-        instead of one chunk's bounds."""
+        instead of one chunk's bounds (TtMoe: a PackedPadding; the MoE block: a MoEBlockPacking)."""
         if self.moe_block:  # ([1, 1, rows/SP, H/TP] in and out; pad rows skipped by the block's own planner)
             if packed:
                 assert packed_padding_config is not None, "MoE block: a packed forward takes its MoEBlockPacking"
-                return self.ffn(
-                    ffn_norm_out,
-                    forward_chunks=self.forward_chunks,
-                    active_chunks=active_chunks,
-                    residual_chunks=residual_chunks,
-                    **packed_padding_config.ffn_kwargs(),
-                )
+                return self.ffn(ffn_norm_out, forward_chunks=self.forward_chunks, **packed_padding_config.ffn_kwargs())
             return self.ffn(
                 ffn_norm_out,
                 actual_isl=actual_isl,
@@ -460,9 +456,7 @@ class TtKimiK3Block(LightweightModule):
                 metadata=ctx.metadata,
             )
         if self.is_moe:
-            if packed or ctx.metadata is not None:
-                raise ValueError("Packed or device-metadata MoE forwards require the MoE block")
-            # 4D TILE -> 3D -> MoE -> 3D -> 4D, matching TtPrefillBlock._moe_path exactly. TtMoe
+            # 4D TILE -> 3D -> MoE -> 3D -> 4D, matching TtPrefillBlock._moe_path exactly. `TtMoe`
             # returns `(out, intermediates)`, and the squeezed input is NOT freed here: upstream
             # does not free it either, and it is a view the op may still reference.
             moe_input = ttnn.squeeze(ffn_norm_out, dim=0)
@@ -471,8 +465,15 @@ class TtKimiK3Block(LightweightModule):
                 return_intermediates=False,
                 actual_isl=actual_isl,
                 padding_side=padding_side,
-                actual_start=ctx.actual_start,
-                cache_user_id=ctx.cache_user_id,
+                actual_start=None if ctx is None else ctx.actual_start,
+                metadata=None if ctx is None else ctx.metadata,
+                # Kimi-K3 is the model the routing dump exists for, so this must not default to 0:
+                # with two KV slots in flight both would be written under slot0 at the same
+                # layer/start key and one would silently overwrite the other. A packed forward (ctx None)
+                # skips the dump in TtMoe, so slot 0 is never written for it.
+                cache_user_id=0 if ctx is None else ctx.cache_user_id,
+                packed=packed,
+                packed_padding_config=packed_padding_config,
             )
             return ttnn.unsqueeze(moe_out, dim=0)
 
@@ -486,4 +487,4 @@ class TtKimiK3Block(LightweightModule):
             out = self.ffn(gathered)
             ttnn.deallocate(gathered)
             return out
-        return self.ffn(ffn_norm_out, packed=packed)
+        return self.ffn(ffn_norm_out)

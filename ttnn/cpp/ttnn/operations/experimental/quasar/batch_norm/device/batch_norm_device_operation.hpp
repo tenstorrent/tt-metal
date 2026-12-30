@@ -42,6 +42,6 @@ Tensor batch_norm(
     float eps,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
-    const std::optional<ThreadPlan>& threads = std::nullopt);
+    const ThreadPlan& threads = {});
 
 }  // namespace ttnn::prim::qsr

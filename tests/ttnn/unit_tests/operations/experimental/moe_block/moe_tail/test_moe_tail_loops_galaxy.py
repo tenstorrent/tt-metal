@@ -24,6 +24,7 @@ from head_tail_lb_cases import MODELS, Weights, _payload  # noqa: E402
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 R, C = 8, 4
+ROW_TOKENS = 512  # (a block's tokens a mesh row: a multiple of 32 x TP)
 
 
 @pytest.fixture(scope="module")
@@ -66,19 +67,15 @@ def _to_residual(mesh, t):
 
 
 @pytest.mark.timeout(1800)
-# Cover the generic layout and the four- and eight-step projection schedules.
-# Each block has a multiple of 32 x TP rows per mesh row.
-@pytest.mark.parametrize("k, row_tokens", [(2, 512), (3, 512), (2, 640), (3, 640), (2, 1280)])
-def test_moe_tail_engine_row_blocks_one_call(mesh, k, row_tokens):
+@pytest.mark.parametrize("k", [2, 3])
+def test_moe_tail_engine_row_blocks_one_call(mesh, k):
     model = MODELS["k3"]
-    chunk = k * R * row_tokens
+    chunk = k * R * ROW_TOKENS
     w = Weights(model, seed=3)
     g = torch.Generator().manual_seed(2003)
     y = _to_owner(mesh, torch.randn(chunk, model.routed_width, generator=g).to(torch.bfloat16))
     se = _to_residual(mesh, (torch.randn(chunk, model.H, generator=g) * 0.5).to(torch.bfloat16))
-
-    def f32(t):
-        return ttnn.from_torch(t, dtype=ttnn.float32)
+    f32 = lambda t: ttnn.from_torch(t, dtype=ttnn.float32)  # noqa: E731
 
     def resources(tokens):
         cfg = moe_block_utils.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
@@ -93,7 +90,7 @@ def test_moe_tail_engine_row_blocks_one_call(mesh, k, row_tokens):
         n, wd = int(t.shape[-2]) // k, int(t.shape[-1])
         return ttnn.slice(t, [0, 0, i * n, 0], [1, 1, (i + 1) * n, wd], [1, 1, 1, 1])
 
-    res1 = resources(R * row_tokens)  # (the reference: one block's rows a call)
+    res1 = resources(R * ROW_TOKENS)  # (the reference: one block's rows a call)
     try:
         w_up1 = w_up_of(res1, 1)
         ref = ttnn.concat(

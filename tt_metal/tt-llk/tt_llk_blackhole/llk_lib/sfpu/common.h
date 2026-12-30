@@ -8,14 +8,20 @@
 
 #include "ckernel.h"
 #include "cmath_common.h"
-#include "hal/sync.h"
-#include "hal_lib/math_common.h"
 #include "sfpi.h"
-#include "sfpu/padding.h"
 #include "tensor_shape.h"
 
 namespace llk::sfpu
 {
+
+/**
+ * @brief Whether a call may compute on Dest lanes outside the region it is given.
+ */
+enum class PaddingAgnostic
+{
+    Yes,
+    No,
+};
 
 constexpr std::uint32_t DEST_VECTOR_ROWS     = 4;
 constexpr std::uint32_t DEST_VECTOR_ROW_STEP = 1;
@@ -38,14 +44,14 @@ inline void assert_dest_index_valid(std::uint32_t dst_index, [[maybe_unused]] co
 /// Start an SFPU calculation on Dest tile @p dst_index: point Dest at it and wait for the math pipe to drain.
 inline void calculation_start(const std::uint32_t dst_index)
 {
-    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    hal::sync::wait::stall<hal::sync::StallTarget::Sfpu, hal::sync::StallCondition::MathIdle>();
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 }
 
 /// End an SFPU calculation: reset the Dest address.
 inline void calculation_end()
 {
-    hal_lib::clear_dst_reg_addr();
+    math::clear_dst_reg_addr();
 }
 
 /// RAII pair of @ref calculation_start and @ref calculation_end.

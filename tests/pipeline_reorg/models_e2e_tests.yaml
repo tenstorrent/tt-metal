@@ -1633,7 +1633,7 @@
     wh_llmbox_perf:
       timeout: 6
       tier: 1
-  owner_id: U084B1CES7M # Borys Bradel
+  owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: e2e
 
@@ -2118,13 +2118,13 @@
   team: train
   budget_type: e2e
 
-- name: Galaxy Deepseek MoE 16B TP=8 DP=4 train e2e tests
+- name: Galaxy Tiny Deepseek v3 DDP=32 train e2e tests
   cmd: |
-    tt-train/scripts/ci/run_galaxy_e2e.sh deepseek_moe_16b_tp8_dp4
-  model: "[tt-train] deepseek_moe_16b_tp8_dp4"
+    tt-train/scripts/ci/run_galaxy_e2e.sh tiny_deepseek_v3_ddp32_char_shakespeare
+  model: "[tt-train] tiny_deepseek_v3_ddp32_char"
   skus:
     bh_sc1_high_power:
-      timeout: 30
+      timeout: 75
       tier: 3
       release_ready: false
   owner_id: U07K00A281X # Kevin Wu

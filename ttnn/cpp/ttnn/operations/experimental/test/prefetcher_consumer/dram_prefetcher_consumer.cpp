@@ -4,7 +4,6 @@
 
 #include "dram_prefetcher_consumer.hpp"
 
-#include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
 
@@ -180,9 +179,8 @@ void DramPrefetcherConsumerDeviceOperation::ProgramFactory::override_runtime_arg
         run_args.advanced_options.prefetcher_pipe_args.emplace(
             pipe_param_name(i), metal_exp::PrefetcherPipeArgument{*operation_attributes.prefetcher_pipes[i]});
     }
-    const tt::tt_metal::ValidationMode validation = ttnn::device_operation::program_args_validation_mode();
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-        program.update_program_run_args(run_args, validation);
+        program.update_program_run_args(run_args);
     }
 }
 

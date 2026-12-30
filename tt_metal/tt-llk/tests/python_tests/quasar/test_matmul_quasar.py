@@ -17,8 +17,7 @@ from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    MatmulLayout,
-    MatmulSpec,
+    Op,
     get_golden,
 )
 from helpers.golden_generators import (
@@ -296,15 +295,21 @@ def heavyweight_golden_applies(
     *,
     formats,
     transpose,
+    rt_dim,
+    ct_dim,
+    kt_dim,
     input_A_tile_dimensions,
     input_B_tile_dimensions,
 ):
-    """Full 32x32 tiles, no transpose, no MX or 2x formats, A and B formats equal.
+    """Whether this parametrization is one the heavyweight golden covers.
 
-    Only the single-tile case was checked against hardware, by hand.
+    One 32x32 tile each way, no transpose, no MX, no 2x register format. That
+    slice is the one compared against hardware by hand, and no CI job rechecks
+    it.
     """
     return (
-        transpose == Transpose.No
+        rt_dim == ct_dim == kt_dim == 1
+        and transpose == Transpose.No
         and formats.input_format == formats.input_format_B
         and not formats.input_format.is_mx_format()
         and not formats.output_format.is_mx_format()
@@ -842,6 +847,9 @@ def _run_matmul_test(
         use_heavyweight = heavyweight_golden_applies(
             formats=formats,
             transpose=unpack_transpose_faces,
+            rt_dim=rt_dim,
+            ct_dim=ct_dim,
+            kt_dim=kt_dim,
             input_A_tile_dimensions=input_A_tile_dimensions,
             input_B_tile_dimensions=input_B_tile_dimensions,
         )
@@ -859,7 +867,7 @@ def _run_matmul_test(
             # L1-layout in and out, so no tilize afterwards.
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
-                generate_golden = get_golden(MatmulSpec(math_fidelity), QUASAR)
+                generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
                 # Packed once and shared, so the StimuliConfig writes the same
                 # bytes the golden read. One format list for both calls, so the
                 # pack and the decode cannot disagree about an operand.
@@ -871,7 +879,6 @@ def _run_matmul_test(
                     [stimuli_A, stimuli_B],
                     operand_formats,
                     formats.output_format,
-                    layout=MatmulLayout(rt_dim=rt_dim, ct_dim=ct_dim, kt_dim=kt_dim),
                     dest_acc=dest_acc == DestAccumulation.Yes,
                     # A Float32 input does not name its own register family, so
                     # a 16-bit Dest needs the format the harness configured.

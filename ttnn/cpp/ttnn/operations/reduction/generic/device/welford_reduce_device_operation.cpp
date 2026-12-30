@@ -75,8 +75,7 @@ ttsl::hash::hash_t WelfordReduceDeviceOperation::compute_program_hash(
         operation_attributes.correction,
         operation_attributes.reduce_batch_size,
         tensor_args,
-        plan.use_l1_replay,
-        plan.width_shards);
+        plan.use_l1_replay);
 }
 
 WelfordReduceDeviceOperation::spec_return_value_t WelfordReduceDeviceOperation::compute_output_specs(

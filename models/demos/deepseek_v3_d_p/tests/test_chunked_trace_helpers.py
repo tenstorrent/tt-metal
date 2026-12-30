@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only coverage for the chunked-prefill trace plumbing the standalone runner depends on:
 resolve_trace_dir (descend into the vllm run-hash subdir), load_trace_token_ids, and the
-format-aware golden loader that reassembles GLM row shards into one [seq, 576] tensor."""
+format-aware golden loader (_load_golden_kv_post) that reassembles both the DeepSeek single-file
+golden and the Kimi vllm row-sharded layout into one [seq, 576] tensor.
+
+Device-level chunked correctness (full transformer, both variants) is covered by the standalone
+runner's KV-cache PCC; this only guards the trace-format handling so a layout change is caught in CI."""
 
 import json
 from pathlib import Path
@@ -28,14 +32,14 @@ def _trace_or_skip(variant_name):
     return resolve_trace_dir(trace)
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3"])
+@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
 def test_resolve_trace_dir_has_metadata(variant_name):
-    """resolve_trace_dir lands on a dir with metadata.json (descending the vllm hash subdir for GLM)."""
+    """resolve_trace_dir lands on a dir with metadata.json (descending the vllm hash subdir for Kimi)."""
     trace = _trace_or_skip(variant_name)
     assert (trace / "metadata.json").exists(), trace
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3"])
+@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
 def test_load_trace_token_ids(variant_name):
     """token_ids load, truncate to the requested length, and span >= one production chunk."""
     trace = _trace_or_skip(variant_name)
@@ -43,10 +47,10 @@ def test_load_trace_token_ids(variant_name):
     assert len(load_trace_token_ids(trace)) >= PREFILL_CHUNK_TOKENS
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3"])
-@pytest.mark.parametrize("layer", [0, 30])
+@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
+@pytest.mark.parametrize("layer", [0, 60])
 def test_golden_kv_post_shape(variant_name, layer):
-    """Reassemble finite KV rows from the GLM trace."""
+    """Both formats reassemble to [total_len, 576], finite — DS single-file and Kimi row-shards alike."""
     import torch
 
     trace = _trace_or_skip(variant_name)
@@ -58,11 +62,11 @@ def test_golden_kv_post_shape(variant_name, layer):
 
 
 def test_golden_row_shard_concat_is_contiguous():
-    """GLM row-shards concatenate in start-row order (no gaps/overlaps): a longer slice strictly
+    """Kimi row-shards concatenate in start-row order (no gaps/overlaps): a longer slice strictly
     extends the shorter one row-for-row."""
     import torch
 
-    trace = _trace_or_skip("glm_5_3")
+    trace = _trace_or_skip("kimi_k2_7")
     short = _load_golden_kv_post(trace, 0, 4096)
     long = _load_golden_kv_post(trace, 0, 8192)
     assert torch.equal(short, long[:4096])

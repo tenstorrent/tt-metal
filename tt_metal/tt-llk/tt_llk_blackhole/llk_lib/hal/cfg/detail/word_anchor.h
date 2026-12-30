@@ -31,18 +31,29 @@ template <typename T>
 inline constexpr bool has_raw_anchor_v<T, std::void_t<decltype(T::Raw)>> = std::is_same_v<std::remove_cv_t<decltype(T::Raw)>, Field>;
 
 /**
- * @brief The Raw Field descriptor of a field group, which describes the group's complete register storage.
+ * @brief Select the Field descriptor that identifies where a whole-word CFG access starts.
  *
- * A class rather than a function, so resolving an anchor instantiates no function per anchor.
+ * A Field is used directly. For a field group, use its Raw descriptor, which
+ * describes the complete register storage occupied by the group.
+ * See @ref word_anchor for the meaning of an anchor and examples.
  *
- * @tparam Group: Field-group type.
+ * @tparam Anchor: Field or field group naming the starting register location.
+ * @return The supplied Field, or the group's static Raw Field descriptor.
  */
-template <typename Group>
-struct RawWordAnchor
+template <const auto& Anchor>
+inline constexpr const Field& resolve_word_anchor()
 {
-    static_assert(has_raw_anchor_v<Group>, "whole-word CFG access requires a Field or a field group with a Raw anchor");
-    static constexpr const Field& value = Group::Raw;
-};
+    using AnchorType = std::remove_cv_t<std::remove_reference_t<decltype(Anchor)>>;
+    if constexpr (std::is_same_v<AnchorType, Field>)
+    {
+        return Anchor;
+    }
+    else
+    {
+        static_assert(has_raw_anchor_v<AnchorType>, "whole-word CFG access requires a Field or a field group with a Raw anchor");
+        return AnchorType::Raw;
+    }
+}
 
 /**
  * @brief Field descriptor that supplies the starting register location for a whole-word CFG access.
@@ -65,14 +76,10 @@ struct RawWordAnchor
  * the operation still checks the bank boundary. See @ref anchor_word_limit.
  *
  * @tparam Anchor: Field or field group identifying the start of the access.
- * @tparam AnchorType: Type of Anchor; leave defaulted. The Field specialization below selects Anchor itself.
  * @note For GPR writes, use a descriptor whose field starts at bit zero of its first word.
  */
-template <const auto& Anchor, typename AnchorType = std::remove_cv_t<std::remove_reference_t<decltype(Anchor)>>>
-inline constexpr const Field& word_anchor = RawWordAnchor<AnchorType>::value;
-
 template <const auto& Anchor>
-inline constexpr const Field& word_anchor<Anchor, Field> = Anchor;
+inline constexpr const Field& word_anchor = resolve_word_anchor<Anchor>();
 
 /**
  * @brief Determine whether the starting descriptor also limits how many CFG words may be accessed.

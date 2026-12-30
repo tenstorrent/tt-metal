@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_head_device_operation.hpp"
-#include "head_model.hpp"
 #include <tracy/Tracy.hpp>
 
 #include <unordered_map>
@@ -71,7 +70,6 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     }
     const uint32_t row_blocks = attrs.config.shape.row_blocks;
     out.row_blocks = row_blocks;
-    out.active_blocks = attrs.active_blocks;
     out.block = 0;
     out.split = attrs.split;
     if (row_blocks > 1) {
@@ -91,6 +89,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
                 row_blocks);
             return static_cast<uint32_t>(pages / row_blocks / num_banks * buffer->aligned_page_size());
         };
+        out.merged = true;
         out.x_stride = stride(args.x, "x");
         out.y_stride = stride(args.y, "y");
         const auto specs = head_words(*attrs.model);
@@ -116,12 +115,9 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.row_tiles_per_core,
         config.layout.row_chunks,
         config.layout.k_step_tiles,
-        config.layout.segment_steps,
-        config.layout.gate_up_accumulation_tiles,
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
-        config.layout.whole_k_families,
         config.shape.rows,
         config.shape.accumulators,
         config.fidelity,
@@ -134,8 +130,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.actual_start.has_value(),
         args.metadata.has_value(),
         attrs.config.shape.row_blocks,
-        attrs.split,
-        attrs.active_blocks);
+        attrs.split);
 }
 
 MoEHeadDeviceOperation::program_factory_t MoEHeadDeviceOperation::select_program_factory(
@@ -147,10 +142,6 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
-    const auto& model = *attrs.model;
-    TT_FATAL(
-        args.w.tensor_spec() == model.weight_spec(),
-        "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     check_dram(args.x, "x");
     const auto& x_shape = args.x.logical_shape();
     const uint32_t row_blocks = attrs.config.shape.row_blocks;  // (the blocks the call runs: x and y hold them all)
@@ -242,8 +233,7 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     const MoEHeadInputs& args,
     Tensor& /*output*/) {
     ZoneScopedN("moe_head: create (miss)");
-    const auto buffers = head_buffers(attrs, args);
-    auto built = build_head_workload(*attrs.model, buffers, coords_of(tensor_coords));
+    auto built = build_head_workload(*attrs.model, head_buffers(attrs, args), coords_of(tensor_coords));
     TT_FATAL(
         built.addresses.size() == built.workload.programs.size(),
         "moe_head: {} programs, {} address lists",
@@ -253,9 +243,7 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     for (size_t i = 0; i < built.workload.programs.size(); ++i) {
         auto& [range, descriptor] = built.workload.programs[i];
-        tt::tt_metal::Program program(*args.y.device(), descriptor);
-        built.addresses[i].arena_cbs = arena_backed_cbs(program, descriptor, buffers[SOURCE_ARENA]);
-        workload.add_program(range, std::move(program));
+        workload.add_program(range, tt::tt_metal::Program(*args.y.device(), descriptor));
         if (!built.per_device_runtime_args.at(i).empty()) {
             ttnn::apply_per_device_runtime_args(workload, range, built.per_device_runtime_args[i]);
         }

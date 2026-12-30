@@ -369,7 +369,7 @@ void kernel_main() {
 
         // ═════════════════════════════════════════════════════════════
         // PASS A.5 — r2 cleanup butterflies
-        // From spl_r4_compute.cpp's HAS_R2_CLEANUP block, but Y_OUT moves 4-slot groups.
+        // Verbatim from spl_r4_compute.cpp HAS_R2_CLEANUP block.
         // ═════════════════════════════════════════════════════════════
         if constexpr (HAS_R2_CLEANUP) {
             for (uint32_t c = 0; c < R2_CLEANUP_BFLYS_PER_ROW; ++c) {
@@ -381,10 +381,8 @@ void kernel_main() {
                 cmul(dfb::x1_r, dfb::x1_i, dfb::w_half_r, dfb::w_half_i, dfb::tw_r, dfb::tw_i);
                 cb_tw_r.wait_front(1); cb_tw_i.wait_front(1);
 
-                // Whole 4-slot groups, as the r4 stages use, so Y_OUT's read and write pointers stay on
-                // 4-slot boundaries and the next row's 4 slots are contiguous; slots 2 and 3 go unused.
-                cb_y_r.reserve_back(4);
-                cb_y_i.reserve_back(4);
+                cb_y_r.reserve_back(2);
+                cb_y_i.reserve_back(2);
 
                 // y0 = x0 + tw_odd → Y_OUT slot 0
                 sfpu_binop_pack_at_slot<OP_ADD, 0>(dfb::x0_r, dfb::tw_r, dfb::y_out_r);
@@ -398,8 +396,8 @@ void kernel_main() {
                 cb_x1_r.pop_front(1); cb_x1_i.pop_front(1);
                 cb_wh_r.pop_front(1); cb_wh_i.pop_front(1);
 
-                cb_y_r.push_back(4);
-                cb_y_i.push_back(4);
+                cb_y_r.push_back(2);
+                cb_y_i.push_back(2);
             }
         }
 
