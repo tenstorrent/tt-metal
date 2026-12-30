@@ -923,6 +923,7 @@ def test_llama_prefill_weight_control_runtime_and_pd_coordinator_on_device(tmp_p
 
     receivers_by_id = {"prefill-0": prefill_receiver, "decode-0": decode_receiver}
     sender_box: Dict[str, Any] = {}
+    transfer_device_lock = threading.Lock()
 
     class _LocalTransferServer(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -936,9 +937,12 @@ def test_llama_prefill_weight_control_runtime_and_pd_coordinator_on_device(tmp_p
             rcv = receivers_by_id[dst_id]
             snd = sender_box["sender"]
             dst_pads = rcv.slot_weight_dicts(dst_slot)[0]
-            for key in snd.summary.keys:
-                ttnn.copy(snd.send_pads[key], dst_pads[key])
-            ttnn.synchronize_device(device)
+            # Serialize simulated device-side ttnn.copy calls across concurrent HTTP threads
+            # sharing one local MeshDevice (real transfers run on separate remote transfer daemons).
+            with transfer_device_lock:
+                for key in snd.summary.keys:
+                    ttnn.copy(snd.send_pads[key], dst_pads[key])
+                ttnn.synchronize_device(device)
             raw = json.dumps({"status": "SUCCESSFUL", "duration_ms": 0.5}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
