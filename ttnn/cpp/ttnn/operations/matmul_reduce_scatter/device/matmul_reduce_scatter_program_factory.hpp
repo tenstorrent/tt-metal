@@ -29,21 +29,20 @@ namespace ttnn::operations::matmul_reduce_scatter {
 // re-arms them), so every call must reach the same semaphores whatever its cache entry: the mesh owns them. The first
 // call cannot be inside a trace capture. Addresses never change: create_descriptor writes them, a hit leaves them.
 
-// Piece path: keyed by the port cells and the matmul rectangle (and, for the DRAM scratch, its page count and P).
+// Only the small state that carries from call to call lives here (flags, counters, mailbox). Work buffers do not: they
+// are circular buffers, or the DRAM landing pages the entry allocates for each call (landing_spec_of).
+
+// Piece path: keyed by the port cells and the matmul rectangle.
 struct PieceMeshResources {
     Tensor mailbox;                                // uint32 L1 height-sharded on the port cells
     ttnn::GlobalSemaphore ready;                   // port cells
     std::array<ttnn::GlobalSemaphore, 2> arrived;  // matmul rectangle, one per stream
-    std::optional<Tensor> scratch;                 // DRAM landing pages (plan.land_dram)
 };
 const PieceMeshResources& piece_mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh, const planner::Plan& plan);
 
-// Strip path: the L1 tensor backing every matmul core's strip_cb::PARTIAL_OUT, the progress flags, the landing (L1
-// sharded backing strip_cb::LANDED_STRIP when land_l1, else DRAM pages) and the arrival / ready semaphores.
+// Strip path: the progress flags and the arrival / ready semaphores.
 struct StripMeshResources {
-    Tensor partial;
     Tensor flags;
-    Tensor landing;
     std::array<ttnn::GlobalSemaphore, 2> sems;  // [0] arrival, [1] ready
 };
 const StripMeshResources& strip_mesh_resources(
@@ -55,6 +54,10 @@ std::shared_ptr<const planner::Plan> plan_of(
     const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t);
 std::shared_ptr<const planner::StripPlan> strip_plan_of(
     const MatmulReduceScatterParams& attrs, const MatmulReduceScatterInputs& t);
+
+// Spec of the DRAM landing pages one call needs; nullopt when its plan lands in L1.
+std::optional<tt::tt_metal::TensorSpec> landing_spec_of(const planner::Plan& plan);
+std::optional<tt::tt_metal::TensorSpec> landing_spec_of(const planner::StripPlan& plan);
 
 // Kernel indices of one piece-path program: they depend on the plan (live halves, NoC-mode groups, port NoCs), so the
 // descriptor records where it pushed each kernel and the hit hook indexes through this.
@@ -87,6 +90,7 @@ struct PieceMeshWorkloadFactory {
         // Cache the argument objects, not their data(): dispatch may relocate the payload.
         std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> readers;
         std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> writers;
+        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> port_senders;  // DRAM landing only
         bool stream_is_weight = false;  // plan.sd == -1: W streams, A is shared
     };
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
@@ -114,13 +118,15 @@ struct StripProgramFactory {
 };
 
 // The strip path's mesh workload, merged as the piece path's. A hit writes A (mm reader common), W (mm writer common)
-// and the output (final writer common).
+// and the output (final writer common), and with a DRAM landing its address (port reader and port writer common).
 struct StripMeshWorkloadFactory {
     using descriptor_factory_t = StripProgramFactory;
     struct shared_variables_t {
         std::reference_wrapper<tt::tt_metal::RuntimeArgsData> mm_reader;
         std::reference_wrapper<tt::tt_metal::RuntimeArgsData> mm_writer;
         std::reference_wrapper<tt::tt_metal::RuntimeArgsData> final_writer;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> port_reader;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> port_writer;
     };
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
 

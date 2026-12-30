@@ -17,6 +17,7 @@
 #include <tt_stl/indestructible.hpp>
 
 #include "device/matmul_reduce_scatter_device_operation.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn {
@@ -302,16 +303,24 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> matmul_reduce_scatter(
     // A given output is checked before the plan is solved, so a plan that cannot fit never refuses first.
     operations::matmul_reduce_scatter::check_output_tensors(attrs, inputs);
 
-    // Per-mesh resources (owned by the mesh), created before the call allocates its outputs.
+    // Per-mesh resources (owned by the mesh), created before the call allocates anything; then the DRAM landing pages,
+    // when the plan needs them. Those belong to this call and are freed when it returns, like any op's intermediates.
+    std::optional<tt::tt_metal::TensorSpec> landing_spec;
     if (operations::matmul_reduce_scatter::uses_strip_path(attrs, inputs)) {
-        operations::matmul_reduce_scatter::strip_mesh_resources(
-            *mesh, *operations::matmul_reduce_scatter::strip_plan_of(attrs, inputs));
+        const auto plan = operations::matmul_reduce_scatter::strip_plan_of(attrs, inputs);
+        operations::matmul_reduce_scatter::strip_mesh_resources(*mesh, *plan);
+        landing_spec = operations::matmul_reduce_scatter::landing_spec_of(*plan);
     } else {
-        operations::matmul_reduce_scatter::piece_mesh_resources(
-            *mesh, *operations::matmul_reduce_scatter::plan_of(attrs, inputs));
+        const auto plan = operations::matmul_reduce_scatter::plan_of(attrs, inputs);
+        operations::matmul_reduce_scatter::piece_mesh_resources(*mesh, *plan);
+        landing_spec = operations::matmul_reduce_scatter::landing_spec_of(*plan);
+    }
+    std::optional<Tensor> landing;
+    if (landing_spec.has_value()) {
+        landing = create_device_tensor(*landing_spec, mesh);  // per-call-ok: DRAM landing, too large for L1
     }
 
-    auto outputs = ttnn::prim::matmul_reduce_scatter(input_tensor, weight, output_tensors, attrs);
+    auto outputs = ttnn::prim::matmul_reduce_scatter(input_tensor, weight, output_tensors, landing, attrs);
     if (!attrs.split_width.has_value()) {
         return std::move(outputs.at(0));
     }

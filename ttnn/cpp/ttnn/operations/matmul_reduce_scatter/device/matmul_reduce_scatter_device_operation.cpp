@@ -267,11 +267,13 @@ std::vector<Tensor> matmul_reduce_scatter(
     const Tensor& input_tensor,
     const Tensor& weight,
     const std::vector<std::optional<Tensor>>& output_tensors,
+    const std::optional<Tensor>& landing,
     const ttnn::operations::matmul_reduce_scatter::MatmulReduceScatterParams& params) {
     using OperationType = ttnn::operations::matmul_reduce_scatter::MatmulReduceScatterDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         params,
-        OperationType::tensor_args_t{.input_tensor = input_tensor, .weight = weight, .output_tensors = output_tensors});
+        OperationType::tensor_args_t{
+            .input_tensor = input_tensor, .weight = weight, .output_tensors = output_tensors, .landing = landing});
 }
 
 }  // namespace ttnn::prim

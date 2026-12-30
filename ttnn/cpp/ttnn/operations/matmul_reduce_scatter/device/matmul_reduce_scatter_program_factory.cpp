@@ -237,24 +237,17 @@ const PieceMeshResources& piece_mesh_resources(MeshDevice& mesh, const planner::
         }
     }
     std::sort(port_cells.begin(), port_cells.end());
-    uint32_t n_cores = 0;
-    for (const auto& cl : plan.cores) {
-        n_cores += static_cast<uint32_t>(cl.size());
-    }
     std::vector<uint64_t> key{static_cast<uint64_t>(mesh.id()), mesh.shape()[0], mesh.shape()[1]};
     for (const auto& c : port_cells) {
         key.push_back(c.x);
         key.push_back(c.y);
     }
     key.insert(key.end(), plan.rect.begin(), plan.rect.end());
-    key.push_back(plan.land_dram ? n_cores * plan.n_land_slots : 0);
-    key.push_back(plan.land_dram ? plan.P : 0);
 
     auto& map = cache.get();
     auto it = map.find(key);
-    // a caller may have deallocated the cached mailbox or DRAM landing scratch: rebuild (the Python's two checks)
-    if (it != map.end() && (!it->second.mailbox.is_allocated() ||
-                            (it->second.scratch.has_value() && !it->second.scratch->is_allocated()))) {
+    // a caller may have deallocated the cached mailbox: rebuild (the Python's check)
+    if (it != map.end() && !it->second.mailbox.is_allocated()) {
         map.erase(it);
         it = map.end();
     }
@@ -284,58 +277,22 @@ const PieceMeshResources& piece_mesh_resources(MeshDevice& mesh, const planner::
         ttnn::global_semaphore::create_global_semaphore(&mesh, rect_crs, 0)};
     // every chip's counters and mailboxes are zero before any chip's first call can increment a neighbour's
     tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
-    std::optional<Tensor> scratch;
-    if (plan.land_dram) {
-        const TensorSpec spec(
-            ttnn::Shape({n_cores * plan.n_land_slots, plan.P * tt::constants::TILE_HW}),
-            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-        scratch = ttnn::create_device_tensor(spec, &mesh);  // per-call-ok: per-mesh, allocated once on the mesh's first call (cached in the Indestructible map), as the Python's _RESOURCE_CACHE; DRAM landing exceeds the 256 KB L1 budget
-    }
     auto [pos, inserted] = map.emplace(
         key,
-        PieceMeshResources{
-            .mailbox = std::move(mailbox),
-            .ready = std::move(ready),
-            .arrived = std::move(arrived),
-            .scratch = std::move(scratch)});
+        PieceMeshResources{.mailbox = std::move(mailbox), .ready = std::move(ready), .arrived = std::move(arrived)});
     return pos->second;
 }
 
 const StripMeshResources& strip_mesh_resources(MeshDevice& mesh, const planner::StripPlan& plan) {
     static ttsl::Indestructible<std::map<std::vector<uint64_t>, StripMeshResources>> cache;
     const std::vector<uint64_t> key{
-        static_cast<uint64_t>(mesh.id()),
-        mesh.shape()[0],
-        mesh.shape()[1],
-        plan.mm_rows,
-        plan.mm_cols,
-        plan.max_rounds,
-        plan.m_band,
-        plan.spare_x,
-        plan.num_links,
-        plan.land_pages_per_port,
-        plan.packet_tiles,
-        plan.land_l1 ? 1u : 0u,
-        plan.land_tiles};
+        static_cast<uint64_t>(mesh.id()), mesh.shape()[0], mesh.shape()[1], plan.spare_x, plan.gy, plan.num_links};
     auto& map = cache.get();
     auto it = map.find(key);
     if (it != map.end()) {
         return it->second;
     }
-    const CoreRangeSet mm_crs = mrs_rect(plan.mm_logical_x.front(), 0, plan.mm_cols, plan.mm_rows);
     const CoreRangeSet spare_crs = mrs_rect(plan.spare_x, 0, 1, plan.gy);
-    const uint32_t n_mm = plan.mm_rows * plan.mm_cols;
-    const uint32_t unit_rows = plan.max_rounds * plan.m_band * kStripColUnit * tt::constants::TILE_HEIGHT;
-    const TensorSpec partial_spec(
-        ttnn::Shape({1, 1, n_mm * unit_rows, tt::constants::TILE_WIDTH}),
-        TensorLayout(
-            DataType::BFLOAT16,
-            PageConfig(Layout::TILE),
-            MemoryConfig(
-                TensorMemoryLayout::HEIGHT_SHARDED,
-                BufferType::L1,
-                ShardSpec(mm_crs, {unit_rows, tt::constants::TILE_WIDTH}, ShardOrientation::ROW_MAJOR))));
-    Tensor partial = ttnn::create_device_tensor(partial_spec, &mesh);  // per-call-ok: per-mesh, allocated once and cached (strip_descriptor.scratch), read remotely by the ports at one fixed address
     const TensorSpec flag_spec(
         ttnn::Shape({plan.gy, kStripFlagWords}),
         TensorLayout(
@@ -347,37 +304,34 @@ const StripMeshResources& strip_mesh_resources(MeshDevice& mesh, const planner::
                 ShardSpec(spare_crs, {1, kStripFlagWords}, ShardOrientation::ROW_MAJOR))));
     Tensor flags = Tensor::from_vector(
         std::vector<uint32_t>(static_cast<size_t>(plan.gy) * kStripFlagWords, 0u), flag_spec, &mesh);
-    std::optional<Tensor> landing;
-    if (plan.land_l1) {
-        const uint32_t land_rows = plan.land_tiles * tt::constants::TILE_HEIGHT;
-        const TensorSpec spec(
-            ttnn::Shape({1, 1, plan.gy * land_rows, tt::constants::TILE_WIDTH}),
-            TensorLayout(
-                DataType::BFLOAT16,
-                PageConfig(Layout::TILE),
-                MemoryConfig(
-                    TensorMemoryLayout::HEIGHT_SHARDED,
-                    BufferType::L1,
-                    ShardSpec(spare_crs, {land_rows, tt::constants::TILE_WIDTH}, ShardOrientation::ROW_MAJOR))));
-        landing = ttnn::create_device_tensor(spec, &mesh);  // per-call-ok: per-mesh, allocated once and cached (strip_descriptor.scratch), written by the upstream chip's fabric
-    } else {
-        const uint32_t n_pages = 2 * plan.num_links * plan.land_pages_per_port;
-        const TensorSpec spec(
-            ttnn::Shape({1, 1, n_pages, plan.packet_tiles * tt::constants::TILE_HW}),
-            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-        landing = ttnn::create_device_tensor(spec, &mesh);  // per-call-ok: per-mesh DRAM landing pages, allocated once and cached; they do not fit L1
-    }
     std::array<GlobalSemaphore, 2> sems{
         ttnn::global_semaphore::create_global_semaphore(&mesh, spare_crs, 0),
         ttnn::global_semaphore::create_global_semaphore(&mesh, spare_crs, 0)};
-    auto [pos, inserted] = map.emplace(
-        key,
-        StripMeshResources{
-            .partial = std::move(partial),
-            .flags = std::move(flags),
-            .landing = std::move(*landing),
-            .sems = std::move(sems)});
+    auto [pos, inserted] = map.emplace(key, StripMeshResources{.flags = std::move(flags), .sems = std::move(sems)});
     return pos->second;
+}
+
+std::optional<TensorSpec> landing_spec_of(const planner::Plan& plan) {
+    if (!plan.land_dram) {
+        return std::nullopt;
+    }
+    uint32_t n_cores = 0;
+    for (const auto& cl : plan.cores) {
+        n_cores += static_cast<uint32_t>(cl.size());
+    }
+    return TensorSpec(
+        ttnn::Shape({n_cores * plan.n_land_slots, plan.P * tt::constants::TILE_HW}),
+        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+}
+
+std::optional<TensorSpec> landing_spec_of(const planner::StripPlan& plan) {
+    if (plan.land_l1) {
+        return std::nullopt;
+    }
+    const uint32_t n_pages = 2 * plan.num_links * plan.land_pages_per_port;
+    return TensorSpec(
+        ttnn::Shape({1, 1, n_pages, plan.packet_tiles * tt::constants::TILE_HW}),
+        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
 }
 
 std::shared_ptr<const planner::Plan> plan_of(
@@ -589,7 +543,10 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
     const CoreRangeSet port_crs = mrs_cells(port_cells);
     const CoreRangeSet used_port_crs = used_crs.merge(port_crs).merge_ranges();
 
-    Buffer* scratch_buf = res.scratch.has_value() ? res.scratch->buffer() : nullptr;
+    TT_FATAL(
+        t.landing.has_value() == plan.land_dram,
+        "matmul_reduce_scatter: the DRAM landing pages must be given exactly when the plan lands in DRAM");
+    Buffer* scratch_buf = t.landing.has_value() ? t.landing->buffer() : nullptr;
     Buffer* mailbox_buf = res.mailbox.buffer();
     // per-mesh global semaphores: stable for the life of the mesh state, never patched on a hit
     const auto ready_addr = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(res.ready));
@@ -1154,6 +1111,11 @@ PieceMeshWorkloadFactory::cached_mesh_workload_t PieceMeshWorkloadFactory::creat
                 sv.writers.emplace_back(GetCommonRuntimeArgs(program, k));
             }
         }
+        if (plan->land_dram) {
+            for (const uint32_t k : idx.port_senders) {
+                sv.port_senders.emplace_back(GetCommonRuntimeArgs(program, k));
+            }
+        }
         workload.add_program(range, std::move(program));
         shared.emplace(range, std::move(sv));
     };
@@ -1180,8 +1142,9 @@ void PieceMeshWorkloadFactory::override_runtime_arguments(
     const MatmulReduceScatterParams& attrs,
     const MatmulReduceScatterInputs& t,
     MatmulReduceScatterOutputs& outputs) {
-    // The key pins every per-core arg, the piece tables and the per-mesh addresses (mailbox, scratch, semaphores);
-    // a hit writes the tensor addresses only, computed once for every program.
+    // The key pins every per-core arg, the piece tables and the per-mesh addresses (mailbox, semaphores);
+    // a hit writes the tensor addresses only (with a DRAM landing, this call's pages too), computed once for every
+    // program.
     const bool stream_is_weight = cached.shared_variables.begin()->second.stream_is_weight;
     const Tensor& shared_t = stream_is_weight ? t.input_tensor : t.weight;
     const Tensor& stream_t = stream_is_weight ? t.weight : t.input_tensor;
@@ -1199,6 +1162,15 @@ void PieceMeshWorkloadFactory::override_runtime_arguments(
             args[mrs_args::writer_common::SHARED_ADDR] = shared_addr;
             args[mrs_args::writer_common::OUT_ADDR] = out_addr;
             args[mrs_args::writer_common::OUT_HI_ADDR] = out_hi_addr;
+        }
+        if (t.landing.has_value()) {
+            const auto landing_addr = static_cast<uint32_t>(t.landing->buffer()->address());
+            for (const auto& reader : sv.readers) {
+                reader.get()[mrs_args::reader_common::SCRATCH_ADDR] = landing_addr;
+            }
+            for (const auto& port : sv.port_senders) {
+                port.get()[mrs_args::port_common::SCRATCH_ADDR] = landing_addr;
+            }
         }
     }
 }
@@ -1245,9 +1217,11 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
     const uint32_t sps = Ht / num_links;  // strips per step per link
     const auto arrival_addr = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(res.sems[0]));
     const auto ready_addr = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(res.sems[1]));
-    Buffer* partial_buf = res.partial.buffer();
     Buffer* flag_buf = res.flags.buffer();
-    Buffer* land_buf = res.landing.buffer();
+    TT_FATAL(
+        t.landing.has_value() == !p.land_l1,
+        "matmul_reduce_scatter: the DRAM landing pages must be given exactly when the plan lands in DRAM");
+    Buffer* land_buf = t.landing.has_value() ? t.landing->buffer() : nullptr;
 
     const auto& coord = *mesh_dispatch_coordinate;
     const uint32_t mesh_cols = mesh.shape()[1];
@@ -1279,23 +1253,24 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
     const auto num_banks = static_cast<uint32_t>(dram.x * dram.y);
 
     ProgramDescriptor desc;
-    // ---- circular buffers
+    // ---- circular buffers. PARTIAL_OUT comes first on the matmul cores and LANDED_STRIP first on the ports and final
+    // cores: circular buffers start at one L1 address on every core and chip, which is how the ports find the matmul
+    // cores' partial units and the upstream chip finds the landing slots. Keep both first.
+    desc.cbs.push_back(mrs_cb(scb::PARTIAL_OUT, p.max_rounds * unit_tiles, bf16_tb, tt::DataFormat::Float16_b, mm_crs));
+    // L1 landing: every strip of a call has its own slot (the fabric writes it where the reader pushes it)
+    desc.cbs.push_back(mrs_cb(
+        scb::LANDED_STRIP,
+        p.land_l1 ? p.land_tiles : kStripDepth * strip,
+        bf16_tb,
+        tt::DataFormat::Float16_b,
+        strip_crs));
     desc.cbs.push_back(mrs_cb(scb::ACT_BAND, m_band * Kt, bf16_tb, tt::DataFormat::Float16_b, mm_crs));
     desc.cbs.push_back(mrs_cb(
         scb::WEIGHT_BLOCK, kStripWDepth * Kt * kStripColUnit, w_tb, cb_dataformat_for(t.weight.dtype()), mm_crs));
-    desc.cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(scb::PARTIAL_OUT), res.partial));
     if (KB < Kt) {
         desc.cbs.push_back(mrs_cb(scb::MM_INTERM, unit_tiles, fp32_tile_bytes(), tt::DataFormat::Float32, mm_crs));
     }
-    std::vector<uint32_t> strip_cbs{scb::OWN_STRIP, scb::PASS_STRIP, scb::SUM_STRIP};
-    if (p.land_l1) {
-        // backed by the L1 landing: the fabric writes each landed strip at the slot the reader pushes
-        desc.cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
-            static_cast<uint8_t>(scb::LANDED_STRIP), res.landing, 0, 0, strip_crs));
-    } else {
-        strip_cbs.push_back(scb::LANDED_STRIP);
-    }
-    for (const uint32_t idx : strip_cbs) {
+    for (const uint32_t idx : {scb::OWN_STRIP, scb::PASS_STRIP, scb::SUM_STRIP}) {
         desc.cbs.push_back(mrs_cb(idx, kStripDepth * strip, bf16_tb, tt::DataFormat::Float16_b, strip_crs));
     }
 
@@ -1484,13 +1459,18 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
         v[ct::NUM_LINKS] = num_links;
         v[ct::NUM_FLAGS] = mm_rows * mm_cols;
     }
-    TensorAccessorArgs(land_buf).append_to(port_reader.compile_time_args);
+    if (land_buf != nullptr) {
+        TensorAccessorArgs(land_buf).append_to(port_reader.compile_time_args);
+    }
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(partial_buf);   // PARTIAL_ADDR
         common.push_back(flag_buf);      // FLAG_ADDR
         common.push_back(arrival_addr);  // ARRIVAL_ADDR (per-mesh global semaphore)
-        common.push_back(land_buf);      // LANDING_ADDR
+        if (land_buf != nullptr) {       // LANDING_ADDR
+            common.push_back(land_buf);
+        } else {
+            common.push_back(0u);
+        }
         port_reader.emplace_common_runtime_args(common);
     }
     port_reader.defines = port_define;
@@ -1560,7 +1540,14 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
         v[ct::NUM_FLAGS] = mm_rows * mm_cols;
         v[ct::NUM_LINKS] = num_links;
     }
-    TensorAccessorArgs(land_buf).append_to(port_writer.compile_time_args);
+    KernelDescriptor::RTArgList land_common;  // LANDING_ADDR
+    if (land_buf != nullptr) {
+        TensorAccessorArgs(land_buf).append_to(port_writer.compile_time_args);
+        land_common.push_back(land_buf);
+    } else {
+        land_common.push_back(0u);
+    }
+    port_writer.emplace_common_runtime_args(land_common);
     port_writer.defines = port_define;
     port_writer.config = DataMovementConfigDescriptor{
         .processor = DataMovementProcessor::RISCV_0, .noc = kStripWriterNoc, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
@@ -1601,7 +1588,6 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
             const CoreCoord fv = virt(p.finals[peer_idx][d][l]);     // adds and stores the peer's own block
             const auto pn = node(peer);
             KernelDescriptor::RTArgList pw;
-            pw.push_back(land_buf);      // LANDING_ADDR
             pw.push_back(arrival_addr);  // ARRIVAL_ADDR
             pw.push_back(ready_addr);    // READY_ADDR
             pw.push_back(flag_buf);      // FLAG_ADDR
@@ -1649,6 +1635,8 @@ StripMeshWorkloadFactory::cached_mesh_workload_t StripMeshWorkloadFactory::creat
             .mm_reader = GetCommonRuntimeArgs(program, sk::MM_READER),
             .mm_writer = GetCommonRuntimeArgs(program, sk::MM_WRITER),
             .final_writer = GetCommonRuntimeArgs(program, sk::FINAL_WRITER),
+            .port_reader = GetCommonRuntimeArgs(program, sk::PORT_READER),
+            .port_writer = GetCommonRuntimeArgs(program, sk::PORT_WRITER),
         };
         workload.add_program(range, std::move(program));
         shared.emplace(range, sv);
@@ -1673,8 +1661,8 @@ void StripMeshWorkloadFactory::override_runtime_arguments(
     const MatmulReduceScatterParams& /*attrs*/,
     const MatmulReduceScatterInputs& t,
     MatmulReduceScatterOutputs& outputs) {
-    // The key pins every per-core arg and the per-mesh addresses (partial, flags, landing, semaphores); a hit
-    // writes A, W and the output, computed once for every program.
+    // The key pins every per-core arg and the per-mesh addresses (flags, semaphores); a hit writes A, W and
+    // the output, and with a DRAM landing this call's pages, computed once for every program.
     const auto a_addr = static_cast<uint32_t>(t.input_tensor.buffer()->address());
     const auto w_addr = static_cast<uint32_t>(t.weight.buffer()->address());
     const auto out_addr = static_cast<uint32_t>(outputs.at(0).buffer()->address());
@@ -1682,6 +1670,11 @@ void StripMeshWorkloadFactory::override_runtime_arguments(
         sv.mm_reader.get()[mrs_args::strip_mm_reader_common::A_ADDR] = a_addr;
         sv.mm_writer.get()[mrs_args::strip_mm_writer_common::W_ADDR] = w_addr;
         sv.final_writer.get()[mrs_args::strip_final_writer_common::OUT_ADDR] = out_addr;
+        if (t.landing.has_value()) {
+            const auto landing_addr = static_cast<uint32_t>(t.landing->buffer()->address());
+            sv.port_reader.get()[mrs_args::strip_port_reader_common::LANDING_ADDR] = landing_addr;
+            sv.port_writer.get()[mrs_args::strip_port_writer_common::LANDING_ADDR] = landing_addr;
+        }
     }
 }
 

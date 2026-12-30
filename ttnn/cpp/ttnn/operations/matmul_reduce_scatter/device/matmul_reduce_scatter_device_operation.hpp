@@ -58,6 +58,7 @@ std::vector<Tensor> matmul_reduce_scatter(
     const Tensor& input_tensor,
     const Tensor& weight,
     const std::vector<std::optional<Tensor>>& output_tensors,
+    const std::optional<Tensor>& landing,
     const ttnn::operations::matmul_reduce_scatter::MatmulReduceScatterParams& params);
 
 }  // namespace ttnn::prim
