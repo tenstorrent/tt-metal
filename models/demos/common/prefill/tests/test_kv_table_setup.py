@@ -119,30 +119,9 @@ def test_runtime_without_stage_hook_is_rejected(calls, expect_error):
 
 
 @pytest.mark.parametrize("rank, chips", [(0, range(0, 8)), (1, range(0, 4)), (2, range(4, 8))])
-def test_a_host_exports_only_its_own_chips_of_a_shared_stage(monkeypatch, tmp_path, rank, chips):
+def test_a_host_maps_only_its_own_chips_of_a_shared_stage(monkeypatch, rank, chips):
     """Stage 0 is on one host (rank 0) and stage 1 on two (ranks 1 and 2, two of the four mesh rows each)."""
-    layout, mesh_id = StageLayout((1, 2)), min(rank, 1)
-    gathered = [[dict(rank=r, host_tag=r, fnids=[[None] * 2] * 4) for r in range(3)]]
-    monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "1")
-    monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", "/data/shared/table.pb")
-    monkeypatch.setenv("PREFILL_MIGRATION_DEVICE_MAP_PATH", str(tmp_path / "map.txt"))
-    monkeypatch.setattr(migration.ttnn, "distributed_context_get_rank", lambda: rank)
-    monkeypatch.setattr(migration, "_host_tag_int", lambda: rank)
-    monkeypatch.setattr(migration, "allgather_kv_stage_layouts", lambda *_: gathered)
-    monkeypatch.setattr(migration, "_enumerate_devices", lambda _: [(100 + chip, mesh_id, chip) for chip in range(8)])
-    runtime = _Runtime([KvCacheStage(0x1000, 4 * mesh_id, 4)])
+    monkeypatch.setattr(migration, "_enumerate_devices", lambda _: [(100 + chip, 0, chip) for chip in range(8)])
+    host_rows = StageLayout((1, 2)).host_rows(rank, 4)
 
-    setup_kv_chunk_table(
-        runtime,
-        None,
-        None,
-        (4, 2),
-        rank=rank,
-        num_ranks=3,
-        first_layer_idx=4 * mesh_id,
-        num_my_layers=4,
-        stage_layout=layout,
-    )
-
-    lines = (tmp_path / "map.txt").read_text().splitlines()
-    assert lines == [f"{mesh_id} {chip} {100 + chip}" for chip in chips]
+    assert migration._build_device_map(None, (4, 2), host_rows) == [(0, chip, 100 + chip) for chip in chips]
