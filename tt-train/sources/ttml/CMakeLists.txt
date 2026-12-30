@@ -34,6 +34,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/rms_norm_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/concat_slice_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
@@ -60,7 +61,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/newton_schulz_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/newton_schulz_op.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/rope_op.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ops/softmax_backward_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/scaled_dot_product_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/swiglu_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/swiglu_packed_op.cpp
@@ -138,6 +138,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/stripe_layout.cpp
+    # Minimal matmul + row reduce-scatter
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/minimal_matmul_row_reduce_scatter_async.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/minimal_matmul_row_reduce_scatter_async_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/minimal_matmul_row_reduce_scatter_async_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/stripe_layout.cpp
     # K-Split Gram Matmul (multicast)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/k_split_gram_matmul.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/device/k_split_gram_matmul_device_operation.cpp
@@ -176,6 +181,10 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/swiglu_packed_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_program_factory.cpp
+    # swigluoai Elemwise Forward
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_program_factory.cpp
     # SDPA Forward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/sdpa_fw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_config.cpp
@@ -191,6 +200,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_q_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_program_factory.cpp
+    # Chunked gated delta rule backward (Gated DeltaNet)
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_shapes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_program_factory.cpp
     # SDPA Backward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/sdpa_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.cpp

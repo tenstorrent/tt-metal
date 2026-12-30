@@ -562,7 +562,7 @@ mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1,4))
 torch_tensor = torch.rand((1,1,32,128), dtype=torch.bfloat16)
 
 # Shard the tensor across devices on dimension 3 (width)
-mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=3)
+mesh_mapper = ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=3)
 
 # Convert to ttnn.Tensor, tilize and move onto devices across mesh DRAM
 ttnn_tensor = ttnn.from_torch(
@@ -631,7 +631,7 @@ mesh_tensor = ttnn.from_torch(
     torch_tensor,
     layout=ttnn.TILE_LAYOUT,
     device=mesh_device,
-    mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
+    mesh_mapper=ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=3),
 )
 
 # Execute All-Gather on the tensor; `num_links=1` specifies the number of ethernet links to use
@@ -663,7 +663,7 @@ mesh_tensor = ttnn.from_torch(
     torch_input_tensor,
     layout=ttnn.TILE_LAYOUT,
     device=mesh_device,
-    mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
+    mesh_mapper=ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=3),
 )
 
 # Execute Line All-Gather on the tensor
@@ -777,7 +777,7 @@ torch_output = model.forward(torch_hidden_states)
 mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(y=1, x=4))
 
 # Shard input activations on batch dimension to devices in the mesh
-with ttnn.distribute(ttnn.ShardTensorToMesh(mesh_device, dim=0)):
+with ttnn.distribute(ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=0)):
     hidden_states = ttnn.from_torch(
         torch_hidden_states,
         dtype=ttnn.bfloat16,
@@ -786,7 +786,7 @@ with ttnn.distribute(ttnn.ShardTensorToMesh(mesh_device, dim=0)):
     )
 
 # Replicate model parameters to devices in the mesh
-with ttnn.distribute(ttnn.ReplicateTensorToMesh(mesh_device)):
+with ttnn.distribute(ttnn.replicate_tensor_to_mesh_mapper(mesh_device)):
     parameters = ttnn.model_preprocessing.preprocess_model_parameters(
         initialize_model=lambda: model,
         device=mesh_device,
@@ -796,7 +796,7 @@ with ttnn.distribute(ttnn.ReplicateTensorToMesh(mesh_device)):
 ttnn_model = TtFalconMLP(parameters)
 ttnn_output = ttnn_model(hidden_states)
 
-with ttnn.distribute(ttnn.ConcatMeshToTensor(mesh_device, dim=0)):
+with ttnn.distribute(ttnn.concat_mesh_to_tensor_composer(mesh_device, dim=0)):
     assert_with_pcc(torch_output, ttnn.to_torch(ttnn_output), 0.98)
 ```
 
@@ -864,7 +864,7 @@ mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(2,4))
 # Initialize input activations on all devices in the mesh
 # Alternatively, we can shard the input activations on the height dimension and
 # subsequently invoke all-gather on the height dimension to form a complete tensor per device.
-with ttnn.distribute(ttnn.ReplicateTensorToMesh(mesh_device)):
+with ttnn.distribute(ttnn.replicate_tensor_to_mesh_mapper(mesh_device)):
     hidden_states = ttnn.from_torch(
         torch_hidden_states,
         dtype=ttnn.bfloat16,
@@ -873,7 +873,7 @@ with ttnn.distribute(ttnn.ReplicateTensorToMesh(mesh_device)):
     )
 
 # Shard model parameters on width dimension to devices in the mesh
-with ttnn.distribute(ttnn.ShardTensorToMesh(mesh_device, dim=-1)):
+with ttnn.distribute(ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=-1)):
     parameters = ttnn.model_preprocessing.preprocess_model_parameters(
         initialize_model=lambda: model,
         device=mesh_device,
@@ -885,7 +885,7 @@ ttnn_model = TtFalconMLP(parameters)
 # Run Model
 ttnn_output = ttnn_model(hidden_states)
 
-with ttnn.distribute(ttnn.ConcatMeshToTensor(mesh_device, dim=3)):
+with ttnn.distribute(ttnn.concat_mesh_to_tensor_composer(mesh_device, dim=3)):
     assert_with_pcc(torch_output, ttnn.to_torch(ttnn_output), 0.98)
 ```
 
@@ -1019,14 +1019,14 @@ input_a = ttnn.from_torch(
     torch_input_a,
     layout=ttnn.TILE_LAYOUT,
     device=mesh_device,
-    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(mesh_device),
 )
 
 input_b = ttnn.from_torch(
     torch_input_b,
     layout=ttnn.TILE_LAYOUT,
     device=mesh_device,
-    mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
+    mesh_mapper=ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=3),
 )
 
 # Perform matrix multiplication - done in parallel on 2 devices

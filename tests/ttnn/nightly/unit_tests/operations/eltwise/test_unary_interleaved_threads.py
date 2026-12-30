@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Unary SFPU ops on DRAM-interleaved TILE tensors. On Quasar the generic unary factory runs these on 4 reader, 4 compute
-and 2 writer threads per core, each taking every 4th (writers every 2nd) tile of the core's range; sharded and
-ROW_MAJOR programs, and every other arch, run one thread each. A thread that skips, repeats or misplaces a tile fails
-here; on Quasar it hangs, so run with a timeout.
+Unary ops on interleaved TILE tensors. On Quasar the unary factory runs the generic SFPU, identity and hardswish kernels
+on 4 reader, 4 compute and 2 writer threads per core, each taking every 4th (writers every 2nd) tile of the core's
+range; sharded and ROW_MAJOR programs, hardswish on at most 4 tiles per core, and every other arch, run one thread each.
+A thread that skips, repeats or misplaces a tile fails here; on Quasar it hangs, so run with a timeout.
 
 Run on the Quasar simulator:
     TT_METAL_SIMULATOR=<path>/libttsim.so TT_SIMULATOR_LOCALHOST=1 TT_METAL_SLOW_DISPATCH_MODE=1 \
@@ -44,6 +44,8 @@ OPS = {
     "log": (ttnn.log, torch.log, POSITIVE),
     "log2": (ttnn.log2, torch.log2, POSITIVE),
     "log10": (ttnn.log10, torch.log10, POSITIVE),
+    # Its own compute kernel; one thread at up to 4 tiles per core.
+    "hardswish": (ttnn.hardswish, torch.nn.functional.hardswish, SIGNED),
     # Two ops in one SFPU_OP_CHAIN_0.
     "add_mul_chain": (
         chain((Op.ADD_UNARY_SFPU, 1.0), (Op.MUL_UNARY_SFPU, 2.0)),
@@ -145,6 +147,36 @@ def test_unary_interleaved_threads_exact(device, name, case):
     for _ in range(2):  # the second call reuses the cached program
         got = ttnn.to_torch(op(tensor)).view(torch.int32)
         assert torch.equal(got, want), f"{int((got != want).sum())} of {want.numel()} words differ"
+
+
+# Identity runs its own compute kernel, which also splits the core's tiles by thread id; the copy must be bit exact.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32], ids=["bf16", "fp32", "int32"])
+def test_unary_interleaved_threads_identity(device, dtype, memory_config, case):
+    shape = shape_for(device, case)
+    x = int_words(shape) if dtype == ttnn.int32 else float_words(shape).view(torch.float32).to(DTYPES[dtype][0])
+    tensor = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    for _ in range(2):  # the second call reuses the cached program
+        got = ttnn.to_torch(ttnn.identity(tensor))
+        assert torch.equal(got, x), f"{int((got != x).sum())} of {x.numel()} values differ"
+
+
+# Quasar hardswish runs one thread at up to 4 tiles per core, so the two sides of that limit need a program each.
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+def test_unary_interleaved_threads_hardswish_cache(device, dtype, memory_config):
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    device.clear_program_cache()
+    entries = []
+    for tiles in (4 * cores, 4 * cores + 1, 4 * cores + cores // 2, 4 * cores):
+        x = random_input("hardswish", (1, 1, 32, 32 * tiles), DTYPES[dtype][0])
+        tensor = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+        run("hardswish", x, dtype, tensor)
+        entries.append(device.num_program_cache_entries())
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        assert entries == [1, 2, 2, 2]
 
 
 # Sharded and ROW_MAJOR programs keep one thread: their kernel branches walk every page on each thread.

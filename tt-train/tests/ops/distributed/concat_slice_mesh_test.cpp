@@ -5,13 +5,16 @@
 // Verifies per-shard concat and slice forward/backward behavior on a 1x2 device mesh, against xtensor references built
 // from each device's own shard: slice backward preserves the upstream gradient's tensor topology on both the ttnn::pad
 // (start == 0) and zeros_like_layout + concat (start > 0, TILE) paths, and a concat along the sharded dim keeps its
-// Shard(d) label while its gathered result is the per-shard interleaving.
+// Shard(d) label while its gathered result is the per-shard interleaving. Split keeps the input's topology on every
+// chunk, and its backward keeps the upstream gradient's topology, also when it fills a chunk without a gradient with
+// zeros.
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -220,6 +223,90 @@ TEST_F(Mesh1x2ConcatSliceTest, ConcatAlongShardedDimIsPerShardInterleaving) {
                 what + " grad b dev " + std::to_string(dev));
         }
         autograd::ctx().reset_graph();
+    }
+}
+
+// Split runs per shard and keeps the input's topology on every chunk; backward concatenates each device's chunk
+// gradients (zeros for a chunk without one) and keeps the upstream gradient's topology. Covers a dim-0 sharded input, a
+// replicated input and a split along the sharded dim. With a sharded upstream ttnn takes the concat's topology from the
+// sharded pieces alone, so only the replicated partial case catches zeros built with the wrong topology.
+TEST_F(Mesh1x2ConcatSliceTest, SplitMatchesPerShardReferenceAndKeepsTopology) {
+    auto& device = autograd::ctx().get_device();
+    ASSERT_EQ(device.num_devices(), kNumDevices);
+
+    const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(device);
+    const auto shard_dim0 = ttnn::distributed::shard_tensor_to_mesh_mapper(device, /*dim=*/0);
+    const auto shard_dim3 = ttnn::distributed::shard_tensor_to_mesh_mapper(device, /*dim=*/3);
+    struct Placement {
+        std::string name;
+        decltype(replicate.get()) mapper;
+        std::optional<std::size_t> shard_dim;
+    };
+    const std::vector<Placement> placements = {
+        {"shard dim 0", shard_dim0.get(), 0U},
+        {"replicate", replicate.get(), std::nullopt},
+        {"shard dim 3 (split dim)", shard_dim3.get(), 3U},
+    };
+
+    // Each device holds [1, 1, 32, 64] and splits it along dim 3 into unaligned widths {16, 48}.
+    using Shape4 = std::array<std::size_t, 4>;
+    const std::vector<int32_t> sizes = {16, 48};
+    auto global_shape = [](const Placement& p, std::size_t width) {
+        Shape4 shape{1U, 1U, 32U, width};
+        if (p.shard_dim.has_value()) {
+            shape[*p.shard_dim] *= kNumDevices;
+        }
+        return shape;
+    };
+
+    for (const auto& p : placements) {
+        for (const bool partial : {false, true}) {
+            const std::string what = p.name + (partial ? ", chunk 1 only" : ", both chunks");
+            const auto x_host = test_utils::make_uniform_xarray<float>(global_shape(p, 64U), -1.0F, 1.0F, 11U);
+            auto x = autograd::create_tensor(core::from_xtensor(x_host, &device, ttnn::Layout::TILE, p.mapper), true);
+            const auto ref_x = core::to_xtensor(x->get_value(), core::IdentityComposer{});
+            ASSERT_EQ(ref_x.size(), kNumDevices) << what;
+
+            auto outs = split(x, sizes, /*dim=*/3);
+            ASSERT_EQ(outs.size(), sizes.size()) << what;
+            std::size_t offset = 0U;
+            for (std::size_t i = 0; i < outs.size(); ++i) {
+                EXPECT_EQ(outs[i]->get_value().tensor_topology(), x->get_value().tensor_topology())
+                    << what << " chunk " << i;
+                const auto len = static_cast<std::size_t>(sizes[i]);
+                const auto out_shards = core::to_xtensor(outs[i]->get_value(), core::IdentityComposer{});
+                for (uint32_t dev = 0; dev < kNumDevices; ++dev) {
+                    expect_equal(
+                        out_shards[dev],
+                        slice_ref(ref_x[dev], 3U, offset, offset + len),
+                        what + " forward chunk " + std::to_string(i) + " dev " + std::to_string(dev));
+                }
+                offset += len;
+            }
+
+            std::vector<ttnn::Tensor> ups;
+            std::vector<std::vector<xt::xarray<float>>> ref_ups;
+            for (std::size_t i = partial ? 1U : 0U; i < outs.size(); ++i) {
+                const auto len = static_cast<std::size_t>(sizes[i]);
+                const auto up_host = test_utils::make_uniform_xarray<float>(
+                    global_shape(p, len), -1.0F, 1.0F, static_cast<uint32_t>(21U + i));
+                ups.push_back(core::from_xtensor(up_host, &device, ttnn::Layout::TILE, p.mapper));
+                ref_ups.push_back(core::to_xtensor(ups.back(), core::IdentityComposer{}));
+                outs[i]->set_grad(ups.back());
+            }
+            outs[1]->backward();
+
+            ASSERT_TRUE(x->is_grad_initialized()) << what;
+            EXPECT_EQ(x->get_grad().tensor_topology(), ups.front().tensor_topology()) << what;
+            const auto grad_shards = core::to_xtensor(x->get_grad(), core::IdentityComposer{});
+            for (uint32_t dev = 0; dev < kNumDevices; ++dev) {
+                const xt::xarray<float> chunk0 =
+                    partial ? xt::xarray<float>(xt::zeros<float>({1U, 1U, 32U, 16U})) : ref_ups.front()[dev];
+                const xt::xarray<float> want = xt::concatenate(xt::xtuple(chunk0, ref_ups.back()[dev]), 3U);
+                expect_equal(grad_shards[dev], want, what + " grad dev " + std::to_string(dev));
+            }
+            autograd::ctx().reset_graph();
+        }
     }
 }
 

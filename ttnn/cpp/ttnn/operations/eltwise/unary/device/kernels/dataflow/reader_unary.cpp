@@ -33,6 +33,10 @@ void kernel_main() {
     const uint32_t last_chunk_size = get_arg(args::last_chunk_size);
     const uint32_t rows_per_tile = get_arg(args::rows_per_tile);
     const uint32_t total_rows = get_arg(args::total_rows);
+#if SPLIT_PAGES
+    const uint32_t units_per_page = get_arg(args::units_per_page);
+    const uint32_t unit_bytes = get_arg(args::unit_bytes);
+#endif
 
     for (uint32_t block = start_id; block < end_id; ++block) {
         uint32_t base_page = block * rows_per_tile;
@@ -43,11 +47,19 @@ void kernel_main() {
             uint32_t bytes = (j == chunks_per_row - 1) ? last_chunk_size : chunk_size;
             dfb_src.reserve_back(onepage);
             for (uint32_t r = 0; r < actual_rows; ++r) {
+                uint32_t page_id = base_page + r;
+                uint32_t unit_offset = 0;
+#if SPLIT_PAGES
+                if (units_per_page > 1) {
+                    unit_offset = (page_id % units_per_page) * unit_bytes;
+                    page_id /= units_per_page;
+                }
+#endif
                 noc.async_read(
                     src,
                     dfb_src,
                     bytes,
-                    {.page_id = base_page + r, .offset_bytes = j * chunk_size},
+                    {.page_id = page_id, .offset_bytes = unit_offset + j * chunk_size},
                     {.offset_bytes = r * bytes});
             }
             noc.async_read_barrier();
@@ -85,10 +97,19 @@ void kernel_main() {
     // One thread (every other arch) reads them all. Only this walk is split; the factory runs every other branch on
     // one thread.
     const uint32_t num_threads = get_num_threads();
+#if THREAD_TRIDS
+    // Each thread's reads carry their own transaction ID, 1 + thread: a Quasar read barrier on ID 0 waits for every
+    // ID-0 request of the tile, the other threads' reads and the writers' unacknowledged writes with them.
+    constexpr NocOptions opts = NocOptions::TXN_ID;
+    const NocOptVals trid{.trid = 1 + get_my_thread_id()};
+#else
+    constexpr NocOptions opts = NocOptions::DEFAULT;
+    const NocOptVals trid{};
+#endif
     for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_src.reserve_back(onepage);
-        noc.async_read(src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0});
-        noc.async_read_barrier();
+        noc.async_read<opts>(src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0}, trid);
+        noc.async_read_barrier<opts>(trid);
         dfb_src.push_back(onepage);
     }
 #endif  // DRAM_FLOW

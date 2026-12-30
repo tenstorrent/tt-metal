@@ -13,6 +13,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -41,7 +42,9 @@ bool pack_first_op_scalars(
             }
             break;
         case UnaryOpType::LOGIT: {
-            const auto eps = *op.get_param_if<float>(0);
+            const auto eps_param = op.get_param_as<float>(0);
+            TT_FATAL(eps_param.has_value(), "Unary: LOGIT requires an eps parameter");
+            const float eps = *eps_param;
             if (eps >= 0.0f) {
                 // Ensure correct clamp bounds [min(eps, 1-eps), max(eps, 1-eps)]
                 auto lo = std::min(eps, 1.0f - eps);
@@ -160,7 +163,8 @@ std::vector<std::pair<std::string, uint32_t>> dram_read_args(
 }
 
 // Core-invariant ROW_MAJOR-interleaved chunk constants, passed as the reader/writer args
-// chunks_per_row, chunk_size, last_chunk_size, rows_per_tile and total_rows. All shape-derived.
+// chunks_per_row, chunk_size, last_chunk_size, rows_per_tile, total_rows, units_per_page and unit_bytes. All
+// shape-derived.
 // make_run_args writes them on every dispatch.
 struct RmChunkConstants {
     uint32_t chunks_per_row = 1;
@@ -170,6 +174,10 @@ struct RmChunkConstants {
     uint32_t output_last_chunk_size = 0;
     uint32_t rows_per_tile = 1;
     uint32_t total_rows = 0;
+    uint32_t input_units_per_page = 1;
+    uint32_t output_units_per_page = 1;
+    uint32_t input_unit_bytes = 0;
+    uint32_t output_unit_bytes = 0;
 };
 
 // Enumerates the per-core work split for the current tensors. create_program_artifacts and
@@ -230,9 +238,23 @@ void enumerate_core_rt_args(
     const uint32_t input_tile_bytes = tile_size(input_df);
     const uint32_t output_tile_bytes = tile_size(output_df);
 
-    const uint32_t input_page_bytes = rm_interleaved ? static_cast<uint32_t>(input.mesh_buffer().page_size()) : 0;
-    const uint32_t output_page_bytes = rm_interleaved ? static_cast<uint32_t>(output.mesh_buffer().page_size()) : 0;
+    const auto units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
+    const bool split_pages = units.input_units_per_page > 1 || units.output_units_per_page > 1;
+    const uint32_t input_page_bytes =
+        !rm_interleaved
+            ? 0
+            : (split_pages ? units.input_unit_bytes : static_cast<uint32_t>(input.mesh_buffer().page_size()));
+    const uint32_t output_page_bytes =
+        !rm_interleaved
+            ? 0
+            : (split_pages ? units.output_unit_bytes : static_cast<uint32_t>(output.mesh_buffer().page_size()));
     RmChunkConstants k;
+    if (split_pages) {
+        k.input_units_per_page = units.input_units_per_page;
+        k.output_units_per_page = units.output_units_per_page;
+        k.input_unit_bytes = units.input_unit_bytes;
+        k.output_unit_bytes = units.output_unit_bytes;
+    }
     k.chunks_per_row = rm_interleaved ? (input_page_bytes + input_tile_bytes - 1) / input_tile_bytes : 1;
     k.input_chunk_size = input_tile_bytes;
     k.input_last_chunk_size =
@@ -240,12 +262,15 @@ void enumerate_core_rt_args(
     k.output_chunk_size = output_tile_bytes;
     k.output_last_chunk_size =
         rm_interleaved ? output_page_bytes - ((k.chunks_per_row - 1) * output_tile_bytes) : output_tile_bytes;
-    k.total_rows = rm_interleaved ? output.mesh_buffer().num_pages() : 0;
+    k.total_rows = rm_interleaved ? output.mesh_buffer().num_pages() * k.output_units_per_page : 0;
     if (rm_interleaved && input_page_bytes > 0 && input_page_bytes < input_tile_bytes) {
         const uint32_t input_element_size = datum_size(input_df);
         const uint32_t row_width_elements = input_page_bytes / input_element_size;
-        const uint32_t aligned_page_size = static_cast<uint32_t>(input.mesh_buffer().aligned_page_size());
-        if (input_page_bytes == aligned_page_size && row_width_elements > 0) {
+        const uint32_t l1_alignment = hal::get_l1_alignment();
+        const bool unpadded = split_pages
+                                  ? input_page_bytes % l1_alignment == 0 && output_page_bytes % l1_alignment == 0
+                                  : input_page_bytes == static_cast<uint32_t>(input.mesh_buffer().aligned_page_size());
+        if (unpadded && row_width_elements > 0) {
             k.rows_per_tile = tile_hw / row_width_elements;
         }
     }
@@ -440,15 +465,27 @@ tt::tt_metal::ProgramRunArgs make_run_args(
             AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, w.core, {{"num_tiles", w.compute_units}});
         });
     if (!has_sharding) {
-        for (auto [kra, chunk_size, last_chunk_size] :
-             {std::tuple{&reader_run_args, chunks.input_chunk_size, chunks.input_last_chunk_size},
-              std::tuple{&writer_run_args, chunks.output_chunk_size, chunks.output_last_chunk_size}}) {
+        for (auto [kra, chunk_size, last_chunk_size, units_per_page, unit_bytes] :
+             {std::tuple{
+                  &reader_run_args,
+                  chunks.input_chunk_size,
+                  chunks.input_last_chunk_size,
+                  chunks.input_units_per_page,
+                  chunks.input_unit_bytes},
+              std::tuple{
+                  &writer_run_args,
+                  chunks.output_chunk_size,
+                  chunks.output_last_chunk_size,
+                  chunks.output_units_per_page,
+                  chunks.output_unit_bytes}}) {
             auto& common = kra->common_runtime_arg_values;
             common["chunks_per_row"] = rm_interleaved ? chunks.chunks_per_row : 0;
             common["chunk_size"] = rm_interleaved ? chunk_size : 0;
             common["last_chunk_size"] = rm_interleaved ? last_chunk_size : 0;
             common["rows_per_tile"] = rm_interleaved ? chunks.rows_per_tile : 0;
             common["total_rows"] = rm_interleaved ? chunks.total_rows : 0;
+            common["units_per_page"] = rm_interleaved ? units_per_page : 0;
+            common["unit_bytes"] = rm_interleaved ? unit_bytes : 0;
         }
     }
     compute_run_args.common_runtime_arg_values["packed_scalar1"] = packed_scalar1;
@@ -562,9 +599,21 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const bool dram_flow = plan.flow != DramReadFlow::None;
     const bool work_queue = plan.flow == DramReadFlow::WorkQueue;
 
+    const auto arch = input.device()->arch();
+
     const bool math_approx_mode = false;
     std::vector<uint32_t> chain_scalars;
-    std::map<std::string, std::string> unary_defines = get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars);
+    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps. An SfpuOp takes 32x32
+    // tiles; a lone FILL is the one program whose tiles may have another shape.
+    const auto has_32x32_tiles = [](const Tensor& tensor) {
+        const auto tile = tensor.tensor_spec().tile();
+        return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
+    };
+    const bool quasar_sfpu_op_types = arch == tt::ARCH::QUASAR &&
+                                      !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype()) &&
+                                      has_32x32_tiles(input) && has_32x32_tiles(output);
+    std::map<std::string, std::string> unary_defines =
+        get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars, quasar_sfpu_op_types);
     if (bf16_kernel_defines) {
         unary_defines = *bf16_kernel_defines;
     }
@@ -579,33 +628,52 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         unary_defines = {{"PACK_RELU_CONFIG", *relu_config}};
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
+    // Quasar: a lone op that runs as an SfpuOp, not sharded, goes from L1 to L1 on SrcS when the formats and width
+    // allow. Not FILL, which has no input for the SFPU pipeline to unpack. Not with the DRAM read work queue: the SrcS
+    // loop takes a fixed tile count, so such a program runs on Dest.
+    const bool sfpu_route_srcs =
+        unary_defines.contains("SFPU_OP_TAG_0") && ops_chain[0].type() != UnaryOpType::FILL && !work_queue &&
+        !has_sharding &&
+        (dfb_data_format == DataFormat::Float32
+             ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
+                   operation_attributes.fp32_dest_acc_en && operation_attributes.preserve_fp32_precision
+             : dfb_data_format == DataFormat::Float16_b && dfb_data_format_output == DataFormat::Float16_b &&
+                   !operation_attributes.fp32_dest_acc_en);
+    if (sfpu_route_srcs) {
+        unary_defines["SFPU_ROUTE_SRCS"] = "1";
+    }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
-    // The generic chain kernel splits its tiles by thread id, so it alone may run on several compute threads.
     const bool generic_chain_kernel =
         bf16_kernel_defines || !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
     const std::string compute_path = fmt::format(
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
         generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
                              : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+    // The generic chain, identity and hardswish kernels split their tiles by thread id, so they alone may run on
+    // several compute threads.
+    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY ||
+                                     ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
 
-    const auto arch = input.device()->arch();
-
     // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings. Thread t of N on a
     // STRIDED ring takes entries t, t + N, ... in ring order, and every ring carries the core's tiles in order, so
     // reader, compute and writer thread t each handle tiles start + t, start + t + N, ... The kernels rely only on
-    // that, which holds whenever R and W divide C (static_assert below). Only the generic chain kernel and the plain
-    // interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every page on
-    // each thread, so those programs (and temporary-buffer ones) keep one thread each.
+    // that, which holds whenever R and W divide C (static_assert below). Only the thread-splitting kernels and the
+    // plain interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every
+    // page on each thread, so those programs (and temporary-buffer ones) keep one thread each.
     constexpr uint32_t kReaderThreads = 4;
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
-    const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
-                          !dram_flow && !needs_tmp0;
+    // Threaded hardswish readers and writers each take a transaction ID of their own, 1 to R + W; writer_unary.cpp
+    // asserts that they fit the kernels' pool.
+    const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
+                          !dram_flow && !needs_tmp0 &&
+                          !keeps_one_thread(ops_chain, input, output.tensor_spec(), all_device_cores);
+    const bool thread_trids = threaded && ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
     const uint32_t compute_threads = threaded ? kComputeThreads : 1;
     const uint32_t writer_threads = threaded ? kWriterThreads : 1;
@@ -679,19 +747,26 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = shape_dynamic};
 
     // --- Reader Kernel ---
-    // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the five chunk fields, the
+    // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the seven chunk fields, the
     // same on every node, as common args.
     Group<std::string> dm_runtime_arg_names = {"num_pages", "start_id"};
     Group<std::string> dm_common_runtime_arg_names;
     if (!has_sharding) {
         dm_common_runtime_arg_names.insert(
             dm_common_runtime_arg_names.end(),
-            {"chunks_per_row", "chunk_size", "last_chunk_size", "rows_per_tile", "total_rows"});
+            {"chunks_per_row",
+             "chunk_size",
+             "last_chunk_size",
+             "rows_per_tile",
+             "total_rows",
+             "units_per_page",
+             "unit_bytes"});
     }
     for (const auto& [name, value] : dram_read_args(plan, input, all_device_cores)) {  // values are set per dispatch
         dm_common_runtime_arg_names.push_back(name);
     }
 
+    const auto rm_units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
     KernelSpec reader{
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary.cpp",
@@ -701,9 +776,11 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                  {
                      {"SRC_SHARDED", src_sharded ? "1" : "0"},
                      {"RM_INTERLEAVED", rm_interleaved ? "1" : "0"},
+                     {"SPLIT_PAGES", rm_units.input_units_per_page > 1 ? "1" : "0"},
                      {"READ_BURST", std::to_string(read_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN_DFB,
@@ -729,9 +806,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                  {
                      {"DST_SHARDED", dst_sharded ? "1" : "0"},
                      {"RM_INTERLEAVED", rm_interleaved ? "1" : "0"},
+                     {"SPLIT_PAGES", rm_units.output_units_per_page > 1 ? "1" : "0"},
                      {"WRITE_BURST", std::to_string(write_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
+                     {"READER_THREADS", std::to_string(reader_threads)},
+                     {"WRITER_THREADS", std::to_string(writer_threads)},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT_DFB,
@@ -829,7 +910,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
             unpack_modes.emplace(dfb, UnpackMode::UnpackToSrc);
         }
     };
-    set_unpack_mode(IN_DFB, dfb_data_format_for_input);
+    // On the SrcS route the SFPU pipeline reads the input DFB.
+    if (!sfpu_route_srcs) {
+        set_unpack_mode(IN_DFB, dfb_data_format_for_input);
+    }
     if (needs_tmp0) {
         set_unpack_mode(TMP0_DFB, dfb_data_format);
     }
@@ -850,6 +934,12 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         compute_hw_config.config_1xx = ComputeHardwareConfig::Compute1XXConfig{
             .bfp_pack_precision_mode =
                 operation_attributes.bfp8_pack_precise ? Precision::Precise : Precision::Approximate,
+        };
+    }
+    if (sfpu_route_srcs) {
+        compute_hw_config.config_2xx = ComputeHardwareConfig::Compute2XXConfig{
+            .sfpu_pipeline_consumed_dfbs = {IN_DFB},
+            .sfpu_pipeline_produced_dfbs = {OUT_DFB},
         };
     }
 

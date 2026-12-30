@@ -12,3 +12,4 @@ Circular buffers are used for communication between threads of the Tensix core. 
   cb_pop_front
   get_read_ptr
   get_write_ptr
+  get_tile_size

@@ -25,6 +25,8 @@ so ``ttnn.cumsum`` is called directly. The full quantize -> cumsum x2 -> dequant
 checked as well (pieces in test_binary.py and test_typecast.py).
 """
 
+import math
+
 import pytest
 import torch
 
@@ -41,6 +43,20 @@ PRESCALE = 2.0**20  # tt_oft.py prescaler 1024 * 1024
 def _host_int(tt_tensor, shape):
     """Exact integer readback (``U.from_tt`` returns float32, which rounds above 2^24)."""
     return ttnn.to_torch(tt_tensor).to(torch.int64).reshape(-1)[: torch.Size(shape).numel()].reshape(shape)
+
+
+def _permuted_scan_bytes(shape, dim, elem_bytes=4):
+    """DRAM that ``ttnn.cumsum`` takes for its intermediates when it permutes ``dim`` to dim 0.
+
+    Integer scans have no in-place tile-axis kernel, so ``preprocess_input_tensor``
+    (accumulation_common.cpp) swaps ``dim`` with dim 0 before the device op. The swapped tensor is
+    tile-padded: a size-1 dim moved into H takes a whole tile row, 32x the data. The permuted copy
+    and the scan's output, both that size, are allocated at the same time.
+    """
+    swapped = list(shape)
+    swapped[0], swapped[dim] = swapped[dim], swapped[0]
+    padded = math.prod(swapped[:-2]) * math.ceil(swapped[-2] / 32) * 32 * math.ceil(swapped[-1] / 32) * 32
+    return 2 * padded * elem_bytes
 
 
 @U.with_default_mesh()
@@ -62,6 +78,7 @@ def test_cumsum_uint32(ttnn_mesh_device, reset_seeds, shape, dim):
     x = torch.randint(0, 2**16, shape, dtype=torch.int32)
     dt = U.uint32_dtype()  # values < 2^16 and sums < 2^31, so the int32 stand-in gives the same answer
     tt_x = U.to_tt(x, mesh, dtype=dt)  # TILE DRAM
+    U.xfail_dram_overflow_on_emulator(mesh, _permuted_scan_bytes(shape, dim), f"cumsum dim={dim} of {shape}")
     out = ttnn.cumsum(tt_x, dim=dim, dtype=dt)
     U.assert_shape_dtype(out, shape=shape, dtype=dt, finite=False)
     got = _host_int(out, shape)

@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import math
 import struct
 from fractions import Fraction
-from typing import List
+from typing import List, NamedTuple
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from helpers.llk_params import (
     MathOperation,
     PerfRunType,
     UnpackerEngine,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -34,14 +36,15 @@ from helpers.param_config import (
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
-    quasar_sfpu_dest_acc_modes,
     quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_axes,
     resolve_quasar_sfpu_variant,
     runtime,
-    unique_quasar_sfpu_formats,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
+from helpers.sfpu_op_types import op_types, op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -55,21 +58,25 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    ELTWISE_BCAST_HIFI_INIT,
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
     SFPU_BCAST_DIM,
     SFPU_COMPUTE_API_KERNELS,
     SFPU_DST_ROUNDING_MODE,
+    SFPU_DST_TILE_SHAPE,
     SFPU_TILE_INDICES,
     SIGN_MAGNITUDE_FORMAT,
     TEST_FACE_DIMS,
     TILE_COUNT,
     TYPECAST_FORMATS,
     UNPACKER_ENGINE_SEL,
+    VECTOR_MODE,
     ZERO_POINT,
 )
 from helpers.tile_constants import MAX_NUM_FACES, MAX_TILE_ELEMENTS
+from helpers.tile_shape import construct_tile_shape
 from helpers.utils import fp32_bits_as_int32, int32_to_smag32, passed_test
 
 
@@ -109,6 +116,20 @@ def _stage_binary_operands(op0_flat, op1_flat, tile_indices, dtype):
     return torch.cat(tiles), tile_cnt
 
 
+def _vector_mode_for_tile(tile_dimensions):
+    """The SFPU faces a tile fills in Dest: a tile of up to 256 datums (16x16 and the n x 32 tiny
+    tiles, whose two faces Dest holds within 16 rows) is one SFPU face, 32x32 is all four.
+    """
+    tile_elements = tile_dimensions[0] * tile_dimensions[1]
+    if tile_elements == MAX_TILE_ELEMENTS:
+        return VectorMode.RC
+    assert tile_elements <= MAX_TILE_ELEMENTS // MAX_NUM_FACES, (
+        f"{tile_dimensions} tiles are not swept: a narrow tile must fit one SFPU face under "
+        f"VectorMode.None_ (at most {MAX_TILE_ELEMENTS // MAX_NUM_FACES} datums)"
+    )
+    return VectorMode.None_
+
+
 def _sfpu_binary_block_golden(
     formats,
     dest_acc,
@@ -119,8 +140,10 @@ def _sfpu_binary_block_golden(
     torch_format_out,
     sign_magnitude,
     sfpu_bcast_dim,
+    tile_dimensions=(32, 32),
 ):
     """One operand set's stimuli and its result-tile golden: (src_A, tile_cnt_A, src_B, golden)."""
+    tile_elements = tile_dimensions[0] * tile_dimensions[1]
     src0_idx, src1_idx, dst_idx = tile_indices
     src_A, tile_cnt_A, src_B = prepare_stimuli(
         formats, input_dimensions, src0_idx, src1_idx, mathop
@@ -150,13 +173,14 @@ def _sfpu_binary_block_golden(
         src0_idx,
         src1_idx,
         dst_idx,
-        32,
+        tile_elements // 32,
         input_dimensions,
         formats.input_format,
+        tile_dimensions=tile_dimensions,
         **dest_model,
     ).flatten()
-    dst_start = dst_idx * MAX_TILE_ELEMENTS
-    golden_tensor = golden_full[dst_start : dst_start + MAX_TILE_ELEMENTS].to(
+    dst_start = dst_idx * tile_elements
+    golden_tensor = golden_full[dst_start : dst_start + tile_elements].to(
         torch_format_out
     )
     if sign_magnitude:
@@ -186,6 +210,7 @@ def _run_sfpu_binary_llk_golden(
     sfpu_bcast_dim=BroadcastType.None_,
     num_blocks=1,
     compute_api_kernels=False,
+    tile_dimensions=(32, 32),
 ):
     """Shared driver for the LLK-golden binary SFPU ops.
 
@@ -195,11 +220,17 @@ def _run_sfpu_binary_llk_golden(
     extra assertion (e.g. div's x/x special-case lanes). ``sfpu_bcast_dim``
     broadcasts the ``src1_idx`` tile in the golden. ``num_blocks`` runs that many independent
     operand sets, each in its own Dest section with its own result tile. ``compute_api_kernels``
-    runs float ADD through ``calculate_sfpu_binary`` instead of the op type.
+    runs float ADD through ``calculate_sfpu_binary`` instead of the op type. ``tile_dimensions``
+    other than 32x32 needs a ``prepare_stimuli`` that lays the operands out in that tile.
     """
     src0_idx, src1_idx, dst_idx = tile_indices
-    input_dimensions = [(max(src0_idx, src1_idx, dst_idx) + 1) * 32, 32]
-    num_faces = MAX_NUM_FACES
+    tile_shape = construct_tile_shape(tile_dimensions)
+    full_tile = tuple(tile_dimensions) == (32, 32)
+    input_dimensions = [
+        (max(src0_idx, src1_idx, dst_idx) + 1) * tile_dimensions[0],
+        tile_dimensions[1],
+    ]
+    num_faces = tile_shape.total_num_faces()
     torch_format_out = format_dict[formats.output_format]
 
     block_src_A, block_src_B, block_golden = [], [], []
@@ -214,6 +245,7 @@ def _run_sfpu_binary_llk_golden(
             torch_format_out,
             sign_magnitude,
             sfpu_bcast_dim,
+            tile_dimensions,
         )
         block_src_A.append(torch.as_tensor(src_A).flatten())
         block_src_B.append(torch.as_tensor(src_B).flatten())
@@ -229,6 +261,9 @@ def _run_sfpu_binary_llk_golden(
     unpack_to_dest = (
         format_variant.unpack_to_dest if format_variant is not None else True
     )
+    assert full_tile or not (
+        unpack_to_dest or num_blocks > 1 or sfpu_bcast_dim != BroadcastType.None_
+    ), "tiles narrower than 32x32 run one block on the datacopy path, without broadcast"
     test_config_kwargs = {
         "test_name": _CPP_SOURCE,
         "formats": formats,
@@ -248,11 +283,14 @@ def _run_sfpu_binary_llk_golden(
             # TYPECAST_OUT_FORMAT, so every build that includes it must define them.
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(sfpu_bcast_dim),
+            VECTOR_MODE(_vector_mode_for_tile(tile_dimensions)),
+            # tile_dimensions shows in the perf report as face_r_dim and num_faces.
+            compile_only(SFPU_DST_TILE_SHAPE(tuple(tile_dimensions))),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A * num_blocks),
-            NUM_FACES(num_faces),
-            TEST_FACE_DIMS(),
+            NUM_FACES(num_faces, num_faces, num_faces),
+            TEST_FACE_DIMS(tile_shape.face_r_dim),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(0),
@@ -267,11 +305,15 @@ def _run_sfpu_binary_llk_golden(
             tile_count_B=tile_cnt_A * num_blocks,
             tile_count_res=num_blocks,
             num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            tile_dimensions=list(tile_dimensions),
+            use_dense_tile_dimensions=not full_tile,
             twos_complement=formats.input_format.is_integer(),
         ),
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
     if compute_api_kernels or is_perf:
         # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate
         # (test_perf_header_gate.py) cannot read a conditional entry in that list. Perf ids time the
@@ -322,7 +364,8 @@ def _run_sfpu_binary_llk_golden(
 
 
 # ===========================================================================
-# Family 1 — integer ops (add, mul, gt, lt, le, ge, copy_dest, gcd, lcm), Int32 only.
+# Family 1 — integer ops (add, mul, comparisons, copy_dest, gcd, lcm, shifts, bitwise,
+# div / remainder / fmod, rsub), Int32 only.
 # Ported from test_sfpu_binary_quasar.py.
 # ===========================================================================
 # lcm contract: |a|, |b| <= 2^15 - 1.
@@ -345,13 +388,44 @@ def _prepare_lcm_stimuli(input_dimensions):
     return src_A, tile_cnt_A, src_B
 
 
+class _SignedNonzero(NamedTuple):
+    """A magnitude drawn from [1, high] with a random sign: a nonzero divisor of either sign."""
+
+    high: int
+
+
+def _draw_int_operand(spec):
+    shape = (MAX_TILE_ELEMENTS,)
+    if isinstance(spec, _SignedNonzero):
+        magnitude = torch.randint(1, spec.high + 1, shape, dtype=torch.int64)
+        sign = torch.randint(0, 2, shape, dtype=torch.int64) * 2 - 1
+        return (sign * magnitude).to(torch.int32)
+    low, high = spec
+    return torch.randint(low, high + 1, shape, dtype=torch.int64).to(torch.int32)
+
+
+def _prepare_int_operand_range_stimuli(src0_idx, src1_idx, ranges):
+    """Operand 0 and operand 1 drawn uniformly from their own inclusive (low, high) range
+    or _SignedNonzero spec."""
+    op0, op1 = (_draw_int_operand(spec) for spec in ranges)
+    src_A, tile_cnt = _stage_binary_operands(
+        op0, op1, (src0_idx, src1_idx, 0), torch.int32
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
 def _prepare_int_stimuli(
     formats, input_dimensions, src0_idx, src1_idx, mathop, clamp_inputs
 ):
     """Integer stimuli: uniform over the dtype range, optionally clamped (int MUL
-    clamps to keep the product representable). Both operands live in src_A."""
+    clamps to keep the product representable), or per-operand ranges from
+    _INT_OPERAND_RANGES. Both operands live in src_A."""
     if mathop == MathOperation.SfpuLcm:
         return _prepare_lcm_stimuli(input_dimensions)
+    if mathop in _INT_OPERAND_RANGES:
+        return _prepare_int_operand_range_stimuli(
+            src0_idx, src1_idx, _INT_OPERAND_RANGES[mathop]
+        )
     data_format = formats.input_format
     iinfo = torch.iinfo(format_dict[data_format])
     spec = StimuliSpec.uniform(low=float(iinfo.min), high=float(iinfo.max - 1))
@@ -376,6 +450,29 @@ _INT_CLAMP = {
     MathOperation.SfpuGcd: _INT31_MAX,
 }
 
+_INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
+# (operand 0, operand 1) inclusive ranges, or _SignedNonzero, for the ops whose operands need
+# their own domain.
+# A full-range two's-complement value and an in-range shift amount.
+_SHIFT_OPERANDS = ((_INT32_MIN, _INT32_MAX), (0, 31))
+# Both operands of either sign below 2**24 in magnitude, the divisor nonzero: the quotient goes
+# through an exact int -> fp32 reciprocal. Mixed-sign non-multiples are where trunc and floor
+# division, and remainder and fmod, differ. Int32 is staged in two's complement here, so the
+# non-negative limit of the Blackhole ranges (sign-magnitude pack) does not apply.
+_DIV_OPERANDS = ((-8_000_000, 8_000_000), _SignedNonzero(8_000_000))
+_REMAINDER_OPERANDS = ((-10_000, 10_000), _SignedNonzero(10_000))
+_INT_OPERAND_RANGES = {
+    MathOperation.SfpuElwRightShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuElwLeftShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuElwLogicalRightShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuDivInt32: _DIV_OPERANDS,
+    MathOperation.SfpuDivInt32Floor: _DIV_OPERANDS,
+    MathOperation.SfpuRemainderInt32: _REMAINDER_OPERANDS,
+    MathOperation.SfpuFmodInt32: _REMAINDER_OPERANDS,
+    # Both signs, small enough that in1 - in0 cannot overflow.
+    MathOperation.SfpuRsubInt32: ((-(2**29), 2**29), (-(2**29), 2**29)),
+}
+
 # Shared with perf_eltwise_binary_sfpu_quasar.py. tile_indices stays functional-only.
 INT_SWEEP = dict(
     formats=input_output_formats([DataFormat.Int32], same=True),
@@ -390,6 +487,17 @@ INT_SWEEP = dict(
         MathOperation.SfpuCopyDest,
         MathOperation.SfpuGcd,
         MathOperation.SfpuLcm,
+        MathOperation.SfpuElwRightShift,
+        MathOperation.SfpuElwLeftShift,
+        MathOperation.SfpuElwLogicalRightShift,
+        MathOperation.SfpuBitwiseAnd,
+        MathOperation.SfpuBitwiseOr,
+        MathOperation.SfpuBitwiseXor,
+        MathOperation.SfpuDivInt32,
+        MathOperation.SfpuDivInt32Floor,
+        MathOperation.SfpuRemainderInt32,
+        MathOperation.SfpuFmodInt32,
+        MathOperation.SfpuRsubInt32,
     ],
     # SMAG staging is validated for ADD and MUL, the two the compute API runs in SMAG.
     sign_magnitude=lambda mathop: (
@@ -418,7 +526,7 @@ def test_eltwise_binary_sfpu_int_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    """Binary SFPU integer ops (add, mul, gt, lt, le, ge, copy_dest, gcd, lcm), Int32."""
+    """Binary SFPU integer ops (INT_SWEEP mathop), Int32."""
     # GCD excludes INT_MIN: SFPABS saturates it.
     clamp_inputs = _INT_CLAMP.get(mathop)
     _run_sfpu_binary_llk_golden(
@@ -439,7 +547,8 @@ def test_eltwise_binary_sfpu_int_quasar(
 
 
 # ===========================================================================
-# Family 2 — float ops (add, sub, rsub, mul, div, atan2, copy_dest). Ported from test_sfpu_binary_float_quasar.py.
+# Family 2 — float ops (add, sub, rsub, mul, div, atan2, copy_dest, pow, logaddexp(2), remainder,
+# isclose). Ported from test_sfpu_binary_float_quasar.py.
 # add/sub route the SFPU calculate_sfpu_binary ADD/SUB path (tenstorrent/tt-metal#49883).
 # Operand/result tile-index variants exercise result-over-operand aliasing.
 # ===========================================================================
@@ -459,10 +568,69 @@ def _get_valid_float_formats_dest_acc():
     return generate_quasar_sfpu_format_variants(MathOperation.SfpuElwadd, formats)
 
 
+def _map_operand_tiles(src_A, src0_idx, src1_idx, map0, map1):
+    """Apply map0 / map1 (fp32 -> fp32) to the src0 / src1 tiles of the [0,1) stimuli."""
+    flat = src_A.to(torch.float32).flatten().clone()
+    for idx, fn in ((src0_idx, map0), (src1_idx, map1)):
+        tile = slice(idx * MAX_TILE_ELEMENTS, (idx + 1) * MAX_TILE_ELEMENTS)
+        flat[tile] = fn(flat[tile])
+    return flat
+
+
+def _signed_magnitude_floor(u, scale, floor):
+    """Map [0,1) to +-[floor, scale / 2): away from zero, both signs."""
+    scaled = (u - 0.5) * scale
+    sign = torch.where(scaled >= 0, 1.0, -1.0)
+    return sign * torch.maximum(scaled.abs(), torch.tensor(floor))
+
+
+# isclose lanes (lane % 4): 0 and 3 equal operands, 1 a 2**-5 step apart (not close in any
+# format), 2 a 2**-20 step apart (close in fp32 under rtol 1e-5, equal once rounded to bf16).
+_ISCLOSE_FAR_STEP = 2.0**-5
+_ISCLOSE_NEAR_STEP = 2.0**-20
+
+
 def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
     """Map [0,1) uniform stimuli into op-appropriate ranges (div: ±[0.25,4] + special
-    lanes; atan2: ±5; add/sub/mul: ±250)."""
+    lanes; atan2: ±5; pow: base [0.5,2], exponent ±3; logaddexp(2): ±20; remainder:
+    ±10 over ±[0.25,2.5]; isclose: paired equal / near / far operands; add/sub/mul: ±250).
+    """
     torch_format = format_dict[data_format]
+    if mathop == MathOperation.SfpuElwpow:
+        # A positive base keeps every exponent real; results stay within [1/8, 8].
+        flat = _map_operand_tiles(
+            src_A, src0_idx, src1_idx, lambda u: 0.5 + 1.5 * u, lambda u: (u - 0.5) * 6
+        )
+        return flat.to(torch_format).reshape(src_A.shape)
+    if mathop in (MathOperation.SfpuLogaddexp, MathOperation.SfpuLogaddexp2):
+        # Gaps from 0 to 40, the band where the log1p correction matters.
+        return ((src_A.to(torch.float32) - 0.5) * 40.0).to(torch_format)
+    if mathop == MathOperation.SfpuBinaryRemainder:
+        # The divisor stays away from zero, as for div.
+        flat = _map_operand_tiles(
+            src_A,
+            src0_idx,
+            src1_idx,
+            lambda u: (u - 0.5) * 20.0,
+            lambda u: _signed_magnitude_floor(u, 5.0, 0.25),
+        )
+        return flat.to(torch_format).reshape(src_A.shape)
+    if mathop == MathOperation.SfpuIsclose:
+        # Independent draws are never close, so operand 1 is operand 0 with crafted steps.
+        flat = ((src_A.to(torch.float32) - 0.5) * 500.0).flatten()
+        src0 = flat[src0_idx * MAX_TILE_ELEMENTS : (src0_idx + 1) * MAX_TILE_ELEMENTS]
+        src0 = src0.to(torch_format).to(torch.float32)
+        lane = torch.arange(MAX_TILE_ELEMENTS) % 4
+        step = torch.where(
+            lane == 1,
+            _ISCLOSE_FAR_STEP,
+            torch.where(lane == 2, _ISCLOSE_NEAR_STEP, 0.0),
+        )
+        flat[src0_idx * MAX_TILE_ELEMENTS : (src0_idx + 1) * MAX_TILE_ELEMENTS] = src0
+        flat[src1_idx * MAX_TILE_ELEMENTS : (src1_idx + 1) * MAX_TILE_ELEMENTS] = (
+            src0 * (1.0 + step)
+        )
+        return flat.to(torch_format).reshape(src_A.shape)
     if mathop == MathOperation.SfpuAtan2:
         # atan2(y, x): y = tile src0_idx, x = tile src1_idx. Signed ±5 gives mixed
         # signs on both operands, so all four quadrants and the |y| >= |x| / x < 0
@@ -484,10 +652,13 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
     return scaled.flatten().reshape(scaled.shape)
 
 
-def _prepare_float_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop):
+def _prepare_float_stimuli(
+    formats, input_dimensions, src0_idx, src1_idx, mathop, tile_dimensions=None
+):
     """Float stimuli: uniform [0,1) mapped to op-appropriate ranges by
     _prepare_float_inputs (div: ±[0.25,4] + special lanes; atan2: ±5;
-    add/sub/mul: ±250)."""
+    add/sub/mul: ±250). *tile_dimensions* lays them out in tiles other than 32x32,
+    which only the whole-tensor ranges (add/sub/mul) support."""
     spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -496,6 +667,7 @@ def _prepare_float_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop
         input_dimensions_B=input_dimensions,
         spec_A=spec,
         spec_B=spec,
+        tile_dimensions=tile_dimensions,
     )
     src_A = _prepare_float_inputs(
         src_A, formats.input_format, src0_idx, src1_idx, mathop
@@ -526,6 +698,11 @@ _FLOAT_MATHOPS = [
     MathOperation.SfpuElwdiv,
     MathOperation.SfpuAtan2,
     MathOperation.SfpuCopyDest,
+    MathOperation.SfpuElwpow,
+    MathOperation.SfpuLogaddexp,
+    MathOperation.SfpuLogaddexp2,
+    MathOperation.SfpuBinaryRemainder,
+    MathOperation.SfpuIsclose,
 ]
 
 
@@ -543,22 +720,35 @@ def _dest_acc_for_float_formats(formats):
     return dest_accs
 
 
+# Every _FLOAT_VARIANTS route; shared with perf_eltwise_binary_sfpu_quasar.py by the logsigmoid,
+# fmod and mask families.
+FLOAT_VARIANT_SWEEP = dict(
+    formats=[variant.formats for variant in _FLOAT_VARIANTS],
+    dest_acc=_dest_acc_for_float_formats,
+)
+
+
 def _approx_modes_for_mathop(mathop):
     if mathop in (MathOperation.SfpuAtan2, MathOperation.SfpuElwdiv):
         return [ApproximationMode.No, ApproximationMode.Yes]
     return [ApproximationMode.No]
 
 
-# One route per format pair and Dest mode: Float16_b with a 32-bit Dest and the
-# Float16_b/Float32 mixes are not folded into the Float32 rows, because WH/BH time them and
-# perf reuses these sweeps. The FPU route where Unpack-to-Dest is also valid is not in the
-# sweep, and neither is fp32 unpacked into a 16-bit Dest (ttsim does not implement it).
+# Float16_b also runs the FPU datacopy route where Unpack-to-Dest is valid: a real kernel
+# stages a bf16 operand through SrcA whenever an FPU op feeds the SFPU.
+_FPU_ROUTE_INPUT_FORMATS = (DataFormat.Float16_b,)
+
+# One route per format pair and Dest mode, plus the Float16_b FPU route above: Float16_b with
+# a 32-bit Dest and the Float16_b/Float32 mixes are not folded into the Float32 rows, because
+# WH/BH time them and perf reuses these sweeps. fp32 unpacked into a 16-bit Dest is not in the
+# sweep (ttsim does not implement it).
 _FLOAT_ROUTE_VARIANTS = [
     variant
     for variant in generate_quasar_sfpu_format_variants(
         MathOperation.SfpuElwadd,
         input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
         full_format_route_sweep=True,
+        fpu_route_input_formats=_FPU_ROUTE_INPUT_FORMATS,
     )
     if not variant.unpacks_fp32_into_16bit_dest
 ]
@@ -570,8 +760,7 @@ _BCAST_ROUTE_VARIANTS = [
 
 
 FLOAT_SWEEP = dict(
-    formats=unique_quasar_sfpu_formats(_FLOAT_ROUTE_VARIANTS),
-    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_FLOAT_ROUTE_VARIANTS, formats),
+    **quasar_sfpu_variant_axes(_FLOAT_ROUTE_VARIANTS),
     mathop=_FLOAT_MATHOPS,
     approx_mode=_approx_modes_for_mathop,
 )
@@ -585,6 +774,7 @@ FLOAT_SWEEP = dict(
 def test_eltwise_binary_sfpu_float_quasar(
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
     approx_mode,
     tile_indices,
@@ -594,9 +784,9 @@ def test_eltwise_binary_sfpu_float_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    """Binary SFPU float ops (add, sub, rsub, mul, div, atan2, copy_dest)."""
+    """Binary SFPU float ops (FLOAT_SWEEP mathop)."""
     format_variant = resolve_quasar_sfpu_variant(
-        MathOperation.SfpuElwadd, formats, dest_acc
+        MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=unpack_to_dest
     )
     assert (
         format_variant is not None
@@ -629,6 +819,235 @@ def test_eltwise_binary_sfpu_float_quasar(
     )
 
 
+# NEXTAFTER on the operands the fuser stimuli cannot reach (they are finite intervals): every ordered pair of
+# the bit patterns below — both zeros, both smallest denormals, the smallest normals, a few ordinary values,
+# +-FLT_MAX, both infinities, quiet and signalling NaNs of both signs — checked bitwise against numpy. The
+# result path reads a denormal back as a zero of its sign, so a denormal expected result becomes that zero.
+_NEXTAFTER_SPECIAL_BITS = (
+    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x00800000, 0x80800000,
+    0x3F800000, 0xBF800000, 0x3FC00000, 0xC0400000, 0x40A00000, 0x7F7FFFFF,
+    0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001,
+    0xFF800001, 0x40000000, 0xC0000000, 0x3F000000, 0x0DA24260, 0x8DA24260,
+)  # fmt: skip
+_NEXTAFTER_SPECIAL_PAIRS = len(_NEXTAFTER_SPECIAL_BITS) ** 2
+
+
+def _nextafter_special_operands():
+    """Operand bit patterns for every ordered pair, padded to a tile with nextafter(1, 2)."""
+    op0 = [x for x in _NEXTAFTER_SPECIAL_BITS for _ in _NEXTAFTER_SPECIAL_BITS]
+    op1 = [y for _ in _NEXTAFTER_SPECIAL_BITS for y in _NEXTAFTER_SPECIAL_BITS]
+    pad = MAX_TILE_ELEMENTS - len(op0)
+    op0 += [0x3F800000] * pad
+    op1 += [0x40000000] * pad
+    return np.array(op0, dtype=np.uint32), np.array(op1, dtype=np.uint32)
+
+
+def _prepare_nextafter_special_stimuli(
+    formats, input_dimensions, src0_idx, src1_idx, mathop
+):
+    op0, op1 = (
+        torch.from_numpy(bits.view(np.float32).copy())
+        for bits in _nextafter_special_operands()
+    )
+    src_A, tile_cnt = _stage_binary_operands(
+        op0, op1, (src0_idx, src1_idx, 0), torch.float32
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+def _check_nextafter_special_lanes(res_tensor):
+    op0, op1 = _nextafter_special_operands()
+    n = _NEXTAFTER_SPECIAL_PAIRS
+    with np.errstate(invalid="ignore"):
+        want = np.nextafter(op0[:n].view(np.float32), op1[:n].view(np.float32))
+    want = want.view(np.uint32).copy()
+    denormal = ((want & 0x7F800000) == 0) & ((want & 0x007FFFFF) != 0)
+    want[denormal] &= 0x80000000
+    have = res_tensor[:n].numpy().astype(np.float32).view(np.uint32)
+    want_nan = np.isnan(want.view(np.float32))
+    have_nan = np.isnan(have.view(np.float32))
+    wrong = (want_nan != have_nan) | (~want_nan & (want != have))
+    for i in np.flatnonzero(wrong)[:8]:
+        print(
+            f"nextafter({op0[i]:#010x}, {op1[i]:#010x}): want {want[i]:#010x}, got {have[i]:#010x}"
+        )
+    assert not wrong.any(), f"{int(wrong.sum())} of {n} special NEXTAFTER lanes differ"
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.SfpuNextafter],
+    tile_indices=runtime(_TILE_INDEX_VARIANTS),
+)
+def test_eltwise_binary_sfpu_nextafter_specials_quasar(mathop, tile_indices):
+    """NEXTAFTER on zeros, denormals, infinities and NaNs (fp32, 32-bit Dest), bitwise."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    _run_sfpu_binary_llk_golden(
+        formats,
+        DestAccumulation.Yes,
+        tile_indices,
+        mathop,
+        prepare_stimuli=_prepare_nextafter_special_stimuli,
+        post_check=_check_nextafter_special_lanes,
+        format_variant=resolve_quasar_sfpu_variant(
+            MathOperation.SfpuElwadd,
+            formats,
+            DestAccumulation.Yes,
+            unpack_to_dest=True,
+        ),
+    )
+
+
+# The fused BF16 backward kernels on the operands the fuser stimuli cannot reach (finite intervals only):
+# every pair of x in {+-0, +-inf, NaN, 0.5} and grad in {+-0, +-1, +-inf, NaN}, tiled over the operand.
+# The golden is torch autograd in float64 (_bw_golden). A lane passes when the result has the golden's
+# class (NaN, infinity, zero or finite), an infinity also its sign; the finite lanes then meet the bf16
+# tolerance in passed_test. The sign of a zero is not compared (the golden's flush drops it).
+_BW_SPECIAL_X = (0.0, -0.0, math.inf, -math.inf, math.nan, 0.5)
+_BW_SPECIAL_GRAD = (0.0, -0.0, 1.0, -1.0, math.inf, -math.inf, math.nan)
+_BW_MATHOPS = [
+    op for op in MathOperation if op.name.startswith("Sfpu") and op.name.endswith("Bw")
+]
+# torch's CPU kernels for these give a NaN x different results on their scalar and vectorized paths
+# (hardshrink_backward: grad on one, 0 on the other), so their x leaves NaN out.
+_BW_NAN_X_UNDEFINED = {
+    MathOperation.SfpuHardshrinkBw,
+    MathOperation.SfpuHardswishBw,
+    MathOperation.SfpuHardtanhBw,
+    MathOperation.SfpuSoftshrinkBw,
+}
+
+
+def _bw_special_operands(mathop):
+    xs = [
+        x
+        for x in _BW_SPECIAL_X
+        if not (mathop in _BW_NAN_X_UNDEFINED and math.isnan(x))
+    ]
+    pairs = [(x, g) for x in xs for g in _BW_SPECIAL_GRAD]
+    reps = -(-MAX_TILE_ELEMENTS // len(pairs))
+    pairs = (pairs * reps)[:MAX_TILE_ELEMENTS]
+    x = torch.tensor([p[0] for p in pairs], dtype=torch.bfloat16)
+    grad = torch.tensor([p[1] for p in pairs], dtype=torch.bfloat16)
+    return x, grad
+
+
+def _prepare_bw_special_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop):
+    x, grad = _bw_special_operands(mathop)
+    src_A, tile_cnt = _stage_binary_operands(
+        x, grad, (src0_idx, src1_idx, 0), torch.bfloat16
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+def _value_class(t):
+    """0 NaN, 1 infinity, 2 zero, 3 finite non-zero; and the sign of an infinity."""
+    t = t.to(torch.float32)
+    cls = torch.full(t.shape, 3, dtype=torch.int8)
+    cls[t == 0] = 2
+    cls[torch.isinf(t)] = 1
+    cls[torch.isnan(t)] = 0
+    return cls, torch.isinf(t) & torch.signbit(t)
+
+
+def _check_bw_special_lanes(mathop, res_tensor):
+    x, grad = _bw_special_operands(mathop)
+    staged, _ = _stage_binary_operands(x, grad, (0, 1, 0), torch.bfloat16)
+    golden = (
+        get_golden_generator(BinarySFPUGolden)(
+            mathop, staged, 0, 1, 0, 32, [64, 32], DataFormat.Float16_b
+        )
+        .flatten()[:MAX_TILE_ELEMENTS]
+        .to(torch.bfloat16)
+    )
+    want_cls, want_neg_inf = _value_class(golden)
+    have_cls, have_neg_inf = _value_class(res_tensor)
+    wrong = (want_cls != have_cls) | (want_neg_inf != have_neg_inf)
+    for i in torch.nonzero(wrong).flatten().tolist()[:8]:
+        print(
+            f"{mathop.name}(x={x[i].item()}, grad={grad[i].item()}): "
+            f"want {golden[i].item()}, got {res_tensor[i].item()}"
+        )
+    assert not wrong.any(), f"{int(wrong.sum())} special {mathop.name} lanes differ"
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=_BW_MATHOPS,
+    # The kernels hard-code x in Dest tile 0, grad in tile 1 and the result over x.
+    tile_indices=runtime([(0, 1, 0)]),
+)
+def test_eltwise_binary_sfpu_bw_specials_quasar(mathop, tile_indices):
+    """The fused BF16 backward kernels on +-0, +-inf and NaN operands (bf16, 16-bit Dest)."""
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    _run_sfpu_binary_llk_golden(
+        formats,
+        DestAccumulation.No,
+        tile_indices,
+        mathop,
+        prepare_stimuli=_prepare_bw_special_stimuli,
+        post_check=lambda res: _check_bw_special_lanes(mathop, res),
+        format_variant=resolve_quasar_sfpu_variant(
+            MathOperation.SfpuElwadd,
+            formats,
+            DestAccumulation.No,
+            unpack_to_dest=False,
+        ),
+    )
+
+
+# Tiles narrower than 32x32: 2x32, the tile production Quasar models run, 1x32 (one-row faces) and the
+# one-face 16x16. ADD and MUL on the Float16_b FPU datacopy route; Quasar unpack-to-dest stages 32x32 tiles
+# only. 32x16 is not swept: the kernel's TensorShape maps two faces to 16x32.
+TILE_SIZE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b], same=True),
+    dest_acc=[DestAccumulation.No],
+    mathop=[MathOperation.SfpuElwadd, MathOperation.SfpuElwmul],
+    tile_dimensions=[(16, 16), (1, 32), (2, 32)],
+)
+
+
+@pytest.mark.quasar
+@parametrize(
+    **TILE_SIZE_SWEEP,
+    tile_indices=runtime(_TILE_INDEX_VARIANTS),
+)
+def test_eltwise_binary_sfpu_tile_sizes_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    tile_dimensions,
+    tile_indices,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
+    """Binary SFPU ADD and MUL on tiles narrower than 32x32 (TILE_SIZE_SWEEP)."""
+    format_variant = resolve_quasar_sfpu_variant(
+        MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=False
+    )
+    assert (
+        format_variant is not None
+    ), f"no Quasar SFPU datacopy route for {formats} dest_acc={dest_acc}"
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        tile_indices,
+        mathop,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_float_stimuli(
+            f, dims, s0, s1, op, tile_dimensions=tile_dimensions
+        ),
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        format_variant=format_variant,
+        tile_dimensions=tile_dimensions,
+    )
+
+
 # add_binary_tile reaches the kernel through calculate_sfpu_binary (HW-implied Dest format). The float sweep
 # above runs ADD through the Dest op type with an explicit layout, so this keeps that entry covered.
 # Perf ids time this kernel, so the axes are FLOAT_SWEEP's, which the perf float ids use: every (format, Dest mode)
@@ -653,6 +1072,35 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
         prepare_stimuli=_prepare_float_stimuli,
         format_variant=format_variant,
         compute_api_kernels=True,
+    )
+
+
+# The tile-size perf ids time ADD through calculate_sfpu_binary as well, so it gets a golden check on those tiles.
+@pytest.mark.quasar
+@parametrize(
+    formats=TILE_SIZE_SWEEP["formats"],
+    dest_acc=TILE_SIZE_SWEEP["dest_acc"],
+    tile_dimensions=TILE_SIZE_SWEEP["tile_dimensions"],
+)
+def test_add_compute_api_kernel_tile_sizes_quasar(formats, dest_acc, tile_dimensions):
+    """Float ADD through calculate_sfpu_binary on the tiles narrower than 32x32 the tile-size perf ids time."""
+    format_variant = resolve_quasar_sfpu_variant(
+        MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=False
+    )
+    assert (
+        format_variant is not None
+    ), f"no Quasar SFPU datacopy route for {formats} dest_acc={dest_acc}"
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        MathOperation.SfpuElwadd,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_float_stimuli(
+            f, dims, s0, s1, op, tile_dimensions=tile_dimensions
+        ),
+        format_variant=format_variant,
+        compute_api_kernels=True,
+        tile_dimensions=tile_dimensions,
     )
 
 
@@ -744,11 +1192,19 @@ def _prepare_logsigmoid_stimuli(formats, input_dimensions, src0_idx, src1_idx, m
 
 @pytest.mark.quasar
 @parametrize(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
+    **FLOAT_VARIANT_SWEEP,
     tile_indices=runtime(_TILE_INDEX_VARIANTS),
 )
-def test_eltwise_binary_sfpu_logsigmoid_quasar(formats, dest_acc, tile_indices):
+def test_eltwise_binary_sfpu_logsigmoid_quasar(
+    formats,
+    dest_acc,
+    tile_indices,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     """Binary SFPU logsigmoid across its three regions and both knees."""
     mathop = MathOperation.SfpuLogsigmoid
     format_variant = resolve_quasar_sfpu_variant(
@@ -789,6 +1245,10 @@ def test_eltwise_binary_sfpu_logsigmoid_quasar(formats, dest_acc, tile_indices):
         prepare_stimuli=_prepare_logsigmoid_stimuli,
         post_check=_check_every_region,
         format_variant=format_variant,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
     )
 
 
@@ -800,19 +1260,23 @@ _DEST_DEPTH_FLOAT_VARIANTS = _FLOAT_VARIANTS + quasar_sfpu_fpu_route_variants(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_DEST_DEPTH_FLOAT_VARIANTS,
+    **quasar_sfpu_variant_axes(_DEST_DEPTH_FLOAT_VARIANTS),
     mathop=[MathOperation.SfpuElwadd, MathOperation.SfpuElwmul],
     num_blocks=runtime(list(DEST_DEPTH_BLOCK_COUNTS)),
 )
-def test_eltwise_binary_sfpu_dest_depth_quasar(format_variant, mathop, num_blocks):
+def test_eltwise_binary_sfpu_dest_depth_quasar(
+    formats, dest_acc, unpack_to_dest, mathop, num_blocks
+):
     """4 and 8 operand sets, each staged, combined and packed in its own Dest section."""
     _run_sfpu_binary_llk_golden(
-        format_variant.formats,
-        format_variant.dest_acc,
+        formats,
+        dest_acc,
         DEFAULT_SFPU_BINARY_TILE_INDICES,
         mathop,
         prepare_stimuli=_prepare_float_stimuli,
-        format_variant=format_variant,
+        format_variant=select_quasar_sfpu_variant(
+            _DEST_DEPTH_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+        ),
         num_blocks=num_blocks,
     )
 
@@ -821,8 +1285,7 @@ def test_eltwise_binary_sfpu_dest_depth_quasar(format_variant, mathop, num_block
 # Broadcast float ops (add, sub, mul) with src1 col 0 (COL) or row 0 (ROW).
 # ===========================================================================
 BCAST_SWEEP = dict(
-    formats=unique_quasar_sfpu_formats(_BCAST_ROUTE_VARIANTS),
-    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_BCAST_ROUTE_VARIANTS, formats),
+    **quasar_sfpu_variant_axes(_BCAST_ROUTE_VARIANTS),
     mathop=[
         MathOperation.SfpuElwadd,
         MathOperation.SfpuElwsub,
@@ -872,6 +1335,7 @@ def _inject_bcast_specials(src_A, src0_idx, src1_idx, sfpu_bcast_dim):
 def test_eltwise_binary_sfpu_bcast_quasar(
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
     sfpu_bcast_dim,
     tile_indices,
@@ -883,7 +1347,7 @@ def test_eltwise_binary_sfpu_bcast_quasar(
 ):
     """Binary SFPU float ADD / SUB / MUL with src1 column or row broadcast."""
     format_variant = resolve_quasar_sfpu_variant(
-        MathOperation.SfpuElwadd, formats, dest_acc
+        MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=unpack_to_dest
     )
     assert (
         format_variant is not None
@@ -917,6 +1381,8 @@ BF16_RNE_SWEEP = dict(
         MathOperation.SfpuElwsub,
         MathOperation.SfpuElwrsub,
     ],
+    # Unpack-to-Dest, and the FPU datacopy route a kernel with an FPU op before the SFPU takes.
+    unpack_to_dest=[True, False],
 )
 
 
@@ -927,6 +1393,7 @@ BF16_RNE_SWEEP = dict(
 )
 def test_eltwise_binary_sfpu_bf16_rne_quasar(
     mathop,
+    unpack_to_dest,
     tile_indices,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
@@ -942,12 +1409,20 @@ def test_eltwise_binary_sfpu_bf16_rne_quasar(
     formats = InputOutputFormat(
         input_format=DataFormat.Float16_b, output_format=DataFormat.Float16_b
     )
+    # Unpack-to-Dest keeps the harness's default format inference.
+    format_variant = None
+    if not unpack_to_dest:
+        format_variant = resolve_quasar_sfpu_variant(
+            mathop, formats, DestAccumulation.No, unpack_to_dest=False
+        )
+        assert format_variant is not None, f"no Quasar FPU route for {formats}"
     _run_sfpu_binary_llk_golden(
         formats,
         DestAccumulation.No,
         tile_indices,
         mathop,
         prepare_stimuli=_prepare_float_stimuli,
+        format_variant=format_variant,
         dst_rounding_mode=DstRoundingMode.NearestEven,
         # Bit-exact: the golden rounds to nearest-even, and a tolerance would also pass truncation.
         max_ulp=0,
@@ -1078,11 +1553,19 @@ def _prepare_fmod_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop)
 
 @pytest.mark.quasar
 @parametrize(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
+    **FLOAT_VARIANT_SWEEP,
     tile_indices=runtime(_TILE_INDEX_VARIANTS),
 )
-def test_eltwise_binary_sfpu_fmod_quasar(formats, dest_acc, tile_indices):
+def test_eltwise_binary_sfpu_fmod_quasar(
+    formats,
+    dest_acc,
+    tile_indices,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     """Binary SFPU float fmod: both operand signs, exact and near multiples, quotients above 2**22."""
     mathop = MathOperation.SfpuBinaryFmod
     format_variant = resolve_quasar_sfpu_variant(
@@ -1123,6 +1606,67 @@ def test_eltwise_binary_sfpu_fmod_quasar(formats, dest_acc, tile_indices):
         prepare_stimuli=_prepare_fmod_stimuli,
         post_check=_check_fmod,
         format_variant=format_variant,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+    )
+
+
+# ===========================================================================
+# mask / mask_posinf: data (tile src0) is zeroed / set to +inf wherever the mask (the next
+# tile) is zero, in place. The kernels hard-code that layout, so it is the only one swept.
+# ===========================================================================
+MASK_SWEEP = dict(
+    **FLOAT_VARIANT_SWEEP,
+    mathop=[MathOperation.SfpuMask, MathOperation.SfpuMaskPosinf],
+)
+_MASK_TILE_INDICES = (0, 1, 0)
+# Every fourth mask lane is zero; the rest are +-[0.5, 2], both signs.
+_MASK_ZERO_STRIDE = 4
+
+
+def _prepare_mask_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop):
+    torch_format = format_dict[formats.input_format]
+    data = ((torch.rand(MAX_TILE_ELEMENTS) - 0.5) * 500.0).to(torch_format)
+    mask = _signed_magnitude_floor(torch.rand(MAX_TILE_ELEMENTS), 4.0, 0.5)
+    mask[torch.arange(MAX_TILE_ELEMENTS) % _MASK_ZERO_STRIDE == 0] = 0.0
+    src_A, tile_cnt = _stage_binary_operands(
+        data, mask.to(torch_format), (src0_idx, src1_idx, 0), torch_format
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+@pytest.mark.quasar
+@parametrize(**MASK_SWEEP)
+def test_eltwise_binary_sfpu_mask_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
+    """Binary SFPU mask and mask_posinf, in place over tile 0 with the mask in tile 1."""
+    format_variant = resolve_quasar_sfpu_variant(
+        MathOperation.SfpuElwadd, formats, dest_acc
+    )
+    assert (
+        format_variant is not None
+    ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        _MASK_TILE_INDICES,
+        mathop,
+        prepare_stimuli=_prepare_mask_stimuli,
+        format_variant=format_variant,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
     )
 
 
@@ -1171,11 +1715,26 @@ def prepare_binary_max_min_inputs(src_A, src_B, input_format, output_format):
 
 
 MAX_MIN_FLAT_NAMES = ("formats", "dest_acc", "mathop", "input_dimensions")
+MAX_MIN_FLOAT_FLAT_NAMES = MAX_MIN_FLAT_NAMES + ("unpack_to_dest", "vector_mode")
 _MAX_MIN_INPUT_DIMENSIONS = [[32, 32]]
+# The whole tile, and the left face column (faces 0 and 2) the Quasar SDPA running max takes.
+_MAX_MIN_VECTOR_MODES = [VectorMode.RC, VectorMode.C]
+# Faces each vector mode covers; the others keep what the output Dest tile held.
+_VECTOR_MODE_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.C: (0, 2),
+}
 
 
-def _generate_max_min_combinations(formats_list: List[InputOutputFormat], mathops):
-    """Generate (formats, dest_acc, mathop, input_dimensions) for each resolved max/min route.
+def _generate_max_min_combinations(
+    formats_list: List[InputOutputFormat],
+    mathops,
+    *,
+    fpu_route_input_formats=(),
+    vector_modes=None,
+):
+    """Generate (formats, dest_acc, mathop, input_dimensions) for each resolved max/min route,
+    extended with (unpack_to_dest, vector_mode) when *vector_modes* is given.
 
     Every route, as in the float sweep: Float32 -> Float16_b with a 32-bit Dest is not folded
     into Float32 -> Float32, because WH/BH time it. fp32 unpacked into a 16-bit Dest is left out
@@ -1183,20 +1742,27 @@ def _generate_max_min_combinations(formats_list: List[InputOutputFormat], mathop
     """
     return [
         (variant.formats, variant.dest_acc, mathop, input_dimensions)
+        + (() if vector_modes is None else (variant.unpack_to_dest, vector_mode))
         for variant in generate_quasar_sfpu_format_variants(
-            MathOperation.SfpuBinaryMax, formats_list, full_format_route_sweep=True
+            MathOperation.SfpuBinaryMax,
+            formats_list,
+            full_format_route_sweep=True,
+            fpu_route_input_formats=fpu_route_input_formats,
         )
         if not variant.unpacks_fp32_into_16bit_dest
         for mathop in mathops
         for input_dimensions in _MAX_MIN_INPUT_DIMENSIONS
+        for vector_mode in (vector_modes or [None])
     ]
 
 
 MAX_MIN_FLOAT_SWEEP = flat_axes(
-    MAX_MIN_FLAT_NAMES,
+    MAX_MIN_FLOAT_FLAT_NAMES,
     _generate_max_min_combinations(
         SFPU_BINARY_MAX_MIN_FLOAT_FORMATS,
         [MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin],
+        fpu_route_input_formats=_FPU_ROUTE_INPUT_FORMATS,
+        vector_modes=_MAX_MIN_VECTOR_MODES,
     ),
 )
 MAX_MIN_INT32_SWEEP = flat_axes(
@@ -1217,13 +1783,15 @@ def _run_max_min(
     tile_indices,
     is_int,
     *,
+    unpack_to_dest=None,
+    vector_mode=VectorMode.RC,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
     is_perf=False,
     perf_report=None,
 ):
     format_variant = resolve_quasar_sfpu_variant(
-        MathOperation.SfpuBinaryMax, formats, dest_acc
+        MathOperation.SfpuBinaryMax, formats, dest_acc, unpack_to_dest=unpack_to_dest
     )
     assert (
         format_variant is not None
@@ -1276,6 +1844,17 @@ def _run_max_min(
         )
         buffer_B_dummy = in1
 
+    # Faces the vector mode skips keep the staged output tile (an operand when it aliases one).
+    face_elems = MAX_TILE_ELEMENTS // MAX_NUM_FACES
+    staged_dst = buffer_A_combined[
+        dst_idx * MAX_TILE_ELEMENTS : (dst_idx + 1) * MAX_TILE_ELEMENTS
+    ].to(golden_tensor.dtype)
+    golden_tensor = golden_tensor.clone()
+    for face in range(MAX_NUM_FACES):
+        if face not in _VECTOR_MODE_FACES[vector_mode]:
+            face_slice = slice(face * face_elems, (face + 1) * face_elems)
+            golden_tensor[face_slice] = staged_dst[face_slice]
+
     unpack_to_dest = format_variant.unpack_to_dest
 
     if is_perf and perf_report is None:
@@ -1301,6 +1880,8 @@ def _run_max_min(
             # TYPECAST_OUT_FORMAT, so every build that includes it must define them.
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
+            VECTOR_MODE(vector_mode),
+            compile_only(SFPU_DST_TILE_SHAPE()),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),
@@ -1325,6 +1906,7 @@ def _run_max_min(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
 
     if is_perf:
         # Compile-only. Max/min call the same SFPU kernel with or without it; it is set only so every perf
@@ -1348,7 +1930,8 @@ def _run_max_min(
     res_tensor = torch.tensor(res_from_L1, dtype=output_torch_fmt)
     assert passed_test(golden_tensor, res_tensor, formats.output_format), (
         f"max/min failed for {mathop.name}, "
-        f"format={formats.input_format}->{formats.output_format}, dest_acc={dest_acc}"
+        f"format={formats.input_format}->{formats.output_format}, dest_acc={dest_acc}, "
+        f"vector_mode={vector_mode.name}"
     )
 
 
@@ -1362,6 +1945,8 @@ def test_eltwise_binary_sfpu_max_min_float_quasar(
     dest_acc,
     mathop,
     input_dimensions,
+    unpack_to_dest,
+    vector_mode,
     tile_indices,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
@@ -1369,7 +1954,8 @@ def test_eltwise_binary_sfpu_max_min_float_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    """Binary SFPU max/min on every Quasar float route except fp32 unpacked into a 16-bit Dest."""
+    """Binary SFPU max/min on every Quasar float route except fp32 unpacked into a 16-bit Dest,
+    over the whole tile (RC) and the left face column (C)."""
     spec = StimuliSpec.uniform(low=-0.9, high=1.1)
     _run_max_min(
         formats,
@@ -1379,6 +1965,8 @@ def test_eltwise_binary_sfpu_max_min_float_quasar(
         spec,
         tile_indices,
         is_int=False,
+        unpack_to_dest=unpack_to_dest,
+        vector_mode=vector_mode,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
@@ -1473,6 +2061,7 @@ def _run_quant(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    bcast_hifi_init=None,
 ):
     src0_idx, src1_idx, dst_idx = tile_indices
     dest_acc = DestAccumulation.Yes  # all quant endpoints are 32-bit
@@ -1568,7 +2157,14 @@ def _run_quant(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
-        ],
+            VECTOR_MODE(),
+            compile_only(SFPU_DST_TILE_SHAPE()),
+        ]
+        + (
+            [compile_only(ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init))]
+            if bcast_hifi_init
+            else []
+        ),
         "runtimes": [
             TILE_COUNT(tile_cnt),
             NUM_FACES(num_faces),
@@ -1592,6 +2188,7 @@ def _run_quant(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
     if is_perf:
         # Compile-only. Quant calls the same SFPU kernel with or without it; it is set only so every perf
         # build has the same define set, not to change the kernel.
@@ -1656,6 +2253,30 @@ def test_eltwise_binary_sfpu_quant_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+# A HiFi3 Float32 Elwmul broadcast init after the SFPU init, before the SFPU calculate. The broadcast schedule records
+# its replay body at the top of bank 0 so that the quant body recorded from slot 0 upwards survives it: scalar (15 slots,
+# 16 to 30) with requant (6 to 14), row (two slots, 29 and 30) with quant (0 to 5). Dequant (15 to 18) overlaps the scalar schedule.
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.SfpuRequant, MathOperation.SfpuQuant],
+    bcast_hifi_init=lambda mathop: [
+        (
+            BroadcastType.Scalar
+            if mathop == MathOperation.SfpuRequant
+            else BroadcastType.Row
+        )
+    ],
+    tile_indices=runtime([DEFAULT_SFPU_BINARY_TILE_INDICES]),
+)
+def test_eltwise_binary_sfpu_quant_after_bcast_hifi_init_quasar(
+    mathop,
+    bcast_hifi_init,
+    tile_indices,
+):
+    """Quant or requant as the Compute API runs it, with a HiFi3 Elwmul broadcast init between the SFPU init and its calculate."""
+    _run_quant(mathop, tile_indices, False, bcast_hifi_init=bcast_hifi_init)
 
 
 # ===========================================================================
@@ -1784,6 +2405,8 @@ def _run_quant_api_words(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
+            VECTOR_MODE(),
+            compile_only(SFPU_DST_TILE_SHAPE()),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),
@@ -1808,6 +2431,7 @@ def _run_quant_api_words(
         "unpack_to_dest": True,
         "dest_acc": DestAccumulation.Yes,  # all quant endpoints are 32-bit
     }
+    test_config_kwargs["templates"] += op_types_templates()
     configuration = create_test_or_perf_config(
         is_perf=False,
         run_types=(PerfRunType.L1_TO_L1,),
@@ -2230,6 +2854,8 @@ def _run_mul_int_sm_shift23(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
+            VECTOR_MODE(),
+            compile_only(SFPU_DST_TILE_SHAPE()),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),
@@ -2254,6 +2880,7 @@ def _run_mul_int_sm_shift23(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -2303,3 +2930,184 @@ def test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+# The tests above run the named kernels (calculate_*), float ADD excepted. These are the same tests built with
+# SFPU_OP_TYPES, which runs every op through its op type and never through a named kernel: a case whose op has no
+# op type does not build, so a twin leaves such cases out (keep=). The tests with no twin run ops or routes that
+# have no op type (a broadcast, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit quant ops), or are
+# SFPU_COMPUTE_API_KERNELS tests.
+# The op type of COPY_DEST copies a tile onto itself; a copy between two tiles has none.
+test_eltwise_binary_sfpu_int_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_int_quasar,
+    keep=lambda mathop, tile_indices, **_: mathop != MathOperation.SfpuCopyDest
+    or tile_indices[0] == tile_indices[2],
+)
+test_eltwise_binary_sfpu_float_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_float_quasar,
+    keep=lambda mathop, tile_indices, **_: mathop != MathOperation.SfpuCopyDest
+    or tile_indices[0] == tile_indices[2],
+)
+test_eltwise_binary_sfpu_logsigmoid_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_logsigmoid_quasar
+)
+test_eltwise_binary_sfpu_dest_depth_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_dest_depth_quasar
+)
+test_eltwise_binary_sfpu_fmod_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_fmod_quasar
+)
+test_eltwise_binary_sfpu_mask_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_mask_quasar
+)
+test_eltwise_binary_sfpu_max_min_float_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_max_min_float_quasar
+)
+test_eltwise_binary_sfpu_max_min_int32_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_max_min_int32_quasar
+)
+test_eltwise_binary_sfpu_quant_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_quant_quasar
+)
+test_eltwise_binary_sfpu_mul_int_sm_shift23_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar
+)
+
+
+# QUANT / REQUANT / DEQUANT through their op types, on the quant API stimuli. The 8-bit ops have no op type.
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", _QAPI_INT32_OPS)
+def test_eltwise_binary_sfpu_quant_api_sweep_op_types_quasar(binary_op):
+    """The sweep of test_eltwise_binary_sfpu_quant_api_sweep_quasar."""
+    with op_types():
+        test_eltwise_binary_sfpu_quant_api_sweep_quasar(binary_op)
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", _QAPI_INT32_OPS)
+def test_eltwise_binary_sfpu_quant_api_special_op_types_quasar(binary_op):
+    """The special lanes of test_eltwise_binary_sfpu_quant_api_special_quasar."""
+    with op_types():
+        test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op)
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", ["REQUANT", "DEQUANT"])
+def test_eltwise_binary_sfpu_quant_api_half_scale_op_types_quasar(binary_op):
+    """The Int32 special lanes at scale 0.5, against zero-point 0: requant's small odd inputs are on exact .5
+    ties, -255 on the -127.5 tie at the lower bound."""
+    words = np.array(_QAPI_INT32_SPECIALS, dtype=np.int32)
+    pad = (-words.size) % MAX_TILE_ELEMENTS
+    in0 = np.concatenate([words, np.zeros(pad, dtype=np.int32)])
+    sc = _qapi_f32_bits(
+        np.concatenate(
+            [np.full(words.size, 0.5, dtype=np.float32), np.ones(pad, dtype=np.float32)]
+        )
+    )
+    expected, defined, tie = _qapi_golden(binary_op, in0, sc, zero_point_bits=0)
+    if binary_op == "REQUANT":
+        assert tie[: words.size].any(), "the scale 0.5 lanes must hold exact .5 ties"
+    with op_types():
+        result = _run_quant_api_words(
+            binary_op, in0, sc, 0, _qapi_output_format(binary_op)
+        )
+    _qapi_assert_lanes(
+        binary_op,
+        in0,
+        sc,
+        result,
+        expected,
+        defined,
+        tie,
+        "half-scale lanes",
+        words.size,
+    )
+
+
+# Int32 op types on a sign-magnitude Dest (SM32), for the ops INT_SWEEP runs in two's complement only. Op types
+# only: of the named kernels of these ops, only the comparisons take a sign-magnitude Dest. Functional only,
+# with no perf pair.
+_SM32_BITWISE_OPS = {
+    MathOperation.SfpuBitwiseAnd: torch.bitwise_and,
+    MathOperation.SfpuBitwiseOr: torch.bitwise_or,
+    MathOperation.SfpuBitwiseXor: torch.bitwise_xor,
+}
+_SM32_COMPARE_OPS = [
+    MathOperation.SfpuElwGt,
+    MathOperation.SfpuElwLt,
+    MathOperation.SfpuElwLe,
+    MathOperation.SfpuElwGe,
+]
+_SM32_DIVISION_OPS = [
+    MathOperation.SfpuDivInt32,
+    MathOperation.SfpuDivInt32Floor,
+    MathOperation.SfpuFmodInt32,
+    MathOperation.SfpuRemainderInt32,
+]
+# INT32_MIN is left out: sign-magnitude cannot encode it.
+_SM32_WHOLE_RANGE = ((-_INT32_MAX, _INT32_MAX), (-_INT32_MAX, _INT32_MAX))
+# (in0, in1) lanes ahead of the random ones: zero, +-1 and both ends of the range in every sign combination,
+# with equal operands and neighbours.
+_SM32_WHOLE_RANGE_PAIRS = tuple(
+    itertools.product(
+        (0, 1, -1, _INT32_MAX - 1, _INT32_MAX, 1 - _INT32_MAX, -_INT32_MAX), repeat=2
+    )
+)
+
+
+def _sm32_division_pairs(limit):
+    """(dividend, divisor) lanes ahead of the random ones, up to *limit* in magnitude: a zero dividend, exact
+    multiples, and non-multiples of every sign combination, where trunc and floor rounding differ.
+    """
+    return tuple(
+        itertools.product(
+            (0, 1, -1, 6, -6, 7, -7, limit, -limit),
+            (1, -1, 2, -2, 3, -3, limit, -limit),
+        )
+    )
+
+
+def _prepare_int_sign_magnitude_stimuli(
+    formats, input_dimensions, src0_idx, src1_idx, mathop
+):
+    """Two's-complement operands of both signs that sign-magnitude can encode, with a result it can encode;
+    _sfpu_binary_block_golden converts the operands and the golden to SMAG32.
+    """
+    if mathop in _SM32_DIVISION_OPS:
+        ranges = _INT_OPERAND_RANGES[mathop]
+        pairs = _sm32_division_pairs(ranges[1].high)
+    else:
+        ranges = _SM32_WHOLE_RANGE
+        pairs = _SM32_WHOLE_RANGE_PAIRS
+    op0, op1 = (_draw_int_operand(spec) for spec in ranges)
+    pairs = torch.tensor(pairs, dtype=torch.int32)
+    op0[: len(pairs)] = pairs[:, 0]
+    op1[: len(pairs)] = pairs[:, 1]
+    if mathop in _SM32_BITWISE_OPS:
+        # A result of INT32_MIN has no sign-magnitude encoding; x OP 0 is 0 or x.
+        op1[_SM32_BITWISE_OPS[mathop](op0, op1) == _INT32_MIN] = 0
+    src_A, tile_cnt = _stage_binary_operands(
+        op0, op1, (src0_idx, src1_idx, 0), torch.int32
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    mathop=[*_SM32_BITWISE_OPS, *_SM32_COMPARE_OPS, *_SM32_DIVISION_OPS],
+)
+def test_eltwise_binary_sfpu_int_sign_magnitude_op_types_quasar(
+    formats, dest_acc, mathop
+):
+    """Bitwise, ordering compare, division, fmod and remainder op types on a sign-magnitude Int32 Dest."""
+    with op_types():
+        _run_sfpu_binary_llk_golden(
+            formats,
+            dest_acc,
+            DEFAULT_SFPU_BINARY_TILE_INDICES,
+            mathop,
+            prepare_stimuli=_prepare_int_sign_magnitude_stimuli,
+            sign_magnitude=True,
+        )

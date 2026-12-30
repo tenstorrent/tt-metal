@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include <tt-metalium/experimental/tensor_serialization_support.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt_stl/assert.hpp>
@@ -27,6 +28,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/operations/functions.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn_test_fixtures.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 
@@ -322,6 +324,40 @@ TEST_F(TensorSerializationFlatbufferTest, WithMemoryConfig) {
         EXPECT_EQ(loaded_tensor.layout(), original_tensor.layout());
         EXPECT_TRUE(loaded_tensor.storage_type() == ttnn::StorageType::DEVICE);
         EXPECT_TRUE(loaded_tensor.memory_config() == original_tensor.memory_config());
+    }
+}
+
+// Files written before MemoryConfig rejected it can hold an INTERLEAVED config with a shard spec. Loading drops the
+// spec allocation ignores, so a shape-changing reshape, which rebuilds the config from its specs, doesn't throw.
+TEST_F(TensorSerializationFlatbufferTest, InterleavedWithShardSpecLoadsWithoutIt) {
+    TemporaryFile test_file("flatbuffer_interleaved_shard_spec.tensorbin");
+    std::vector<float> test_data(32 * 64);
+    std::iota(test_data.begin(), test_data.end(), 0.0f);
+
+    const MemoryConfig interleaved{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    const MemoryConfig legacy = tt::tt_metal::create_memory_config_with_prepopulated_shard_specs({
+        .memory_layout = TensorMemoryLayout::INTERLEAVED,
+        .buffer_type = BufferType::DRAM,
+        .shard_spec = tt::tt_metal::ShardSpec(
+            CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0))), {32, 32}, ShardOrientation::ROW_MAJOR),
+        .nd_shard_spec = std::nullopt,
+        .created_with_nd_shard_spec = false,
+        .per_core_allocation = false,
+        .range_lockstep_allocation = false,
+    });
+    const Tensor original_tensor = Tensor::from_vector(
+        test_data,
+        tt::tt_metal::TensorSpec(ttnn::Shape{1, 1, 32, 64}, TensorLayout(DataType::FLOAT32, Layout::TILE, legacy)));
+    ASSERT_TRUE(original_tensor.memory_config().shard_spec().has_value());
+    dump_tensor_flatbuffer(test_file.string(), original_tensor);
+
+    const Tensor loaded_tensor = load_tensor_flatbuffer(test_file.string(), mesh_device_.get());
+    EXPECT_EQ(loaded_tensor.memory_config(), interleaved);
+
+    const Tensor reshaped = ttnn::reshape(loaded_tensor, ttnn::Shape{1, 1, 64, 32});
+    EXPECT_EQ(reshaped.logical_shape(), (ttnn::Shape{1, 1, 64, 32}));
+    for (const Tensor& shard : ttnn::distributed::get_device_tensors(reshaped)) {
+        EXPECT_THAT(shard.to_vector<float>(), Pointwise(FloatEq(), test_data));
     }
 }
 

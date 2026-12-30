@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -175,10 +176,12 @@ size_t l1_small_floor_address(const tt::tt_metal::distributed::MeshDevice& mesh_
 bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t axis) {
     const auto& mesh_view = mesh_device.get_view();
     const auto& mesh_shape = mesh_view.shape();
+    TT_FATAL(axis < mesh_shape.dims(), "Mesh axis {} is out of range for mesh shape {}", axis, mesh_shape);
     // A 2-device axis would close on the link it already uses, so it stays open and never rings.
     if (!tt::tt_fabric::is_genuine_torus_dim(mesh_shape[axis])) {
         return false;
     }
+    TT_FATAL(mesh_shape.dims() == 2, "A wrap check along mesh axis {} needs a 2-D mesh, got {}", axis, mesh_shape);
 
     const auto num_lines = mesh_shape[1 - axis];
     for (uint32_t line = 0; line < num_lines; ++line) {
@@ -197,31 +200,58 @@ bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device
 tt::tt_fabric::Topology get_axis_topology(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_fabric::FabricConfig fabric_config,
-    uint32_t axis) {
-    // Whether the fabric wraps this axis into a ring/torus.
-    const bool fabric_is_2d = ::tt::tt_fabric::is_2d_fabric_config(fabric_config);
-    bool axis_can_wrap;
-    if (fabric_is_2d) {
-        if (axis == 1) {
-            axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X ||
-                            fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
+    uint32_t mesh_axis) {
+    // Only FABRIC_1D_RING and the torus configs can wrap a mesh axis; every other config returns Linear.
+    using tt::tt_fabric::FabricConfig;
+    bool mesh_axis_can_wrap = fabric_config == FabricConfig::FABRIC_1D_RING;
+    if (fabric_config == FabricConfig::FABRIC_2D_TORUS_X || fabric_config == FabricConfig::FABRIC_2D_TORUS_Y ||
+        fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
+        const auto& mesh_view = mesh_device.get_view();
+        TT_FATAL(
+            mesh_axis < mesh_view.shape().dims(),
+            "Mesh axis {} is out of range for mesh shape {}",
+            mesh_axis,
+            mesh_view.shape());
+        TT_FATAL(
+            mesh_view.shape().dims() == 2,
+            "A wrap check along mesh axis {} needs a 2-D mesh, got {}",
+            mesh_axis,
+            mesh_view.shape());
+        if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
+            mesh_axis_can_wrap = is_axis_straight(mesh_device, mesh_axis);
         } else {
-            axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y ||
-                            fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
+            // Fabric dims are fixed by the fabric definition: TORUS_X rings dim 1, TORUS_Y dim 0. Mesh axes come from
+            // the opened mesh shape, which can be transposed or resized, so a mesh axis may lie along either fabric dim
+            // (a 4x8 mesh on the 8x4 Galaxy swaps them). Read the dim from the mesh axis's first two chips: fabric chip
+            // ids are row-major, so a step of one fabric row is dim 0 and a step of one within a row is dim 1. Any
+            // other step is not a fabric link, and the mesh axis runs Linear.
+            const auto nodes =
+                mesh_axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
+            std::optional<uint32_t> fabric_dim;
+            if (nodes.size() >= 2 && nodes[0].mesh_id == nodes[1].mesh_id) {
+                const uint32_t fabric_cols = tt::tt_fabric::get_physical_mesh_shapes().at(nodes[0].mesh_id)[1];
+                const uint32_t step = nodes[1].chip_id > nodes[0].chip_id ? nodes[1].chip_id - nodes[0].chip_id
+                                                                          : nodes[0].chip_id - nodes[1].chip_id;
+                if (step == fabric_cols) {
+                    fabric_dim = 0;
+                } else if (step == 1 && nodes[0].chip_id / fabric_cols == nodes[1].chip_id / fabric_cols) {
+                    fabric_dim = 1;  // the last chip of one row and the first of the next differ by one too
+                }
+            }
+            const auto torus_config_for_mesh_axis =
+                fabric_dim == 1u ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
+            mesh_axis_can_wrap = fabric_dim.has_value() && fabric_config == torus_config_for_mesh_axis &&
+                                 is_axis_straight(mesh_device, mesh_axis);
         }
-    } else {
-        axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
 
-    // The torus flags name a fabric axis. A view axis can be a permutation of it, so the flag alone
-    // says nothing about this axis: only a wired closing link makes it a ring.
-    const bool axis_is_ring = axis_can_wrap && is_axis_wrap_wired(mesh_device, axis);
-    return axis_is_ring ? tt::tt_fabric::Topology::Ring : tt::tt_fabric::Topology::Linear;
+    const bool mesh_axis_is_ring = mesh_axis_can_wrap && is_axis_wrap_wired(mesh_device, mesh_axis);
+    return mesh_axis_is_ring ? tt::tt_fabric::Topology::Ring : tt::tt_fabric::Topology::Linear;
 }
 
 tt::tt_fabric::Topology get_axis_topology(
-    const Tensor& tensor, tt::tt_fabric::FabricConfig fabric_config, uint32_t axis) {
-    return get_axis_topology(*tensor.device(), fabric_config, axis);
+    const Tensor& tensor, tt::tt_fabric::FabricConfig fabric_config, uint32_t mesh_axis) {
+    return get_axis_topology(*tensor.device(), fabric_config, mesh_axis);
 }
 
 tt::tt_fabric::Topology get_usable_topology(

@@ -5,11 +5,10 @@ The following should be provided by the user in order to complete this task succ
 - The sequence of ops that comprise the new fused op
 - The test command for the containing module of the sequence of ops
 
-Before you start, please read the example test in models/demos/deepseek_v3/tests/fused_op_unit_tests/mla/test_ds_fused_wqkva.py carefully. The new test should be similar to the example test, just for a different fused op.
+Before you start, please read the example test in models/demos/deepseek_v3/tests/fused_op_unit_tests/mla/test_wq_kv_a_sequence_deepseek.py carefully. The new test should be similar to the example test, just for a different fused op.
 Example test command for test_mla.py:
 ```
-source ../setup_metal.sh
-export DEEPSEEK_V3_HF_MODEL="/proj_sw/user_dev/deepseek-ai/DeepSeek-R1-0528-dequantized-stacked/" && export DEEPSEEK_V3_CACHE="/proj_sw/user_dev/deepseek-v3-cache2" && export TT_METAL_RUNTIME_ROOT=/proj_sw/user_dev/jrock/tt-metal && export MESH_DEVICE=TG && pytest /proj_sw/user_dev/jrock/tt-metal/models/demos/deepseek_v3/tests/test_mla.py::test_forward_pass -k "decode" 2>&1 | tee /proj_sw/user_dev/jrock/tt-metal/logs/ds_mla_$(date +%Y%m%d_%H%M%S).log
+export DEEPSEEK_V3_HF_MODEL=/path/to/DeepSeek-R1-0528-dequantized-stacked && export DEEPSEEK_V3_CACHE=/path/to/cache && export MESH_DEVICE=TG && mkdir -p "$TT_METAL_HOME/logs" && pytest models/demos/deepseek_v3/tests/test_mla.py::test_forward_pass -k "decode" 2>&1 | tee "$TT_METAL_HOME/logs/ds_mla_$(date +%Y%m%d_%H%M%S).log"
 ```
 
 Follow these steps to add a new fused op unit test:

@@ -30,12 +30,13 @@ bool fits_runtime_args(const std::vector<CoreItemRuns>& per_core_runs) {
     return true;
 }
 
-// Chunk knob in elements -> tiles. 0 = unset; otherwise it must be a tile multiple that divides S.
-uint32_t chunk_size_to_tiles(uint32_t chunk_size, uint32_t St, const char* name) {
+// Chunk knob in elements -> tiles. 0 = unset; otherwise it must be a tile multiple that divides the length of
+// its axis (num_tiles tiles: the query length for q_chunk_size, the key length for k_chunk_size).
+uint32_t chunk_size_to_tiles(uint32_t chunk_size, uint32_t num_tiles, const char* name) {
     if (chunk_size == 0U) {
         return 0U;
     }
-    const uint32_t S = St * tt::constants::TILE_HEIGHT;
+    const uint32_t S = num_tiles * tt::constants::TILE_HEIGHT;
     TT_FATAL(
         chunk_size % tt::constants::TILE_HEIGHT == 0U && S % chunk_size == 0U,
         "{} ({}) must be a multiple of {} that divides the sequence length ({})",
@@ -76,7 +77,7 @@ SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChun
         .matmul_reduce = 1U};
 }
 
-std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
+std::array<ttml::metal::CbPlanEntry, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
     // The inputs, the constant tiles, the max and the output are bf16 like the tensors; the scores, the
     // running sums, the rescale factor, the P @ V accumulator and the lse are fp32. The max can stay bf16
     // although the scores are fp32: P, alpha and the lse all use the same rounded max, so its rounding
@@ -105,11 +106,7 @@ std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& 
 }
 
 uint64_t l1_bytes(const SDPAForwardCbTiles& tiles) {
-    uint64_t bytes = 0U;
-    for (const SDPAForwardCb& cb : cb_plan(tiles)) {
-        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
-    }
-    return bytes;
+    return ttml::metal::l1_bytes(cb_plan(tiles));
 }
 
 uint32_t num_work_items(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks) {
@@ -150,6 +147,7 @@ SDPAForwardShape shape_of(
         .q_heads = qNH,
         .kv_heads = key.padded_shape()[1],
         .St = qS / tt::constants::TILE_HEIGHT,
+        .Kt = key.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
         .qWt = qE / tt::constants::TILE_WIDTH,
         .vWt = value.padded_shape()[-1] / tt::constants::TILE_WIDTH,
         .mask_type = mask_type,
@@ -184,7 +182,7 @@ SDPAForwardChunks user_chunks(const SDPAForwardProgramConfig& config, const SDPA
     const uint32_t heads_per_group = shape.q_heads / shape.kv_heads;
     const SDPAForwardChunks user{
         .Sq_chunk_t = chunk_size_to_tiles(config.q_chunk_size, shape.St, "q_chunk_size"),
-        .Sk_chunk_t = chunk_size_to_tiles(config.k_chunk_size, shape.St, "k_chunk_size"),
+        .Sk_chunk_t = chunk_size_to_tiles(config.k_chunk_size, shape.Kt, "k_chunk_size"),
         .heads_per_item = config.heads_per_item};
     TT_FATAL(
         heads_per_group % std::max(user.heads_per_item, 1U) == 0U,
@@ -289,7 +287,9 @@ SDPAForwardChunks resolve_chunks(
     if (chunks.Sk_chunk_t == 0U) {
         const bool single_head_with_mask = has_mask_tensor && chunks.heads_per_item == 1U;
         chunks.Sk_chunk_t = (shape.qWt >= 4U || single_head_with_mask) ? 4U : 8U;
-        while (chunks.Sk_chunk_t > 1U && shape.St % chunks.Sk_chunk_t != 0U) {
+        // Only the K/V loop walks the key sequence in steps (causal already needs equal lengths), so the
+        // step divides the key length alone.
+        while (chunks.Sk_chunk_t > 1U && shape.Kt % chunks.Sk_chunk_t != 0U) {
             chunks.Sk_chunk_t /= 2U;
         }
     }

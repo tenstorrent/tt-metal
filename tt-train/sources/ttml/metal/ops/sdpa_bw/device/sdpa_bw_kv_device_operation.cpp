@@ -8,6 +8,7 @@
 #include <ttnn/tensor/tensor_utils.hpp>
 
 #include "metal/common/program_utils.hpp"
+#include "metal/common/sdpa_bw_grouping.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -43,11 +44,20 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
+    // The sequence lengths may differ (checked against the mask type below).
     TT_FATAL(
-        query_shape[0] == key_shape[0] && query_shape[2] == key_shape[2],
-        "Batch and sequence dimensions must match between query {} and key {}",
+        query_shape[0] == key_shape[0],
+        "Batch dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
+
+    const uint32_t kv_rows_per_item = operation_attributes.kv_rows_per_item;
+    const uint32_t Kt = key.padded_shape()[2] / tt::constants::TILE_HEIGHT;
+    TT_FATAL(
+        kv_rows_per_item <= 1U || ttml::metal::sdpa_bw_grouping::valid_kv_rows_per_item(kv_rows_per_item, Kt),
+        "SDPABackwardKV: kv_rows_per_item {} must divide the {} key sequence tiles into an even number of items",
+        kv_rows_per_item,
+        Kt);
 
     // Validate data formats. The program factory sizes every input CB for BFLOAT16 tiles,
     // so any other dtype would overrun CB pages and silently corrupt gradients.
@@ -168,10 +178,17 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
+    // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
+    // K).
+    TT_FATAL(
+        qS == kS || operation_attributes.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got {} and {}. Pass an arbitrary mask instead.",
+        qS,
+        kS);
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.attn_mask.has_value()) {
         const auto& mask = tensor_args.attn_mask.value();
         check_device_tensor(mask, "SDPABackwardKV", "attn_mask", any_memory_layout);
@@ -181,24 +198,24 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
             mS2);
 
         TT_FATAL(
-            mS1 == qS && mS2 == qS,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qS && mS2 == kS,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qS,
-            qS);
+            kS);
     }
 
     // Validate mask type and mask tensor consistency
@@ -268,11 +285,15 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const float dropout_probability,
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_value,
+    uint32_t kv_rows_per_item) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .outputs = outputs};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .outputs = outputs,
+        .kv_rows_per_item = kv_rows_per_item};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

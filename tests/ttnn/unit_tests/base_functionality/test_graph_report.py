@@ -22,6 +22,7 @@ import socket
 import sqlite3
 import stat
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5803,6 +5804,117 @@ class TestReportVersion:
         assert report["version"] == ttnn.graph.REPORT_VERSION
 
 
+class TestReportIndexes:
+    """``import_report`` indexes the tables ttnn-visualizer reads by key (tenstorrent/ttnn-visualizer#2779)."""
+
+    # Pinned rather than read from ``_REPORT_INDEXES_SQL``, so dropping, renaming or reordering one fails here.
+    EXPECTED_INDEXES = {
+        "idx_buffers_operation_device_address": (
+            "buffers",
+            ["operation_id", "device_id", "address", "buffer_type", "max_size_per_bank", "rank"],
+        ),
+        "idx_buffers_address_operation": ("buffers", ["address", "operation_id"]),
+        "idx_buffer_chunks_operation": ("buffer_chunks", ["operation_id"]),
+        "idx_input_tensors_tensor": ("input_tensors", ["tensor_id"]),
+        "idx_output_tensors_tensor": ("output_tensors", ["tensor_id"]),
+        "idx_device_tensors_tensor": ("device_tensors", ["tensor_id"]),
+    }
+
+    @staticmethod
+    def _plan(cursor, query, params=()):
+        return " | ".join(row[-1] for row in cursor.execute(f"EXPLAIN QUERY PLAN {query}", params))
+
+    def test_import_creates_the_indexes(self, tmp_path, single_relu_mock_graph):
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            indexes = {}
+            for name, table in cursor.execute(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+            ).fetchall():
+                columns = [row[2] for row in cursor.execute(f"PRAGMA index_info({name})")]
+                indexes[name] = (table, columns)
+        finally:
+            conn.close()
+        for name, expected in self.EXPECTED_INDEXES.items():
+            assert indexes.get(name) == expected, (name, indexes.get(name))
+
+    def test_visualizer_lookups_use_an_index(self, tmp_path, single_relu_mock_graph):
+        """The shapes of ttnn-visualizer's per-request queries (``DatabaseQueries`` in
+        ``backend/ttnn_visualizer/queries.py``) search an index rather than scan the table or build a temporary one."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            # ``query_buffer_chunks``: one operation's chunks, for the buffer-pages route.
+            chunks = self._plan(cursor, "SELECT * FROM buffer_chunks WHERE operation_id = ? AND rank = ?", (1, 0))
+            # ``query_next_buffer``: the next allocation at an address after an operation.
+            next_buffer = self._plan(
+                cursor,
+                "SELECT * FROM buffers WHERE address = ? AND operation_id > ? AND rank = ? ORDER BY operation_id",
+                (0, 1, 0),
+            )
+            # ``query_tensors``: a tensor joined to its buffer, through the operations using it.
+            tensor = self._plan(
+                cursor,
+                "SELECT t.tensor_id, b.max_size_per_bank, GROUP_CONCAT(dt.address) FROM tensors t "
+                "LEFT JOIN input_tensors it ON it.tensor_id = t.tensor_id AND it.rank = t.rank "
+                "LEFT JOIN output_tensors ot ON ot.tensor_id = t.tensor_id AND ot.rank = t.rank "
+                "LEFT JOIN buffers b ON b.operation_id = COALESCE(it.operation_id, ot.operation_id) "
+                "AND t.address = b.address AND t.device_id = b.device_id AND b.rank = t.rank "
+                "LEFT JOIN device_tensors dt ON dt.tensor_id = t.tensor_id AND dt.rank = t.rank "
+                "WHERE t.tensor_id IN (?) AND t.rank = ? GROUP BY t.tensor_id, t.rank",
+                (101, 0),
+            )
+        finally:
+            conn.close()
+        assert "idx_buffer_chunks_operation" in chunks, chunks
+        assert "SCAN" not in chunks, chunks
+        assert "idx_buffers_address_operation (address=? AND operation_id>?)" in next_buffer, next_buffer
+        for index in (
+            "idx_buffers_operation_device_address",
+            "idx_input_tensors_tensor",
+            "idx_output_tensors_tensor",
+            "idx_device_tensors_tensor",
+        ):
+            assert index in tensor, tensor
+        assert "AUTOMATIC" not in tensor, tensor
+        # ``tensors`` itself is searched by its primary key; nothing else is scanned.
+        assert "SCAN" not in tensor, tensor
+
+    def test_whole_table_buffer_reads_stay_on_the_index(self, tmp_path, single_relu_mock_graph):
+        """ttnn-visualizer's whole-table ``buffers`` reads walk ``idx_buffers_operation_device_address`` in operation
+        order; the index carries every column they read, so they never go back to the table for a row."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            plans = [
+                # ``query_buffer_totals_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, buffer_type, device_id, SUM(max_size_per_bank), COUNT(*) FROM buffers "
+                    "WHERE 1=1 AND rank = ? GROUP BY operation_id, buffer_type, device_id",
+                    (0,),
+                ),
+                # ``iter_buffer_sizes``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, address, max_size_per_bank FROM buffers WHERE buffer_type = ? AND rank = ? "
+                    "ORDER BY operation_id",
+                    (1, 0),
+                ),
+                # ``iter_l1_extents_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, device_id, address, MAX(max_size_per_bank) FROM buffers "
+                    "WHERE buffer_type IN (?, ?) AND address IS NOT NULL AND max_size_per_bank > 0 AND rank = ? "
+                    "GROUP BY operation_id, device_id, address ORDER BY operation_id",
+                    (1, "L1", 0),
+                ),
+            ]
+        finally:
+            conn.close()
+        # A plain ``USING INDEX`` would mean a table lookup per row: slower than scanning with no index at all.
+        for plan in plans:
+            assert "USING COVERING INDEX idx_buffers_operation_device_address" in plan, plan
+
+
 class TestBufferChunksSchemaAndAggregation:
     """Schema, version, and per-(op, device, addr, bank, core) aggregation tests
     for the ``buffer_chunks`` table that replaced the legacy ``buffer_pages``.
@@ -8641,6 +8753,28 @@ def _comparison_records():
     return {"local_tensor_comparison_records": [record], "global_tensor_comparison_records": [], "tensors": []}
 
 
+@pytest.fixture
+def owned_capture_stack():
+    """Skips under a session-wide report capture, and ends whatever capture a failed test leaves active so later tests
+    don't inherit it."""
+    if ttnn.graph.is_graph_capture_active():
+        pytest.skip("graph reporting is already on for this run; these tests end every capture they leave behind")
+    yield
+    while ttnn.graph.is_graph_capture_active():
+        ttnn.graph.end_graph_capture()
+
+
+@pytest.fixture
+def restored_detailed_buffer_tracing(owned_capture_stack):
+    """Puts detailed buffer tracing back as it was, for a test that turns it on."""
+    was_on = ttnn.graph.is_detailed_buffer_tracing_enabled()
+    yield
+    if was_on:
+        ttnn.graph.enable_detailed_buffer_tracing()
+    else:
+        ttnn.graph.disable_detailed_buffer_tracing()
+
+
 class TestGraphCaptureEndsWhenItsReportFails:
     """Ending a capture ends it, and resets the Python side once no capture is left, even when the report can't be
     written. Passing a directory as the report path makes the write fail."""
@@ -8648,21 +8782,14 @@ class TestGraphCaptureEndsWhenItsReportFails:
     WRITE_FAILS = "Failed to move graph report into place"
 
     @pytest.fixture(autouse=True)
-    def own_the_capture_stack(self):
-        """Skips under a session-wide report capture, and ends whatever a failed test leaves active so later tests
-        don't inherit it."""
-        if ttnn.graph.is_graph_capture_active():
-            pytest.skip("graph reporting is already on for this run; these tests end every capture they leave behind")
+    def own_the_capture_stack(self, owned_capture_stack):
+        """Puts the Python stack-trace setting back as it was; owned_capture_stack ends any capture left active."""
         stack_traces_were_on = ttnn.graph.is_python_stack_trace_enabled()
         yield
-        try:
-            while ttnn.graph.is_graph_capture_active():
-                ttnn.graph.end_graph_capture()
-        finally:
-            if stack_traces_were_on:
-                ttnn.graph.enable_python_stack_traces()
-            else:
-                ttnn.graph.disable_python_stack_traces()
+        if stack_traces_were_on:
+            ttnn.graph.enable_python_stack_traces()
+        else:
+            ttnn.graph.disable_python_stack_traces()
 
     @staticmethod
     def _partial_reports(report_path):
@@ -8863,6 +8990,135 @@ class TestTensorSummaryMeshCoords:
 def test_tensor_summary_on_one_device_lists_its_coordinate(device):
     tensor = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
     assert "mesh_coords=['MeshCoordinate([0, 0])']" in ttnn.graph._ttnn_tensor_summary(tensor)
+
+
+def _l1_tensor_on(mesh_device):
+    return ttnn.from_torch(
+        torch.rand((32, 32), dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+
+@pytest.mark.parametrize(
+    "detailed_buffer_tracing, destroy_device",
+    [(False, False), (True, False), (True, True)],
+    ids=["plain", "detailed_buffers", "detailed_buffers_destroyed"],
+)
+def test_capture_survives_a_device_opened_and_closed_inside_it(
+    restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
+):
+    """The report fixture's capture wraps the whole test, so a test that opens and closes its own device does so inside
+    it. Opening a device puts its memory tracker above the capture on the processor stack, and closing it leaves the
+    capture holding a device it can no longer read: ending the capture, and with detailed buffer tracing freeing a
+    tensor after the close, must still work. With destroy_device the last reference to the closed device is dropped
+    before the capture ends, so the capture's handle to it has expired, not just closed."""
+    if detailed_buffer_tracing:
+        ttnn.graph.enable_detailed_buffer_tracing()
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    try:
+        mesh_device_id = mesh_device.id()
+        tensor = _l1_tensor_on(mesh_device)
+    finally:
+        ttnn.close_mesh_device(mesh_device)
+    del tensor
+    if destroy_device:
+        del mesh_device
+        gc.collect()
+    ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+
+    assert not ttnn.graph.is_graph_capture_active()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["graph"][0]["node_type"] == "capture_start" and report["graph"][-1]["node_type"] == "capture_end"
+    if detailed_buffer_tracing:
+        # Recorded while it was open, and its tensor's pages read then, even though the report can't read it now.
+        assert mesh_device_id in [device["device_id"] for device in report["devices"]]
+        assert report.get("buffer_pages_by_address")
+        assert "buffer_pages" not in report
+
+
+@pytest.mark.parametrize("destroy_first", [False, True], ids=["first_closed", "first_destroyed"])
+def test_capture_reads_a_device_opened_after_another_closed_inside_it(
+    restored_detailed_buffer_tracing, tmp_path, destroy_first
+):
+    """A device closed inside a detailed capture stays in its list of devices, closed or, once destroyed, expired.
+    Allocating, running an operation and ending the capture after that must skip it and still read the device opened
+    after it."""
+    ttnn.graph.enable_detailed_buffer_tracing()
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    try:
+        first_id = first.id()
+        first_tensor = _l1_tensor_on(first)
+    finally:
+        ttnn.close_mesh_device(first)
+    del first_tensor
+    if destroy_first:
+        del first
+        gc.collect()
+
+    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    try:
+        second_id = second.id()
+        tensor = _l1_tensor_on(second)
+        output = ttnn.relu(tensor)
+        ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+        del tensor, output
+    finally:
+        ttnn.close_mesh_device(second)
+
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert first_id != second_id
+    device_ids = [device["device_id"] for device in report["devices"]]
+    assert first_id in device_ids and second_id in device_ids
+    # The second device's allocations (track_allocate) are read, as are its snapshot after relu (the operation's end)
+    # and its live pages when the report is built (get_report), and those two hold nothing from the closed device.
+    assert report.get("buffer_pages_by_address")
+    assert {page["device_id"] for page in report["buffer_pages"]} == {second_id}
+    per_op = report["per_operation_buffers"]
+    after_relu = per_op[max(per_op, key=int)]
+    assert {buffer["device_id"] for buffer in after_relu} == {second_id}
+
+
+def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stack):
+    """A closed device whose program cache outlives it, freed by a garbage collection during a capture.
+
+    The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
+    cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
+    active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
+    hasn't seen, and the capture used to read that closed device's allocator and segfault.
+
+    Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
+    capture reads a closed device, not a freed one.
+    """
+    from tests.tests_common.cache_entries_counter import CacheEntriesCounter
+
+    gc.collect()  # so the collection inside the capture frees only this test's cycle
+    gc_was_enabled = gc.isenabled()
+    gc.disable()  # keep the cycle alive until the capture is active
+    try:
+        device = ttnn.CreateDevice(0)
+        try:
+            device.cache_entries_counter = CacheEntriesCounter(device)
+            counter = weakref.ref(device.cache_entries_counter)
+            a = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+            b = ttnn.add(a, a)
+            del a, b
+        finally:
+            ttnn.close_device(device)
+        del device
+        assert counter() is not None, "the cycle should keep the closed device until the collection"
+        ttnn.graph.begin_graph_capture()
+        gc.collect()
+        graph = ttnn.graph.end_graph_capture()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    assert counter() is None, "the collection should have freed the closed device"
+    assert any(node["node_type"] == "circular_buffer_deallocate_all" for node in graph)
+    assert not ttnn.graph.is_graph_capture_active()
 
 
 # mesh_device depends on silicon_arch_name, which conftest only parametrizes for tests that name it at collection.

@@ -8,6 +8,7 @@ For detailed information about each model including performance metrics, usage i
 
 - **[Stable Diffusion 3.5 Large](models/StableDiffusion35.md)** - Text-to-image generation
 - **[Flux 1](models/Flux1.md)** - Text-to-image generation (schnell & dev variants)
+- **[FLUX.2](models/Flux2.md)** - Image generation and editing (dev & klein 4B variants)
 - **[Motif](models/Motif.md)** - Text-to-image generation model
 - **[Qwen-Image](models/QwenImage.md)** - Text-to-image generation model
 - **[Ideogram 4.0](models/Ideogram4.md)** - Text-to-image generation model (best-in-class typography; Blackhole)
@@ -16,6 +17,7 @@ For detailed information about each model including performance metrics, usage i
 - **[Wan2.2-T2V-A14B](models/Wan2_2.md)** - Text-to-video generation model
 - See **[experimental/](experimental/)** for in-progress model variants (AniSora, Wan2.2-Distill, LoRA adapters)
 - **[LTX-2.3](models/LTX2.md)** - Joint audio-video generation model (Pro and Fast variants)
+- **[MiniMax-H3](models/MiniMaxH3.md)** - Joint audio-video generation model
 
 ## Directory Structure
 
@@ -23,15 +25,19 @@ For detailed information about each model including performance metrics, usage i
 tt_dit/
 ├── layers/              # Core neural network layers
 ├── models/              # Model architectures and documentation
-│   ├── transformers/    # Transformer implementations (SD35, Mochi, Wan, LTX, Flux1, Motif, QwenImage)
+│   ├── transformers/    # Transformer implementations (SD35, Mochi, Wan, LTX, Flux1, Flux2, Flux3 Klein, Fibo, Ideogram4, MiniMax-H3, Motif, QwenImage)
 │   ├── vae/            # VAE/Autoencoder implementations
 │   ├── StableDiffusion35.md  # SD3.5 model documentation
 │   ├── Flux1.md         # Flux 1 model documentation
+│   ├── Flux2.md         # FLUX.2 model documentation
+│   ├── Fibo.md          # FIBO model documentation
+│   ├── Ideogram4.md     # Ideogram 4.0 model documentation
 │   ├── Motif.md         # Motif model documentation
 │   ├── QwenImage.md     # Qwen-Image model documentation
 │   ├── Mochi_1.md       # Mochi-1 model documentation
 │   ├── Wan2_2.md        # Wan2.2 model documentation
-│   └── LTX2.md          # LTX-2.3 model documentation
+│   ├── LTX2.md          # LTX-2.3 model documentation
+│   └── MiniMaxH3.md     # MiniMax-H3 model documentation
 ├── encoders/            # Text encoder implementations
 │   ├── clip/           # CLIP encoder
 │   ├── gemma/          # Gemma encoder
@@ -45,12 +51,17 @@ tt_dit/
 │   ├── wan/
 │   ├── ltx/
 │   ├── flux1/
+│   ├── flux2/
+│   ├── flux3_klein/
+│   ├── fibo/
+│   ├── ideogram4/
+│   ├── minimax_h3/
 │   ├── motif/
 │   └── qwenimage/
 ├── tests/              # Test suite
-│   ├── models/         # Model-level tests (sd35, mochi, wan2_2, ltx, flux1, motif, qwenimage)
+│   ├── dataset_eval/   # Dataset evaluation (local only, not run in CI)
 │   ├── encoders/       # Encoder tests
-│   ├── blocks/         # Block-level tests
+│   ├── models/         # Model-level tests (one directory per model)
 │   └── unit/          # Unit tests for layers
 └── utils/             # Utility functions
     ├── check.py       # Validation utilities
@@ -81,11 +92,15 @@ tt_dit/
 End-to-end pipeline implementations for multiple generative models:
 - **Stable Diffusion 3.5 Large**: Text-to-image generation (1024x1024px)
 - **Flux 1**: Text-to-image generation (schnell & dev variants, 1024x1024px)
+- **FLUX.2**: Image generation and editing (dev & klein 4B variants)
+- **Ideogram 4.0**: Text-to-image generation
+- **FIBO**: Text-to-image generation from structured JSON prompts
 - **Motif**: Text-to-image generation (6B model, 1024x1024px)
 - **Qwen-Image**: Text-to-image generation (1024x1024px)
 - **Mochi-1**: Video generation model (824x480px, 168 frames)
 - **Wan2.2-T2V-A14B**: Text-to-video generation
 - **LTX-2.3**: Joint audio-video generation (Pro one-stage and Fast distilled two-stage)
+- **MiniMax-H3**: Joint audio-video generation
 
 Each pipeline includes:
 - Automatic parallel configuration for different device meshes
@@ -136,7 +151,7 @@ Rules:
 
 ## Testing
 
-The test suite is organized into three main categories:
+The test suite is organized into four categories (see [tests/README.md](tests/README.md)):
 
 1. **Unit Tests** (`tests/unit/`):
    - Layer-level testing
@@ -147,6 +162,14 @@ The test suite is organized into three main categories:
    - Smoke tests for model components
    - Performance testing
    - Pipeline validation
+
+3. **Encoder Tests** (`tests/encoders/`):
+   - Text encoder tests (CLIP, T5, UMT5, Gemma, Mistral3, Qwen2.5-VL, Qwen3-VL, SmolLM3)
+   - Not run in CI yet
+
+4. **Dataset Evaluation** (`tests/dataset_eval/`):
+   - CLIP score and FID accuracy evaluation on a prompt dataset
+   - Not run in CI; for local development and evaluation only
 
 Running tests:
 ```bash

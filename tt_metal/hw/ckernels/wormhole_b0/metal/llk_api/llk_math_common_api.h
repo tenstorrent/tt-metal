@@ -97,7 +97,7 @@ inline void llk_math_reconfig_data_format(const std::uint32_t srca_new_operand, 
 }
 
 template <bool is_fp32_dest_acc_en, bool skip_int8 = false>
-inline void llk_math_reconfig_data_format(
+TT_ALWAYS_INLINE void llk_math_reconfig_data_format(
     const std::uint32_t srca_old_operand,
     const std::uint32_t srca_new_operand,
     const std::uint32_t srcb_old_operand,
@@ -118,7 +118,7 @@ inline void llk_math_reconfig_data_format(
 }
 
 template <bool is_fp32_dest_acc_en, bool skip_int8 = false>
-inline void llk_math_reconfig_data_format_srca(
+TT_ALWAYS_INLINE void llk_math_reconfig_data_format_srca(
     const std::uint32_t srca_old_operand, const std::uint32_t srca_new_operand) {
     std::uint32_t old_srca_operand_id = get_operand_id(srca_old_operand);
     std::uint32_t new_srca_operand_id = get_operand_id(srca_new_operand);
@@ -129,7 +129,7 @@ inline void llk_math_reconfig_data_format_srca(
 }
 
 template <bool is_fp32_dest_acc_en, bool skip_int8 = false>
-inline void llk_math_reconfig_data_format_srcb(
+TT_ALWAYS_INLINE void llk_math_reconfig_data_format_srcb(
     const std::uint32_t srcb_old_operand, const std::uint32_t srcb_new_operand) {
     std::uint32_t old_srcb_operand_id = get_operand_id(srcb_old_operand);
     std::uint32_t new_srcb_operand_id = get_operand_id(srcb_new_operand);

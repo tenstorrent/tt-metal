@@ -53,7 +53,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, 4, 4);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_fast_untilize_init_<DST_ACCUM_MODE>(
             formats.unpack_A_src, formats.unpack_A_dst, FAST_UNTILIZE_BFP_B_INPUT ? 1 : FAST_UNTILIZE_FIRST_UNIT_DIM);
         PROFILER_SYNC();
@@ -126,6 +131,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         ckernel::_llk_unpack_fast_untilize_uninit_();
+        PROFILER_SYNC();
     }
 }
 
@@ -224,6 +230,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Keep this zone on a distinct line to avoid 16-bit profiler hash collisions.
         ZONE_SCOPED("UNINIT")
         llk_math_fast_untilize_uninit();
+        PROFILER_SYNC();
     }
 }
 
@@ -338,6 +345,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         ckernel::_llk_pack_fast_untilize_uninit_(formats.pack_src);
+        PROFILER_SYNC();
     }
 
     if (NUM_GUARD > 1)

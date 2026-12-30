@@ -85,8 +85,34 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> input_rows = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
+// Writes the trailing tokens [max(kv_actual_global, valid_global - ring_size), valid_global) of
+// a replicated TILE bfloat8_b input chunk into a circular ring cache of height ring_size (=
+// cache.padded_shape()[-2]) at row `token_position % ring_size`, bit-exact splicing partial
+// boundary tiles when valid_global > ring_size and valid_global % 32 != 0. In place: returns
+// `cache`. Supports both scalar (eager) and 1-element DRAM tensor (traceable) metadata forms.
+ttnn::Tensor write_sliding_window_kv_cache(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    uint32_t slot_idx,
+    uint32_t layer_idx,
+    uint32_t num_layers,
+    uint32_t kv_actual_global,
+    uint32_t valid_global,
+    uint32_t sp_factor = 1);
+
+ttnn::Tensor write_sliding_window_kv_cache(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& slot_idx,
+    const ttnn::Tensor& kv_actual_global,
+    const ttnn::Tensor& valid_global,
+    uint32_t layer_idx,
+    uint32_t num_layers,
+    uint32_t sp_factor = 1);
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache
 
 namespace ttnn {
 using operations::experimental::deepseek_prefill::update_padded_kv_cache::update_padded_kv_cache;
+using operations::experimental::deepseek_prefill::update_padded_kv_cache::write_sliding_window_kv_cache;
 }  // namespace ttnn

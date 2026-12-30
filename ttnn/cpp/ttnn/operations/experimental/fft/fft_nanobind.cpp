@@ -63,6 +63,10 @@ TensorPair ifft_trampoline(
     return ttnn::operations::experimental::ifft(spectrum_real, spectrum_imag, parse_precision(precision));
 }
 
+TensorPair rfft_trampoline(const ttnn::Tensor& input_real, const std::string& precision) {
+    return ttnn::operations::experimental::rfft(input_real, parse_precision(precision));
+}
+
 TensorPair apply_twiddles_trampoline(
     const ttnn::Tensor& input_real, const ttnn::Tensor& input_imag, uint32_t N1, uint32_t N2) {
     return ttnn::operations::experimental::apply_twiddles(input_real, input_imag, N1, N2);
@@ -148,11 +152,24 @@ void bind_experimental_fft_operation(nb::module_& mod) {
                 real, imag = X.real, X.imag
 
             Args:
-                * :attr:`input_real`: Float32 or BFloat16 ROW_MAJOR tensor.
-                * :attr:`input_imag` (optional): same shape, dtype, layout as
-                  ``input_real``. When supplied, the input is treated as the
-                  complex signal ``input_real + i * input_imag``; when omitted,
-                  the imaginary part is taken to be zero.
+                * :attr:`input_real`: Float32 or BFloat16 tensor. ROW_MAJOR is
+                  the native layout; TILE inputs are auto-converted to
+                  ROW_MAJOR for the duration of the transform and converted
+                  back on return. Leading dimensions may be any positive
+                  integers; non-power-of-two leading-dim products are
+                  auto-padded to the next power of two and sliced back
+                  on return (zero-pad is linear so padded rows do not
+                  affect the kept rows).
+                * :attr:`input_imag` (optional): same shape, dtype, layout, and
+                  memory config as ``input_real``. When supplied, the input is
+                  treated as the complex signal ``input_real + i * input_imag``;
+                  when omitted, the imaginary part is taken to be zero.
+                * Non-power-of-two ``N`` that is not a multiple of 1024 must
+                  satisfy ``N <= 131072`` (Float32) or ``N <= 262144`` (BFloat16).
+                  Common audio lengths (``44100``, ``48000``, ``22050``) all go
+                  through the Bluestein chirp-Z path. Larger ``N`` is supported
+                  when it is a multiple of 1024 (up to ``N <= 2^30``).
+                  (Support for ``N > 2^30`` will land in a follow-up PR.)
                 * :attr:`precision` (str, default ``"precise"``):
                   ``"precise"`` → SFPU true-fp32 path (matches ``torch.fft``
                   precision; round-trip ~1e-7).
@@ -216,6 +233,42 @@ void bind_experimental_fft_operation(nb::module_& mod) {
             &ifft_trampoline,
             nb::arg("spectrum_real").noconvert(),
             nb::arg("spectrum_imag").noconvert(),
+            nb::arg("precision") = std::string("precise")));
+
+    const auto* rfft_doc =
+        R"doc(
+            1-D Real-input Fast Fourier Transform (half-length device-side path).
+
+            Computes the forward DFT of a real signal ``x`` of length
+            ``N_logical`` using the half-length trick: packs
+            ``z[n] = x[2n] + i*x[2n+1]``, runs an inner complex FFT at
+            ``N_logical/2`` on the Single-Pass-Large kernel, then unscrambles
+            on-device to produce the one-sided spectrum in scipy packing.
+
+            Output shape: same as input, with the last dim equal to
+            ``N_logical/2``.  Scipy packing — ``out_imag[..., 0]`` holds the
+            Nyquist bin's real part; ``out_real[..., 0]`` holds the DC bin.
+            All other bins follow the standard complex layout:
+            ``out[..., k] = X[k]``, ``k in [1, N_logical/2 - 1]``.
+
+            Args:
+                * :attr:`input_real`: Float32 ROW_MAJOR tensor of shape
+                  ``(..., N_logical)`` with ``N_logical`` pow-2 in [4096, 8192].
+                  The product of the leading dims must be a positive power of two.
+                * :attr:`precision` (str, default ``"precise"``): same selector
+                  as :func:`ttnn.experimental.fft`.
+
+            Returns:
+                Tuple ``(real, imag)`` of Tensors, each of shape
+                ``(..., N_logical/2)``.
+        )doc";
+
+    ttnn::bind_function<"rfft", ttnn::unique_string{"ttnn.experimental."}>(
+        mod,
+        rfft_doc,
+        ttnn::overload_t(
+            &rfft_trampoline,
+            nb::arg("input_real").noconvert(),
             nb::arg("precision") = std::string("precise")));
 
     const auto* apply_twiddles_doc =

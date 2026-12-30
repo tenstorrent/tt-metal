@@ -18,10 +18,9 @@ uint32_t minimum_port_cores(const KvDispatchMesh& mesh, uint32_t num_links);
 // Whether the classes, worker and producer counts fit the kernels for a grid of `num_cores` cores (the factory's check)
 bool dispatch_geometry_fits(const KvDispatchMesh& mesh, uint32_t num_links, size_t num_cores);
 
-// A program per chip, each placing its port cores next to its own Ethernet cores (the default), or with
-// single_program one program for the whole mesh: the per-chip descriptors then place
-// every kernel, CB and semaphore on the same cores on every chip and differ only in runtime-arg values (the chip's
-// index, its neighbours, its fabric connections), so they merge into one program with per-device runtime args.
+// One program for each group of chips with the same ports (the whole mesh on a torus): the chips' descriptors place
+// every kernel, CB and semaphore on the same cores and differ only in runtime-arg values (the chip's index, its
+// neighbours, its fabric connections), so they merge into one program with per-device runtime args.
 // The common runtime args (tensor addresses, semaphores, cache slot) are the same on every chip and are patched on a
 // cache hit.
 struct SparseKvDispatchMeshWorkloadFactory {

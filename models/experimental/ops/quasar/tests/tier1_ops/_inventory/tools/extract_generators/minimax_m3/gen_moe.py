@@ -222,7 +222,7 @@ def moe_forward(r, overlap, fuse):
         g("ttnn.reshape", MOE + ":270", r, [RM([S, 4], dt), L([1, S, 4])], {}, [RM([1, S, 4], dt)])
     g(
         "ttnn.experimental.deepseek_prefill.dispatch",
-        DS + "tt_dispatch.py:281",
+        DS + "tt_dispatch.py:252",
         r,
         [],
         {
@@ -231,8 +231,6 @@ def moe_forward(r, overlap, fuse):
             "expert_offsets_tensor": E("global_dispatch_offsets (offset_cumsum out)"),
             "expert_dispatch_table_tensor": E("expert dispatch table (setup, from_torch)"),
             "padding_config": L(None),
-            "scales_tensor": L(None),
-            "fp8_scaled_input": L(False),
             "dispatch_group_size": L(8),
             "experts_per_chip": L(4),
             "num_routed_experts": L(128),
@@ -242,7 +240,6 @@ def moe_forward(r, overlap, fuse):
             "cluster_axis": L(0),
             "num_links": L(2),
             "topology": L("Linear"),
-            "fp8_output": L(False),
             "subdevice_id": L("dispatch sub-device (id 0, row 0)" if overlap else None),
             "num_workers_per_sender": E("TtDispatchModule default"),
         },
@@ -283,7 +280,7 @@ def moe_forward(r, overlap, fuse):
     )
     g(
         "ttnn.experimental.deepseek_prefill.combine",
-        DS + "tt_combine.py:144",
+        DS + "tt_combine.py:122",
         r,
         [E("expert outputs"), E("dispatch metadata"), E("expert_token_counts"), E("expert_region_offsets")],
         {
@@ -296,7 +293,6 @@ def moe_forward(r, overlap, fuse):
             "topology": L("Linear"),
             "memory_config": M(),
             "init_zeros": E("TtCombineModule default"),
-            "use_fp8_combine": L(False),
         },
         [E("combine output [1, 128, 4, 6144] per chip (assumed)")],
         ccl=ccl(0, 1),
