@@ -94,20 +94,9 @@ constexpr bool cb_init_write = false;
 
 using namespace ckernel;
 
-// TRISC0 parks once idle only on Blackhole, where a parked TRISC's clock gater stops its clock. On Wormhole the clock
-// keeps running, so parking TRISC0 would save nothing and its wake path costs launch latency; TRISC0 keeps polling
-// there. Defined the same in brisc.cc and trisc.cc.
-#if defined(ARCH_BLACKHOLE)
-constexpr bool TRISC0_PARKS_WHEN_IDLE = true;
-#else
-constexpr bool TRISC0_PARKS_WHEN_IDLE = false;
-#endif
-
-// Parks this TRISC on a read of its own PC buffer until BRISC pushes to it (wake_triscs() in brisc.cc). While the
-// buffer is empty the read blocks, and with this TRISC's clock gater enabled its clock stops
-// (tt-isa-documentation TensixTile/ClockGating.md, idle RISCV cores). The instruction after the load must not be a
-// branch or jump, or instruction fetch keeps the clock running, so the load is followed by an instruction that uses
-// its result. The push only wakes the TRISC: what to do next is read from subordinate_sync.
+// Parks this TRISC on a read of its own PC buffer until BRISC pushes to it. The read blocks while the buffer is empty,
+// and the clock gater then stops the clock (TensixTile/ClockGating.md). The next instruction must not be a branch, or
+// instruction fetch keeps the clock running, so it uses the loaded value.
 inline __attribute__((always_inline)) void park_on_pc_buf() {
     uint32_t doorbell;
     asm volatile(
@@ -118,13 +107,8 @@ inline __attribute__((always_inline)) void park_on_pc_buf() {
         : "memory");
 }
 
-// Invalidates this TRISC's own instruction cache. BRISC invalidates every core's cache once a launch's kernels are in
-// L1 (brisc.cc), but a TRISC parked on its PC buffer has its clock stopped then, and the invalidate doesn't reach
-// it: on Blackhole the TRISC went on to run the previous launch's kernel text from its cache, and hung (not seen with
-// the TRISC clock gaters disabled). So the TRISC invalidates again once it is awake, before it reads anything of the
-// launch. Loading the register back waits for the write (tt-isa-documentation BabyRISCV/MemoryOrdering.md).
-// Instructions already in the pipeline are firmware, which does not change between launches, so no padding is needed
-// (BabyRISCV/InstructionCache.md).
+// Invalidates this TRISC's own instruction cache. BRISC's invalidate doesn't reach a TRISC whose clock is stopped, so
+// on Blackhole a woken TRISC ran the previous launch's kernel and hung. Loading the register back waits for the write.
 inline __attribute__((always_inline)) void invalidate_own_icache() {
     volatile tt_reg_ptr uint32_t* const ic_invalidate =
         reinterpret_cast<volatile tt_reg_ptr uint32_t*>(TENSIX_CFG_BASE) + RISCV_IC_INVALIDATE_InvalidateAll_ADDR32;
@@ -199,15 +183,11 @@ int main(int argc, char* argv[]) {
                 __builtin_riscv_pause();
             }
         } else if constexpr (COMPILE_FOR_TRISC == 0) {
-            // TRISC0 also clears the sync registers after every launch, and waking it from a park for each of those
-            // put the wake between back-to-back launches (+30 ns per traced single-core launch on Blackhole). So it
-            // polls while launches keep coming and parks only once it has polled TRISC0_IDLE_POLLS times with nothing
-            // to do; BRISC pushes its PC buffer only while trisc0_parked is set, so a busy TRISC0 costs BRISC nothing.
-            // No lost wakeup: TRISC0 sets the flag and then checks for a message; BRISC stores the message and then
-            // checks the flag (for GO at once, for INIT only if TRISC0 hasn't answered it well into the next launch).
-            // Each waits for its store to land before its check, so at least one of them sees the other's store. Where
-            // both do, BRISC pushes for a message TRISC0 handles without parking, and that push makes a later park
-            // return at once; TRISC0 then parks again.
+            // TRISC0 also clears the sync registers after every launch, so it polls while launches keep coming and
+            // parks only after TRISC0_IDLE_POLLS idle polls (parking between launches cost +30 ns per launch).
+            // No lost wakeup: TRISC0 sets trisc0_parked, then checks for a message; BRISC stores the message, then
+            // checks the flag. Each waits for its store to land first, so at least one sees the other's. An extra
+            // push only makes a later park return at once.
             constexpr uint32_t TRISC0_IDLE_POLLS = 32768;
             uint32_t idle_polls = 0;
             while (true) {
@@ -247,13 +227,11 @@ int main(int argc, char* argv[]) {
                     parked_since_go = true;
                 }
                 mailboxes->trisc0_parked = 0;
-                // Then re-read the message. With none (an extra push, or a simulator where the park doesn't block),
-                // TRISC0 sets the flag and parks again at once.
+                // Then re-read the message; with none (an extra push), park again.
             }
         } else {
-            // BRISC pushes once for every GO it writes to trisc_run, after the write has landed, and this loop parks
-            // once for every GO it reads. So a push is never missed: one that arrives before the park makes the park
-            // return at once.
+            // BRISC pushes once per GO, after the GO has landed, and this loop parks once per GO, so no push is
+            // missed: one that arrives early makes the park return at once.
             while (true) {
                 park_on_pc_buf();
                 invalidate_l1_cache();
@@ -261,9 +239,7 @@ int main(int argc, char* argv[]) {
                     invalidate_own_icache();
                     break;
                 }
-                // Rare on hardware (an extra push, e.g. one left queued across a soft reset); every pass where the
-                // park doesn't block (a simulator that doesn't model it), and the pause (Zihintpause) then lets ttsim
-                // stop stepping the core.
+                // An extra push, e.g. one left queued across a soft reset. The pause lets ttsim stop stepping the core.
                 __builtin_riscv_pause();
             }
         }

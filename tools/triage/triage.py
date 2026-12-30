@@ -1017,14 +1017,10 @@ def _patch_risc_debug() -> None:
 
 def _ungate_trisc_clocks(context: Context) -> None:
     """
-    Turns the Tensix clock gaters off on every Blackhole Tensix tile, so the debug interface reaches parked TRISCs for
-    the rest of triage. tt-metal's firmware parks idle TRISC1 and TRISC2 on their PC buffers, where their gaters
-    (RISCV_DEBUG_REG_CG_CTRL_EN bits 10-12) stop their clocks, and the debug interface never completes a request to a
-    core whose clock is stopped (tt-isa-documentation Blackhole DebugInterface.md, "Clock gating").
-
-    Writes 0, so it never turns a gater on whatever the chip's firmware set, and doesn't read the register first. The
-    gaters stay off until the chip is reset, which costs only power on a device being triaged. Simulators are skipped:
-    they don't gate clocks, and ttsim aborts on a register write it doesn't model.
+    Turns the Tensix clock gaters off on every Blackhole Tensix tile, so the debug interface can reach TRISCs parked
+    on their PC buffers: it can't reach a core whose clock is stopped (tt-isa-documentation Blackhole
+    DebugInterface.md, "Clock gating"). Writes 0 without reading first; the gaters stay off until the chip is reset.
+    Simulators are skipped: they don't gate clocks, and ttsim stops on a register write it doesn't model.
     """
     for device in context.devices.values():
         if not device.is_blackhole() or context.umd_api.get_device(device.id).is_simulation:

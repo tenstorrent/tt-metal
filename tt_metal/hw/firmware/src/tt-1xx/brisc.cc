@@ -470,11 +470,9 @@ inline void deassert_ncrisc_trisc() {
     deassert_all_reset();
 }
 
-// Waits until the messages BRISC has stored to subordinate_sync, the last of them to `last`, have reached L1. A load
-// waits for an earlier store only if it starts at the same address on Wormhole (overlapping is enough on Blackhole),
-// so this loads back the last byte stored, and using the value waits for the load. subordinate_sync's bytes share
-// one 16-byte column, whose stores reach L1 in program order, so the earlier ones have landed too
-// (tt-isa-documentation BabyRISCV/MemoryOrdering.md).
+// Waits until BRISC's stores to subordinate_sync, the last one to `last`, have reached L1. On Wormhole a load waits
+// only for a store to the same start address, so load back the last byte stored; stores to one 16-byte column land in
+// order, so the earlier ones have too (BabyRISCV/MemoryOrdering.md).
 inline void wait_for_sync_stores(volatile tt_l1_ptr uint8_t* last) {
     uint32_t landed;
     asm volatile("lbu %[landed], 0(%[last])\n\tand x0, x0, %[landed]"
@@ -483,9 +481,8 @@ inline void wait_for_sync_stores(volatile tt_l1_ptr uint8_t* last) {
                  : "memory");
 }
 
-// Wakes the TRISCs in `trisc_mask` (bit i = TRISCi), which park on their PC buffers (trisc.cc). The push only wakes
-// them, and they then read subordinate_sync, so call this once the message stored there has landed
-// (wait_for_sync_stores()): a PC buffer write isn't ordered after earlier L1 stores (BabyRISCV/PCBufs.md).
+// Wakes the TRISCs in `trisc_mask` (bit i = TRISCi) parked on their PC buffers. Call once the message in
+// subordinate_sync has landed (wait_for_sync_stores()): a PC buffer write isn't ordered after L1 stores.
 inline void wake_triscs(uint32_t trisc_mask) {
     for (uint32_t trisc = 0; trisc < 3; trisc++) {
         if (trisc_mask & (1u << trisc)) {
@@ -494,17 +491,8 @@ inline void wake_triscs(uint32_t trisc_mask) {
     }
 }
 
-// TRISC0 parks once idle only on Blackhole, where a parked TRISC's clock gater stops its clock. On Wormhole the clock
-// keeps running, so parking TRISC0 would save nothing and its wake path costs launch latency; TRISC0 keeps polling
-// there. Defined the same in brisc.cc and trisc.cc.
-#if defined(ARCH_BLACKHOLE)
-constexpr bool TRISC0_PARKS_WHEN_IDLE = true;
-#else
-constexpr bool TRISC0_PARKS_WHEN_IDLE = false;
-#endif
-
-// Pushes TRISC0's PC buffer if TRISC0 is parked. Call once the message to TRISC0 has landed (wait_for_sync_stores()):
-// TRISC0 sets mailboxes->trisc0_parked and then checks for a message, so one of the two sides sees the other's store.
+// Pushes TRISC0's PC buffer if it is parked. Call once the message to TRISC0 has landed: TRISC0 sets trisc0_parked
+// before checking for a message, so one side always sees the other's store.
 inline void wake_trisc0_if_parked() {
     invalidate_l1_cache();
     if (mailboxes->trisc0_parked) {
@@ -513,12 +501,9 @@ inline void wake_trisc0_if_parked() {
 }
 
 inline void run_triscs(uint32_t enables) {
-    // Wait for init_sync_registers to complete. TRISC0 polls for the request while launches keep coming, so it is
-    // done by now or about to be. Where TRISC0 parks once idle, it may instead have parked without seeing the
-    // request, having set trisc0_parked first, so after a wait far longer than the request takes, wake it. Checking
-    // here rather than with the request keeps the load-back off the end of every launch (+45 ns per traced
-    // single-core launch on Blackhole), and only after the wait keeps it off launches that find TRISC0 still busy
-    // (checking at once cost +11 ns per traced single-core launch, measured on Wormhole).
+    // Wait for init_sync_registers to complete. A parked TRISC0 may have missed the request, so after a long wait,
+    // wake it. Checking only here, after the wait, keeps the check off normal launches (+45 ns per traced
+    // single-core launch on Blackhole when done with the request).
     [[maybe_unused]] uint32_t wait_polls = 0;
     while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
         if constexpr (TRISC0_PARKS_WHEN_IDLE) {
@@ -535,7 +520,7 @@ inline void run_triscs(uint32_t enables) {
         subordinate_sync->trisc0 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc1 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc2 = RUN_SYNC_MSG_GO;
-        // TRISC1 and TRISC2 are parked; TRISC0 polls while launches keep coming (trisc.cc).
+        // TRISC1 and TRISC2 are parked; TRISC0 polls while launches keep coming.
         wait_for_sync_stores(&subordinate_sync->trisc2);
         wake_triscs(0b110);
         if constexpr (TRISC0_PARKS_WHEN_IDLE) {

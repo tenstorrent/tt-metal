@@ -511,8 +511,7 @@ struct mailboxes_t {
                                                            // the 4 TRISCs per engine.
     volatile uint8_t fw_shared_globals_ready[MaxNumKernels];  // WAIT/GO per processor (Quasar DM kernel startup). +4
                                                               // for the 4 TRISCs per engine.
-    // Set by TRISC0 while it is parked on its PC buffer, so BRISC pushes the buffer only then (tt-1xx brisc.cc and
-    // trisc.cc). Written only by TRISC0 firmware. Blackhole only; unused on Wormhole (TRISC0_PARKS_WHEN_IDLE).
+    // Set by TRISC0 firmware while it is parked on its PC buffer, so BRISC pushes the buffer only then. Blackhole only.
     volatile uint8_t trisc0_parked;
     struct watcher_msg_t watcher;
     struct DevicePrintMemoryLayout dprint_buf;  // CODEGEN:skip
