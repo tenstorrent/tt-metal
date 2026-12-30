@@ -270,9 +270,9 @@ prefill and in the engine; K = 0 turns media off.
 ### Kimi K3 / K3.1
 
 - Images and video.
-- MoonViT-V2 on a `1x4` Blackhole ring with ring attention. Every item is padded to 73,728 patch rows and replays one
-  encoder trace, then one small merge-and-project trace per frame count (1 for an image, up to 4 for a video
-  segment).
+- MoonViT-V2 on a `1x4` Blackhole ring with ring attention. Every item is padded to the shortest of three lengths
+  that holds it, 6,144, 24,576 or 73,728 patch rows, and replays that length's encoder trace, then its small
+  merge-and-project trace of the item's frame count (1 for an image, up to 4 for a video segment).
 - Image resize is the processor's own (not `smart_resize`), with black padding to a multiple of 28 and alpha
   composited onto a chessboard in `prepare_image`.
 - Video sampling is up to 8 frames a second and at most 640 frames, grouped in fours; each frame is resized at a

@@ -101,7 +101,7 @@ def test_media_manifest_serves_the_longest_video_of_the_smallest_served_segments
     minimum is smaller: one chunk of those segments (57 refs) fits, and four do not, so the engine holds chunks back
     from such a forward."""
     from models.demos.common.prefill.prefill_chunk import decode_media_refs, pack_forward_metadata, validate_media_refs
-    from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
+    from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
 
     env = _manifest_env("kimi_k3_1_media")
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
