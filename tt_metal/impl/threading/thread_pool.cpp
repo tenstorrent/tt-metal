@@ -278,8 +278,8 @@ uint32_t reserve_cpu_for_physical_device(
     if (physical_device_id && *physical_device_id < cluster.number_of_devices() &&
         cluster.get_target_device_type() == tt::TargetDevice::Silicon &&
         !MetalContext::instance(context_id).rtoptions().get_simulator_enabled()) {
-        static const std::unordered_map<std::string, DeviceSlot> host_slots = device_slots(host_pcie_device_numa_nodes(
-            "/sys/bus/pci/devices", numa_available() != -1 && numa_max_node() == 0));
+        static const std::unordered_map<std::string, DeviceSlot> host_slots = device_slots(
+            host_pcie_device_numa_nodes("/sys/bus/pci/devices", numa_available() != -1 && numa_max_node() == 0));
         // Guarded by placement.mutex.
         static std::unordered_map<int, std::optional<std::string>> addresses;
         const auto& pcie_devices = cluster.get_chips_with_mmio();

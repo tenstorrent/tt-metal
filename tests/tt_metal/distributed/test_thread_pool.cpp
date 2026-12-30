@@ -278,8 +278,9 @@ TEST(ThreadPoolTest, DeviceCpuBlock) {
 class FakePciDevices {
 public:
     FakePciDevices() :
-        dir_(std::filesystem::temp_directory_path() /
-             ("tt_thread_pool_pci_" + std::to_string(getpid()) + "_" + std::to_string(next_id_++))) {
+        dir_(
+            std::filesystem::temp_directory_path() /
+            ("tt_thread_pool_pci_" + std::to_string(getpid()) + "_" + std::to_string(next_id_++))) {
         std::filesystem::create_directories(dir_);
     }
     ~FakePciDevices() {
@@ -332,8 +333,7 @@ TEST(ThreadPoolTest, DeviceBlocksKeepProcessesApart) {
     for (const std::vector<std::string>& process_devices :
          {std::vector<std::string>{"0000:01:00.0", "0000:81:00.0"},
           std::vector<std::string>{"0000:41:00.0", "0000:c1:00.0"}}) {
-        const auto slots =
-            thread_binding::device_slots(thread_binding::host_pcie_device_numa_nodes(pci.dir(), false));
+        const auto slots = thread_binding::device_slots(thread_binding::host_pcie_device_numa_nodes(pci.dir(), false));
         // Each process counts only its own workers, as cpu_placement() does.
         std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
         for (int pool_index = 0; pool_index < 2; pool_index++) {
