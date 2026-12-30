@@ -1430,18 +1430,23 @@ Rsqrt:
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: 0.0}, {low: 0.0, high: .inf, ulp: 14750}]}
 ScalarAdd:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 1}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0}
 ScalarDiv:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0}
 ScalarMul:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0}
 ScalarRsub:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0}
 ScalarSub:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 1}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0}
 Selu:
 - {input: Float16, output: Float16, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 4}]}

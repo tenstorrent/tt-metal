@@ -19,18 +19,17 @@ mean(MATH_ISOLATE), and the math ELF size is TEXT_SIZE(MATH_ISOLATE).
 """
 
 import pytest
+from helpers.format_config import DataFormat
 from helpers.llk_params import MathOperation
-from helpers.param_config import parametrize
+from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_sfpu_binop_scalar import (
+    SFPU_BINOP_SCALAR_INT_SWEEP,
     SFPU_BINOP_SCALAR_SWEEP,
     _run_sfpu_binop_scalar,
 )
 
-
-@pytest.mark.perf
-@parametrize(
-    **SFPU_BINOP_SCALAR_SWEEP,
+_PERF_AXES = dict(
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[16],
     # Retained as a schema-v3 catalog column; the kernel uses 8 iterations per face.
@@ -38,6 +37,10 @@ from test_sfpu_binop_scalar import (
     input_dimensions=[[128, 64]],  # tile_cnt: 8
     is_perf=[True],
 )
+
+
+@pytest.mark.perf
+@parametrize(**SFPU_BINOP_SCALAR_SWEEP, **_PERF_AXES)
 def test_perf_sfpu_binop_scalar(
     perf_report,
     formats,
@@ -59,6 +62,42 @@ def test_perf_sfpu_binop_scalar(
         mathop,
         scalar=scalar,
         vector_mode=vector_mode,
+        input_dimensions=input_dimensions,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        iterations=iterations,
+    )
+
+
+# UInt32 runs the same instructions as Int32, and only the wide scalar needs every constant Mul loads.
+_INT_PERF_SWEEP = {
+    **SFPU_BINOP_SCALAR_INT_SWEEP,
+    "formats": input_output_formats([DataFormat.Int32]),
+    "scalar": SFPU_BINOP_SCALAR_INT_SWEEP["scalar"][-1:],
+}
+
+
+@pytest.mark.perf
+@parametrize(**_INT_PERF_SWEEP, **_PERF_AXES)
+def test_perf_sfpu_binop_scalar_int(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    scalar,
+    loop_factor,
+    iterations,
+    input_dimensions,
+    run_types,
+    is_perf,
+):
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc,
+        mathop,
+        scalar=scalar,
         input_dimensions=input_dimensions,
         is_perf=is_perf,
         perf_report=perf_report,

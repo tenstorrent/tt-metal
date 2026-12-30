@@ -6671,8 +6671,7 @@ class TernarySFPUGolden:
 
 @register_golden
 class ScalarBinopGolden:
-    """Golden for the float unary-with-scalar binops in binop_with_unary.h
-    (add / sub / mul / div / rsub).
+    """Golden for the unary-with-scalar binops (add / sub / mul / div / rsub).
 
     Each is element-wise on a single operand plus a scalar, so — like the
     other SFPU element-wise goldens — no tilize is needed: the kernel copies
@@ -6687,7 +6686,30 @@ class ScalarBinopGolden:
         rsub: out = s - x      (kernel rounds fp32->bf16 RNE for a 16-bit dest;
                                 the final cast to a bf16 output format is RNE
                                 and reproduces it)
+
+    An integer format wraps modulo 2**32 and has no div; its value_bits are the scalar itself.
     """
+
+    @staticmethod
+    def _integer(operation, operand_a, value_bits, data_format):
+        # Signed operands keep the int64 product exact, and the low 32 bits do not depend on the sign.
+        a = operand_a.flatten().to(torch.int64)
+        a = (a + 2**31) % 2**32 - 2**31
+        value = wrap_int32(value_bits)
+
+        if operation == MathOperation.ScalarAdd:
+            result = a + value
+        elif operation == MathOperation.ScalarSub:
+            result = a - value
+        elif operation == MathOperation.ScalarMul:
+            result = a * value
+        elif operation == MathOperation.ScalarRsub:
+            result = value - a
+        else:
+            raise ValueError(f"Unsupported integer scalar binop operation: {operation}")
+
+        lowest = -(2**31) if data_format == DataFormat.Int32 else 0
+        return ((result - lowest) % 2**32 + lowest).to(format_dict[data_format])
 
     def __call__(
         self,
@@ -6697,6 +6719,9 @@ class ScalarBinopGolden:
         data_format: DataFormat,
         dest_acc: DestAccumulation,
     ):
+        if data_format.is_integer():
+            return self._integer(operation, operand_a, value_bits, data_format)
+
         # Decode the scalar the same way the kernel does (Converter::as_float).
         value = struct.unpack("<f", struct.pack("<I", value_bits & 0xFFFFFFFF))[0]
 

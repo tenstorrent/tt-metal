@@ -23,9 +23,8 @@ static constexpr ckernel::DstSync DST_SYNC_MODE        = ckernel::DstSync::SyncH
 static constexpr std::uint32_t MAX_TILES_DEST          = ckernel::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
 static constexpr ckernel::BroadcastType BROADCAST_TYPE = ckernel::BroadcastType::NONE;
 
-// binop_with_scalar is float-only (add/sub/mul/div/rsub). All tested formats
-// (Float32, Float16_b, Bfp8_b) pass through untouched; anything unexpected
-// falls back to a raw 16-bit (UInt16) move so the harness still links.
+// All tested formats pass through untouched; anything unexpected falls back to a raw 16-bit
+// (UInt16) move so the harness still links.
 static constexpr std::uint8_t resolve_binop_format(std::uint8_t in)
 {
     switch (static_cast<DataFormat>(in))
@@ -33,6 +32,8 @@ static constexpr std::uint8_t resolve_binop_format(std::uint8_t in)
         case DataFormat::Float32:
         case DataFormat::Bfp8_b:
         case DataFormat::Float16_b:
+        case DataFormat::Int32:
+        case DataFormat::UInt32:
             return in;
         default:
             return static_cast<std::uint8_t>(DataFormat::UInt16);
@@ -103,7 +104,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 using namespace ckernel;
 
 #include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
+#include "llk_sfpu/ckernel_sfpu_rsub_int32.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+
+constexpr DataFormat DEST_FORMAT = static_cast<DataFormat>(UNPACK_A_IN);
+constexpr bool IS_INTEGER        = DEST_FORMAT == DataFormat::Int32 || DEST_FORMAT == DataFormat::UInt32;
+
+// The perf catalog records the 32 iterations of a whole tile, which are 8 for each face.
+constexpr int FACE_ITERATIONS = std::min(ITERATIONS, 8);
 
 void run_kernel(RUNTIME_PARAMETERS)
 {
@@ -112,16 +120,35 @@ void run_kernel(RUNTIME_PARAMETERS)
 
     auto run_scalar_binop = [](std::uint32_t dst_index)
     {
-        // VECTOR_MODE selects the faces, as the production add_unary_tile / mul_unary_tile
-        // vector_mode argument does: RC all four, R faces 0 and 1, C faces 0 and 2.
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            is_fp32_dest_acc_en,
-            calculate_binop_with_scalar,
-            (APPROX_MODE, SFPU_BINOP_MODE, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
-            dst_index,
-            VECTOR_MODE,
-            SFPU_UNARY_SCALAR);
+        // VECTOR_MODE and FACE_ITERATIONS select the region, as the production add_unary_tile arguments do.
+        if constexpr (!IS_INTEGER)
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                is_fp32_dest_acc_en,
+                calculate_binop_with_scalar,
+                (APPROX_MODE, SFPU_BINOP_MODE, FACE_ITERATIONS, is_fp32_dest_acc_en),
+                dst_index,
+                VECTOR_MODE,
+                SFPU_UNARY_SCALAR);
+        }
+        else if constexpr (SFPU_BINOP_MODE == sfpu::ADD)
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_add_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
+        }
+        else if constexpr (SFPU_BINOP_MODE == sfpu::SUB)
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sub_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
+        }
+        else if constexpr (SFPU_BINOP_MODE == sfpu::MUL)
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_mul_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
+        }
+        else if constexpr (SFPU_BINOP_MODE == sfpu::RSUB)
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_rsub_scalar_int32, (APPROX_MODE, FACE_ITERATIONS), dst_index, VECTOR_MODE, SFPU_UNARY_SCALAR);
+        }
     };
 
     {
@@ -131,6 +158,10 @@ void run_kernel(RUNTIME_PARAMETERS)
         _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BROADCAST_TYPE, is_int_fpu_en, PackMode::Default>(
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), MATH_FMT);
         llk_math_eltwise_unary_sfpu_init<SfpuType::unused, is_fp32_dest_acc_en>();
+        if constexpr (IS_INTEGER && SFPU_BINOP_MODE == sfpu::MUL)
+        {
+            sfpu::mul_int32_unary_init<APPROX_MODE>();
+        }
         PROFILER_SYNC();
     }
     {
