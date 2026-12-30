@@ -225,7 +225,7 @@ Once the [TTNN factory concept prerequisite](#ttnn-factory-concept-prerequisite)
 
 - **`ProgramSpecFactoryConcept`** — one spec across the mesh; the framework refreshes tensor bindings on a cache hit.
 - **`CustomProgramSpecFactoryConcept`** — one spec across the mesh; on a cache hit the op's translated `override_runtime_arguments` replaces the binding refresh. Name its `file:line` in the brief.
-- **`MeshWorkloadSpecFactoryConcept`** — a spec per mesh coordinate or range (`Execution Model` is `MPMD` or `SPMD (+ per-device args)`). Name the ported-from per-coordinate entry point's `file:line`, what varies per coordinate, and the `override_runtime_arguments` if there is one. This concept has no slot for op-owned tensors: an op with `Op-owned tensors? == "yes"` is RED ([ttnn_factory — Feasibility gate](../shared/ttnn_factory.md#feasibility-gate)). Op-owned `GlobalSemaphore`s are fine here. For an op that talks to the fabric or binds `GlobalSemaphore`s, read [Porting CCL ops](../shared/ccl_port.md) before writing the brief, and say in it which of its constructs the op uses.
+- **`MeshWorkloadSpecFactoryConcept`** — a spec per mesh coordinate or range (`Execution Model` is `MPMD` or `SPMD (+ per-device args)`). Name the ported-from per-coordinate entry point's `file:line`, what varies per coordinate, and the `override_runtime_arguments` if there is one. This concept has no slot for op-owned tensors: an op with `Op-owned tensors? == "yes"` is RED ([ttnn_factory — Feasibility gate](../shared/ttnn_factory.md#feasibility-gate)). Op-owned `GlobalSemaphore`s are fine here. For an op that talks to the fabric, binds `GlobalSemaphore`s, or uses an `H2DSocket` or a `D2HSocket`, read [Porting CCL ops](../shared/ccl_port.md) before writing the brief, and say in it which of its constructs the op uses.
 
 Any other value on a cleared row is a **recipe gap**, not a broken sheet: record it in *Recipe notes*, quote the cell, and raise it with the readiness-sheet owner as a question.
 
@@ -625,7 +625,6 @@ Opens with a **status summary** grouped Prereqs / Feature Support / TTNN Readine
   | GlobalSemaphore in a compute kernel | RED / N/A | |
   | Caller GlobalSemaphore not re-applied on a cache hit | RED / N/A | routed to the op owner |
   | RPCM with per-route or auto-selected links | RED / N/A | |
-  | H2D / D2H socket | RED / N/A | |
   | Fused CCL op signalers | RED / N/A | |
 
 - **CB endpoints (GATE-free):** <every CB is either legal (1 producer, 1 consumer) or carries a port-time disposition — **self-loop** (one toucher: single-ended / sync-free, legal on Gen1 for compute *and* DM), **1P+1C assignment** (two touchers, e.g. a dual-instance work-split — bind one PRODUCER, one CONSUMER, no flag) with its `(CB, config)` list, **multi-binding advanced-option flag** (genuine ≥2 of a role the census can't relabel — ≥3 touchers or FIFO-doubling; hidden-2nd-writer or multi-reader face) with its `(CB, config)` list, a **dead-CB drop** (zero endpoints in *every* config) @ `file:line`, or a **conditional DFB** (zero endpoints in some configs, live in others — name both). Nothing here blocks a Gen1 port. **Deferred** (re-evaluate post–Device 2.0) if the Device 2.0 gate is RED.>
@@ -860,18 +859,6 @@ If you find no concrete non-zero usage in the op being ported, this rule is gree
 **Recognition — false-positive guard**: `{link}` or the same link for every route ports. A `FabricConnectionManager`'s forward and backward sides on different links port (one spec per side). So does `append_fabric_connection_rt_args` called per destination.
 
 **Action**: STOP at ProgramFactory granularity.
-
-### H2D / D2H socket — UNSUPPORTED
-
-**Status**: Not yet supported. An `H2DSocket` streams data from the host to one device core over PCIe, and a `D2HSocket` streams data from one device core to the host. The socket's config buffer address reaches the kernel as a runtime arg, and Metal 2.0 has no parameter type for these sockets.
-
-**Recognition — definitely this feature**: `H2DSocket` or `D2HSocket` in the factory or attributes, and its `get_config_buffer_address()` in a kernel arg; kernel-side `create_receiver_socket_interface` (H2D) or `create_sender_socket_interface` (D2H) on that address.
-
-**Recognition — false-positive guard**: a device-to-device `MeshSocket` is not this feature. Its kernels call the same socket functions, but it ports through a `MeshSocketParameter` binding ([Porting CCL ops](../shared/ccl_port.md#meshsockets)).
-
-**Action**: STOP at ProgramFactory granularity.
-
-**Examples in the wild**: `experimental/ccl/send_recv_async/recv_async_h2d/`, `experimental/ccl/send_recv_async/send_async_d2h/`.
 
 ### Fused CCL op signalers — UNSUPPORTED
 
