@@ -31,11 +31,9 @@ from ttml.jobs import (
     registered_components,
     trainable_models,
 )
-from ttml.jobs.config import check_optimizer, read_device
+from ttml.jobs.config import read_device
 from ttml.jobs.device import plan_mesh
-from ttml.jobs.model import check_model_options
 from ttml.jobs.presets import builtin_models_dir, builtin_presets_dir
-from ttml.jobs.strategies import sft as sft_strategy
 
 PRESET = {
     "preset": {
@@ -106,9 +104,6 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
             optimizer=optimizer,
         )
         settings = read_config(apply_preset(preset, job))
-        check_optimizer(settings.optimizer)
-        sft_strategy.check(settings)
-        check_model_options(settings.model)
         assert list(settings.device.mesh_shape) == list(preset.device_config["mesh_shape"]), preset.name
         assert settings.model.provider == "hf", preset.name
         assert settings.model.runner_type == preset.runner_type, preset.name
@@ -124,7 +119,6 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
                 "up_proj",
                 "down_proj",
             ), preset.name
-        plan_mesh(settings.device).check_batch(settings.data.batch_size, "training_config.batch_size")
         too_long = _job(
             preset.model_id,
             lora=preset.method == "lora",
@@ -496,18 +490,32 @@ def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registr
     with expect_error(TypeError, "does not support item assignment"):
         preset.model_options["variant"] = "mutated"  # type: ignore[index]
 
-    settings = read_config(apply_preset(preset, _job()))
-    assert settings.model.provider == "my_bringup_provider"
-    assert settings.model.options == {"variant": "fast"}
-    assert settings.model.embedding_placement == "vocab_parallel"
-    assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
+    from jobs_test_helpers import restore_registries, snapshot_registries
+    from ttml.jobs import Block, register_model_provider
 
-    job_with_rev = _job()
-    job_with_rev["training_config"]["sft_config"]["model"] = {"revision": "v1", "provider": None, "options": {}}
-    settings_rev = read_config(apply_preset(preset, job_with_rev))
-    assert settings_rev.model.revision == "v1"
-    assert settings_rev.model.provider == "my_bringup_provider"
-    assert settings_rev.model.options == {"variant": "fast"}
+    class _VariantOpts(Block):
+        variant: str = "fast"
+
+    class _BringupProvider:
+        Options = _VariantOpts
+
+    saved_regs = snapshot_registries()
+    try:
+        register_model_provider("my_bringup_provider", _BringupProvider)
+        settings = read_config(apply_preset(preset, _job()))
+        assert settings.model.provider == "my_bringup_provider"
+        assert settings.model.options == {"variant": "fast"}
+        assert settings.model.embedding_placement == "vocab_parallel"
+        assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
+
+        job_with_rev = _job()
+        job_with_rev["training_config"]["sft_config"]["model"] = {"revision": "v1", "provider": None, "options": {}}
+        settings_rev = read_config(apply_preset(preset, job_with_rev))
+        assert settings_rev.model.revision == "v1"
+        assert settings_rev.model.provider == "my_bringup_provider"
+        assert settings_rev.model.options == {"variant": "fast"}
+    finally:
+        restore_registries(saved_regs)
 
     job_clash_provider = _job()
     job_clash_provider["training_config"]["sft_config"]["model"] = {"provider": "hf"}
@@ -555,51 +563,80 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
         preset.loss_options["scale"] = 1.0  # type: ignore[index]
 
     # Job omits optimizer.type and loss; both merge cleanly from the preset while preserving job lr.
-    job = _job(optimizer={"lr": 2.5e-4, "weight_decay": 0.01})
-    settings = read_config(apply_preset(preset, job))
-    assert settings.optimizer == {"type": "MyCustomOpt", "kahan_summation": True, "lr": 2.5e-4, "weight_decay": 0.01}
-    assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
-    assert settings.loss is not None
-    assert settings.loss.type == "my_custom_loss" and settings.loss.options == {"scale": 2.0}
-    assert settings.model.provider == "my_provider"
+    from jobs_test_helpers import restore_registries, snapshot_registries
+    import ttml
+    from ttml.jobs import Block, EmptyOptions, register_loss, register_model_provider
 
-    # Explicit None / empty options in job are treated as unset, matching sft_config.model.
-    job_unset = _job(optimizer={"type": None, "lr": 1e-4})
-    job_unset["training_config"]["sft_config"]["loss"] = {"type": None, "options": {}}
-    settings_unset = read_config(apply_preset(preset, job_unset))
-    assert settings_unset.optimizer["type"] == "MyCustomOpt"
-    assert settings_unset.loss is not None and settings_unset.loss.options == {"scale": 2.0}
+    class _CustomLossOpts(Block):
+        scale: float = 1.0
+        margin: float = 0.0
 
-    # Explicit clashes on pinned optimizer or loss keys are refused.
-    with expect_error(ValueError, r"sets training_config.optimizer \['type'\]: the job may not"):
-        apply_preset(preset, _job(optimizer={"type": "AdamW", "lr": 1e-4}))
-    with expect_error(ValueError, r"sets training_config.optimizer \['kahan_summation'\]: the job may not"):
-        apply_preset(preset, _job(optimizer={"lr": 1e-4, "kahan_summation": False}))
+    def _custom_loss(opts):
+        return lambda logits, batch: None
 
-    job_clash_loss = _job(optimizer={"lr": 1e-4})
-    job_clash_loss["training_config"]["sft_config"]["loss"] = {"type": "cross_entropy"}
-    with expect_error(ValueError, r"sets training_config.sft_config.loss \['type'\]: the job may not"):
-        apply_preset(preset, job_clash_loss)
+    _custom_loss.Options = _CustomLossOpts  # type: ignore[attr-defined]
 
-    job_clash_loss_opts = _job(optimizer={"lr": 1e-4})
-    job_clash_loss_opts["training_config"]["sft_config"]["loss"] = {"options": {"scale": 1.0}}
-    with expect_error(ValueError, r"sets training_config.sft_config.loss \['options'\]: the job may not"):
-        apply_preset(preset, job_clash_loss_opts)
+    class _MyProvider:
+        Options = EmptyOptions
 
-    # When preset pins only model.reduce_dtype (without master_dtype), job may still set master_dtype cleanly.
-    reduce_only = yaml.safe_load(yaml.safe_dump(PRESET))
-    reduce_only["preset"]["name"] = "test/reduce-only"
-    reduce_only["components"] = {"model": {"reduce_dtype": "float32"}, "loss": {"type": "my_custom_loss"}}
-    p_reduce = register_preset(reduce_only)
-    job_prec_and_loss = _job(precision={"master_dtype": "float32"})
-    job_prec_and_loss["training_config"]["sft_config"]["loss"] = {"options": {"margin": 0.5}}
-    s_reduce = read_config(apply_preset(p_reduce, job_prec_and_loss))
-    assert s_reduce.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
-    assert (
-        s_reduce.loss is not None
-        and s_reduce.loss.type == "my_custom_loss"
-        and s_reduce.loss.options == {"margin": 0.5}
-    )
+    saved_regs = snapshot_registries()
+    try:
+        register_model_provider("my_provider", _MyProvider)
+        register_loss("my_custom_loss", _custom_loss)
+        ttml.optimizers.register_optimizer("MyCustomOpt", lambda cfg, params: None)
+
+        job = _job(optimizer={"lr": 2.5e-4, "weight_decay": 0.01})
+        settings = read_config(apply_preset(preset, job))
+        assert settings.optimizer == {
+            "type": "MyCustomOpt",
+            "kahan_summation": True,
+            "lr": 2.5e-4,
+            "weight_decay": 0.01,
+        }
+        assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
+        assert settings.loss is not None
+        assert settings.loss.type == "my_custom_loss" and settings.loss.options == {"scale": 2.0}
+        assert settings.model.provider == "my_provider"
+
+        # Explicit None / empty options in job are treated as unset, matching sft_config.model.
+        job_unset = _job(optimizer={"type": None, "lr": 1e-4})
+        job_unset["training_config"]["sft_config"]["loss"] = {"type": None, "options": {}}
+        settings_unset = read_config(apply_preset(preset, job_unset))
+        assert settings_unset.optimizer["type"] == "MyCustomOpt"
+        assert settings_unset.loss is not None and settings_unset.loss.options == {"scale": 2.0}
+
+        # Explicit clashes on pinned optimizer or loss keys are refused.
+        with expect_error(ValueError, r"sets training_config.optimizer \['type'\]: the job may not"):
+            apply_preset(preset, _job(optimizer={"type": "AdamW", "lr": 1e-4}))
+        with expect_error(ValueError, r"sets training_config.optimizer \['kahan_summation'\]: the job may not"):
+            apply_preset(preset, _job(optimizer={"lr": 1e-4, "kahan_summation": False}))
+
+        job_clash_loss = _job(optimizer={"lr": 1e-4})
+        job_clash_loss["training_config"]["sft_config"]["loss"] = {"type": "cross_entropy"}
+        with expect_error(ValueError, r"sets training_config.sft_config.loss \['type'\]: the job may not"):
+            apply_preset(preset, job_clash_loss)
+
+        job_clash_loss_opts = _job(optimizer={"lr": 1e-4})
+        job_clash_loss_opts["training_config"]["sft_config"]["loss"] = {"options": {"scale": 1.0}}
+        with expect_error(ValueError, r"sets training_config.sft_config.loss \['options'\]: the job may not"):
+            apply_preset(preset, job_clash_loss_opts)
+
+        # When preset pins only model.reduce_dtype (without master_dtype), job may still set master_dtype cleanly.
+        reduce_only = yaml.safe_load(yaml.safe_dump(PRESET))
+        reduce_only["preset"]["name"] = "test/reduce-only"
+        reduce_only["components"] = {"model": {"reduce_dtype": "float32"}, "loss": {"type": "my_custom_loss"}}
+        p_reduce = register_preset(reduce_only)
+        job_prec_and_loss = _job(precision={"master_dtype": "float32"})
+        job_prec_and_loss["training_config"]["sft_config"]["loss"] = {"options": {"margin": 0.5}}
+        s_reduce = read_config(apply_preset(p_reduce, job_prec_and_loss))
+        assert s_reduce.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
+        assert (
+            s_reduce.loss is not None
+            and s_reduce.loss.type == "my_custom_loss"
+            and s_reduce.loss.options == {"margin": 0.5}
+        )
+    finally:
+        restore_registries(saved_regs)
 
     # Job omitting optimizer entirely inherits a complete preset-pinned optimizer; non-mapping job optimizer / loss
     # and non-finite model.options are refused; strategy mismatch (missing/non-mapping sft_config or foreign strategy)
