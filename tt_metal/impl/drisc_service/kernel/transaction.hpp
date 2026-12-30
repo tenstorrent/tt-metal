@@ -23,10 +23,11 @@ struct alignas(64) Transaction {
     uint8_t stream_fan;   // 0/1 = single-receiver; 2..8 = contiguous scatter across stream_fan receivers
     uint8_t stream_noc;   // NIU index (0 or 1) for CMD_STREAM posted writes & SENT atomics
     bool last_of_cmd;
-    bool dma_read_pending;  // a DMA read leg that has not landed
-    bool noc_read_pending;  // a NoC read leg that has not landed
-    bool dma_write;         // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
-    uint8_t krow_rows;      // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
+    bool dma_read_pending;         // a DMA read leg that has not landed
+    bool noc_read_pending;         // a NoC read leg that has not landed
+    bool dma_write;                // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
+    uint8_t noc0_write_vc_plus_1;  // abi::DevicePacing's
+    uint8_t krow_rows;             // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
 };
 static_assert(sizeof(Transaction) == 64, "Transaction must be power-of-two sized for shift indexing");
 
