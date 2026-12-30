@@ -215,11 +215,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/polynorm_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_program_factory.cpp
-    # QKV causal conv1d + SiLU backward
     # Grouped dynamic causal conv (fused forward & backward)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/grouped_dynamic_conv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_program_factory.cpp
+    # QKV causal conv1d + SiLU backward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/qkv_causal_conv1d_silu_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/device/qkv_causal_conv1d_silu_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/device/qkv_causal_conv1d_silu_bw_program_factory.cpp

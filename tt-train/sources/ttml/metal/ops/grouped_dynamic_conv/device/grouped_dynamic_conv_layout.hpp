@@ -6,8 +6,9 @@
 
 #include <cstdint>
 
-// Tile layout of the grouped dynamic conv's constants tensor ([1, 1, 32 * count, 32], one 32x32 tile per entry), shared
-// by the host (which builds it) and the kernels (which index it). K = kernel size, G = group size (32 % G == 0).
+// The grouped dynamic conv's constant 0/1 tiles, one 32x32 bf16 tile per entry. The reader builds them in L1 from the
+// op's compile-time args (K = kernel size, G = group size with 32 % G == 0, and the block size); the compute kernel
+// indexes them through this layout.
 //   shift_down(o), o in [1, K): S with S[i, i - o] = 1 when row i is at least o rows into its block; S @ x shifts the
 //                               rows of x down by o inside each block.
 //   shift_up(o),   o in [1, K): the transpose of shift_down(o).
@@ -40,5 +41,11 @@ struct ConstantsLayout {
         return 2U * (kernel_size - 1U) + group_size + 2U * kernel_size;
     }
 };
+
+// d base_kernel's work units: each channel tile's rows are split into `row_splits` runs of `rows_per_split(...)` row
+// tiles (the last may be shorter), and each run gives one fp32 partial that the host sums.
+constexpr uint32_t rows_per_split(uint32_t row_tiles, uint32_t row_splits) {
+    return (row_tiles + row_splits - 1U) / row_splits;
+}
 
 }  // namespace ttml::metal::ops::grouped_dynamic_conv

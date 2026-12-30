@@ -31,12 +31,51 @@ constexpr uint32_t kKernelCb = tt::CBIndex::c_5;
 constexpr uint32_t kShiftedCb = tt::CBIndex::c_6;
 constexpr uint32_t kTermCb = tt::CBIndex::c_7;
 constexpr uint32_t kProductCb = tt::CBIndex::c_8;
-constexpr uint32_t kAccCb = tt::CBIndex::c_9;
 constexpr uint32_t kOutCb = tt::CBIndex::c_16;
 
 constexpr uint32_t kTile = tt::constants::TILE_HEIGHT;
 
 }  // namespace
+
+std::vector<CbSpec> cb_plan(GroupedDynamicConvMode mode, uint32_t kernel_size, uint32_t group_size) {
+    const auto bf16 = tt::DataFormat::Float16_b;
+    const uint32_t shifted = std::max(kernel_size - 1U, 1U);
+    std::vector<CbSpec> cbs{{kConstCb, bf16, ConstantsLayout{kernel_size, group_size}.count()}};
+    switch (mode) {
+        case GroupedDynamicConvMode::Forward:
+        case GroupedDynamicConvMode::GradInput:
+            cbs.push_back({mode == GroupedDynamicConvMode::Forward ? kInputCb : kGradCb, bf16, 2U});
+            cbs.push_back({kDynamicCb, bf16, 2U * kernel_size});
+            cbs.push_back({kBaseCb, bf16, 2U});
+            cbs.push_back({kKernelCb, bf16, kernel_size});
+            // Forward keeps S_o x for o >= 1; d input keeps k_o * g for o >= 1 (o = 0 stays in DST).
+            cbs.push_back({mode == GroupedDynamicConvMode::Forward ? kShiftedCb : kTermCb, bf16, shifted});
+            cbs.push_back({kOutCb, bf16, 2U});
+            break;
+        case GroupedDynamicConvMode::GradDynamic:
+        case GroupedDynamicConvMode::GradBase: {
+            const bool dynamic = mode == GroupedDynamicConvMode::GradDynamic;
+            cbs.push_back({kInputCb, bf16, 2U});
+            cbs.push_back({kGradCb, bf16, 2U});
+            cbs.push_back({kShiftedCb, bf16, shifted});
+            // d dynamic multiplies a whole group tile's products by E_j^T; d base consumes one row tile's at a time.
+            cbs.push_back({kProductCb, bf16, dynamic ? kernel_size * group_size : kernel_size});
+            // d base accumulates its fp32 partial in place in L1.
+            cbs.push_back(
+                dynamic ? CbSpec{kOutCb, bf16, 2U * kernel_size} : CbSpec{kOutCb, tt::DataFormat::Float32, 1U});
+            break;
+        }
+    }
+    return cbs;
+}
+
+uint64_t cb_bytes(GroupedDynamicConvMode mode, uint32_t kernel_size, uint32_t group_size) {
+    uint64_t bytes = 0U;
+    for (const auto& cb : cb_plan(mode, kernel_size, group_size)) {
+        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
+    }
+    return bytes;
+}
 
 tt::tt_metal::ProgramDescriptor GroupedDynamicConvProgramFactory::create_descriptor(
     const operation_attributes_t& args, const tensor_args_t& t, tensor_return_value_t& output) {
@@ -45,16 +84,15 @@ tt::tt_metal::ProgramDescriptor GroupedDynamicConvProgramFactory::create_descrip
     const uint32_t channel_tiles = x[3] / kTile;
     const uint32_t kernel_size = t.base_kernel.logical_shape()[2];
     const uint32_t group = args.group_size;
-    // Group tiles per offset in the dynamic kernel's width, and channel tiles per group tile (32 groups x G channels).
+    // Group tiles per offset in the dynamic kernel's width (32 groups x `group` channel tiles each).
     const uint32_t group_tiles = t.dynamic_kernel.padded_shape()[3] / kTile / kernel_size;
-    const uint32_t channel_tiles_per_group_tile = group;
     const ConstantsLayout layout{kernel_size, group};
     const uint32_t mode = static_cast<uint32_t>(args.mode);
 
     const uint32_t units = [&] {
         switch (args.mode) {
             case GroupedDynamicConvMode::GradDynamic: return row_tiles * group_tiles;
-            case GroupedDynamicConvMode::GradBase: return channel_tiles;
+            case GroupedDynamicConvMode::GradBase: return channel_tiles * args.row_splits;
             default: return row_tiles * channel_tiles;
         }
     }();
@@ -68,25 +106,10 @@ tt::tt_metal::ProgramDescriptor GroupedDynamicConvProgramFactory::create_descrip
     }
 
     tt::tt_metal::ProgramDescriptor program;
-    const auto bf16 = tt::DataFormat::Float16_b;
-    const uint32_t bf16_tile = tt::tile_size(bf16);
-    const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
-    const uint32_t products =
-        args.mode == GroupedDynamicConvMode::GradDynamic ? kernel_size * channel_tiles_per_group_tile : kernel_size;
-    const uint32_t out_tiles = args.mode == GroupedDynamicConvMode::GradDynamic ? 2U * kernel_size : 2U;
-    program.cbs.push_back(make_cb_descriptor(cores, kConstCb, bf16, bf16_tile, layout.count()));
-    program.cbs.push_back(make_cb_descriptor(cores, kInputCb, bf16, bf16_tile, 2U));
-    program.cbs.push_back(make_cb_descriptor(cores, kDynamicCb, bf16, bf16_tile, 2U * kernel_size));
-    program.cbs.push_back(make_cb_descriptor(cores, kBaseCb, bf16, bf16_tile, 2U));
-    program.cbs.push_back(make_cb_descriptor(cores, kGradCb, bf16, bf16_tile, 2U));
-    program.cbs.push_back(make_cb_descriptor(cores, kKernelCb, bf16, bf16_tile, kernel_size));
-    program.cbs.push_back(make_cb_descriptor(cores, kShiftedCb, bf16, bf16_tile, std::max(kernel_size - 1U, 1U)));
-    program.cbs.push_back(make_cb_descriptor(cores, kTermCb, bf16, bf16_tile, kernel_size));
-    program.cbs.push_back(make_cb_descriptor(cores, kProductCb, bf16, bf16_tile, products));
-    program.cbs.push_back(make_cb_descriptor(cores, kAccCb, tt::DataFormat::Float32, fp32_tile, 1U));
-    program.cbs.push_back(make_cb_descriptor(cores, kOutCb, bf16, bf16_tile, out_tiles));
+    for (const auto& cb : cb_plan(args.mode, kernel_size, group)) {
+        program.cbs.push_back(make_cb_descriptor(cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
+    }
 
-    auto* const_buf = t.constants.buffer();
     auto* x_buf = t.input.buffer();
     auto* dyn_buf = t.dynamic_kernel.buffer();
     auto* base_buf = t.base_kernel.buffer();
@@ -94,9 +117,16 @@ tt::tt_metal::ProgramDescriptor GroupedDynamicConvProgramFactory::create_descrip
     auto* out_buf = output.buffer();
 
     const std::vector<uint32_t> shape_args = {
-        mode, row_tiles, channel_tiles, group_tiles, kernel_size, group, args.block_size, layout.count()};
+        mode,
+        row_tiles,
+        channel_tiles,
+        group_tiles,
+        kernel_size,
+        group,
+        args.block_size,
+        layout.count(),
+        args.row_splits};
     std::vector<uint32_t> reader_ct = shape_args;
-    tt::tt_metal::TensorAccessorArgs(const_buf).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(x_buf).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(dyn_buf).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(base_buf).append_to(reader_ct);
@@ -106,17 +136,14 @@ tt::tt_metal::ProgramDescriptor GroupedDynamicConvProgramFactory::create_descrip
 
     program.kernels.push_back(make_reader_kernel_descriptor(cores, reader_ct, {}, kReaderPath));
     program.kernels.push_back(make_writer_kernel_descriptor(cores, writer_ct, {}, kWriterPath));
-    // d base's running sum stays fp32 from DST through its CB and back.
-    std::vector<tt::tt_metal::UnpackToDestMode> unpack(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
-    unpack[kAccCb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     program.kernels.push_back(
-        make_compute_kernel_descriptor(cores, shape_args, {}, kComputePath, /*fp32_dest_acc_en=*/true, unpack));
+        make_compute_kernel_descriptor(cores, shape_args, {}, kComputePath, /*fp32_dest_acc_en=*/true));
 
     auto& reader = program.kernels[0];
     auto& writer = program.kernels[1];
     auto& compute = program.kernels[2];
     for_each_core_with_work(split, [&](const CoreWork& w) {
-        reader.emplace_runtime_args(w.core, {const_buf, x_buf, dyn_buf, base_buf, grad_buf, w.num_units, w.start});
+        reader.emplace_runtime_args(w.core, {x_buf, dyn_buf, base_buf, grad_buf, w.num_units, w.start});
         writer.emplace_runtime_args(w.core, {out_buf, w.num_units, w.start});
         compute.emplace_runtime_args(w.core, {w.num_units, w.start});
     });

@@ -175,13 +175,24 @@ void py_module(nb::module_& m) {
             nb::arg("block_size"),
             nb::arg("group_size"),
             "Grouped dynamic causal convolution with autograd for all inputs, causal inside independent blocks of\n"
-            "block_size rows.\n"
-            "input:   [B, 1, S, C] TILE, S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
+            "block_size rows. All inputs are bf16 TILE; G = C / group_size groups, Gp = G rounded up to a multiple "
+            "of 32.\n"
+            "input:   [B, 1, S, C], S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
             "padding).\n"
-            "dynamic_kernel: [B, 1, S, K * G], G = C / group_size a multiple of 32; column o * G + g is offset o, "
-            "group g.\n"
+            "dynamic_kernel: [B, 1, S, K * Gp]; column o * Gp + g is offset o, group g. Columns g >= G of each offset "
+            "are padding.\n"
             "base_kernel: [1, 1, K, C], K <= block_size.\n"
-            "Returns [B, 1, S, C].");
+            "Returns [B, 1, S, C]. Runs fused for DRAM inputs with S % 32 == 0 and block_size, group_size dividing "
+            "32; otherwise as grouped_dynamic_causal_conv_composite.");
+        py_conv.def(
+            "grouped_dynamic_causal_conv_composite",
+            &ttml::ops::grouped_dynamic_causal_conv_composite,
+            nb::arg("input"),
+            nb::arg("dynamic_kernel"),
+            nb::arg("base_kernel"),
+            nb::arg("block_size"),
+            nb::arg("group_size"),
+            "grouped_dynamic_causal_conv as a composite of ttnn ops, for any shape and layout it accepts.");
         py_conv.def(
             "conv3d",
             [](const autograd::TensorPtr& input,

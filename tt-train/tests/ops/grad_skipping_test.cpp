@@ -18,10 +18,12 @@
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_device_operation.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
 #include "metal/ops/swiglu_elemwise_bw/device/swiglu_elemwise_bw_device_operation.hpp"
 #include "ops/binary_ops.hpp"
+#include "ops/grouped_dynamic_causal_conv_op.hpp"
 #include "ops/layernorm_op.hpp"
 #include "ops/multi_head_utils.hpp"
 #include "ops/rmsnorm_op.hpp"
@@ -95,6 +97,8 @@ const std::string kUnaryBackward = "UnaryBackwardDeviceOperation";
 const std::string kNlpConcatHeads = op_name<ttnn::experimental::prim::NLPConcatHeadsDeviceOperation>();
 const std::string kSdpaBwQ = op_name<ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation>();
 const std::string kSdpaBwKV = op_name<ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation>();
+const std::string kGroupedConv =
+    op_name<ttml::metal::ops::grouped_dynamic_conv::device::GroupedDynamicConvDeviceOperation>();
 
 xt::xarray<float> uniform(const std::vector<uint32_t>& shape, float lo, float hi, uint32_t seed) {
     return ttml::test_utils::make_uniform_xarray<float>(shape, lo, hi, seed);
@@ -248,6 +252,20 @@ OpUnderTest grouped_heads() {
                     xt::xarray<float>(xt::ones<float>({1U, 1U, 32U, 32U})), &ttml::autograd::ctx().get_device()),
                 /*requires_grad=*/false);
             return ttml::ops::scaled_dot_product_attention_composite(q, k, v, mask);
+        }};
+}
+
+// input [1, 1, 64, 64] in blocks of 8, dynamic_kernel [1, 1, 64, 2 * 32] (4 groups of 16 per offset, padded to 32),
+// base_kernel [1, 1, 2, 64]. The op takes the fused path for these inputs, with one device op per grad.
+OpUnderTest grouped_conv(bool composite) {
+    return OpUnderTest{
+        .inputs =
+            {{uniform({1U, 1U, 64U, 64U}, -1.F, 1.F, 1U)},
+             {uniform({1U, 1U, 64U, 64U}, -1.F, 1.F, 2U)},
+             {uniform({1U, 1U, 2U, 64U}, -1.F, 1.F, 3U)}},
+        .forward = [composite](const std::vector<TensorPtr>& in) {
+            return composite ? ttml::ops::grouped_dynamic_causal_conv_composite(in[0], in[1], in[2], 8U, 16U)
+                             : ttml::ops::grouped_dynamic_causal_conv(in[0], in[1], in[2], 8U, 16U);
         }};
 }
 
@@ -499,6 +517,33 @@ INSTANTIATE_TEST_SUITE_P(
         GradSkipCase{
             .name = "GroupedHeads_FrozenQs", .make = grouped_heads, .frozen = {0}, .skips = {{kNlpConcatHeads, 1}}},
         GradSkipCase{
+            .name = "GroupedConv_FrozenInput",
+            .make = [] { return grouped_conv(/*composite=*/false); },
+            .frozen = {0},
+            .skips = {{kGroupedConv, 1}}},
+        GradSkipCase{
+            .name = "GroupedConv_FrozenDynamicKernel",
+            .make = [] { return grouped_conv(/*composite=*/false); },
+            .frozen = {1},
+            .skips = {{kGroupedConv, 1}}},
+        GradSkipCase{
+            .name = "GroupedConv_FrozenBaseKernel",
+            .make = [] { return grouped_conv(/*composite=*/false); },
+            .frozen = {2},
+            .skips = {{kGroupedConv, 1}}},
+        // d input's K kernel expansions and K - 1 shifts back.
+        GradSkipCase{
+            .name = "GroupedConvComposite_FrozenInput",
+            .make = [] { return grouped_conv(/*composite=*/true); },
+            .frozen = {0},
+            .skips = {{kMatmul, 3}}},
+        // Both kernels' K - 1 input shifts and d dynamic_kernel's K group sums.
+        GradSkipCase{
+            .name = "GroupedConvComposite_FrozenKernels",
+            .make = [] { return grouped_conv(/*composite=*/true); },
+            .frozen = {1, 2},
+            .skips = {{kMatmul, 3}}},
+        GradSkipCase{
             .name = "GroupedHeads_FrozenKvs",
             .make = grouped_heads,
             .frozen = {1},
@@ -528,5 +573,7 @@ INSTANTIATE_TEST_SUITE_P(
         GradSkipCase{.name = "RMSNorm", .make = rmsnorm},
         GradSkipCase{.name = "LayerNorm", .make = [] { return layernorm(ttml::ops::layernorm, /*with_beta=*/true); }},
         GradSkipCase{
-            .name = "LayerNormNoBeta", .make = [] { return layernorm(ttml::ops::layernorm, /*with_beta=*/false); }}),
+            .name = "LayerNormNoBeta", .make = [] { return layernorm(ttml::ops::layernorm, /*with_beta=*/false); }},
+        GradSkipCase{.name = "GroupedConv", .make = [] { return grouped_conv(/*composite=*/false); }},
+        GradSkipCase{.name = "GroupedConvComposite", .make = [] { return grouped_conv(/*composite=*/true); }}),
     [](const ::testing::TestParamInfo<GradSkipCase>& info) { return info.param.name; });

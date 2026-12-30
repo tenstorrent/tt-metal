@@ -31,10 +31,10 @@ ttnn::Tensor ttml_grouped_dynamic_conv(
     const ttnn::Tensor& input,
     const ttnn::Tensor& dynamic_kernel,
     const ttnn::Tensor& base_kernel,
-    const ttnn::Tensor& constants,
     ttml::metal::ops::grouped_dynamic_conv::device::GroupedDynamicConvMode mode,
     uint32_t block_size,
     uint32_t group_size,
-    const std::optional<ttnn::Tensor>& grad_output = std::nullopt);
+    const std::optional<ttnn::Tensor>& grad_output = std::nullopt,
+    uint32_t row_splits = 1U);
 
 }  // namespace ttnn::prim

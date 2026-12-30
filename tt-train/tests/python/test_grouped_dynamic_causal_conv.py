@@ -33,9 +33,10 @@ GROUP = 16
 KERNEL = 2
 EPS = 1e-5
 
-# bf16 compute: the bound is relative to the tensor's largest magnitude; PCC guards small entries.
+# bf16 compute against an fp32 reference: the largest error is bounded relative to the tensor's largest magnitude, and
+# the relative L2 error catches errors spread over many small entries.
 REL_OF_MAX = 2e-2
-MIN_PCC = 0.999
+MAX_RELATIVE_L2 = 6e-3
 
 
 @pytest.fixture(autouse=True)
@@ -96,12 +97,13 @@ def _grad(tensor, shape):
 
 def _assert_close(actual, expected, what):
     expected = expected.detach().numpy() if isinstance(expected, torch.Tensor) else expected
+    actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
     tolerance = REL_OF_MAX * np.abs(expected).max()
     max_err = np.abs(actual - expected).max()
-    pcc = np.corrcoef(actual.ravel(), expected.ravel())[0, 1]
-    print(f"[pcc] conv {what}: pcc {pcc:.6f} (min {MIN_PCC}), max err {max_err:.4g} (tol {tolerance:.4g})")
+    rel_l2 = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+    print(f"[conv] {what}: max err {max_err:.4g} (tol {tolerance:.4g}), relative L2 {rel_l2:.3e}")
     assert max_err <= tolerance, f"{what}: max abs err {max_err} > {tolerance}"
-    assert pcc > MIN_PCC, f"{what}: pcc {pcc} <= {MIN_PCC}"
+    assert rel_l2 <= MAX_RELATIVE_L2, f"{what}: relative L2 {rel_l2} > {MAX_RELATIVE_L2}"
 
 
 def _backward(out, grad_out):
@@ -143,16 +145,19 @@ def test_op_matches_reference(blocks, hidden):
 
 @pytest.mark.parametrize(
     "blocks, hidden",
-    [(64, 768), (512, 896)],
-    ids=["64x768", "b512x896"],
+    [(64, 768), (512, 896), (256, 1280)],
+    ids=["64x768", "b512x896", "b256x1280"],
 )
 def test_op_with_padded_groups(blocks, hidden):
-    """768 (896) channels in groups of 16 is 48 (56) groups: the dynamic kernel's group axis is padded to 64 per offset
-    (zeros), as each device holds it when the convolution is split over 8 tensor-parallel devices. 896 channels is 28
-    channel tiles, so the last group tile is partial (12 of 16 channel tiles); at 512 blocks each core takes several d
-    dynamic-kernel units, whose product windows then start at different offsets of the op's product CB."""
+    """768 (896, 1280) channels in groups of 16 is 48 (56, 80) groups: the dynamic kernel's group axis is padded to a
+    multiple of 32 per offset, as each device holds it when the convolution is split over 8 tensor-parallel devices.
+    The padding columns hold random values, which must reach neither the output nor the other gradients, and get a
+    zero gradient. 896 (1280) channels is 28 (40) channel tiles, so the last group tile is partial (12 (8) of 16
+    channel tiles), and cores that run a partial group tile and then another d dynamic-kernel unit need the product
+    CB's filler. 256 blocks x 1280 channels gives some core such a pair on every grid from 11x10 to 14x10."""
     g = torch.Generator().manual_seed(4)
-    groups, padded = hidden // GROUP, 64
+    groups = hidden // GROUP
+    padded = -(-groups // 32) * 32
     x = _bf16((blocks, BLOCK, hidden), generator=g).requires_grad_()
     dyn = _bf16((blocks, BLOCK, KERNEL * groups), generator=g).requires_grad_()
     base = _bf16((KERNEL, hidden), generator=g).requires_grad_()
@@ -160,7 +165,7 @@ def test_op_with_padded_groups(blocks, hidden):
     out = _reference_conv(x, dyn, base, GROUP)
     out.backward(grad_out)
 
-    dyn_padded = torch.zeros(blocks, BLOCK, KERNEL, padded)
+    dyn_padded = _bf16((blocks, BLOCK, KERNEL, padded), generator=g)
     dyn_padded[..., :groups] = dyn.detach().view(blocks, BLOCK, KERNEL, groups)
     x_t, dyn_t, base_t = (
         _ttml(x),

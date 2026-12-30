@@ -15,7 +15,7 @@ constexpr uint32_t mode = get_compile_time_arg_val(0);
 constexpr uint32_t channel_tiles = get_compile_time_arg_val(2);
 constexpr uint32_t group_tiles = get_compile_time_arg_val(3);
 constexpr uint32_t kernel_size = get_compile_time_arg_val(4);
-constexpr auto out_args = TensorAccessorArgs<8>();
+constexpr auto out_args = TensorAccessorArgs<9>();
 
 void kernel_main() {
     uint32_t a = 0;
@@ -41,7 +41,7 @@ void kernel_main() {
                 write_one((r * kernel_size + o) * group_tiles + gt);
             }
         } else {
-            write_one(u);  // d base [1, 1, K, C]: one tile row, tile c
+            write_one(u);  // d base partials [row_splits, 1, K, C]: tile (u / channel_tiles, u % channel_tiles)
         }
     }
 }
