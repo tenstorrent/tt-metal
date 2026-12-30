@@ -151,7 +151,7 @@ inline void _calculate_lrelu_(const std::uint32_t slope) {
 }
 
 /**
- * @brief Leaky relu with the Blackhole calculate_lrelu signature: x for x >= 0, x * slope otherwise.
+ * @brief Leaky relu: x for x >= 0, x * slope otherwise.
  *
  * @tparam APPROXIMATION_MODE: unused; keeps the compute API's (APPROX) template list.
  * @param slope: fp32 bit pattern of the negative slope.
