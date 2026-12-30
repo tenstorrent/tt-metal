@@ -4,7 +4,7 @@
 """
 Per-op test: ``ttnn.experimental.quasar.transformer.scaled_dot_product_attention``  (prefill SDPA).
 
-Model call site (modules/attention/attention_1d.py:566-575, prefill_forward):
+Model call site (modules/attention/attention_1d.py:572-581, prefill_forward):
     attn_output = ttnn.experimental.quasar.transformer.scaled_dot_product_attention(
         q_heads_sdpa,          # [B, n_heads,    per_user_seq_len, head_dim]
         k_heads_cache_dtype,   # [B, n_kv_heads, per_user_seq_len, head_dim]
@@ -13,7 +13,7 @@ Model call site (modules/attention/attention_1d.py:566-575, prefill_forward):
         sliding_window_size=cfg.sliding_window,   # None for Llama-3.2-1B
         scale=cfg.scale,                          # head_dim ** -0.5
         compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
-        program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None),
+        program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None, *batch_arg),  # batch_arg: see the call site
     )
 
 GQA: 32 query heads, 8 kv heads (head_dim 64). Reference is torch SDPA with the

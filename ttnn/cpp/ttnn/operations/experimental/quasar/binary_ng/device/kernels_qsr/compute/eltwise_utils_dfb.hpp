@@ -24,7 +24,8 @@
 
 // The physical-LHS SrcA format: that of the ring a's activation chain writes, else of a's input ring. A held a runs its
 // chain while it expands, into the held ring, which has its input ring's format, so it has no post ring.
-#if HAS_ACTIVATIONS(LHS) && !A_HELD
+// Nor has the DST operand of the SFPU kernel's mixed route (BINARY_SFPU_MIXED).
+#if HAS_ACTIVATIONS(LHS) && !A_HELD && !BINARY_SFPU_MIXED
 #define QSR_BINARY_SRCA_FORMAT_DFB static_cast<uint32_t>(dfb::post_lhs)
 #else
 #define QSR_BINARY_SRCA_FORMAT_DFB static_cast<uint32_t>(dfb::pre_lhs)

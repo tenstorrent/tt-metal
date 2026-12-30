@@ -13,7 +13,7 @@ from typing import Callable, Mapping, Sequence
 
 from .common import print_phase_summary
 from .device_tests import run_tests
-from .model import FAIL, PASS, SKIP, Check, Phase
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, Check, Phase
 from .resets import reset_loop
 from .snapshot import resolve_tt_smi, take_snapshot
 from .snapshot_checks import validate_snapshot
@@ -66,12 +66,20 @@ def run_retest(
     hook: str | None = None,
     around_reset: Callable[[Callable[[], object]], object] = lambda reset: reset(),
     gddr_mbytes: int | None = None,
+    eth_expected_links: int | None = None,
+    skipped_fails: bool = False,
+    mgd: Path | None = None,
+    incomplete_fails: bool = False,
 ) -> list[Phase]:
     """Reruns the `names` that passed on the first boot on more boots. A test runs on boots[test] boots in all
     (DEFAULT_BOOTS when absent), counting the first run. Round k resets with reset_flag (through the reset gate and
     hook, and around_reset, which is handed the reset to run), takes and validates a snapshot, then reruns every test
     that wants more than k boots. Rounds stop at a reset that leaves the unit degraded or that the gate refuses, and
-    after a round whose snapshot or tests failed. gddr_mbytes (--gddr-mbytes) reaches the reruns as on the first run.
+    after a round whose snapshot or tests failed. gddr_mbytes (--gddr-mbytes), eth_expected_links, skipped_fails
+    and mgd (--mgd) reach the reruns as on the first run.
+
+    With incomplete_fails (Tier.incomplete_fails: a qualification must run every boot), a refused reset is a setup
+    error, which fails the run, and a rerun that could not run (a setup error) ends the rounds like a failed one.
 
     Returns the post-reset snapshot phases in order, named snapshot_after_* so normalize_health_report() judges the
     run on the last."""
@@ -114,7 +122,13 @@ def run_retest(
         broke = [c.name for c in reset_checks if c.status == FAIL]
         refused = next((c.details for c in reset_checks if c.status == SKIP), None)
         if broke or refused:
-            # A refused reset (its SKIP says why) leaves no fresh boot to retest on.
+            # A refused reset (its SKIP says why) leaves no fresh boot to retest on; for a qualification, boots that
+            # did not run are no pass.
+            missing = (
+                {SETUP_ERROR: f"reset refused before {'the retest' if k == 1 else f'retest round {k}'}: {refused}"}
+                if refused and not broke and incomplete_fails
+                else {}
+            )
             phase.add(
                 Check(
                     name=RETEST_RESET_OK,
@@ -125,6 +139,7 @@ def run_retest(
                         if broke
                         else f"did not run: {refused}"
                     ),
+                    data=missing,
                     ip="other",
                 )
             )
@@ -143,8 +158,13 @@ def run_retest(
             logs_dir,
             name_suffix=_numbered(RETEST_SUFFIX, k),
             gddr_mbytes=gddr_mbytes,
+            eth_expected_links=eth_expected_links,
+            skipped_fails=skipped_fails,
+            mgd=mgd,
         )
-        failed = [c.name for c in phase.checks[before:] if c.status == FAIL]
+        failed = [
+            c.name for c in phase.checks[before:] if c.status == FAIL or (incomplete_fails and c.data.get(SETUP_ERROR))
+        ]
         if k < rounds and (failed or not snap_ok):
             left = {n: wanted[n] - 1 - k for n in passed if wanted[n] - 1 > k}
             phase.add(
@@ -152,7 +172,8 @@ def run_retest(
                     name="retest_more_boots",
                     status=SKIP,
                     details=(
-                        f"stopped after round {k} ({', '.join(failed) or 'snapshot after the reset'} failed); "
+                        f"stopped after round {k} ({', '.join(failed) or 'snapshot after the reset'} failed or did "
+                        "not run); "
                         f"not run: {', '.join(f'{n} on {left[n]} more boot(s)' for n in left)}"
                     ),
                     ip="other",

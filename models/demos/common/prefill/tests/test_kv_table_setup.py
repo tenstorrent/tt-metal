@@ -9,6 +9,7 @@ import pytest
 
 from models.demos.common.prefill.runners import migration
 from models.demos.common.prefill.runners.migration import KvCacheStage, setup_kv_chunk_table
+from models.demos.common.prefill.runners.stage_layout import StageLayout
 
 STAGE_LAYOUTS = [[{"rank": 0}]]
 
@@ -115,3 +116,12 @@ def test_no_stage_raises_when_a_table_is_required(monkeypatch, calls, expect_err
 def test_runtime_without_stage_hook_is_rejected(calls, expect_error):
     with expect_error(RuntimeError, "kv_migration_stages"):
         _setup(object())
+
+
+@pytest.mark.parametrize("rank, chips", [(0, range(0, 8)), (1, range(0, 4)), (2, range(4, 8))])
+def test_a_host_maps_only_its_own_chips_of_a_shared_stage(monkeypatch, rank, chips):
+    """Stage 0 is on one host (rank 0) and stage 1 on two (ranks 1 and 2, two of the four mesh rows each)."""
+    monkeypatch.setattr(migration, "_enumerate_devices", lambda _: [(100 + chip, 0, chip) for chip in range(8)])
+    host_rows = StageLayout((1, 2)).host_rows(rank, 4)
+
+    assert migration._build_device_map(None, (4, 2), host_rows) == [(0, chip, 100 + chip) for chip in chips]

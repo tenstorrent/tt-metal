@@ -91,8 +91,9 @@ def case_dir(h: int, w: int, seed: int) -> Path:
     return root / f"{h}x{w}-seed{seed}-fp32"
 
 
-def block_file(index: int) -> str:
-    return f"block_{index:02d}.pt"
+def block_name(index: int) -> str:
+    """The name of a block's saved output, `<name>.pt`."""
+    return f"block_{index:02d}"
 
 
 def sha256(paths) -> str:
@@ -220,7 +221,7 @@ def encoder_steps(reference, x: torch.Tensor, grid_thws: torch.Tensor, start: in
     cu_seqlens, max_seqlen, rope_freqs_cis = reference_rope(reference, grid_thws)
     for index in range(start, stop):
         x = encoder.blocks[index](x, cu_seqlens, max_seqlen, rope_freqs_cis=rope_freqs_cis)
-        yield block_file(index)[:-3], x
+        yield block_name(index), x
     if stop == len(encoder.blocks):
         x = encoder.final_layernorm(x)
         yield "final_layernorm", x
@@ -277,10 +278,10 @@ def generate(h: int, w: int, seed: int, blocks: int | None) -> None:
             save("patch_embed", x, time.time() - t)
 
         start = 0
-        while (folder / block_file(start)).exists():
+        while (folder / f"{block_name(start)}.pt").exists():
             start += 1
         if start:
-            x = torch.load(folder / block_file(start - 1))
+            x = torch.load(folder / f"{block_name(start - 1)}.pt")
             print(f"[goldens] resuming at block {start}", flush=True)
         stop = config.num_hidden_layers if blocks is None else min(blocks, config.num_hidden_layers)
 

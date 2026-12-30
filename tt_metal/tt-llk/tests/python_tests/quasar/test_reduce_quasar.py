@@ -20,6 +20,7 @@ from helpers.golden_generators import (
     ReduceGapoolGolden,
     ReduceGolden,
     get_golden_generator,
+    truncate_to_bfloat16,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -61,7 +62,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape, reduce_dense_output_tile_dims
 from helpers.utils import passed_test, result_tensor
 
@@ -261,8 +266,15 @@ def test_reduce_quasar(
     if not is_perf:
         if pool_type == ReducePool.Max:
             generate_golden = get_golden_generator(ReduceGolden)
+            golden_src_A = src_A
+            if (
+                formats.input_format == DataFormat.Float32
+                and dest_acc == DestAccumulation.No
+            ):
+                # A 16-bit Dest truncates the Float32 datum; the golden would round it.
+                golden_src_A = truncate_to_bfloat16(src_A)
             golden_tensor = generate_golden(
-                src_A,
+                golden_src_A,
                 reduce_dim,
                 pool_type,
                 formats.output_format,
@@ -664,3 +676,29 @@ def test_reduce_mxfp4_2x_gapool_quasar(
     )
 
     assert test_passed, "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+    reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
+    pool_type=POOL_TYPES,
+)
+def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
+    """Functional-only regression for the Nx16 Dest tile stride: a 2x2 grid of
+    one-face tiles, so tiles after the first land in later 8-row Dest slots."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.No,
+        reduce_dim,
+        pool_type,
+        MathFidelity.LoFi,
+        is_reduce_to_one=False,
+        dest_sync=DEST_SYNC().dest_sync,  # DestSync.Half
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        distinct_tile_magnitudes=True,
+        dense_tiles=False,
+    )

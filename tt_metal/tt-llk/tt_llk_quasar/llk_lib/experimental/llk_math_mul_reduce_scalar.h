@@ -83,8 +83,6 @@ inline void _llk_math_mul_reduce_scalar_init_(const DataFormat srca_format, cons
 
     if constexpr (EN_32BIT_DEST)
     {
-        // Let the multiply or copy finish before its formats change.
-        TTI_STALLWAIT(p_stall::STALL_CFG, 0 /*wait_res_idx_2*/, p_stall::WAIT_SFPU, p_stall::MATH);
         _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(
             mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srca_format), mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srcb_format));
     }

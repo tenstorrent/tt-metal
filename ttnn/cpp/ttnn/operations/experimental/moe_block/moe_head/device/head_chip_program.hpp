@@ -8,6 +8,7 @@
 // moe_head.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <set>
@@ -25,12 +26,12 @@ public:
         reduce_scatter(*model.reduce_scatter),
         buffers(buffers),
         coord(coord),
-        position(model.position(coord)),
+        position(coord.second),
         my_chip(coord.first * model.mesh_columns + coord.second) {
         arena_base = source_arg(SOURCE_ARENA);
         mailbox = word("mbox");
         for (uint32_t i = 0; i < (sizing.row_chunks > 1 ? 4u : 3u); ++i) {
-            engine_arrival_words.push_back(word("arr") + kFlagBytes * i);
+            engine_arrival_words[i] = word("arr") + kFlagBytes * i;
         }
         zone_free = mailbox + 4 * model.zone_words_offset;
         const Arg x_gather_word = word("xg");
@@ -44,12 +45,9 @@ public:
         }
         x_loaded = x_gather_word + kFlagBytes * (2 + 2 * model.gather_links);
         router_arrival0 = word("slot_words");
-        router_arrival1 = word("rt") + kFlagBytes;
-        slots_free = word("sfree");
-        const std::vector<std::string> planner_word_keys = {
-            "calls_p", "calls_p2", "go", "go2", "parts", "ex", "ex2", "rows", "rows2"};
-        for (uint32_t i = 0; i < planner_word_keys.size(); ++i) {
-            routing_words[planner_word_keys[i]] = word("ra_p") + kFlagBytes * i;
+        local_logit_counters = word("rt");
+        for (uint32_t i = 0; i < HeadModel::planner_word_keys.size(); ++i) {
+            routing_words[HeadModel::planner_word_keys[i]] = word("ra_p") + kFlagBytes * i;
         }
         routing_words["c0"] = word("ra_c");
         routing_words["c1"] = word("ra_c") + kFlagBytes;
@@ -84,8 +82,8 @@ private:
     const HeadBuffers& buffers;
     Coord coord;
     uint32_t position = 0, my_chip = 0;
-    Arg arena_base, mailbox, zone_free, arrival, ready, x_loaded, router_arrival0, router_arrival1, slots_free;
-    std::vector<Arg> engine_arrival_words;
+    Arg arena_base, mailbox, zone_free, arrival, ready, x_loaded, router_arrival0, local_logit_counters;
+    std::array<Arg, 4> engine_arrival_words{};  // The fourth word is unused for a single chunk.
     std::map<std::pair<XDirection, uint32_t>, Arg> watch;
     std::map<std::string, Arg> routing_words;
     // the address args of each kernel: by its (local) descriptor's address while it is built, then - push moves it into
@@ -144,7 +142,6 @@ private:
     int64_t region_of_router(const std::string& region) const { return region_bytes(model.router_offsets, region); }
 
     // the pieces
-    std::vector<uint32_t> shard_order_args() const;
     std::vector<KernelDescriptor> engine(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> gather(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> router(std::vector<CBDescriptor>& cbs);
@@ -156,10 +153,8 @@ private:
     Args prep_column_dataflow_args(uint32_t core_x, uint32_t core_y) const;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> prep_units(
         uint32_t core_x, uint32_t core_y) const;
-    std::vector<uint32_t> prep_compute(
-        const std::vector<uint32_t>& compute_args, size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
+    std::vector<uint32_t> prep_compute(size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
     std::vector<Args> engine_destinations() const;
-    XDirection latent_direction(uint32_t from, uint32_t to) const;
     // (push peer_coord's (direction, link) port: its fabric chip/mesh word, then its noc word)
     void add_peer_port(
         std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link) const;
@@ -256,19 +251,9 @@ private:
         named_arg(
             kernel_descriptor,
             moe_head_named_args::kRoutingPlannerNone,
-            buffers.merged && buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
+            buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
     }
-    // row blocks: an earlier block's planner plans no token (the exchange runs empty: the chips' barrier)
-    bool idle_planner() const { return buffers.block + 1 < buffers.row_blocks; }
-    // (row blocks in one program: the last block's - every block's tokens - with the earlier blocks' after them, the
-    // kernel picks: routing_planner.hpp routing_planner_per_block)
-    bool dual_planner() const { return buffers.merged && buffers.row_blocks > 1; }
-    const std::vector<int64_t>& planner_bases() const {
-        return idle_planner() && !dual_planner() ? model.idle_planner_bases : model.planner_bases;
-    }
-    std::function<Args(uint32_t)> planner_args() const;
-    Args routing_output_writer_args(uint32_t router_core_index) const;
-    Args planner_risc_args(uint32_t core_index, uint32_t risc) const;  // (rows word, planner base, planner_args)
+    std::pair<Args, Args> planner_args() const;
     // (the first marked: its kernel opens the connection with build_from_args on the runtime args the args table keeps)
     Args fabric_connection_args(const Coord& peer, uint32_t link, const CoreCoord& core) {
         std::vector<uint32_t> words;

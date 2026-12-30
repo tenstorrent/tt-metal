@@ -19,6 +19,14 @@ constexpr bool transpose_dest_faces_no_from_risc_mode()
     return ELTWISE_MATH_ROWS == 8 && EN_32BIT_DEST && !TRANSPOSE_OF_FACES;
 }
 
+// True when execute issues the 16-bit transpose (faces Yes or No) from the RISC, with no recording and no MOP (8-row arch only; the 4-row arch keeps the
+// MOP). Init and execute both ask this gate.
+template <bool EN_32BIT_DEST>
+constexpr bool transpose_dest_16b_from_risc_mode()
+{
+    return ELTWISE_MATH_ROWS == 8 && !EN_32BIT_DEST;
+}
+
 /**
  * @brief Sets up addr mods for transpose dest operations; writes only the addr mods the transpose selected by the template arguments reads.
  *
@@ -31,7 +39,7 @@ constexpr bool transpose_dest_faces_no_from_risc_mode()
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_addrmod_()
 {
-    // The 16-bit replay and the 8-row 32-bit faces-No transpose read ADDR_MOD_1 only; ADDR_MOD_0 (dest + MAX_FACE_R_DIM) is read by the other 32-bit
+    // The 16-bit transpose and the 8-row 32-bit faces-No transpose read ADDR_MOD_1 only; ADDR_MOD_0 (dest + MAX_FACE_R_DIM) is read by the other 32-bit
     // modes.
     if constexpr (EN_32BIT_DEST && !transpose_dest_faces_no_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
@@ -121,6 +129,22 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
     }
 }
 
+// The 16-bit transpose: read the four faces into SrcB, then write them back, F1 and F2 swapped when TRANSPOSE_OF_FACES. Every move reads ADDR_MOD_1, so no
+// counter moves.
+template <bool TRANSPOSE_OF_FACES>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
+{
+    _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, 16 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 32 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+
+    _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 32 : 16 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 16 : 32 /*dest_row_base*/);
+    _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+}
+
 // Slots one REPLAY can address (one bank); the paired 32-bit face layout does not fit them on the 4-row arch, so the RISC issues F0 and F3 there.
 constexpr std::uint32_t TRANSPOSE_DEST_REPLAY_DEPTH = 32;
 
@@ -149,8 +173,9 @@ constexpr std::uint32_t TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN = 4 * TRANSPOSE_D
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
- * @note On the 8-row arch with a 32-bit Dest and TRANSPOSE_OF_FACES false (@ref transpose_dest_faces_no_from_risc_mode) this records nothing and writes no
- *       MOP config, because @ref _llk_math_transpose_dest_ issues the transpose from the RISC; replay slots and the MOP keep what other ops loaded.
+ * @note On the 8-row arch with a 16-bit Dest (@ref transpose_dest_16b_from_risc_mode), or with a 32-bit Dest and TRANSPOSE_OF_FACES false
+ *       (@ref transpose_dest_faces_no_from_risc_mode), this records nothing and writes no MOP config, because @ref _llk_math_transpose_dest_ issues the
+ *       transpose from the RISC; replay slots and the MOP keep what other ops loaded.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_mop_config_()
@@ -160,23 +185,15 @@ inline void _llk_math_transpose_dest_mop_config_()
     constexpr std::uint32_t face_moves      = ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS;
     constexpr std::uint32_t face_replay_len = EN_32BIT_DEST ? (4 * face_moves) : (2 * face_moves);
 
-    if constexpr (!EN_32BIT_DEST)
+    if constexpr (transpose_dest_16b_from_risc_mode<EN_32BIT_DEST>())
+    {
+        // _llk_math_transpose_dest_ issues the moves, so there is nothing to record.
+    }
+    else if constexpr (!EN_32BIT_DEST)
     {
         // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
         constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
-        load_replay_buf<0, replay_buf_len>(
-            []
-            {
-                _llk_math_transpose_dest_emit_face_read_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_read_<false>(16, 16);
-                _llk_math_transpose_dest_emit_face_read_<false>(32, 32);
-                _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
-
-                _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<false>(16, TRANSPOSE_OF_FACES ? 32 : 16);
-                _llk_math_transpose_dest_emit_face_write_<false>(32, TRANSPOSE_OF_FACES ? 16 : 32);
-                _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
-            });
+        load_replay_buf<0 /*start*/, replay_buf_len>([] { _llk_math_transpose_dest_emit_16b_moves_<TRANSPOSE_OF_FACES>(); });
 
         ckernel_template temp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
         temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
@@ -259,8 +276,10 @@ inline void _llk_math_transpose_dest_mop_config_()
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
- * @note Most modes configure the bank0 MOP here. The 4-row 32-bit faces-Yes mode only records the replay buffer and the 8-row 32-bit faces-No mode records
- * nothing; @ref _llk_math_transpose_dest_ with the same template args issues the transpose from the RISC in both.
+ * @note The bank0 MOP is programmed here in the 4-row 16-bit modes, the 4-row 32-bit faces-No mode and the 8-row 32-bit faces-Yes mode. The 4-row 32-bit
+ * faces-Yes mode only records the replay buffer.
+ * @note On the 8-row arch both 16-bit modes, faces Yes and faces No, skip the MOP: this records nothing and programs no MOP, and
+ * @ref _llk_math_transpose_dest_ with the same template args issues their moves from the RISC. The 8-row 32-bit faces-No mode does the same.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_init_()
@@ -279,8 +298,8 @@ inline void _llk_math_transpose_dest_init_()
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @param tile_idx: Tile index into the destination register
  * @note Call @ref _llk_math_transpose_dest_init_ with the same template args before this function.
- * @note Runs the bank0 MOP that init programmed, except in the two modes whose init programs no MOP (the 8-row 32-bit faces-No transpose and the 4-row
- *       32-bit faces-Yes transpose): then this function issues the moves itself.
+ * @note Runs the bank0 MOP that init programmed, except in the modes whose init programs no MOP: both 8-row 16-bit modes (faces Yes and faces No), the
+ *       8-row 32-bit faces-No mode and the 4-row 32-bit faces-Yes mode. In those this function issues the moves from the RISC and runs no MOP.
  * @note On the unpack thread, @ref _llk_unpack_set_srcB_dummy_valid_ (T0) must set a dummy SrcB dvalid, since the MOVD2B reads here stall on SrcB validity.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
@@ -309,6 +328,12 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         }
         TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
         _reset_counters_<p_setrwc::SET_ABD_F>();
+    }
+    else if constexpr (transpose_dest_16b_from_risc_mode<EN_32BIT_DEST>())
+    {
+        _llk_math_transpose_dest_emit_16b_moves_<TRANSPOSE_OF_FACES>();
+        TTI_CLEARDVALID(
+            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
     }
     else if constexpr (transpose_dest_faces_no_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {

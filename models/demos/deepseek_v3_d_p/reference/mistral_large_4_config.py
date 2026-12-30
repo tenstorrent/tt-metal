@@ -42,7 +42,6 @@ class MistralLarge4Config:
 
     # Core dimensions
     EMB_SIZE = 6144  # hidden_size
-    USE_FUSED_PREFILL_RMSNORM = True
     # The dense FFN (layer 0) fuses its TP gather and reduce-scatter into its matmuls, as GLM-5.3's.
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code
@@ -212,7 +211,6 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         # Full layers overlap local top-k with gathering the KV prefix. On two 4x4 stages, dispatching only
         # selected rows first sustained a gain at 160K cached tokens (64 chunks of 2560). Dispatch checks the
         # chunk start. Two-level top-k checks the search length, so it switches one full chunk earlier.
-        sparse_mla_overlap_profile="auto",
         sparse_kv_full_layers_from=160 * 1024,
         index_rope_interleave=True,
         index_rope_dim=C.INDEX_ROPE_DIM,

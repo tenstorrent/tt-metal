@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather one super-block of indexed packed dispatch rows, or standalone BF16 rows.
-// RT arguments are the input base, this relay's stride and first super-block, then the schedule.
+// RT arguments are the input base, this feeder's stride and first super-block, then the schedule.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/packed_expert_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
@@ -70,7 +70,7 @@ void kernel_main() {
         retired += n;
     };
     const uint32_t stride = moe_block_args::arg(1), first = moe_block_args::arg(2);
-    // The tilizer consumes this relay's super-block count and optional segment selector.
+    // The tilizer consumes this feeder's super-block count and optional segment selector.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
     to_x_schedule(schedule);
@@ -87,7 +87,7 @@ void kernel_main() {
         cb_push_back(meta_cb, 1);
     }
     // Carry the next assigned super-block across sub-blocks and expert boundaries.
-    // When nsb is odd, the two helpers alternate which one starts each sub-block.
+    // When nsb is not a multiple of the feeder count, the first feeder rotates.
     uint32_t j = first;
     for (uint32_t a = 0; a < schedule.entries; ++a) {
         const uint32_t off = schedule.first_row[a], count = schedule.tokens[a];

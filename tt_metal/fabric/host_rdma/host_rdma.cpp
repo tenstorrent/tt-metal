@@ -147,11 +147,9 @@ std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId c
     return cores;
 }
 
-// A packet's source is a multiple of max_payload past its request's, so this keeps an aligned DRAM source aligned.
-sabi::Channel inactive_channel_entry(
-    const fabric_connection_info_t& router, uint32_t max_payload, uint32_t dram_read_alignment) {
-    sabi::Channel entry{};
-    entry.max_payload = tt::round_down(max_payload, std::max(sabi::NOC_ALIGNMENT, dram_read_alignment));
+sabi::ChannelEntry inactive_channel_entry(const fabric_connection_info_t& router) {
+    sabi::ChannelEntry entry{};
+    entry.direction = router.edm_direction;
     entry.router_x = router.edm_noc_x;
     entry.router_y = router.edm_noc_y;
     entry.slots_base = router.edm_buffer_base_addr;
@@ -198,6 +196,11 @@ std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
     DomainId domain,
     tt_metal::CoreCoord tensix_core) {
     TT_FATAL(mesh_device != nullptr, "The host_rdma service needs a mesh device");
+    // Posters write neighbouring bytes of the posted counts. On Wormhole the driver rewrites the whole word.
+    TT_FATAL(
+        mesh_device->arch() == tt::ARCH::BLACKHOLE,
+        "The host_rdma service runs on Blackhole only, not on {}",
+        mesh_device->arch());
     // Tensix teardown finishes the entire mesh queue. Waiting on a sibling persistent kernel (or on
     // a barrier with another rank) before that sibling is signalled would deadlock.
     TT_FATAL(
@@ -280,19 +283,27 @@ HostRdmaService::HostRdmaService(
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
     const uint32_t dram_read_alignment = hal.get_read_alignment(tt::tt_metal::HalMemType::DRAM);
+    // Keeps every packet's source aligned if its request's is.
+    const uint32_t payload_alignment = std::max(sabi::NOC_ALIGNMENT, dram_read_alignment);
+    const uint32_t fabric_payload = static_cast<uint32_t>(fabric_context.get_fabric_max_payload_size_bytes());
+    TT_FATAL(
+        fabric_payload >= payload_alignment,
+        "The host_rdma service needs fabric packets of at least {} B, the alignment of its reads, not {} B (see "
+        "FabricRouterConfig::max_packet_payload_size_bytes)",
+        payload_alignment,
+        fabric_payload);
+    max_payload_ = tt::round_down(fabric_payload, payload_alignment);
     const uint32_t staging_alignment = std::max(sabi::LAYOUT_ALIGNMENT, dram_read_alignment);
     const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, staging_alignment);
-    // Staging is the rest of the core's L1, one buffer for the packets of every direction. The kernel pads each
-    // packet's header to put its payload at the DRAM read alignment; channel_on caps a channel's payload only so that
-    // one packet fits.
-    TT_FATAL(staging_addr < l1_end, "The host_rdma service's control blocks fill its core's unreserved L1");
-    staging_bytes_ = tt::round_down(l1_end - staging_addr, staging_alignment);
+    // Staging is the rest of the core's L1. A slot's header is padded so that its payload has the DRAM read alignment.
+    const uint32_t header_bytes = static_cast<uint32_t>(fabric_context.get_fabric_packet_header_size_bytes());
+    const uint32_t header_pad = (dram_read_alignment - header_bytes % dram_read_alignment) % dram_read_alignment;
+    const uint32_t staging_stride = tt::align(header_pad + header_bytes + fabric_payload, staging_alignment);
     TT_FATAL(
-        staging_bytes_ >= dram_read_alignment +
-                              static_cast<uint32_t>(fabric_context.get_fabric_packet_header_size_bytes()) +
-                              std::max(sabi::NOC_ALIGNMENT, dram_read_alignment),
-        "The host_rdma service core's L1 leaves {} B for staging, too few for one packet",
-        staging_bytes_);
+        staging_addr + staging_stride <= l1_end,
+        "The host_rdma service's control blocks leave no room in its core's L1 for a packet of {} B",
+        staging_stride);
+    const uint32_t staging_slots = std::min(sabi::WINDOW, (l1_end - staging_addr) / staging_stride);
 
     const ServiceInfo info{
         .node = node_,
@@ -304,19 +315,14 @@ HostRdmaService::HostRdmaService(
         .channels_toward = {},
         .dram_read_alignment = dram_read_alignment,
         .dram_cores = dram_cores(cluster_, chip_),
-        .domains = {{domain, 0}},
+        .domains = {},
         .sources = {{domain, OWN_DOMAIN_SLOT}}};
-    domain_entries_.assign(sabi::MAX_DOMAINS, std::nullopt);
-    domain_entries_[0] = domain;
 
     auto layout = std::make_unique<sabi::Layout>();
-    const CompletionRegion completions = info.completions();
-    layout->domains[0] = sabi::Domain{
-        .completion_row_addr = completions.addr + OWN_DOMAIN_SLOT * static_cast<uint32_t>(sizeof(sabi::CompletionRow)),
-        .completion_x = static_cast<uint16_t>(completions.virtual_core.x),
-        .completion_y = static_cast<uint16_t>(completions.virtual_core.y)};
     layout->header.staging_addr = staging_addr;
-    layout->header.staging_bytes = staging_bytes_;
+    layout->header.staging_stride = staging_stride;
+    layout->header.staging_slots = staging_slots;
+    layout->header.max_payload = max_payload_;
     if (on_dram) {
         const auto routing_table_source = device_->worker_core_from_logical_core(tt_metal::CoreCoord{0, 0});
         layout->header.routing_table_addr = routing_table_addr;
@@ -356,18 +362,7 @@ HostRdmaService::~HostRdmaService() noexcept {
 }
 
 uint32_t HostRdmaService::channel_addr(uint32_t entry) const {
-    return layout_addr_ + offsetof(sabi::Layout, channels) + entry * static_cast<uint32_t>(sizeof(sabi::Channel));
-}
-
-uint32_t HostRdmaService::domain_addr(uint32_t entry) const {
-    return layout_addr_ + offsetof(sabi::Layout, domains) + entry * static_cast<uint32_t>(sizeof(sabi::Domain));
-}
-
-void HostRdmaService::write_domain_entry(uint32_t entry, const sabi::Domain& d) {
-    tt_driver_atomics::sfence();
-    writer_->write(&d, sizeof(d), domain_addr(entry));
-    tt_driver_atomics::sfence();
-    barrier_service_core();
+    return layout_addr_ + offsetof(sabi::Layout, channels) + entry * static_cast<uint32_t>(sizeof(sabi::ChannelEntry));
 }
 
 void HostRdmaService::add_domain(DomainId domain, const DomainCompletions& completions) {
@@ -386,32 +381,11 @@ void HostRdmaService::add_domain(DomainId domain, const DomainCompletions& compl
         "Completion slot {} is past the {} a domain hands out",
         completions.slot,
         sabi::MAX_DOMAINS);
-    const auto it = std::find(domain_entries_.begin(), domain_entries_.end(), std::nullopt);
-    TT_FATAL(
-        it != domain_entries_.end(),
-        "The host_rdma service on {} writes into at most {} domains",
-        node_,
-        sabi::MAX_DOMAINS);
-    const auto entry = static_cast<uint32_t>(it - domain_entries_.begin());
-    write_domain_entry(
-        entry,
-        sabi::Domain{
-            .completion_row_addr =
-                completions.region.addr + completions.slot * static_cast<uint32_t>(sizeof(sabi::CompletionRow)),
-            .completion_x = static_cast<uint16_t>(completions.region.virtual_core.x),
-            .completion_y = static_cast<uint16_t>(completions.region.virtual_core.y)});
-    *it = domain;
-    client_->add_domain(domain, entry);
+    client_->add_domain(domain, completions);
 }
 
 void HostRdmaService::remove_domain(DomainId domain) {
     TT_FATAL(domain != client_->info().domain, "The host_rdma service on {} can't leave its own domain", node_);
-    const auto it = std::find(domain_entries_.begin(), domain_entries_.end(), std::optional<DomainId>(domain));
-    if (it == domain_entries_.end()) {
-        return;
-    }
-    write_domain_entry(static_cast<uint32_t>(it - domain_entries_.begin()), sabi::Domain{});
-    *it = std::nullopt;
     client_->remove_domain(domain);
 }
 
@@ -494,30 +468,31 @@ uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
     const Channel ch{.entry = static_cast<uint32_t>(channels_.size()), .eth_chan = eth_chan};
     const fabric_connection_info_t router = control_plane.get_host_rdma_connection_info(node_, eth_chan);
     const size_t header_bytes = fabric_context.get_fabric_packet_header_size_bytes();
-    const uint32_t dram_read_alignment = context_.hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM);
-    // A packet takes its header pad (under dram_read_alignment), header and payload out of the staging buffer.
-    const uint32_t max_payload = static_cast<uint32_t>(std::min<size_t>(
-        {fabric_context.get_fabric_max_payload_size_bytes(),
-         router.buffer_size_bytes - header_bytes,
-         staging_bytes_ - dram_read_alignment - header_bytes}));
+    TT_FATAL(
+        router.buffer_size_bytes >= header_bytes + max_payload_,
+        "The router on eth chan {} takes packets of {} B, too few for the service's {} B of payload",
+        eth_chan,
+        router.buffer_size_bytes,
+        max_payload_);
 
-    const sabi::Channel entry = inactive_channel_entry(router, max_payload, dram_read_alignment);
+    const sabi::ChannelEntry entry = inactive_channel_entry(router);
     cluster_.write_core(
         &entry,
-        offsetof(sabi::Channel, queue),
+        offsetof(sabi::ChannelEntry, queue),
         tt_cxy_pair(chip_, virtual_core_),
         channel_addr(ch.entry) + l1_noc_offset_);
     barrier_service_core();
-    publish_word(channel_addr(ch.entry) + offsetof(sabi::Channel, active), 1);
+    // Entries open in order and none closes, so this one completes the mask.
+    publish_word(
+        layout_addr_ + offsetof(sabi::Layout, header) + offsetof(sabi::Header, active_channels), (2u << ch.entry) - 1);
     log_debug(
         tt::LogFabric,
-        "host_rdma: service on chip {} serves {} eth chan {} as entry {} ({} slots, {} B payload per packet)",
+        "host_rdma: service on chip {} serves {} eth chan {} as entry {} ({} slots)",
         chip_,
         node_,
         eth_chan,
         ch.entry,
-        entry.num_slots,
-        entry.max_payload);
+        entry.num_slots);
     channels_.push_back(ch);
     return ch.entry;
 }
@@ -542,17 +517,19 @@ std::string HostRdmaService::describe() const {
         chip_,
         virtual_core_.str(),
         read_word(layout_addr_ + offsetof(sabi::Header, heartbeat)));
+    sabi::Header header{};
+    cluster_.read_core(&header, sizeof(header), tt_cxy_pair(chip_, virtual_core_), layout_addr_ + l1_noc_offset_);
     for (const auto& ch : channels_) {
-        sabi::Channel entry{};
+        sabi::ChannelEntry entry{};
         cluster_.read_core(
             &entry,
-            offsetof(sabi::Channel, queue),
+            offsetof(sabi::ChannelEntry, queue),
             tt_cxy_pair(chip_, virtual_core_),
             channel_addr(ch.entry) + l1_noc_offset_);
         out += fmt::format(
-            "; eth chan {}: produced {}, consumed {}, router credits {} ({} slots)",
+            "; eth chan {}: {} requests waiting, {} consumed, router credits {} ({} slots)",
             ch.eth_chan,
-            entry.produced,
+            static_cast<uint8_t>(header.posted[ch.entry] - entry.consumed),
             entry.consumed,
             entry.credits,
             entry.num_slots);
