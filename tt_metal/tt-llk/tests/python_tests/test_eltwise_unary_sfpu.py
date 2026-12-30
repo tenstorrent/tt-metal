@@ -1963,6 +1963,18 @@ _COMPARE_ZERO_BF16_BITS = (
 # fmt: on
 
 
+def _compare_zero_stimuli_spec():
+    # -2..2 with every third lane on 0: a uniform draw almost never lands on zero, which would leave
+    # eqz and nez constant. Drawn from the seeded generator the harness carries from face to face,
+    # so no two tiles hold the same values and an out-of-place read of the wrong tile shows.
+    def dist(size, dtype, generator):
+        x = torch.randint(-2, 3, (size,), generator=generator).to(torch.float32)
+        x[0::3] = 0.0
+        return x.to(dtype)
+
+    return StimuliSpec(distribution=dist, seed=0)
+
+
 def _compare_zero_bit_stimulus(input_format, num_elements):
     """The pattern list for *input_format*, repeated over every lane."""
     if input_format == DataFormat.Float32:
@@ -1974,8 +1986,8 @@ def _compare_zero_bit_stimulus(input_format, num_elements):
     return values.repeat(num_elements // values.numel() + 1)[:num_elements]
 
 
-# The harness's single 32-iteration call over the tile, and the dispatch eqz_tile and the
-# rest of the family run in production: VectorMode::RC, 8 iterations per face. Shared with
+# One 32-iteration call over the tile, and VectorMode::RC at 8 iterations per face, as eqz_tile
+# and the rest run; the harness maps both to RC at 8 per face. Shared with
 # perf_eltwise_unary_sfpu.py.
 COMPARE_ZERO_DISPATCH = dict(
     vector_mode=[VectorMode.None_, VectorMode.RC],
@@ -2439,8 +2451,18 @@ def test_eltwise_unary_sfpu_vector_mode(
     )
 
 
+# The ops llk::sfpu::CompareZero runs, one per CompareZeroMode.
+_COMPARE_ZERO_MODES = [
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanZero,
+    MathOperation.LessThanEqualZero,
+    MathOperation.GreaterThanEqualZero,
+]
+
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu, *_COMPARE_ZERO_MODES]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
@@ -2472,6 +2494,9 @@ def test_eltwise_unary_sfpu_out_of_place(
         ApproximationMode.No,
         mathop,
         input_dimensions=[64, 64],
+        spec_A=(
+            _compare_zero_stimuli_spec() if mathop in _COMPARE_ZERO_MODES else None
+        ),
         iterations=iterations,
         vector_mode=vector_mode,
         input_offset=input_offset,
@@ -2480,6 +2505,122 @@ def test_eltwise_unary_sfpu_out_of_place(
     # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
     # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
     assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
+_COMPARE_ZERO_FLOAT_FORMATS = [DataFormat.Float32, DataFormat.Float16_b]
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=[
+        *_COMPARE_ZERO_FLOAT_FORMATS,
+        DataFormat.Int32,
+        *_COMPARE_ZERO_UNSIGNED_VALUES,
+    ],
+    mathop=lambda data_format: (
+        list(_COMPARE_ZERO_UNSIGNED_GOLDEN)
+        if data_format in _COMPARE_ZERO_UNSIGNED_VALUES
+        else _COMPARE_ZERO_MODES
+    ),
+    input_offset=[1, -1],
+)
+def test_eltwise_unary_sfpu_compare_zero_out_of_place(
+    data_format: DataFormat, mathop: MathOperation, input_offset: int
+):
+    """Each comparison against zero out of place on its format's edge words, exactly: tile
+    _OUT_OF_PLACE_TILE gets the result for the tile input_offset away, the others keep their input.
+    """
+    formats = InputOutputFormat(data_format, data_format)
+    dest_acc = dest_acc_for(data_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    written = torch.arange(num_elements) // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+    shift = -input_offset * MAX_TILE_ELEMENTS
+    is_float = data_format in _COMPARE_ZERO_FLOAT_FORMATS
+
+    if is_float:
+        # The tiles the op does not write come back as they went in, and Blackhole reads an
+        # all-ones result word as a readback timeout. The in-place tests cover that word.
+        bits = [b for b in _COMPARE_ZERO_FP32_BITS if b != UINT32_MASK]
+        src_A = _compare_zero_bit_stimulus(data_format, num_elements)
+        if data_format == DataFormat.Float32:
+            values = (
+                torch.tensor(bits, dtype=torch.int64)
+                .to(torch.int32)
+                .view(torch.float32)
+            )
+            src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+        input_bits = src_A.view(
+            torch.int16 if src_A.dtype == torch.bfloat16 else torch.int32
+        )
+        read = src_A.to(torch.float64)
+        if not unpacks_to_dest(data_format, dest_acc):
+            read = torch.where(read.abs() < torch.finfo(src_A.dtype).tiny, 0.0, read)
+        src_kwargs = dict(
+            src_A=input_bits.numpy().tobytes(), src_B=torch.zeros_like(src_A)
+        )
+        golden_op = _COMPARE_ZERO_INT32_GOLDEN[mathop]
+    else:
+        values = (
+            _COMPARE_ZERO_INT32_VALUES
+            if data_format == DataFormat.Int32
+            else _COMPARE_ZERO_UNSIGNED_VALUES[data_format]
+        )
+        values = torch.tensor(
+            [v for v in values if v & UINT32_MASK != UINT32_MASK], dtype=torch.int64
+        )
+        lane = torch.arange(num_elements)
+        # One lane further along per tile, so no two tiles hold the same words and a read of
+        # the wrong tile shows.
+        src_A = values[(lane + lane // MAX_TILE_ELEMENTS) % values.numel()]
+        read = src_A.clone()
+        if (
+            data_format == DataFormat.Int32
+            and TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE
+        ):
+            # As in place: Wormhole's Int32 load reads INT32_MIN as 0 (tt-metal #60989).
+            read = torch.where(read == -(2**31), 0, read)
+        src_kwargs = dict(src_A=src_A, src_B=src_A.clone(), twos_complement=True)
+        golden_op = {
+            **_COMPARE_ZERO_INT32_GOLDEN,
+            **_COMPARE_ZERO_UNSIGNED_GOLDEN,
+        }[mathop]
+
+    result_of_input = golden_op(read.roll(shift)).to(read.dtype)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        iterations=8,
+        vector_mode=VectorMode.RC,
+        input_offset=input_offset,
+        check_golden=False,
+        **src_kwargs,
+    )
+
+    if is_float:
+        res = torch.tensor(res_from_L1, dtype=torch.float64)
+        golden = torch.where(written, result_of_input, read)
+        # A NaN in a tile the op does not write is up to the copy through Dest, which a 16-bit Dest
+        # does not keep as NaN.
+        same = (res == golden) | (~written & read.isnan())
+    else:
+        mask = (1 << (8 * (4 if data_format.is_32_bit() else 2))) - 1
+        res = torch.tensor(res_from_L1, dtype=torch.int64) & mask
+        golden = torch.where(written, result_of_input, src_A) & mask
+        same = res == golden
+    assert res.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(~same).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} lanes differ; first: " + ", ".join(
+        f"[{i}] got {res[i].item()} want {golden[i].item()}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
 
 
 def eltwise_unary_sfpu(
