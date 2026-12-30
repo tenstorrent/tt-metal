@@ -18,7 +18,10 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 ARCHITECTURES = ("blackhole", "wormhole_b0")
 
 SFPU_TARGETS = {
-    "ckernel_sfpu_abs.h": {"calculate_abs": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_abs.h": {
+        "calculate_abs": ("APPROXIMATION_MODE",),
+        "calculate_abs_int32": ("APPROXIMATION_MODE",),
+    },
     "ckernel_sfpu_activations.h": {"hardsigmoid_init": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_add_int.h": {"_add_int_": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_binary.h": {
@@ -32,22 +35,37 @@ SFPU_TARGETS = {
     "ckernel_sfpu_cast_fp32_to_fp16a.h": {
         "cast_fp32_to_fp16a": ("APPROXIMATION_MODE",)
     },
-    "ckernel_sfpu_clamp.h": {"calculate_clamp": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_clamp.h": {
+        "calculate_clamp": ("APPROXIMATION_MODE",),
+        "calculate_clamp_int32": ("APPROXIMATION_MODE",),
+    },
     "ckernel_sfpu_comp.h": {
         "_calculate_comp_unary_": ("APPROXIMATION_MODE",),
         "_calculate_comp_unary_int_": ("APPROXIMATION_MODE",),
         "calculate_comp": ("APPROXIMATION_MODE",),
+        "calculate_comp_int": ("APPROXIMATION_MODE",),
+        "calculate_comp_uint16": ("APPROXIMATION_MODE",),
         "calculate_comp_unary_int": ("APPROXIMATION_MODE",),
+        "calculate_comp_unary_uint32": ("APPROXIMATION_MODE",),
+        "calculate_eqz_uint32": ("APPROXIMATION_MODE",),
+        "calculate_nez_uint32": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_cumsum.h": {
         "calculate_cumsum": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "calculate_cumsum_compensated": ("APPROXIMATION_MODE",),
+        "cumsum_compensated_init": ("APPROXIMATION_MODE",),
         "cumsum_init": ("APPROXIMATION_MODE",),
     },
-    "ckernel_sfpu_dropout.h": {"calculate_dropout": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_dropout.h": {
+        "calculate_dropout": ("APPROXIMATION_MODE",),
+        "dropout_init": ("APPROXIMATION_MODE",),
+    },
     "ckernel_sfpu_fill.h": {
         "_calculate_fill_": ("APPROXIMATION_MODE",),
         "_calculate_fill_bitcast_": ("APPROXIMATION_MODE",),
         "_calculate_fill_int_": ("APPROXIMATION_MODE",),
+        "_calculate_fill_rows_": ("APPROXIMATION_MODE",),
+        "_calculate_fill_rows_ct_": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_hardtanh.h": {"calculate_hardtanh": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_log.h": {
@@ -90,18 +108,23 @@ SFPU_TARGETS = {
         "_calculate_floor_": ("APPROXIMATION_MODE",),
         "_calculate_frac_": ("APPROXIMATION_MODE",),
         "_calculate_round_": ("APPROXIMATE",),
+        "_calculate_stochastic_round_": ("APPROXIMATION_MODE",),
         "_calculate_trunc_": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_shift.h": {
         "calculate_binary_left_shift": ("APPROXIMATION_MODE",),
         "calculate_binary_right_shift": ("APPROXIMATION_MODE",),
+        "calculate_clamped_logical_right_shift": ("APPROXIMATION_MODE",),
         "calculate_logical_right_shift": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_sign.h": {"calculate_sign": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_square.h": {"calculate_square": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_sub_int.h": {"_sub_int_": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_tanh_derivative.h": {
-        "_calculate_tanh_derivative_": ("APPROXIMATION_MODE", "ITERATIONS")
+        "_calculate_tanh_derivative_": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "calculate_tanh_derivative_sech2": ("APPROXIMATION_MODE",),
+        "tanh_derivative_init": ("APPROXIMATION_MODE",),
+        "tanh_derivative_sech2_init": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_threshold.h": {"_calculate_threshold_": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_topk.h": {
@@ -116,13 +139,37 @@ SFPU_TARGETS = {
     },
     "ckernel_sfpu_typecast.h": {
         "calculate_typecast_fp32_to_fp16b": ("APPROXIMATION_MODE",),
+        "calculate_typecast_fp32_to_int32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_fp32_to_uint16": ("APPROXIMATION_MODE",),
+        "calculate_typecast_fp32_to_uint32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_fp32_to_uint8": ("APPROXIMATION_MODE",),
+        "calculate_typecast_int32_to_fp16b": ("APPROXIMATION_MODE",),
         "calculate_typecast_int32_to_fp32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_int32_to_uint16": ("APPROXIMATION_MODE",),
+        "calculate_typecast_int8_to_fp32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_int8_to_int32": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint16_to_fp16b": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint16_to_fp32": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint16_to_uint32": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint32_to_fp16b": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint32_to_fp32": ("APPROXIMATION_MODE",),
         "calculate_typecast_uint32_to_uint16": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint_to_uint8": ("APPROXIMATION_MODE",),
+        "init_typecast_fp32_to_fp16b": ("APPROXIMATION_MODE",),
+        "init_typecast_fp32_to_uint16": ("APPROXIMATION_MODE",),
+        "init_typecast_fp32_to_uint8": ("APPROXIMATION_MODE",),
+        "init_typecast_int32_to_fp16b": ("APPROXIMATION_MODE",),
+        "init_typecast_int32_to_fp32": ("APPROXIMATION_MODE",),
+        "init_typecast_int32_to_uint16": ("APPROXIMATION_MODE",),
+        "init_typecast_int8_input": ("APPROXIMATION_MODE",),
+        "init_typecast_int8_to_fp32": ("APPROXIMATION_MODE",),
+        "init_typecast_uint16_to_fp16b": ("APPROXIMATION_MODE",),
+        "init_typecast_uint16_to_fp32": ("APPROXIMATION_MODE",),
+        "init_typecast_uint16_to_uint32": ("APPROXIMATION_MODE",),
+        "init_typecast_uint32_to_fp16b": ("APPROXIMATION_MODE",),
+        "init_typecast_uint32_to_fp32": ("APPROXIMATION_MODE",),
+        "init_typecast_uint32_to_uint16": ("APPROXIMATION_MODE",),
+        "init_typecast_uint_to_uint8": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_where.h": {
         "_calculate_where_": ("APPROXIMATION_MODE",),
