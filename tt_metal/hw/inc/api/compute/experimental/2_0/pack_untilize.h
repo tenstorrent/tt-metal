@@ -91,7 +91,7 @@ ALWI void pack_untilize_block(
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
         "and overwrite the first row).");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_src_to_dest_block: contiguous out only");
-    LLK_ASSERT(block_ct_dim == 1 || contiguous(in), "pack_untilize_block: contiguous in only");
+    LLK_ASSERT(contiguous(in), "pack_untilize_block: contiguous in only");
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         tile_regs_acquire();
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {

@@ -11,9 +11,9 @@
 // T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles. R DM readers -> in ->
 // C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and <co><wr> the out
 // DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing. The DFB rule: a
-// multi-tile op needs a BLOCKED side on its ring and adjacent tiles (stride 1), so a compute op moves a block of 4
-// tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait, op
-// and pop everywhere else.
+// block form needs a BLOCKED side on its ring and adjacent tiles (stride 1), so a compute op moves a block of 4
+// tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait and
+// pop through the tile forms everywhere else.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
 // kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
 // Quasar-only for now (not yet run on Blackhole).
@@ -309,6 +309,9 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         const bool compute_blocked = fam->in == B_ || fam->out == B_;
         const bool dm_blocked = fam->reader == B_ || fam->writer == B_;
         tps = compute_blocked || (dm_blocked && c.c == 1) ? TOPO_BLOCK : 1;
+        if (tps == 1) {
+            mode = 40;  // a block form needs adjacent tiles, also for one tile: the tile forms
+        }
         if (!compute_blocked && dm_blocked) {
             block = tps * c.c;  // a STRIDED compute thread's share of a BLOCKED DM side's block is one op
         }

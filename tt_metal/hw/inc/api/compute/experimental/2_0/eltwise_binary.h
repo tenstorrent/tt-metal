@@ -98,7 +98,7 @@ ALWI void binary_block(
     std::uint32_t start_itile1,
     std::uint32_t start_idst) {
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "binary block: exceeds Dest");
-    LLK_ASSERT(ct_dim * rt_dim == 1 || (contiguous(a) && contiguous(b)), "binary block: contiguous operands only");
+    LLK_ASSERT(contiguous(a) && contiguous(b), "binary block: contiguous operands only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         binary_tile<type, BroadcastType::NONE>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
@@ -227,7 +227,7 @@ ALWI void mul_tiles(
 /**
  * Block add: Dest[start_idst + i] = A[start_itile0 + i] + B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with add_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
@@ -258,7 +258,7 @@ ALWI void add_block(
 /**
  * Block sub: Dest[start_idst + i] = A[start_itile0 + i] - B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with sub_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
@@ -289,7 +289,7 @@ ALWI void sub_block(
 /**
  * Block mul: Dest[start_idst + i] = A[start_itile0 + i] * B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with mul_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
