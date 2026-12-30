@@ -227,7 +227,7 @@ def test_peft_to_lora_and_load_peft_match_peft_merge_and_unload_on_host(tmp_path
         np.testing.assert_allclose(w_lora, w_merged, rtol=1e-5, atol=1e-5, err_msg=key)
 
 
-def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_error):
+def test_check_config_accepts_valid_and_inert_metadata():
     layer = _qkv_layer()
     valid = adapter_config([layer], "base")
     _check_config(valid, [layer], "base")
@@ -244,48 +244,69 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
         [layer],
         None,
     )
-
-    with expect_error(ValueError, "JSON object"):
-        _check_config(["not", "a", "dict"], [layer], None)
-    with expect_error(ValueError, "peft_type"):
-        _check_config({**valid, "peft_type": "IA3"}, [layer], None)
-    with expect_error(ValueError, "trained biases"):
-        _check_config({**valid, "bias": "all"}, [layer], None)
-    with expect_error(ValueError, "must specify 'r' and 'lora_alpha'"):
-        _check_config({k: v for k, v in valid.items() if k != "r"}, [layer], None)
-    # rsLoRA positive check and huge-rank OverflowError guard (matching layer.rank so scaling calc runs).
     r5_layer = _qkv_layer(rank=5, scaling=10.0 / math.sqrt(5))
     _check_config(adapter_config([r5_layer], "base", use_rslora=True), [r5_layer], "base")
-    huge_layer = _qkv_layer(rank=10**400, scaling=1.0)
-    with expect_error(ValueError, "too large to compute scaling"):
-        _check_config({**valid, "r": 10**400}, [huge_layer], None)
-    with expect_error(ValueError, "too large to compute scaling"):
-        _check_config({**valid, "r": 10**400, "use_rslora": True}, [huge_layer], None)
-    with expect_error(ValueError, "rank"):
-        _check_config({**valid, "r": RANK + 1}, [layer], None)
-    with expect_error(ValueError, "scaling"):
-        _check_config({**valid, "lora_alpha": 16}, [layer], None)
-    with expect_error(TypeError, "finite real number"):
-        _check_config({**valid, "lora_alpha": True}, [layer], None)
-    with expect_error(ValueError, "finite"):
-        _check_config({**valid, "lora_alpha": float("inf")}, [layer], None)
-    with expect_error(ValueError, "use_rslora"):
-        _check_config({**valid, "use_rslora": "false"}, [layer], None)
 
-    # base_model_name_or_path validation rejects non-str / bool / Path / blank strings and mismatches.
-    for bad_base in (True, np.bool_(True), Path("base")):
-        with expect_error(TypeError, "base_model_name_or_path must be a str"):
-            _check_config({**valid, "base_model_name_or_path": 1}, [layer], bad_base)  # type: ignore[arg-type]
-    with expect_error(ValueError, "base_model_name_or_path must be a non-empty string"):
-        _check_config({**valid, "base_model_name_or_path": ""}, [layer], "")
-    with expect_error(ValueError, "is for 'base'"):
-        _check_config(valid, [layer], "other-base")
 
-    for bad_init in ("pissa", "pissa_niter_4", "olora", "corda", "eva", "loftq", "loftq_4bit"):
-        with expect_error(ValueError, "init_lora_weights"):
-            _check_config({**valid, "init_lora_weights": bad_init}, [layer], None)
+@pytest.mark.parametrize(
+    "cfg_override, base_model, rank, exc, pattern",
+    [
+        (["not", "a", "dict"], None, RANK, ValueError, "JSON object"),
+        ({"peft_type": "IA3"}, None, RANK, ValueError, "peft_type"),
+        ({"bias": "all"}, None, RANK, ValueError, "trained biases"),
+        ({"r": None}, None, RANK, ValueError, "must specify 'r' and 'lora_alpha'"),
+        ({"r": 10**400}, None, 10**400, ValueError, "too large to compute scaling"),
+        ({"r": 10**400, "use_rslora": True}, None, 10**400, ValueError, "too large to compute scaling"),
+        ({"r": RANK + 1}, None, RANK, ValueError, "rank"),
+        ({"lora_alpha": 16}, None, RANK, ValueError, "scaling"),
+        ({"lora_alpha": True}, None, RANK, TypeError, "finite real number"),
+        ({"lora_alpha": float("inf")}, None, RANK, ValueError, "finite"),
+        ({"use_rslora": "false"}, None, RANK, ValueError, "use_rslora"),
+        ({}, "other-base", RANK, ValueError, "is for 'base'"),
+        ({"init_lora_weights": "pissa"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "pissa_niter_4"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "olora"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "corda"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "eva"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "loftq"}, None, RANK, ValueError, "init_lora_weights"),
+        ({"init_lora_weights": "loftq_4bit"}, None, RANK, ValueError, "init_lora_weights"),
+    ],
+    ids=[
+        "non_object",
+        "bad_peft_type",
+        "trained_biases",
+        "missing_r",
+        "huge_rank",
+        "huge_rank_rslora",
+        "rank_mismatch",
+        "scaling_mismatch",
+        "bool_alpha",
+        "inf_alpha",
+        "str_rslora",
+        "base_mismatch",
+        "init_pissa",
+        "init_pissa_niter",
+        "init_olora",
+        "init_corda",
+        "init_eva",
+        "init_loftq",
+        "init_loftq_4bit",
+    ],
+)
+def test_check_config_rejects_malformed_fields(cfg_override, base_model, rank, exc, pattern, expect_error):
+    layer = _qkv_layer(rank=rank, scaling=1.0 if rank > RANK else 2.0)
+    valid = adapter_config([_qkv_layer()], "base")
+    if isinstance(cfg_override, dict):
+        cfg = {k: v for k, v in {**valid, **cfg_override}.items() if not (k == "r" and v is None)}
+    else:
+        cfg = cfg_override
+    with expect_error(exc, pattern):
+        _check_config(cfg, [layer], base_model)
 
-    for bad_field in (
+
+@pytest.mark.parametrize(
+    "bad_field",
+    [
         {"use_dora": True},
         {"use_qalora": True},
         {"fan_in_fan_out": True},
@@ -301,9 +322,14 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
         {"use_bdlora": True},
         {"trainable_token_indices": [0, 1]},
         {"future_unsupported_peft_flag": True},
-    ):
-        with expect_error(ValueError, "support"):
-            _check_config({**valid, **bad_field}, [layer], None)
+    ],
+    ids=lambda d: next(iter(d)),
+)
+def test_check_config_rejects_unsupported_peft_flags(bad_field, expect_error):
+    layer = _qkv_layer()
+    valid = adapter_config([layer], "base")
+    with expect_error(ValueError, "support"):
+        _check_config({**valid, **bad_field}, [layer], None)
 
 
 # ── Host: load_peft validation, single-pass I/O, and FSDP atomicity via real assign_canonical_stream ──
@@ -362,52 +388,72 @@ def peft_load_env(tmp_path, monkeypatch):
     )
 
 
-def test_load_peft_rejects_bad_paths_keys_shapes_and_config_before_reshard(tmp_path, peft_load_env, expect_error):
+@pytest.mark.parametrize(
+    "kind, exc, pattern",
+    [
+        ("bad_spec", TypeError, "spec must be a FormatSpec"),
+        ("bool_base", TypeError, "base_model_name_or_path must be a str"),
+        ("blank_base", ValueError, "base_model_name_or_path must be a non-empty string"),
+        ("missing_dir", FileNotFoundError, "does not exist"),
+        ("not_dir", NotADirectoryError, "not a directory"),
+        ("no_cfg", FileNotFoundError, ADAPTER_CONFIG_NAME),
+        ("broken_symlink", FileNotFoundError, "Broken PEFT adapter symlink"),
+    ],
+    ids=["bad_spec", "bool_base", "blank_base", "missing_dir", "not_dir", "no_cfg", "broken_symlink"],
+)
+def test_load_peft_rejects_bad_args_and_paths_before_reshard(tmp_path, peft_load_env, kind, exc, pattern, expect_error):
     env = peft_load_env
     stub = env.wire_stub()
+    spec: Any = "not_a_spec" if kind == "bad_spec" else env.spec
+    base: Any = True if kind == "bool_base" else ("" if kind == "blank_base" else "base")
+    path = env.adapter_dir
+    if kind == "missing_dir":
+        path = tmp_path / "missing"
+    elif kind == "not_dir":
+        path = tmp_path / "a_file"
+        path.write_text("hi", encoding="utf-8")
+    elif kind == "no_cfg":
+        path = tmp_path / "no_cfg"
+        path.mkdir()
+    elif kind == "broken_symlink":
+        path = tmp_path / "broken_sym"
+        path.mkdir()
+        (path / ADAPTER_CONFIG_NAME).symlink_to(tmp_path / "dangling")
 
-    with expect_error(TypeError, "spec must be a FormatSpec"):
-        load_peft(env.fake_model, "not_a_spec", env.adapter_dir, base_model_name_or_path="base")  # type: ignore[arg-type]
-    with expect_error(TypeError, "base_model_name_or_path must be a str"):
-        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path=True)  # type: ignore[arg-type]
-    with expect_error(ValueError, "base_model_name_or_path must be a non-empty string"):
-        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path="")
-    with expect_error(FileNotFoundError, "does not exist"):
-        load_peft(env.fake_model, env.spec, tmp_path / "missing", base_model_name_or_path="base")
-    not_dir = tmp_path / "a_file"
-    not_dir.write_text("hi", encoding="utf-8")
-    with expect_error(NotADirectoryError, "not a directory"):
-        load_peft(env.fake_model, env.spec, not_dir, base_model_name_or_path="base")
-    no_cfg = tmp_path / "no_cfg"
-    no_cfg.mkdir()
-    with expect_error(FileNotFoundError, ADAPTER_CONFIG_NAME):
-        load_peft(env.fake_model, env.spec, no_cfg, base_model_name_or_path="base")
-    broken_sym = tmp_path / "broken_sym"
-    broken_sym.mkdir()
-    (broken_sym / ADAPTER_CONFIG_NAME).symlink_to(tmp_path / "dangling")
-    with expect_error(FileNotFoundError, "Broken PEFT adapter symlink"):
-        load_peft(env.fake_model, env.spec, broken_sym, base_model_name_or_path="base")
+    with expect_error(exc, pattern):
+        load_peft(env.fake_model, spec, path, base_model_name_or_path=base)
+    assert stub.reshard_calls == [0] and stub.cached_shards and not stub.placed
 
+
+@pytest.mark.parametrize(
+    "case, msg",
+    [
+        ("missing_key", "missing"),
+        ("extra_key", "unexpected"),
+        ("bad_shape", "shape"),
+        ("nan_cfg", "non-standard JSON constant"),
+        ("f64", "stored as F64"),
+        ("div_a", "a different A per projection"),
+    ],
+    ids=["missing_key", "extra_key", "bad_shape", "nan_cfg", "f64", "div_a"],
+)
+def test_load_peft_rejects_bad_adapter_contents_before_reshard(tmp_path, peft_load_env, case, msg, expect_error):
+    env = peft_load_env
+    stub = env.wire_stub()
     first_k = next(iter(env.peft_dict))
     v_a_key = peft_keys("model.layers.0.self_attn.v_proj.weight")[0]
-    cases = [
-        ("missing_key", env.cfg_json, dict(list(env.peft_dict.items())[:-1]), "missing"),
-        ("extra_key", env.cfg_json, {**env.peft_dict, "base_model.model.extra.lora_A.weight": env.a_arr}, "unexpected"),
-        ("bad_shape", env.cfg_json, {**env.peft_dict, first_k: np.zeros((RANK, 32), dtype=np.float32)}, "shape"),
-        ("nan_cfg", '{"peft_type": "LORA", "r": 4, "lora_alpha": NaN}', env.peft_dict, "non-standard JSON constant"),
-        ("f64", env.cfg_json, {**env.peft_dict, first_k: env.peft_dict[first_k].astype(np.float64)}, "stored as F64"),
-        (
-            "div_a",
-            env.cfg_json,
-            {**env.peft_dict, v_a_key: env.peft_dict[v_a_key] + 1.0},
-            "a different A per projection",
-        ),
-    ]
-    for name, cfg_text, tensors, msg in cases:
-        bad_dir = _write_raw_adapter(tmp_path / name, cfg_text, tensors)
-        with expect_error(ValueError, msg):
-            load_peft(env.fake_model, env.spec, bad_dir, base_model_name_or_path="base")
-
+    cfg_text = '{"peft_type": "LORA", "r": 4, "lora_alpha": NaN}' if case == "nan_cfg" else env.cfg_json
+    tensors = {
+        "missing_key": dict(list(env.peft_dict.items())[:-1]),
+        "extra_key": {**env.peft_dict, "base_model.model.extra.lora_A.weight": env.a_arr},
+        "bad_shape": {**env.peft_dict, first_k: np.zeros((RANK, 32), dtype=np.float32)},
+        "nan_cfg": env.peft_dict,
+        "f64": {**env.peft_dict, first_k: env.peft_dict[first_k].astype(np.float64)},
+        "div_a": {**env.peft_dict, v_a_key: env.peft_dict[v_a_key] + 1.0},
+    }[case]
+    bad_dir = _write_raw_adapter(tmp_path / case, cfg_text, tensors)
+    with expect_error(ValueError, msg):
+        load_peft(env.fake_model, env.spec, bad_dir, base_model_name_or_path="base")
     assert stub.reshard_calls == [0] and stub.cached_shards and not stub.placed
 
 
@@ -611,14 +657,18 @@ def multirank_peft_env(tmp_path, monkeypatch):
         for state in fsdp_states:
             state._cached_shards = {"s": object()}
 
-    def run(specs, dirs, *, ranks=None):
+    def run(specs, dirs, *, ranks=None, base_models=("base", "base")):
         reset()
 
         def body(group, _fake):
             tls.rank = group.rank
             tls.group = group
             return load_peft(
-                fake_model, specs[group.rank], dirs[group.rank], base_model_name_or_path="base", ranks=ranks
+                fake_model,
+                specs[group.rank],
+                dirs[group.rank],
+                base_model_name_or_path=base_models[group.rank],
+                ranks=ranks,
             )
 
         return run_ranks(2, body)
@@ -691,6 +741,43 @@ def test_load_peft_multirank_catches_spec_path_and_same_path_byte_disagreement(
     assert set(fail_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in fail_err.values())
     assert env.reshards == [0, 0] and env.placed == [0, 0]
 
+    # Distinct existing directories with identical contents (logical_dir disagreement).
+    import shutil
+
+    copy_dir = tmp_path / "adapter_copy"
+    shutil.copytree(env.adapter_dir, copy_dir)
+    _, dir_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, copy_dir])
+    assert set(dir_err) == {0, 1} and all(
+        isinstance(v, dcp.CheckpointError) and "disagree" in str(v) for v in dir_err.values()
+    )
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
+
+    # Differing base_model_name_or_path ("base" vs None) across ranks.
+    _, base_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, env.adapter_dir], base_models=("base", None))
+    assert set(base_err) == {0, 1} and all(
+        isinstance(v, dcp.CheckpointError) and "disagree" in str(v) for v in base_err.values()
+    )
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
+
+    # Differing inert adapter_config.json metadata on the same logical path (config disagreement).
+    real_read_text = Path.read_text
+
+    def _redirect_rank1_cfg(self, *args, **kwargs):
+        text = real_read_text(self, *args, **kwargs)
+        if env.tls.rank == 1 and self.name == ADAPTER_CONFIG_NAME:
+            cfg = json.loads(text)
+            cfg["peft_version"] = "0.19.1"
+            return json.dumps(cfg)
+        return text
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _redirect_rank1_cfg)
+        _, cfg_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, env.adapter_dir])
+    assert set(cfg_err) == {0, 1} and all(
+        isinstance(v, dcp.CheckpointError) and "disagree" in str(v) for v in cfg_err.values()
+    )
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
+
 
 def test_load_peft_multirank_atomicity_pre_and_post_reshard(tmp_path, multirank_peft_env):
     from safetensors.numpy import load_file
@@ -737,31 +824,14 @@ def _mock_offline_checkpoint(monkeypatch, index, arrays):
     monkeypatch.setattr(dcp, "iter_canonical", _iter_canonical)
 
 
-def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(tmp_path, monkeypatch, expect_error):
+def test_export_peft_from_checkpoint_rejects_non_rank0_and_unexportable_spec(tmp_path, monkeypatch, expect_error):
     spec = _small_llama_spec()
-
-    # Non-rank-0 guard.
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 2)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
     with expect_error(RuntimeError, "rank 0 only"):
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["q_proj"], 8.0)
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
-
-    # Argument validation: spec, per_projection, target_modules, ckpt_dir, revision, and spec.check_export().
-    with expect_error(TypeError, "spec must be a FormatSpec"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", "not_a_spec", tmp_path / "bad_sp", "base", ["o_proj"], 8.0)  # type: ignore[arg-type]
-    with expect_error(TypeError, "per_projection must be bool"):
-        export_peft_from_checkpoint(
-            tmp_path / "ckpt", spec, tmp_path / "bad_pp", "base", ["o_proj"], 8.0, per_projection=1  # type: ignore[arg-type]
-        )
-    with expect_error(ValueError, "target_modules must be non-empty"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "empty_tm", "base", [], 8.0)
-    for bad_ckpt in (None, 123, b"/tmp/ckpt"):
-        with expect_error(TypeError, "ckpt_dir|PathLike|expected"):
-            export_peft_from_checkpoint(bad_ckpt, spec, tmp_path / "bad_ckpt", "base", ["o_proj"], 8.0)  # type: ignore[arg-type]
-    with expect_error(TypeError, "revision"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "bad_rev", "base", ["o_proj"], 8.0, revision=123)  # type: ignore[arg-type]
 
     class _UnexportableSpec(FormatSpec):
         def check_export(self) -> None:
@@ -772,98 +842,119 @@ def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(
             tmp_path / "ckpt", _UnexportableSpec(spec.rules), tmp_path / "bad_s", "base", ["o_proj"], 8.0
         )
 
+
+@pytest.mark.parametrize(
+    "kwargs, exc, pattern",
+    [
+        ({"spec": "not_a_spec"}, TypeError, "spec must be a FormatSpec"),
+        ({"per_projection": 1}, TypeError, "per_projection must be bool"),
+        ({"target_modules": []}, ValueError, "target_modules must be non-empty"),
+        ({"ckpt_dir": None}, TypeError, "ckpt_dir|PathLike|expected"),
+        ({"ckpt_dir": 123}, TypeError, "ckpt_dir|PathLike|expected"),
+        ({"ckpt_dir": b"/tmp/ckpt"}, TypeError, "ckpt_dir|PathLike|expected"),
+        ({"revision": 123}, TypeError, "revision"),
+    ],
+    ids=["bad_spec", "bad_per_projection", "empty_targets", "none_ckpt", "int_ckpt", "bytes_ckpt", "int_revision"],
+)
+def test_export_peft_from_checkpoint_rejects_bad_args(tmp_path, kwargs, exc, pattern, expect_error):
+    call: dict[str, Any] = {
+        "ckpt_dir": tmp_path / "ckpt",
+        "spec": _small_llama_spec(),
+        "out_dir": tmp_path / "out",
+        "base_model_name_or_path": "base",
+        "target_modules": ["o_proj"],
+        "lora_alpha": 8.0,
+        **kwargs,
+    }
+    with expect_error(exc, pattern):
+        export_peft_from_checkpoint(**call)
+
+
+def _bad_export_entries(case: str) -> dict:
     out_a = "model/Llama/blocks/0/attention/out_linear/lora_A"
     out_b = "model/Llama/blocks/0/attention/out_linear/lora_B"
-    for fake_entries, msg in (
-        ({out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK))}, "no matching lora_A"),
-        ({out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64))}, "no lora_B"),
-        ({}, "no LoRA adapters"),
-        (
-            {
-                out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
-                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
-                "model/Llama/blocks/0/attention/out_linear/bias": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/bias", (1, 1, 1, 64)
-                ),
-            },
-            "trainable non-LoRA",
-        ),
-        (
-            {
-                out_a: make_fake_dcp_entry(out_a, (64,)),
-                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
-            },
-            "2-D canonical shape",
-        ),
-        (
-            {
-                out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64), dtype="I32"),
-                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK), dtype="I32"),
-            },
-            "supports BF16, F32 parameters, not I32",
-        ),
-        (
-            {
-                out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
-                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
-            },
-            "too large to compute scaling",
-        ),
-    ):
-        monkeypatch.setattr(
-            dcp, "read_index", lambda _d, e=fake_entries: SimpleNamespace(trainable_only=True, entries=e)
-        )
-        with expect_error(ValueError, msg):
-            export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
-
-    # Also verify huge rank overflow with use_rslora=True, mismatched ranks across layers, and duplicate-rule prefixes
-    # all fail before dcp.iter_canonical reads tensor bytes.
-    iter_called: list[bool] = []
-    monkeypatch.setattr(dcp, "iter_canonical", lambda *a, **kw: (iter_called.append(True), iter(()))[1])
-
-    huge_entries = {
-        out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
-        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
-    }
-    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=huge_entries))
-    with expect_error(ValueError, "too large to compute scaling"):
-        export_peft_from_checkpoint(
-            tmp_path / "ckpt", spec, tmp_path / "huge_rs", "base", ["o_proj"], 8.0, use_rslora=True
-        )
-
     out1_a = "model/LoraModel/model/blocks/1/attention/out_linear/lora_A"
     out1_b = "model/LoraModel/model/blocks/1/attention/out_linear/lora_B"
-    mismatched_rank_entries = {
-        out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
-        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
-        out1_a: make_fake_dcp_entry(out1_a, (1, 1, RANK * 2, 64)),
-        out1_b: make_fake_dcp_entry(out1_b, (1, 1, 64, RANK * 2)),
-    }
-    monkeypatch.setattr(
-        dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=mismatched_rank_entries)
-    )
-    with expect_error(ValueError, "mix ranks"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "mismatch_rank", "base", ["o_proj"], 8.0)
-
     dup_a = "model/Wrapper/blocks/0/attention/out_linear/lora_A"
     dup_b = "model/Wrapper/blocks/0/attention/out_linear/lora_B"
-    dup_rule_entries = {
-        out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
-        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
-        dup_a: make_fake_dcp_entry(dup_a, (1, 1, RANK, 64)),
-        dup_b: make_fake_dcp_entry(dup_b, (1, 1, 64, RANK)),
-    }
-    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=dup_rule_entries))
-    with expect_error(ValueError, "maps to the same spec rule"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "dup_rule", "base", ["o_proj"], 8.0)
-    assert not iter_called and not (tmp_path / "mismatch_rank").exists() and not (tmp_path / "dup_rule").exists()
+    return {
+        "orphan_b": {out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK))},
+        "orphan_a": {out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64))},
+        "empty": {},
+        "non_lora_trainable": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+            "model/Llama/blocks/0/attention/out_linear/bias": make_fake_dcp_entry(
+                "model/Llama/blocks/0/attention/out_linear/bias", (1, 1, 1, 64)
+            ),
+        },
+        "1d_shape": {
+            out_a: make_fake_dcp_entry(out_a, (64,)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+        },
+        "i32_dtype": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64), dtype="I32"),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK), dtype="I32"),
+        },
+        "huge_rank": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
+        },
+        "huge_rank_rslora": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
+        },
+        "mismatched_ranks": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+            out1_a: make_fake_dcp_entry(out1_a, (1, 1, RANK * 2, 64)),
+            out1_b: make_fake_dcp_entry(out1_b, (1, 1, 64, RANK * 2)),
+        },
+        "duplicate_rule": {
+            out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+            out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+            dup_a: make_fake_dcp_entry(dup_a, (1, 1, RANK, 64)),
+            dup_b: make_fake_dcp_entry(dup_b, (1, 1, 64, RANK)),
+        },
+    }[case]
 
 
-def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_aliasing(
-    tmp_path, monkeypatch, expect_error
+@pytest.mark.parametrize(
+    "case, use_rslora, msg",
+    [
+        ("orphan_b", False, "no matching lora_A"),
+        ("orphan_a", False, "no lora_B"),
+        ("empty", False, "no LoRA adapters"),
+        ("non_lora_trainable", False, "trainable non-LoRA"),
+        ("1d_shape", False, "2-D canonical shape"),
+        ("i32_dtype", False, "supports BF16, F32 parameters, not I32"),
+        ("huge_rank", False, "too large to compute scaling"),
+        ("huge_rank_rslora", True, "too large to compute scaling"),
+        ("mismatched_ranks", False, "mix ranks"),
+        ("duplicate_rule", False, "maps to the same spec rule"),
+    ],
+    ids=lambda x: x if isinstance(x, str) else ("rslora" if x else "std"),
+)
+def test_export_peft_from_checkpoint_rejects_malformed_index_before_reading_bytes(
+    tmp_path, monkeypatch, case, use_rslora, msg, expect_error
 ):
-    """``_infer_trainable_root`` must never swallow block indices or mismatched submodule names on
-    ``trainable_only=True`` checkpoints."""
+    spec = _small_llama_spec()
+    iter_called: list[bool] = []
+    monkeypatch.setattr(dcp, "iter_canonical", lambda *a, **kw: (iter_called.append(True), iter(()))[1])
+    monkeypatch.setattr(
+        dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=_bad_export_entries(case))
+    )
+    out = tmp_path / case
+    with expect_error(ValueError, msg):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, out, "base", ["o_proj"], 8.0, use_rslora=use_rslora)
+    assert not iter_called and not out.exists()
+
+
+@pytest.mark.parametrize("trainable_only", [True, False], ids=["trainable_only", "full_ckpt"])
+def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_aliasing(
+    tmp_path, monkeypatch, trainable_only, expect_error
+):
+    """``_infer_ckpt_root`` must never swallow block indices or mismatched submodule names on any checkpoint."""
     one_block_spec = FormatSpec(
         (
             WeightRule.one_to_one(
@@ -888,7 +979,16 @@ def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_ali
             "model/LoraModel/model/blocks/1/mlp/down_proj/lora_B", (1, 1, 16, RANK)
         ),
     }
-    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=block1_entries))
+    if not trainable_only:
+        block1_entries["model/LoraModel/model/blocks/1/attn/q_proj/weight"] = make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/attn/q_proj/weight", (1, 1, 16, 16)
+        )
+        block1_entries["model/LoraModel/model/blocks/1/mlp/down_proj/weight"] = make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/mlp/down_proj/weight", (1, 1, 16, 16)
+        )
+    monkeypatch.setattr(
+        dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=trainable_only, entries=block1_entries)
+    )
     with expect_error(ValueError, "does not map"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt", one_block_spec, tmp_path / "bad_blk", "base", ["q_proj", "down_proj"], 8.0
@@ -914,19 +1014,56 @@ def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_ali
             "model/LoraModel/model/decoder/v_proj/lora_B", (1, 1, 16, RANK)
         ),
     }
-    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=decoder_entries))
+    if not trainable_only:
+        decoder_entries["model/LoraModel/model/decoder/q_proj/weight"] = make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/q_proj/weight", (1, 1, 16, 16)
+        )
+        decoder_entries["model/LoraModel/model/decoder/v_proj/weight"] = make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/v_proj/weight", (1, 1, 16, 16)
+        )
+    monkeypatch.setattr(
+        dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=trainable_only, entries=decoder_entries)
+    )
     with expect_error(ValueError, "does not map"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt", encoder_spec, tmp_path / "bad_sub", "base", ["q_proj", "v_proj"], 8.0
         )
 
 
-def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(tmp_path, monkeypatch, expect_error):
+def test_lora_layers_refuses_cross_block_aliasing_through_common_root(expect_error):
+    """``_common_root`` stops before non-identifier block indices so live ``lora_layers`` never aliases blocks/1 onto blocks/0."""
+    one_block_spec = FormatSpec(
+        (
+            WeightRule.one_to_one(
+                "Model/blocks/0/attn/q_proj/weight", "model.layers.0.self_attn.q_proj.weight", (16, 16)
+            ),
+            WeightRule.one_to_one(
+                "Model/blocks/0/mlp/down_proj/weight", "model.layers.0.mlp.down_proj.weight", (16, 16)
+            ),
+        )
+    )
+    q_mod = _fake_lora_module((1, 1, RANK, 16), (1, 1, 16, RANK))
+    d_mod = _fake_lora_module((1, 1, RANK, 16), (1, 1, 16, RANK))
+    fake_model = SimpleNamespace(
+        parameters=lambda: {
+            "LoraModel/model/blocks/1/attn/q_proj/lora_A": q_mod.lora_A.tensor,
+            "LoraModel/model/blocks/1/attn/q_proj/lora_B": q_mod.lora_B.tensor,
+            "LoraModel/model/blocks/1/mlp/down_proj/lora_A": d_mod.lora_A.tensor,
+            "LoraModel/model/blocks/1/mlp/down_proj/lora_B": d_mod.lora_B.tensor,
+        },
+        named_modules=lambda: [
+            ("model.blocks.1.attn.q_proj", q_mod),
+            ("model.blocks.1.mlp.down_proj", d_mod),
+        ],
+    )
+    with expect_error(ValueError, "does not map"):
+        lora_layers(fake_model, one_block_spec)
+
+
+def test_export_peft_from_checkpoint_qualified_targets_and_role_filtering(tmp_path, monkeypatch):
     from safetensors.numpy import load_file
 
     spec = _small_llama_spec()
-
-    # 1. Per-layer qualified targets + ignores role="buffer" and "optimizer/..." entries while passing role="param".
     l0_a = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
     l0_b = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
     l1_a = "LoraModel/model/blocks/1/attention/qkv_linear/lora_A"
@@ -972,18 +1109,25 @@ def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(
     np.testing.assert_array_equal(qual_tensors[v1_a_key], per_layer_arrays[l1_a])
     np.testing.assert_array_equal(qual_tensors[v1_b_key], b1[96:])
 
-    # 2. Multi-level wrapped trainable_only checkpoint resolves against a multi-segment spec_root.
+
+@pytest.mark.parametrize("trainable_only", [True, False], ids=["trainable_only", "full_ckpt"])
+def test_export_peft_from_checkpoint_wrapped_multi_level_root(tmp_path, monkeypatch, trainable_only):
+    from safetensors.numpy import load_file
+
     deep_a = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_A"
     deep_b = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_B"
-    deep_idx = SimpleNamespace(
-        trainable_only=True,
-        entries={
-            f"model/{deep_a}": make_fake_dcp_entry(f"model/{deep_a}", (1, 1, RANK, 64)),
-            f"model/{deep_b}": make_fake_dcp_entry(f"model/{deep_b}", (1, 1, 64, RANK)),
-        },
-    )
+    entries = {
+        f"model/{deep_a}": make_fake_dcp_entry(f"model/{deep_a}", (1, 1, RANK, 64)),
+        f"model/{deep_b}": make_fake_dcp_entry(f"model/{deep_b}", (1, 1, 64, RANK)),
+    }
+    if not trainable_only:
+        entries["model/Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/weight"] = (
+            make_fake_dcp_entry(
+                "model/Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/weight", (1, 1, 64, 64)
+            )
+        )
     deep_arrays = {deep_a: np.ones((RANK, 64), dtype=np.float32), deep_b: np.full((64, RANK), 0.5, dtype=np.float32)}
-    _mock_offline_checkpoint(monkeypatch, deep_idx, deep_arrays)
+    _mock_offline_checkpoint(monkeypatch, SimpleNamespace(trainable_only=trainable_only, entries=entries), deep_arrays)
     deep_out = export_peft_from_checkpoint(
         tmp_path / "ckpt", _small_llama_spec(root="Wrapper/backbone"), tmp_path / "deep_out", "base", ["o_proj"], 8.0
     )
@@ -992,7 +1136,13 @@ def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(
         deep_arrays[deep_b],
     )
 
-    # 3. Single-slot lora_A on a fused multi-projection layer requires per_projection=False, and unknown targets fail.
+
+def test_export_peft_from_checkpoint_shared_a_and_unknown_target(tmp_path, monkeypatch, expect_error):
+    from safetensors.numpy import load_file
+
+    spec = _small_llama_spec()
+    l0_a = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
+    l0_b = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
     shared_idx = SimpleNamespace(
         trainable_only=True,
         entries={
@@ -1035,7 +1185,9 @@ def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(
             per_projection=False,
         )
 
-    # 4. Full checkpoint (trainable_only=False with frozen base weights) + use_rslora=True.
+
+def test_export_peft_from_checkpoint_full_rslora(tmp_path, monkeypatch):
+    spec = _small_llama_spec()
     full_a = "LoraModel/model/blocks/0/attention/out_linear/lora_A"
     full_b = "LoraModel/model/blocks/0/attention/out_linear/lora_B"
     full_idx = SimpleNamespace(

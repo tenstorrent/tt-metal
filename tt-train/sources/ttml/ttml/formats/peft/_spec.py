@@ -201,12 +201,12 @@ def _relative_rule_index(entries: Sequence[tuple[str, WeightRule]]) -> dict[str,
     return by_rel
 
 
-def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[str, ...] | None:
-    """Infer a single wrapper root shared by every LoRA prefix in a ``trainable_only=True`` checkpoint.
+def _infer_ckpt_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[str, ...] | None:
+    """Infer a single wrapper root shared by every LoRA prefix in a checkpoint.
 
     Matches only against top-level-root-stripped spec paths (``kparts[1:]``) and rejects roots containing
-    non-identifier segments (e.g. ``ModuleList`` indices), so a ``trainable_only`` checkpoint from a mismatched
-    block or submodule (``blocks/1`` vs ``blocks/0``, ``decoder`` vs ``encoder``) never silently aliases another rule.
+    non-identifier segments (e.g. ``ModuleList`` indices), so a checkpoint from a mismatched block or submodule
+    (``blocks/1`` vs ``blocks/0``, ``decoder`` vs ``encoder``) never silently aliases another rule.
     """
     if not prefixes:
         return None
@@ -553,8 +553,6 @@ def _normalize_peft_key_map(keys: Iterable[str]) -> dict[str, str]:
 def _check_config(config: Any, layers: Sequence[LoraLayer], base_model: str | None) -> None:
     if not isinstance(config, Mapping):
         raise ValueError(f"{ADAPTER_CONFIG_NAME} must contain a JSON object, got {type(config).__name__}")
-    if base_model is not None:
-        validate_non_empty_str(base_model, name="base_model_name_or_path")
     if config.get("peft_type") != "LORA":
         raise ValueError(f"not a LoRA adapter: peft_type {config.get('peft_type')!r}")
     bias = config.get("bias", "none")

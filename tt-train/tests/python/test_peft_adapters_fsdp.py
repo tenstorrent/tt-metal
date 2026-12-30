@@ -233,6 +233,7 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         np.testing.assert_array_equal(fresh_logits[0, 0], fresh_logits[1, 0])
         # 2% relative L2 accommodates BF16 TP all-reduce summation order across shards (vs >10% adapter delta above).
         rel_err = float(np.linalg.norm(fresh_logits[0, 0] - rep_logits[0, 0]) / np.linalg.norm(rep_logits[0, 0]))
+        print(f"2x2 FSDP x TP load_peft logit rel_err={rel_err:.5f}")
         assert rel_err < 2e-2, f"FSDP x TP restored logits drifted {rel_err:.2%} from replicated reference"
         loss = ttml.ops.unary.mean(logits)
         loss.backward(False)

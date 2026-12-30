@@ -32,8 +32,7 @@ from ._spec import (
     ADAPTER_WEIGHTS_NAME,
     LoraLayer,
     _adapted_weight,
-    _common_root,
-    _infer_trainable_root,
+    _infer_ckpt_root,
     _leaf,
     _lora_layers,
     _match_target_names,
@@ -203,7 +202,7 @@ def export_peft_from_checkpoint(
     layers: list[LoraLayer] = []
     seen: set[str] = set()
     seen_rules: dict[str, str] = {}
-    ckpt_root = _infer_trainable_root(lora_prefixes, spec) if index.trainable_only else _common_root(list(entries))
+    ckpt_root = _infer_ckpt_root(lora_prefixes, spec)
     for name, prefix in zip(lora_a_names, lora_prefixes, strict=True):
         b_name = f"{prefix}/lora_B"
         if b_name not in entries:

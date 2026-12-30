@@ -146,11 +146,11 @@ def load_peft(
                 value = _check_peft_array_dtype(norm_key, handle.get_tensor(raw_key))
                 if not np.isfinite(value).all():
                     raise ValueError(f"{norm_key}: adapter contains non-finite values (NaN or Inf)")
-                if stored_dtype == "F32" and value.size > 0:
+                if stored_dtype == "F32":
                     lo, hi = float(value.min()), float(value.max())
                     if not range_fits_dtype(lo, hi, BF16_DTYPE):
                         bf16_overflows.add(norm_key)
-                crc = 0 if value.size == 0 else zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
+                crc = zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
                 manifest.append((norm_key, raw_key, stored_dtype, shape, crc))
                 if norm_key in shared_a_owner:
                     owner_layer, shared_names = shared_a_owner[norm_key]
