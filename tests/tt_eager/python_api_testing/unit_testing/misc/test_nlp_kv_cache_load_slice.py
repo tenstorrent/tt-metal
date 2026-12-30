@@ -152,3 +152,212 @@ def test_run_unpadding_test(
         # shift input/output tensor by creating very small tensor between loop
         inp = torch.rand(1, 1, 32, 32)
         test_tensor = ttnn.from_torch(inp, dtype=dtype, layout=ttnn.TILE_LAYOUT).to(device)
+
+
+def _make_core_range_set(ranges):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in ranges])
+
+
+def _skip_if_grid_too_small(device, ranges):
+    dev_grid = device.compute_with_storage_grid_size()
+    max_x = max(end[0] for _, end in ranges)
+    max_y = max(end[1] for _, end in ranges)
+    if max_x >= dev_grid.x or max_y >= dev_grid.y:
+        pytest.skip(f"Device grid ({dev_grid.x}, {dev_grid.y}) too small for required max coord ({max_x}, {max_y})")
+
+
+def _eighths_bfloat16(shape, seed):
+    torch.manual_seed(seed)
+    return (torch.randint(-16, 17, shape) / 8.0).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    "case_name, shape, seq_start, seq_end, ranges, orientation",
+    [
+        ("origin_row_major", (1, 4, 64, 64), 0, 32, [((0, 0), (3, 0))], ttnn.ShardOrientation.ROW_MAJOR),
+        ("offset_x_row_major", (1, 4, 64, 64), 0, 32, [((1, 0), (4, 0))], ttnn.ShardOrientation.ROW_MAJOR),
+        ("offset_y_row_major", (1, 4, 64, 64), 0, 32, [((0, 1), (3, 1))], ttnn.ShardOrientation.ROW_MAJOR),
+        ("2x2_col_major", (1, 4, 64, 64), 0, 32, [((0, 0), (1, 1))], ttnn.ShardOrientation.COL_MAJOR),
+        (
+            "2x2_per_row_col_major",
+            (1, 4, 64, 64),
+            0,
+            32,
+            [((0, 0), (1, 0)), ((0, 1), (1, 1))],
+            ttnn.ShardOrientation.COL_MAJOR,
+        ),
+        (
+            "reordered_2range_row_major",
+            (1, 4, 64, 64),
+            0,
+            32,
+            [((0, 1), (1, 1)), ((0, 0), (1, 0))],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+        (
+            "L_shape_6heads_nonzero_start",
+            (2, 3, 64, 64),
+            32,
+            64,
+            [((0, 0), (1, 1)), ((2, 0), (3, 0))],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+        ("spare_cores_origin", (1, 4, 64, 64), 0, 32, [((0, 0), (5, 0))], ttnn.ShardOrientation.ROW_MAJOR),
+        ("spare_cores_offset", (1, 4, 64, 64), 0, 32, [((1, 0), (6, 0))], ttnn.ShardOrientation.ROW_MAJOR),
+    ],
+)
+def test_nlp_kv_cache_load_slice_preallocated_output_grids(
+    device, case_name, shape, seq_start, seq_end, ranges, orientation
+):
+    _skip_if_grid_too_small(device, ranges)
+    inp_torch = _eighths_bfloat16(shape, seed=abs(hash(case_name)) % 10000)
+    want = inp_torch[:, :, seq_start:seq_end, :]
+
+    x = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = _make_core_range_set(ranges)
+    mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [seq_end - seq_start, shape[3]], orientation),
+    )
+    out = ttnn.from_torch(
+        torch.full(tuple(want.shape), 100.0, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mem_config,
+    )
+
+    y = ttnn.experimental.nlp_kv_cache_load_slice(x, seq_len_start=seq_start, seq_len_end=seq_end, output_tensor=out)
+    got = y.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
+
+    assert got.shape == want.shape
+    for b in range(shape[0]):
+        for h in range(shape[1]):
+            assert torch.equal(got[b, h], want[b, h]), f"{case_name}: mismatch at batch={b}, head={h}"
+
+
+@pytest.mark.parametrize("grid_kind", ["offset_x_row_major", "2x2_col_major"])
+def test_nlp_kv_cache_load_slice_preallocated_program_cache(device, grid_kind):
+    shape = (1, 4, 64, 64)
+    seq_start, seq_end = 0, 32
+    if grid_kind == "offset_x_row_major":
+        ranges = [((1, 0), (4, 0))]
+        orientation = ttnn.ShardOrientation.ROW_MAJOR
+    else:
+        ranges = [((0, 0), (1, 1))]
+        orientation = ttnn.ShardOrientation.COL_MAJOR
+
+    _skip_if_grid_too_small(device, ranges)
+    grid = _make_core_range_set(ranges)
+    mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [seq_end - seq_start, shape[3]], orientation),
+    )
+
+    entries = []
+    for run_idx in range(2):
+        inp_torch = _eighths_bfloat16(shape, seed=100 + run_idx)
+        want = inp_torch[:, :, seq_start:seq_end, :]
+        x = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.from_torch(
+            torch.full(tuple(want.shape), 100.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+        y = ttnn.experimental.nlp_kv_cache_load_slice(
+            x, seq_len_start=seq_start, seq_len_end=seq_end, output_tensor=out
+        )
+        got = y.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
+        assert torch.equal(got, want), f"{grid_kind} run {run_idx}: output mismatch"
+        entries.append(device.num_program_cache_entries())
+
+    assert entries[1] == entries[0], f"{grid_kind}: expected cache hit, got entries {entries}"
+
+
+@pytest.mark.parametrize(
+    "bad_case",
+    [
+        "interleaved_dram",
+        "width_sharded_l1",
+        "wrong_shard_shape",
+        "wrong_logical_shape",
+        "wrong_dtype",
+    ],
+)
+def test_nlp_kv_cache_load_slice_preallocated_invalid_output(device, bad_case):
+    shape = (1, 4, 64, 64)
+    seq_start, seq_end = 0, 32
+    inp_torch = _eighths_bfloat16(shape, seed=200)
+    x = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if bad_case == "interleaved_dram":
+        mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+        out = ttnn.from_torch(
+            torch.full((1, 4, 32, 64), 100.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+    elif bad_case == "width_sharded_l1":
+        mem_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_make_core_range_set([((0, 0), (1, 0))]), [128, 32], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        out = ttnn.from_torch(
+            torch.full((1, 4, 32, 64), 100.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+    elif bad_case == "wrong_shard_shape":
+        mem_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_make_core_range_set([((0, 0), (1, 0))]), [64, 64], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        out = ttnn.from_torch(
+            torch.full((1, 4, 32, 64), 100.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+    elif bad_case == "wrong_logical_shape":
+        mem_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_make_core_range_set([((0, 0), (3, 0))]), [64, 64], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        out = ttnn.from_torch(
+            torch.full((1, 4, 64, 64), 100.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+    elif bad_case == "wrong_dtype":
+        mem_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_make_core_range_set([((0, 0), (3, 0))]), [32, 64], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        out = ttnn.from_torch(
+            torch.full((1, 4, 32, 64), 100.0, dtype=torch.float32),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+    else:
+        raise AssertionError(f"Unknown bad_case: {bad_case}")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        ttnn.experimental.nlp_kv_cache_load_slice(x, seq_len_start=seq_start, seq_len_end=seq_end, output_tensor=out)
+    assert "bad optional access" not in str(exc_info.value).lower()

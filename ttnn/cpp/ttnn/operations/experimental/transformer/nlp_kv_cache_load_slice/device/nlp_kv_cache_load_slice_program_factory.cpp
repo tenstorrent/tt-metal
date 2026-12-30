@@ -10,6 +10,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -27,11 +28,10 @@ NlpKVCacheLoadSliceDeviceOperation::NlpKVCacheLoadSliceProgramFactory::create_pr
     const auto& input_shape = a.padded_shape();
 
     // This should allocate a DRAM buffer on the device
-    auto shard_spec = output.shard_spec().value();
-    auto all_cores = shard_spec.grid;
-    auto num_cores_total = all_cores.num_cores();
-    auto core_range = *all_cores.ranges().begin();
-    auto num_cores_x = core_range.grid_size().x;
+    const auto shard_spec = output.shard_spec().value();
+    const auto ordered_cores = get_optimal_worker_cores_for_sharded_tensor(output);
+    const auto all_cores = CoreRangeSet(ttsl::Span<const CoreCoord>(ordered_cores));
+    const uint32_t num_cores_total = static_cast<uint32_t>(ordered_cores.size());
     uint32_t num_units_per_shard_height = shard_spec.shape[0] / TILE_HEIGHT;
     uint32_t num_units_per_shard_width = shard_spec.shape[1] / TILE_WIDTH;
     auto num_tiles_per_core = num_units_per_shard_height * num_units_per_shard_width;
@@ -120,9 +120,7 @@ NlpKVCacheLoadSliceDeviceOperation::NlpKVCacheLoadSliceProgramFactory::create_pr
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
-    for (uint32_t i = 0; i < num_cores_total; i++) {
-        CoreCoord core = {i % num_cores_x, i / num_cores_x};
-
+    for (const CoreCoord& core : ordered_cores) {
         AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"start_id", start_id}});
         AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_units", num_tiles_per_core}});
 
