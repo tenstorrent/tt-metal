@@ -17,6 +17,7 @@ from helpers.llk_params import (
     FusedSort,
     MathOperation,
     StableSort,
+    VectorMode,
 )
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
@@ -24,6 +25,7 @@ from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
 from test_eltwise_unary_sfpu import (
     RAND_SWEEP,
     SCAN_SWEEP,
+    UNARY_BITWISE_SWEEP,
     UNARY_VECTOR_MODE_SWEEP,
     eltwise_unary_sfpu,
 )
@@ -333,6 +335,9 @@ _INT32_UNARY_OPS = [
     MathOperation.UnaryMinInt32,
     MathOperation.ReluMin,
     MathOperation.BitwiseNot,
+    MathOperation.UnaryBitwiseAnd,
+    MathOperation.UnaryBitwiseOr,
+    MathOperation.UnaryBitwiseXor,
     MathOperation.LogicalNot,
     MathOperation.Fill,
 ]
@@ -416,6 +421,40 @@ def test_perf_eltwise_unary_sfpu_int32(perf_report, formats, mathop, input_dimen
         dest_acc,
         unpacks_to_dest(formats.input_format, dest_acc),
         input_dimensions,
+    )
+
+
+# The per-face dispatch ttnn uses for the integer bitwise ops (VectorMode RC, 8 iterations per
+# face), on test_eltwise_unary_sfpu_bitwise's sweep with the vector mode narrowed to RC: the
+# 32-iteration call over the tile on Int32 is test_perf_eltwise_unary_sfpu_int32's.
+@pytest.mark.perf
+@parametrize(
+    **{**UNARY_BITWISE_SWEEP, "vector_mode": [VectorMode.RC]}, loop_factor=[16]
+)
+def test_perf_eltwise_unary_sfpu_bitwise(
+    perf_report,
+    mathop,
+    formats,
+    dest_acc,
+    vector_mode,
+    iterations,
+    input_dimensions,
+    loop_factor,
+):
+    eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        loop_factor=loop_factor,
+        is_perf=True,
+        perf_report=perf_report,
+        run_types=ALL_PERF_RUN_TYPES,
+        check_golden=False,
     )
 
 

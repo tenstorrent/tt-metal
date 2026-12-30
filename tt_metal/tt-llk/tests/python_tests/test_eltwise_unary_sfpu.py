@@ -3,6 +3,7 @@
 
 
 import math
+import random
 import re
 import struct
 import subprocess
@@ -52,7 +53,11 @@ from helpers.param_config import (
 )
 from helpers.perf.core import ALL_PERF_RUN_TYPES, create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import accuracy_contract
-from helpers.sfpu_dispatch_constants import RAND_FROM, RAND_SCALE
+from helpers.sfpu_dispatch_constants import (
+    RAND_FROM,
+    RAND_SCALE,
+    UNARY_BITWISE_SCALAR,
+)
 from helpers.sfpu_domains import (
     _UNARY_OPS_NOT_SWEPT,
     SHIFT_EDGE_AMOUNTS,
@@ -1019,6 +1024,129 @@ def test_eltwise_unary_sfpu_int(
         FastMode.No,
         input_dimensions,
         spec_A=_int_unary_stimuli_spec(mathop),
+    )
+
+
+# The integer bitwise ops: bitwise_{and,or,xor}_tile, which combine each element with
+# UNARY_BITWISE_SCALAR, and bitwise_not_tile. ttnn runs them on Int32 and UInt32 tensors in a
+# 32-bit Dest and on UInt16 tensors in a 16-bit one (bitwise_not is 32-bit only). The compute
+# API walks the tile one face at a time (VectorMode::RC, 8 iterations per face); the main perf
+# sweep's 32-iteration call over the tile (VectorMode::None) is swept as well.
+_BITWISE_SCALAR_OPS = [
+    MathOperation.UnaryBitwiseAnd,
+    MathOperation.UnaryBitwiseOr,
+    MathOperation.UnaryBitwiseXor,
+]
+_BITWISE_OPS = [MathOperation.BitwiseNot, *_BITWISE_SCALAR_OPS]
+
+
+def _bitwise_formats(mathop):
+    formats = [DataFormat.Int32, DataFormat.UInt32]
+    if mathop != MathOperation.BitwiseNot:
+        formats.append(DataFormat.UInt16)
+    return input_output_formats(formats, same=True)
+
+
+# Shared with perf_eltwise_unary_sfpu.py.
+UNARY_BITWISE_SWEEP = dict(
+    mathop=_BITWISE_OPS,
+    formats=_bitwise_formats,
+    dest_acc=lambda formats: (
+        [DestAccumulation.No]
+        if formats.input_format == DataFormat.UInt16
+        else [DestAccumulation.Yes]
+    ),
+    vector_mode=[VectorMode.RC, VectorMode.None_],
+    iterations=lambda vector_mode: [8] if vector_mode == VectorMode.RC else [32],
+    input_dimensions=[[64, 64]],
+)
+
+# Words that tell the operations apart: both extremes, all ones, the scalar and its low half,
+# and alternating bits. A face of the input starts with these and continues with seeded random
+# words.
+_BITWISE_EDGE_WORDS = [
+    0,
+    1,
+    0xF5,
+    0xFFFF,
+    UNARY_BITWISE_SCALAR,
+    0x7FFFFFFF,
+    0x80000000,
+    0xFFFFFFFF,
+    0x55555555,
+    0xAAAAAAAA,
+    0xDEADBEEF,
+]
+
+
+def _bitwise_input_words(input_format, input_dimensions):
+    """One word per element. Every face holds different words, so a result stored to the
+    wrong face or tile does not pass. Int32 words are two's complement."""
+    bits = 16 if input_format == DataFormat.UInt16 else 32
+    face_words = MAX_FACE_ELEMENTS
+    faces = input_dimensions[0] * input_dimensions[1] // face_words
+    words = []
+    for face in range(faces):
+        rng = random.Random(face)
+        edge = [word & ((1 << bits) - 1) for word in _BITWISE_EDGE_WORDS]
+        words += edge + [rng.getrandbits(bits) for _ in range(face_words - len(edge))]
+    words = torch.tensor(words, dtype=torch.int64)
+    if input_format == DataFormat.Int32:
+        words = (words + 2**31) % 2**32 - 2**31
+    return words.to(format_dict[input_format])
+
+
+def _bitwise_golden(mathop, input_words, input_format):
+    mask = (1 << (16 if input_format == DataFormat.UInt16 else 32)) - 1
+    words = input_words.to(torch.int64) & mask
+    if mathop == MathOperation.BitwiseNot:
+        result = ~words
+    elif mathop == MathOperation.UnaryBitwiseAnd:
+        result = words & UNARY_BITWISE_SCALAR
+    elif mathop == MathOperation.UnaryBitwiseOr:
+        result = words | UNARY_BITWISE_SCALAR
+    else:
+        result = words ^ UNARY_BITWISE_SCALAR
+    return result & mask
+
+
+@parametrize(**UNARY_BITWISE_SWEEP)
+def test_eltwise_unary_sfpu_bitwise(
+    mathop: MathOperation,
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+):
+    """Every output word equals the operation on the input word: a bitwise result is exact."""
+    src_A = _bitwise_input_words(formats.input_format, input_dimensions)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        check_golden=False,
+    )
+
+    mask = (1 << (16 if formats.input_format == DataFormat.UInt16 else 32)) - 1
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64) & mask
+    golden = _bitwise_golden(mathop, src_A, formats.input_format)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i]) & mask:#x} want {int(golden[i]):#x} got {int(res_tensor[i]):#x}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
     )
 
 
