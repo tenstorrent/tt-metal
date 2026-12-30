@@ -122,7 +122,7 @@ def run_cases(
                 images = pipeline(
                     prompts=[prompt],
                     num_inference_steps=case.num_inference_steps,
-                    traced=True,
+                    traced=not __import__("os").environ.get("QWEN_SCRATCH_UNTRACED"),  # scratch
                     on_event=profiler_event_callback(benchmark_profiler, iteration),
                     **case.kwargs,
                 )

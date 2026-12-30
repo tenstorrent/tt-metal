@@ -140,7 +140,11 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
     Each fits the output and that many input images at any of ``resolutions``, or at diffusers' edit
     size for an aspect ratio from 1:4 to 4:1, which the input images and the default output take.
     """
-    edit_sizes = {edit_size(_EDIT_AREA, 4 ** (i / 500)) for i in range(-500, 501)}
+    edit_sizes = (
+        set()
+        if __import__("os").environ.get("QWEN_SCRATCH_OLD_BUCKET")
+        else {edit_size(_EDIT_AREA, 4 ** (i / 500)) for i in range(-500, 501)}
+    )
     tokens = max(
         (w // (_VAE_SCALE_FACTOR * 2)) * (h // (_VAE_SCALE_FACTOR * 2)) for w, h in {*resolutions, *edit_sizes}
     )
