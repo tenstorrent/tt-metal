@@ -31,9 +31,14 @@ namespace experimental {
  * scaler, out) must already have programmed the formats. Uses DATA, SCALER and OUT geometry. The scaler may be a
  * [1,32] tile, except for SUM/AVG REDUCE_ROW: that path reads the scaler through the unpacker
  * compute_kernel_hw_startup set up for the data, so the scaler must be shaped like the data.
+ * dense_tiles (Quasar only, as legacy): the result is laid out in Dest as the small output tile, and the pack reads
+ * Dest by out's tile shape, so out must have that shape: 1x32 for REDUCE_COL (16x16 for inputs of one face column),
+ * 32x16 for REDUCE_ROW (16x16 under 32 rows), 16x16 for REDUCE_SCALAR. A REDUCE_ROW max on tiles shorter than 8 rows
+ * then leaves -inf instead of zero in the unused rows.
  *
  * | Template | reduce_type | SUM / AVG / MAX                                | PoolType  | | True |
  * | Template | reduce_dim  | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR       | ReduceDim | | True |
+ * | Template | dense_tiles | Quasar only. Write the result in the compact Dest layout of the tiny output tile | bool | {false, true} | False (default false) |
  * | Function | data        | Input operand A (reduced); drives geometry    | LLKOperand | | True |
  * | Function | scaler      | Scaler operand B                              | LLKOperand | | True |
  * | Function | out         | Output operand (drives the packer edge mask)  | LLKOperand | | True |
@@ -42,6 +47,7 @@ namespace experimental {
 template <
     PoolType reduce_type,
     ReduceDim reduce_dim,
+    bool dense_tiles = false,
     DataFormat DF,
     TensorShape DS,
     DataFormat SF,
@@ -60,7 +66,7 @@ ALWI void reduce_init(LLKOperand<DF, DS> data, LLKOperand<SF, SS> scaler, LLKOpe
     constexpr LLKMemDescriptor D = LLKOperand<DF, DS>::descriptor;
     constexpr LLKMemDescriptor S = LLKOperand<SF, SS>::descriptor;
     UNPACK((llk_unpack_AB_reduce_init<D, S, reduce_type, reduce_dim>(data.l1_address, scaler.l1_address)));
-    MATH((llk_math_reduce_init<D, S, reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>()));
+    MATH((llk_math_reduce_init<D, S, reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY, dense_tiles>()));
     PACK((llk_pack_reduce_mask_config<LLKOperand<OF, OS>::descriptor, reduce_dim>(out.l1_address)));
 }
 

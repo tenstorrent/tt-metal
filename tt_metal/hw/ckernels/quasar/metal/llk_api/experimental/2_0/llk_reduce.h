@@ -58,14 +58,18 @@ inline void llk_unpack_AB_reduce(const std::uint32_t address_data, const std::ui
 #ifdef TRISC_MATH
 #include "llk_math_reduce_api.h"
 
-/** @brief Init for the reduce math (ALU formats + MOP); a reduce that moves Dest to Src uses the Dest-side formats. */
+/**
+ * @brief Init for the reduce math (ALU formats + MOP); a reduce that moves Dest to Src uses the Dest-side formats.
+ * @tparam dense_tiles: place the result in Dest as the tiny output tile instead of a full tile (as legacy).
+ */
 template <
     ckernel::experimental::LLKMemDescriptor DATA_DESC,
     ckernel::experimental::LLKMemDescriptor SCALER_DESC,
     PoolType type,
     ReduceDim dim,
     bool is_fp32_dest_acc_en,
-    MathFidelity math_fidelity>
+    MathFidelity math_fidelity,
+    bool dense_tiles = false>
 inline void llk_math_reduce_init() {
     namespace qd = ckernel::experimental::llk_detail;
     constexpr bool swap = reduce_swaps_operands<type, dim>();
@@ -78,7 +82,7 @@ inline void llk_math_reduce_init() {
     } else {
         qd::math_alu_formats<is_fp32_dest_acc_en>(srca, srcb);
     }
-    _llk_math_reduce_init_<type, dim, is_fp32_dest_acc_en, math_fidelity>(srca, srcb, DATA_DESC.shape);
+    _llk_math_reduce_init_<type, dim, is_fp32_dest_acc_en, math_fidelity, dense_tiles>(srca, srcb, DATA_DESC.shape);
 }
 
 /** @brief Reduce the unpacked tile into Dest tile `dst_index`. */

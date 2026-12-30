@@ -9,7 +9,7 @@
 // output; _no_uninit: the kernel skips reduce_uninit, then copies and packs one more data tile, which must come out
 // whole (the pack init clears the reduce edge mask); _mxint8 / _mxfp8p / _mxfp8r / _mxint2 / _f32in: the data's L1
 // format (scaler Float16_b for MX data, Float32 for Float32 data); _mxout: the output is packed in the data's MX
-// format.
+// format; _dense: reduce_init's dense_tiles with 1x32 output tiles, each holding the reduced row.
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +34,7 @@ struct ReduceCase {
     bool no_uninit = false;  // no reduce_uninit; one extra data tile copied and packed after the reduce
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // data L1 format
     bool mx_out = false;                             // output packed in fmt (an MX format)
+    bool dense = false;                              // dense_tiles: 1x32 output tiles (dim COL)
 };
 
 std::string reduce_case_name(const ::testing::TestParamInfo<ReduceCase>& info) {
@@ -41,7 +42,8 @@ std::string reduce_case_name(const ::testing::TestParamInfo<ReduceCase>& info) {
     static const char* dims[] = {"row", "col", "scalar"};
     static const char* pools[] = {"max", "sum", "avg"};
     return std::string(dims[c.dim]) + "_" + pools[c.pool] + (c.block ? "_block" : "_tile") + std::to_string(c.n) +
-           (c.fp32 ? "_fp32" : "") + (c.no_uninit ? "_no_uninit" : "") + fmt_suffix(c.fmt) + (c.mx_out ? "_mxout" : "");
+           (c.fp32 ? "_fp32" : "") + (c.no_uninit ? "_no_uninit" : "") + fmt_suffix(c.fmt) +
+           (c.mx_out ? "_mxout" : "") + (c.dense ? "_dense" : "");
 }
 
 // Host reference: output tile o reduces data tiles [o * n, (o + 1) * n) (tile mode) or tile o alone (block mode).
@@ -113,6 +115,7 @@ std::vector<ReduceCase> quasar_reduce_cases() {
     cases.push_back({COL, MAX, false, 1, 2, false, false, tt::DataFormat::MxInt2});
     cases.push_back({COL, AVG, false, 2, 2, false, false, F32});
     cases.push_back({ROW, SUM, false, 1, 2, /*fp32=*/true, false, F32});
+    cases.push_back({.dim = COL, .pool = MAX, .block = false, .n = 2, .num_out = 2, .dense = true});
     return cases;
 }
 
@@ -157,6 +160,9 @@ void run_reduce_case(distributed::MeshDevice& device, const ReduceCase& c) {
     if (c.mx_out) {
         io.l1_format = c.fmt;  // the output DFB; in_formats keep the scaler Float16_b
     }
+    if (c.dense) {
+        io.out_tile_rows = 1;
+    }
     const std::vector<Tiles> outs = run_program(device, io);
     Tiles got = outs[0];
     if (c.fp32 &&
@@ -178,6 +184,15 @@ void run_reduce_case(distributed::MeshDevice& device, const ReduceCase& c) {
     std::vector<float> want = reduce_ref(c, data.vals, scaler);
     for (std::uint32_t i = 0; i < tail * TILE_ELEMS; ++i) {
         want.push_back(data.vals[in_tiles * TILE_ELEMS + i]);
+    }
+    if (c.dense) {  // 1x32 output tiles: row 0 of each reference tile
+        std::vector<float> rows;
+        for (std::uint32_t o = 0; o < c.num_out; ++o) {
+            for (std::uint32_t col = 0; col < TILE_DIM; ++col) {
+                rows.push_back(want[o * TILE_ELEMS + tile_elem(0, col)]);
+            }
+        }
+        want = rows;
     }
     const bool scalar_sum = c.dim == SCALAR && c.pool != MAX;  // 1024 bf16 partial sums
     // An MX output rounds the result to its element width (MxFp8: 3 or 2 mantissa bits).

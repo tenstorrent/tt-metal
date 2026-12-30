@@ -38,6 +38,8 @@ void kernel_main() {
     constexpr std::uint32_t n = get_arg(args::tiles_per_out);
     constexpr bool block = get_arg(args::block) != 0;
     constexpr bool tail = get_arg(args::tail) != 0;
+    // Output tiles of another shape than the data's: the reduce lays its result out as the output tile (dense_tiles).
+    constexpr bool dense = !(Out::descriptor.shape == Data::descriptor.shape);
     static_assert(!block || num_out % n == 0, "no tails: the block divides num_out");
     constexpr std::uint32_t steps = block ? num_out / n : num_out;
     constexpr std::uint32_t packed = block ? n : 1;
@@ -49,7 +51,8 @@ void kernel_main() {
         data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
 
     scaler.wait_front(1);
-    ex::reduce_init<P, D>(data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
+    ex::reduce_init<P, D, dense>(
+        data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
     for (std::uint32_t s = 0; s < steps; ++s) {
         data.wait_front(n);
         out.reserve_back(packed);

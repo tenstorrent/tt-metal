@@ -39,8 +39,10 @@ template <
     PoolType type,
     ReduceDim dim,
     bool is_fp32_dest_acc_en,
-    MathFidelity math_fidelity>
+    MathFidelity math_fidelity,
+    bool dense_tiles = false>
 inline void llk_math_reduce_init() {
+    static_assert(!dense_tiles, "dense_tiles is supported only on Quasar");
     llk_math_reduce_init_impl<type, dim, is_fp32_dest_acc_en, math_fidelity>(DATA_DESC.shape);
 }
 
