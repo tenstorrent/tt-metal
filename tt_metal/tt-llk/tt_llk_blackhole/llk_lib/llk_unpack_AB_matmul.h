@@ -71,7 +71,46 @@ inline __attribute__((always_inline)) void matmul_unpack_partial_face()
     adc::set<matmul_z_reset<C>>();
 }
 
-// One replay-buffer step of the streamed operand: unpack, then (unless kernel broadcast pins the tile) advance the base
+// SyncHalf: one replay-buffer step of the streamed operand: unpack, then (unless kernel broadcast pins the tile) advance the base
+// address of configuration context Cntx by the tile size held in GPR TileSizeGpr.
+template <hal::unpack::Engine E, adc::Client C, std::uint32_t Unpacker, std::uint32_t Cntx, std::uint32_t TileSizeGpr, bool KernelBroadcast>
+inline __attribute__((always_inline)) void matmul_unpack_and_advance_synchalf(const bool partial_face)
+{
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+
+    if (partial_face)
+    {
+        matmul_unpack_partial_face<E, C>();
+    }
+    else
+    {
+        hal::run(MatmulUnpackOps<E>::tile);
+    }
+    if constexpr (KernelBroadcast)
+    {
+        hal::nop::thread();
+        hal::nop::thread();
+        hal::nop::thread();
+        hal::nop::thread();
+    }
+    else
+    {
+        cfg::read<cfg::Access::TensixCfgUnit, cfg::Unpacker[Unpacker].Cntx[Cntx].Base, cfg::Sec::S0>(hal::gpr<p_gpr_unpack::TMP0>());
+        hal::scalar::add(hal::gpr<p_gpr_unpack::TMP0>(), hal::gpr<TileSizeGpr>(), hal::gpr<p_gpr_unpack::TMP0>());
+        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+        cfg::write<
+            cfg::Access::TensixCfgUnit,
+            cfg::Unpacker[Unpacker].Cntx[Cntx].Base,
+            cfg::Sec::S0,
+            cfg::GprTransferSize::Bits32,
+            cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP0>());
+    }
+    // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+    hal::nop::thread();
+}
+
+// SyncFull: one replay-buffer step of the streamed operand: unpack, then (unless kernel broadcast pins the tile) advance the base
 // address of configuration context Cntx by the tile size held in Scratch::val (CFGSHIFTMASK) or GPR TileSizeGpr.
 template <
     hal::unpack::Engine E,
@@ -121,8 +160,8 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
 // (CFGSHIFTMASK+NOP). A faster unpack is not always a faster matmul: some shapes take 1-2% longer from unpack to
 // pack with it. The choice follows that measured end-to-end time. Both sequences step the address correctly for every
 // format.
-// - SyncHalf: formats of at most 1 byte (Bfp8/4/2, Int8/UInt8, Fp8) and partial-face tiles.
-// - SyncFull streaming in0 (SrcB): same formats, but full-height tiles only with kt_dim > 1.
+// - SyncHalf: never. It keeps the GPR step, because the faster step slows some k = 1 blocks.
+// - SyncFull streaming in0 (SrcB): formats of at most 1 byte (Bfp8/4/2, Int8/UInt8, Fp8) and partial-face tiles; full-height tiles only with kt_dim > 1.
 // - SyncFull streaming in1 (SrcA): see matmul_stream_in1_syncfull_uses_cfgshiftmask.
 // src_format is the streamed operand's L1 format, passed by the caller. Its low two bits give the width: 0 is 32b, 1 is
 // 16b, 2 and 3 are <=1 byte. Written without branches so a run-time format is checked in line with the init: a jump to an
@@ -164,20 +203,24 @@ inline bool matmul_scratch_holds_srca_step = false;
  * A stride of one restores the normal contiguous-tile step.
  * Call after @ref _llk_unpack_AB_matmul_init_, which selects where the step is read from.
  */
+template <DstSync Dst = DstSync::SyncHalf>
 inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t tile_size, const std::uint32_t stride_tiles)
 {
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");
     LLK_ASSERT(stride_tiles > 0 && stride_tiles <= 0xffff / tile_size, "Matmul column stride must fit the SrcA address-step register");
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(tile_size * stride_tiles));
-    if (hal_lib::matmul_scratch_holds_srca_step)
+    if constexpr (Dst == DstSync::SyncFull)
     {
-        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
-        hal::cfg::write<
-            hal::cfg::Access::TensixCfgUnit,
-            hal::cfg::Scratch::val,
-            hal::cfg::Sec::S0,
-            hal::cfg::GprTransferSize::Bits32,
-            hal::cfg::WrcfgCompletion::Wait>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+        if (hal_lib::matmul_scratch_holds_srca_step)
+        {
+            hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+            hal::cfg::write<
+                hal::cfg::Access::TensixCfgUnit,
+                hal::cfg::Scratch::val,
+                hal::cfg::Sec::S0,
+                hal::cfg::GprTransferSize::Bits32,
+                hal::cfg::WrcfgCompletion::Wait>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+        }
     }
 }
 
@@ -202,8 +245,8 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  * @param in1_src_format: L1 data format of in1; selects the address-step sequence.
  * @param in0_rows: Height of an in0 tile in rows; selects the address-step sequence.
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
-inline void _llk_unpack_AB_matmul_mop_config_impl_(
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+inline void _llk_unpack_AB_matmul_mop_config_syncfull_(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
@@ -231,16 +274,8 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
     {
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         // Stream in1 (SrcA): one step per configuration context, each advancing that context's base address.
-        constexpr std::uint32_t min_ct_cfgshiftmask = (Dst == DstSync::SyncFull) ? 2 : 3;
-        bool use_cfgshiftmask                       = (kernel_broadcast_b != 1) & (ct_dim >= min_ct_cfgshiftmask);
-        if constexpr (Dst == DstSync::SyncFull)
-        {
-            use_cfgshiftmask &= hal_lib::matmul_stream_in1_syncfull_uses_cfgshiftmask(unpA_partial_face, in1_src_format, in0_rows, ct_dim);
-        }
-        else
-        {
-            use_cfgshiftmask &= hal_lib::matmul_stream_uses_cfgshiftmask(unpA_partial_face, in1_src_format);
-        }
+        const bool use_cfgshiftmask = (kernel_broadcast_b != 1) & (ct_dim >= 2) &
+                                      hal_lib::matmul_stream_in1_syncfull_uses_cfgshiftmask(unpA_partial_face, in1_src_format, in0_rows, ct_dim);
         hal_lib::matmul_scratch_holds_srca_step = use_cfgshiftmask;
         // Keep the GPR step in line: it serves every ct_dim below the minimum and the wider formats.
         if (__builtin_expect(!use_cfgshiftmask, 1))
@@ -314,12 +349,8 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
             // KT_DIM is only read on !reuse_a; skip the SETDMAREG completely on reuse_a.
             hal::scalar::set_low(hal::gpr<p_gpr_unpack::KT_DIM>(), LOWER_HALFWORD(kt_dim));
         }
-        bool use_cfgshiftmask = false;
-        if constexpr (Dst == DstSync::SyncFull)
-        {
-            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && (unpB_partial_face | (kt_dim != 1)) &&
-                               hal_lib::matmul_stream_uses_cfgshiftmask(unpB_partial_face, in0_src_format);
-        }
+        const bool use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && (unpB_partial_face | (kt_dim != 1)) &&
+                                      hal_lib::matmul_stream_uses_cfgshiftmask(unpB_partial_face, in0_src_format);
         if (!use_cfgshiftmask)
         {
             // Stream in0 (SrcB), stepping by the kt_dim-scaled tile size in TMP_LO.
@@ -350,41 +381,38 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         }
         else
         {
-            if constexpr (Dst == DstSync::SyncFull)
-            {
-                const std::uint32_t replay_buf_prog_len = unpB_partial_face ? 12 : 6;
-                const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
-                hal::replay::record(
-                    hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
-                    [unpB_partial_face]
-                    {
-                        hal_lib::matmul_unpack_and_advance<
-                            hal::unpack::Engine::Unpacker1,
-                            hal_lib::adc::Client::Unpacker1,
-                            1 /*Unpacker*/,
-                            0 /*Cntx*/,
-                            p_gpr_unpack::TMP_LO,
-                            kernel_broadcast_a == 1,
-                            true /*UseCfgShiftMask*/>(unpB_partial_face);
-                        hal_lib::matmul_unpack_and_advance<
-                            hal::unpack::Engine::Unpacker1,
-                            hal_lib::adc::Client::Unpacker1,
-                            1 /*Unpacker*/,
-                            1 /*Cntx*/,
-                            p_gpr_unpack::TMP_LO,
-                            kernel_broadcast_a == 1,
-                            true /*UseCfgShiftMask*/>(unpB_partial_face);
-                    });
-                hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
-                hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
-                hal::cfg::write<
-                    hal::cfg::Access::TensixCfgUnit,
-                    hal::cfg::Scratch::val,
-                    hal::cfg::Sec::S0,
-                    hal::cfg::GprTransferSize::Bits32,
-                    hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP_LO>());
-                program_mop(replay_buf_run_len);
-            }
+            const std::uint32_t replay_buf_prog_len = unpB_partial_face ? 12 : 6;
+            const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
+            hal::replay::record(
+                hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
+                [unpB_partial_face]
+                {
+                    hal_lib::matmul_unpack_and_advance<
+                        hal::unpack::Engine::Unpacker1,
+                        hal_lib::adc::Client::Unpacker1,
+                        1 /*Unpacker*/,
+                        0 /*Cntx*/,
+                        p_gpr_unpack::TMP_LO,
+                        kernel_broadcast_a == 1,
+                        true /*UseCfgShiftMask*/>(unpB_partial_face);
+                    hal_lib::matmul_unpack_and_advance<
+                        hal::unpack::Engine::Unpacker1,
+                        hal_lib::adc::Client::Unpacker1,
+                        1 /*Unpacker*/,
+                        1 /*Cntx*/,
+                        p_gpr_unpack::TMP_LO,
+                        kernel_broadcast_a == 1,
+                        true /*UseCfgShiftMask*/>(unpB_partial_face);
+                });
+            hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
+            hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+            hal::cfg::write<
+                hal::cfg::Access::TensixCfgUnit,
+                hal::cfg::Scratch::val,
+                hal::cfg::Sec::S0,
+                hal::cfg::GprTransferSize::Bits32,
+                hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP_LO>());
+            program_mop(replay_buf_run_len);
         }
     }
 }
@@ -399,16 +427,83 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_mop_config_", in1_tensor_shape);
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
-    _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim,
-        rt_dim,
-        0 /*kt_dim*/,
-        false /*set_kt_dim*/,
-        unpA_partial_face,
-        unpB_partial_face,
-        to_underlying(DataFormat::Float32),
-        to_underlying(DataFormat::Float32),
-        in0_tensor_shape.total_row_dim());
+    if constexpr (Dst == DstSync::SyncFull)
+    {
+        _llk_unpack_AB_matmul_mop_config_syncfull_<kernel_broadcast_a, kernel_broadcast_b>(
+            ct_dim,
+            rt_dim,
+            0 /*kt_dim*/,
+            false /*set_kt_dim*/,
+            unpA_partial_face,
+            unpB_partial_face,
+            to_underlying(DataFormat::Float32),
+            to_underlying(DataFormat::Float32),
+            in0_tensor_shape.total_row_dim());
+    }
+    else
+    {
+        const bool reuse_a                      = ct_dim >= rt_dim;
+        const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 18 : ((!reuse_a && unpB_partial_face) ? 18 : 12);
+        const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
+
+        const hal::replay::BufferRange replay_range {0 /*start*/, replay_buf_prog_len};
+        if (reuse_a)
+        {
+            static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
+            // Stream in1 (SrcA): one step per configuration context, each advancing that context's base address.
+            hal::replay::record(
+                replay_range,
+                [unpA_partial_face]
+                {
+                    hal_lib::matmul_unpack_and_advance_synchalf<
+                        hal::unpack::Engine::Unpacker0,
+                        hal_lib::adc::Client::Unpacker0,
+                        0 /*Unpacker*/,
+                        0 /*Cntx*/,
+                        p_gpr_unpack::TILE_SIZE_A,
+                        kernel_broadcast_b == 1>(unpA_partial_face);
+                    hal_lib::matmul_unpack_and_advance_synchalf<
+                        hal::unpack::Engine::Unpacker0,
+                        hal_lib::adc::Client::Unpacker0,
+                        0 /*Unpacker*/,
+                        1 /*Cntx*/,
+                        p_gpr_unpack::TILE_SIZE_A,
+                        kernel_broadcast_b == 1>(unpA_partial_face);
+                });
+        }
+        else
+        {
+            static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
+            // Stream in0 (SrcB), stepping by the kt_dim-scaled tile size in TMP_LO (see _llk_unpack_AB_matmul_).
+            hal::replay::record(
+                replay_range,
+                [unpB_partial_face]
+                {
+                    hal_lib::matmul_unpack_and_advance_synchalf<
+                        hal::unpack::Engine::Unpacker1,
+                        hal_lib::adc::Client::Unpacker1,
+                        1 /*Unpacker*/,
+                        0 /*Cntx*/,
+                        p_gpr_unpack::TMP_LO,
+                        kernel_broadcast_a == 1>(unpB_partial_face);
+                    hal_lib::matmul_unpack_and_advance_synchalf<
+                        hal::unpack::Engine::Unpacker1,
+                        hal_lib::adc::Client::Unpacker1,
+                        1 /*Unpacker*/,
+                        1 /*Cntx*/,
+                        p_gpr_unpack::TMP_LO,
+                        kernel_broadcast_a == 1>(unpB_partial_face);
+                });
+        }
+
+        // Template 0, A0 only (no B, no A1-A3): the context-0 half of the replay buffer when the mask bit is clear, the
+        // context-1 half when it is set. Production also stores 0 into the unused B, A1-A3 and SkipB slots; the HAL stores
+        // only the slots the flags enable.
+        hal::mop::program(hal::mop::foreach_mask_bit(
+            hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, replay_buf_run_len})), // runs when context is 0
+            hal::mop::otherwise(
+                hal::replay::get_operation(hal::replay::BufferRange {replay_buf_run_len /*start*/, replay_buf_run_len})))); // runs when context is 1
+    }
 }
 
 /**
@@ -497,8 +592,26 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
         adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = unpB_x_end}}.for_clients<adc::Client::Unpacker1>());
     }
 
-    _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, in0_src_format, in1_src_format, in0_tensor_shape.total_row_dim());
+    if constexpr (Dst == DstSync::SyncFull)
+    {
+        _llk_unpack_AB_matmul_mop_config_syncfull_<kernel_broadcast_a, kernel_broadcast_b>(
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            true /*set_kt_dim*/,
+            unpA_partial_face,
+            unpB_partial_face,
+            in0_src_format,
+            in1_src_format,
+            in0_tensor_shape.total_row_dim());
+    }
+    else
+    {
+        // Store kt_dim to gpr for scaling tile size
+        hal::scalar::set_low(hal::gpr<p_gpr_unpack::KT_DIM>(), LOWER_HALFWORD(kt_dim));
+
+        _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b, Dst>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
+    }
 }
 
 /**
@@ -631,12 +744,115 @@ inline void _llk_unpack_AB_matmul_(
         hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
     }
 
-    // Under SyncFull without kernel broadcast, strength-reduce per-t L1 address calculation so the inner t-loop
-    // executes no 32-bit multiplies and GCC can strength-reduce tile_index_a/tile_index_b across the caller's k-loop.
-    constexpr bool strength_reduce_addrs = (Dst == DstSync::SyncFull) && (kernel_broadcast_a == 0) && (kernel_broadcast_b == 0);
-
-    auto run_t_step = [&](const std::uint32_t address_a, const std::uint32_t address_b) __attribute__((always_inline))
+    if constexpr (Dst == DstSync::SyncFull)
     {
+        // Under SyncFull without kernel broadcast, strength-reduce per-t L1 address calculation so the inner t-loop
+        // executes no 32-bit multiplies and GCC can strength-reduce tile_index_a/tile_index_b across the caller's k-loop.
+        constexpr bool strength_reduce_addrs = (kernel_broadcast_a == 0) && (kernel_broadcast_b == 0);
+
+        auto run_t_step = [&](const std::uint32_t address_a, const std::uint32_t address_b) __attribute__((always_inline))
+        {
+            // Wait for free context
+            hal_lib::wait_for_next_context(2);
+
+            // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
+            _llk_unpack_configure_addresses_(address_b, address_a, bank);
+
+            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
+
+            // Stall unpacker until pending CFG writes from Trisc have completed
+            sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+
+            if (reuse_a)
+            {
+                if (partial_face)
+                {
+                    // Do face by face unpacking
+                    hal_lib::matmul_unpack_partial_face<hal::unpack::Engine::Unpacker1, hal_lib::adc::Client::Unpacker1>();
+                }
+                else
+                {
+                    hal::run(hal_lib::MatmulUnpackB::tile);
+                }
+            }
+            else
+            {
+                if (partial_face)
+                {
+                    // Do face by face unpacking
+                    hal_lib::matmul_unpack_partial_face<hal::unpack::Engine::Unpacker0, hal_lib::adc::Client::Unpacker0>();
+                }
+                else
+                {
+                    hal::run(hal_lib::MatmulUnpackA::tile);
+                }
+            }
+
+            // Run the MOP.
+            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);
+
+            // T6::SEMGET for context release
+            sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+
+            // Switch unpacker config context
+            hal_lib::switch_config_context(unp_cfg_context);
+        };
+
+        if constexpr (strength_reduce_addrs)
+        {
+            std::uint32_t address_a    = base_address_a + tile_size_a * tile_index_a;
+            std::uint32_t address_b    = base_address_b + tile_size_b * tile_index_b;
+            const std::uint32_t step_a = reuse_a ? (tile_size_a * kt_dim) : 0;
+            const std::uint32_t step_b = reuse_a ? 0 : tile_size_b;
+
+            for (std::uint32_t t = 0; t < t_dim;)
+            {
+                run_t_step(address_a, address_b);
+                if (++t == t_dim)
+                {
+                    break;
+                }
+                address_a += step_a;
+                address_b += step_b;
+            }
+        }
+        else
+        {
+            for (std::uint32_t t = 0; t < t_dim; t++)
+            {
+                std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
+                std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
+                if constexpr (kernel_broadcast_a > 0)
+                {
+                    offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
+                }
+                if constexpr (kernel_broadcast_b > 0)
+                {
+                    offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
+                }
+                run_t_step(base_address_a + offset_address_a, base_address_b + offset_address_b);
+            }
+        }
+        return;
+    }
+
+    // SyncHalf keeps a loop of its own: sharing the one above costs an extra jump per step, which slows small k = 1 blocks.
+    for (std::uint32_t t = 0; t < t_dim; t++)
+    {
+        std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
+        std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
+        if constexpr (kernel_broadcast_a > 0)
+        {
+            offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
+        }
+        if constexpr (kernel_broadcast_b > 0)
+        {
+            offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
+        }
+
+        std::uint32_t address_a = base_address_a + offset_address_a;
+        std::uint32_t address_b = base_address_b + offset_address_b;
+
         // Wait for free context
         hal_lib::wait_for_next_context(2);
 
@@ -681,41 +897,5 @@ inline void _llk_unpack_AB_matmul_(
 
         // Switch unpacker config context
         hal_lib::switch_config_context(unp_cfg_context);
-    };
-
-    if constexpr (strength_reduce_addrs)
-    {
-        std::uint32_t address_a    = base_address_a + tile_size_a * tile_index_a;
-        std::uint32_t address_b    = base_address_b + tile_size_b * tile_index_b;
-        const std::uint32_t step_a = reuse_a ? (tile_size_a * kt_dim) : 0;
-        const std::uint32_t step_b = reuse_a ? 0 : tile_size_b;
-
-        for (std::uint32_t t = 0; t < t_dim;)
-        {
-            run_t_step(address_a, address_b);
-            if (++t == t_dim)
-            {
-                break;
-            }
-            address_a += step_a;
-            address_b += step_b;
-        }
-    }
-    else
-    {
-        for (std::uint32_t t = 0; t < t_dim; t++)
-        {
-            std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
-            std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
-            if constexpr (kernel_broadcast_a > 0)
-            {
-                offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
-            }
-            if constexpr (kernel_broadcast_b > 0)
-            {
-                offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
-            }
-            run_t_step(base_address_a + offset_address_a, base_address_b + offset_address_b);
-        }
     }
 }

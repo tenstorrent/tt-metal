@@ -54,7 +54,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     if (CT_DIM < RT_DIM)
     {
         // in1 is not streamed here, so its column stride must leave the in0 step alone. KT_DIM + 1 differs from that step.
-        _llk_unpack_AB_matmul_set_in1_column_stride_(TILE_SIZE_UNPACK_B, KT_DIM + 1);
+        _llk_unpack_AB_matmul_set_in1_column_stride_<dest_sync>(TILE_SIZE_UNPACK_B, KT_DIM + 1);
     }
 
     LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[RT_DIM * KT_DIM - 1])), "unpack A buffer top address is outside L1");

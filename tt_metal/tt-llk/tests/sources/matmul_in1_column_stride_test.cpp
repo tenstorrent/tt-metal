@@ -54,15 +54,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces_B),
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(
-            0 /* transpose */,
-            CT_DIM,
-            RT_DIM,
-            KT_DIM,
-            ckernel::DEFAULT_TENSOR_SHAPE,
-            ckernel::DEFAULT_TENSOR_SHAPE,
-            formats.unpack_B_src,
-            formats.unpack_A_src);
+        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     {

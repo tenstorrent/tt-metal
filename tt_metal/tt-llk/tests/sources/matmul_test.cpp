@@ -56,8 +56,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             in0_tensor_shape,
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
-        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
-            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape, formats.unpack_A_src, formats.unpack_B_src);
+        if constexpr (dest_sync == DstSync::SyncFull)
+        {
+            _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(
+                UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape, formats.unpack_A_src, formats.unpack_B_src);
+        }
+        else
+        {
+            // Only SyncFull reads the formats; loading them here would shift the SyncHalf code under test.
+            _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        }
         PROFILER_SYNC();
     }
     {

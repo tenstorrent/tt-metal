@@ -103,7 +103,8 @@ inline constexpr bool matmul_use_linear_dst(
     // - HiFi4 (64 cyc/tile): always Math-bound; enable for all supported tiles.
     // - HiFi3 (48 cyc/tile full, 12 cyc/tile partial_face): skip only 2-face 16x32 (24 cyc/tile).
     // - HiFi2 (32 cyc/tile full): enable for > 8 tiles, <= 16x32 tiles, and ct_dim >= 3 on <=1-byte SrcA formats.
-    // - LoFi (16 cyc/tile): enable for ct_dim >= 3 or > 8 tiles.
+    // - LoFi (16 cyc/tile): enable for ct_dim 4 to 7 or > 8 tiles. 1x3, 2x3 and 1x8 blocks of <=1-byte SrcA formats run
+    //   1-2% slower with it at k=1. One range check for every format, because a longer check slows init by ~60 cycles.
     if constexpr (math_fidelity == MathFidelity::HiFi4)
     {
         return true;
@@ -119,7 +120,7 @@ inline constexpr bool matmul_use_linear_dst(
     }
     else
     {
-        return (ct_dim >= 3) || (num_tiles > 8);
+        return (ct_dim - 4u < 4u) || (num_tiles > 8);
     }
 }
 
