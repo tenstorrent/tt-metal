@@ -110,9 +110,6 @@ std::unique_ptr<HostRdmaServices> HostRdmaServices::start(
         for (const auto& core : info.dram_cores) {
             chip.dram_cores.emplace_back(static_cast<uint32_t>(core.x), static_cast<uint32_t>(core.y));
         }
-        for (const auto& [id, entry] : info.domains) {
-            chip.domains[id] = entry;
-        }
         for (const auto& [id, slot] : info.sources) {
             chip.sources[id] = slot;
         }

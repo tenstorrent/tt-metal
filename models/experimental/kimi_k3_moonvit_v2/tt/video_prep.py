@@ -41,18 +41,22 @@ from typing import NamedTuple, Sequence
 
 import numpy as np
 
+from .bucket_config import TEMPORAL_MERGE_KERNEL_SIZE
 from .host_fill import run_split
 from .image_prep import ResizePlan, resize_array, resize_plan
-from .model_config import (
-    IN_PATCH_LIMIT_EACH_FRAME,
-    IN_PATCH_LIMIT_VIDEO,
-    MAX_FRAMES_PER_VIDEO,
-    MAX_NUM_FRAMES_EACH_VIDEO,
-    MIN_CHUNK_TOKENS,
-    SAMPLE_FPS,
-    TEMPORAL_MERGE_KERNEL_SIZE,
-    MoonViTConfig,
-)
+from .model_config import MoonViTConfig
+
+# The processor's video keys (`preprocessor_config.json`), with `bucket_config.TEMPORAL_MERGE_KERNEL_SIZE`: the patch
+# limit of a frame, a video's patch budget, the rate frames are sampled at, the frame cap (none) and how each chunk's
+# start time is written.
+IN_PATCH_LIMIT_EACH_FRAME = 16384
+IN_PATCH_LIMIT_VIDEO = 655360
+SAMPLE_FPS = 8.0
+MAX_NUM_FRAMES_EACH_VIDEO = None
+TIMESTAMP_MODE = "hh:mm:ss.fff"
+# Our own limits (above).
+MAX_FRAMES_PER_VIDEO = 640
+MIN_CHUNK_TOKENS = 39
 
 
 def frame_config(config: MoonViTConfig) -> MoonViTConfig:

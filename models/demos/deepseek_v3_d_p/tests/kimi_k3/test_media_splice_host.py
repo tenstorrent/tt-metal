@@ -101,7 +101,7 @@ def test_media_manifest_serves_the_longest_video_of_the_smallest_served_segments
     minimum is smaller: one chunk of those segments (57 refs) fits, and four do not, so the engine holds chunks back
     from such a forward."""
     from models.demos.common.prefill.prefill_chunk import decode_media_refs, pack_forward_metadata, validate_media_refs
-    from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
+    from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
 
     env = _manifest_env("kimi_k3_1_media")
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
@@ -1003,8 +1003,9 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     into the persistent record takes the leading words through one slice, freed after, and a message already the
     record's width is copied as it is. A message of any other width, or a wide one on a rank without media refs, is
     refused before any device op. The warm message is as wide as the received one, so the slice compiles before the
-    capture."""
-    from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
+    capture. With rope_offset the record also holds the offset word, and a later rank's message also carries the image
+    grids, which the copy leaves out."""
+    from models.demos.common.prefill.prefill_chunk import media_grid_word_count, metadata_size_bytes
     from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as shared
 
     ops = []
@@ -1020,7 +1021,7 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 3))
     runtime._trace_metadata = SimpleNamespace(scalars=())
     wide = metadata_size_bytes(1, 4) // 4
-    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4)
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4, rope_offset=False)
     runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
     assert ops == [("slice", wide, 3), ("copy", 3), ("free", 3)]
     del ops[:]
@@ -1030,7 +1031,7 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     with expect_error(ValueError, f"metadata message of {wide + 1} words: the traced record holds 3"):
         runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide + 1)))
     for first, refs in ((False, 4), (True, 0)):
-        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs, rope_offset=False)
         with expect_error(ValueError, f"metadata message of {wide} words: the traced record holds 3"):
             runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
     assert ops == []
@@ -1038,8 +1039,20 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect
     made = []
     monkeypatch.setattr(shared.TtPrefillRuntime, "_meta_words_dev", lambda self, vals: made.append(vals) or vals)
     for first, refs, want in ((True, 4, wide), (True, 0, 3), (False, 4, 3)):
-        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs, rope_offset=False)
         assert runtime._warm_metadata_msg((0, 0, 32)) == (0, 0, 32) + (0,) * (want - 3)
+
+    # A later MTP rank's record: the chunk, the offset, the provided-levels word.
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 5))
+    runtime.config = SimpleNamespace(is_first_rank=False, media_max_refs=2, rope_offset=True)
+    received = 5 + media_grid_word_count(2)
+    assert runtime._warm_metadata_msg((0, 0, 32, 0, 0)) == (0, 0, 32, 0, 0) + (0,) * (received - 5)
+    del ops[:]
+    runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, received)))
+    assert ops == [("slice", received, 5), ("copy", 5), ("free", 5)]
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 4))
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=2, rope_offset=True)
+    assert len(runtime._warm_metadata_msg((0, 0, 32, 0))) == metadata_size_bytes(1, 2, True) // 4
 
 
 def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect_error):

@@ -14,6 +14,8 @@
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -69,6 +71,28 @@ inline void _init_rsqrt_() {
         sfpi::vConstFloatPrgm2 = 2.2533049f;
     }
 }
+
+/** @brief 1 / sqrt(x) math: _sfpu_rsqrt_body_ on a 32-bit register without APPROXIMATION_MODE, else SFPNONLINEAR. */
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
+struct RsqrtMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_rsqrt_<APPROXIMATION_MODE>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
+        if constexpr (!EN_32BIT_DEST || APPROXIMATION_MODE) {
+            return sfpi::approx_recip(sfpi::approx_sqrt(val));
+        } else {
+            return _sfpu_rsqrt_body_(val);
+        }
+    }
+};
+
+/** @brief Math of op::Rsqrt on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Rsqrt<APPROXIMATION_MODE>, LAYOUT> {
+    using type = RsqrtMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /**
  * @brief Compute the reciprocal square root (1/sqrt(x)) in-place over a Dest tile.

@@ -11,7 +11,7 @@ Table of Contents
   - [Fixture Naming](#fixture-naming)
   - [Fixture Organization](#fixture-organization)
   - [File Naming](#file-naming)
-  - [File Organization](#fixture-organization)
+  - [File Organization](#file-organization)
     - [api/](#api)
     - [debug_tools/](#debug_tools)
     - [device/](#device)
@@ -22,6 +22,20 @@ Table of Contents
     - [stl/](#stl)
     - [test_kernels/](#test_kernels)
     - [common/](#common)
+    - [context/](#context)
+    - [data_movement/](#data_movement)
+    - [deployment/](#deployment)
+    - [drisc_service/](#drisc_service)
+    - [hal_codegen/](#hal_codegen)
+    - [jit_build/](#jit_build)
+    - [lightmetal/](#lightmetal)
+    - [misc/](#misc)
+    - [noc/](#noc)
+    - [noc_debugging/](#noc_debugging)
+    - [profiler_options/](#profiler_options)
+    - [sfpi/](#sfpi)
+    - [perf_microbenchmark/](#perf_microbenchmark)
+    - [scripts/](#scripts)
 
 <!-- Created by https://luciopaiva.com/markdown-toc/ -->
 
@@ -66,8 +80,17 @@ __Important note: only tests that use Google Test should be placed in the follow
  - Contains tests that explicitly test `tt-metal`'s API
  - Contains tests that read from and/or write to the device
 
+### `context/`
+ - Contains tests for `MetalContext`/`MetalEnv` setup, mesh device ownership, and device seat locking
+
+### `data_movement/`
+ - Contains functional and performance tests for data movement scenarios; see `data_movement/README.md`
+
 ### `debug_tools/`
  - Contains tests for DPrint and Watcher
+
+### `deployment/`
+ - Contains system deployment checks (DRAM, NOC data integrity, Ethernet) run on a whole system through `deployment/test_runner.sh`
 
 ### `device/`
  - Contains tests for device initialization and teardown
@@ -77,22 +100,57 @@ __Important note: only tests that use Google Test should be placed in the follow
  - Contains tests that explicitly test for properties relating to dispatch
  - Contains both slow dispatch and fast dispatch tests
 
+### `drisc_service/`
+ - Contains tests for the DRISC service run through a bare UMD cluster
+
 ### `eth/`
  - Contains tests that check ethernet communication between multiple devices
  - Contains tests that explicitly test ethernet properties on a single device
 
+### `hal_codegen/`
+ - Contains tests for the HAL message-struct code generator
+
 ### `integration/`
  - Contains tests for real-world use cases, eg. matmul, etc
+
+### `jit_build/`
+ - Contains tests for JIT kernel/firmware builds (compiler version probing, build caching, dependency tracking) and a compile-stress benchmark
+
+### `lightmetal/`
+ - Contains FlatBuffer round-trip tests for program types
 
 ### `llk/`
  - Contains tests for compute Low-Level Kernel (LLK) API
  - Tests don't cover individual compute LLK calls, but cover testing LLK API calls as these are used in compute kernels
 
+### `misc/`
+ - Contains host-only tests for small utilities (executor, stable hash, broadcast ring, tilize/untilize)
+
+### `noc/`
+ - Contains tests for NOC features such as dynamic NOC, optimal DRAM worker selection, and Quasar address translation (ATT)
+
+### `noc_debugging/`
+ - Contains tests for the NOC debugging tracker (missing barriers, counter wrap, scoped locks)
+
+### `profiler_options/`
+ - Contains tests for profiler counter and capture options set through environment variables
+
+### `sfpi/`
+ - Contains SFPI compiler execution tests that run the kernels in `test_kernels/sfpi/`
+
 ### `stl/`
  - Contains tests which test custom data structures and algorithms used in `tt-metal`
  - None of the tests in this directory should run on the device
 
+The following directory holds standalone performance microbenchmarks plus a few Google Test suites.
+
+### `perf_microbenchmark/`
+ - Contains performance microbenchmarks (compute, NOC, DRAM, PCIe, Ethernet, dispatch), each built as its own executable; the dispatch prefetcher and dispatcher tests (`dispatch/test_prefetcher.cpp`, `dispatch/test_dispatcher.cpp`) are Google Test suites
+
 The following directories should be reserved for files that support testing but should not contain actual tests themselves.
+
+### `scripts/`
+ - Contains helper scripts for running tests and parsing their output (compile-stress harness, DFB init timing log parser)
 
 ### `test_kernels/`
  - Contains kernels that are used in tests
