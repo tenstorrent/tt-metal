@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::sdpa_bw::device::kv {
@@ -21,9 +22,12 @@ struct SDPABackwardKVParams {
     SDPABackwardKVOutputs outputs{};
     // K/V rows per dK/dV work item; 0 = the program factory's pick (SDPABackwardProgramConfig::kv_rows_per_item).
     uint32_t kv_rows_per_item{0};
-    // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of query tiles for each key tile (see
-    // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
-    std::vector<uint32_t> tile_ranges{};
+    // Optional query tiles each key tile is visited by: the forward's key_tile_ranges transposed
+    // (transpose_tile_ranges), so 4 values per key tile. Hashed like the forward's.
+    DeviceTileRanges query_tile_ranges{};
+    // With query_tile_ranges, the partial sums per KV head the op writes (pick_kv_partial_slots). 1: the gradients
+    // themselves. More: fp32 partial sums, [B, kNH * partial_slots, S, D], which sdpa_bw sums.
+    uint32_t partial_slots{1};
 };
 
 struct SDPABackwardKVInputs {

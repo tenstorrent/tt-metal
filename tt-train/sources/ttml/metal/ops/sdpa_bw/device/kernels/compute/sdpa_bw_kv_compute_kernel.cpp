@@ -27,6 +27,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "sdpa_bw_compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // ----------------------------------------------------------------------
 // SDPA Backward Compute Kernel for Key and Value Gradients (dK, dV)
@@ -71,15 +72,15 @@
 // ----------------------------------------------------------------------
 
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
-constexpr uint32_t block_size_q = get_compile_time_arg_val(1);     // block size for Q/K matmuls (divides qWt)
-constexpr uint32_t block_size_v = get_compile_time_arg_val(2);     // block size for V/dO matmuls (divides vWt)
-constexpr uint32_t qWt = get_compile_time_arg_val(3);              // Q/K inner dim in tiles
-constexpr uint32_t vWt = get_compile_time_arg_val(4);              // V/dO/O inner dim in tiles
-constexpr uint32_t Ht = get_compile_time_arg_val(5);               // num_seq_len / TILE_H
-constexpr uint32_t heads_per_group = get_compile_time_arg_val(6);  // number of heads per group
-constexpr uint32_t scaler_bits = get_compile_time_arg_val(7);      // sqrt(Et) - sdpa scaler factor
-constexpr uint32_t minus_one_bits = get_compile_time_arg_val(8);   // used to transform mask from 1/0 to 0/-1
-constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(9);  // used to transform mask from 0/-1 to 0/-inf
+constexpr uint32_t block_size_q = get_compile_time_arg_val(1);       // block size for Q/K matmuls (divides qWt)
+constexpr uint32_t block_size_v = get_compile_time_arg_val(2);       // block size for V/dO matmuls (divides vWt)
+constexpr uint32_t qWt = get_compile_time_arg_val(3);                // Q/K inner dim in tiles
+constexpr uint32_t vWt = get_compile_time_arg_val(4);                // V/dO/O inner dim in tiles
+constexpr uint32_t Ht = get_compile_time_arg_val(5);                 // num_seq_len / TILE_H
+constexpr uint32_t heads_per_group = get_compile_time_arg_val(6);    // number of heads per group
+constexpr uint32_t scaler_bits = get_compile_time_arg_val(7);        // sqrt(Et) - sdpa scaler factor
+constexpr uint32_t minus_one_bits = get_compile_time_arg_val(8);     // used to transform mask from 1/0 to 0/-1
+constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(9);    // used to transform mask from 0/-1 to 0/-inf
 constexpr uint32_t kv_rows_per_item = get_compile_time_arg_val(10);  // consecutive K/V rows per work item
 
 constexpr uint32_t cb_grad_output = tt::CBIndex::c_0;  // Gradient w.r.t. output
@@ -343,8 +344,9 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
     // process_item's item-start pack reconfig assumes the previous PACK target was cb_last_output. Make that true
-    // for the first item too: hw_startup leaves PACK on cb_key (BF16), and in key-tile-range mode the outputs are
-    // Float32 like every in-item target, so the conditional reconfig would skip and the first item would pack as BF16.
+    // for the first item too: hw_startup leaves PACK on cb_key (BF16), and with several partial slots the outputs
+    // are Float32 like every in-item target, so the conditional reconfig would skip and the first item would pack as
+    // BF16.
     pack_reconfig_data_format(cb_last_output);
     copy_init(cb_query);
 
@@ -373,7 +375,7 @@ void kernel_main() {
     // reader and writer know each unit's key rows; this kernel only needs their count, query heads and query tiles.
     const uint32_t num_units = start_idx;
     for (uint32_t u = 0; u < num_units; ++u) {
-        const uint32_t arg = 1U + 4U * u;
+        const uint32_t arg = sdpa_range_args::kKVComputeFixedArgs + sdpa_range_args::kKVComputeUnitArgs * u;
         const uint32_t head_begin = get_arg_val<uint32_t>(arg);
         const uint32_t head_end = get_arg_val<uint32_t>(arg + 1U);
         const uint32_t q_tiles = get_arg_val<uint32_t>(arg + 2U);

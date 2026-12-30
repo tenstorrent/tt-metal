@@ -28,6 +28,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "sdpa_bw_compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // ----------------------------------------------------------------------
 // SDPA Backward Compute Kernel for Query Gradient (dQ)
@@ -194,7 +195,7 @@ FORCE_INLINE void process_kv_loop(uint32_t q_row_tile, [[maybe_unused]] uint32_t
     const uint32_t num_kv_tiles_to_process = q_row_tile + 1;
 #elif defined(KV_RANGES)
     // The reader sends only this row's key tile ranges; their length is a runtime argument after the start row.
-    const uint32_t num_kv_tiles_to_process = get_arg_val<uint32_t>(1U + local_row);
+    const uint32_t num_kv_tiles_to_process = get_arg_val<uint32_t>(sdpa_range_args::kQComputeFixedArgs + local_row);
 #else
     const uint32_t num_kv_tiles_to_process = Kt;
 #endif

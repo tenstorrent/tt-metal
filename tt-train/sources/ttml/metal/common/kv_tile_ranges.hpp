@@ -7,20 +7,52 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
+#include "metal/common/sdpa_range_args.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal {
 
-// Per-row key ranges for the SDPA kernels: each row (a query tile in the forward and dQ ops, a key tile in the dK/dV
-// op) visits at most two half-open ranges of tiles on the other side, written as 4 runtime arguments per row of the
-// core (the forward op, whose work items hold several query tile rows, gets them per item: row_block_step_ranges).
-// A core holds at most kMaxRangeRows rows or items so the arguments stay within the per-core runtime-argument limit.
-// Every token row in a query tile with a restricted range must have at least one unmasked key inside its range; for a
-// query tile containing a fully masked token row, cover all key tiles [0, Kt) to match full-mask finite-(-1e9) output.
-inline constexpr uint32_t kRangeValuesPerRow = 4U;
+// Tile ranges for the SDPA kernels: each row (a query tile in the forward and dQ ops, a key tile in the dK/dV op)
+// visits at most two half-open ranges of tiles on the other side, 4 values per row. The kernels still apply the mask to
+// every visited tile, so a range may be wider than needed but must hold every tile the mask leaves visible.
+// ops::SpanMask derives the mask and the ranges from the same key spans. A query tile with a fully masked row visits
+// every key tile, which gives the same output as the full mask.
+inline constexpr uint32_t kRangeValuesPerRow = sdpa_range_args::kValuesPerRow;
+// Rows or items a core's runtime arguments hold. The forward and dQ ops visit every tile when a core has more.
 inline constexpr uint32_t kMaxRangeRows = 64U;
+
+// One list of ranges that every mesh device uses, or one per device in row-major mesh order. Empty: every tile.
+using DeviceTileRanges = std::vector<std::vector<uint32_t>>;
+
+// The list every device uses (empty without ranges).
+inline const std::vector<uint32_t>& shared_tile_ranges(const DeviceTileRanges& ranges) {
+    static const std::vector<uint32_t> none;
+    return ranges.empty() ? none : ranges.front();
+}
+
+inline const std::vector<uint32_t>& tile_ranges_of_device(
+    const DeviceTileRanges& ranges,
+    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate,
+    const tt::tt_metal::distributed::MeshShape& mesh_shape) {
+    TT_FATAL(mesh_coordinate.has_value(), "SDPA with tile ranges per device needs the program's mesh coordinate");
+    TT_FATAL(
+        ranges.size() == mesh_shape.mesh_size(),
+        "SDPA tile ranges: got {} lists for {} devices",
+        ranges.size(),
+        mesh_shape.mesh_size());
+    return ranges[mesh_coordinate->to_linear_index(mesh_shape)];
+}
+
+// What the program hash keeps of the ranges: whether there are any and whether they are per device. The values are
+// runtime arguments.
+inline DeviceTileRanges hashed_tile_ranges(const DeviceTileRanges& ranges) {
+    return DeviceTileRanges(std::min<size_t>(ranges.size(), 2U));
+}
 
 // Validates that `tile_ranges` holds 4 values per row tile (`num_rows` rows) describing two ordered, disjoint
 // half-open spans [s0, e0) and [s1, e1) within `max_tiles` whose combined length is non-zero.
@@ -48,27 +80,48 @@ inline void validate_tile_ranges(
     }
 }
 
-// Row `tile`'s two ranges (4 values, in tiles) as ranges of `chunk`-tile chunks: starts round down, ends round up, and
-// two ranges that touch after rounding merge into the first (the second becomes empty). Wider chunks only add tiles
-// the mask zeroes.
-inline std::array<uint32_t, 4> chunk_ranges(const std::vector<uint32_t>& tile_ranges, uint32_t tile, uint32_t chunk) {
-    const uint32_t* r = &tile_ranges[kRangeValuesPerRow * tile];
-    std::array<uint32_t, 4> c = {r[0] / chunk, (r[1] + chunk - 1U) / chunk, r[2] / chunk, (r[3] + chunk - 1U) / chunk};
-    if (c[0] == c[1]) {  // empty first range: move the second one up
-        c = {c[2], c[3], c[3], c[3]};
+// validate_tile_ranges for the shared list or for every device's.
+inline void validate_device_tile_ranges(
+    const DeviceTileRanges& ranges, size_t num_devices, uint32_t num_rows, uint32_t max_tiles, const char* op_name) {
+    TT_FATAL(
+        ranges.size() == 1U || ranges.size() == num_devices,
+        "{}: tile_ranges must be one list or one per device ({}), got {}",
+        op_name,
+        num_devices,
+        ranges.size());
+    for (const auto& list : ranges) {
+        validate_tile_ranges(list, num_rows, max_tiles, op_name);
     }
-    if (c[2] < c[3] && c[2] <= c[1]) {
-        c[1] = std::max(c[1], c[3]);
-        c[2] = c[3] = c[1];
+}
+
+// Row `row`'s two ranges as ranges of `chunk`-wide chunks: starts round down, ends round up, and two ranges that touch
+// after rounding merge into the first. An empty second range sits at the first one's end.
+inline std::array<uint32_t, 4> chunk_ranges(std::span<const uint32_t> ranges, uint32_t row, uint32_t chunk) {
+    const auto r = ranges.subspan(static_cast<size_t>(kRangeValuesPerRow) * row, kRangeValuesPerRow);
+    const auto rounded = [&](uint32_t start, uint32_t end) {
+        return start < end ? std::array<uint32_t, 2>{start / chunk, (end + chunk - 1U) / chunk}
+                           : std::array<uint32_t, 2>{0U, 0U};
+    };
+    auto first = rounded(r[0], r[1]);
+    auto second = rounded(r[2], r[3]);
+    if (first[0] == first[1]) {
+        std::swap(first, second);
     }
-    return c;
+    if (second[0] < second[1] && second[0] <= first[1]) {
+        first[1] = std::max(first[1], second[1]);
+        second = {0U, 0U};
+    }
+    if (second[0] == second[1]) {
+        second = {first[1], first[1]};
+    }
+    return {first[0], first[1], second[0], second[1]};
 }
 
 // The union of rows' ranges as two ranges like chunk_ranges: rows [first_row, first_row + num_rows), row r using the
 // ranges of row r % rows_per_sequence, in `step`-tile chunks out of `num_steps`. The union is covered by its first run
 // and one range from the next run to its last chunk; the chunks in a gap only add tiles the mask zeroes.
 inline std::array<uint32_t, 4> union_chunk_ranges(
-    const std::vector<uint32_t>& tile_ranges,
+    std::span<const uint32_t> tile_ranges,
     uint32_t first_row,
     uint32_t num_rows,
     uint32_t rows_per_sequence,
@@ -105,68 +158,53 @@ inline std::array<uint32_t, 4> union_chunk_ranges(
 // The K/V steps (`step` key tiles each, `num_steps` in all) that query tile rows [first_row, first_row + num_rows)
 // of one sequence visit (union_chunk_ranges).
 inline std::array<uint32_t, 4> row_block_step_ranges(
-    const std::vector<uint32_t>& tile_ranges,
-    uint32_t first_row,
-    uint32_t num_rows,
-    uint32_t step,
-    uint32_t num_steps) {
+    std::span<const uint32_t> tile_ranges, uint32_t first_row, uint32_t num_rows, uint32_t step, uint32_t num_steps) {
     return union_chunk_ranges(tile_ranges, first_row, num_rows, first_row + num_rows, step, num_steps);
-}
-
-// SDPA backward dK/dV under key tile ranges: a key row's query heads are split into up to this many pieces (a power of
-// two dividing heads_per_group, at most 4), each piece's partial sums written to its own slot and the slots summed.
-inline uint32_t kv_partial_slots(uint32_t heads_per_group) {
-    uint32_t slots = 1U;
-    while (slots < 4U && heads_per_group % (2U * slots) == 0U) {
-        slots *= 2U;
-    }
-    return slots;
 }
 
 inline uint32_t range_length(const std::array<uint32_t, 4>& c) {
     return (c[1] - c[0]) + (c[3] - c[2]);
 }
 
-// Appends, for rows [start_row, start_row + num_rows) of a core, each row's chunk ranges (4 values) to `reader_args`
-// and each row's chunk count to `compute_args`. A row's position in its sequence is `row % rows_per_sequence`.
-inline void append_range_args(
-    const std::vector<uint32_t>& tile_ranges,
-    uint32_t chunk,
+// The dQ op's range arguments (sdpa_range_args.hpp) for rows [start_row, start_row + num_rows) of a core. A row's
+// position in its sequence is `row % rows_per_sequence`. Args is a vector on a program cache miss and the program's
+// RuntimeArgsData on a hit.
+template <typename ReaderArgs, typename ComputeArgs>
+void write_q_range_args(
+    const std::vector<uint32_t>& key_tile_ranges,
     uint32_t start_row,
     uint32_t num_rows,
     uint32_t rows_per_sequence,
-    std::vector<uint32_t>& reader_args,
-    std::vector<uint32_t>& compute_args) {
-    TT_FATAL(
-        num_rows <= kMaxRangeRows,
-        "SDPA key ranges: a core holds {} rows, more than the {} its runtime arguments fit",
-        num_rows,
-        kMaxRangeRows);
+    ReaderArgs& reader_args,
+    ComputeArgs& compute_args) {
     for (uint32_t i = 0; i < num_rows; ++i) {
-        const auto c = chunk_ranges(tile_ranges, (start_row + i) % rows_per_sequence, chunk);
-        reader_args.insert(reader_args.end(), c.begin(), c.end());
-        compute_args.push_back(range_length(c));
+        const auto c = chunk_ranges(key_tile_ranges, (start_row + i) % rows_per_sequence, 1U);
+        for (uint32_t k = 0; k < kRangeValuesPerRow; ++k) {
+            reader_args[sdpa_range_args::kQReaderFixedArgs + kRangeValuesPerRow * i + k] = c[k];
+        }
+        compute_args[sdpa_range_args::kQComputeFixedArgs + i] = range_length(c);
     }
 }
 
-// Overwrites the range arguments appended by append_range_args, starting at `reader_base` / `compute_base`.
-inline void write_range_args(
-    const std::vector<uint32_t>& tile_ranges,
-    uint32_t chunk,
-    uint32_t start_row,
-    uint32_t num_rows,
-    uint32_t rows_per_sequence,
-    tt::tt_metal::RuntimeArgsData& reader_args,
-    uint32_t reader_base,
-    tt::tt_metal::RuntimeArgsData& compute_args,
-    uint32_t compute_base) {
-    for (uint32_t i = 0; i < num_rows; ++i) {
-        const auto c = chunk_ranges(tile_ranges, (start_row + i) % rows_per_sequence, chunk);
-        for (uint32_t k = 0; k < kRangeValuesPerRow; ++k) {
-            reader_args[reader_base + kRangeValuesPerRow * i + k] = c[k];
+// Key tile ranges of `num_rows` query rows from their key spans: 4 values per row, [start0, end0, start1, end1) in key
+// rows. A query tile's ranges cover its rows' spans; with a fully masked row they are every key tile (see the top).
+inline std::vector<uint32_t> tile_ranges_from_key_spans(
+    std::span<const uint32_t> key_spans, uint32_t num_rows, uint32_t num_keys) {
+    constexpr uint32_t tile = tt::constants::TILE_HEIGHT;
+    const uint32_t k_tiles = num_keys / tile;
+    std::vector<uint32_t> out;
+    out.reserve(static_cast<size_t>(kRangeValuesPerRow) * (num_rows / tile));
+    for (uint32_t first = 0; first < num_rows; first += tile) {
+        bool fully_masked_row = false;
+        for (uint32_t row = first; row < first + tile; ++row) {
+            const auto r = key_spans.subspan(static_cast<size_t>(kRangeValuesPerRow) * row, kRangeValuesPerRow);
+            fully_masked_row |= r[0] == r[1] && r[2] == r[3];
         }
-        compute_args[compute_base + i] = range_length(c);
+        const auto c = fully_masked_row ? std::array<uint32_t, 4>{0U, k_tiles, k_tiles, k_tiles}
+                                        : row_block_step_ranges(key_spans, first, tile, tile, k_tiles);
+        out.insert(out.end(), c.begin(), c.end());
     }
+    return out;
 }
 
 // The dK/dV op's ranges: for each key tile, the query tiles whose ranges hold it, as up to two runs (more runs are

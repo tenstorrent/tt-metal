@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // Q, the intermediates, K, V and the mask are only read for grad_Q's K/V loop. dY is always read.
 #ifdef COMPUTE_GRAD_QUERY
@@ -240,8 +241,8 @@ void kernel_main() {
             read_tiles_by_row(cb_value, value_addr_generator, value_offset + h * vWt, vWt, tile_bytes, vWt);
         };
 #ifdef KV_RANGES
-        // Only this row's key tile ranges: runtime arguments after the 10 fixed ones, 4 per row of this core.
-        const uint32_t range_arg = 10U + i * 4U;
+        // Only this row's key tile ranges.
+        const uint32_t range_arg = sdpa_range_args::kQReaderFixedArgs + sdpa_range_args::kValuesPerRow * i;
         for (uint32_t r = 0; r < 2U; ++r) {
             const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
             for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {

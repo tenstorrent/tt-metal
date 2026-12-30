@@ -9,6 +9,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 #include "tt-train/sources/ttml/metal/ops/sdpa_fw/device/kernels/sdpa_fw_work_list.hpp"
 
 void kernel_main() {
@@ -23,7 +24,7 @@ void kernel_main() {
 #ifdef KV_RANGES
     const uint32_t num_range_items = get_arg_val<uint32_t>(runtime_args_counter++);
     uint32_t range_arg = runtime_args_counter;  // the next item's ranges, advanced per item
-    runtime_args_counter += 4U * num_range_items;
+    runtime_args_counter += sdpa_range_args::kValuesPerRow * num_range_items;
 #endif
     const uint32_t work_list_arg_idx = runtime_args_counter;
 
@@ -143,7 +144,7 @@ void kernel_main() {
                 read_kv_step(k_step);
             }
         }
-        range_arg += 4U;
+        range_arg += sdpa_range_args::kValuesPerRow;
 #else
         for (uint32_t k_step = 0; k_step < num_kv_steps; ++k_step) {
             read_kv_step(k_step);

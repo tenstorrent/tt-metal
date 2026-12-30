@@ -18,7 +18,7 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& gate,
     const SDPAForwardProgramConfig& program_config,
-    const std::vector<uint32_t>& kv_tile_ranges) {
+    const DeviceTileRanges& key_tile_ranges) {
     auto result = ttnn::prim::ttml_sdpa_fw(
         query,
         key,
@@ -31,7 +31,7 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
         /*preallocated_intermediate=*/std::nullopt,
         /*preallocated_output=*/std::nullopt,
         gate,
-        kv_tile_ranges);
+        key_tile_ranges);
 
     if (result.size() == 1U) {
         return {result[0], std::nullopt};

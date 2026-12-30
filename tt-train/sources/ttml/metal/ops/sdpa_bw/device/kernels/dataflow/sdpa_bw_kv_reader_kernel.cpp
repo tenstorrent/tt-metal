@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // V (for dP = dO @ V^T) and u_scaler are only read for grad_K; grad_V only needs Q, K, the mask, lse and dO.
 #ifdef COMPUTE_GRAD_KEY
@@ -226,10 +227,9 @@ void kernel_main() {
     };
 
 #ifdef KV_RANGES
-    // Units (first key row, key rows, query heads [head_begin, head_end), the rows' query tile ranges): 8 runtime
-    // arguments each after the 9 fixed ones, whose 8th holds the unit count.
+    // Units: first key row, key rows, query heads [head_begin, head_end), the rows' query tile ranges.
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {
-        const uint32_t unit_arg = 9U + 8U * i;
+        const uint32_t unit_arg = sdpa_range_args::kKVReaderFixedArgs + sdpa_range_args::kKVReaderUnitArgs * i;
         const uint32_t first_row = get_arg_val<uint32_t>(unit_arg);
         const uint32_t end_row = first_row + get_arg_val<uint32_t>(unit_arg + 1U);
         const uint32_t head_begin = get_arg_val<uint32_t>(unit_arg + 2U);

@@ -47,7 +47,8 @@ constexpr uint32_t kGradGateBufferIdx = 2U;
 constexpr uint32_t kGatedGradOutputBufferIdx = 3U;
 
 // Kernel handles in the built Program: the push order of ProgramDescriptor::kernels. The group 2 compute kernel (3)
-// exists only for an uneven row split; override_runtime_arguments() touches only the reader and the writer.
+// exists only for an uneven row split. override_runtime_arguments() rewrites the reader's and the writer's addresses,
+// and the reader's and the compute kernels' tile ranges.
 constexpr uint32_t kReaderKernel = 0U;
 constexpr uint32_t kWriterKernel = 1U;
 constexpr uint32_t kComputeGroup1Kernel = 2U;
@@ -232,6 +233,7 @@ QLayout plan_q(
 namespace ttml::metal::ops::sdpa_bw::device {
 
 TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPABackwardQDeviceOperation, SDPABackwardQProgramFactory);
+TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPABackwardQDeviceOperation, SDPABackwardQPerDeviceProgramFactory);
 
 /**
  * Set up the runtime arguments for the 4 relevant kernels (reader, writer, compute G1, compute G2)
@@ -293,8 +295,11 @@ void assign_per_core_runtime_args_balanced(
     }
 }
 
-tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
-    const q::operation_attributes_t& args, const q::tensor_args_t& tensor_args, q::tensor_return_value_t& output) {
+tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_with_ranges(
+    const q::operation_attributes_t& args,
+    const q::tensor_args_t& tensor_args,
+    q::tensor_return_value_t& output,
+    const std::vector<uint32_t>& key_tile_ranges) {
     const QLayout layout = plan_q(args, tensor_args);
     const bool compute_grad_query = layout.flags.grad_query;
     const bool compute_u_scaler = layout.flags.u_scaler;
@@ -437,7 +442,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         compute_defines[kBalancedParallelismDefKey] = "1";
     }
     // The ranges restrict the K/V loop, which only grad_Q runs.
-    const bool has_ranges = !args.tile_ranges.empty() && compute_grad_query;
+    const bool has_ranges = !key_tile_ranges.empty() && compute_grad_query;
     if (has_ranges) {
         reader_defines["KV_RANGES"] = "1";
         compute_defines["KV_RANGES"] = "1";
@@ -655,12 +660,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 reader_args.push_back(gate_buffer);
                 reader_args.push_back(num_rows);
                 reader_args.push_back(start_row);
-                std::vector<uint32_t> reader_extra;
                 std::vector<uint32_t> compute_args = {start_row};
                 if (has_ranges) {
-                    ttml::metal::append_range_args(
-                        args.tile_ranges, 1U, start_row, num_rows, St, reader_extra, compute_args);
-                    reader_args.append(reader_extra);
+                    // The fixed reader slots in this buffer are placeholders: only the ranges are appended.
+                    std::vector<uint32_t> reader_vals(
+                        sdpa_range_args::kQReaderFixedArgs + ttml::metal::kRangeValuesPerRow * num_rows);
+                    compute_args.resize(sdpa_range_args::kQComputeFixedArgs + num_rows);
+                    ttml::metal::write_q_range_args(
+                        key_tile_ranges, start_row, num_rows, St, reader_vals, compute_args);
+                    reader_args.append(std::vector<uint32_t>(
+                        reader_vals.begin() + sdpa_range_args::kQReaderFixedArgs, reader_vals.end()));
                 }
                 desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
                 tt::tt_metal::KernelDescriptor::RTArgList writer_args;
@@ -684,12 +693,12 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     return desc;
 }
 
-void SDPABackwardQProgramFactory::override_runtime_arguments(
+void SDPABackwardQProgramFactory::override_with_ranges(
     tt::tt_metal::Program& program,
     const q::operation_attributes_t& args,
     const q::tensor_args_t& tensor_args,
     q::tensor_return_value_t& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    const std::vector<uint32_t>& key_tile_ranges) {
     // Buffer addresses change, and in key-tile-range mode the ranges (below); row counts follow from the input shapes,
     // which the program hash keys on.
     const auto* grad_output_buffer = tensor_args.grad_output.buffer();
@@ -739,13 +748,13 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
 
     // Tile ranges change per call (they are not in the program hash): validate and rewrite each core's.
     // Key-tile-range mode is never paired (it needs an arbitrary mask), so the cores follow the unpaired row split.
-    if (!args.tile_ranges.empty() && args.outputs.grad_query) {
+    if (!key_tile_ranges.empty() && args.outputs.grad_query) {
         const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
         const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
         const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
         const uint32_t St = qS / tt::constants::TILE_HEIGHT;
         const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;
-        ttml::metal::validate_tile_ranges(args.tile_ranges, St, Kt, "SDPABackwardQ");
+        ttml::metal::validate_tile_ranges(key_tile_ranges, St, Kt, "SDPABackwardQ");
         const WorkSplit split = compute_work_split(grid, qB * qNH * St);
         auto& group_1_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);
         for_each_core_with_work(split, [&](const CoreWork& work) {
@@ -753,18 +762,50 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
             auto& compute_args = in_group_1
                                      ? group_1_args[core.x][core.y]
                                      : tt::tt_metal::GetRuntimeArgs(program, kComputeGroup2Kernel)[core.x][core.y];
-            ttml::metal::write_range_args(
-                args.tile_ranges,
-                1U,
-                start_row,
-                num_rows,
-                St,
-                reader_runtime_args[core.x][core.y],
-                10U,
-                compute_args,
-                1U);
+            ttml::metal::write_q_range_args(
+                key_tile_ranges, start_row, num_rows, St, reader_runtime_args[core.x][core.y], compute_args);
         });
     }
+}
+
+tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
+    const q::operation_attributes_t& args, const q::tensor_args_t& tensor_args, q::tensor_return_value_t& output) {
+    return create_with_ranges(args, tensor_args, output, ttml::metal::shared_tile_ranges(args.key_tile_ranges));
+}
+
+void SDPABackwardQProgramFactory::override_runtime_arguments(
+    tt::tt_metal::Program& program,
+    const q::operation_attributes_t& args,
+    const q::tensor_args_t& tensor_args,
+    q::tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    override_with_ranges(program, args, tensor_args, output, ttml::metal::shared_tile_ranges(args.key_tile_ranges));
+}
+
+tt::tt_metal::ProgramDescriptor SDPABackwardQPerDeviceProgramFactory::create_descriptor(
+    const q::operation_attributes_t& args,
+    const q::tensor_args_t& tensor_args,
+    q::tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    return SDPABackwardQProgramFactory::create_with_ranges(
+        args,
+        tensor_args,
+        output,
+        ttml::metal::tile_ranges_of_device(args.key_tile_ranges, mesh_coordinate, tensor_args.query.device()->shape()));
+}
+
+void SDPABackwardQPerDeviceProgramFactory::override_runtime_arguments(
+    tt::tt_metal::Program& program,
+    const q::operation_attributes_t& args,
+    const q::tensor_args_t& tensor_args,
+    q::tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    SDPABackwardQProgramFactory::override_with_ranges(
+        program,
+        args,
+        tensor_args,
+        output,
+        ttml::metal::tile_ranges_of_device(args.key_tile_ranges, mesh_coordinate, tensor_args.query.device()->shape()));
 }
 
 }  // namespace ttml::metal::ops::sdpa_bw::device

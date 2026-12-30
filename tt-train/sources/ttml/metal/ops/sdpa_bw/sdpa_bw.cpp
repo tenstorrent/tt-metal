@@ -7,6 +7,7 @@
 #include "device/sdpa_bw_kv_device_operation.hpp"
 #include "device/sdpa_bw_q_device_operation.hpp"
 #include "metal/common/kv_tile_ranges.hpp"
+#include "metal/common/sdpa_kv_units.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -33,7 +34,7 @@ sdpa_bw(
     const std::optional<ttnn::Tensor>& preallocated_grad_gate,
     const SDPABackwardGrads& grads,
     const SDPABackwardProgramConfig& program_config,
-    const std::vector<uint32_t>& kv_tile_ranges) {
+    const DeviceTileRanges& key_tile_ranges) {
     const bool compute_grad_q = grads.query;
     const bool compute_grad_k = grads.key;
     const bool compute_grad_v = grads.value;
@@ -46,6 +47,13 @@ sdpa_bw(
         "sdpa_bw: preallocated_grad_gate needs a gate and grads.gate");
     if (!compute_grad_q && !compute_grad_kv && !compute_grad_gate) {
         return {std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    }
+    // Also here: transposing the ranges for the KV op indexes by their endpoints, and the Q op, which checks them, is
+    // not launched for grad_V alone.
+    const uint32_t q_tiles = query.logical_shape()[-2] / tt::constants::TILE_HEIGHT;
+    const uint32_t k_tiles = key.logical_shape()[-2] / tt::constants::TILE_HEIGHT;
+    if (!key_tile_ranges.empty()) {
+        validate_device_tile_ranges(key_tile_ranges, query.device()->num_devices(), q_tiles, k_tiles, "sdpa_bw");
     }
 
     // The Q kernel produces grad_Q, u_scaler = rowsum(dO * O) for the KV kernel's grad_K, and with a gate grad_gate
@@ -79,7 +87,7 @@ sdpa_bw(
             preallocated_grad_gate,
             // Grouping only shares grad_Q's K/V loop; without grad_Q the Q kernel is one head per row.
             compute_grad_q ? program_config.heads_per_item : 1U,
-            kv_tile_ranges);
+            key_tile_ranges);
     }
 
     std::optional<ttnn::Tensor> grad_K;
@@ -88,11 +96,23 @@ sdpa_bw(
         const auto& kv_grad_output = gated_grad_output.has_value() ? gated_grad_output.value() : grad_output;
 
         // The dK/dV op walks key rows, so it takes, for each key tile, the query tiles that visit it.
-        const auto q_tile_ranges = kv_tile_ranges.empty() ? std::vector<uint32_t>{}
-                                                          : transpose_tile_ranges(
-                                                                kv_tile_ranges,
-                                                                query.logical_shape()[-2] / tt::constants::TILE_HEIGHT,
-                                                                key.logical_shape()[-2] / tt::constants::TILE_HEIGHT);
+        DeviceTileRanges query_tile_ranges;
+        uint32_t partial_slots = 1U;
+        if (!key_tile_ranges.empty()) {
+            query_tile_ranges.reserve(key_tile_ranges.size());
+            for (const auto& ranges : key_tile_ranges) {
+                query_tile_ranges.push_back(transpose_tile_ranges(ranges, q_tiles, k_tiles));
+            }
+            const auto grid = query.device()->compute_with_storage_grid_size();
+            const uint32_t kv_heads = key.logical_shape()[1];
+            partial_slots = pick_kv_partial_slots(
+                query_tile_ranges,
+                {.num_rows = key.logical_shape()[0] * kv_heads * k_tiles,
+                 .Kt = k_tiles,
+                 .St = q_tiles,
+                 .heads_per_group = query.logical_shape()[1] / kv_heads,
+                 .num_cores = static_cast<uint32_t>(grid.x * grid.y)});
+        }
         std::tie(grad_K, grad_V) = ttnn::prim::ttml_sdpa_kv_bw(
             kv_grad_output,
             query,
@@ -107,12 +127,13 @@ sdpa_bw(
             /*preallocated_grad_key=*/std::nullopt,
             /*preallocated_grad_value=*/std::nullopt,
             program_config.kv_rows_per_item,
-            q_tile_ranges);
+            query_tile_ranges,
+            partial_slots);
 
-        if (!q_tile_ranges.empty()) {
-            // The KV op wrote fp32 partial sums in slots per KV head ([B, kNH * slots, S, D]) for each requested
-            // grad: add each head's slots pairwise in fp32 (elementwise adds of fp32 tensors run in full fp32) and
-            // round once.
+        if (partial_slots > 1U) {
+            // The KV op wrote fp32 partial sums in partial_slots slots per KV head ([B, kNH * partial_slots, S, D]) for
+            // each requested grad: add each head's slots pairwise in fp32 (elementwise adds of fp32 tensors run in full
+            // fp32) and round once.
             auto sum_heads = [](const ttnn::Tensor& partial, const ttnn::Tensor& like) {
                 const auto& s = like.logical_shape();
                 const uint32_t b = s[0] * s[1];

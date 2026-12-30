@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::sdpa_bw::device::q {
@@ -26,9 +27,8 @@ struct SDPABackwardQParams {
     SDPABackwardQOutputs outputs{};
     // Q heads per dQ work item; 0 = the program factory's pick (SDPABackwardProgramConfig::heads_per_item).
     uint32_t heads_per_item{0};
-    // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of key tiles for each query tile (see
-    // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
-    std::vector<uint32_t> tile_ranges{};
+    // Optional key tiles each query tile visits (see SDPAForwardParams::key_tile_ranges).
+    DeviceTileRanges key_tile_ranges{};
 };
 
 struct SDPABackwardQInputs {

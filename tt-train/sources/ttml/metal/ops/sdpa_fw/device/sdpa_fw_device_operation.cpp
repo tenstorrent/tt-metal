@@ -14,6 +14,14 @@
 
 namespace ttml::metal::ops::sdpa_fw::device {
 
+SDPAForwardDeviceOperation::program_factory_t SDPAForwardDeviceOperation::select_program_factory(
+    const operation_attributes_t& args, const tensor_args_t&) {
+    if (args.key_tile_ranges.size() > 1U) {
+        return SDPAForwardPerDeviceProgramFactory{};
+    }
+    return SDPAForwardProgramFactory{};
+}
+
 void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& query = tensor_args.query;
@@ -127,13 +135,14 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             kSt);
     }
 
-    if (!args.kv_tile_ranges.empty()) {
+    if (!args.key_tile_ranges.empty()) {
         const uint32_t q_tiles = qSt / tt::constants::TILE_HEIGHT;
         const uint32_t k_tiles = kSt / tt::constants::TILE_HEIGHT;
         TT_FATAL(
             args.mask_type == AttentionMaskType::Arbitrary,
-            "kv_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
-        ttml::metal::validate_tile_ranges(args.kv_tile_ranges, q_tiles, k_tiles, "SDPAForward");
+            "key_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        ttml::metal::validate_device_tile_ranges(
+            args.key_tile_ranges, query.device()->num_devices(), q_tiles, k_tiles, "SDPAForward");
     }
 
     // Validate mask type and mask tensor consistency
@@ -271,7 +280,7 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
 ttsl::hash::hash_t SDPAForwardDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     auto keyed = args;
-    keyed.kv_tile_ranges.assign(args.kv_tile_ranges.empty() ? 0U : 1U, 0U);
+    keyed.key_tile_ranges = ttml::metal::hashed_tile_ranges(args.key_tile_ranges);
     return tt::tt_metal::operation::hash_operation<SDPAForwardDeviceOperation>(keyed, tensor_args);
 }
 
@@ -315,7 +324,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
     const std::optional<ttnn::Tensor>& gate,
-    const std::vector<uint32_t>& kv_tile_ranges) {
+    const ttml::metal::DeviceTileRanges& key_tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -324,7 +333,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .dropout_probability = dropout_probability,
         .has_gate = gate.has_value(),
         .program_config = program_config,
-        .kv_tile_ranges = kv_tile_ranges};
+        .key_tile_ranges = key_tile_ranges};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,
@@ -334,6 +343,11 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .preallocated_output = preallocated_output,
         .gate = gate,
     };
+    // With more items per core than the runtime arguments hold, visit every key tile: the mask gives the same output.
+    if (!key_tile_ranges.empty() && !ttml::metal::ops::sdpa_fw::device::SDPAForwardProgramFactory::fits_tile_ranges(
+                                        operation_attributes, tensor_args)) {
+        operation_attributes.key_tile_ranges.clear();
+    }
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
