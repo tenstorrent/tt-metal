@@ -933,8 +933,9 @@ def check_dequant_matches_composite(composite, fused, out_dtype):
 
 
 def check_within_one_lsb(composite, fused):
-    """Quantize/requantize: the composite fallback narrows with a truncating typecast where the
-    fused LLK rounds to nearest even, so the two disagree by at most 1 LSB."""
+    """Quantize/requantize: both routes round to nearest even, but the composite fallback divides
+    by the scale where the fused LLK multiplies by its reciprocal, so a value next to a rounding
+    boundary can land on either side of it. The two disagree by at most 1 LSB."""
     diff = (composite.to(torch.int64) - fused.to(torch.int64)).abs().max().item()
     assert diff <= 1, f"fused and composite differ by {diff} LSB, expected at most 1"
 
@@ -1210,16 +1211,11 @@ def test_requantize_per_channel_scalar_zero_point(device, shape, in_zero_point, 
 
 
 def test_quantize_per_channel_scalar_zero_point_saturation(device):
-    """Pin the int8 saturation of the fused per-channel quantize path.
+    """Pin the int8 saturation of the per-channel quantize paths.
 
     The QUANT LLK saturates an int32 output to the int8 range [-128, 127]. The fused
-    per-channel path therefore behaves exactly like per-tensor quantize has always done. The
-    composite (per-channel tensor zero-point) path narrows with a plain typecast instead and
-    does not saturate, so the two disagree once values leave that range. The divergence
-    predates this change on the per-tensor side; it is pinned here so the per-channel
-    behaviour is a deliberate, visible choice rather than an accident. Unifying the composite
-    path is left to the composite-op cleanup TODO in
-    ttnn/cpp/ttnn/operations/eltwise/quantization/quantization.cpp.
+    per-channel path therefore behaves exactly like per-tensor quantize has always done, and
+    the composite (per-channel tensor zero-point) path narrows through the same kernel.
     """
     row = [-20.0, -10.0, -5.0, -2.0, 0.0, 2.0, 5.0, 20.0]
     input_tr = torch.tensor([row], dtype=torch.float32).repeat(32, 1)
@@ -1241,9 +1237,36 @@ def test_quantize_per_channel_scalar_zero_point_saturation(device):
     per_tensor_tr = ttnn.to_torch(ttnn.quantize(input_tt, scale, 0)).to(torch.int32)
     assert torch.equal(fused_tr, per_tensor_tr)
 
-    # Documents (does not endorse) the composite path's lack of saturation.
     comp_tr = ttnn.to_torch(ttnn.quantize(input_tt, scale_tt, zp_vec_tt, axis=-1)).to(torch.int32)
-    assert comp_tr.abs().max().item() > 127
+    assert torch.equal(comp_tr, expected), f"got {comp_tr[0].tolist()} expected {expected[0].tolist()}"
+
+
+@pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize(
+    "output_dtype,q_min,q_max", [(ttnn.int32, -128, 127), (ttnn.int8, -128, 127), (ttnn.uint8, 0, 255)]
+)
+@pytest.mark.parametrize("zero_point", [0, 3, -7])
+def test_quantize_tensor_zero_point_matches_scalar(device, input_dtype, output_dtype, q_min, q_max, zero_point):
+    """#51304: a tensor zero-point takes the composite path. It must round to nearest even before adding
+    the zero-point and saturate, exactly like the fused path a scalar zero-point takes.
+
+    x / scale lands on every multiple of 0.5 in [-170, 170], so the input has exact ties (which an odd
+    zero-point exposes if the composite rounds after adding it) and values on both sides of the
+    saturation range. Every value is exact in bfloat16 too.
+    """
+    scale = 0.5
+    x = (torch.arange(-340, 341, dtype=torch.float32) * 0.25).repeat(32, 1)
+    x_tt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([zero_point], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+
+    expected = torch.clamp(torch.round(x / scale) + zero_point, q_min, q_max).to(torch.int32)
+
+    fused = ttnn.to_torch(ttnn.quantize(x_tt, scale, zero_point, dtype=output_dtype)).to(torch.int32)
+    composite = ttnn.to_torch(ttnn.quantize(x_tt, scale, zp_tt, dtype=output_dtype)).to(torch.int32)
+    assert torch.equal(fused, expected)
+    assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
 
 
 NARROW_INPUT_DTYPES = [(ttnn.uint8, torch.uint8, 0, 256), (ttnn.int8, torch.int8, -128, 128)]
