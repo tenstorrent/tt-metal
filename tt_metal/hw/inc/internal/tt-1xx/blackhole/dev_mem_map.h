@@ -286,7 +286,6 @@
 
 /////////////
 // Idle ERISC memory map
-// TODO: reduce this when mailbox sizes are core type aware for some members (eg watcher/dprint)
 // TODO: also, move into gap above in the reserved area
 #define MEM_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
 #define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
