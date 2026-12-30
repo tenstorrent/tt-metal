@@ -2667,16 +2667,7 @@ _DIV_INT32_SIGNED_DIVIDENDS = [
 _DIV_INT32_SIGNED_DIVISORS = [
     v for v in integer_specials(DataFormat.Int32) if v != 0
 ] + [-2, 2, -3, 3, -7, 7, -(2**16 + 1), 2**16 + 1]
-_DIV_INT32_BOUNDARY_DIVISORS = [
-    -3,
-    3,
-    -7,
-    7,
-    -12345,
-    12345,
-    -(2**16 + 1),
-    2**16 + 1,
-]
+_DIV_INT32_BOUNDARY_DIVISORS = [-3, 3, -7, 7, -12345, 12345, -(2**16 + 1), 2**16 + 1]
 _DIV_INT32_BOUNDARY_QUOTIENTS = [-1000, -1, 1, 1000]
 
 
