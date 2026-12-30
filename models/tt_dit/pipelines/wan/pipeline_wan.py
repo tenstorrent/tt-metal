@@ -900,7 +900,9 @@ class WanPipeline(PipelineAPIMixin):
         for idx, ts in enumerate(self.transformer_states):
             expert_cfg = cache_config.for_expert(idx)
             if not persistent:
-                runner = ExpertCacheRunner(ts.model, config=expert_cfg, name=("high_noise", "low_noise")[idx])
+                runner = ExpertCacheRunner(
+                    ts.model, config=expert_cfg, name=("high_noise", "low_noise")[idx], persistent=False
+                )
                 runner.reset()
                 runners.append(runner)
                 continue

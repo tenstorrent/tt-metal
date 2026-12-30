@@ -61,12 +61,15 @@ class ResidualForecaster:
         predict(t):     sum_i dY[i] * (t - t_last)^i / i!
 
     All buffers are allocated up front (``alloc``) so they never overlap trace scratch memory.
+    With ``alloc=None`` there are no buffers: the forecaster keeps references to the residuals and
+    derivatives it is given or computes, for an untraced run whose shapes no program was built for.
     """
 
-    def __init__(self, order: int, alloc: Callable[[], ttnn.Tensor]) -> None:
+    def __init__(self, order: int, alloc: Callable[[], ttnn.Tensor] | None) -> None:
         self.order = order
-        self.cur = [alloc() for _ in range(order + 1)]
-        self.prev = [alloc() for _ in range(order + 1)]
+        self._by_reference = alloc is None
+        self.cur: list[ttnn.Tensor | None] = [None if alloc is None else alloc() for _ in range(order + 1)]
+        self.prev: list[ttnn.Tensor | None] = [None if alloc is None else alloc() for _ in range(order + 1)]
         self.reset()
 
     def reset(self) -> None:
@@ -90,7 +93,10 @@ class ResidualForecaster:
         """Record the residual of a computed step and refresh the derivative ladder."""
         self.cur, self.prev = self.prev, self.cur
         self.valid_prev = self.valid_cur
-        ttnn.copy(residual, self.cur[0])
+        if self._by_reference:
+            self.cur = [residual] + [None] * self.order
+        else:
+            ttnn.copy(residual, self.cur[0])
         valid = 1
         window = step - self.last_step if self.last_step is not None else 0
         for i in range(self.order):
@@ -98,8 +104,11 @@ class ResidualForecaster:
             if self.valid_prev <= i or window <= 0 or step <= 1:
                 break
             d = ttnn.multiply(ttnn.subtract(self.cur[i], self.prev[i]), 1.0 / window)
-            ttnn.copy(d, self.cur[i + 1])
-            ttnn.deallocate(d)
+            if self._by_reference:
+                self.cur[i + 1] = d
+            else:
+                ttnn.copy(d, self.cur[i + 1])
+                ttnn.deallocate(d)
             valid = i + 2
         self.valid_cur = valid
         self.last_step = step
