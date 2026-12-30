@@ -305,39 +305,19 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
-GLM-5.4 exports the complete 106-position trunk with scaled FP8 and optional shared MTP. DFlash is unsupported. Use one 8×4 stage (SC1, six slots) or four 8×4 stages (SC4, 36 slots)
-split into 26, 28, 28 and 24 passes. On SC4, G1 is the second stage, which runs the
-looped layers 26–53 for the first time, and G2 is the third, which runs them again.
-Enable live publication or set `PREFILL_MIGRATION_EXPORT_TO_FILE=1` for file export.
-With both off this model skips table construction. G2 publishes its saved windows for decode. G1 owns
-the first pass MLA and index rows. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
-The inherited GLM-5.3 golden reference lacks pass-2 state. Use prompt lengths divisible
-by 32 to check every MLA and index block.
+**GLM-5.4** exports its table only with migration on or `PREFILL_MIGRATION_EXPORT_TO_FILE=1`, from one or four 8×4
+stages. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`: GLM-5.3's golden does not cover the second
+pass over the looped layers 26–53. Decode must use the same row numbers:
 
-Both endpoints must use the same pass positions. Configs `00` (MLA) and `01` (index)
-use positions 0–53 and 82–105, with index rows only for full indexers. Config `02`
-uses positions 54–81 for the second pass over layers 26–53. Each snapshot exposes
-128 one-token rows in ring order (`position % 128`). A decoder that places these
-windows after the coda uses incompatible IDs even when the table dimensions match.
+| Rows | Contents | Config |
+|---|---|---|
+| 0–53, 82–105 | MLA and index of layers 0–53 (first pass) and 54–77 | `00`, `01` |
+| 54–81 | Saved windows of layers 26–53 (second pass), 128 tokens each | `02` |
+| 106 up to 112 | MTP, one row per decode level, all pointing at row 106's KV | `00`, and `01` for row 106 |
 
-For shared MTP, set `PREFILL_MTP_LEVELS=1` and match `PREFILL_MTP_DECODE_LEVELS`
-to decode. As in GLM-5.3, prefill computes one predictor on the last stage. GLM-5.4
-revisits 28 layers, so the predictor at physical layer 78 occupies position 106.
-Config `01` adds just that index row. Config `00` aliases subsequent levels to
-the same MLA addresses. The migration driver includes these rows by default.
-
-`glm54_mtp_kv_share.json`, the launcher's manifest, has seven decode levels, so its
-table has 113 positions. MLA rows 106–112 share the single prefill source, and only
-106 publishes an MTP index. Include all 113 positions in the KV Manager layer
-count and use matching IDs on decode.
-
-A loopback byte check covers the state published for decode. To continue SC4
-prefill on a fresh slot, also restore G2's private pass-1 MLA prefix. The table
-exposes that destination separately in `restore_replicas` for layers 26–53.
-Store GET and local slot copy need a KV Manager that fills these replicas
-(tenstorrent/tt-d-gen#3745). An older one ignores them without an error: G2 then lacks
-the earlier prefix, since the G1-to-G2 handoff carries just the current chunk, and
-prefill that continues on that slot computes wrong logits.
+On four stages, continuing prefill on a restored or copied slot also needs the third stage's private copy of the
+first-pass KV, listed in `restore_replicas`. A KV Manager without support for it (tenstorrent/tt-d-gen#3745) ignores it
+silently, and the logits are wrong.
 
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
