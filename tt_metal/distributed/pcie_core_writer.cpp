@@ -29,9 +29,9 @@ struct ChipPowerVote {
     int chip_id;
 };
 
-// Holds the chip at full power until the last writer to it is gone. The KMD keeps one vote per process and chip, so
-// the writers to a chip share one. The map and its lock are never freed, so a writer destroyed during static
-// destruction can still release its vote.
+// Holds the chip at full power until the last writer to it is gone. The KMD keeps one vote per open handle, and this
+// cluster opens each chip once, so the writers to a chip share one vote. The map and its lock are never freed, so a
+// writer destroyed during static destruction can still release its vote.
 std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cluster>& cluster, int chip_id) {
     static auto* mutex = new std::mutex();
     static auto* votes = new std::unordered_map<int, std::weak_ptr<ChipPowerVote>>();
@@ -47,6 +47,7 @@ std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cl
         if (!(*votes)[released_chip].expired()) {
             return;  // a new writer claimed the chip again first
         }
+        votes->erase(released_chip);  // frees the vote's control block, and with it this deleter's cluster reference
         try {
             cluster->get_tt_device(released_chip)->set_power_state(tt::umd::PowerState::LOW);
         } catch (const std::exception& e) {
