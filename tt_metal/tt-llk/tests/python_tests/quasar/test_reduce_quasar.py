@@ -43,6 +43,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
@@ -50,9 +51,11 @@ from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DENSE_TILES,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
@@ -173,6 +176,15 @@ class DenseReduceStimuliConfig(StimuliConfig):
         StimuliConfig.clear_result_buffer(self._res_config(), location, fill_byte)
 
 
+def compile_time_tile_shape_templates(tile_shape):
+    # Production TT-Metal gives the math and pack threads the tile shape at compile time.
+    tile_rows, tile_cols = tile_shape.tile_dims
+    return [
+        compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+        compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+    ]
+
+
 def reduce_input_dimensions():
     return [64, 64]
 
@@ -220,6 +232,7 @@ def test_reduce_quasar(
     unpack_num_tiles=1,
     distinct_tile_magnitudes=False,
     input_dimensions=None,
+    compile_time_tile_shape=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     out_tile_dimensions = (
@@ -342,17 +355,21 @@ def test_reduce_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        MATH_FIDELITY(math_fidelity),
+        MATH_OP(mathop=mathop, pool_type=pool_type),
+        UNPACKER_ENGINE_SEL(),
+        DEST_SYNC(dest_sync),
+        DENSE_TILES(dense_tiles),
+    ]
+    if is_perf or compile_time_tile_shape:
+        templates += compile_time_tile_shape_templates(tile_shape)
+
     test_config_kwargs = {
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            MATH_FIDELITY(math_fidelity),
-            MATH_OP(mathop=mathop, pool_type=pool_type),
-            UNPACKER_ENGINE_SEL(),
-            DEST_SYNC(dest_sync),
-            DENSE_TILES(dense_tiles),
-        ],
+        "templates": templates,
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -634,6 +651,7 @@ def test_reduce_mxfp4_2x_gapool_quasar(
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
             DENSE_TILES(False),
+            *compile_time_tile_shape_templates(tile_shape),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -709,4 +727,28 @@ def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
         loop_factor=1,
         distinct_tile_magnitudes=True,
         dense_tiles=False,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    tile_dimensions=SUPPORTED_TILE_SIZES + TINY_NX16_TILE_SIZES,
+)
+def test_reduce_quasar_compile_time_tile_shape(formats, tile_dimensions):
+    """Functional check of the compile-time math and pack tile shape the perf rows use."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.No,
+        ReduceDimension.Row,
+        ReducePool.Sum,
+        MathFidelity.LoFi,
+        is_reduce_to_one=False,
+        dest_sync=DEST_SYNC().dest_sync,  # DestSync.Half
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        distinct_tile_magnitudes=True,
+        dense_tiles=False,
+        compile_time_tile_shape=True,
     )
