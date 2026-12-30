@@ -29,6 +29,11 @@ void bind_dit_fused_distributed_rmsnorm(nb::module_& mod) {
             tile row): per-token weight/bias tile row r is read from row map[r], so weight/bias can be a small
             table of tile rows.
 
+            `bias_scale` (TILE [1, 1, 1, H], H per device): per-channel multiplier of a per-token
+            ([1, 1, N, H]) `bias`, so the output is norm(x) * weight + bias * bias_scale with one rounding at the
+            end. This is a residual-gate epilogue: pass the residual stream as `bias` and its gate as `bias_scale`.
+            Needs a broadcast `weight`; not with fused RoPE or `per_head_norm`.
+
             `row_capacity` (per-device rows, multiple of 32): the largest row count one cached program serves.
             The live row count becomes a runtime argument, so inputs of any row count up to the capacity hit the
             same program; the stats buffer must be created with the same value. None: one program per row count.
@@ -45,6 +50,7 @@ void bind_dit_fused_distributed_rmsnorm(nb::module_& mod) {
         nb::arg("per_head_norm") = false,
         nb::arg("weight") = nb::none(),
         nb::arg("bias") = nb::none(),
+        nb::arg("bias_scale") = nb::none(),
         nb::arg("transformation_mat") = nb::none(),
         nb::arg("rope_cos") = nb::none(),
         nb::arg("rope_sin") = nb::none(),

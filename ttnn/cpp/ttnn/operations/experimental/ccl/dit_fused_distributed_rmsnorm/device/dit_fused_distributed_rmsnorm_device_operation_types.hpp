@@ -110,6 +110,8 @@ struct DitFusedDistributedRmsnormInputs {
     Tensor input;
     std::optional<const Tensor> weight;
     std::optional<const Tensor> bias;
+    // [1, H] per-channel multiplier of a per-token bias.
+    std::optional<const Tensor> bias_scale;
     std::optional<const Tensor> transformation_mat;
     std::optional<const Tensor> rope_cos;
     std::optional<const Tensor> rope_sin;

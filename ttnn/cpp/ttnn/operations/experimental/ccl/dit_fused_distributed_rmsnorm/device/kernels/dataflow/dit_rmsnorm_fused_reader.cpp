@@ -96,12 +96,16 @@ void kernel_main() {
     constexpr uint32_t per_batch_weight = get_compile_time_arg_val(22);
     constexpr uint32_t per_batch_bias = get_compile_time_arg_val(23);
     constexpr uint32_t batch = get_compile_time_arg_val(24);
+    // Broadcast [1, H] scale of the per-token bias.
+    constexpr uint32_t bias_scale_cb = get_compile_time_arg_val(25);
+    constexpr uint32_t has_bias_scale = get_compile_time_arg_val(26);
     // The WRITER always populates the reduce_scalar_* / epsilon / trans_mat CBs,
     // so the reader's first NoC op is the input read (starts streaming ASAP).
-    constexpr auto input_args = TensorAccessorArgs<25>();
+    constexpr auto input_args = TensorAccessorArgs<27>();
     constexpr auto weight_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
-    constexpr auto rope_cos_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
+    constexpr auto bias_scale_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
+    constexpr auto rope_cos_args = TensorAccessorArgs<bias_scale_args.next_compile_time_args_offset()>();
     constexpr auto rope_sin_args = TensorAccessorArgs<rope_cos_args.next_compile_time_args_offset()>();
     constexpr auto recip_args = TensorAccessorArgs<rope_sin_args.next_compile_time_args_offset()>();
 #ifdef AFFINE_TILE_ROW_MAP
@@ -112,12 +116,13 @@ void kernel_main() {
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t rope_cos_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t rope_sin_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t recip_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t total_tile_rows = get_common_arg_val<uint32_t>(6);
+    const uint32_t bias_scale_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t rope_cos_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t rope_sin_addr = get_common_arg_val<uint32_t>(5);
+    const uint32_t recip_addr = get_common_arg_val<uint32_t>(6);
+    const uint32_t total_tile_rows = get_common_arg_val<uint32_t>(7);
 #ifdef AFFINE_TILE_ROW_MAP
-    const uint32_t tile_row_map_addr = get_common_arg_val<uint32_t>(7);
+    const uint32_t tile_row_map_addr = get_common_arg_val<uint32_t>(8);
 #endif
     const uint32_t worker_index = get_arg_val<uint32_t>(0);
     const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_tile_rows, num_workers);
@@ -134,18 +139,21 @@ void kernel_main() {
     CircularBuffer cb_input(input_cb);
     CircularBuffer cb_weight(weight_cb);
     CircularBuffer cb_bias(bias_cb);
+    CircularBuffer cb_bias_scale(bias_scale_cb);
     CircularBuffer cb_rope_cos(rope_cos_cb);
     CircularBuffer cb_rope_sin(rope_sin_cb);
 
     const uint32_t input_tile_bytes = cb_input.get_tile_size();
     const uint32_t weight_tile_bytes = cb_weight.get_tile_size();
     const uint32_t bias_tile_bytes = cb_bias.get_tile_size();
+    const uint32_t bias_scale_tile_bytes = cb_bias_scale.get_tile_size();
     const uint32_t rope_cos_tile_bytes = cb_rope_cos.get_tile_size();
     const uint32_t rope_sin_tile_bytes = cb_rope_sin.get_tile_size();
 
     const auto input_accessor = TensorAccessor(input_args, input_addr);
     const auto weight_accessor = TensorAccessor(weight_args, weight_addr);
     const auto bias_accessor = TensorAccessor(bias_args, bias_addr);
+    const auto bias_scale_accessor = TensorAccessor(bias_scale_args, bias_scale_addr);
     const auto rope_cos_accessor = TensorAccessor(rope_cos_args, rope_cos_addr);
     const auto rope_sin_accessor = TensorAccessor(rope_sin_args, rope_sin_addr);
 
@@ -198,12 +206,16 @@ void kernel_main() {
     const uint32_t bias_datum_bytes = bias_tile_bytes / kTileHW;
     const uint32_t bias_face_row_bytes = tt::constants::FACE_WIDTH * bias_datum_bytes;
     const uint32_t bias_face_bytes = tt::constants::FACE_HW * bias_datum_bytes;
+    const uint32_t bias_scale_datum_bytes = bias_scale_tile_bytes / kTileHW;
+    const uint32_t bias_scale_face_row_bytes = tt::constants::FACE_WIDTH * bias_scale_datum_bytes;
+    const uint32_t bias_scale_face_bytes = tt::constants::FACE_HW * bias_scale_datum_bytes;
 
     // Weight and bias are first consumed by POST, which starts only after chunk 0's AG completes, so
     // both reads are deferred until chunk 0's input rows are pushed; their latency then hides behind
     // PRE and the fabric exchange. Issued in block_size pushes so compute can consume cumulatively.
     bool weight_pushed = (has_weight == 0);
     bool bias_pushed = (has_bias == 0);
+    bool bias_scale_pushed = (has_bias_scale == 0);
 
     // Read one full pass over a tile-row's input (num_tile_cols tiles) in block_size
     // pushes, deep-barriered per block. Streaming reads this twice (PRE then a POST
@@ -434,6 +446,34 @@ void kernel_main() {
                 }
                 bias_pushed = true;
             }
+        }
+        if (!bias_scale_pushed && should_issue_side_inputs) {
+            for (uint32_t col_tile = 0; col_tile < num_tile_cols; col_tile += block_size) {
+                const uint32_t tiles_in_block =
+                    ((num_tile_cols - col_tile) >= block_size) ? block_size : (num_tile_cols - col_tile);
+                cb_bias_scale.reserve_back(tiles_in_block);
+                uint32_t scale_wr_ptr = cb_bias_scale.get_write_ptr();
+                for (uint32_t i = 0; i < tiles_in_block; i++) {
+                    // face_00 row 0 + face_01 row 0, as for the weight above.
+                    const uint32_t s_page = col_tile + i;
+                    noc.async_read(
+                        bias_scale_accessor,
+                        CoreLocalMem<uint32_t>(scale_wr_ptr),
+                        bias_scale_face_row_bytes,
+                        {.page_id = s_page},
+                        {});
+                    noc.async_read(
+                        bias_scale_accessor,
+                        CoreLocalMem<uint32_t>(scale_wr_ptr + bias_scale_face_bytes),
+                        bias_scale_face_row_bytes,
+                        {.page_id = s_page, .offset_bytes = bias_scale_face_bytes},
+                        {});
+                    scale_wr_ptr += bias_scale_tile_bytes;
+                }
+                noc.async_read_barrier();
+                cb_bias_scale.push_back(tiles_in_block);
+            }
+            bias_scale_pushed = true;
         }
 
         // cos/sin for the whole chunk are read after the chunk's input rows and after weight/bias (POST

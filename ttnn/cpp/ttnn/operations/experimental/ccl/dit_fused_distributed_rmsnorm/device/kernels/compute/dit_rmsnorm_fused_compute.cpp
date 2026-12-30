@@ -34,6 +34,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/layernorm.h"
 #include "api/compute/matmul.h"
@@ -141,6 +142,9 @@ void kernel_main() {
     // This worker's rows: derived from its static index and the common tile-row count, the same
     // split the reader and writer compute (runtime_length.hpp).
     constexpr uint32_t num_workers = get_compile_time_arg_val(43);
+    // Broadcast [1, H] multiplier of the per-token bias.
+    constexpr uint32_t bias_scale_cb = get_compile_time_arg_val(44);
+    constexpr uint32_t has_bias_scale = get_compile_time_arg_val(45);
     const uint32_t total_tile_rows = get_common_arg_val<uint32_t>(0);
     const uint32_t worker_index = get_arg_val<uint32_t>(0);
     const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_tile_rows, num_workers);
@@ -156,6 +160,7 @@ void kernel_main() {
     CircularBuffer cb_stats_gathered(stats_gathered_cb);
     CircularBuffer cb_weight(weight_cb);
     CircularBuffer cb_bias(bias_cb);
+    CircularBuffer cb_bias_scale(bias_scale_cb);
     CircularBuffer cb_reduce_scalar_sum(reduce_scalar_sum_cb);
     CircularBuffer cb_reduce_scalar_avg(reduce_scalar_avg_cb);
     CircularBuffer cb_epsilon(epsilon_cb);
@@ -189,6 +194,37 @@ void kernel_main() {
     CircularBuffer cb_mul_rms_result(mul_rms_result_cb);
     CircularBuffer cb_mul_weight_result(mul_weight_result_cb);
     CircularBuffer cb_add_bias_result(add_bias_result_cb);
+
+    // Both products of a tile take two DST slots.
+    constexpr uint32_t scaled_pass_tiles = block_size / 2;
+    // x / rms * w + bias * bias_scale, one rounding.
+    auto scaled_residual_block = [&](uint32_t col, uint32_t n) {
+        cb_bias_scale.wait_front(col + n);
+        for (uint32_t t = 0; t < n; t += scaled_pass_tiles) {
+            const uint32_t m = (n - t < scaled_pass_tiles) ? (n - t) : scaled_pass_tiles;
+            tile_regs_acquire();
+            reconfig_data_format(mul_rms_result_cb, weight_cb);
+            mul_bcast_rows_init(mul_rms_result_cb, weight_cb);
+            for (uint32_t j = 0; j < m; j++) {
+                mul_tiles_bcast_rows(mul_rms_result_cb, weight_cb, t + j, col + t + j, 2 * j);
+            }
+            reconfig_data_format(bias_cb, bias_scale_cb);
+            mul_bcast_rows_init(bias_cb, bias_scale_cb);
+            for (uint32_t j = 0; j < m; j++) {
+                mul_tiles_bcast_rows(bias_cb, bias_scale_cb, col + t + j, col + t + j, 2 * j + 1);
+            }
+            add_binary_tile_init();
+            for (uint32_t j = 0; j < m; j++) {
+                add_binary_tile(2 * j, 2 * j + 1, 2 * j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < m; j++) {
+                pack_tile(2 * j, add_bias_result_cb);
+            }
+            tile_regs_release();
+        }
+    };
 
     // Process the core's tile rows one at a time (chunk size is always 1).
     // per_head_norm produces num_heads_per_device stats per row (one per
@@ -766,7 +802,7 @@ void kernel_main() {
                         cb_input.pop_front(block_size);
 
                         // ---- * weight ----
-                        if constexpr (has_weight) {
+                        if constexpr (has_weight && !has_bias_scale) {
                             cb_weight.wait_front(col_tile + block_size);
                             cb_mul_rms_result.wait_front(block_size);
                             reconfig_data_format(mul_rms_result_cb, weight_cb);
@@ -796,7 +832,16 @@ void kernel_main() {
                         }
 
                         // ---- + bias ----
-                        if constexpr (has_bias) {
+                        if constexpr (has_bias_scale) {
+                            cb_weight.wait_front(col_tile + block_size);
+                            cb_bias.wait_front(col_tile + block_size);
+                            cb_mul_rms_result.wait_front(block_size);
+                            pack_reconfig_data_format(add_bias_result_cb);
+                            cb_add_bias_result.reserve_back(block_size);
+                            scaled_residual_block(col_tile, block_size);
+                            cb_mul_rms_result.pop_front(block_size);
+                            cb_add_bias_result.push_back(block_size);
+                        } else if constexpr (has_bias) {
                             cb_bias.wait_front(col_tile + block_size);
                             cb_mul_weight_result.wait_front(block_size);
                             reconfig_data_format(mul_weight_result_cb, bias_cb);
@@ -916,7 +961,7 @@ void kernel_main() {
                     }
                 }
 
-                if constexpr (has_weight && !block_major_post) {
+                if constexpr (has_weight && !block_major_post && !has_bias_scale) {
                     // ----- Sub-phase 2: (x * 1/rms) * weight → mul_weight_result_cb -----
                     // Broadcast weight (default): weight_cb holds num_tile_cols
                     // row-broadcast tiles pushed once per worker; we use
@@ -959,7 +1004,21 @@ void kernel_main() {
                     }
                 }
 
-                if constexpr (has_bias && !block_major_post) {
+                if constexpr (has_bias_scale && !block_major_post) {
+                    // ----- Sub-phases 2 + 2.5 fused -----
+                    pack_reconfig_data_format(add_bias_result_cb);
+                    for (uint32_t col_tile = 0; col_tile < num_tile_cols; col_tile += block_size) {
+                        const uint32_t tiles_in_block =
+                            (col_tile + block_size <= num_tile_cols) ? block_size : (num_tile_cols - col_tile);
+                        cb_weight.wait_front(col_tile + tiles_in_block);
+                        cb_bias.wait_front(col_tile + tiles_in_block);
+                        cb_mul_rms_result.wait_front(block_size);
+                        cb_add_bias_result.reserve_back(block_size);
+                        scaled_residual_block(col_tile, tiles_in_block);
+                        cb_mul_rms_result.pop_front(block_size);
+                        cb_add_bias_result.push_back(block_size);
+                    }
+                } else if constexpr (has_bias && !block_major_post) {
                     // ----- Sub-phase 2.5: + bias → add_bias_result_cb -----
                     // Broadcast bias uses add_tiles_bcast_rows; per-token bias
                     // uses add_tiles. Same per-row pop pattern as weight when
@@ -1236,6 +1295,9 @@ void kernel_main() {
     }
     if constexpr (has_bias && per_token_bias == 0) {
         cb_bias.pop_front(num_tile_cols);
+    }
+    if constexpr (has_bias_scale) {
+        cb_bias_scale.pop_front(num_tile_cols);
     }
     if constexpr (fuse_rope) {
         cb_transformation_mat.pop_front(1);

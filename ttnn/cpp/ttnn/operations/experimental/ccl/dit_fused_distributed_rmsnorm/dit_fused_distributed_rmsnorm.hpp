@@ -38,6 +38,8 @@ ttnn::Tensor dit_fused_distributed_rmsnorm(
     bool per_head_norm = false,
     const std::optional<const ttnn::Tensor>& weight = std::nullopt,
     const std::optional<const ttnn::Tensor>& bias = std::nullopt,
+    // [1, H] per-channel scale of a per-token bias
+    const std::optional<const ttnn::Tensor>& bias_scale = std::nullopt,
     const std::optional<const ttnn::Tensor>& transformation_mat = std::nullopt,
     const std::optional<const ttnn::Tensor>& rope_cos = std::nullopt,
     const std::optional<const ttnn::Tensor>& rope_sin = std::nullopt,

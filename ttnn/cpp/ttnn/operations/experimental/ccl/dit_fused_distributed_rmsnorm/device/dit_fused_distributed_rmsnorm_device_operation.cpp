@@ -100,6 +100,7 @@ void validate_rows(
     for (const auto* operand :
          {&tensor_args.weight,
           &tensor_args.bias,
+          &tensor_args.bias_scale,
           &tensor_args.transformation_mat,
           &tensor_args.rope_cos,
           &tensor_args.rope_sin,
@@ -310,6 +311,36 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
             b_n,
             shape[2],
             TILE_HEIGHT);
+    }
+
+    if (tensor_args.bias_scale.has_value()) {
+        const auto& scale = tensor_args.bias_scale.value();
+        TT_FATAL(
+            args.norm_type == ttnn::experimental::DitFusedNormType::RMS && !args.per_head_norm,
+            "bias_scale is only supported for whole-row RMSNorm");
+        TT_FATAL(
+            bias.has_value() && bias->logical_shape()[-2] > 1,
+            "bias_scale scales a per-token ([.., N, H]) bias, which must be provided");
+        TT_FATAL(
+            weight.has_value() && weight->logical_shape()[-2] == 1 && affine_tile_rows(*weight) == 1,
+            "bias_scale needs a broadcast [.., 1, H] weight");
+        TT_FATAL(
+            !trans_mat.has_value() && !rope_cos.has_value() && !rope_sin.has_value(),
+            "bias_scale does not support fused RoPE");
+        TT_FATAL(scale.layout() == Layout::TILE, "bias_scale layout must be TILE");
+        TT_FATAL(
+            scale.dtype() == DataType::BFLOAT16 || scale.dtype() == DataType::FLOAT32,
+            "bias_scale dtype must be BFLOAT16 or FLOAT32, got {}",
+            scale.dtype());
+        TT_FATAL(
+            scale.padded_shape()[-1] == padded[3],
+            "bias_scale last dim ({}) must equal input H per device ({})",
+            scale.padded_shape()[-1],
+            padded[3]);
+        TT_FATAL(
+            scale.logical_shape()[-2] == 1 && affine_tile_rows(scale) == 1,
+            "bias_scale must be one broadcast row [.., 1, H], got {}",
+            scale.logical_shape());
     }
 
     if (tile_row_map.has_value()) {
@@ -523,6 +554,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
         hash_spec_without_rows(input),
         hash_spec_without_rows(weight),
         hash_spec_without_rows(bias),
+        hash_spec_without_rows(tensor_args.bias_scale),
         hash_spec_without_rows(tensor_args.rope_cos),
         hash_spec_without_rows(tensor_args.rope_sin),
         hash_spec_without_rows(tensor_args.persistent_output_buffer),
@@ -547,6 +579,7 @@ Tensor dit_fused_distributed_rmsnorm(
     bool per_head_norm,
     const std::optional<const Tensor>& weight,
     const std::optional<const Tensor>& bias,
+    const std::optional<const Tensor>& bias_scale,
     const std::optional<const Tensor>& transformation_mat,
     const std::optional<const Tensor>& rope_cos,
     const std::optional<const Tensor>& rope_sin,
@@ -596,6 +629,7 @@ Tensor dit_fused_distributed_rmsnorm(
         .input = input_tensor,
         .weight = weight,
         .bias = bias,
+        .bias_scale = bias_scale,
         .transformation_mat = transformation_mat,
         .rope_cos = rope_cos,
         .rope_sin = rope_sin,

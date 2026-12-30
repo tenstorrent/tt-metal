@@ -482,6 +482,7 @@ CommonArgs reader_common_args(
         required_buffer(tensor_args.input, "input"),
         optional_buffer(tensor_args.weight, "weight"),
         optional_buffer(tensor_args.bias, "bias"),
+        optional_buffer(tensor_args.bias_scale, "bias_scale"),
         fuse_rope ? optional_buffer(tensor_args.rope_cos, "rope_cos") : nullptr,
         fuse_rope ? optional_buffer(tensor_args.rope_sin, "rope_sin") : nullptr,
         uses_recip_lut(args, tensor_args) ? optional_buffer(tensor_args.reciprocals, "reciprocals") : nullptr,
@@ -548,6 +549,7 @@ ProgramDescriptor build_program_descriptor(
     const auto& input_tensor = tensor_args.input;
     const auto& weight = tensor_args.weight;
     const auto& bias = tensor_args.bias;
+    const auto& bias_scale = tensor_args.bias_scale;
     const auto& trans_mat = tensor_args.transformation_mat;
     const auto& rope_cos = tensor_args.rope_cos;
     const auto& rope_sin = tensor_args.rope_sin;
@@ -569,6 +571,7 @@ ProgramDescriptor build_program_descriptor(
 
     const bool has_weight = weight.has_value();
     const bool has_bias = bias.has_value();
+    const bool has_bias_scale = bias_scale.has_value();
     // Per-token weight/bias: shape [N, H] (or [B,1,N,H]) instead of broadcast
     // [1, H]. Detected by checking the second-to-last logical dim — broadcast
     // weight has 1 there. When set, the reader reads per-row tiles using
@@ -775,6 +778,11 @@ ProgramDescriptor build_program_descriptor(
     const tt::DataFormat bias_format = has_bias ? datatype_to_dataformat_converter(bias->dtype()) : bf16_format;
     const uint32_t weight_tile_sz = tt::tile_size(weight_format);
     const uint32_t bias_tile_sz = tt::tile_size(bias_format);
+    const tt::DataFormat bias_scale_format =
+        has_bias_scale ? datatype_to_dataformat_converter(bias_scale->dtype()) : bf16_format;
+    const uint32_t bias_scale_tile_sz = tt::tile_size(bias_scale_format);
+    // Resident broadcast row, like the weight.
+    const uint32_t bias_scale_bytes = has_bias_scale ? num_tile_cols * bias_scale_tile_sz : 0u;
     // welford_zero_cb (LayerNorm warm-row accumulator reset): 2 resident fp32 tiles, always present
     // for LN. Counted in the resident budget so wide LN shards correctly choose block-major.
     const uint32_t welford_zero_bytes = is_layernorm ? 2u * fp32_tile_size : 0u;
@@ -795,7 +803,7 @@ ProgramDescriptor build_program_descriptor(
         has_weight,
         weight_tile_sz,
         args.per_head_norm,
-        (use_recip_lut ? recip_lut_bytes : 0u) + welford_zero_bytes + tile_row_map_bytes);
+        (use_recip_lut ? recip_lut_bytes : 0u) + welford_zero_bytes + tile_row_map_bytes + bias_scale_bytes);
     // Block-major POST: even input-streaming leaves intermediate/rotated/output
     // whole-row, which overflows L1 on wide low-TP shards. When so, shrink those
     // CBs to block-local + run the fused per-block POST. Margin below l1_size_per_core
@@ -826,6 +834,7 @@ ProgramDescriptor build_program_descriptor(
     // welford_zero_cb is resident for LN regardless of layout; reserve it from the cap too.
     l1_cap_bytes -= welford_zero_bytes;
     l1_cap_bytes -= tile_row_map_bytes;
+    l1_cap_bytes -= bias_scale_bytes;
     // weight/bias CB tile counts — MUST match the add_cb sizing below. All modes hold ONE
     // row (num_tile_cols): broadcast resident, per-token / per-batch streamed per row.
     const uint32_t weight_cb_tiles_est = has_weight ? num_tile_cols : 0u;
@@ -998,6 +1007,7 @@ ProgramDescriptor build_program_descriptor(
     // welford_init's SFPLOADI clear, which a prior row's combine can leave CC-predicated (ISSUE 3A).
     constexpr uint32_t welford_zero_cb_id = tt::CBIndex::c_21;
     constexpr uint32_t tile_row_map_cb_id = tt::CBIndex::c_22;
+    constexpr uint32_t bias_scale_cb_id = tt::CBIndex::c_23;
 
     // Double-buffer input_cb: reader can fill chunk N+1 while compute is in
     // chunk N's post phase. The cumulative wait_front in compute pairs
@@ -1084,6 +1094,8 @@ ProgramDescriptor build_program_descriptor(
     add_cb(weight_cb_id, worker_core_set, weight_tile_sz, weight_cb_tiles, weight_format);
     const uint32_t bias_cb_tiles = has_bias ? num_tile_cols : 1;
     add_cb(bias_cb_id, worker_core_set, bias_tile_sz, bias_cb_tiles, bias_format);
+    add_cb(
+        bias_scale_cb_id, worker_core_set, bias_scale_tile_sz, has_bias_scale ? num_tile_cols : 1u, bias_scale_format);
     // Recip LUT CB: one contiguous page of reduce_width fp32 (== recip_lut_bytes). A 4 B
     // stub when unused (the reader/compute gate on use_recip and never touch it).
     add_cb(recip_lut_cb_id, worker_core_set, use_recip_lut ? recip_lut_bytes : 4u, 1u, fp32_format);
@@ -1269,6 +1281,8 @@ ProgramDescriptor build_program_descriptor(
         static_cast<uint32_t>(per_batch_weight),
         static_cast<uint32_t>(per_batch_bias),
         batch,
+        bias_scale_cb_id,
+        static_cast<uint32_t>(has_bias_scale),
     };
     TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     if (has_weight) {
@@ -1278,6 +1292,11 @@ ProgramDescriptor build_program_descriptor(
     }
     if (has_bias) {
         TensorAccessorArgs(bias.value().buffer()).append_to(reader_compile_args);
+    } else {
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);  // dummy
+    }
+    if (has_bias_scale) {
+        TensorAccessorArgs(bias_scale.value().buffer()).append_to(reader_compile_args);
     } else {
         TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);  // dummy
     }
@@ -1516,6 +1535,8 @@ ProgramDescriptor build_program_descriptor(
         batch,
         // CT 43: the worker's row range is derived on device from its index and the common row count.
         num_workers,
+        bias_scale_cb_id,
+        static_cast<uint32_t>(has_bias_scale),
     };
 
     // fp32 dest accumulation is REQUIRED, unconditionally — not just for fp32

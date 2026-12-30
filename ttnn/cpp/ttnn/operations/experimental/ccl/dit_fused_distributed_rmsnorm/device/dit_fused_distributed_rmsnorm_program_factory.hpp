@@ -38,7 +38,7 @@ inline constexpr uint32_t kForwarderOutReadySemArg = 1;
 
 // Common runtime-arg slot of the live tile-row count in each kernel (kernels read the same slots). The reader's
 // word sits before the optional affine-map address so its slot is the same with and without AFFINE_TILE_ROW_MAP.
-inline constexpr uint32_t kReaderRowsSlot = 6;        // after the six buffer addresses
+inline constexpr uint32_t kReaderRowsSlot = 7;        // after the seven buffer addresses
 inline constexpr uint32_t kDrainWriterRowsSlot = 2;   // after output, trans_mat
 inline constexpr uint32_t kWorkerWriterRowsSlot = 3;  // after output, trans_mat, stats scratch
 inline constexpr uint32_t kComputeRowsSlot = 0;
