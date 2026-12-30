@@ -245,6 +245,9 @@ inline void fast_approx_exp(std::uint32_t dst_index) {
 // TODO: Try and integrate with calculate_exponential_polynomial instead for perf
 template <bool exp_approx_mode, std::uint32_t scale_fp32>
 inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t corr_exp_index) {
+    // A bfloat16 scale (scale_fp32 >> 16) left over from an older caller would be read as a tiny float32. 0 is a
+    // valid scale.
+    static_assert(scale_fp32 == 0 || scale_fp32 > 0xFFFF, "scale_fp32 takes float32 bits, not bfloat16 bits");
     // TODO: Can get rid of this
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, corr_exp_index + get_dest_buffer_base());
     sfpi::vFloat prev_max_top_4 = sfpi::l_reg[sfpi::LRegs::LReg1];
