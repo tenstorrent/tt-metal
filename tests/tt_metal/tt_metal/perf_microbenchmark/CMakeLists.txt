@@ -25,9 +25,23 @@ foreach(TEST_SRC ${PERF_MICROBENCH_TESTS_SRCS})
     if(${TEST_SRC} STREQUAL "dispatch/benchmark_rw_buffer.cpp")
         target_link_libraries(${TEST_TARGET} PRIVATE benchmark::benchmark)
     endif()
+    if(${TEST_TARGET} STREQUAL "benchmark_host_rdma_throughput")
+        target_link_libraries(${TEST_TARGET} PRIVATE benchmark::benchmark)
+        target_sources(
+            ${TEST_TARGET}
+            PRIVATE
+                routing/host_rdma_benchmark_program.cpp
+                routing/fabric_ubench_drainer.cpp
+        )
+    endif()
     if(${TEST_SRC} STREQUAL "routing/benchmark_fabric_mux_v2_throughput.cpp")
         target_link_libraries(${TEST_TARGET} PRIVATE benchmark::benchmark)
-        target_sources(${TEST_TARGET} PRIVATE routing/fabric_mux_v2_benchmark_program.cpp)
+        target_sources(
+            ${TEST_TARGET}
+            PRIVATE
+                routing/fabric_mux_v2_benchmark_program.cpp
+                routing/fabric_ubench_drainer.cpp
+        )
     endif()
     if(${TEST_SRC} STREQUAL "disaggregation/bench_kv_chunk_address_table.cpp")
         target_link_libraries(${TEST_TARGET} PRIVATE benchmark::benchmark)
