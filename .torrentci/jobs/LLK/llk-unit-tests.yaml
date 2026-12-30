@@ -488,4 +488,4 @@ jobs:
             - mkdir -p generated/test_reports
             - >-
               TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_llk
-              --gtest_filter='*LLKMeshDeviceFixtureSlowDispatchOnly*:LLKBlackholeSingleCardFixture.*:*MulReduceScalarTest*:LLKQuasarMeshDeviceSingleCardFixture.*-LLKBlackholeSingleCardFixture.TensixComputeUnpackTilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixComputePackUntilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixFp8e4m3ToFp8e4m3'
+              --gtest_filter='*LLKMeshDeviceFixtureSlowDispatchOnly*:LLKBlackholeSingleCardFixture.*:Blackhole2_0*:*MulReduceScalarTest*:LLKQuasarMeshDeviceSingleCardFixture.*-LLKBlackholeSingleCardFixture.TensixComputeUnpackTilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixComputePackUntilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixFp8e4m3ToFp8e4m3'

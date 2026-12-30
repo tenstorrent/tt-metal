@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -187,5 +188,47 @@ inline void logsigmoid_init() {
         sfpi::vConstFloatPrgm2 = -0x1.4057aep-4f;
     }
 }
+
+/**
+ * @brief Logsigmoid math policy, one row per apply(), shared by Dest and SrcS. Same math and constants as
+ *        @ref calculate_logsigmoid, which takes two rows per pass; the second residual is unused here.
+ *
+ * @tparam IS_FP32: The result is stored as fp32; false rounds it to bfloat16
+ */
+template <bool IS_FP32>
+struct LogsigmoidMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { logsigmoid_init<false /*APPROXIMATION_MODE*/, IS_FP32>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat n = sfpi::setsgn(x, 1);
+        sfpi::vFloat residual;
+        sfpi::vFloat unused;
+        if constexpr (logsigmoid_wants_fp32_residual<IS_FP32>) {
+            // Bounded at -88 for the reason given in logsigmoid_x2.
+            n = sfpi::max(n, -88.0f);
+            sfpi::vFloat t = _sfpu_exp_fp32_accurate_(n);
+            logsigmoid_residual_fp32_x2(residual, unused, t, t);
+        } else {
+            sfpi::vFloat t = _sfpu_exp_21f_bf16_<IS_FP32>(n);
+            logsigmoid_residual_bf16_x2(residual, unused, t, t);
+        }
+        sfpi::vFloat result = sfpi::min(x, 0.0f) - residual;
+        // Restore the input NaN, as logsigmoid_x2 does.
+        v_if(sfpi::exexp(x, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(x) != 0) { result = x; }
+        v_endif
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+/** @brief Math of op::Logsigmoid on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Logsigmoid, LAYOUT> {
+    using type = LogsigmoidMath<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 }  // namespace ckernel::sfpu

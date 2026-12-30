@@ -199,6 +199,9 @@ def _params(cases):
     return out
 
 
+pytestmark = pytest.mark.usefixtures("moe_block_mesh_reset")
+
+
 def _parametrize(cases):
     return pytest.mark.parametrize(
         "case, mesh_device, device_params", _params(cases), indirect=["mesh_device", "device_params"]
@@ -541,12 +544,12 @@ def test_moe_block_skew(case, mesh_device, device_params):
     head_block = run.ffn._block(case.chunk, run.F)
 
     # Phase 1: eager forward, zero-recompile check, routing verification, and sampled accuracy.
-    eager_bits = {}
+    det = {preset: DeterminismMarker(mesh_device) for preset in SKEW_ALL_ROUTINGS}  # (each: eager output first)
     wall_eager = {}
 
     t_u0 = time.perf_counter()
     y_u = run()
-    eager_bits["uniform"] = _to_host(y_u, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16).clone()
+    det["uniform"].add({"y": y_u})
     ttnn.deallocate(y_u)
     assert mesh_device.num_program_cache_entries() == base_cache_entries
     wall_eager["uniform"] = (0.0, time.perf_counter() - t_u0, 0.0)
@@ -561,6 +564,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
         _copy_x(x_skew, run.x_tt, mesh_device, case, H)
         y_tt = run()
         y_host = _to_host(y_tt, mesh_device, case.chunk, H, case)
+        det[preset].add({"y": y_tt})
         ttnn.deallocate(y_tt)
         assert torch.isfinite(y_host).all(), f"{case.id} {preset}: non-finite outputs"
 
@@ -570,7 +574,6 @@ def test_moe_block_skew(case, mesh_device, device_params):
         ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
         counts = _routing_counts(head_block.last_head, E, chips)
         _check_skew_counts(preset, counts, f"{case.id} {preset}")
-        eager_bits[preset] = y_host.to(torch.bfloat16).view(torch.int16).clone()
         t_eag = time.perf_counter() - t_e0
 
         t_r0 = time.perf_counter()
@@ -622,10 +625,8 @@ def test_moe_block_skew(case, mesh_device, device_params):
             e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
             for rep in range(SKEW_DET_REPLAYS):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-                y_rep_bits = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
-                assert torch.equal(
-                    eager_bits[preset], y_rep_bits
-                ), f"{case.id} {preset}: traced replay {rep} differs from eager output"
+                det[preset].add({"y": y_tr})
+                assert not det[preset].differ, f"{case.id} {preset}: traced replay {rep} differs from eager output"
             t_perf = time.perf_counter() - t_pf0
             e2e_us = median_us(e2e_ns)
             measured_e2e[preset] = e2e_us
@@ -642,10 +643,10 @@ def test_moe_block_skew(case, mesh_device, device_params):
         t_rr0 = time.perf_counter()
         _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-        y_uniform_again = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
-        assert torch.equal(
-            eager_bits["uniform"], y_uniform_again
-        ), f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
+        det["uniform"].add({"y": y_tr})
+        assert not det[
+            "uniform"
+        ].differ, f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
         t_reroute = time.perf_counter() - t_rr0
     finally:
         if tid is not None:

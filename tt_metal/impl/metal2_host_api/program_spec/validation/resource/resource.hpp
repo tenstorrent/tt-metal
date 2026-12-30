@@ -98,9 +98,9 @@ void ValidateFabricConnectionsSpec(
 void ValidateFabricConnectionBindings(const KernelSpec& kernel);
 void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
 
-// mesh_socket.cpp
-void ValidateMeshSocketBindings(const KernelSpec& kernel);
-void ValidateMeshSocketParametersUsed(const ValidationContext& ctx);
+// socket.cpp
+void ValidateSocketBindings(const KernelSpec& kernel, tt::ARCH arch);
+void ValidateSocketParametersUsed(const ValidationContext& ctx);
 
 // fabric_mux.cpp
 void ValidateFabricMuxSpec(const experimental::FabricMuxSpec& mux);

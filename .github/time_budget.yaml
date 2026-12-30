@@ -160,13 +160,13 @@ train:
   unit:
     bh_p100a_civ2_viommu: 115
     bh_p150b_civ2: 90
-    bh_quietbox_2: 60
+    bh_quietbox_2: 55
     bh_galaxy: 20
   perf:
     bh_p100a_civ2_viommu: 70
     bh_p150b_civ2: 265
   e2e_tier3:
-    bh_sc1_high_power: 330
+    bh_sc1_high_power: 285
 
 ttsim:
   merge_gate:
@@ -237,7 +237,7 @@ scaleout:
     bh_p150_perf: 5
   perf:
     wh_llmbox_perf: 40
-    bh_quietbox_2: 20
+    bh_quietbox_2: 25
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100
@@ -510,7 +510,7 @@ syseng:
     wh_n150_civ2: 34
     wh_n300_civ2: 36
     bh_p100: 20
-    bh_p150b_civ2: 30
+    bh_p150b_civ2: 33
     bh_p300: 10
 
 gtm:

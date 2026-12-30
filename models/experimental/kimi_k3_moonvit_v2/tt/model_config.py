@@ -5,19 +5,28 @@
 """Configuration for the MoonViT-V2 encoder, patch merger and projector.
 
 `MoonViTConfig` holds the architecture; its defaults are the Kimi-K3 `vision_config`, and
-`from_hf_config` reads the same fields from a checkpoint's `config.json`. `VisionParallel` is the
-mesh layout the TT modules receive, resolved from a sequence-parallel `ParallelFactor` and the
-`TT_CCL` that owns the ring resources (`ccl.py`). This module imports no ttnn at import time, so host
-prep and the CPU tests can use it.
+`from_hf_config` reads the same fields from a checkpoint's `config.json`. Its buckets are defined in
+`bucket_config.py`. `VisionParallel` is the mesh layout the TT modules receive, resolved from a
+sequence-parallel `ParallelFactor` and the `TT_CCL` that owns the ring resources (`ccl.py`). This module
+imports no ttnn at import time, so host prep and the CPU tests can use it.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
+
+from .bucket_config import (
+    BUCKETS,
+    LONG_BUCKET_LENGTH,
+    MERGE_KERNEL_SIZE,
+    ONE_DEVICE_MAX_PATCHES,
+    TILE_SIZE,
+    BucketConfig,
+    check_bucket_split,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -28,47 +37,6 @@ if TYPE_CHECKING:
 
 # The processor's `in_patch_limit` (`preprocessor_config.json`).
 IN_PATCH_LIMIT = 65536
-# The largest grid the processor can produce for any image size: 510x132, from a 1889x7377 image.
-# `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
-# patches before the resize, which rounds them down, and pads to 28 px after it.
-MAX_PROCESSOR_PATCHES = 67320
-# Video: the processor resizes each frame to `in_patch_limit_each_frame`
-# and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
-# sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
-# up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
-# larger than the largest image.
-IN_PATCH_LIMIT_EACH_FRAME = 16384
-TEMPORAL_MERGE_KERNEL_SIZE = 4
-# The rest of the processor's video keys (`preprocessor_config.json`; `tt/video_prep.py`): a video's patch budget,
-# the rate frames are sampled at, the frame cap (none) and how each chunk's start time is written.
-IN_PATCH_LIMIT_VIDEO = 655360
-SAMPLE_FPS = 8.0
-MAX_NUM_FRAMES_EACH_VIDEO = None
-MAX_FRAMES_PER_VIDEO = 640
-MIN_CHUNK_TOKENS = 39
-TIMESTAMP_MODE = "hh:mm:ss.fff"
-MAX_FRAME_PATCHES = 17856
-MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
-# The layout the model targets: the padded sequence, RING_MAX_PATCHES rows, split over a ring of
-# RING_SIZE chips. The padded length is the larger of MAX_PROCESSOR_PATCHES and MAX_CHUNK_PATCHES
-# rounded up to RING_ROW_MULTIPLE, so every image the processor makes, and every video chunk, fits. One
-# device without the split runs at most one ring chip's share of it, ONE_DEVICE_MAX_PATCHES rows.
-RING_SIZE = 4
-# Default `MoonViTConfig.merge_kernel_size`, defined here so the row multiple can use it.
-MERGE_KERNEL_SIZE = (2, 2)
-# Ring attention's Q and K chunk sizes, in rows (`vision_attention.py`).
-Q_CHUNK_SIZE = 192
-K_CHUNK_SIZE = 512
-# Each chip's share of the padded length is a whole number of 32-row tiles after the merge of t frames
-# of 2x2 windows, for every t of a chunk (what `resolve_parallel` checks for one frame, and
-# `TT_Patch_Merger` for t), and of both attention chunks.
-RING_ROW_MULTIPLE = RING_SIZE * math.lcm(
-    *(MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32 * t for t in range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1)),
-    Q_CHUNK_SIZE,
-    K_CHUNK_SIZE,
-)
-RING_MAX_PATCHES = -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // RING_ROW_MULTIPLE) * RING_ROW_MULTIPLE  # 73,728
-ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
 
 
 @dataclass(frozen=True)
@@ -95,10 +63,12 @@ class MoonViTConfig:
     # `in_patch_limit`, which only sets the resize (`image_prep.resize_plan`).
     max_side_patches: int = 512
     in_patch_limit: int = IN_PATCH_LIMIT
-    # Device row count: every image is padded to `max_patches` rows, and ring attention masks the
-    # padding. The default holds every grid the processor makes, and the largest video chunk
-    # (`MAX_CHUNK_PATCHES`); a grid over it is rejected.
-    max_patches: int = RING_MAX_PATCHES
+    # The most patches one grid may have; a grid over it is rejected. The default holds every grid the processor
+    # makes, and the largest video chunk (`MAX_CHUNK_PATCHES`).
+    max_patches: int = LONG_BUCKET_LENGTH
+    # The padded lengths: a grid is padded to the rows of the shortest bucket that holds it (`select_bucket`), and
+    # ring attention masks the padding.
+    buckets: tuple[BucketConfig, ...] = BUCKETS
     # Patch merger (`sd2_tpool`): each 2x2 window of patches becomes one token.
     merge_kernel_size: tuple[int, int] = MERGE_KERNEL_SIZE
     # Projector (`patchmergerv2`): merged token -> language-model width, then RMSNorm.
@@ -123,7 +93,7 @@ class MoonViTConfig:
         which zero-fills tile padding, so 588 works as long as that holds and nothing on device
         produces the patch rows. Drop it once that is guaranteed and tested.
         """
-        return -(-self.patch_dim // 32) * 32
+        return -(-self.patch_dim // TILE_SIZE) * TILE_SIZE
 
     @property
     def merge_area(self) -> int:
@@ -228,70 +198,23 @@ def resolve_parallel(
     ccl: TT_CCL | None,
     config: MoonViTConfig,
 ) -> VisionParallel:
+    """The mesh layout, checked against every one of `config.buckets`."""
     sp = sequence_parallel
     if sp is None or sp.factor == 1:
-        if config.max_patches > ONE_DEVICE_MAX_PATCHES:
+        longest = max(bucket.padded_length for bucket in config.buckets)
+        if longest > ONE_DEVICE_MAX_PATCHES:
             raise ValueError(
-                f"max_patches={config.max_patches} on one device: it runs at most one ring chip's share, "
+                f"a bucket of {longest} rows on one device: it runs at most one ring chip's share, "
                 f"{ONE_DEVICE_MAX_PATCHES} rows"
             )
+        check_bucket_split(config, 1)
         return VisionParallel(sp_axis=None, sp_factor=1, ccl=ccl)
     if ccl is None:
         raise ValueError("sequence parallelism needs a TT_CCL")
     if tuple(mesh_device.shape)[sp.mesh_axis] != sp.factor:
         raise ValueError(f"sp factor {sp.factor} != mesh axis {sp.mesh_axis} size {tuple(mesh_device.shape)}")
-    if config.max_patches % (sp.factor * config.merge_area * 32):
-        raise ValueError(
-            f"max_patches={config.max_patches} does not split into tiles over {sp.factor} devices after merging"
-        )
+    check_bucket_split(config, sp.factor)
     return VisionParallel(sp_axis=sp.mesh_axis, sp_factor=sp.factor, ccl=ccl)
-
-
-class MatmulBlocks(NamedTuple):
-    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`, or of its
-    `ttnn.experimental.minimal_matmul_split` when the `Linear` splits its output (`output_chunks`)."""
-
-    m: int
-    k: int
-    n: int
-    subblock_h: int
-    subblock_w: int
-
-
-class Matmul2DBlocks(NamedTuple):
-    """A `Linear`'s `ttnn.linear` with a 2D multicast program config
-    (`MatmulMultiCoreReuseMultiCastProgramConfig`), sizes in tiles. Rows are split over the grid's
-    `grid_y` rows and output columns over its `grid_x` columns; `Linear` derives the per-core
-    block from the input's row count."""
-
-    grid_x: int
-    grid_y: int
-    in0_block_w: int
-    subblock_h: int
-    subblock_w: int
-    out_block_h: int
-    out_block_w: int
-
-
-# Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
-# production shape at the time: one ring chip's share of a 67,584-row padded length, 16,896 rows (a
-# quarter of that for the projector; `RING_MAX_PATCHES` is now 73,728, 18,432 rows a chip), with each
-# layer's kernel config and with its input and output in DRAM or L1 as in the
-# model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
-# L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
-# those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
-# register. Patch embed uses `ttnn.linear` with a 2D program config, which
-# was faster than `minimal_matmul` in that sweep.
-PATCH_EMBED_BLOCKS = Matmul2DBlocks(
-    grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
-)
-# wqkv runs `minimal_matmul_split` (q, k and v as three outputs, all in DRAM), swept on its own in the same way.
-WQKV_SPLIT_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
-WO_BLOCKS = MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1)
-MLP_FC0_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
-MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1)
-PROJECTOR_FC0_BLOCKS = MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1)
-PROJECTOR_FC1_BLOCKS = MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1)
 
 
 def _kernel_config(mesh_device: ttnn.MeshDevice, fidelity: ttnn.MathFidelity, *, packer_l1_acc: bool = False):

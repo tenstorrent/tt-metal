@@ -75,20 +75,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces),
         ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 
-    const std::uint32_t tilize_num_faces = num_faces;
-    const std::uint32_t block_ct_dim     = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
+    // num_faces 4 is 32x32, 2 is face_r_dim x 32 (32x16 if narrow), 1 is 16x16.
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
+    const std::uint32_t block_ct_dim        = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
 
-    _llk_unpack_tilize_init_wrapper_(
-        formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /* ct_dim */, face_r_dim, narrow_tile, tilize_num_faces);
+    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /*ct_dim*/, tensor_shape);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_A[0]),
-        0 /* tile_index */,
-        formats_array[run].unpack_A_src,
-        formats_array[run].unpack_A_dst,
-        block_ct_dim,
-        face_r_dim,
-        tilize_num_faces,
-        narrow_tile);
+        L1_ADDRESS(params.buffer_A[0]), 0 /*tile_index*/, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, block_ct_dim, tensor_shape);
 
     // Wait until the packer has written the tilized tile to the scratch buffer.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);
@@ -98,12 +91,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Restore the SrcA operand baseline this op mutated. NOTE: intentionally NO
     // `_llk_unpack_reconfig_data_format_srca_impl_` here, so this uninit is the
     // sole reset of the unpacker state before the next op.
-    _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, num_faces, face_r_dim);
+    _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, tensor_shape);
 
     // ---- Run 1: plain datacopy of the tilized tile (same format, no reconfig) ----
     run = 1;
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-        0, 0, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces), formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
+        0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
     _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         L1_ADDRESS(buffer_A_tilized), formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
 }
@@ -178,7 +171,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t face_r_dim  = params.TEST_FACE_R_DIM;
     const std::uint32_t res_dst_idx = 0;
     const bool narrow_tile          = params.NARROW_TILE;
-    const std::uint32_t tile_c_dim  = narrow_tile ? FACE_C_DIM : TILE_C_DIM;
     // Tilized datum count for the (possibly tiny) tile being packed.
     const std::uint32_t tile_size  = face_r_dim * params.TEST_FACE_C_DIM * num_faces;
     static constexpr bool UNTILIZE = false;
@@ -187,10 +179,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // ---- Run 0: pack the tilized tile to the scratch buffer ----
     int run = 0;
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[run].pack_dst, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
-    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(face_r_dim, narrow_tile);
+        formats_array[run].pack_dst, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
+    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(
+        ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 
     _llk_packer_wait_for_math_done_();
     _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(res_dst_idx, L1_ADDRESS(buffer_A_tilized));
@@ -206,8 +199,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // for the plain datacopy result. Wormhole's tilize pack cfg mode is already
     // Default, so it needs no reconfig here.
     _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, tile_c_dim, num_faces);
-    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, face_r_dim, tile_c_dim, num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
+    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(
+        formats_array[run].pack_dst, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 #endif
 
     _llk_packer_wait_for_math_done_();

@@ -43,7 +43,6 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -518,49 +517,6 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat16b) {
         };
         unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
     }
-}
-
-// ============================================================================
-// Id-free (2.0) transpose (WH): per-tile within-tile transpose, tiled c_0 -> tiled c_16. Validated against the
-// gold_transpose_wh host golden via the file's validate_transpose_wh helper (packed compare, rtol 0.02).
-// Single tile ({1,1,32,32}), Float16_b and Float32. Runs on Blackhole (BH-only API).
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    const std::vector<std::uint32_t> shape{1, 1, 32, 32};
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/100, /*seed=*/0x1234, /*offset=*/0.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp");
-    unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float16_b);
-}
-
-// Float32 at fp32 Dest: the 32-bit route, copy_direct_to_dest_block under one Dest borrow, then the legacy
-// transpose_dest. Exact compare.
-TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGoldenFloat32) {
-    constexpr std::uint32_t num_tiles = 1;
-    const std::vector<std::uint32_t> shape{1, 1, 32, 32};
-    std::vector<std::uint32_t> src(constants::TILE_HW * num_tiles);
-    std::mt19937 rng(0x1234);
-    std::uniform_real_distribution<float> dist(-100.0f, 100.0f);
-    std::generate(src.begin(), src.end(), [&]() { return std::bit_cast<std::uint32_t>(dist(rng)); });
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float32,
-        tt::DataFormat::Float32,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/true,
-        "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp",
-        /*cb_depth_tiles=*/1,
-        /*unpack_to_dest_fp32=*/true);
-    unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float32);
 }
 
 }  // namespace tt::tt_metal
