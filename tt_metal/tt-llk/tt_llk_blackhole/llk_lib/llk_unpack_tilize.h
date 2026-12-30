@@ -485,7 +485,7 @@ inline void _llk_unpack_tilize_(
         // Trisc::SEMPOST for context acquire
         sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
-        if (unpack_to_dest) [[unlikely]]
+        if (__builtin_expect(unpack_to_dest, 0))
         {
             // Unpack to dest
             hal_lib::unpack_tilize::enter_unpack_to_dest(unp_cfg_context);
@@ -530,7 +530,7 @@ inline void _llk_unpack_tilize_(
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
 
-        if (unpack_to_dest) [[unlikely]]
+        if (__builtin_expect(unpack_to_dest, 0))
         {
             // Close the unpack-to-dest section opened by enter_unpack_to_dest above.
             hal_lib::unpack_to_dest_tile_done(unp_cfg_context);
