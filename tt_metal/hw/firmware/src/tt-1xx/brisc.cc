@@ -406,6 +406,19 @@ void device_setup() {
     // enable_power_management();
 
 #ifdef ARCH_BLACKHOLE
+    // Tensix clock gaters: ARC firmware >= 19.15 enables all 17 gaters with hysteresis 2 at boot (tt-zephyr-platforms
+    // EnableTensixCG). Earlier firmware skipped that step although its fw_table sets cg_en (inverted check, fixed by
+    // tt-zephyr-platforms 49ae3c4b "tensix_init: fix cg_en logic"), leaving CG_CTRL_EN = 0. Apply the same settings
+    // here when they are missing; hysteresis first, then the enables.
+    if (*((volatile uint32_t*)RISCV_DEBUG_REG_CG_CTRL_EN) == 0) {
+        WRITE_REG(RISCV_DEBUG_REG_CG_CTRL_HYST0, 0x02020202);
+        WRITE_REG(RISCV_DEBUG_REG_CG_CTRL_HYST1, 0x02020202);
+        WRITE_REG(RISCV_DEBUG_REG_CG_CTRL_HYST2, 0x02020202);
+        *((volatile uint32_t*)RISCV_DEBUG_REG_CG_CTRL_EN) = 0xFFFFFFFF;
+    }
+#endif
+
+#ifdef ARCH_BLACKHOLE
     // Disable DEST CG
     *((volatile uint32_t*)RISCV_DEBUG_REG_DEST_CG_CTRL) = 0;
 #endif
