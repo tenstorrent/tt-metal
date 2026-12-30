@@ -64,7 +64,13 @@ from .pipelines.sfpu_reduce import SfpuReduce
 from .pipelines.sfpu_reshuffle_rows import ReshuffleRows
 from .pipelines.sfpu_topk import INDEX_FORMAT as TOPK_INDEX_FORMAT
 from .pipelines.sfpu_topk import XL_INDEX_FORMAT as TOPK_XL_INDEX_FORMAT
-from .pipelines.sfpu_topk import TopKGolden, TopKStage, TopKXLGolden, xl_tiles_per_chunk
+from .pipelines.sfpu_topk import (
+    TopKDest,
+    TopKGolden,
+    TopKStage,
+    TopKXLGolden,
+    xl_tiles_per_chunk,
+)
 from .pipelines.sfpu_unary import (
     Abs,
     Clamp,
@@ -166,6 +172,7 @@ __all__ = [
     "TOPK_INDEX_FORMAT",
     "TOPK_XL_INDEX_FORMAT",
     "TopKGolden",
+    "TopKDest",
     "TopKStage",
     "TopKXLGolden",
     "xl_tiles_per_chunk",

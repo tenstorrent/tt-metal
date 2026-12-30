@@ -24,7 +24,7 @@ from helpers.llk_params import (
 )
 
 from .pipelines.sfpu import SfpuOp
-from .pipelines.sfpu_topk import TopKStage
+from .pipelines.sfpu_topk import TopKDest, TopKStage
 
 if TYPE_CHECKING:
     from .arch import ArchProfile
@@ -185,15 +185,19 @@ class SfpuSpec:
 class TopKSpec:
     """``Op.TopK``. `k` and `sort_direction` are the kernel's ``TOPK_K`` and
     ``TOPK_SORT_DIRECTION``. `stage` picks the result tile a run packs, the
-    values or their indices, as each packs in its own format."""
+    values or their indices, as each packs in its own format. `dest` is how
+    the kernel stages the tiles in Dest."""
 
     k: int
     sort_direction: TopKSortDirection
     stage: TopKStage
+    dest: TopKDest = TopKDest.DEST16
     OP: ClassVar[Op] = Op.TopK
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.k, self.sort_direction, self.stage, arch=arch)
+        return pipeline(
+            self.k, self.sort_direction, self.stage, arch=arch, dest=self.dest
+        )
 
 
 @dataclass(frozen=True)

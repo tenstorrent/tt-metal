@@ -84,6 +84,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Signbit,
     Square,
     Swiglu,
+    TopKDest,
     TopKSpec,
     TopKStage,
     TopKXLSpec,
@@ -4210,3 +4211,49 @@ def test_eltwise_binary_refuses_an_sfpu_op_that_is_not_per_tile():
             ),
             QUASAR,
         )
+
+
+def _topk_dest32(rows, direction, stage):
+    """Top-k of the Float32 [32, 64] matrix `rows` through a 32-bit Dest,
+    values as their fp32 words. The kernel reads every tile transposed in L1,
+    so each row of `rows` is a column of its tiles, and so is the result."""
+    ids = torch.arange(64, dtype=torch.int32).repeat(32, 1)
+
+    def transposed_tiles(block, fmt):
+        return torch.cat(
+            [
+                tilize_block(tile.T.contiguous().flatten(), [32, 32], fmt).flatten()
+                for tile in block.split(32, dim=1)
+            ]
+        )
+
+    operands = [
+        transposed_tiles(rows, DataFormat.Float32),
+        transposed_tiles(ids, DataFormat.Int32),
+    ]
+    out = get_golden(TopKSpec(32, direction, stage, dest=TopKDest.DEST32), QUASAR).run(
+        operands,
+        [DataFormat.Float32, DataFormat.Int32],
+        DataFormat.Int32,
+        dest_acc=True,
+        twos_complement=True,
+        layout=FoldLayout(2),
+        sfpu_model=SfpuModel.Simplified,
+    )
+    words = untilize_block(out, DataFormat.Int32, [32, 32]).reshape(32, 32).T
+    return words.to(torch.int32).contiguous()
+
+
+@pytest.mark.parametrize("direction", list(TopKSortDirection), ids=lambda d: d.name)
+def test_topk_dest32_sorts_fp32_values_with_their_bits(direction):
+    """Values a Float16_b Dest would merge keep their order, and come back
+    bit for bit, beside the column each came from."""
+    generator = torch.Generator().manual_seed(29)
+    rows = 1.0 + torch.randint(0, 2**16, (32, 64), generator=generator) * 2.0**-23
+    rows = rows.to(torch.float32)
+    descending = direction == TopKSortDirection.Descending
+    best = torch.sort(rows, dim=1, descending=descending, stable=True)
+    values = _topk_dest32(rows, direction, TopKStage.VALUES)
+    indices = _topk_dest32(rows, direction, TopKStage.INDICES)
+    assert torch.equal(values.view(torch.float32), best.values[:, :32])
+    assert torch.equal(indices.long(), best.indices[:, :32])

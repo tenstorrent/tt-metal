@@ -13,6 +13,10 @@ first index tile their indices, still transposed, and those two tiles are
 what the kernel packs. The values pack in the output format and the indices
 as raw 16-bit words.
 
+``sfpu_topk_dest32_quasar_test.cpp`` runs the same sort on a 32-bit Dest
+(``TopKDest.DEST32``): Float32 values and Int32 indices unpacked straight to
+Dest, which cannot transpose, so the host lays the tiles out transposed.
+
 The network is not modelled: the sort runs in torch on Dest, as
 ``SfpuModel.Simplified`` runs the other SFPU ops. The kernel's passes through
 L1 between merges only move values, so they are left out too. Equal values
@@ -38,6 +42,24 @@ if TYPE_CHECKING:
 #: The index tiles' format, in L1 and in Dest. The kernel moves them as Int16
 #: words, which Quasar carries for a UInt16 too.
 INDEX_FORMAT = DataFormat.UInt16
+#: The index tiles' format on a 32-bit Dest.
+INDEX_FORMAT_DEST32 = DataFormat.Int32
+
+
+class TopKDest(Enum):
+    """How the kernel stages the tiles in Dest."""
+
+    #: ``sfpu_topk_quasar_test.cpp``: a 16-bit Dest, each tile transposed by
+    #: the unpacker into SrcA and moved to Dest, with UInt16 indices.
+    DEST16 = auto()
+    #: ``sfpu_topk_dest32_quasar_test.cpp``: Float32 values and Int32 indices
+    #: unpacked straight to a 32-bit Dest, as the host transposed them. The
+    #: network sorts the value words as integer keys that order like their
+    #: floats and moves them as they are, so a denormal survives, but the
+    #: keys hold -0.0 as +0.0, so a -0.0 ranks with +0.0 and comes out as
+    #: +0.0. Both result tiles pack as their 32-bit words, so `out_format`
+    #: is Int32 for either stage.
+    DEST32 = auto()
 
 
 class TopKStage(Enum):
@@ -68,9 +90,11 @@ class TopKGolden(Golden):
         stage: TopKStage,
         arch: Optional["Arch"] = None,
         blocks=None,
+        *,
+        dest: TopKDest = TopKDest.DEST16,
     ):
         """`k` is the kernel's ``TOPK_K``. A result row fills one tile, so it
-        is 32."""
+        is 32. `dest` is how the kernel stages the tiles in Dest."""
         super().__init__(arch, blocks)
         if k != _TILE_ROWS:
             raise ValueError(
@@ -80,21 +104,40 @@ class TopKGolden(Golden):
         self.k = k
         self.sort_direction = sort_direction
         self.stage = stage
+        self.dest = dest
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Per row of tiles, its value and index tiles unpacked transposed and
-        moved into Dest, the sort, and the pack of the `stage` tile."""
+        moved into Dest, or unpacked straight to it, the sort, and the pack of
+        the `stage` tile."""
         if cfg.sfpu_model != SfpuModel.Simplified:
             raise ValueError(
                 "top-k is modelled as SfpuModel.Simplified only, the bitonic "
                 "network is not"
             )
-        if cfg.in_formats[1] != INDEX_FORMAT:
+        index_format = (
+            INDEX_FORMAT_DEST32 if self.dest == TopKDest.DEST32 else INDEX_FORMAT
+        )
+        if cfg.in_formats[1] != index_format:
             raise ValueError(
-                f"the index tiles are {INDEX_FORMAT}, got {cfg.in_formats[1]}"
+                f"the index tiles are {index_format}, got {cfg.in_formats[1]}"
             )
         n = cfg.tiles_per_output
-        index_cfg = replace(cfg, dest_format=INDEX_FORMAT)
+        index_cfg = replace(cfg, dest_format=index_format)
+        if self.dest == TopKDest.DEST32:
+            if cfg.in_formats[0] != DataFormat.Float32:
+                raise ValueError(
+                    f"the 32-bit Dest top-k sorts Float32 values, got {cfg.in_formats[0]}"
+                )
+            if cfg.out_format != INDEX_FORMAT_DEST32:
+                raise ValueError(
+                    f"the 32-bit Dest top-k packs its words as {INDEX_FORMAT_DEST32}, "
+                    f"got {cfg.out_format}"
+                )
+            # The value tiles' words, which nothing on this path converts.
+            words = (INDEX_FORMAT_DEST32, INDEX_FORMAT_DEST32)
+            cfg = replace(cfg, in_formats=words, dest_format=INDEX_FORMAT_DEST32)
+            index_cfg = cfg
         values = [Dest(t) for t in range(n)]
         indices = [Dest(n + t) for t in range(n)]
         packed, pack_cfg = (
@@ -108,10 +151,18 @@ class TopKGolden(Golden):
                 (0, values, cfg),
                 (1, indices, index_cfg),
             ):
+                source = [In(operand, row * n + t) for t in range(n)]
+                if self.dest == TopKDest.DEST32:
+                    chain.then(
+                        self.l1_to_dest(
+                            operand_cfg, source=source, into=dests, index=operand
+                        )
+                    )
+                    continue
                 chain.then(
                     self.l1_to_srcA(
                         operand_cfg,
-                        source=[In(operand, row * n + t) for t in range(n)],
+                        source=source,
                         index=operand,
                         transpose=Transpose.Yes,
                     ),
@@ -137,7 +188,15 @@ class TopKGolden(Golden):
             # Dest holds each tile transposed, so a matrix row is a column.
             rows = torch.cat([_tile_rows(regs[d]).T for d in values], dim=1)
             ids = torch.cat([_tile_rows(regs[d]).T for d in indices], dim=1)
-            order = torch.argsort(rows, dim=1, descending=descending, stable=True)
+            keys = rows
+            if self.dest == TopKDest.DEST32:
+                words = rows.to(torch.int32)
+                keys = words.view(torch.float32)
+                # -0.0 == 0.0, so this turns -0.0 into +0.0 and nothing else.
+                rows = torch.where(keys == 0, torch.zeros_like(words), words).to(
+                    rows.dtype
+                )
+            order = torch.argsort(keys, dim=1, descending=descending, stable=True)
             order = order[:, :k]
             regs[values[0]] = _from_rows(
                 torch.gather(rows, 1, order).T, regs[values[0]].dtype

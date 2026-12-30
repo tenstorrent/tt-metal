@@ -33,6 +33,7 @@ from helpers.golden_generator.heavyweight.operations import (
     TOPK_INDEX_FORMAT,
     FoldLayout,
     SfpuModel,
+    TopKDest,
     TopKSpec,
     TopKStage,
     get_golden,
@@ -568,14 +569,6 @@ def _dest32_canon_bits(bits_u16):
     return b.to(torch.uint16)
 
 
-def _dest32_stable_golden(row_bits_u16, K, descending):
-    """(value bits, indices) of torch's stable top-K over one row of bf16 bit patterns."""
-    canon = _dest32_canon_bits(row_bits_u16)
-    values = canon.view(torch.bfloat16).to(torch.float32)
-    order = torch.argsort(values, descending=descending, stable=True)[:K]
-    return canon.view(torch.int16)[order].view(torch.uint16), order
-
-
 def _dest32_device_input(row_bits_u16, num_rows):
     """The L1 image: per row, the bf16 values widened to fp32 then an Int32 index iota, tilized and
     transposed tile by tile into the column-major order the network sorts in."""
@@ -593,6 +586,42 @@ def _dest32_device_input(row_bits_u16, num_rows):
     return transform_result_tensor_to_right_form(
         tilized, DEST32_FORMATS, w_values, dims
     )
+
+
+def _dest32_golden(src_A, num_rows, K, sort_direction):
+    """Per-row (value words as int64, indices) of the heavyweight golden, read back from its
+    result tiles as the device's are. Each slab of src_A holds its value tiles, then its index
+    tiles, which are Int32 words in the Float32 buffer."""
+    value_tiles = DEST32_INPUT_DIMENSIONS_W // NUM_STAGES // DEFAULT_TILE_C_DIM
+    slabs = src_A.reshape(num_rows // DEFAULT_TILE_R_DIM, -1, MAX_TILE_ELEMENTS)
+    operands = [
+        slabs[:, :value_tiles].flatten(),
+        slabs[:, value_tiles:].flatten().view(torch.int32),
+    ]
+    stages = {
+        stage: get_golden(
+            TopKSpec(K, sort_direction, stage, dest=TopKDest.DEST32), QUASAR
+        ).run(
+            operands,
+            [DataFormat.Float32, DataFormat.Int32],
+            DataFormat.Int32,
+            dest_acc=True,
+            # The words are bit patterns, not sign-magnitude integers.
+            twos_complement=True,
+            layout=FoldLayout(value_tiles),
+            sfpu_model=SfpuModel.Simplified,
+        )
+        for stage in TopKStage
+    }
+    # The kernel packs each slab's value tile, then its index tile, as 32-bit words.
+    golden = torch.stack(
+        [
+            stages[stage].to(torch.int32).reshape(-1, MAX_TILE_ELEMENTS)
+            for stage in (TopKStage.VALUES, TopKStage.INDICES)
+        ],
+        dim=1,
+    ).flatten()
+    return _dest32_device_result(golden.view(torch.float32), num_rows, K)
 
 
 def _dest32_device_result(res_tensor, num_rows, K):
@@ -616,10 +645,10 @@ def run_topk_dest32_case(
     tag_bits: int = 16,
     label: str = "",
 ):
+    skip_if_direct_golden_unsupported("the heavyweight top-k golden")
     num_rows = row_bits_u16.shape[0]
     K = DEST32_K
     input_dimensions = [num_rows, DEST32_INPUT_DIMENSIONS_W]
-    descending = sort_direction == TopKSortDirection.Descending
 
     filler_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     _, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -669,11 +698,11 @@ def run_topk_dest32_case(
         return
     res_tensor = result_tensor(res_from_L1, DataFormat.Float32)
     value_words, indices = _dest32_device_result(res_tensor, num_rows, K)
+    golden_words, golden_indices = _dest32_golden(src_A, num_rows, K, sort_direction)
 
     for row in range(num_rows):
         row_bits = row_bits_u16[row]
-        exp_bits, exp_idx = _dest32_stable_golden(row_bits, K, descending)
-        exp_words = exp_bits.to(torch.int64) << 16
+        exp_words, exp_idx = golden_words[row], golden_indices[row]
         if sort_mode == "unstable":
             # No tie order: the K indices must be distinct and in range (checked first, so a stray one
             # cannot index the row), the K values must be the golden's, and each index must point at
