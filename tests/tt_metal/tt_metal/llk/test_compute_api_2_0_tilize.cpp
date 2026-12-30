@@ -17,6 +17,8 @@
 // The input tiles, and so the Dest tiles, have the same shape.
 // _lateinit: the untilize init is called for every block, right before its pack (after the math), not once up front.
 // On Blackhole it shows a start-up that leaves the Dest remap off only as a core's first untilize: run it alone.
+// _narrow: Quasar only, narrow_row with row_num_datums 16: only the first face column of each tile is untilized, so the
+// output has 16 columns per tile and a tile row takes full / 2 out tiles.
 // _mxint8 / _mxint4: Quasar only, untilize to an MX output (Float16_b in): the output is read back as MX tiles whose
 // blocks of 32 elements, in storage order, are the row-major rows one tile wide. Checked within the MX element step. An
 // odd block makes the untilize pack its last tile twice (the LLK's packer workaround), and the next block follows it.
@@ -43,6 +45,7 @@ struct TilizeCase {
     bool relu = false;     // untilize only: the init's Relu::MaxThreshold at 0.5
     std::uint32_t out_rows = 32;  // untilize only: rows of an out tile
     bool late_init = false;       // untilize only: the init is called for every block, right before its pack
+    bool narrow = false;          // untilize only, Quasar: narrow_row, the first face column (16 datums) of each tile
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b;  // untilize only, Quasar: an MX output (Float16_b in)
 };
 
@@ -62,7 +65,7 @@ std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
            format + (c.entry > 1 ? "_e" + std::to_string(c.entry) : "") +
            (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "") +
            (c.relu ? "_relu" : "") + (c.out_rows != 32 ? "_r" + std::to_string(c.out_rows) : "") +
-           (c.late_init ? "_lateinit" : "") + fmt_suffix(c.out_fmt);
+           (c.late_init ? "_lateinit" : "") + (c.narrow ? "_narrow" : "") + fmt_suffix(c.out_fmt);
 }
 
 constexpr std::uint32_t ROWS = 2;  // tile rows
@@ -92,10 +95,10 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
     const std::uint32_t h = c.fp32_l1 ? 2 : 1;  // uint16 halves per element
     io.entry_tiles = c.entry;
     // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU;
-    // + 16: init before every pack
+    // + 16: init before every pack; + 32: narrow_row
     std::uint32_t op = 0;
     if (c.untilize) {
-        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0) + (c.late_init ? 16 : 0);
+        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0) + (c.late_init ? 16 : 0) + (c.narrow ? 32 : 0);
     }
     const std::uint32_t in_rows = c.out_rows;
     io.in_tile_rows = in_rows;
@@ -110,13 +113,25 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
         {"off", c.off}};
     io.inputs.push_back(random_tiles(h * n, 7 * c.block + c.full + (c.fp32 ? 100 : 0)));
     io.inputs[0].resize(h * n * in_rows * 32);
-    io.out_tiles.push_back(n);
+    io.out_tiles.push_back(c.narrow ? n / 2 : n);  // a narrow row is half a tile wide per tile
     io.in_depth.push_back((c.src && c.at_once ? ROWS * c.full : 2 * c.rt * c.block) / c.entry);
     io.out_depth.push_back(2 * c.rt * c.full / c.entry);
     const std::vector<Tiles> outs = run_program(device, io);
 
     const Tiles& in = io.inputs[0];
     const std::uint32_t width = c.full * 32;
+    if (c.narrow) {
+        // Row-major output of the first face column of every tile: 16 columns per tile.
+        Tiles want(ROWS * 32 * c.full * 16);
+        for (std::uint32_t row = 0; row < ROWS * 32; ++row) {
+            for (std::uint32_t col = 0; col < c.full * 16; ++col) {
+                want[row * c.full * 16 + col] =
+                    in[untilize_in_tile(c, row / 32, col / 16) * TILE_ELEMS + tile_elem(row % 32, col % 16)];
+            }
+        }
+        EXPECT_TRUE(tiles_equal(outs[0], want));
+        return;
+    }
     if (c.out_rows != 32) {
         // Row-major output, out_rows rows per tile row: the first out_rows rows of each input tile's top faces.
         const std::uint32_t face_elems = in_rows * 16;
@@ -203,6 +218,10 @@ std::vector<TilizeCase> quasar_tilize_cases() {
             {.untilize = true, .block = block, .full = full, .fp32 = false, .out_fmt = tt::DataFormat::MxInt8});
     }
     cases.push_back({.untilize = true, .block = 3, .full = 3, .fp32 = false, .out_fmt = tt::DataFormat::MxInt4});
+    // narrow_row: two column blocks at a 32-bit Dest with one reserve per tile row (the second row starts past entry
+    // 0), and an odd row width with both tile rows in one call.
+    cases.push_back({.untilize = true, .block = 2, .full = 4, .fp32 = true, .narrow = true});
+    cases.push_back({.untilize = true, .block = 3, .full = 3, .fp32 = false, .rt = 2, .narrow = true});
     return cases;
 }
 

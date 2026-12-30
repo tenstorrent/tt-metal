@@ -112,7 +112,8 @@ void kernel_main() {
     Semaphore packed(sem::packed);
     std::uint32_t out_tile = get_my_thread_id() * in_ntiles_c;  // first output tile of the current tile row
 #elif defined(STICK_SCRATCH)
-    // Missing in the 2.0 untilize: a last tile narrower than 32 datums (narrow_row / partial rows are off on Quasar).
+    // Missing in the 2.0 untilize: a last tile narrower than 32 datums (the Quasar narrow_row narrows every tile of the
+    // row to one face; there are no partial rows).
     // Whole tiles packed straight into the shard would run past such a stick, so it takes this detour.
     using Pk = LLKOperandFrom<dfb::scratch_cb_0>;
     DataflowBuffer stick_cb(dfb::scratch_cb_0);  // one stick row of whole tiles per entry
