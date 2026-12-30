@@ -44,7 +44,7 @@ constexpr void transpose_check() {
             (Shape.total_num_faces() == 1 || Shape.total_num_faces() == 4),
         "transpose: the unpacker transposes only 16x16 faces, 1 or 4 per tile (32x32 or 16x16 tiles).");
     static_assert(
-        !is_unpack_to_dest<Format, DST_ACCUM_MODE>(),
+        llk_src_path_format<Format, DST_ACCUM_MODE>(),
         "transpose: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA; "
         "use copy_direct_to_dest_block under one experimental::tile_regs_borrow, then transpose_dest "
         "(api/compute/transpose_dest.h).");
