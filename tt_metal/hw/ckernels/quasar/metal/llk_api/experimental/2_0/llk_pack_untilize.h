@@ -20,6 +20,7 @@
  * Output format: Float16_b, an MX format, or Float32 at a 32-bit Dest.
  * @note Use a non-MX output format for tiles other than 32x32: the strided pack cannot write MX (compile-time
  * checked).
+ * @note An output tile of one face (one face row, one face column) needs a 16-row face (compile-time checked).
  * @tparam relu_config: packer ReLU as ReluConfig::from_packed takes it (0 = none).
  */
 template <
@@ -45,6 +46,9 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
     static_assert(
         ckernel::experimental::is_32x32(OUT_DESC.shape) || OUT_DESC.shape.num_faces_r_dim == 1,
         "pack_untilize (Quasar 2.0): 32x32 output tiles, or tiles of one face row.");
+    static_assert(
+        OUT_DESC.shape.total_num_faces() > 1 || OUT_DESC.shape.face_r_dim == FACE_R_DIM,
+        "pack_untilize (Quasar 2.0): an output tile of one face needs a 16-row face.");
     static_assert(
         ckernel::experimental::llk_block_fits_dest<is_fp32_dest_acc_en, block_ct_dim>(),
         "pack_untilize: block_ct_dim exceeds the Dest section.");

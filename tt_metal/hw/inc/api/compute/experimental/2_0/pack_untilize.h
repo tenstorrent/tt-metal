@@ -213,7 +213,7 @@ ALWI void pack_untilize_src_to_dest_block(
  * back() of the ring. Re-init when another op ran in between (Quasar rule). Formats as pack_init.
  * Output tile shape (legacy: the output CB's face geometry): 32x32, or a tile of one face row (for example 1x32, one
  * output row per tile): then only the first rows of each Dest tile are untilized. On Quasar Dest must hold tiles of
- * out's shape.
+ * out's shape, and an output tile of one face needs a 16-row face.
  * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
  * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
