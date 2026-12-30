@@ -26,12 +26,18 @@ from .common_av import CALIBRATED_FOX_PROMPT, weights_dir
 _DEFAULT_CASES = "16:9x124,16:9x141,9:16x209,1:1x260,21:9x311,4:3x362,3:4x107"
 
 
-def _cases() -> list[tuple[tuple[int, int], int]]:
+def _cases() -> list[tuple[dict, str, int]]:
+    """`W:HxFRAMES` asks for a published aspect ratio, `HxW@FRAMES` for an explicit canvas."""
     out = []
     for case in os.environ.get("H3_SCRATCH_CASES", _DEFAULT_CASES).split(","):
-        ratio, frames = case.split("x")
-        w, h = ratio.split(":")
-        out.append(((int(w), int(h)), int(frames)))
+        if "@" in case:
+            canvas, frames = case.split("@")
+            h, w = canvas.split("x")
+            out.append(({"height": int(h), "width": int(w)}, f"{h}x{w}", int(frames)))
+        else:
+            ratio, frames = case.split("x")
+            w, h = ratio.split(":")
+            out.append(({"aspect_ratio": (int(w), int(h))}, ratio, int(frames)))
     return out
 
 
@@ -62,17 +68,17 @@ def test_h3_first_request(mesh_device: ttnn.MeshDevice) -> None:
         f"DRAM/chip {_dram_mb(mesh_device):.0f} MB",
         flush=True,
     )
-    for ratio, frames in _cases():
+    for size, label, frames in _cases():
         for run in ("first", "repeat"):
             e0, k0, d0 = mesh_device.num_program_cache_entries(), _kernels(kernel_root), _dram_mb(mesh_device)
             t = time.perf_counter()
-            pipe(CALIBRATED_FOX_PROMPT, num_frames=frames, aspect_ratio=ratio, num_inference_steps=steps, seed=0)
+            pipe(CALIBRATED_FOX_PROMPT, num_frames=frames, num_inference_steps=steps, seed=0, **size)
             ttnn.synchronize_device(mesh_device)
             dt = time.perf_counter() - t
             d1 = _dram_mb(mesh_device)
             misses = {k: v for k, v in pipe.last_program_cache_misses.items() if v}
             print(
-                f"H3 {ratio[0]}:{ratio[1]}x{frames} {run} ({steps} steps): {dt:.2f} s, "
+                f"H3 {label} x{frames} {run} ({steps} steps): {dt:.2f} s, "
                 f"{mesh_device.num_program_cache_entries() - e0} entries, {_kernels(kernel_root) - k0} kernels, "
                 f"misses {misses}, DRAM/chip {d0:.0f} -> {d1:.0f} MB ({round((d1 - d0) * 1e6):+d} bytes)",
                 flush=True,
