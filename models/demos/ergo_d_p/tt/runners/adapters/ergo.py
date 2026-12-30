@@ -3,11 +3,12 @@
 
 """``ErgoPrefillAdapter``: the common prefill engine <-> Ergo boundary.
 
-Ergo is GQA, so its KV cache is GPT-OSS prefill's (one kv head per TP column, block-cyclic over the SP rows) and
-the runtime subclasses GPT-OSS's. The checkpoint directory is PREFILL_HF_MODEL and the tensor cache root
-PREFILL_TTNN_CACHE. Heavy imports stay inside the methods so the H2D producers can import this module cheaply. A
-forward of several chunks (PREFILL_FORWARD_TOKENS_BUDGET) runs through the runtime's ``prefill_forward``, which groups
-each slot's chunks for the grouped MoE forward on the absolute chunk grid.
+Ergo is GQA, so its KV cache is GPT-OSS prefill's (one kv head per TP column, block-cyclic over the SP rows) and the
+runtime subclasses GPT-OSS's. The checkpoint directory is PREFILL_HF_MODEL and the tensor cache root PREFILL_TTNN_CACHE.
+With PREFILL_DSPARK_MODEL (an Ergo-dspark checkpoint directory) prefill also computes the drafter's window K/V and
+migrates them as layers past the target's. Heavy imports stay inside the methods so the H2D producers can import this
+module cheaply. A forward of several chunks (PREFILL_FORWARD_TOKENS_BUDGET) runs through the runtime's
+``prefill_forward``, which groups each slot's chunks for the grouped MoE forward on the absolute chunk grid.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from models.demos.common.prefill.adapter import KvCaches, PrefillModelAdapter, P
 
 if TYPE_CHECKING:
     from models.demos.ergo_d_p.tt.kv_migration import WindowRings
+    from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache
 
 
 class ErgoModelConfig:
@@ -40,6 +42,8 @@ class ErgoModelConfig:
 class ErgoKvCaches(KvCaches):
     caches: list
     rings: WindowRings
+    drafter_slabs: Optional[GptOssKVCache] = None
+    drafter_rings: Optional[WindowRings] = None
 
     def __getitem__(self, idx):
         return self.caches[idx]
@@ -55,9 +59,13 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
     supports_packed_forward = True
 
     def load_hf_config(self):
-        from models.demos.ergo_d_p.tt.config import ErgoConfig
+        from dataclasses import replace
 
-        return ErgoConfig.from_model_dir(self.hf_model_path)
+        from models.demos.ergo_d_p.tt.config import DsparkConfig, ErgoConfig
+
+        config = ErgoConfig.from_model_dir(self.hf_model_path)
+        drafter = os.environ.get("PREFILL_DSPARK_MODEL")
+        return replace(config, drafter=DsparkConfig.from_model_dir(drafter)) if drafter else config
 
     def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
         """The cache root; the model keys its own subdirectory on checkpoint, mesh and expert dtype."""
@@ -66,7 +74,9 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
-        """Global layers at full depth, local layers in two-chunk circular slabs, plus their decode-format rings."""
+        """Global layers at full depth, local layers in two-chunk circular slabs, plus their decode-format rings;
+        with a drafter, its slabs and window rings too."""
+        from models.demos.ergo_d_p.tt.drafter import allocate_drafter_slabs
         from models.demos.ergo_d_p.tt.kv_migration import allocate_window_rings
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
@@ -84,7 +94,19 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
             sliding_window=hf_config.sliding_window,
             bank_aligned=True,
         )
-        return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window))
+        caches = ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window))
+        if hf_config.drafter is not None:
+            caches.drafter_slabs = allocate_drafter_slabs(
+                mesh_device,
+                hf_config.drafter,
+                num_users=params.num_users,
+                chunk_size=params.chunk_size,
+                sp_axis=params.sp_axis,
+            )
+            caches.drafter_rings = allocate_window_rings(
+                mesh_device, caches.drafter_slabs, hf_config.drafter.sliding_window
+            )
+        return caches
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn

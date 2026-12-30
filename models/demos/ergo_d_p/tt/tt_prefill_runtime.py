@@ -33,6 +33,9 @@ through ``prefill_chunk``'s path. A grouped forward loads the rings before its
 first chunk like a one-chunk forward, publishes each layer for all its chunks, makes one expert-move boundary and
 exports the rings at its last chunk's end; inside it, a chunk reads the slab the previous chunk wrote at that layer.
 ``moe_chunks`` 1 keeps every call on the one-chunk path, op for op.
+
+With the Ergo-dspark drafter (``drafter``), its circular slabs and window rings follow the same load, keep and export
+rules as the local layers' (``_windows``), and its layers (past the target's) are acked once their rings are exported.
 """
 
 import itertools
@@ -124,12 +127,11 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         if self.expert_swaps is not None:
             self.model.warm_expert_moves()
             self.expert_swaps.reset()
-        kv = self._resolve_kv(kv_caches)
-        if kv.bounded_sliding:
+        for slabs, rings, _ in self._windows(kv_caches):
             rings_hold_slabs(
                 self.mesh_device,
-                kv,
-                kv_caches.rings,
+                slabs,
+                rings,
                 self.model.ccl,
                 slot=0,
                 end=self.ring_end[0],
@@ -239,22 +241,34 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             part.deallocate(True)
         return out
 
-    def _load_window(self, kv, kv_caches, slot_id: int, actual_start: int) -> None:
-        """Rebuilds slot ``slot_id``'s local slabs for a forward at ``actual_start`` > 0 from its rings, unless it is a
-        chunk moved back below the slot's end whose slabs still match the rings."""
-        rings, ccl, end, chunk_size = kv_caches.rings, self.model.ccl, self.ring_end.get(slot_id), self.max_chunk_size
+    def _windows(self, kv_caches: ErgoKvCaches) -> list:
+        """``(slabs, rings, window)`` of the target's local layers, then of the drafter's layers if built."""
+        kv = self._resolve_kv(kv_caches)
+        assert (self.model.drafter is None) == (kv_caches.drafter_slabs is None), "drafter caches without a drafter"
+        windows = [(kv, kv_caches.rings, self.hf_config.sliding_window)] if kv.bounded_sliding else []
+        if kv_caches.drafter_slabs is not None:
+            windows.append((kv_caches.drafter_slabs, kv_caches.drafter_rings, self.hf_config.drafter.sliding_window))
+        return windows
+
+    def _load_window(self, windows: list, slot_id: int, actual_start: int) -> None:
+        """Rebuilds slot ``slot_id``'s slabs of every window for a forward at ``actual_start`` > 0 from its rings,
+        unless it is a chunk moved back below the slot's end whose slabs still match the rings."""
+        ccl, end, chunk_size = self.model.ccl, self.ring_end.get(slot_id), self.max_chunk_size
         moved_back = end is not None and actual_start < end
-        if moved_back and rings_hold_slabs(
-            self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size
-        ):
-            assert (
-                end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start
-            ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
-        else:
-            assert (
-                not moved_back or actual_start % chunk_size == 0
-            ), f"slot {slot_id} resumes at {actual_start}, below its end {end}, on rings loaded elsewhere"
-            import_window_rings(self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size)
+        for slabs, rings, window in windows:
+            if moved_back and rings_hold_slabs(
+                self.mesh_device, slabs, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size
+            ):
+                assert (
+                    end - slabs.sliding_capacity + window - 1 <= actual_start
+                ), f"slot {slot_id} resumes at {actual_start}, slabs end at {end} ({slabs.sliding_capacity} tokens)"
+            else:
+                assert (
+                    not moved_back or actual_start % chunk_size == 0
+                ), f"slot {slot_id} resumes at {actual_start}, below its end {end}, on rings loaded elsewhere"
+                import_window_rings(
+                    self.mesh_device, slabs, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size
+                )
 
     def _prefill(self, chunks: list[PrefillChunk], inputs: list, kv_caches, skip_lm_head: bool) -> list[ttnn.Tensor]:
         """One forward of ``chunks``, consecutive chunks of one slot: one chunk through ``prefill_forward``, a group
@@ -262,8 +276,9 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         ``skip_lm_head``."""
         kv = self._resolve_kv(kv_caches)
         chunk_size, slot_id, first = self.max_chunk_size, chunks[0].slot_id, chunks[0]
-        if kv.bounded_sliding and first.actual_start > 0:
-            self._load_window(kv, kv_caches, slot_id, first.actual_start)
+        windows = self._windows(kv_caches)
+        if windows and first.actual_start > 0:
+            self._load_window(windows, slot_id, first.actual_start)
         metadatas = [self.metadata] if len(chunks) == 1 else self.group_metadata[: len(chunks)]
         for metadata, c in zip(metadatas, chunks, strict=True):
             write_chunk_metadata(
@@ -285,6 +300,8 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
 
         # Local layers publish after their ring export.
         deferred = [i for i, (sliding, _, _) in enumerate(kv.layer_map) if sliding] if kv.bounded_sliding else []
+        if self.model.drafter is not None:
+            deferred += [self.config.num_layers + o for o in range(self.hf_config.drafter.num_hidden_layers)]
         sink = self._layer_completion_sink
         first_layer = self.config.first_layer_idx
 
@@ -313,6 +330,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 (slot_id, first.actual_start),
                 skip_lm_head=skip_lm_head or not self.config.is_last_rank,
                 on_layer_complete=callback,
+                drafter_slabs=kv_caches.drafter_slabs,
             )
             outs = [out]
         else:
@@ -324,14 +342,16 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 metadatas,
                 [(c.slot_id, c.actual_start) for c in chunks],
                 on_layer_complete=callback,
+                drafter_slabs=kv_caches.drafter_slabs,
             )
         if self.expert_swaps is not None:
             self.expert_swaps.after_chunk(len(chunks))
-        if kv.bounded_sliding:
-            end = chunks[-1].actual_end
+        end = chunks[-1].actual_end
+        for slabs, rings, _ in windows:
             export_window_rings(
-                self.mesh_device, kv, kv_caches.rings, self.model.ccl, slot=slot_id, end=end, chunk_size=chunk_size
+                self.mesh_device, slabs, rings, self.model.ccl, slot=slot_id, end=end, chunk_size=chunk_size
             )
+        if windows:
             self.ring_end[slot_id] = end
             if sink is not None:
                 publish(deferred)
@@ -359,9 +379,16 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         num_my_layers: Optional[int] = None,
         stage_layouts: Optional[list[list[dict]]] = None,
     ) -> str:
-        """Serialize the 32-config table (``kv_migration.build_window_kv_chunk_table``) to ``path``; single rank only."""
+        """Serialize the 32-config table, 48 with the drafter (``kv_migration.build_window_kv_chunk_table``), to
+        ``path``; single rank only."""
         assert stage_layouts is None or all(len(layout) == 1 for layout in stage_layouts), "Ergo prefill is one rank"
         kv = self._resolve_kv(kv_caches)
         assert kv.bounded_sliding, "the Ergo migration table addresses the bounded cache and its rings"
-        table = build_window_kv_chunk_table(self.mesh_device, kv, kv_caches.rings, chunk_size=self.max_chunk_size)
+        table = build_window_kv_chunk_table(
+            self.mesh_device,
+            kv,
+            kv_caches.rings,
+            chunk_size=self.max_chunk_size,
+            drafter_rings=kv_caches.drafter_rings,
+        )
         return serialize_prebuilt_kv_chunk_table(table=table, path=path)

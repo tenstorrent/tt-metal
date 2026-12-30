@@ -6,9 +6,10 @@ forward writes and publishes around the model, and the adapter's opt-in.
 
 ``ErgoPrefillRuntime.prefill_forward`` splits the runner's forward into each slot's run of chunks and the run by
 ``group_chunks``; a group goes through ``prefill_forward_group`` and every other chunk through the one-chunk path. The
-model, metadata writes and ring copies are stand-ins that record their calls. The ttnn stand-in aliases as ttnn does: a
-slice over a tensor's whole extent and a concat of one tensor return that tensor, so freeing the input or the parts
-frees the result, and any use of a freed tensor raises as a deallocated device tensor would.
+model, metadata writes and ring copies are stand-ins that record their calls; with the drafter, its slabs and rings are
+one more window the forward loads, passes to the model and exports before acking its layers. The ttnn stand-in aliases
+as ttnn does: a slice over a tensor's whole extent and a concat of one tensor return that tensor, so freeing the input
+or the parts frees the result, and any use of a freed tensor raises as a deallocated device tensor would.
 """
 
 from types import SimpleNamespace
@@ -25,6 +26,8 @@ SP = 4
 CHUNK = 5120
 ROWS = CHUNK // SP
 SLIDING = [True, True, False]
+WINDOW = 512
+DRAFTER_WINDOW, DRAFTER_LAYERS = 32768, 5
 
 
 class Tensor:
@@ -60,18 +63,19 @@ def fake_concat(ts, dim, memory_config):
 class Model:
     """Records every forward with its chunks' slot starts and every layer it reports."""
 
-    def __init__(self, calls):
-        self.calls, self.ccl = calls, None
+    def __init__(self, calls, drafter=None):
+        self.calls, self.ccl, self.drafter = calls, None, drafter
 
-    def prefill_forward(self, x, rope, kv, metadata, slot_start, skip_lm_head, on_layer_complete):
+    def prefill_forward(self, x, rope, kv, metadata, slot_start, skip_lm_head, on_layer_complete, drafter_slabs):
+        assert (drafter_slabs is None) == (self.drafter is None)
         self.calls.append(("forward", [x.use().name], [slot_start]))
         for i in range(len(SLIDING)):
             if on_layer_complete is not None:
                 on_layer_complete(i)
         return Tensor("logits" if not skip_lm_head else "out")
 
-    def prefill_forward_group(self, xs, rope, kv, metadatas, slot_starts, on_layer_complete):
-        assert len(metadatas) == len(xs)
+    def prefill_forward_group(self, xs, rope, kv, metadatas, slot_starts, on_layer_complete, drafter_slabs):
+        assert len(metadatas) == len(xs) and (drafter_slabs is None) == (self.drafter is None)
         self.calls.append(("group", [x.use().name for x in xs], slot_starts))
         for i in range(len(SLIDING)):
             if on_layer_complete is not None:
@@ -82,8 +86,11 @@ class Model:
         self.calls.append(("padding", [(c.actual_start, c.actual_end) for c in chunks]))
 
 
-def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank=True, is_last_rank=True):
-    """A runtime over stand-ins, recording calls in order, with a window-only cache of two slots."""
+def make_runtime(
+    monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank=True, is_last_rank=True, drafter=False
+):
+    """A runtime over stand-ins, recording calls in order, with a window-only cache of two slots; ``drafter`` adds
+    the drafter's slabs and rings."""
     calls = []
     fake_ttnn = SimpleNamespace(
         DRAM_MEMORY_CONFIG=None,
@@ -100,12 +107,14 @@ def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank
         lambda metadata, chunk, **kwargs: calls.append(("metadata", metadata, chunk)),
     )
     monkeypatch.setattr(
-        tt_prefill_runtime, "import_window_rings", lambda *args, slot, end, **kwargs: calls.append(("load", slot, end))
+        tt_prefill_runtime,
+        "import_window_rings",
+        lambda mesh, slabs, rings, ccl, *, slot, end, **kwargs: calls.append(("load", rings, slot, end)),
     )
     monkeypatch.setattr(
         tt_prefill_runtime,
         "export_window_rings",
-        lambda *args, slot, end, **kwargs: calls.append(("export", slot, end)),
+        lambda mesh, slabs, rings, ccl, *, slot, end, **kwargs: calls.append(("export", rings, slot, end)),
     )
     monkeypatch.setattr(tt_prefill_runtime, "rings_hold_slabs", lambda *args, **kwargs: False)
     runtime = ErgoPrefillRuntime.__new__(ErgoPrefillRuntime)
@@ -116,11 +125,14 @@ def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank
         default_chunk_size=CHUNK,
         max_seq_len=64 * CHUNK,
         first_layer_idx=0,
+        num_layers=len(SLIDING),
         is_first_rank=is_first_rank,
         is_last_rank=is_last_rank,
     )
-    runtime.hf_config, runtime.mesh_device, runtime.rope_indexed = None, None, {CHUNK: None}
-    runtime.model = Model(calls)
+    dspark = SimpleNamespace(sliding_window=DRAFTER_WINDOW, num_hidden_layers=DRAFTER_LAYERS) if drafter else None
+    runtime.hf_config = SimpleNamespace(sliding_window=WINDOW, drafter=dspark)
+    runtime.mesh_device, runtime.rope_indexed = None, {CHUNK: None}
+    runtime.model = Model(calls, drafter="drafter" if drafter else None)
     runtime.metadata = "one"
     runtime.group_metadata = [f"group {k}" for k in range(moe_chunks)]
     runtime.ring_end = {}
@@ -144,7 +156,10 @@ def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank
         layer_map=[(sliding, 0, 1) for sliding in SLIDING],
         sliding_capacity=2 * CHUNK,
     )
-    return runtime, ErgoKvCaches([kv], rings="rings"), calls
+    caches = ErgoKvCaches([kv], rings="rings")
+    if drafter:
+        caches.drafter_slabs, caches.drafter_rings = SimpleNamespace(sliding_capacity=8 * CHUNK), "drafter rings"
+    return runtime, caches, calls
 
 
 def forwards(calls):
@@ -222,7 +237,7 @@ def test_grouped_forward_loads_once_publishes_every_chunk_and_exports_at_its_end
     first, second = (1, 2 * CHUNK, 3 * CHUNK), (1, 3 * CHUNK, 3 * CHUNK + 9)
     done = [("done", layer, *chunk) for layer in (2, 0, 1) for chunk in (first, second)]
     assert calls == [
-        ("load", 1, 2 * CHUNK),
+        ("load", "rings", 1, 2 * CHUNK),
         ("metadata", "group 0", first),
         ("metadata", "group 1", second),
         ("padding", [first[1:], second[1:]]),
@@ -231,10 +246,40 @@ def test_grouped_forward_loads_once_publishes_every_chunk_and_exports_at_its_end
         done[0],
         done[1],
         ("after", 2),
-        ("export", 1, 3 * CHUNK + 9),
+        ("export", "rings", 1, 3 * CHUNK + 9),
         *done[2:],
     ]
     assert runtime.ring_end == {1: 3 * CHUNK + 9}
+
+
+def test_drafter_window_loads_exports_and_acks_after_the_target_layers(monkeypatch):
+    runtime, kv, calls = make_runtime(monkeypatch, drafter=True)
+    runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(1, 2), chunk(1, 3, 3 * CHUNK + 9)])
+    first, second = (1, 2 * CHUNK, 3 * CHUNK), (1, 3 * CHUNK, 3 * CHUNK + 9)
+    drafter_layers = range(len(SLIDING), len(SLIDING) + DRAFTER_LAYERS)
+    done = [("done", layer, *chunk) for layer in (2, 0, 1, *drafter_layers) for chunk in (first, second)]
+    assert calls == [
+        ("load", "rings", 1, 2 * CHUNK),
+        ("load", "drafter rings", 1, 2 * CHUNK),
+        ("metadata", "group 0", first),
+        ("metadata", "group 1", second),
+        ("padding", [first[1:], second[1:]]),
+        ("before",),
+        ("group", ["embed in[0]", "embed in[1]"], [(1, 2 * CHUNK), (1, 3 * CHUNK)]),
+        done[0],
+        done[1],
+        ("after", 2),
+        ("export", "rings", 1, 3 * CHUNK + 9),
+        ("export", "drafter rings", 1, 3 * CHUNK + 9),
+        *done[2:],
+    ]
+
+
+def test_drafter_caches_need_the_drafter(monkeypatch):
+    runtime, kv, _ = make_runtime(monkeypatch, drafter=True)
+    runtime.model.drafter = None
+    with pytest.raises(AssertionError, match="drafter caches without a drafter"):
+        runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(0, 0), chunk(0, 1)])
 
 
 def test_one_chunk_forward_keeps_the_prefill_chunk_order(monkeypatch):
@@ -244,10 +289,10 @@ def test_one_chunk_forward_keeps_the_prefill_chunk_order(monkeypatch):
     )
     assert logits.name == "logits"
     assert calls == [
-        ("load", 0, CHUNK),
+        ("load", "rings", 0, CHUNK),
         ("metadata", "one", (0, CHUNK, 2 * CHUNK)),
         ("forward", ["embed in"], [(0, CHUNK)]),
-        ("export", 0, 2 * CHUNK),
+        ("export", "rings", 0, 2 * CHUNK),
     ]
 
 
