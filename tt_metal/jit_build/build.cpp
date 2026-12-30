@@ -1366,32 +1366,37 @@ void sync_build_steps(std::vector<std::shared_future<void>>& events) {
     // loop, the remaining in-flight tasks keep running against references that are about to be
     // freed (shared_future's destructor does not wait) — a use-after-scope. So we wait on all
     // futures first, stash the first exception, and rethrow it only once nothing is still running.
-    //
-    // event.get() rethrows the object the step threw, and the step's packaged_task holds a
-    // reference to it. The executor thread that ran the step drops that reference when it tears
-    // the task down, which can come after `events` is gone and the caller is reading what(). The
-    // exception's reference count lives in uninstrumented libstdc++, so ThreadSanitizer reports
-    // that free as racing the read. TT_THROW and TT_FATAL raise a plain std::runtime_error:
-    // rebuild it from its message here, while `events` still holds the original, so callers read
-    // an object this thread owns. Derived types (PrecompiledKernelNotFoundError) keep the original.
     std::exception_ptr first_error;
     for (auto& event : events) {
         try {
             event.get();
-        } catch (const std::runtime_error& e) {
-            if (!first_error) {
-                first_error = typeid(e) == typeid(std::runtime_error)
-                                  ? std::make_exception_ptr(std::runtime_error(e.what()))
-                                  : std::current_exception();
-            }
         } catch (...) {
             if (!first_error) {
                 first_error = std::current_exception();
             }
         }
     }
-    if (first_error) {
+    if (!first_error) {
+        return;
+    }
+
+    // event.get() rethrows the object the step threw, and the step's packaged_task holds a
+    // reference to it. The executor thread that ran the step drops that reference when it tears
+    // the task down, which can come after `events` is gone and the caller is reading what(). The
+    // exception's reference count lives in uninstrumented libstdc++, so ThreadSanitizer reports
+    // that free as racing the read. TT_THROW and TT_FATAL raise a plain std::runtime_error:
+    // rebuild it here, while `events` still holds the original, so callers read an object this
+    // thread owns. Build it from what() rather than copying it: a copy shares the original's
+    // message buffer, whose reference count is uninstrumented too. Every step has finished by now,
+    // so a failure while rebuilding (bad_alloc) can't abandon one. Derived types
+    // (PrecompiledKernelNotFoundError) are rethrown as the original, so callers can still catch them.
+    try {
         std::rethrow_exception(first_error);
+    } catch (const std::runtime_error& e) {
+        if (typeid(e) != typeid(std::runtime_error)) {
+            throw;
+        }
+        throw std::runtime_error(e.what());
     }
 }
 

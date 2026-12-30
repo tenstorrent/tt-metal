@@ -186,8 +186,9 @@ TEST(SyncBuildStepsTest, RethrowsBuildFailure) {
     EXPECT_THROW(sync_build_steps(events), std::exception);
 }
 
-// A plain std::runtime_error is rethrown as a copy with the same message; a derived type
-// (e.g. PrecompiledKernelNotFoundError) is rethrown as itself, so callers can still catch it.
+// A plain std::runtime_error is rethrown as a new object with the same message and its own
+// message buffer, so nothing the caller reads is shared with the build step's thread. A derived
+// type (e.g. PrecompiledKernelNotFoundError) is rethrown as itself, so callers can still catch it.
 TEST(SyncBuildStepsTest, RethrowKeepsMessageAndDerivedType) {
     struct DerivedBuildError : std::runtime_error {
         using std::runtime_error::runtime_error;
@@ -202,6 +203,15 @@ TEST(SyncBuildStepsTest, RethrowKeepsMessageAndDerivedType) {
     } catch (const std::runtime_error& e) {
         EXPECT_TRUE(typeid(e) == typeid(std::runtime_error));
         EXPECT_STREQ(e.what(), "plain build failure");
+        // The future still holds the object the step threw. A copied runtime_error would share
+        // its message buffer, so compare buffers as well as objects.
+        try {
+            events.front().get();
+            FAIL() << "Expected the step's original std::runtime_error";
+        } catch (const std::runtime_error& original) {
+            EXPECT_NE(&e, &original);
+            EXPECT_NE(static_cast<const void*>(e.what()), static_cast<const void*>(original.what()));
+        }
     }
 
     events.clear();
