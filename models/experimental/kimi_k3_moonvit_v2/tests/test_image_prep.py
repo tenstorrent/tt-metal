@@ -18,20 +18,25 @@ from PIL import Image
 
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import frame_config
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
-    IN_PATCH_LIMIT,
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tt import image_prep
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
+    ALL_FRAME_COUNTS,
+    MAX_CHUNK_PATCHES,
+    MAX_FRAME_PATCHES,
+    MAX_PROCESSOR_PATCHES,
+    TEMPORAL_MERGE_KERNEL_SIZE,
+    bucket_length_multiple,
+    select_bucket,
+)
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import IN_PATCH_LIMIT
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import (
+    frame_config,
     IN_PATCH_LIMIT_EACH_FRAME,
     IN_PATCH_LIMIT_VIDEO,
     MAX_NUM_FRAMES_EACH_VIDEO,
     SAMPLE_FPS,
     TIMESTAMP_MODE,
-    MAX_CHUNK_PATCHES,
-    MAX_FRAME_PATCHES,
-    MAX_PROCESSOR_PATCHES,
-    RING_ROW_MULTIPLE,
-    TEMPORAL_MERGE_KERNEL_SIZE,
 )
 
 PREPROCESSOR_CONFIG = Path(__file__).parents[1] / "reference" / "preprocessor_config.json"
@@ -56,24 +61,6 @@ def hf_preprocess(processor: KimiK3VisionProcessor, image: Image.Image) -> tuple
 def random_image(width: int, height: int, seed: int = 0) -> Image.Image:
     rng = np.random.default_rng(seed)
     return Image.frombytes("RGB", (width, height), rng.bytes(3 * width * height))
-
-
-def mode_image(mode: str, width: int, height: int, transparency: bool = False, seed: int = 0) -> Image.Image:
-    """A random image of `mode`, optionally with the transparency information Pillow reads from a PNG tRNS chunk."""
-    rng = np.random.default_rng(seed)
-    if mode == "1":
-        image = Image.fromarray(rng.integers(0, 2, (height, width), dtype=np.uint8) * 255).convert("1")
-    elif mode == "I;16":
-        image = Image.frombytes(mode, (width, height), rng.bytes(2 * width * height))
-    else:
-        bands = len(Image.new(mode, (1, 1)).getbands())
-        image = Image.frombytes(mode, (width, height), rng.bytes(bands * width * height))
-    if mode in ("P", "PA"):
-        image.putpalette(rng.bytes(768))
-    if transparency:
-        # A palette alpha table, or a color key (one gray level for L, a three-channel tuple for RGB).
-        image.info["transparency"] = rng.bytes(256) if mode == "P" else image.getpixel((0, 0))
-    return image
 
 
 def hf_plan(width: int, height: int, cfg: dict) -> image_prep.ResizePlan:
@@ -140,8 +127,8 @@ def test_resize_plan_matches_hf(config, media_proc_cfg, limit):
 
 def test_max_patches_holds_the_largest_grid(config):
     """The default `max_patches` holds the largest grid HF makes for any image size and the largest video
-    chunk (`temporal_merge_kernel_size` frames of the largest frame grid), with the least padding
-    `resolve_parallel` and ring attention allow (`RING_ROW_MULTIPLE`)."""
+    chunk (`temporal_merge_kernel_size` frames of the largest frame grid), and the longest bucket
+    is that long, with the least padding a bucket for every frame count allows (`bucket_length_multiple`)."""
     plan = image_prep.resize_plan(1889, 7377, config)
     assert plan.grid_h * plan.grid_w == MAX_PROCESSOR_PATCHES
     assert all(h * w <= MAX_PROCESSOR_PATCHES for h, w in KNOWN_GRIDS.values())
@@ -149,8 +136,10 @@ def test_max_patches_holds_the_largest_grid(config):
     assert frame.grid_h * frame.grid_w == MAX_FRAME_PATCHES
     assert all(h * w <= MAX_FRAME_PATCHES for h, w in KNOWN_FRAME_GRIDS.values())
     assert MAX_CHUNK_PATCHES > MAX_PROCESSOR_PATCHES
-    assert config.max_patches % RING_ROW_MULTIPLE == 0
-    assert 0 <= config.max_patches - MAX_CHUNK_PATCHES < RING_ROW_MULTIPLE
+    multiple = bucket_length_multiple(ALL_FRAME_COUNTS)
+    assert config.max_patches % multiple == 0
+    assert 0 <= config.max_patches - MAX_CHUNK_PATCHES < multiple
+    assert max(bucket.padded_length for bucket in config.buckets) == config.max_patches
 
 
 @pytest.mark.parametrize("size, grid", [((6000, 4000), "210x316"), ((3590, 3590), "258x258")], ids=["area", "padding"])
@@ -165,45 +154,6 @@ def test_rejects_over_limit(config, expect_error, monkeypatch, size, grid):
     monkeypatch.setattr(Image.Image, "resize", no_resize)
     with expect_error(ValueError, f"image {size[0]}x{size[1]}: grid {grid} exceeds .* {config.max_patches} patches"):
         image_prep.image_to_patches(image, config)
-
-
-UNDER_LIMIT = ((4032, 3024), (3584, 3584), (4662, 4662), (8000, 300), (6000, 4000), (3590, 3590), (1889, 7377))
-
-
-@pytest.mark.parametrize("size", UNDER_LIMIT, ids=[f"{w}x{h}" for w, h in UNDER_LIMIT])
-def test_accepts_under_limit(config, size):
-    pixel_values, grid_thws = image_prep.image_to_patches(Image.new("RGB", size), config)
-    _, h, w = grid_thws[0].tolist()
-    assert h * w <= config.max_patches
-    assert pixel_values.shape == (h * w, 3, config.patch_size, config.patch_size)
-
-
-NON_RGB = (
-    ("RGBA", False),
-    ("LA", False),
-    ("PA", False),
-    ("P", True),
-    ("L", True),
-    ("RGB", True),
-    ("L", False),
-    ("P", False),
-    ("1", False),
-    ("CMYK", False),
-    ("I;16", False),
-)
-NON_RGB_IDS = [f"{mode}{'+tRNS' if transparency else ''}" for mode, transparency in NON_RGB]
-NON_RGB_SIZES = ((35, 35), (100, 57), (8000, 300), (300, 8000))
-NON_RGB_SIZE_IDS = ["35x35", "100x57", "8000x300_resized", "300x8000_resized"]
-
-
-@pytest.mark.parametrize("size", NON_RGB_SIZES, ids=NON_RGB_SIZE_IDS)
-@pytest.mark.parametrize("mode, transparency", NON_RGB, ids=NON_RGB_IDS)
-def test_non_rgb_matches_hf(config, processor, mode, transparency, size):
-    image = mode_image(mode, *size, transparency=transparency)
-    pixel_values, grid_thws = image_prep.image_to_patches(image.copy(), config)
-    hf_pixel_values, hf_grid_thws = hf_preprocess(processor, image)
-    assert torch.equal(grid_thws, hf_grid_thws)
-    assert pixel_values.dtype == hf_pixel_values.dtype and torch.equal(pixel_values, hf_pixel_values)
 
 
 def test_chessboard():
@@ -358,11 +308,12 @@ def test_preprocessor_defaults(config, media_proc_cfg):
 def test_prepare_host_inputs_from_image(config):
     pixel_values, grid_thws = image_prep.image_to_patches(random_image(35, 35), config)
     pos_emb_weight = torch.randn(64, 64, config.hidden_size)  # the checkpoint's 64x64 position table
-    inputs = host_prep.prepare_host_inputs(config, pos_emb_weight, pixel_values, grid_thws)
+    padded_length = select_bucket(config, 1, 4, 4).padded_length
+    inputs = host_prep.prepare_host_inputs(config, pos_emb_weight, pixel_values, grid_thws, padded_length)
     n = inputs["logical_n"]
     assert n == 16
 
-    raster = host_prep.from_window_order(inputs["patches"][:n], 4, 4, config.merge_kernel_size)
+    raster = host_prep.from_window_order(inputs["patches"][:n], 1, 4, 4, config.merge_kernel_size)
     assert torch.equal(raster, host_prep.patch_rows(config, pixel_values))
     all_pad = [4 * i + j for i in range(4) for j in range(4) if i == 3 or j == 3]
     assert len(all_pad) == 7

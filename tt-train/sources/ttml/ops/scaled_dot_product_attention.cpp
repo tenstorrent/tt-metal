@@ -9,7 +9,6 @@
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
-#include "core/compute_kernel_config.hpp"
 #include "metal/common/const_utils.hpp"
 #include "metal/operations.hpp"
 #include "ttnn_fixed/matmuls.hpp"
@@ -198,15 +197,7 @@ autograd::TensorPtr scaled_dot_product_attention_composite(
             ttnn::Tensor dL_dattention_weights =
                 group_shared_matmul(dL_dout, value->get_value(), /*transpose_a=*/false, /*transpose_b=*/true);
 
-            auto dL_dscaled_dot = ttnn::moreh_softmax_backward(
-                attention_weights,
-                dL_dattention_weights,
-                /* axis */ 3,
-                /* output */ std::nullopt,
-                ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::SOFTMAX,
-                ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
-                /* output_mem_config */ std::nullopt,
-                /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+            auto dL_dscaled_dot = ttml::metal::softmax_backward(attention_weights, dL_dattention_weights, /* axis */ 3);
             dL_dattention_weights.deallocate();
 
             dL_dscaled_dot = ttnn::multiply(

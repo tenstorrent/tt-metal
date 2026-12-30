@@ -32,6 +32,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
+#include "tests/tt_metal/tt_fabric/common/fabric_fixture.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -92,6 +93,7 @@ void unplug(PhysicalSystemDescriptor& descriptor, const CableRef& cable) {
 class LinkHealthTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
         setenv("TT_METAL_OPERATION_TIMEOUT_SECONDS", "10", 1);
 
         expected_ = discover();

@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepared terms, direct scan and summaries with actual_end match physically trimmed native execution."""
+"""Prepared terms and summaries with actual_end match physically trimmed native execution."""
 
 import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -16,19 +16,18 @@ def _valid(tensor: ttnn.Tensor, length: int) -> torch.Tensor:
     return host[:, :length] if host.dim() == 3 else host[:, : length // 32]
 
 
-def test_padding_preparation_and_scan(device):
+def test_padding_preparation_and_summary(device):
     generator = torch.Generator().manual_seed(183)
     sequence, heads, width = 256, 2, 32
     q, k, v = [torch.randn(1, sequence, heads * width, generator=generator).bfloat16() for _ in range(3)]
     gate = (-0.02 * torch.rand(q.shape, generator=generator)).bfloat16()
     beta = torch.randn(1, sequence, heads, generator=generator).bfloat16()  # pre-sigmoid logits
-    initial = 0.02 * torch.randn(heads, width, width, generator=generator)
 
     def upload(value, dtype):
         return ttnn.from_torch(value, device=device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
 
     inputs = [upload(t, ttnn.bfloat16) for t in (q, k, v, gate)]
-    beta_tt, initial_tt = upload(beta, ttnn.bfloat16), upload(initial, ttnn.float32)
+    beta_tt = upload(beta, ttnn.bfloat16)
 
     def scalar(value):
         return ttnn.from_torch(
@@ -41,13 +40,10 @@ def test_padding_preparation_and_scan(device):
         prepared = ttnn.experimental.kda.prepare_chunk_recurrence(
             *inputs, beta_tt, heads, actual_start=start_bound, actual_end=end_bound
         )
-        output, state = ttnn.experimental.kda.recurrent_chunk_scan(
-            *prepared, initial_tt, actual_start=start_bound, actual_end=end_bound, tail_entry_states=initial_tt
-        )
         summary = ttnn.experimental.kda.summarize_chunk_recurrence(
             *prepared, actual_start=start_bound, actual_end=end_bound
         )
-        return (*prepared, output, state, summary)
+        return (*prepared, summary)
 
     for _ in range(2):
         for tensor in run():
@@ -66,14 +62,10 @@ def test_padding_preparation_and_scan(device):
             expected_terms = ttnn.experimental.kda.prepare_chunk_recurrence(
                 *trimmed, trimmed_beta, heads, actual_start=start
             )
-            expected_output, expected_state = ttnn.experimental.kda.recurrent_chunk_scan(
-                *expected_terms, initial_tt, actual_start=start, tail_entry_states=initial_tt
-            )
             expected_summary = ttnn.experimental.kda.summarize_chunk_recurrence(*expected_terms, actual_start=start)
-            for observed, expected in zip(outputs[:8], (*expected_terms, expected_output), strict=True):
+            for observed, expected in zip(outputs[:-1], expected_terms, strict=True):
                 torch.testing.assert_close(_valid(observed, length), ttnn.to_torch(expected), rtol=0, atol=0)
-            torch.testing.assert_close(ttnn.to_torch(outputs[8]), ttnn.to_torch(expected_state), rtol=0, atol=0)
-            torch.testing.assert_close(ttnn.to_torch(outputs[9]), ttnn.to_torch(expected_summary), rtol=0, atol=0)
+            torch.testing.assert_close(ttnn.to_torch(outputs[-1]), ttnn.to_torch(expected_summary), rtol=0, atol=0)
             # Rebind cached programs to fresh scalar addresses while the captured
             # scalars describe a different length. Stale addresses cannot pass.
             source = scalar(sequence)
@@ -81,24 +73,23 @@ def test_padding_preparation_and_scan(device):
             ttnn.deallocate(source)
             fresh_start, fresh_end = scalar(1024), scalar(1024 + length)
             rebound = run(fresh_start, fresh_end)
-            for observed, expected in zip(rebound[:8], (*expected_terms, expected_output), strict=True):
+            for observed, expected in zip(rebound[:-1], expected_terms, strict=True):
                 torch.testing.assert_close(_valid(observed, length), ttnn.to_torch(expected), rtol=0, atol=0)
-            torch.testing.assert_close(ttnn.to_torch(rebound[8]), ttnn.to_torch(expected_state), rtol=0, atol=0)
-            torch.testing.assert_close(ttnn.to_torch(rebound[9]), ttnn.to_torch(expected_summary), rtol=0, atol=0)
+            torch.testing.assert_close(ttnn.to_torch(rebound[-1]), ttnn.to_torch(expected_summary), rtol=0, atol=0)
             for tensor in (*rebound, fresh_start, fresh_end):
                 ttnn.deallocate(tensor)
-            for tensor in (*trimmed, trimmed_beta, *expected_terms, expected_output, expected_state, expected_summary):
+            for tensor in (*trimmed, trimmed_beta, *expected_terms, expected_summary):
                 ttnn.deallocate(tensor)
     finally:
         ttnn.release_trace(device, trace)
-        for tensor in (*outputs, *inputs, beta_tt, initial_tt, start, end):
+        for tensor in (*outputs, *inputs, beta_tt, start, end):
             ttnn.deallocate(tensor)
 
 
 _PREPARED_TERMS = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv")
 # Terms whose rows are query rows. A padded query row only reaches its own row of
 # these terms, and padded output rows are unspecified, so only valid rows compare.
-_QUERY_ROW_TERMS = frozenset({"q_decay", "intra", "output"})
+_QUERY_ROW_TERMS = frozenset({"q_decay", "intra"})
 
 
 def test_padding_unaligned_end_ignores_padding_values(device):
@@ -118,7 +109,6 @@ def test_padding_unaligned_end_ignores_padding_values(device):
     q, k, v = [torch.randn(1, sequence, heads * width, generator=generator).bfloat16() for _ in range(3)]
     gate = (-0.02 * torch.rand(q.shape, generator=generator)).bfloat16()
     beta = torch.randn(1, sequence, heads, generator=generator).bfloat16()  # pre-sigmoid logits
-    initial = 0.02 * torch.randn(heads, width, width, generator=generator)
     fills = {"zero": 0.0, "nan": float("nan"), "inf": float("inf"), "large": 1e30, "random": None}
 
     def upload(value, dtype):
@@ -142,31 +132,26 @@ def test_padding_unaligned_end_ignores_padding_values(device):
         return padded, padded_beta
 
     inputs = [upload(t, ttnn.bfloat16) for t in (q, k, v, gate)]
-    beta_tt, initial_tt = upload(beta, ttnn.bfloat16), upload(initial, ttnn.float32)
+    beta_tt = upload(beta, ttnn.bfloat16)
     start, end = scalar(0), scalar(sequence)
 
     def run(flat, beta_input, end_bound):
-        """Return named results: prepared terms, scan output and state, head summaries."""
+        """Return named results: prepared terms and head summaries."""
         prepared = ttnn.experimental.kda.prepare_chunk_recurrence(
             *flat, beta_input, heads, actual_start=start, actual_end=end_bound
-        )
-        output, state = ttnn.experimental.kda.recurrent_chunk_scan(
-            *prepared, initial_tt, actual_start=start, actual_end=end_bound, tail_entry_states=initial_tt
         )
         summaries = ttnn.experimental.kda.summarize_chunk_recurrence(
             *prepared, actual_start=start, actual_end=end_bound
         )
         return {
             **dict(zip(_PREPARED_TERMS, prepared, strict=True)),
-            "output": output,
-            "state": state,
             "summaries": summaries,
         }
 
     def comparable(name, tensor, length):
         """The defined part of a result: valid chunks, and valid rows of query-row terms."""
         host = ttnn.to_torch(tensor)
-        if name in ("state", "summaries"):
+        if name == "summaries":
             return host
         if host.dim() == 3:
             return host[:, :length]
@@ -213,5 +198,5 @@ def test_padding_unaligned_end_ignores_padding_values(device):
                     )
     finally:
         ttnn.release_trace(device, trace)
-        for tensor in (*observed.values(), *inputs, beta_tt, initial_tt, start, end):
+        for tensor in (*observed.values(), *inputs, beta_tt, start, end):
             ttnn.deallocate(tensor)

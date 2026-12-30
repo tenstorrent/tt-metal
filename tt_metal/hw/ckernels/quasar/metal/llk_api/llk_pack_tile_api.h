@@ -58,14 +58,14 @@ inline std::uint32_t get_output_tile_index(std::uint8_t output_id, std::uint32_t
 
     if constexpr (out_of_order_output) {
         // Consecutive tiles of a batch are stride_size_tiles entries apart, so step a full stride per tile (#56194).
-        l1_tile_index = wr_entry_idx + output_tile_index * stride_size_tiles;
+        l1_tile_index = dfb_ring_entry(local_dfb_interface, wr_entry_idx + output_tile_index * stride_size_tiles);
     } else {
         if constexpr (untilize) {
             // TODO: uplift this option from BBE
         } else {
             // In-order packing: use wr_entry_ptr as the incrementing tile offset, stepping a full stride
             // per tile (#56194).
-            l1_tile_index = wr_entry_idx + local_dfb_interface.wr_entry_ptr;
+            l1_tile_index = dfb_ring_entry(local_dfb_interface, wr_entry_idx + local_dfb_interface.wr_entry_ptr);
             local_dfb_interface.wr_entry_ptr += stride_size_tiles;
         }
     }
@@ -178,7 +178,8 @@ inline void llk_pack_block(std::uint32_t start_tile_index, std::uint32_t pack_ou
     LLK_ASSERT(
         start_tile_index < capacity && ntiles <= capacity - start_tile_index,
         "Pack block exceeds the current DEST section capacity");
-    if (local_dfb_interface.stride_size_tiles == 1) {
+    // One launch writes consecutive entries, so a bank-major block (out of page order) is packed tile by tile below.
+    if (local_dfb_interface.stride_size_tiles == 1 && !dfb_block_is_permuted(local_dfb_interface)) {
         const std::uint32_t l1_tile_index =
             get_output_tile_index<false /* out_of_order_output */, false /* untilize */>(
                 output_id, 0 /* output_tile_index */);

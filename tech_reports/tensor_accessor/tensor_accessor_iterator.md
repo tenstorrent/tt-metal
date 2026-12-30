@@ -65,13 +65,13 @@ for (const auto& page_src : pages_src) {
 ```
 
 ### Note on NOC Address Computation ⚠️
-`tensor_accessor.get_noc_addr(...)` can be quite expensive, but when using the iterator, `page.noc_addr()` returns a precomputed address. Actual address calculation is done in `PagesAddressIterator::operator++`.
+On the software path, `page.noc_addr()` returns the address precomputed by `PagesAddressIteratorSharded::operator++` or `PagesAddressIteratorInterleaved::operator++`. When the accessor's transfers are served by the hardware address generator (a bound accessor on Quasar with the ATT backend), the iterator defers this computation and `noc_addr()` computes the address on demand; prefer passing the page directly to `noc.async_read`/`noc.async_write`. Unbound accessors and the software fallback still return a precomputed address.
 
 ### Note on Padding ⚠️
 In case of a sharded tensor where the tensor shape is not divisible by the shard shape, the tensor shape is padded. The Pages Iterator iterates over **logical** pages, so padded pages are ignored.
 
 ### Advanced Usage 🔧
-The pages iterator is a `std::forward_iterator_tag` iterator. But if you need to access pages in a more complex way, you can increment with any positive step, like this (strided write example):
+The pages iterator supports `++` and `+= n` (n > 0). If you need to access pages in a more complex way, you can increment with any positive step, like this (strided write example):
 ```C++
 auto pages = tensor_accessor.pages(/*start_page_id=*/0, /*end_page_id=*/tensor_volume);
 auto page = pages.begin();
@@ -178,12 +178,14 @@ Since `TensorAccessor` abstracts away the tensor specification, we essentially n
 We can create a very simple generic kernel that works on any kind of input with the help of `TA.pages(...)`.
 
 - On the [host side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/nd_reshard_program_factory.cpp#L13), we simply split all pages that need to be copied evenly between cores (core 0: [0 : n_pages / n_cores], core 1: [n_pages / n_cores : n_pages / n_cores*2], ... core n: [n_pages / n_cores * (n_cores - 1) : n_pages]).
-- On the [device side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp#L9), we create a Pages Iterator over a given range of pages for a given core.
+- On the [device side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp#L9), each core copies its assigned range of pages. The snippets below show a Pages Iterator over that range.
   - The reader reads pages from the input tensor and pushes them into a CB
   - The writer pops pages from the CB and writes them to the output tensor
 
 <details>
 <summary>Kernels code:</summary>
+
+> **Note:** The snippets below illustrate an earlier implementation and use the pre-Metal 2.0 dataflow API. Current main uses the Metal 2.0 API (`get_arg(args::...)`, `TensorAccessor(tensor::input)`, `DataflowBuffer`, `noc.async_read(...)`/`noc.async_write(...)`); see the current [reader](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp) and [writer](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_writer.cpp).
 
 **Reader**
 ```C++

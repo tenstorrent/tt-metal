@@ -32,16 +32,10 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    marker_chips,
-    merge_device_mismatch_markers,
-    mismatch_report,
-)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
@@ -59,7 +53,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params, moe_block_fabric_payload_size
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import _SPARSE_MLA_OVERLAP_GATHER_ROWS, per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import get_block_timings, reset_block_timings
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
@@ -83,6 +77,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     unrotate_cache_layer,
     write_sharded_rows,
 )
+from tt_py_test_utils_common.measure.determinism import marker_chips, merge_device_mismatch_markers, mismatch_report
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -101,7 +96,7 @@ GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 def _glm_payload():
     """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
     tt/moe_impl.py: its split row's payload, 6208 B)."""
-    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+    return moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _k3_device_params():
@@ -110,7 +105,7 @@ def _k3_device_params():
     return moe_block_device_params(
         KimiK3Config,
         fabric2d_device_params(
-            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
             l1_small_size=KimiK3Config.L1_SMALL_SIZE,
             trace_region_size=256 * 1024 * 1024,
             fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
@@ -1226,72 +1221,6 @@ def run_chunked_transformer_updated(
     if isinstance(transformer, TtKimiK3Transformer) and transformer.kda_states is None:
         attach_kda_states(mesh_device, transformer, sp_axis=sp_axis, tp_axis=tp_axis)
 
-    # Production overlap qualification asks this full-model harness to prove that the requested profile
-    # reached every eligible indexer layer. This is opt-in so ordinary model/perf sweeps keep their existing
-    # behavior, while the checked qualification driver cannot report a win from two accidentally identical
-    # serial runs (or from only a subset of the GLM-5.3 full-indexer layers).
-    expected_overlap_profile = os.environ.get("TT_PREFILL_EXPECT_SPARSE_MLA_OVERLAP_PROFILE")
-    profile_call_counts = None
-    if expected_overlap_profile is not None:
-        expected_overlap_profile = expected_overlap_profile.lower()
-        worker_grid = mesh_device.compute_with_storage_grid_size()
-        eligible_layers = [
-            layer.mla.layer_idx
-            for layer in transformer.layers
-            if layer.mla._has_indexer and not layer.mla.kv_only and not layer.mla._indexer_reuse
-        ]
-        active = [
-            (layer.mla.layer_idx, layer.mla._sparse_mla_overlap)
-            for layer in transformer.layers
-            if layer.mla._sparse_mla_overlap is not None
-        ]
-        if expected_overlap_profile in ("", "0", "off", "none"):
-            assert not active, f"expected serialized sparse MLA, but overlap is active on {[idx for idx, _ in active]}"
-            observed_profile = "off"
-            observed_topk_cores = worker_grid.x * worker_grid.y
-            observed_gather_cores = 0
-        else:
-            active_layers = [idx for idx, _ in active]
-            assert active_layers == eligible_layers, (
-                f"profile {expected_overlap_profile!r}: expected overlap on eligible layers {eligible_layers}, "
-                f"got {active_layers}"
-            )
-            assert active, f"profile {expected_overlap_profile!r} did not create overlap resources"
-            profiles = {resources.profile for _, resources in active}
-            topk_cores = {resources.topk_core_grid.num_cores() for _, resources in active}
-            gather_cores = {resources.gather_core_grid.num_cores() for _, resources in active}
-            assert profiles == {expected_overlap_profile}, profiles
-            gather_rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS  # the worker rows below the Ethernet row
-            assert topk_cores == {worker_grid.x * (worker_grid.y - gather_rows)}, topk_cores
-            assert gather_cores == {worker_grid.x * gather_rows}, gather_cores
-            observed_profile = next(iter(profiles))
-            observed_topk_cores = next(iter(topk_cores))
-            observed_gather_cores = next(iter(gather_cores))
-        logger.info(
-            f"SPARSE_MLA_PROFILE_ASSERT variant={variant.name} expected={observed_profile} "
-            f"active_layer_count={len(active)} "
-            f"eligible_layer_count={len(eligible_layers)} worker_grid={worker_grid.x}x{worker_grid.y} "
-            f"mesh={sp}x{tp} topk_cores={observed_topk_cores} gather_cores={observed_gather_cores}"
-        )
-
-        # Count the actually dispatched serial/overlap branches per eligible layer. Construction-time
-        # resource checks alone would miss a future runtime fallback after model initialization.
-        profile_call_counts = {layer_idx: {"serial": 0, "overlap": 0} for layer_idx in eligible_layers}
-
-        def counted_call(method, layer_idx, path):
-            def wrapped(*args, **kwargs):
-                profile_call_counts[layer_idx][path] += 1
-                return method(*args, **kwargs)
-
-            return wrapped
-
-        for layer in transformer.layers:
-            if layer.mla.layer_idx not in profile_call_counts:
-                continue
-            layer.mla._indexer.forward = counted_call(layer.mla._indexer.forward, layer.mla.layer_idx, "serial")
-            layer.mla._sparse_chunked_attn_overlapped = counted_call(
-                layer.mla._sparse_chunked_attn_overlapped, layer.mla.layer_idx, "overlap"
-            )
     ttnn.synchronize_device(mesh_device)
     gc.collect()
     profiler.end("tt_transformer_creation")
@@ -1619,7 +1548,7 @@ def run_chunked_transformer_updated(
             # Compare the whole cache the iteration just wrote, exactly. PCC rounds away a single flipped element
             # in num_layers x seq x kvpe; an exact compare does not. The cache is the right surface because it is
             # what every later chunk attends to, so a write landing out of order inside the replay shows up here
-            # even when the final hidden state looks fine. On device (tests/measure/determinism.py): each iteration's
+            # even when the final hidden state looks fine. On device (tt_py_test_utils_common/measure/determinism.py): each iteration's
             # cache is copied into its own buffer, and every copy is compared with iteration 0's after the last one.
             ttnn.copy(det_storage, det_copies[it])
         # Drop iter 0's per-layer MLA/FFN samples (the compile iteration), same as the chunk-time table.
@@ -1649,24 +1578,6 @@ def run_chunked_transformer_updated(
         logger.success(
             f"[determinism] replay bit-identical across {num_iters} iterations "
             f"(num_layers={num_layers}, n_chunks={n_chunks}, use_trace={use_trace})"
-        )
-
-    if profile_call_counts is not None:
-        expected_calls_per_layer = n_chunks * num_iters
-        serial_counts = [counts["serial"] for counts in profile_call_counts.values()]
-        overlap_counts = [counts["overlap"] for counts in profile_call_counts.values()]
-        if expected_overlap_profile in ("", "0", "off", "none"):
-            assert serial_counts and set(serial_counts) == {expected_calls_per_layer}, serial_counts
-            assert set(overlap_counts) == {0}, overlap_counts
-            observed_profile = "off"
-        else:
-            assert set(serial_counts) == {0}, serial_counts
-            assert overlap_counts and set(overlap_counts) == {expected_calls_per_layer}, overlap_counts
-            observed_profile = expected_overlap_profile
-        logger.info(
-            f"SPARSE_MLA_EXECUTION_ASSERT expected={observed_profile} "
-            f"eligible_layer_count={len(profile_call_counts)} calls_per_layer={expected_calls_per_layer} "
-            f"serial_calls={sum(serial_counts)} overlap_calls={sum(overlap_counts)}"
         )
 
     profiler.end("total_test_time")
@@ -2158,16 +2069,8 @@ def run_chunked_transformer_padded_trace(
     Each mode runs a single pass and asserts its per-layer KV-cache PCC (vs the golden) meets
     LAYER_PCC_THRESHOLD for the asserted layer depth.
 
-    All three modes DO exercise padding-aware MoE (they did not while the trace layer force-disabled it
-    by clearing actual_isl), and they cover both producers of the padding config:
-      * "scalar" builds it on HOST (build_padding_config, rotated branch: metadata=None with a real
-        partial actual_isl and actual_start). `splits` repeats ISLs at different starts (e.g. 5120 at
-        10240/20480/35168), so this also covers the build_padding_config memo being keyed on
-        actual_start -- keying on actual_isl alone silently reused the first chunk's rotated config.
-      * "eager"/"traced" build it ON DEVICE (moe_padding_config) from the actual_start/actual_end
-        metadata tensors. They pass actual_isl=CHUNK, which now only flags padding awareness as ON --
-        the real per-chunk bound comes from those tensors, which is what makes ONE capture replay
-        correctly across chunks."""
+    The MoE block reads the bounds from host scalars in scalar mode and from the device metadata
+    in eager and traced modes. Replay must follow the new bounds for each split."""
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)

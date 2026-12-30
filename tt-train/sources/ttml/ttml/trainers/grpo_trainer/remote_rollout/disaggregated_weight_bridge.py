@@ -29,6 +29,7 @@ Rollout side (:class:`DisaggregatedWeightReceiver`):
 
 from __future__ import annotations
 
+import errno
 import http.client
 import logging
 import time
@@ -46,6 +47,7 @@ from .weight_table import (
     build_weight_chunk_table,
     extract_weight_manifest,
     validate_weight_tensor,
+    verify_matching_weight_table_layout,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,15 @@ class WeightTransferStats:
     response: Dict[str, Any]
 
 
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Return True when ``exc`` proves the TCP connection was refused before reaching the server."""
+    if isinstance(exc, ConnectionRefusedError) or getattr(exc, "errno", None) == errno.ECONNREFUSED:
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            return True
+    return False
 def wait_for_transfer_service(
     transfer_url: str, *, timeout_s: float = 120.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
@@ -86,7 +97,19 @@ def wait_for_transfer_service(
 
 
 class DisaggregatedWeightSender:
-    """Trainer-side weight publisher backed by the disaggregated transfer HTTP API."""
+    """Trainer-side weight publisher backed by the disaggregated transfer HTTP API.
+
+    Unsettled migration lifecycle:
+      If a ``POST /migrate`` times out, drops mid-flight, or returns
+      ``settled=False``, :attr:`unsettled_migration_id` records the migration
+      ID and fences both ``send_weights()`` (preventing pad overwrites) and
+      ``close()`` (retaining DRAM pads so an active device transfer cannot read
+      freed memory). Connection-refused errors never set this fence because the
+      request never reached the transfer service. To clear an unsettled fence,
+      call :meth:`wait_settled` (when the transfer service exposes
+      ``GET /migrations/<id>``) or confirm out-of-band that the transfer service
+      has stopped and call ``abandon_unsettled_migration(confirmed_stopped=True)``.
+    """
 
     def __init__(
         self,
@@ -141,6 +164,83 @@ class DisaggregatedWeightSender:
             self.summary.total_bytes / (1024 * 1024),
             pb_path,
         )
+
+    @property
+    def unsettled_migration_id(self) -> Optional[int]:
+        """Migration ID that may still be reading staging pads, or ``None`` if settled."""
+        return self._unsettled_migration_id
+
+    @property
+    def layout_digest(self) -> str:
+        """Canonical SHA-256 weight table layout digest for sender/receiver handshakes."""
+        return self.summary.layout_digest
+
+    def verify_receiver_layout(self, receiver_layout_digest: Optional[str]) -> None:
+        """Verify that a receiver's weight table layout digest matches this sender."""
+        verify_matching_weight_table_layout(
+            self.summary.layout_digest,
+            receiver_layout_digest,
+            context="DisaggregatedWeightSender",
+        )
+
+    def abandon_unsettled_migration(self, *, confirmed_stopped: bool = False) -> None:
+        """Clear the unsettled migration fence after confirming out-of-band that transfers stopped."""
+        if confirmed_stopped is not True:
+            raise ValueError(
+                "abandon_unsettled_migration requires confirmed_stopped=True after verifying "
+                "the transfer service is no longer reading staging DRAM pads"
+            )
+        if self._unsettled_migration_id is not None:
+            logger.warning(
+                "Clearing unsettled migration fence for migration_id=%d (caller confirmed transfer stopped).",
+                self._unsettled_migration_id,
+            )
+            self._unsettled_migration_id = None
+
+    def wait_settled(self, *, timeout_s: float = 30.0, poll_interval_s: float = 0.25) -> bool:
+        """Poll ``GET {transfer_url}/migrations/{id}`` until the unsettled migration settles.
+
+        Returns ``True`` when no migration is unsettled (clearing the fence),
+        or ``False`` if ``timeout_s`` elapses while still unsettled. Raises
+        ``RuntimeError`` if the transfer service does not implement the status
+        endpoint (HTTP 404/405), in which case callers must stop the transfer
+        service and call ``abandon_unsettled_migration(confirmed_stopped=True)``.
+        """
+        if self._unsettled_migration_id is None:
+            return True
+        timeout_f = float(timeout_s)
+        poll_f = float(poll_interval_s)
+        if timeout_f < 0:
+            raise ValueError(f"timeout_s must be >= 0, got {timeout_s!r}")
+        if poll_f < 0:
+            raise ValueError(f"poll_interval_s must be >= 0, got {poll_interval_s!r}")
+
+        mid = self._unsettled_migration_id
+        url = f"{self.transfer_url}/migrations/{mid}"
+        deadline = time.monotonic() + timeout_f
+        while True:
+            remaining = deadline - time.monotonic()
+            probe_timeout = min(5.0, max(0.01, remaining)) if timeout_f > 0 else 5.0
+            try:
+                parsed = http_json(url, method="GET", timeout_s=probe_timeout, expected_status=200, strict_json=True)
+                settled = parsed.get("settled")
+                status = parsed.get("status")
+                if settled is True or (settled is not False and status in ("SUCCESSFUL", "FAILED", "CANCELLED")):
+                    self._unsettled_migration_id = None
+                    return True
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 405):
+                    raise RuntimeError(
+                        f"Transfer service at {self.transfer_url} does not expose GET /migrations/{mid} "
+                        f"(HTTP {cause.code}); stop the transfer service and call "
+                        f"abandon_unsettled_migration(confirmed_stopped=True) to clear the fence."
+                    ) from cause
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(poll_f, remaining))
 
     def close(self) -> None:
         """Deallocate the staging DRAM pads unless a migration may still be reading them."""
@@ -249,10 +349,12 @@ class DisaggregatedWeightSender:
                 msg_compact = str(exc).replace(" ", "")
                 if '"settled":false' not in msg_compact:
                     self._unsettled_migration_id = None
-            elif cause is None or not isinstance(
-                cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
+            elif (
+                cause is None
+                or _is_connection_refused(cause)
+                or not isinstance(cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException))
             ):
-                # Unexpected HTTP status or invalid/non-object JSON came from an HTTP response.
+                # Unexpected HTTP status, invalid/non-object JSON, or ECONNREFUSED (never reached server).
                 self._unsettled_migration_id = None
             raise
         migrate_rpc_s = time.perf_counter() - t_mig
@@ -355,6 +457,11 @@ class DisaggregatedWeightReceiver:
             self.summary.total_bytes / (1024 * 1024),
             pb_path,
         )
+
+    @property
+    def layout_digest(self) -> str:
+        """Canonical SHA-256 weight table layout digest for sender/receiver handshakes."""
+        return self.summary.layout_digest
 
     def close(self) -> None:
         """Deallocate all staging DRAM pads."""

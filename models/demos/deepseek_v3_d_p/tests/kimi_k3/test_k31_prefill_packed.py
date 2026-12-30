@@ -36,10 +36,10 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
 * test_k31_real_moe_packed_traced_matches_eager: the traced-against-eager check on layers 0-4 with the model's own
   LatentMoE (the MoE block) on random weights, on the 4x4 stage, at two and at four chunks per forward. Four
   2,560-token chunks are the production forward: 2,560 MoE rows per SP chip, all of them real in one forward of the
-  schedule.
+  schedule. Partial forwards also run against a full-loop control.
+* test_k31_real_moe_packed_eager_warmup: a fresh eager runtime with one MoE layer, before any trace warmup.
 
-Synthetic weights. Every test but the last runs the dense-FFN stand-in for the MoE (synthetic.py): the MoE is K3's,
-covered by the K3 test, which needs the checkpoint's TTNN weight cache.
+Synthetic weights. Tests outside the real MoE cases use the dense-FFN stand-in from synthetic.py.
 """
 
 import gc
@@ -82,7 +82,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, to_mesh_order
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn, release_blocks
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -226,6 +226,10 @@ def _schedule4_full(mesh_device):
         [c if c.is_empty else PrefillChunk(c.slot_id, c.actual_start + C, c.actual_end + C) for c in chunks]
         for chunks in forwards
     ]
+    # Replay the two-chunk trace with a ragged first chunk followed by a full one.
+    # This is user 0's final chunk. Dropping its padding must not shift user 3's rows.
+    lengths[0] -= C - 705
+    later[-2][0] = PrefillChunk(0, 6 * C, 6 * C + 705)
     return [n + C for n in lengths], [[PrefillChunk(u, 0, C) for u in range(len(lengths))]] + later
 
 
@@ -612,7 +616,7 @@ def _assert_skip_captures(rt):
 
 def _count_moe_picks(monkeypatch):
     """Wrap the MoE block FFN to read, after every eager packed MoE call, how many (row, expert) picks its planner
-    counted: each chip's own experts' slice of the head's per-expert counts, summed over the mesh. A list, one total
+    counted: each chip's own experts' slice of the head's per-expert counts, summed over the mesh. A list of (chunks, picks)
     per MoE call. For a block that runs its forward in one call (`_assert_moe_runs_in_one_call`): with splits the
     head's counts hold the last split only."""
     calls = []
@@ -620,11 +624,21 @@ def _count_moe_picks(monkeypatch):
 
     def counting(self, x, *args, chunks=None, forward_chunks=None, **kwargs):
         assert chunks is not None, "this hook reads eager packed forwards only"
+        assert forward_chunks == len(chunks)
         y = call(self, x, *args, chunks=chunks, forward_chunks=forward_chunks, **kwargs)
         chips = self.mesh.get_num_devices()
         sp = tuple(self.mesh.shape)[self.options.sp_axis]
-        block = self._block(int(x.shape[-2]) * sp, forward_chunks if forward_chunks is not None else len(chunks))
+        chunk = stage_layout(self.mesh).chunk
+        assert x.shape[-2] * sp == chunk * kwargs["residual_chunks"]
+        block = self._block(chunk * forward_chunks, forward_chunks)
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
+        active = kwargs["active_chunks"]
+        head = block.last_head
+        assert head.active_blocks * forward_chunks == active * head.row_blocks
+        if forward_chunks == 4:
+            # Two and four live chunks use pairs. Odd prefixes need single-chunk blocks.
+            group = 2 if active % 2 == 0 else 1
+            assert (head.row_blocks, head.active_blocks) == (forward_chunks // group, active // group)
         epc = self.dims.num_experts // chips
         # Device i holds the block's chip order[i] (the identity with SP on axis 0), experts
         # [order[i] * epc, (order[i] + 1) * epc).
@@ -632,11 +646,48 @@ def _count_moe_picks(monkeypatch):
         total = 0
         for i, d in enumerate(ttnn.get_device_tensors(block.last_head.counts)):
             total += int(ttnn.to_torch(d).reshape(-1)[order[i] * epc : (order[i] + 1) * epc].to(torch.int64).sum())
-        calls.append(total)
+        calls.append((active, total))
         return y
 
     monkeypatch.setattr(TtMoEBlockFfn, "__call__", counting)
     return calls
+
+
+def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkeypatch):
+    """Check the MoE loop bound and the AttnRes width independently after a longer replay."""
+    assert model._compact_attn_res
+    layout = stage_layout(mesh_device)
+    sp = mesh_device.shape[layout.sp_axis]
+    capacity = model.forward_chunks
+    call = MoEBlock.__call__
+
+    def run_all_blocks(self, x, weights, **kwargs):
+        # Keep the shorter launch's grouping so only the loop limit changes.
+        kwargs["live_chunks"] = capacity
+        kwargs["allow_grouping"] = capacity == 4 and active == 2
+        return call(self, x, weights, **kwargs)
+
+    for active in reversed(range(1, capacity)):
+        chunks = [PrefillChunk(0, 0, 705)]
+        chunks.extend(PrefillChunk(i, 0, layout.chunk) for i in range(1, active))
+        chunks += [PrefillChunk(0, 0, 0)] * (capacity - active)
+        # All runs start at zero, resetting the slots' carries.
+        small = _forward(model, caches, mesh_device, chunks, streams)
+        with monkeypatch.context() as patch:
+            patch.setattr(MoEBlock, "__call__", run_all_blocks)
+            full = _forward(model, caches, mesh_device, chunks, streams)
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_compact_attn_res", False)
+            wide = _forward(model, caches, mesh_device, chunks, streams)
+        for k, chunk in enumerate(chunks[:active]):
+            a, b = (_chunk_rows(out, k, capacity, chunk, sp, layout.chunk) for out in (small, full))
+            assert torch.isfinite(a).all() and torch.equal(a, b), f"{active} active chunks, chunk {k} vs full loop"
+            # AttnRes rounds differently across batch shapes, as in the one-chunk comparison above.
+            ref = _chunk_rows(wide, k, capacity, chunk, sp, layout.chunk)
+            assert torch.isfinite(ref).all()
+            pcc = _pcc(a, ref)
+            logger.info(f"[AttnRes] {active} active chunks, chunk {k} vs full width PCC {pcc:.8f}")
+            assert pcc >= PACKED_OUTPUT_PCC, f"{active} active chunks, chunk {k} vs full width PCC {pcc}"
 
 
 def _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks):
@@ -647,7 +698,9 @@ def _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks):
     tokens = forward_chunks * layout.chunk
     for layer in model.layers:
         if getattr(layer, "moe_block", False):
+            assert len(layer.ffn._by_block) == len(layer.ffn._heads) == len(layer.ffn._routed_w) == 1
             block = layer.ffn._block(tokens, forward_chunks)
+            assert block.row_blocks == forward_chunks
             assert block.splits == 1, (
                 f"layer {layer.layer_idx}: the MoE block does not fit a forward of {forward_chunks} chunks "
                 f"({tokens // mesh_device.shape[layout.sp_axis]} rows per SP chip) in one call; it runs as "
@@ -798,8 +851,12 @@ def _traced_matches_eager(
             del picks[:]
             eager_forward(ref, lambda s: s - num_users, **refs_of(ref, lambda s: s - num_users))
             if real_moe:
-                want = sum(c.actual_end - c.actual_start for c in chunks) * KimiK31Config.NUM_EXPERTS_PER_TOKEN
-                logger.info(f"[moe picks] eager forward {f}: the planner counted {picks} per MoE call, want {want}")
+                active = sum(not c.is_empty for c in chunks)
+                want = (
+                    active,
+                    sum(c.actual_end - c.actual_start for c in chunks) * KimiK31Config.NUM_EXPERTS_PER_TOKEN,
+                )
+                logger.info(f"[moe picks] eager forward {f}: (chunks, picks) per MoE call {picks}, want {want}")
                 assert len(picks) == moe_layers, f"eager forward {f}: {len(picks)} MoE calls, {moe_layers} MoE layers"
                 if picks != [want] * moe_layers:
                     failures.append(f"eager forward {f}: MoE picks per call {picks}, want {want}")
@@ -828,6 +885,8 @@ def _traced_matches_eager(
             cross = _pcc(state[(kv_layer, "kvpe")][0], state[(kv_layer, "kvpe")][3])
             assert cross < DISTINCT_USERS_MAX_PCC, f"users A and D hold the same KV (PCC {cross:.6f})"
         assert not failures, f"[traced] {len(failures)} mismatch(es):\n" + "\n".join(failures)
+        if real_moe:
+            _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkeypatch)
     finally:
         _release_runtimes([(rt, caches)])
         if real_moe:
@@ -920,6 +979,49 @@ def test_k31_real_moe_packed_traced_matches_eager(mesh_device, device_params, fo
     _traced_matches_eager(mesh_device, device_params, schedule, REAL_MOE_LAYERS, KimiK31Config, monkeypatch)
 
 
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("mesh_device, device_params", REAL_MOE_PLACEMENTS, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize("forward_chunks", [3, 4])
+def test_k31_real_moe_packed_eager_warmup(mesh_device, device_params, forward_chunks, monkeypatch):
+    """Warm the full pack first, as eager serving does, then use all occupancies without compiling on demand."""
+    mesh_device.enable_program_cache()
+    chunk = stage_layout(mesh_device).chunk
+    sd = synthetic_state_dict(0, 2, moe_chips=mesh_device.get_num_devices())
+    rt, caches = _runtime(
+        mesh_device,
+        device_params,
+        sd,
+        0,
+        2,
+        2,
+        forward_chunks,
+        False,
+        forward_chunks=forward_chunks,
+        model_cfg=KimiK31Config,
+    )
+    try:
+        rt.compile(caches)
+        _assert_moe_runs_in_one_call(rt.model, mesh_device, forward_chunks)
+        programs = mesh_device.num_program_cache_entries()
+        streams = _streams(forward_chunks, chunk)
+        picks = _count_moe_picks(monkeypatch)
+        full_chunks = [(chunk,) * n for n in range(1, forward_chunks + 1)]
+        for sizes in [(705, chunk), (1344,), *full_chunks, (1,)]:
+            chunks = [PrefillChunk(i, 0, size) for i, size in enumerate(sizes)]
+            chunks += [PrefillChunk(0, 0, 0)] * (forward_chunks - len(sizes))
+            tokens = _chunk_tokens(chunks, streams, lambda s: s, chunk)
+            picks.clear()
+            rt.prefill_forward(rt.make_forward_input(tokens, [0] * forward_chunks), caches, chunks)
+            assert picks == [(len(sizes), sum(sizes) * KimiK31Config.NUM_EXPERTS_PER_TOKEN)]
+        ttnn.synchronize_device(mesh_device)
+        assert mesh_device.num_program_cache_entries() == programs, "an eager request compiled a program"
+        monkeypatch.undo()  # The full-loop control deliberately overrides the live block count.
+        _assert_partial_moe_matches_full(rt.model, caches, mesh_device, streams, monkeypatch)
+    finally:
+        _release_runtimes([(rt, caches)])
+        release_blocks(mesh_device)
+
+
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
     "mesh_device, device_params",
@@ -927,11 +1029,13 @@ def test_k31_real_moe_packed_traced_matches_eager(mesh_device, device_params, fo
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
-    "traced, residual, forward_chunks",
-    [(False, "plain", 2), (True, "attnres", 2), (True, "attnres", 4)],
-    ids=["eager-plain", "traced", "traced-4-chunks"],
+    "traced, residual, forward_chunks, force_fallback",
+    [(False, "plain", 2, False), (True, "attnres", 2, False), (True, "attnres", 4, False), (True, "attnres", 4, True)],
+    ids=["eager-plain", "traced", "traced-4-chunks", "traced-fallback"],
 )
-def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced, residual, forward_chunks):
+def test_k31_packed_pipeline_matches_one_rank(
+    mesh_device, device_params, traced, residual, forward_chunks, force_fallback, monkeypatch
+):
     """Packed forwards over two pipeline ranks (layers 0-11, 12-15) with D2H acks from rank 0.
 
     Eager on the plain residual stream: every layer's KV, index keys and KDA carries on both ranks bit-exact against
@@ -939,7 +1043,10 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
     chunks per forward and at the production four: the ranks' replays into slots 0..3 bit-exact against the same two
     models run eagerly into slots 4..7, and so are the real rows of the handoff rank 0 sends for the first forward
     with one real chunk (its empty tail skips its attention). The ranks pass no indexer indices: each DSA layer runs
-    its own indexer, so the runner's PP split needs no supports_packed_forward_indexer_indices."""
+    its own indexer, so the runner's PP split needs no supports_packed_forward_indexer_indices.
+
+    The fallback receiver also runs a full-width eager reference with clean padding in slots 8..11. Its
+    state must match exactly. Across AttnRes widths use the same PCC check as the one-chunk comparison."""
     lengths, forwards = (_schedule if forward_chunks == 2 else _schedule4)(mesh_device)
     num_users = len(lengths)
     num_slots = num_users * (2 if traced else 1)
@@ -997,7 +1104,7 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             first,
             n,
             PIPELINE_LAYERS,
-            num_slots,
+            num_slots + num_users if force_fallback and first else num_slots,
             traced,
             runtime_cls,
             forward_chunks,
@@ -1016,6 +1123,9 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
         metadata_ring=True,
     )
     try:
+        if force_fallback:
+            # A receiver short of trace space runs its full trace even on a partial handoff.
+            monkeypatch.setattr(ranks[1][0], "_real_counts_with_empty_tail", lambda: [])
         for rt, caches in ranks:
             assert not rt.forwards_indexer_indices, "a K3.1 rank passes no indexer indices"
             rt.compile(caches)
@@ -1024,7 +1134,10 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             ranks[0][0].set_d2h_ack_service(d2h)
             for rt, caches in ranks:
                 rt.capture_trace(caches)
-                _assert_skip_captures(rt)
+                if force_fallback and rt is ranks[1][0]:
+                    assert not rt._controllers_by_real_count
+                else:
+                    _assert_skip_captures(rt)
             replays = [_count_replays(rt) for rt, _ in ranks]
             warm = _read_d2h_records(d2h, ranks[0][0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
@@ -1040,7 +1153,14 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             compiled[0] += mesh_device.num_program_cache_entries() - programs
             if traced and f == handoff_forward:
                 traced_handoff = _handoff_real_rows(mesh_device, out, chunks)
-            act = ttnn.clone(out)  # what the D2D socket delivers
+                # D2D transfers only the live prefix of each plane. Replace the
+                # rest with unrelated values to mimic an earlier, longer input.
+                rows = out.shape[2] // forward_chunks
+                prefix = ttnn.slice(out, [0, 0, 0, 0], [1, out.shape[1], rows, out.shape[3]])
+                act = ttnn.pad(prefix, [(0, 0), (0, 0), (0, out.shape[2] - rows), (0, 0)], 7.0)
+                ttnn.deallocate(prefix)
+            else:
+                act = ttnn.clone(out)
             if not traced:
                 ttnn.deallocate(out)
             programs = mesh_device.num_program_cache_entries()
@@ -1057,7 +1177,9 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             assert got == want, f"forward {f}: D2H records {got} != {want}"
 
         if traced:
-            assert replays == [_expected_replays(forwards)] * 2, f"replays by real-chunk count per rank {replays}"
+            expected = _expected_replays(forwards)
+            receiver = {forward_chunks: len(forwards)} if force_fallback else expected
+            assert replays == [expected, receiver], f"replays by real-chunk count per rank {replays}"
             assert compiled == [0, 0], f"traced forwards compiled programs, per rank: {compiled}"
             for f, chunks in enumerate(forwards):
                 shifted = [
@@ -1071,6 +1193,16 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
                     diff = (traced_handoff - _handoff_real_rows(mesh_device, h, shifted)).abs().max().item()
                     logger.info(f"[pipeline-traced] forward {f} ({chunks[0]}, empty tail): handoff diff {diff:.3e}")
                     assert diff == 0, f"forward {f}: the traced handoff's real rows differ from eager's by {diff:.3e}"
+                if force_fallback:
+                    wide = [
+                        c if c.is_empty else PrefillChunk(c.slot_id + num_slots, c.actual_start, c.actual_end)
+                        for c in chunks
+                    ]
+                    with monkeypatch.context() as patch:
+                        patch.setattr(rt1.model, "_compact_attn_res", False)
+                        wide_out = rt1.model.forward_packed(h, caches1.kvpe, wide, index_kv_cache=caches1.index)
+                        if wide_out is not None:
+                            ttnn.deallocate(wide_out)
                 out = rt1.model.forward_packed(h, caches1.kvpe, shifted, index_kv_cache=caches1.index)
                 ttnn.deallocate(h)
                 if out is not None:
@@ -1079,10 +1211,22 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
 
         failures = []
         for (rt, caches), (first, n) in zip(ranks, split):
-            state = _state(mesh_device, rt.model.schedule, first, n, caches, range(num_slots))
+            fallback = force_fallback and rt is rt1
+            slots = num_slots + num_users if fallback else num_slots
+            state = _state(mesh_device, rt.model.schedule, first, n, caches, range(slots))
             if traced:
+                if fallback:
+                    failures += _compare(
+                        "fallback vs clean full width",
+                        state,
+                        [(u + num_slots, u) for u in range(num_users)],
+                        exact=True,
+                    )
                 failures += _compare(
-                    f"pipeline-traced rank@{first}", state, [(u + num_users, u) for u in range(num_users)], exact=True
+                    f"pipeline-traced rank@{first}",
+                    state,
+                    [(u + num_users, u) for u in range(num_users)],
+                    exact=not fallback,
                 )
                 continue
             for key, per_slot in sorted(state.items()):

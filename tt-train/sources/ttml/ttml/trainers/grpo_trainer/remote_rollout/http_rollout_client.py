@@ -30,6 +30,7 @@ Error recovery:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from ttml.common.utils import repeat_interleave
 
 from .disaggregated_weight_bridge import DisaggregatedWeightSender, WeightTransferStats
 from .http_client import http_json, wait_for_http_health
-from .http_rollout_codec import generate_tokens, resolve_protocol, service_root_url
+from .http_rollout_codec import generate_tokens_with_mask, resolve_protocol, service_root_url
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +102,9 @@ class HttpRolloutClient:
         protocol: str = "auto",
         model_name: Optional[str] = None,
         agent_orchestrator_url: Optional[str] = None,
-        env_id: str = "calc",
+        env_id: Optional[str] = None,
         max_turns: int = 4,
+        max_workers: int = 32,
     ) -> None:
         if isinstance(num_generations, bool) or not isinstance(num_generations, int) or num_generations < 1:
             raise ValueError(f"num_generations must be an int >= 1, got {num_generations!r}")
@@ -114,13 +116,14 @@ class HttpRolloutClient:
             raise ValueError(f"max_completion_length must be an int >= 1, got {max_completion_length!r}")
         if float(request_timeout_s) <= 0:
             raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError(f"max_workers must be an int >= 1, got {max_workers!r}")
 
-        self.worker_url = worker_url.rstrip("/")
         self.worker_url = worker_url.rstrip("/")
         self._worker_root_url = service_root_url(self.worker_url)
         self.control_url = (control_url or self._worker_root_url).rstrip("/")
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
-        self._env_id = str(env_id)
+        self._env_id = str(env_id) if env_id is not None else None
         self._max_turns = int(max_turns)
         self.protocol = resolve_protocol(self.worker_url, protocol)
         self.model_name = model_name
@@ -131,6 +134,7 @@ class HttpRolloutClient:
         self._top_k = int(top_k)
         self._top_p = float(top_p)
         self._request_timeout_s = float(request_timeout_s)
+        self._max_workers = max_workers
 
         self._pushed_once: bool = False
         self._version_offset: int = 0
@@ -151,13 +155,14 @@ class HttpRolloutClient:
         self, prompt_ids: List[int], *, check_version_match: bool = True
     ) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
         if self.agent_orchestrator_url is not None:
-            payload = {
+            payload: Dict[str, Any] = {
                 "input_ids": [int(t) for t in prompt_ids],
                 "sampling_params": self._sampling_params(),
-                "env_id": self._env_id,
                 "max_turns": self._max_turns,
                 "max_completion_length": self._max_completion_length,
             }
+            if self._env_id is not None:
+                payload["env_id"] = self._env_id
             resp = http_json(
                 f"{self.agent_orchestrator_url}/v1/rollout/episode",
                 payload,
@@ -201,7 +206,7 @@ class HttpRolloutClient:
                         )
             return output_ids, logprobs, raw_ver, loss_mask
 
-        output_ids, logprobs, wver = generate_tokens(
+        return generate_tokens_with_mask(
             self.worker_url,
             prompt_ids,
             self._sampling_params(),
@@ -209,58 +214,99 @@ class HttpRolloutClient:
             model_name=self.model_name,
             timeout_s=self._request_timeout_s,
         )
-        return output_ids, logprobs, wver, None
 
-    def remote_generate(self, prompts: List[List[int]], *, check_version_match: bool = True) -> Tuple[Any, ...]:
-        """Generate ``num_generations`` completions per prompt.
+    def remote_generate(
+        self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
+    ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
+        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``.
 
-        Returns ``(completions, logprobs, version)`` for single-turn rollouts,
-        or ``(completions, logprobs, version, token_masks)`` when an
-        ``agent_orchestrator_url`` is configured for multi-turn episodes.
+        When ``check_version_match`` is ``True`` (sync mode), all sequences in
+        the batch must report the same logical version matching the last pushed
+        version. When ``False`` (async mode, where a background commit can land
+        between concurrent requests), returns ``min(logical_versions)`` as a
+        conservative staleness bound while still requiring every response to
+        carry a valid integer ``weight_version``.
+
+        When ``daemon_threads`` is ``True`` (used by async rollout producers),
+        generation requests run on daemon ``threading.Thread`` instances bounded
+        by ``max_workers`` rather than ``ThreadPoolExecutor`` so interpreter exit
+        never hangs waiting on an in-flight request against a paused worker.
         """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
-            if self.agent_orchestrator_url is not None:
-                return [], [], self._last_logical_version, []
-            return [], [], self._last_logical_version
+            return [], [], self._last_logical_version, ([] if self.agent_orchestrator_url is not None else None)
 
-        pool = ThreadPoolExecutor(max_workers=total)
-        futures = [pool.submit(self._generate_one, p, check_version_match=check_version_match) for p in repeated_prompts]
-        try:
-            results = [f.result() for f in futures]
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+        max_workers = min(total, self._max_workers)
+        if daemon_threads:
+            sem = threading.Semaphore(max_workers)
+            results_buf: List[Optional[Tuple[List[int], List[float], int, Optional[List[float]]]]] = [None] * total
+            errors: List[Optional[BaseException]] = [None] * total
+
+            def _run(idx: int, prompt_ids: List[int]) -> None:
+                try:
+                    with sem:
+                        results_buf[idx] = self._generate_one(prompt_ids, check_version_match=check_version_match)
+                except BaseException as exc:  # noqa: BLE001
+                    errors[idx] = exc
+
+            threads = [
+                threading.Thread(
+                    target=_run,
+                    args=(idx, p),
+                    name=f"http-rollout-gen-{idx}",
+                    daemon=True,
+                )
+                for idx, p in enumerate(repeated_prompts)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for err in errors:
+                if err is not None:
+                    raise err
+            results = [r for r in results_buf if r is not None]
         else:
-            pool.shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [
+                pool.submit(self._generate_one, p, check_version_match=check_version_match) for p in repeated_prompts
+            ]
+            try:
+                results = [f.result() for f in futures]
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
         logical_versions = [r[2] - self._version_offset for r in results]
-        masks = [r[3] for r in results]
-        has_masks = any(m is not None for m in masks)
+        raw_masks = [r[3] for r in results]
+        loss_mask: Optional[List[List[float]]] = (
+            None
+            if all(m is None for m in raw_masks)
+            else [(m if m is not None else [1.0] * len(c)) for m, c in zip(raw_masks, completions)]
+        )
 
         if not check_version_match:
-            batch_version = min(logical_versions)
-        else:
-            unique_versions = set(logical_versions)
-            if len(unique_versions) != 1:
-                raise RuntimeError(
-                    f"Rollout batch returned mixed weight versions {sorted(unique_versions)} "
-                    f"(wire offset={self._version_offset})"
-                )
-            batch_version = next(iter(unique_versions))
-            if self._pushed_once and batch_version != self._last_logical_version:
-                raise RuntimeError(
-                    f"Rollout worker generated with weight_version {batch_version} "
-                    f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
-                    f"(wire={self._last_wire_version})"
-                )
+            return completions, token_logprobs, min(logical_versions), loss_mask
 
-        if has_masks:
-            return completions, token_logprobs, batch_version, [m for m in masks if m is not None]
-        return completions, token_logprobs, batch_version
+        unique_versions = set(logical_versions)
+        if len(unique_versions) != 1:
+            raise RuntimeError(
+                f"Rollout batch returned mixed weight versions {sorted(unique_versions)} "
+                f"(wire offset={self._version_offset})"
+            )
+        batch_version = next(iter(unique_versions))
+        if self._pushed_once and batch_version != self._last_logical_version:
+            raise RuntimeError(
+                f"Rollout worker generated with weight_version {batch_version} "
+                f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
+                f"(wire={self._last_wire_version})"
+            )
+        return completions, token_logprobs, batch_version, loss_mask
 
     def _pause_commit_flush_resume(
         self,

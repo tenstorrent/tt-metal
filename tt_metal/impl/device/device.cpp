@@ -732,7 +732,7 @@ int Device::num_dram_channels() const {
 }
 
 uint32_t Device::l1_size_per_core() const {
-    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).worker_l1_size;
+    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_worker_l1_size();
 }
 uint32_t Device::dram_size_per_channel() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).dram_view_size;
@@ -740,7 +740,9 @@ uint32_t Device::dram_size_per_channel() const {
 
 int Device::get_clock_rate_mhz() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_device_aiclk(id_); }
 
-CoreCoord Device::grid_size() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).grid_size; }
+CoreCoord Device::grid_size() const {
+    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_grid_size();
+}
 
 CoreCoord Device::logical_grid_size() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_grid_size(CoreType::TENSIX);

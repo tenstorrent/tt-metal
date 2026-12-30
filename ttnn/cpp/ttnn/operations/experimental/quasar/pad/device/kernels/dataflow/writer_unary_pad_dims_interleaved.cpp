@@ -7,8 +7,13 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
+// ckernel.h is unusable from a Quasar DM build and Quasar has no load_blocking.
+#include "ckernel.h"
+#endif
 
 void kernel_main() {
     const uint32_t num_unpadded_W = get_arg(args::num_unpadded_W);
@@ -24,28 +29,30 @@ void kernel_main() {
     const auto s1 = TensorAccessor(tensor::output);
     Noc noc;
     DataflowBuffer cb_out0(dfb::src0);
-    DataflowBuffer cb_out1(dfb::pad);
+    Scratchpad<volatile uint32_t> pad(scratch::pad);
 
     const uint32_t tile_size = cb_out0.get_entry_size();
 
-    cb_out1.reserve_back(1);  // in this kernel we are not pushing anything into CBs, just using the space
-
-    uint32_t pad_buffer_l1_addr = cb_out1.get_write_ptr();
-
-    // Fill pad tile with pad value
-    volatile tt_l1_ptr uint32_t* pad_buffer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pad_buffer_l1_addr);
+    // Fill the pad tile with the pad value. The NoC writes below read it from L1, so the stores must reach L1 first.
+    // On Quasar DM the scoped lock's release flushes them from the RISC's caches. On WH/BH a load waits for an
+    // earlier store only if it starts at the same address, so the last word stored is read back.
     const uint32_t num_elems = tile_size / sizeof(uint32_t);
-    for (uint32_t z = 0; z < num_elems; z++) {
-        pad_buffer[z] = pad_value;
+    {
+        const auto pad_lock = pad.scoped_lock(0, num_elems);
+        for (uint32_t z = 0; z < num_elems; z++) {
+            pad[z] = pad_value;
+        }
     }
+#if !defined(ARCH_QUASAR)
+    (void)ckernel::load_blocking(&pad[num_elems - 1]);
+#endif
 
     uint32_t src_tile_id = 0;
     uint32_t dst_tile_id = 0;
 
-    CoreLocalMem<uint32_t> pad_src(pad_buffer_l1_addr);
     auto pad_tiles = [&](uint32_t num_tiles) {
         for (uint32_t pad_tile = 0; pad_tile < num_tiles; pad_tile++) {
-            noc.async_write(pad_src, s1, tile_size, {.offset_bytes = 0}, {.page_id = dst_tile_id, .offset_bytes = 0});
+            noc.async_write(pad, s1, tile_size, {.offset_bytes = 0}, {.page_id = dst_tile_id, .offset_bytes = 0});
             dst_tile_id++;
         }
         noc.async_write_barrier();

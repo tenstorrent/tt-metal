@@ -436,6 +436,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline(
     // data), and one such issue wedges every later barrier on the core.
     // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint32_t num_dests = 1;
     uint32_t mcast_coord = 0;
     if (mcast) {
@@ -502,6 +503,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_multicast(
     // contains it has one destination fewer than its area.
     // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint32_t mcast_coord = 0;
     if (mcast) {
         const noc_att::NocMulticastAddress mcast_target =
@@ -1291,8 +1293,8 @@ template <uint32_t cmd_buf, enum CQNocCmdFlags cmd_flags = CQ_NOC_mkp>
 inline __attribute__((always_inline)) void noc_inline_dw_write_init_state(uint32_t noc, uint32_t vc) {
     static_assert(cmd_buf <= 2, "Qsr has 2 complex cmd buffers (0,1) and one simple (2) command buffer");
     (void)noc;
-    static_assert(
-        (cmd_flags & CQ_NOC_CMD_FLAG_MCAST) == 0, "inline-write multicast is not implemented under ATT (V3 traps)");
+    // AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes.
+    static_assert((cmd_flags & CQ_NOC_CMD_FLAG_MCAST) == 0, "inline-write multicast is not supported on Quasar");
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS | ((cmd_flags & CQ_NOC_CMD_FLAG_POSTED) ? CMD_BUF_MISC_POSTED : 0);
 
     if constexpr (cmd_buf == 2) {
