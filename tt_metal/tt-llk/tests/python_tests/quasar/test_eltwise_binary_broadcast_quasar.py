@@ -19,6 +19,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     BroadcastType,
     DestAccumulation,
+    DestSync,
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
@@ -35,6 +36,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -43,9 +45,11 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -196,7 +200,11 @@ def test_eltwise_binary_broadcast_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    compile_time_math_shape=None,
 ):
+    # Perf builds give the math thread its tile shape at compile time, as production does; a functional run can ask for the same build.
+    if compile_time_math_shape is None:
+        compile_time_math_shape = is_perf
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
     num_tiles_per_accumulation = get_num_tiles_per_accumulation(acc_to_dest)
@@ -261,19 +269,27 @@ def test_eltwise_binary_broadcast_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        MATH_FIDELITY(math_fidelity),
+        MATH_OP(mathop=mathop),
+        BROADCAST_TYPE(broadcast_type),
+        DEST_SYNC(dest_sync),
+        ACC_TO_DEST(acc_to_dest),
+        # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
+        REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
+    ]
+    if compile_time_math_shape:
+        tile_rows, tile_cols = tile_shape.tile_dims
+        templates += [
+            compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+            compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+        ]
+
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            MATH_FIDELITY(math_fidelity),
-            MATH_OP(mathop=mathop),
-            BROADCAST_TYPE(broadcast_type),
-            DEST_SYNC(dest_sync),
-            ACC_TO_DEST(acc_to_dest),
-            # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
-            REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-        ],
+        "templates": templates,
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -388,4 +404,59 @@ def test_eltwise_binary_broadcast_nx16_quasar(
         False,  # acc_to_dest
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# The compile-time build changes the tile shape, not the input size, so the first input dimensions of each tile shape are enough.
+MATH_TILE_SHAPE_INPUT_DIMS = 3
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
+    dest_acc=binary_broadcast_dest_acc_modes,
+    mathop=[MathOperation.Elwmul, MathOperation.Elwadd],
+    broadcast_type=BROADCAST_TYPES,
+    math_fidelity=lambda formats, mathop: [
+        fidelity
+        for fidelity in binary_broadcast_math_fidelities(formats, mathop)
+        if fidelity in (MathFidelity.LoFi, MathFidelity.HiFi3)
+    ],
+    tile_dimensions=lambda formats, broadcast_type: binary_broadcast_tile_dimensions(
+        formats, broadcast_type, is_perf=False
+    ),
+    input_dimensions=runtime(
+        lambda dest_acc, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, DestSync.Half, tile_dimensions, is_perf=False
+        )[:MATH_TILE_SHAPE_INPUT_DIMS]
+    ),
+    acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
+        input_dimensions, tile_dimensions
+    ),
+)
+def test_eltwise_binary_broadcast_math_tile_shape_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    broadcast_type,
+    math_fidelity,
+    tile_dimensions,
+    input_dimensions,
+    acc_to_dest,
+):
+    """The functional test with the math thread's tile shape built in at compile time, as the perf builds do, checked against the same golden."""
+    test_eltwise_binary_broadcast_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        math_fidelity,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+        acc_to_dest=acc_to_dest,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        compile_time_math_shape=True,
     )
