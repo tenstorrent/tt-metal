@@ -335,8 +335,8 @@ def test_sampling_seeded_output_is_independent_of_the_core_grid(seed, device):
     """A nonzero seed draws a keyed uniform that does not depend on the core a user runs on, so
     the same inputs and seed sample the same tokens on different core grids."""
     grid = device.compute_with_storage_grid_size()
-    if grid.x < 8 or grid.y < 8:
-        pytest.skip("needs two disjoint 8x4 core grids")
+    if grid.x < 8 or grid.y < 5:
+        pytest.skip("needs two different 8x4 core grids")
     torch.manual_seed(0)
     shape = [1, 1, 32, 32 * 2]
     input_values = torch.randn(shape)
@@ -354,7 +354,9 @@ def test_sampling_seeded_output_is_independent_of_the_core_grid(seed, device):
         return ttnn.to_torch(output)
 
     top = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))})
-    bottom = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(7, 7))})
+    # The last four rows. They overlap the first four on a grid shorter than 8 rows, but each user still runs on a
+    # different core.
+    bottom = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, grid.y - 4), ttnn.CoreCoord(7, grid.y - 1))})
     expected = sample(top)
     assert torch.equal(expected, sample(bottom))
     assert torch.equal(expected, sample(None))
