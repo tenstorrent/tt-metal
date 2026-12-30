@@ -42,6 +42,7 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import assert_against_contract
 from helpers.sfpu_domains import (
@@ -71,6 +72,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUT_ZERO_POINT,
     SFPU_BCAST_DIM,
+    SFPU_BINARY_OPERAND_OFFSETS,
     SFPU_DST_ROUNDING_MODE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
@@ -533,7 +535,58 @@ _PROCESSED_FACES = {
     VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
     VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.None_: (0,),
 }
+
+# As in sources/sfpu_binary_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+
+
+def _out_of_place_golden(
+    generate_golden,
+    mathop,
+    golden_src,
+    operand_offsets,
+    num_tiles_in_block,
+    vector_mode,
+    golden_format,
+    dest_acc,
+    output_format,
+    dtype,
+):
+    """The result of an out-of-place run (SFPU_BINARY_OPERAND_OFFSETS).
+
+    In each Dest block, the faces of tile _OUT_OF_PLACE_TILE that *vector_mode* processes hold
+    left <op> right, read from the tiles *operand_offsets* away from it. Every other lane keeps
+    its datacopied input.
+    """
+    left, right = operand_offsets
+    for offset in operand_offsets:
+        if not 0 <= _OUT_OF_PLACE_TILE + offset < num_tiles_in_block:
+            raise ValueError(
+                f"operand offset {offset} leaves the Dest block of {num_tiles_in_block} tiles"
+            )
+    tiles = golden_src.flatten().to(dtype).view(-1, _ELEMENTS_PER_TILE)
+    result = tiles.clone()
+    face = torch.arange(_ELEMENTS_PER_TILE) // MAX_FACE_ELEMENTS
+    written = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+    for block in range(0, tiles.shape[0], num_tiles_in_block):
+        out = block + _OUT_OF_PLACE_TILE
+        pair = torch.cat((tiles[out + left], tiles[out + right]))
+        value = generate_golden(
+            mathop,
+            pair,
+            0,
+            1,
+            0,
+            32,
+            [64, 32],
+            golden_format,
+            dest_acc=dest_acc,
+            output_format=output_format,
+        ).flatten()[:_ELEMENTS_PER_TILE]
+        result[out] = torch.where(written, value.to(dtype), tiles[out])
+    return result.flatten()
 
 
 def _skipped_result_faces(vector_mode, num_elements):
@@ -616,9 +669,14 @@ def sfpu_binary(
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
     vector_mode=VectorMode.RC,
+    operand_offsets=(0, 0),
 ):
     """*vector_mode* selects the faces of the even (result) tile the op runs on; the
     other faces keep the datacopied in0.
+
+    *operand_offsets* other than (0, 0) runs the op out of place, once per Dest block: it writes
+    tile ``_OUT_OF_PLACE_TILE`` from the tiles that many tiles away from it
+    (SFPU_BINARY_OPERAND_OFFSETS). Only the llk::sfpu op classes support it.
 
     *unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
@@ -797,11 +855,13 @@ def sfpu_binary(
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
 
-    if vector_mode != VectorMode.RC:
+    if vector_mode != VectorMode.RC or operand_offsets != (0, 0):
         if mixed_formats or broadcast_type not in (None, LlkBroadcastType.None_):
             raise ValueError(
-                "a partial vector_mode is modelled only for unbroadcast, same-format operands"
+                "a partial vector_mode or an out-of-place run is modelled only for unbroadcast, "
+                "same-format operands"
             )
+    if vector_mode != VectorMode.RC and operand_offsets == (0, 0):
         skipped = _skipped_result_faces(vector_mode, golden_tensor.numel())
         golden_tensor[skipped] = golden_src.flatten().to(golden_tensor.dtype)[skipped]
 
@@ -810,6 +870,20 @@ def sfpu_binary(
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, block_dimensions, TILE_DIMENSIONS
     )
+
+    if operand_offsets != (0, 0):
+        golden_tensor = _out_of_place_golden(
+            generate_golden,
+            mathop,
+            golden_src,
+            operand_offsets,
+            num_tiles_in_block,
+            vector_mode,
+            golden_format,
+            dest_acc,
+            formats.output_format,
+            golden_tensor.dtype,
+        )
 
     run_types = _resolve_perf_args(is_perf, perf_report, run_types)
 
@@ -835,7 +909,13 @@ def sfpu_binary(
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
             VECTOR_MODE(vector_mode),
-        ],
+        ]
+        # The out-of-place run is functional only, so its offsets add no perf report column.
+        + (
+            []
+            if operand_offsets == (0, 0)
+            else [compile_only(SFPU_BINARY_OPERAND_OFFSETS(*operand_offsets))]
+        ),
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
@@ -2425,20 +2505,53 @@ def test_eltwise_binary_sfpu_int_arith_wide_signed(formats, dest_acc, mathop):
 
 
 BITWISE_SWEEP = dict(
-    formats=input_output_formats([DataFormat.Int32]),
+    # The formats ttnn runs the bitwise ops in.
+    formats=input_output_formats(
+        [DataFormat.Int32, DataFormat.UInt32, DataFormat.UInt16], same=True
+    ),
     mathop=[
         MathOperation.SfpuBitwiseAnd,
         MathOperation.SfpuBitwiseOr,
         MathOperation.SfpuBitwiseXor,
     ],
-    dest_acc=[DestAccumulation.Yes],
+    # As ttnn runs them: a 32-bit Dest for the 32-bit formats, a 16-bit one for UInt16.
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        else [DestAccumulation.No]
+    ),
 )
 
 
 @parametrize(**BITWISE_SWEEP)
 def test_eltwise_binary_sfpu_bitwise(formats, dest_acc, mathop, **run_kwargs):
-    # int32 bitwise AND/OR/XOR: exact on the full default int range.
+    # Bitwise AND/OR/XOR: exact on the full default int range.
     sfpu_binary(formats, dest_acc, mathop, **run_kwargs)
+
+
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=BITWISE_SWEEP["mathop"],
+    dest_acc=[DestAccumulation.Yes],
+    # The left and right tiles' distance from the output: one after it and one before it, both
+    # before it, and one tile after it for both.
+    operand_offsets=[(1, -1), (-2, -1), (1, 1)],
+    vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C, VectorMode.None_],
+)
+def test_eltwise_binary_sfpu_bitwise_out_of_place(
+    formats, dest_acc, mathop, operand_offsets, vector_mode
+):
+    # Functional only: it checks which Dest lanes llk::sfpu::BinaryBitwise reads and writes.
+    # In place, a lane the op fails to store can still hold the right value. Out of place it
+    # holds the output tile's own input.
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        operand_offsets=operand_offsets,
+        vector_mode=vector_mode,
+    )
 
 
 # Ops whose kernel interprets DST as unsigned; run them under UInt32 (the rest are Int32).
@@ -2554,7 +2667,16 @@ _DIV_INT32_SIGNED_DIVIDENDS = [
 _DIV_INT32_SIGNED_DIVISORS = [
     v for v in integer_specials(DataFormat.Int32) if v != 0
 ] + [-2, 2, -3, 3, -7, 7, -(2**16 + 1), 2**16 + 1]
-_DIV_INT32_BOUNDARY_DIVISORS = [-3, 3, -7, 7, -12345, 12345, -(2**16 + 1), 2**16 + 1]
+_DIV_INT32_BOUNDARY_DIVISORS = [
+    -3,
+    3,
+    -7,
+    7,
+    -12345,
+    12345,
+    -(2**16 + 1),
+    2**16 + 1,
+]
 _DIV_INT32_BOUNDARY_QUOTIENTS = [-1000, -1, 1, 1000]
 
 

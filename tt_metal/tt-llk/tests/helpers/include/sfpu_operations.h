@@ -24,7 +24,6 @@
 #include "llk_sfpu/ckernel_sfpu_addcmul.h"
 #include "llk_sfpu/ckernel_sfpu_atan2.h"
 #include "llk_sfpu/ckernel_sfpu_binary.h"
-#include "llk_sfpu/ckernel_sfpu_binary_bitwise.h"
 #include "llk_sfpu/ckernel_sfpu_binary_comp.h"
 #include "llk_sfpu/ckernel_sfpu_binary_fmod.h"
 #include "llk_sfpu/ckernel_sfpu_binary_max_min.h"
@@ -139,6 +138,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/binary_bitwise.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -2175,10 +2175,14 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::moe_gate_sqrt_softplus_init);
     }
 #endif
+    else if constexpr (BINOP == BinaryOp::BITWISE_AND || BINOP == BinaryOp::BITWISE_OR || BINOP == BinaryOp::BITWISE_XOR)
+    {
+        llk::sfpu::BinaryBitwise::init();
+    }
     else
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init.
-        // BITWISE_AND/OR/XOR, RSUB_INT32 and MASK(_POSINF) land here: those kernels need
+        // RSUB_INT32 and MASK(_POSINF) land here: those kernels need
         // no per-op init beyond the standard config-reg + counter reset.
         SFPU_BINARY_INIT(add1);
     }
@@ -2512,19 +2516,16 @@ void call_binary_sfpu_operation(
     }
     else if constexpr (BINOP == BinaryOp::BITWISE_AND || BINOP == BinaryOp::BITWISE_OR || BINOP == BinaryOp::BITWISE_XOR)
     {
-        // int32 bitwise AND/OR/XOR (raw two's-complement bit patterns in dest).
-        constexpr BinaryBitwiseOp BW = (BINOP == BinaryOp::BITWISE_AND)  ? BinaryBitwiseOp::AND
-                                       : (BINOP == BinaryOp::BITWISE_OR) ? BinaryBitwiseOp::OR
-                                                                         : BinaryBitwiseOp::XOR;
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_sfpu_binary_bitwise,
-            (APPROXIMATION_MODE, BW, ckernel::InstrModLoadStore::INT32, PER_FACE_ITERATIONS),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
+        constexpr llk::sfpu::BinaryBitwiseMode mode = (BINOP == BinaryOp::BITWISE_AND)  ? llk::sfpu::BinaryBitwiseMode::And
+                                                      : (BINOP == BinaryOp::BITWISE_OR) ? llk::sfpu::BinaryBitwiseMode::Or
+                                                                                        : llk::sfpu::BinaryBitwiseMode::Xor;
+        llk::sfpu::detail::with_legacy_shape<PER_FACE_ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::BinaryBitwise::execute<mode, static_cast<DataFormat>(MATH_FORMAT), DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index_out, dst_index_in0, dst_index_in1);
+            });
     }
     else if constexpr (BINOP == BinaryOp::DIV_INT32)
     {

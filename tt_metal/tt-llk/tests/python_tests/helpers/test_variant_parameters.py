@@ -972,6 +972,23 @@ class SFPU_INPUT_OFFSET(TemplateParameter):
 
 
 @dataclass
+class SFPU_BINARY_OPERAND_OFFSETS(TemplateParameter):
+    """Dest tiles the binary op reads, relative to the one it writes.
+
+    (0, 0): the usual run, which writes each pair's first tile. Otherwise the op runs once per
+    Dest block, writes tile 2 (OUT_OF_PLACE_TILE in sfpu_binary_test.cpp) and reads tiles
+    2 + left and 2 + right. Only the llk::sfpu op classes support that. A macro because
+    sfpu_binary_test.cpp defaults it with ``#ifndef``.
+    """
+
+    left: int = 0
+    right: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_LEFT_OFFSET ({self.left})\n#define SFPU_RIGHT_OFFSET ({self.right})"
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 

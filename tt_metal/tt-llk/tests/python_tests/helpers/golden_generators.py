@@ -5316,14 +5316,21 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # torch.remainder and the SFPU floor-based kernel.
         return torch.remainder(t1.to(torch.float32), t2.to(torch.float32)).to(t1.dtype)
 
+    @staticmethod
+    def _bitwise_operands(t1, t2):
+        # An integer operand keeps its own width. UInt32 lanes arrive as int64, and a cast to
+        # int32 would turn every lane with the top bit set negative.
+        dtype = torch.int32 if t1.is_floating_point() else t1.dtype
+        return t1.to(dtype), t2.to(dtype)
+
     def _bitwise_and(self, t1, t2):
-        return torch.bitwise_and(t1.to(torch.int32), t2.to(torch.int32)).to(torch.int32)
+        return torch.bitwise_and(*self._bitwise_operands(t1, t2))
 
     def _bitwise_or(self, t1, t2):
-        return torch.bitwise_or(t1.to(torch.int32), t2.to(torch.int32)).to(torch.int32)
+        return torch.bitwise_or(*self._bitwise_operands(t1, t2))
 
     def _bitwise_xor(self, t1, t2):
-        return torch.bitwise_xor(t1.to(torch.int32), t2.to(torch.int32)).to(torch.int32)
+        return torch.bitwise_xor(*self._bitwise_operands(t1, t2))
 
     def _div_int32(self, t1, t2):
         # int32 truncating division (rounds toward zero), matching calculate_div_int32_trunc.
