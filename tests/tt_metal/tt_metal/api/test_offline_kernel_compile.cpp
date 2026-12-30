@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -34,6 +35,7 @@
 #include "impl/program/program_impl.hpp"
 #include "common/executor.hpp"
 #include "device_fixture.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/program/kernel_prewarm.hpp"
 #include "jit_build/build.hpp"
 #include "llrt/rtoptions.hpp"
@@ -501,8 +503,14 @@ TEST(KernelPrewarmShutdownTest, ActiveBatchJoinsBeforeLazyBuildDependenciesTeard
         std::_Exit(121);
     }
 
-    wait_for_file(active);
     int status = 0;
+    wait_for_file(active);
+    if (HasFatalFailure()) {
+        // No compiler opened the release FIFO, so writing to it would block forever.
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        return;
+    }
     bool child_exited = false;
     const auto teardown_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!fs::exists(teardown) && std::chrono::steady_clock::now() < teardown_deadline) {
@@ -572,7 +580,7 @@ TEST_F(MeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, program));
+    EXPECT_NO_THROW(program.impl().compile(device));
     EXPECT_EQ(jit_srcs.delta(), 0u);
 }
 
@@ -620,7 +628,7 @@ TEST_F(MeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, runtime_program));
+    EXPECT_NO_THROW(runtime_program.impl().compile(device));
     EXPECT_EQ(jit_srcs.delta(), 0u);
 }
 
@@ -631,7 +639,7 @@ TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledFallsBackToJit) {
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, program));
+    EXPECT_NO_THROW(program.impl().compile(device));
     EXPECT_GT(jit_srcs.delta(), 0u);
 }
 
@@ -643,7 +651,7 @@ TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
     try {
-        detail::CompileProgram(device, program);
+        program.impl().compile(device);
         FAIL() << "Expected PrecompiledKernelNotFoundError";
     } catch (const experimental::PrecompiledKernelNotFoundError& ex) {
         EXPECT_EQ(ex.kernel_name(), kReaderKernelName);
@@ -657,8 +665,10 @@ TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
 
 TEST_F(IsolatedKernelCacheMeshDeviceFixture, OfflinePrewarmReflectsEditedKernelBodyChild) {
     auto* device = this->devices_.at(0)->get_devices().at(0);
-    const auto& build_env =
-        BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env;
+    const auto& build_env = MetalContext::instance(extract_context_id(device))
+                                .build_env_manager()
+                                .get_device_build_env(device->build_id())
+                                .build_env;
 
     ScopedTempDir source_dir("ttprewarm_probe");
     const fs::path kernel_path = source_dir.path_ / (source_dir.path_.filename().string() + ".cpp");
@@ -667,7 +677,7 @@ TEST_F(IsolatedKernelCacheMeshDeviceFixture, OfflinePrewarmReflectsEditedKernelB
     auto compile_probe = [&]() {
         Program program = CreateProgram();
         CreateKernel(program, kernel_path.string(), CoreCoord{0, 0}, kReaderDmConfig);
-        detail::CompileProgram(device, program);
+        program.impl().compile(device);
     };
 
     write_probe_kernel(kernel_path, kProbeTagV1);
@@ -715,8 +725,10 @@ TEST(KernelPrewarmIsolationTest, OfflinePrewarmReflectsEditedKernelBody) {
 
 TEST_F(IsolatedKernelCacheMeshDeviceFixture, EditedKernelBodyForcesRecompileNotStaleCacheHitChild) {
     auto* device = this->devices_.at(0)->get_devices().at(0);
-    const auto& build_env =
-        BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env;
+    const auto& build_env = MetalContext::instance(extract_context_id(device))
+                                .build_env_manager()
+                                .get_device_build_env(device->build_id())
+                                .build_env;
 
     ScopedTempDir source_dir("ttdephash_probe");
     const fs::path kernel_path = source_dir.path_ / (source_dir.path_.filename().string() + ".cpp");
@@ -725,7 +737,7 @@ TEST_F(IsolatedKernelCacheMeshDeviceFixture, EditedKernelBodyForcesRecompileNotS
     auto compile_probe = [&]() {
         Program program = CreateProgram();
         CreateKernel(program, kernel_path.string(), CoreCoord{0, 0}, kReaderDmConfig);
-        detail::CompileProgram(device, program);
+        program.impl().compile(device);
     };
 
     write_probe_kernel(kernel_path, kProbeTagV1);
