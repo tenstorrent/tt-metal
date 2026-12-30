@@ -44,17 +44,63 @@ const TensorParamName OTHER_GRAD_TENSOR{"other_grad"};
 // only grad_output, and their reader then reads only that, so input / other back-pressure cannot deadlock them.
 bool reads_operands(const BinaryBackwardParams& args) { return kernel_spec(args.op_type).num_input_tensors == 3; }
 
+// Writer bindings elide the masked-off slot so the kernel never touches a DFB / tensor the factory did not add.
+Group<DFBBinding> writer_dfb_bindings(bool want_input_grad, bool want_other_grad) {
+    Group<DFBBinding> result;
+    if (want_input_grad) {
+        result.push_back(DFBBinding{
+            .dfb_spec_name = INPUT_GRAD_DFB,
+            .accessor_name = INPUT_GRAD_DFB.get(),
+            .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+    if (want_other_grad) {
+        result.push_back(DFBBinding{
+            .dfb_spec_name = OTHER_GRAD_DFB,
+            .accessor_name = OTHER_GRAD_DFB.get(),
+            .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+    return result;
+}
+
+Group<TensorBinding> writer_tensor_bindings(bool want_input_grad, bool want_other_grad) {
+    Group<TensorBinding> result;
+    if (want_input_grad) {
+        result.push_back(
+            TensorBinding{.tensor_parameter_name = INPUT_GRAD_TENSOR, .accessor_name = INPUT_GRAD_TENSOR.get()});
+    }
+    if (want_other_grad) {
+        result.push_back(
+            TensorBinding{.tensor_parameter_name = OTHER_GRAD_TENSOR, .accessor_name = OTHER_GRAD_TENSOR.get()});
+    }
+    return result;
+}
+
 // A TensorArgument for every TensorParameter.
 Table<TensorParamName, ProgramRunArgs::TensorArgument> make_tensor_args(
     const BinaryBackwardParams& args, const BinaryBackwardInputs& tensor_args, std::vector<Tensor>& outputs) {
     Table<TensorParamName, ProgramRunArgs::TensorArgument> result;
     result.emplace(GRAD_OUTPUT_TENSOR, tensor_args.grad_output.mesh_tensor());
     if (reads_operands(args)) {
-        result.emplace(INPUT_TENSOR, tensor_args.input.mesh_tensor());
-        result.emplace(OTHER_TENSOR, tensor_args.other.mesh_tensor());
+        const auto& chain_reads = kernel_spec(args.op_type).chain_reads;
+        const bool needs_input_operand =
+            (args.are_required_outputs[0] && chain_reads.input_chain_reads_input) ||
+            (args.are_required_outputs[1] && chain_reads.other_chain_reads_input);
+        const bool needs_other_operand =
+            (args.are_required_outputs[0] && chain_reads.input_chain_reads_other) ||
+            (args.are_required_outputs[1] && chain_reads.other_chain_reads_other);
+        if (needs_input_operand) {
+            result.emplace(INPUT_TENSOR, tensor_args.input.mesh_tensor());
+        }
+        if (needs_other_operand) {
+            result.emplace(OTHER_TENSOR, tensor_args.other.mesh_tensor());
+        }
     }
-    result.emplace(INPUT_GRAD_TENSOR, outputs.at(0).mesh_tensor());
-    result.emplace(OTHER_GRAD_TENSOR, outputs.at(1).mesh_tensor());
+    if (args.are_required_outputs[0]) {
+        result.emplace(INPUT_GRAD_TENSOR, outputs.at(0).mesh_tensor());
+    }
+    if (args.are_required_outputs[1]) {
+        result.emplace(OTHER_GRAD_TENSOR, outputs.at(1).mesh_tensor());
+    }
     return result;
 }
 
@@ -99,6 +145,16 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
 
     constexpr uint32_t double_buffered = 2;
     const bool operands = reads_operands(args);
+    // Per-slot operand needs: an operand CB + its reader load are allocated only when at least
+    // one *present* compute chain reads it. Grad-only ops (add/sub/rsub) leave `operands` false
+    // so these flags are don't-care below.
+    const auto& chain_reads = spec.chain_reads;
+    const bool needs_input_operand =
+        operands && ((args.are_required_outputs[0] && chain_reads.input_chain_reads_input) ||
+                     (args.are_required_outputs[1] && chain_reads.other_chain_reads_input));
+    const bool needs_other_operand =
+        operands && ((args.are_required_outputs[0] && chain_reads.input_chain_reads_other) ||
+                     (args.are_required_outputs[1] && chain_reads.other_chain_reads_other));
 
     ProgramSpec program_spec{.name = "binary_backward"};
 
@@ -112,17 +168,25 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
     // accessors do not change either.
     const TensorSpecRelaxations relaxations{
         .dynamic_tensor_shape = true, .relax_logical_rank = true, .relax_tensor_layout_alignment = true};
+    const bool want_input_grad = args.are_required_outputs[0];
+    const bool want_other_grad = args.are_required_outputs[1];
     const auto add_tensor_parameter = [&](const TensorParamName& name, const Tensor& tensor) {
         program_spec.tensor_parameters.push_back(
             TensorParameter{.unique_id = name, .spec = tensor.tensor_spec(), .relaxations = relaxations});
     };
     add_tensor_parameter(GRAD_OUTPUT_TENSOR, grad_output);
-    if (operands) {
+    if (needs_input_operand) {
         add_tensor_parameter(INPUT_TENSOR, input);
+    }
+    if (needs_other_operand) {
         add_tensor_parameter(OTHER_TENSOR, other);
     }
-    add_tensor_parameter(INPUT_GRAD_TENSOR, input_grad);
-    add_tensor_parameter(OTHER_GRAD_TENSOR, other_grad);
+    if (want_input_grad) {
+        add_tensor_parameter(INPUT_GRAD_TENSOR, input_grad);
+    }
+    if (want_other_grad) {
+        add_tensor_parameter(OTHER_GRAD_TENSOR, other_grad);
+    }
 
     // ---- Dataflow buffers ----
     const auto add_dfb = [&](const DFBSpecName& name, tt::DataFormat df) {
@@ -134,33 +198,57 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
         });
     };
     add_dfb(GRAD_OUT_DFB, grad_out_df);
-    if (operands) {
+    if (needs_input_operand) {
         add_dfb(INPUT_DFB, input_df);
+    }
+    if (needs_other_operand) {
         add_dfb(OTHER_DFB, other_df);
     }
-    add_dfb(INPUT_GRAD_DFB, input_grad_df);
-    add_dfb(OTHER_GRAD_DFB, other_grad_df);
+    if (want_input_grad) {
+        add_dfb(INPUT_GRAD_DFB, input_grad_df);
+    }
+    if (want_other_grad) {
+        add_dfb(OTHER_GRAD_DFB, other_grad_df);
+    }
 
     // ---- Reader kernel ----
-    // Reader paths grouped by operand count; grad-only avoids DFB back-pressure deadlock on add/sub/rsub.
-    // The three-operand path borrows ternary's no-broadcast reader, whose DFBs and tensors are named by slot.
-    constexpr std::string_view kTernaryReader =
-        "ttnn/cpp/ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_reader_nobcast_ttt.cpp";
+    // Reader paths grouped by operand count; grad-only (add/sub/rsub) avoids DFB back-pressure deadlock.
+    // The three-operand path has its own fork of the ternary reader so partial-mask callers can skip the
+    // operand load whose grad chain is elided (LOAD_INPUT_OPERAND / LOAD_OTHER_OPERAND).
+    constexpr std::string_view kBwReader =
+        "ttnn/cpp/ttnn/operations/eltwise/binary_backward/device/kernels/dataflow/"
+        "reader_binary_backward_nobcast_ttt.cpp";
     constexpr std::string_view kGradOnlyReader =
         "ttnn/cpp/ttnn/operations/eltwise/binary_backward/device/kernels/dataflow/reader_binary_backward_grad_only.cpp";
     Group<DFBBinding> reader_dfb_bindings;
     Group<TensorBinding> reader_tensor_bindings;
+    KernelSpec::CompilerOptions::Defines reader_defines;
     if (operands) {
-        reader_dfb_bindings = {
-            DFBBinding{
-                .dfb_spec_name = GRAD_OUT_DFB, .accessor_name = "in_a", .endpoint_type = DFBEndpointType::PRODUCER},
-            DFBBinding{.dfb_spec_name = INPUT_DFB, .accessor_name = "in_b", .endpoint_type = DFBEndpointType::PRODUCER},
-            DFBBinding{.dfb_spec_name = OTHER_DFB, .accessor_name = "in_c", .endpoint_type = DFBEndpointType::PRODUCER},
-        };
-        reader_tensor_bindings = {
-            TensorBinding{.tensor_parameter_name = GRAD_OUTPUT_TENSOR, .accessor_name = "src_a"},
-            TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "src_b"},
-            TensorBinding{.tensor_parameter_name = OTHER_TENSOR, .accessor_name = "src_c"},
+        reader_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = GRAD_OUT_DFB,
+            .accessor_name = GRAD_OUT_DFB.get(),
+            .endpoint_type = DFBEndpointType::PRODUCER});
+        reader_tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = GRAD_OUTPUT_TENSOR, .accessor_name = GRAD_OUTPUT_TENSOR.get()});
+        if (needs_input_operand) {
+            reader_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = INPUT_DFB,
+                .accessor_name = INPUT_DFB.get(),
+                .endpoint_type = DFBEndpointType::PRODUCER});
+            reader_tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = INPUT_TENSOR.get()});
+        }
+        if (needs_other_operand) {
+            reader_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = OTHER_DFB,
+                .accessor_name = OTHER_DFB.get(),
+                .endpoint_type = DFBEndpointType::PRODUCER});
+            reader_tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = OTHER_TENSOR, .accessor_name = OTHER_TENSOR.get()});
+        }
+        reader_defines = {
+            {"LOAD_INPUT_OPERAND", needs_input_operand ? "1" : "0"},
+            {"LOAD_OTHER_OPERAND", needs_other_operand ? "1" : "0"},
         };
     } else {
         reader_dfb_bindings = {
@@ -175,7 +263,8 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
     }
     program_spec.kernels.push_back(KernelSpec{
         .unique_id = READER_KERNEL,
-        .source = std::string(operands ? kTernaryReader : kGradOnlyReader),
+        .source = std::string(operands ? kBwReader : kGradOnlyReader),
+        .compiler_options = {.defines = std::move(reader_defines)},
         .dfb_bindings = std::move(reader_dfb_bindings),
         .tensor_bindings = std::move(reader_tensor_bindings),
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id"}},
@@ -187,30 +276,16 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
         .unique_id = WRITER_KERNEL,
         .source = "ttnn/cpp/ttnn/operations/eltwise/binary_backward/device/kernels/dataflow/"
                   "writer_binary_backward_dual_nobcast.cpp",
-        // Partial-mask callers: skip the unused slot's NoC write. wait/pop stay unconditional
-        // so compute's push still drains and no reader back-pressure deadlock surfaces.
+        // Partial-mask: WRITE_*_GRAD=0 drops the whole wait/write/pop sequence; compute also skips its
+        // push on that slot, and the matching DFB + tensor binding are elided by the factory.
         .compiler_options =
             {.defines =
                  {
-                     {"WRITE_INPUT_GRAD", args.are_required_outputs[0] ? "1" : "0"},
-                     {"WRITE_OTHER_GRAD", args.are_required_outputs[1] ? "1" : "0"},
+                     {"WRITE_INPUT_GRAD", want_input_grad ? "1" : "0"},
+                     {"WRITE_OTHER_GRAD", want_other_grad ? "1" : "0"},
                  }},
-        .dfb_bindings =
-            {
-                DFBBinding{
-                    .dfb_spec_name = INPUT_GRAD_DFB,
-                    .accessor_name = INPUT_GRAD_DFB.get(),
-                    .endpoint_type = DFBEndpointType::CONSUMER},
-                DFBBinding{
-                    .dfb_spec_name = OTHER_GRAD_DFB,
-                    .accessor_name = OTHER_GRAD_DFB.get(),
-                    .endpoint_type = DFBEndpointType::CONSUMER},
-            },
-        .tensor_bindings =
-            {
-                TensorBinding{.tensor_parameter_name = INPUT_GRAD_TENSOR, .accessor_name = INPUT_GRAD_TENSOR.get()},
-                TensorBinding{.tensor_parameter_name = OTHER_GRAD_TENSOR, .accessor_name = OTHER_GRAD_TENSOR.get()},
-            },
+        .dfb_bindings = writer_dfb_bindings(want_input_grad, want_other_grad),
+        .tensor_bindings = writer_tensor_bindings(want_input_grad, want_other_grad),
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     });
@@ -222,27 +297,35 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
             .accessor_name = GRAD_OUT_DFB.get(),
             .endpoint_type = DFBEndpointType::CONSUMER},
     };
-    if (operands) {
+    if (needs_input_operand) {
         compute_dfb_bindings.push_back(DFBBinding{
             .dfb_spec_name = INPUT_DFB, .accessor_name = INPUT_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+    if (needs_other_operand) {
         compute_dfb_bindings.push_back(DFBBinding{
             .dfb_spec_name = OTHER_DFB, .accessor_name = OTHER_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER});
     }
-    compute_dfb_bindings.push_back(DFBBinding{
-        .dfb_spec_name = INPUT_GRAD_DFB,
-        .accessor_name = INPUT_GRAD_DFB.get(),
-        .endpoint_type = DFBEndpointType::PRODUCER});
-    compute_dfb_bindings.push_back(DFBBinding{
-        .dfb_spec_name = OTHER_GRAD_DFB,
-        .accessor_name = OTHER_GRAD_DFB.get(),
-        .endpoint_type = DFBEndpointType::PRODUCER});
+    if (want_input_grad) {
+        compute_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = INPUT_GRAD_DFB,
+            .accessor_name = INPUT_GRAD_DFB.get(),
+            .endpoint_type = DFBEndpointType::PRODUCER});
+    }
+    if (want_other_grad) {
+        compute_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = OTHER_GRAD_DFB,
+            .accessor_name = OTHER_GRAD_DFB.get(),
+            .endpoint_type = DFBEndpointType::PRODUCER});
+    }
 
     // UnpackToDest is a no-op (and may assert) when DEST isn't accumulating in fp32; see PR #56061.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
     if (fp32_dest_acc_en) {
         unpack_modes.emplace(GRAD_OUT_DFB, UnpackMode::UnpackToDest);
-        if (operands) {
+        if (needs_input_operand) {
             unpack_modes.emplace(INPUT_DFB, UnpackMode::UnpackToDest);
+        }
+        if (needs_other_operand) {
             unpack_modes.emplace(OTHER_DFB, UnpackMode::UnpackToDest);
         }
     }
@@ -251,7 +334,14 @@ ttnn::device_operation::ProgramArtifacts BinaryBackwardProgramFactory::create_pr
         .unique_id = COMPUTE_KERNEL,
         .source = std::string(spec.compute_kernel_path),
         // A compute kernel built from a ComputeConfigDescriptor defaulted to O3; a KernelSpec defaults to O2.
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        // COMPUTE_*_GRAD gates each per-slot chain; compute must skip its push when the writer skips its pop.
+        .compiler_options =
+            {.defines =
+                 {
+                     {"COMPUTE_INPUT_GRAD", want_input_grad ? "1" : "0"},
+                     {"COMPUTE_OTHER_GRAD", want_other_grad ? "1" : "0"},
+                 },
+             .opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings = std::move(compute_dfb_bindings),
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
         // The legacy config set math_fidelity, fp32_dest_acc_en and unpack_to_dest_mode; every other field's

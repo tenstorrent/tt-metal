@@ -469,6 +469,34 @@ def test_bw_broadcast_returns_operand_shape_grads(
         _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16)
 
 
+_OP_TABLE_WITH_MUL = _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)]
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_WITH_MUL)
+def test_bw_partial_mask_adds_distinct_cache_entry(op_name, op_fn, other_low, other_high, device):
+    # Full / input-only / other-only must compile three different programs; a single cache entry
+    # across the three masks would mean compute + reader still ran both chains + both operand loads.
+    shape = (1, 1, 320, 384)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    _, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, required_grad=True, seed=1)
+    _, b_tt = _pt_and_tt(shape, other_low, other_high, device, ttnn.bfloat16, mc, required_grad=True, seed=2)
+    _, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, mc, seed=3)
+    op_fn(g_tt, a_tt, b_tt, are_required_outputs=[True, True], memory_config=mc)
+    after_full = device.num_program_cache_entries()
+    op_fn(g_tt, a_tt, b_tt, are_required_outputs=[True, False], memory_config=mc)
+    after_input_only = device.num_program_cache_entries()
+    op_fn(g_tt, a_tt, b_tt, are_required_outputs=[False, True], memory_config=mc)
+    after_other_only = device.num_program_cache_entries()
+    assert after_input_only == after_full + 1, (
+        f"{op_name}: [T,F] did not add a cache entry ({after_input_only} vs {after_full}) — "
+        "compute/reader are not skipping the masked-off chain + operand load"
+    )
+    assert after_other_only == after_input_only + 1, (
+        f"{op_name}: [F,T] did not add a cache entry ({after_other_only} vs {after_input_only}) — "
+        "compute/reader are not skipping the masked-off chain + operand load"
+    )
+
+
 @pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE)
 @pytest.mark.parametrize("mask", [[True, False], [False, True]])
 def test_bw_partial_mask_served_by_fused_path(op_name, op_fn, other_low, other_high, mask, device):
