@@ -17,6 +17,7 @@ from models.demos.common.prefill.prefill_chunk import (
     MediaRef,
     PrefillChunk,
     forward_metadata_words,
+    media_grid_word_count,
     metadata_size_bytes,
     pack_forward_metadata,
     pad_chunks,
@@ -127,18 +128,29 @@ MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(ran
 
 
 class _MediaRuntime(_PackedRuntime):
+    def __init__(self):
+        super().__init__()
+        self.mtp_tokens = []
+
     def prefill_forward(self, inp, kv, chunks, request_id=0, d2h_service=None, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_forward", kw.get("media_refs"), metadata_msg))
 
     def prefill_chunk(self, inp, kv, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_chunk", kw.get("media_refs"), metadata_msg))
+        self.mtp_tokens.append(kw.get("mtp_tokens"))
 
 
-def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None):
-    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes.
-    Returns the runtime, the padded forwards, each forward's metadata bytes, the ack record and the ack words written
-    into it."""
+def _run_media_loop(
+    monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None, mtp_tokens=None
+):
+    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes, and
+    ``mtp_tokens`` as its MTP lookahead with one MTP level. Returns the runtime, the padded forwards, each forward's
+    metadata bytes, the ack record and the ack words written into it."""
     _configure(monkeypatch, supports_packed_forward=supports_packed_forward)
+    if mtp_tokens is not None:
+        _configure_mtp(monkeypatch, forward_chunks, levels=1)
+        monkeypatch.setattr(runner, "NUM_MTP_TOKENS", forward_chunks * runner.NUM_MTP_TOKENS_PER_CHUNK)
+        monkeypatch.setattr(runner, "mtp_provided_levels", lambda tokens, meta: 1)
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
@@ -147,7 +159,8 @@ def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_for
     forwards = [pad_chunks(f, forward_chunks) for f in sources]
     raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
     drained = iter(raws + [sentinel_metadata(SHUTDOWN_WORD, forward_chunks, 2)])
-    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), next(drained)))
+    lookahead = () if mtp_tokens is None else (mtp_tokens,)
+    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), *lookahead, next(drained)))
     record, acks = _Tensor(), []
 
     def device_record(words, dev):
@@ -180,6 +193,16 @@ def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
     assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
     assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
     assert all(len(words) == 3 for words in acks)
+
+
+def test_first_rank_with_media_and_mtp_passes_both_to_prefill_chunk(monkeypatch):
+    """GLM-5.4's case: one chunk per forward gets its media refs and its MTP lookahead in the same prefill_chunk."""
+    mtp_tokens = _Tensor()
+    runtime, _, _, record, _ = _run_media_loop(
+        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object(), mtp_tokens=mtp_tokens
+    )
+    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
+    assert runtime.mtp_tokens == [mtp_tokens, mtp_tokens]
 
 
 @pytest.mark.parametrize(
@@ -238,6 +261,101 @@ def test_only_the_first_rank_acks_with_a_chunks_only_record(monkeypatch):
     sockets.metadata = "received record"
     later_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=False))
     assert runner._ack_metadata(later_rank, sockets, {}, d2h_service=object()) == "received record"
+
+
+def _configure_rope_offset(monkeypatch, mtp: int):
+    """One chunk per forward, ``mtp`` MTP levels, the offset word and room for two image grids."""
+    for name, value in [
+        ("FORWARD_CHUNKS", 1),
+        ("USE_TRACE", False),
+        ("PER_CHUNK_FORWARDS", False),
+        ("MTP_LEVELS", mtp),
+        ("MTP_LEVEL_WORDS", mtp),
+        ("ROPE_OFFSET", True),
+        ("MEDIA_MAX_REFS", 2),
+        ("MEDIA_GRID_WORDS", media_grid_word_count(2)),
+        ("CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(1, rope_offset=True)),
+        ("D2D_METADATA_SIZE_BYTES", 16 + 4 * (mtp + media_grid_word_count(2))),
+    ]:
+        monkeypatch.setattr(runner, name, value)
+
+
+@pytest.mark.parametrize("mtp", [0, 1])
+def test_d2d_record_carries_the_rope_offset_and_grids_and_acks_without_the_grids(monkeypatch, mtp):
+    _configure_rope_offset(monkeypatch, mtp)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    monkeypatch.setattr(runner, "_device_record", lambda words, dev: words)
+    levels = [2] * mtp
+    meta = {**runner._meta_from_words([3, 512, C, -240]), "media_grids": ((400, 4, 8),), "provided_levels": 2}
+    record = runner._metadata_record_words(meta)
+    assert record.flatten().tolist() == [3, 512, C, -240, *levels, 1, 400, 4, 8, 0, 0, 0]
+    received = runner._decode_metadata(record.numpy().tobytes(), with_provided_levels=bool(mtp), with_media_grids=True)
+    assert (received["rope_offset"], received["media_grids"]) == (-240, ((400, 4, 8),))
+    later_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=False), mesh_device=None)
+    ack = runner._ack_metadata(later_rank, runner.SocketBuffers(metadata=None), received, d2h_service=object())
+    assert ack.flatten().tolist() == [3, 512, C, -240, *levels]
+    assert runner._layer_ack_record_bytes(False) == 16 + 4 * mtp
+    monkeypatch.setattr(runner, "USE_TRACE", True)  # the traced runtime slices the received record itself
+    sockets = runner.SocketBuffers(metadata=None)
+    sockets.metadata = "received record"
+    assert runner._ack_metadata(later_rank, sockets, received, d2h_service=object()) == "received record"
+
+
+@pytest.mark.parametrize("mtp", [0, 1])
+def test_first_rank_forwards_the_grids_its_forward_read(monkeypatch, mtp):
+    """The first rank learns its chunk's grids from the stored values its forward reads, so it sends them after the
+    forward; with grids every rank sends a host-filled record, which the send warm-up compiles at its width."""
+    _configure_rope_offset(monkeypatch, mtp)
+    monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
+    sent, warm = [], []
+    monkeypatch.setattr(runner, "_d2d_send", lambda *args, **kw: sent.append(runner._metadata_record_words(args[3])))
+
+    class _Runtime:
+        config = SimpleNamespace(is_first_rank=True, is_last_rank=False, use_trace=False)
+        mesh_device = None
+
+        def prefill_chunk(self, inp, kv, *, rope_offset, **kwargs):
+            self.media_grids = ((400, 4, 8),)
+            return inp
+
+        def send_warmup_inputs(self, words):
+            warm.append(words)
+
+    runtime, outbound = _Runtime(), runner.D2DBoundary(activation=SimpleNamespace(release_fabric_links=lambda: None))
+    meta = {**runner._meta_from_words([3, 512, C, -240]), "provided_levels": 2}
+    runner._compute_and_send(runtime, None, 0, 0, "activation", meta, outbound, runner.SocketBuffers(metadata=None))
+    assert sent[0].flatten().tolist() == [3, 512, C, -240, *[2] * mtp, 1, 400, 4, 8, 0, 0, 0]
+    runner._forward_send_warmup(runtime, outbound, 0)
+    assert len(warm[0]) == runner.D2D_METADATA_SIZE_BYTES // 4
+    assert runner._sends_host_record(False)
+
+
+@pytest.mark.parametrize("mtp", [0, 1])
+def test_later_rank_passes_the_received_offset_and_grids_to_its_forward(monkeypatch, mtp):
+    """The offset and grids a later rank decodes from the D2D record reach its prefill_chunk, as the first rank's
+    stored values gave them."""
+    _configure_rope_offset(monkeypatch, mtp)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
+    monkeypatch.setattr(runner, "_d2d_send", lambda *args, **kw: None)
+    seen = []
+
+    class _Runtime:
+        config = SimpleNamespace(is_first_rank=False, is_last_rank=False, use_trace=False)
+        mesh_device = None
+
+        def prefill_chunk(self, inp, kv, **kwargs):
+            seen.append((kwargs["rope_offset"], kwargs["media_grids"]))
+            return inp
+
+    sent = {**runner._meta_from_words([3, 512, C, -240]), "media_grids": ((400, 4, 8),), "provided_levels": 2}
+    raw = runner._metadata_record_words(sent).numpy().tobytes()
+    meta = runner._decode_metadata(raw, with_provided_levels=bool(mtp), with_media_grids=True)
+    outbound = runner.D2DBoundary(activation=SimpleNamespace(release_fabric_links=lambda: None))
+    runner._compute_and_send(_Runtime(), None, 1, 0, "activation", meta, outbound, runner.SocketBuffers(metadata=None))
+    assert seen == [(-240, ((400, 4, 8),))]
 
 
 def test_first_rank_refuses_a_bad_forward(loop, expect_error):
@@ -420,12 +538,12 @@ class _PerChunkRuntime(_PackedRuntime):
 
 
 # Above one chunk per forward every ack names one chunk (12 B), whether the runner or prefill_forward runs the chunks.
-@pytest.mark.parametrize("forward_chunks, rank, size", [(4, 0, 12), (4, 1, 12), (1, 0, 12), (1, 1, 16)])
-def test_layer_ack_record_size(monkeypatch, forward_chunks, rank, size):
+@pytest.mark.parametrize("forward_chunks, first, size", [(4, True, 12), (4, False, 12), (1, True, 12), (1, False, 16)])
+def test_layer_ack_record_size(monkeypatch, forward_chunks, first, size):
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", 56 if forward_chunks > 1 else 12)
     monkeypatch.setattr(runner, "D2D_METADATA_SIZE_BYTES", 60 if forward_chunks > 1 else 16)
-    assert runner._layer_ack_record_bytes(rank) == size
+    assert runner._layer_ack_record_bytes(first) == size
 
 
 @pytest.mark.parametrize(

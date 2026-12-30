@@ -16,6 +16,7 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_pack_common.h"
+#include "tensor_shape_coverage_pack.h"
 
 using namespace ckernel;
 using namespace ckernel::packer;
@@ -54,9 +55,12 @@ inline void _llk_pack_configure_addrmod_()
         constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
         // Increment faces by 2 (jump 2 dest address 32)
         constexpr hal_lib::addr_mod::Pack next_face_pair {.y_src = {.clr = 1}, .z_src = {.incr = 1}};
+        // Rewind Y and Z on the final PACR of the tile so _llk_pack_ does not need a trailing SETADCZW.
+        constexpr hal_lib::addr_mod::Pack rewind_tile {.y_src = {.clr = 1}, .z_src = {.clr = 1}};
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_4_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_face_pair>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_tile>();
     }
     else
     {
@@ -77,35 +81,33 @@ inline void _llk_pack_configure_addrmod_()
  *
  * @tparam pack_mode: Packing layout, values = <Default/Tilize/Untilize>
  * @tparam zero_output: When true, packer emits zeros instead of dest data.
- * @param face_r_dim: Number of rows per face.
- * @param tile_c_dim: Tile column dimension (datums).
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; face_r_dim is the rows per face and total_col_dim() the tile width.
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Unlike Wormhole, no pack_dst_format, partial_face, or narrow_tile MOP arguments are needed.
  *       Blackhole has one packer: face_r_dim/tile_c_dim select its interfaces and loop counts, while
  *       configure_pack/set_packer_config handle BFP partial-face exponent sizing.
  * @note The Tilize MOP unswizzles rows across two face columns, so it assumes full-width
- *       (tile_c_dim == TILE_C_DIM) tiles.
+ *       (total_col_dim() == TILE_C_DIM) tiles.
  * @note @ref _llk_pack_configure_addrmod_ must have programmed the ADDR_MOD slots for the same pack_mode.
  */
 template <PackMode pack_mode = PackMode::Default, bool zero_output = false>
-inline void _llk_pack_mop_config_(
-    const std::uint32_t face_r_dim                  = FACE_R_DIM,
-    [[maybe_unused]] const std::uint32_t tile_c_dim = TILE_C_DIM,
-    const std::uint32_t num_faces                   = 4,
-    [[maybe_unused]] const std::uint32_t num_tiles  = 1)
+inline void _llk_pack_mop_config_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, [[maybe_unused]] const std::uint32_t num_tiles = 1)
 {
     constexpr auto packer = hal::pack::Packer0.operation();
 
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_mop_config_", tensor_shape);
+    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+    const std::uint32_t num_faces  = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     constexpr hal::pack::DatumOverride ZERO_OUTPUT_FLAG = zero_output ? hal::pack::DatumOverride::Zero : hal::pack::DatumOverride::None;
 
     if constexpr (pack_mode == PackMode::Untilize)
     {
+        const std::uint32_t tile_c_dim                = tensor_shape.total_col_dim();
         const hal::pack::ReadInterfaces PACK_INTF_SEL = (tile_c_dim < TILE_C_DIM) ? hal::pack::ReadInterfaces::Row0 : hal::pack::ReadInterfaces::Row0To1;
-        const std::uint32_t MOP_INNER_LOOP = face_r_dim;
-        const std::uint32_t MOP_OUTER_LOOP = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
+        const std::uint32_t MOP_INNER_LOOP            = face_r_dim;
+        const std::uint32_t MOP_OUTER_LOOP            = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
 
         hal::pack::Transfer transfer {
             .address_modifier = hal::AddressModifier::AddrMod0,
@@ -130,7 +132,7 @@ inline void _llk_pack_mop_config_(
     }
     else if constexpr (pack_mode == PackMode::Tilize)
     {
-        LLK_ASSERT(tile_c_dim == TILE_C_DIM, "Tilize pack MOP needs full-width tiles; narrow tiles pack with PackMode::Default");
+        LLK_ASSERT(tensor_shape.total_col_dim() == TILE_C_DIM, "Tilize pack MOP needs full-width tiles; narrow tiles pack with PackMode::Default");
         const std::uint32_t MOP_INNER_LOOP = 1;
         const std::uint32_t MOP_OUTER_LOOP = (num_faces > 1) ? (num_faces >> 1) : 1;
 
@@ -145,9 +147,9 @@ inline void _llk_pack_mop_config_(
             // (replay_buf_len = face_r_dim - 1 = 0 is an invalid replay length, and num_instrs_per_face
             // underflows).
             LLK_ASSERT(num_faces == 2, "Tilize with face_r_dim == 1 supports num_faces == 2 only");
-            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_2, close the tile.
+            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_3 rewinds Y/Z and closes the tile.
             constexpr std::uint32_t both_faces = packer.transfer(hal::pack::Transfer {
-                .address_modifier = hal::AddressModifier::AddrMod2,
+                .address_modifier = hal::AddressModifier::AddrMod3,
                 .interfaces       = hal::pack::ReadInterfaces::Row0To1,
                 .datum_override   = ZERO_OUTPUT_FLAG,
                 .boundary         = hal::pack::TileBoundary::Last,
@@ -215,9 +217,10 @@ inline void _llk_pack_mop_config_(
             .datum_override   = ZERO_OUTPUT_FLAG,
         };
         const std::uint32_t half_tile_end = packer.transfer(face1_last_row);
-        // ... close the tile only when it is actually done.
-        face1_last_row.boundary        = hal::pack::TileBoundary::Last;
-        const std::uint32_t tile_close = packer.transfer(face1_last_row);
+        // ... close the tile only when it is actually done, rewinding Y and Z via ADDR_MOD_3.
+        face1_last_row.address_modifier = hal::AddressModifier::AddrMod3;
+        face1_last_row.boundary         = hal::pack::TileBoundary::Last;
+        const std::uint32_t tile_close  = packer.transfer(face1_last_row);
 
         hal::mop::program(
             hal::mop::loop(
@@ -253,6 +256,19 @@ inline void _llk_pack_mop_config_(
 
 namespace llk_pack_internal_bh
 {
+// Slices of hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr for byte-level RMWCIB programming on Blackhole.
+// Blackhole L1 addresses (16B units) fit in 24 bits (1.5 MiB = 0x18000 units).
+// Clearing byte 3 (bits 24..31) in pack_init_apply allows per-call programming via 3 single-cycle RMWCIB writes.
+inline constexpr hal::cfg::Field L1DestAddrLo24 {hal::cfg::RegisterScope::State, 32, 64, 5, 0, 24, 2, 1536};
+inline constexpr hal::cfg::Field L1DestAddrHi8 {hal::cfg::RegisterScope::State, 32, 64, 5, 24, 8, 2, 1536};
+
+static_assert(
+    L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
+static_assert(
+    L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
+static_assert(L1DestAddrLo24.shamt(hal::cfg::Sec::S0) == 0, "L1DestAddrLo24 shamt mismatch");
+static_assert(L1DestAddrHi8.shamt(hal::cfg::Sec::S0) == 24, "L1DestAddrHi8 shamt mismatch");
+
 /**
  * @brief Shared packer-init body behind the @ref _llk_pack_init_ overloads.
  *
@@ -267,25 +283,18 @@ namespace llk_pack_internal_bh
  * @tparam mutex_ADC: When true, serialize the SETADCXX issue against mutex::THREAD2_ADC. Needed only
  *         when another thread borrows the pack thread's ADCs.
  * @param pack_src_format: Source (dest register) data format; only used when programming strides.
- * @param face_r_dim: Number of rows per face.
- * @param tile_c_dim: Tile column dimension (datums).
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; total_col_dim() is the tile width for the packer strides.
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring
  *       the Wormhole contract. On Blackhole the value is always a single row (FACE_C_DIM - 1).
- * @note PackMode::Tilize with tile_c_dim < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
+ * @note PackMode::Tilize with total_col_dim() < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
  *       narrow tilize unpack already leaves the faces in row-major order, and the Tilize MOP's row
  *       unswizzling assumes full-width tiles.
  * @note mutex_ADC has to match the value given to @ref _llk_pack_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only.
  */
 template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool mutex_ADC>
-inline void pack_init_apply(
-    const std::uint32_t pack_src_format,
-    const std::uint32_t face_r_dim,
-    const std::uint32_t tile_c_dim,
-    const std::uint32_t num_faces,
-    const std::uint32_t num_tiles)
+inline void pack_init_apply(const std::uint32_t pack_src_format, const ckernel::TensorShape tensor_shape, const std::uint32_t num_tiles)
 {
     static_assert(
         !mutex_ADC || pack_mode == PackMode::Default,
@@ -296,10 +305,9 @@ inline void pack_init_apply(
     {
         // Narrow tiles already leave unpack in row-major face order, so they must not go through
         // the two-column row-unswizzling MOP.
-        if (tile_c_dim < TILE_C_DIM)
+        if (tensor_shape.total_col_dim() < TILE_C_DIM)
         {
-            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
-                pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
+            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(pack_src_format, tensor_shape, num_tiles);
             return;
         }
     }
@@ -308,9 +316,10 @@ inline void pack_init_apply(
     {
         _llk_pack_configure_addrmod_<pack_mode>();
     }
-    _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+    _llk_pack_mop_config_<pack_mode, zero_output>(tensor_shape, num_tiles);
     if constexpr (!skip_packer_strides)
     {
+        const std::uint32_t tile_c_dim = tensor_shape.total_col_dim();
         hal_lib::set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
     }
 
@@ -321,6 +330,9 @@ inline void pack_init_apply(
         hal::counters::adc::set<
             hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<hal::counters::adc::Client::Packers>()>();
     }
+
+    // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init so SyncFull can use 24-bit RMWCIB0..2.
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, L1DestAddrHi8, hal::cfg::Sec::S0, 0>();
 }
 } // namespace llk_pack_internal_bh
 
@@ -330,25 +342,50 @@ inline void pack_init_apply(
  * Used to switch the packer to a new data format without a full HW re-configure.
  *
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam src_formats: Formats pack_src_format can take, see @ref data_format_set.
+ * @tparam dst_formats: Formats pack_dst_format can take, see @ref data_format_set.
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param tile_size: Size of one output tile in bytes.
- * @param tile_c_dim: Tile column dimension (datums).
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; total_col_dim() is the tile width and total_num_faces() the face count.
  * @param partial_face: True if packing a partial (sub-face-row) face.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
+inline void _llk_pack_reconfig_data_format_(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const bool partial_face                 = false)
+{
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_reconfig_data_format_", tensor_shape);
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(may_contain_format(src_formats, static_cast<DataFormat>(pack_src_format)), "pack_src_format is not in src_formats");
+    LLK_ASSERT(may_contain_format(dst_formats, static_cast<DataFormat>(pack_dst_format)), "pack_dst_format is not in dst_formats");
+
+    hal_lib::reconfig_packer_data_format<is_fp32_dest_acc_en, src_formats, dst_formats>(
+        pack_src_format, pack_dst_format, tile_size, tensor_shape.total_col_dim(), tensor_shape.total_num_faces(), partial_face);
+}
+
+/**
+ * @brief Legacy-argument overload of @ref _llk_pack_reconfig_data_format_, kept for the 2_0/ callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_legacy_pack_geometry: num_faces=1 with tile_c_dim=32 becomes a 16-wide 1x1 shape.
  */
 template <bool is_fp32_dest_acc_en>
 inline void _llk_pack_reconfig_data_format_(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
-    const std::uint32_t tile_c_dim = TILE_C_DIM,
-    const std::uint32_t num_faces  = 4,
-    const bool partial_face        = false)
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
 {
-    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-
-    hal_lib::reconfig_packer_data_format<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    // No coverage probe: face_r_dim is not passed in, so FACE_R_DIM below is a placeholder, not the real shape.
+    // Reconfig never reads face_r_dim; the geometry helper still asserts num_faces and tile_c_dim.
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, tile_c_dim, num_faces);
+    hal_lib::reconfig_packer_data_format<is_fp32_dest_acc_en>(
+        pack_src_format, pack_dst_format, tile_size, tensor_shape.total_col_dim(), tensor_shape.total_num_faces(), partial_face);
 }
 
 /**
@@ -365,9 +402,7 @@ inline void _llk_pack_reconfig_data_format_(
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param tile_size: Size of one output tile in bytes.
- * @param face_r_dim: Number of rows per face.
- * @param tile_c_dim: Tile column dimension (datums).
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; total_col_dim() is the tile width and total_num_faces() the face count.
  * @param partial_face: True if packing a partial (sub-face-row) face.
  * @param relu_config: Packed relu mode and threshold configuration (0 disables relu).
  * @note For 8-bit unpack-source datums, do not use PackMode::Tilize: the Blackhole row-unswizzling workaround is skipped (and is unnecessary, as 8-bit formats
@@ -380,20 +415,51 @@ inline void _llk_pack_hw_configure_(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
-    const std::uint32_t face_r_dim  = FACE_R_DIM,
-    const std::uint32_t tile_c_dim  = TILE_C_DIM,
-    const std::uint32_t num_faces   = 4,
-    const bool partial_face         = false,
-    const std::uint32_t relu_config = 0)
+    const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const bool partial_face                 = false,
+    const std::uint32_t relu_config         = 0)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_hw_configure_", tensor_shape);
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
     hal_lib::configure_pack<is_fp32_dest_acc_en, pack_mode>(
-        pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
+        pack_src_format,
+        pack_dst_format,
+        tile_size,
+        tensor_shape.face_r_dim,
+        tensor_shape.total_col_dim(),
+        tensor_shape.total_num_faces(),
+        partial_face,
+        relu_config);
 
     // SFPU ops also run from this thread.
     hal_lib::addr_mod::set_invariants();
+}
+
+/**
+ * @brief Legacy-argument overload of @ref _llk_pack_hw_configure_, kept for the experimental/ and 2_0/ callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_legacy_pack_geometry: num_faces=1 with tile_c_dim=32 becomes a 16-wide 1x1 shape.
+ */
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+inline void _llk_pack_hw_configure_(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t face_r_dim,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face         = false,
+    const std::uint32_t relu_config = 0)
+{
+    _llk_pack_hw_configure_<is_fp32_dest_acc_en, pack_mode>(
+        pack_src_format,
+        pack_dst_format,
+        tile_size,
+        ckernel::tensor_shape_from_legacy_pack_geometry(face_r_dim, tile_c_dim, num_faces),
+        partial_face,
+        relu_config);
 }
 
 /**
@@ -413,9 +479,7 @@ inline void _llk_pack_hw_configure_(
  *         when another thread borrows the pack thread's ADCs. Exposed upstream as
  *         llk_pack_init_mutex_ADC / pack_init_mutex_ADC.
  * @param pack_src_format: Source (dest register) data format. Only consulted when programming strides.
- * @param face_r_dim: Number of rows per face.
- * @param tile_c_dim: Tile column dimension (datums).
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; total_col_dim() is the tile width and total_num_faces() the face count.
  * @param num_tiles: Number of tiles processed per MOP run.
  * @param skip_bh_tilize_workaround: When true (8-bit src datums), skip the Blackhole tilize row-unswizzle workaround.
  * @note Pair with @ref _llk_pack_uninit_ after the matching @ref _llk_pack_ execute calls.
@@ -430,18 +494,15 @@ template <
     bool skip_packer_strides = false,
     bool mutex_ADC           = false>
 inline void _llk_pack_init_(
-    const std::uint32_t pack_src_format,
-    const std::uint32_t face_r_dim,
-    const std::uint32_t tile_c_dim,
-    const std::uint32_t num_faces,
-    const std::uint32_t num_tiles,
-    const bool skip_bh_tilize_workaround)
+    const std::uint32_t pack_src_format, const ckernel::TensorShape tensor_shape, const std::uint32_t num_tiles, const bool skip_bh_tilize_workaround)
 {
     static_assert(
         !mutex_ADC || pack_mode == PackMode::Default,
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_init_", tensor_shape);
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     const DataFormat src_format = static_cast<DataFormat>(pack_src_format);
     if (src_format == DataFormat::Float32)
@@ -458,13 +519,35 @@ inline void _llk_pack_init_(
     if (skip_bh_tilize_workaround && pack_mode == PackMode::Tilize)
     {
         llk_pack_internal_bh::pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
-            pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
+            pack_src_format, tensor_shape, num_tiles);
     }
     else
     {
         llk_pack_internal_bh::pack_init_apply<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
-            pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
+            pack_src_format, tensor_shape, num_tiles);
     }
+}
+
+/**
+ * @brief Legacy-argument overload of @ref _llk_pack_init_, kept for the experimental/ and LLK test callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_legacy_pack_geometry: num_faces=1 with tile_c_dim=32 becomes a 16-wide 1x1 shape.
+ */
+template <
+    PackMode pack_mode       = PackMode::Default,
+    bool zero_output         = false,
+    bool skip_addrmod_config = false,
+    bool skip_packer_strides = false,
+    bool mutex_ADC           = false>
+inline void _llk_pack_init_(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t face_r_dim,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const std::uint32_t num_tiles,
+    const bool skip_bh_tilize_workaround)
+{
+    _llk_pack_init_<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+        pack_src_format, ckernel::tensor_shape_from_legacy_pack_geometry(face_r_dim, tile_c_dim, num_faces), num_tiles, skip_bh_tilize_workaround);
 }
 
 /**
@@ -483,8 +566,8 @@ inline void _llk_pack_uninit_()
 /**
  * @brief Pack one tile from the destination register to an L1 address.
  *
- * Selects the source dest tile, programs the L1 destination address, runs the packer MOP, and resets
- * the Z counters afterward.
+ * Selects the source dest tile, programs the L1 destination address, and runs the packer MOP
+ * (plus a trailing Z-counter reset in SyncHalf).
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
@@ -511,13 +594,31 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
 
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    hal_lib::program_packer_destination(address);
-
-    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
+    if constexpr (Dst == DstSync::SyncFull)
     {
-        hal_lib::AdcMutexGuard<mutex_ADC> guard;
-        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
-                                    .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
+        // In SyncFull, Pack executes uncontended while Unpack and Math wait on MATH_PACK.
+        // Programming L1_Dest_addr via 3 single-cycle RMWCIB writes (after set_dst_write_addr so
+        // STALL_CFG cannot slip past SEMWAIT(TDMA | SYNC)) avoids SETDMAREG + STALLWAIT + WRCFG + DMANOP,
+        // and all PackModes rewind Y/Z on tile close so no trailing SETADCZW is needed.
+        LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+        LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
+
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+    }
+    else
+    {
+        // In SyncHalf, Pack runs concurrently with Unpack and Math on the opposite Dest half.
+        // Keep the single-WRCFG + trailing SETADCZW cadence so Pack does not shift into L1 bank,
+        // Dest port, or Matrix Unit (ZEROACC) arbitration stalls against concurrent Unpack/Math.
+        hal_lib::program_packer_destination(address);
+
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+
+        {
+            hal_lib::AdcMutexGuard<mutex_ADC> guard;
+            hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
+                                        .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
+        }
     }
 }

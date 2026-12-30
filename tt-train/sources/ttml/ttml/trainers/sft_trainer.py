@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 import sys
 import warnings
 from dataclasses import dataclass, replace
@@ -24,6 +23,7 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 import ttml
+from ttml import checkpointing
 from ttml.common.profiler_utils import profiler_marker
 from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
 from ttml.common.utils import apply_precision, no_grad, resolve_str_path
@@ -182,8 +182,8 @@ class SFTTrainer:
                 argument to ``model(input_ids, mask)``.  ``None`` (default)
                 lets the model generate a causal mask on the fly.
             checkpoint_saver: Optional ``(trainer, path) -> str | os.PathLike | None``
-                that replaces the default thin save (which stores only
-                ``{step, model_state}``).  Caller is free to serialise
+                that replaces the default thin save (which stores only the
+                model parameters and the step).  Caller is free to serialise
                 tokenizer, configs, RNG, etc.  If it returns a ``str`` or
                 ``os.PathLike`` path, ``on_save`` reports that path as a ``str``.
             checkpoint_loader: Optional ``(trainer, path) -> int`` that
@@ -470,8 +470,9 @@ class SFTTrainer:
     def _save_checkpoint(self) -> str:
         """Persist a checkpoint via ``checkpoint_saver`` (or the default); returns where it was written.
 
-        The default saver stores ``{step, model_state}`` (model parameters as
-        FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
+        The default saver is :func:`ttml.checkpointing.save_checkpoint` with the
+        model parameters and ``{"step": step}`` as the header.  When
+        ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
         tokenizers, configs, RNG state, etc. A saver that writes somewhere other
         than the path it is given (a directory, say) returns that path (a ``str``
@@ -499,37 +500,15 @@ class SFTTrainer:
                 return path
             return resolve_str_path(written, "checkpoint_saver return value")
 
-        state = {}
-        for name, param in self.model.parameters().items():
-            tensor = param.tensor if hasattr(param, "tensor") else param
-            # In multi-device (DDP) setups parameter tensors are distributed across
-            # the mesh, so the underlying host storage carries the full mesh shape
-            # (e.g. [1, 64]) and ``to_numpy()`` without a composer trips the
-            # single-buffer assertion in ``host_buffer::get_host_buffer``.
-            # ``ttnn.get_device_tensors(device_tensor)[0]`` does not help: the
-            # returned tensor still references the parent mesh storage and hits
-            # the same error once moved to host.
-            #
-            # Aggregate via the loss composer (concat along tensor dim 0). Since
-            # DDP replicates weights, every device holds an identical copy, so
-            # the first ``per_replica_dim0`` rows of the concatenated array are
-            # exactly one replica.
-            # TODO: support TP / sharded parameters with a model-aware composer.
-            param_np = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
-            per_replica_dim0 = tensor.shape()[0]
-            state[name] = param_np[:per_replica_dim0]
-
-        with open(path, "wb") as f:
-            pickle.dump({"step": self.step, "model_state": state}, f)
+        checkpointing.save_checkpoint(path, header={"step": self.step}, model_params=self.model.parameters())
         return path
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.
 
-        Delegates to ``checkpoint_loader`` if one was supplied; otherwise reads
-        the default ``{step, model_state}`` format and loads parameters with
-        ``ttml.autograd.assign_numpy``, in the dtype each is stored in.  Returns
-        the step the checkpoint was taken at.
+        Delegates to ``checkpoint_loader`` if one was supplied; otherwise restores
+        the model parameters with :func:`ttml.checkpointing.load_checkpoint`.
+        Returns the step the checkpoint was taken at.
         Call before :meth:`train` — the loop iterates from ``self.step`` to
         ``cfg.max_steps`` so resume picks up exactly where the run stopped.
         """
@@ -538,16 +517,8 @@ class SFTTrainer:
             self.step = step
             return step
 
-        with open(path, "rb") as f:
-            ckpt = pickle.load(f)
-        step = int(ckpt["step"])
-        model_state = ckpt["model_state"]
-
-        params = self.model.parameters()
-        for name, arr in model_state.items():
-            if name not in params:
-                continue
-            ttml.autograd.assign_numpy(params[name], arr)
+        header = checkpointing.load_checkpoint(path, model_params=self.model.parameters())
+        step = int(header["step"])
 
         self.step = step
         return step

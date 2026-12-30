@@ -209,7 +209,7 @@ def test_erf(device, fast):
     input_tensor = generate_bfloat16_bits_in_range(-10.0, 10.0)
     tt_in = to_tt_tensor(input_tensor, device)
 
-    golden = torch.erf(input_tensor.float()).to(torch.bfloat16)
+    golden = torch.erf(input_tensor.double()).to(torch.bfloat16)
     result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=fast)).to(torch.bfloat16)
 
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)

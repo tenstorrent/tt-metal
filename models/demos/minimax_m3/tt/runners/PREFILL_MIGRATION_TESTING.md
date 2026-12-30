@@ -167,10 +167,12 @@ rm -f /dev/shm/mig_ep1_* /dev/shm/ep_1_[ab]_* \
       /tmp/m3_kv_chunk_table.pb /tmp/m3_kv_device_map.json /tmp/m3_migration_done.sentinel
 
 # ---- Terminal A — migration endpoint (leave running) ----
-cd /data/philei/tt-metal && ./m3_gate2_endpoint.sh
+# m3_gate2_endpoint.sh and m3_gate2_check.sh are local wrapper scripts, not in this repo (see below):
+# cd to the directory that holds them first, or use the plain launch and checks in M3_MIGRATION_RUNBOOK.md §0.5
+./m3_gate2_endpoint.sh
 
 # ---- Gate check — must print READY before terminal B ----
-cd /data/philei/tt-metal && ./m3_gate2_check.sh
+./m3_gate2_check.sh
 
 # ---- Terminal B — runner ----
 $RUN $M3/m3_binding_loopback_migration_1rank.yaml $HOST:1
@@ -181,7 +183,11 @@ python -m models.demos.common.prefill.runners.migration_driver \
   --manifest $M3/m3_producer_loopback_migration.yaml
 ```
 
-`m3_gate2_endpoint.sh` wraps `launch_migration_endpoints.sh` with two things this cluster requires: the
+`m3_gate2_endpoint.sh` and `m3_gate2_check.sh` are local helper scripts that are not in this repo.
+Without them, use the endpoint launch and readiness checks in
+[§0.5 of the M3 migration runbook](../../docs/M3_MIGRATION_RUNBOOK.md#05-migration-endpoint-shared-by-1-and-2).
+
+`m3_gate2_endpoint.sh` wraps `launch_migration_endpoints.sh` (in `$ENGINE/disaggregation/migration`) with two things this cluster requires: the
 worker's `TT_METAL_HOME` (the engine's submodule, the tree it was built against), and a Slurm-detached
 `prte` — the endpoint's two workers need 2 launcher slots on the host, and Slurm advertises a whole galaxy
 as `CPUTot=1`, so `prte` must take its pool from `--host <node>:2` rather than from the allocation. It

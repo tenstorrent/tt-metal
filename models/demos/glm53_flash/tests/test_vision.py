@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Vision tower (TtVisionTower) vs HF Glm5NextVisionModel with the real ``model.visual.*`` weights (tests 1 and 2) or
-synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint and, with $GLM54_HF_MODEL, on GLM-5.4's:
-Flash's tower projecting to 6144 without the SwiGLU clamp.
+synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint (id ``flash_ckpt``) and, with $GLM54_HF_MODEL,
+on GLM-5.4's (id ``glm54``): Flash's tower projecting to 6144 without the SwiGLU clamp. ``-k "not flash_ckpt"`` leaves
+out Flash's checkpoint, as CI does.
 
     TT_VISIBLE_DEVICES=4 pytest models/demos/glm53_flash/tests/test_vision.py -s
 
@@ -30,6 +31,7 @@ synthetic weights and patches vs HF with the same config and weights (no checkpo
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -109,15 +111,16 @@ def build_hf_vision(vcfg, weights, dtype=torch.float32):
 
 def hf_vision_config(snapshot: Path):
     """The checkpoint's vision config as Glm5Next's. GLM-5.4's tower (``glm_loop_vision``, not in this transformers)
-    is Glm5Next's without the SwiGLU clamp, i.e. with an infinite limit."""
+    is Glm5Next's that clamps only at a positive ``swiglu_limit``, as HF's GlmLoop does: otherwise an infinite limit."""
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
 
     v = json.loads((snapshot / "config.json").read_text())["vision_config"]
     v.pop("model_type", None)
-    return Glm5NextVisionConfig(**{"swiglu_limit": float("inf"), **v})
+    limit = v.pop("swiglu_limit", None)
+    return Glm5NextVisionConfig(**v, swiglu_limit=limit if limit is not None and limit > 0 else float("inf"))
 
 
-@pytest.fixture(scope="module", params=["flash", "glm54"])
+@pytest.fixture(scope="module", params=[pytest.param("flash", id="flash_ckpt"), "glm54"])
 def ref(request):
     from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
 
@@ -341,9 +344,7 @@ def test_vision_tower_6144_synthetic(mesh_device, ref_6144, tower_kw):
     assert all(p >= PCC_BAR for p in ps), ps
 
 
-@pytest.mark.parametrize("limit", ["absent", None, 10.0], ids=["absent", "null", "flash_10"])
-def test_swiglu_limit_from_config_json(tmp_path, limit):
-    """GLM-5.4's ``vision_config`` has no ``swiglu_limit``: absent or null loads as None (no clamp); Flash's 10 stays."""
+def _config_json(tmp_path, limit):
     d = GLM53VisionConfig()
     keys = ("depth", "hidden_size", "num_heads", "intermediate_size", "out_hidden_size", "projection_intermediate_size")
     keys += ("patch_size", "temporal_patch_size", "in_channels", "spatial_merge_size", "rms_norm_eps")
@@ -353,4 +354,19 @@ def test_swiglu_limit_from_config_json(tmp_path, limit):
     tokens = {k: getattr(d, k) for k in ("image_token_id", "image_start_token_id", "image_end_token_id")}
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"vision_config": vision, **tokens}))
+    return path
+
+
+@pytest.mark.parametrize("limit", ["absent", None, 10.0], ids=["absent", "null", "flash_10"])
+def test_swiglu_limit_from_config_json(tmp_path, limit):
+    """GLM-5.4's ``vision_config`` has no ``swiglu_limit``: absent or null loads as None (no clamp); Flash's 10 stays."""
+    path = _config_json(tmp_path, limit)
     assert GLM53VisionConfig.from_hf_config_json(path).swiglu_limit == (None if limit == "absent" else limit)
+
+
+@pytest.mark.parametrize(
+    "limit, hf_limit", [("absent", math.inf), (None, math.inf), (0.0, math.inf), (-1.0, math.inf), (10.0, 10.0)]
+)
+def test_hf_reference_clamps_only_at_a_positive_swiglu_limit(tmp_path, limit, hf_limit):
+    _config_json(tmp_path, limit)
+    assert hf_vision_config(tmp_path).swiglu_limit == hf_limit
