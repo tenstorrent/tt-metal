@@ -209,7 +209,13 @@ class MLAPrefillAdapter(PrefillModelAdapter):
     def packed_forward_chunks(self, params: PrefillRunParams) -> int:
         """Chunks per forward the runtime packs: params.forward_chunks when this adapter's runtime serves
         prefill_forward, else 1 (the runner runs a forward of several chunks one chunk at a time)."""
-        return params.forward_chunks if self.supports_packed_forward else 1
+        if not self.supports_packed_forward:
+            return 1
+        from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled, validate_moe_block_capacity
+
+        if params.forward_chunks > 1 and moe_block_enabled(self):
+            validate_moe_block_capacity(params.forward_chunks)
+        return params.forward_chunks
 
     def kv_cache_slots(self, params: PrefillRunParams) -> int:
         """User slots to allocate in every KV cache: the runtime's cache_num_users (num_users, plus the traced
@@ -263,6 +269,8 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             first_layer_idx=params.first_layer_idx,
             is_first_rank=params.is_first_rank,
             is_last_rank=params.is_last_rank,
+            media_max_refs=params.media_max_refs,
+            rope_offset=params.rope_offset,
             kv_only_last_layer=params.kv_only_last_layer,
             dflash_enabled=params.dflash_enabled,
             dflash_checkpoint_path=params.dflash_checkpoint_path,

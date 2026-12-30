@@ -87,6 +87,7 @@ inline void calculate_add_int(
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     calculate_operands<AddIntMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+        math_setup<AddIntMath<SIGN_MAGNITUDE_FORMAT>>(),
         Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
@@ -128,6 +129,7 @@ template <sfpi::DataLayout LAYOUT>
 struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     : SfpuSrcsOpBase<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>, 2 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
+    using OutLayout = Layout;
     static_assert(std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>, "the raw TTI add is the float add");
     static constexpr int IN1_LREG_BASE = 4;
     static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
@@ -199,16 +201,17 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
  * LREG1, one macro sequence and one captured SFPADD per LREG. The last row pair of a slice runs as plain instructions
  * (SFPLOAD, SFPLOAD done, SFPADD, SFPSTORE) followed by an SFPNOP with srcs_wr_done, so no macro carries a SrcS bank
  * event: the read bank is released by the plain in1 load and the write bank by the SFPNOP, after the plain store and
- * after the scheduled stores of the earlier row pairs. A done bit on the plain SFPSTORE would toggle the write bank when
- * it issues, while those stores may still be in the SFPU pipe, and the packer would read stale rows.
+ * after the scheduled stores of the earlier row pairs. A done bit on the plain SFPSTORE would toggle the write bank
+ * when it issues, while those stores may still be in the SFPU pipe, and the packer would read stale rows.
  *
- * @note Owns macro sequences 0-1 and captured instruction registers 4-6. Call init() again after any other SFPU init that
- * programs them (SrcS exp, Dest-side signbit) before the next tile.
+ * @note Owns macro sequences 0-1 and captured instruction registers 4-6. Call init() again after any other SFPU init
+ * that programs them (SrcS exp, Dest-side signbit) before the next tile.
  */
 template <sfpi::DataLayout LAYOUT>
 struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
     : SfpuSrcsOpBase<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>, 2 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
+    using OutLayout = Layout;
     static_assert(std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>, "the macro add is the float add");
     static constexpr int IN1_LREG_BASE = 4;
     static_assert(Layout::ops <= IN1_LREG_BASE, "in1 loads rotate over LREG4-7");

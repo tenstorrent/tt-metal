@@ -8,7 +8,9 @@
 #include "ckernel_defs.h"
 
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 
@@ -60,6 +62,72 @@ sfpi_inline sfpi::vFloat _mish_exp_fp32_(const sfpi::vFloat a) {
     v_endif
     return y;
 }
+
+// Mish math policy: x * tanh(softplus(x)) = x * n / d = x * (1 - 2 / d), with u = exp(x), n = u (u + 2), d = n + 2.
+// x >= 0 takes x * (1 - 2 / d) to avoid cancellation for large x, x < 0 takes x * (n / d); x >= 8 returns x.
+template <bool APPROXIMATION_MODE, bool IS_FP32>
+struct MishMath {
+    using value_type = sfpi::vFloat;
+
+    static constexpr bool exp_fp32_accurate = IS_FP32 && !APPROXIMATION_MODE;
+
+    static void init_op() {
+        // 2.0 for u + 2, 1 - 2 / d and the Newton steps.
+        sfpi::vConstFloatPrgm0 = 2.0f;
+        if constexpr (exp_fp32_accurate) {
+            // _mish_exp_fp32_ coefficients.
+            sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
+            sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
+            sfpi::vConstFloatPrgm3 = 4.99999851e-1f;
+        } else {
+            // _mish_exp_21f_ coefficients.
+            sfpi::vConstFloatPrgm1 = EXP_21F_BF16_C0;
+            sfpi::vConstFloatPrgm2 = EXP_21F_BF16_C1;
+            sfpi::vConstFloatPrgm3 = EXP_21F_BF16_C2;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        constexpr float SAT_HI = 8.0f;
+
+        sfpi::vFloat u;
+        if constexpr (exp_fp32_accurate) {
+            // Below about -8.7e6 the exp's rounding trick breaks and gives NaN; exp(-88) is already 0.
+            u = _mish_exp_fp32_(sfpi::max(x, -88.0f));
+        } else {
+            u = _mish_exp_21f_<IS_FP32>(x);
+        }
+        sfpi::vFloat denom = u + 1.0f;
+        denom = denom * denom + 1.0f;
+        // n goes before approx_recip so it fills the wait after the last SFPMAD.
+        sfpi::vFloat n = u * (u + sfpi::vConstFloatPrgm0);
+        sfpi::vFloat inv_denom = sfpi::approx_recip(denom);
+        if constexpr (!APPROXIMATION_MODE) {
+            inv_denom = _mish_recip_nr_(denom, inv_denom);
+        }
+        if constexpr (exp_fp32_accurate) {
+            inv_denom = _mish_recip_nr_(denom, inv_denom);
+        }
+        sfpi::vFloat t = n * inv_denom;
+        v_if(x >= 0.0f) { t = 1.0f - sfpi::vConstFloatPrgm0 * inv_denom; }
+        v_endif;
+        sfpi::vFloat result = x * t;
+        v_if(x >= SAT_HI) { result = x; }
+        v_endif;
+
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+// Math of op::Mish on Dest and SrcS: without APPROXIMATION_MODE, the F32 layout takes the fp32 exponential and a
+// second Newton step.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Mish<APPROXIMATION_MODE>, LAYOUT> {
+    using type = MishMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /**
  * Mish activation function:  mish(x) = x * tanh(softplus(x)) = x * tanh(log(1+exp(x)))

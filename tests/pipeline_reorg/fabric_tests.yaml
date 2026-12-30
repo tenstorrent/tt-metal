@@ -129,7 +129,7 @@
   cmd: |
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2D*Fixture.*"
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricTrafficGeneratorKernelIntegrationTest.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*:HostRdmaServicesFixture.*:HostRdmaCompletions.*:HostRdmaClient.*"
+    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdma*2DFixture.*:HostRdmaServicesFixture.*:HostRdmaCompletions.*:HostRdmaClient.*"
   skus:
     bh_loudbox:
       timeout: 15

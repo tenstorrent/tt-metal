@@ -8,10 +8,12 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/host_device_socket_parameter.hpp>
 #include <tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp>
 #include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/experimental/metal2_host_api/prefetcher_pipe_parameter.hpp>
@@ -50,6 +52,8 @@ struct SRAMArena;
 }  // namespace tt::tt_metal::experimental
 
 namespace tt::tt_metal::distributed {
+class D2HSocket;
+class H2DSocket;
 class MeshSocket;
 }  // namespace tt::tt_metal::distributed
 
@@ -121,6 +125,16 @@ struct ProgramAdvancedOptions {
     // Each parameter must be bound by at least one kernel (KernelAdvancedOptions::mesh_socket_bindings).
     // See mesh_socket_parameter.hpp.
     Group<MeshSocketParameter> mesh_socket_parameters;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // Host-device socket parameters (experimental)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // HostDeviceSocketParameters name each H2DSocket or D2HSocket the Program's kernels use, and declare its type.
+    // The actual socket objects are supplied via AdvancedProgramRunArgs::host_device_socket_args.
+    // Each parameter must be bound by one kernel, on one node (KernelAdvancedOptions::host_device_socket_bindings).
+    // See host_device_socket_parameter.hpp.
+    Group<HostDeviceSocketParameter> host_device_socket_parameters;
 
     ////////////////////////////////////////////////////////////////////////////////
     // Fabric muxes (experimental)
@@ -324,6 +338,22 @@ struct KernelAdvancedOptions {
         std::string accessor_name;                       // MeshSocket accessor name (used in the kernel source code)
     };
     Group<MeshSocketBinding> mesh_socket_bindings;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // Host-device socket bindings (experimental, single-threaded data-movement kernels only)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // Declares that this kernel uses the endpoint of a HostDeviceSocketParameter (declared in
+    // ProgramAdvancedOptions::host_device_socket_parameters).
+    // Only one kernel may bind a given parameter. That kernel has one thread and runs on one node.
+    // The kernel builds the socket interface from the binding token:
+    //   create_receiver_socket_interface(host_device_socket::<accessor_name>)  for an H2DSocket
+    //   create_sender_socket_interface(host_device_socket::<accessor_name>)    for a D2HSocket
+    struct HostDeviceSocketBinding {
+        HostDeviceSocketParamName host_device_socket_parameter_name;  // identify the parameter within the ProgramSpec
+        std::string accessor_name;  // host-device socket accessor name (used in the kernel source code)
+    };
+    Group<HostDeviceSocketBinding> host_device_socket_bindings;
 
     ////////////////////////////////////////////////////////////////////////////////
     // Fabric mux bindings (experimental, data-movement kernels only)
@@ -652,6 +682,32 @@ struct AdvancedProgramRunArgs {
     //          to a destroyed MeshSocket (e.g. one retained by a Program::update_program_run_args call that
     //          omits it) will produce undefined behavior.
     Table<MeshSocketParamName, MeshSocketArgument> mesh_socket_args;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // Host-device socket arguments (experimental)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // The actual host-device socket argument. (Non-owning reference.)
+    using HostDeviceSocketArgument = std::variant<
+        std::reference_wrapper<const distributed::H2DSocket>,
+        std::reference_wrapper<const distributed::D2HSocket>>;
+
+    // A HostDeviceSocketArgument must be specified:
+    //  For EVERY HostDeviceSocketParameter in the ProgramSpec, when calling Program::set_program_run_args.
+    //  For any SUBSET of HostDeviceSocketParameters, when calling Program::update_program_run_args.
+    //
+    // The supplied socket MUST be of the type that the parameter declares (HostDeviceSocketParameter::type), and it
+    // MUST live on the MeshDevice the Program was built for. Its endpoint core MUST be a Tensix core, and it MUST be
+    // the node of the kernel that binds the parameter, on the device of the Program.
+    // A connector (H2DSocket::connect or D2HSocket::connect) is not accepted, because it has no MeshDevice.
+    //
+    // A different socket of the declared type may be supplied for each Program execution.
+    //
+    // CAUTION: H2DSocket and D2HSocket are RAII objects. The user is responsible for keeping the socket alive
+    //          until the last Program execution that uses it has completed on the device. A stale binding
+    //          to a destroyed socket (e.g. one retained by a Program::update_program_run_args call that
+    //          omits it) will produce undefined behavior.
+    Table<HostDeviceSocketParamName, HostDeviceSocketArgument> host_device_socket_args;
 };
 
 struct SemaphoreAdvancedOptions {
@@ -692,9 +748,11 @@ struct SemaphoreAdvancedOptions {
 using PrefetcherPipeBinding = KernelAdvancedOptions::PrefetcherPipeBinding;
 using FabricConnectionBinding = KernelAdvancedOptions::FabricConnectionBinding;
 using MeshSocketBinding = KernelAdvancedOptions::MeshSocketBinding;
+using HostDeviceSocketBinding = KernelAdvancedOptions::HostDeviceSocketBinding;
 using FabricMuxBinding = KernelAdvancedOptions::FabricMuxBinding;
 using PrefetcherPipeArgument = AdvancedProgramRunArgs::PrefetcherPipeArgument;
 using SRAMArenaArgument = AdvancedProgramRunArgs::SRAMArenaArgument;
 using MeshSocketArgument = AdvancedProgramRunArgs::MeshSocketArgument;
+using HostDeviceSocketArgument = AdvancedProgramRunArgs::HostDeviceSocketArgument;
 
 }  // namespace tt::tt_metal::experimental

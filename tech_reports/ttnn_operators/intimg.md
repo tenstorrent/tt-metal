@@ -96,10 +96,10 @@ inner tile in block: tile_i = 0 ... block_depth-1   (advances along W inside the
 
 ### 4.1 Functions and intent
 
-- `zero_buffer(write_addr, bytes)`
-  Efficiently zeroes a region in L1 by copying from a pre-zeroed memory (`MEM_ZEROS_BASE`) via async NoC reads. Used to reset the “start” tile.
+- `zero_buffer(noc, cb, bytes)`
+  Zeroes `bytes` of the given dataflow buffer in L1 using `noc.async_write_zeros(cb, bytes)` followed by `noc.write_zeros_l1_barrier()`. Used to reset the “start” tile.
 
-- `prepare_start_tile_for_cumsum_axis_2(cb_start, tile_elems)`
+- `prepare_start_tile_for_cumsum_axis_2(noc, cb, tile_size)`
   Reserves one tile in `cb_start` and **fills it with zeros**. This tile is used as the initial accumulator when starting a **W-scan** (left→right) within a block.
 
 - `send_block(..., cb_input, ..., block_depth)`

@@ -398,6 +398,10 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
 void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto sizing = compute_sizing(args, tensor_args.input);
+    // Not in the program hash, so a hit may lack it.
+    TT_FATAL(
+        !sizing.use_mux || !args.global_semaphores.empty(),
+        "multi_device_global_semaphore must be non-empty when ring_size > 1");
     validate_rows(args, tensor_args, sizing, stats_pages_for_rows(sizing, args.ring_size, sizing.num_tile_rows));
 }
 
@@ -406,6 +410,9 @@ DitFusedDistributedRmsnormDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     const auto& logical = input.logical_shape();
+    // Runs before validate: the head split and compute_sizing divide by these.
+    TT_FATAL(args.num_heads_per_device >= 1, "num_heads_per_device must be >= 1");
+    TT_FATAL(input.padded_shape()[-1] > 0, "Input width must be greater than 0, got shape {}", input.padded_shape());
 
     std::vector<tt::tt_metal::TensorSpec> specs;
     specs.reserve(2);
