@@ -10,6 +10,7 @@ import os
 import pickle
 import subprocess
 import sys
+import weakref
 from unittest.mock import Mock
 
 import numpy as np
@@ -93,24 +94,45 @@ def test_header_grid_round_trips(expect_error):
         media_format.Header.read(buf)
 
 
-def test_a_failed_load_frees_the_tower(monkeypatch, expect_error):
+@pytest.mark.parametrize("stage", ["read", "build", "warm-up"])
+def test_a_failed_load_frees_the_tower_and_the_weights(monkeypatch, expect_error, stage):
+    """Whichever step fails, load releases the tower it built, and the error, while the caller keeps it, holds no
+    host weights."""
     from models.demos.glm53_flash.tt import multimodal, vision
 
-    released = []
-    monkeypatch.setattr(vision, "synthetic_vision_weights", lambda cfg, seed: None)
-    monkeypatch.setattr(vision, "TtVisionTower", lambda mesh_device, cfg, weights, **kw: "tower")
+    class Weights(dict):
+        pass
+
+    refs, released = [], []
+
+    def read(cfg, seed):
+        weights = Weights(w=0)
+        refs.append(weakref.ref(weights))
+        if stage == "read":
+            raise RuntimeError(stage)
+        return weights
+
+    def build(mesh_device, cfg, weights, **kw):
+        if stage == "build":
+            raise RuntimeError(stage)
+        return "tower"
+
+    monkeypatch.setattr(vision, "synthetic_vision_weights", read)
+    monkeypatch.setattr(vision, "TtVisionTower", build)
     monkeypatch.setattr(multimodal, "_tower_call", Mock(side_effect=RuntimeError("warm-up")))
     monkeypatch.setattr(multimodal, "release_vision_tower", released.append)
     media = GLM54Media(HF_CONFIG)
-    with expect_error(RuntimeError, "warm-up"):
+    with expect_error(RuntimeError, stage) as error:  # held through the check, as a caller would
         media.load(object(), None, "image", {"synthetic_weights": True})
-    assert released == ["tower"] and media._tower is None
+    assert refs[0]() is None, error.value
+    assert released == (["tower"] if stage == "warm-up" else []) and media._tower is None
 
 
 def test_load_builds_the_tower_from_the_checkpoint(monkeypatch, tmp_path, expect_error):
     """The checkpoint's config.json gives the tower's config, GLM-5.4's with no swiglu_limit (no clamp), and its
     model.visual.* weights the tower's. A weights_path that is no directory, a config without vision_config, a tower of
-    another width (GLM-5.3-Flash's 4096) and another image token are refused."""
+    another width (GLM-5.3-Flash's 4096), another image token and a checkpoint without the tower's weights are
+    refused."""
     from models.demos.glm53_flash.tt import multimodal, vision
 
     v = dict(depth=24, hidden_size=1024, num_heads=16, intermediate_size=4096, out_hidden_size=6144)
@@ -141,6 +163,11 @@ def test_load_builds_the_tower_from_the_checkpoint(monkeypatch, tmp_path, expect
         with expect_error(ValueError, match):
             GLM54Media(HF_CONFIG).load(object(), str(tmp_path), "image", {})
 
+    (tmp_path / "config.json").write_text(json.dumps({"vision_config": v, **ids}))
+    monkeypatch.setattr(vision, "load_vision_weights", lambda snapshot: {})
+    with expect_error(ValueError, "no model.visual"):
+        GLM54Media(HF_CONFIG).load(object(), str(tmp_path), "image", {})
+
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("weights", ["synthetic", pytest.param("glm54", marks=pytest.mark.timeout(1800))])
@@ -158,7 +185,7 @@ def test_encode_matches_the_tower(mesh_device, weights, monkeypatch):
     snapshot = os.environ.get(GLM54_ENV) if weights == "glm54" else None
     if weights == "glm54" and not snapshot:
         pytest.skip(f"GLM-5.4's checkpoint: set ${GLM54_ENV}")
-    if not snapshot:  # as in CI: all call sizes take about 10 min to compile on a cold cache
+    if not snapshot:  # as in unit CI: all call sizes take about 10 min to compile on a cold cache
         monkeypatch.setattr(
             "models.demos.glm53_flash.multimodal.media.CALL_PATCHES", (CALL_PATCHES[0], CALL_PATCHES[-1])
         )
