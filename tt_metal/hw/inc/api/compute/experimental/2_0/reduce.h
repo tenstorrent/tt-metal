@@ -35,6 +35,7 @@ namespace experimental {
  * Dest by out's tile shape, so out must have that shape: 1x32 for REDUCE_COL (16x16 for inputs of one face column),
  * 32x16 for REDUCE_ROW (16x16 under 32 rows), 16x16 for REDUCE_SCALAR. A REDUCE_ROW max on tiles shorter than 8 rows
  * then leaves -inf instead of zero in the unused rows.
+ * The packer ReLU is off after this init: the ReLU of an earlier pack init does not carry into the reduce.
  *
  * | Template | reduce_type | SUM / AVG / MAX                                | PoolType  | | True |
  * | Template | reduce_dim  | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR       | ReduceDim | | True |

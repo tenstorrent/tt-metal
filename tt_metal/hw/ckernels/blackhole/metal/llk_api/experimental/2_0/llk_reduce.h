@@ -60,8 +60,13 @@ inline void llk_math_reduce(const std::uint32_t dst_index) {
 #ifdef TRISC_PACK
 #include "llk_pack_reduce_api.h"
 
+/**
+ * @brief Reduce pack setup: the packer edge mask for `dim`, and the packer ReLU off, as the Quasar reduce init leaves
+ * it (the ReLU of an earlier 2.0 pack init does not carry into the reduce).
+ */
 template <ckernel::experimental::LLKMemDescriptor OUT_DESC, ReduceDim dim>
 inline void llk_pack_reduce_mask_config([[maybe_unused]] const std::uint32_t l1_base_out = 0) {
+    llk_pack_relu_config(ckernel::ReluConfig::none());
     llk_pack_reduce_mask_config_impl<dim, PackMode::Default>(OUT_DESC.shape);
 }
 

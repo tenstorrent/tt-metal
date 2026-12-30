@@ -35,6 +35,7 @@ struct ReduceCase {
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // data L1 format
     bool mx_out = false;                             // output packed in fmt (an MX format)
     bool dense = false;                              // dense_tiles: 1x32 output tiles (dim COL)
+    bool relu_before = false;                        // a pack init with the packer ReLU runs before reduce_init
 };
 
 std::string reduce_case_name(const ::testing::TestParamInfo<ReduceCase>& info) {
@@ -43,7 +44,7 @@ std::string reduce_case_name(const ::testing::TestParamInfo<ReduceCase>& info) {
     static const char* pools[] = {"max", "sum", "avg"};
     return std::string(dims[c.dim]) + "_" + pools[c.pool] + (c.block ? "_block" : "_tile") + std::to_string(c.n) +
            (c.fp32 ? "_fp32" : "") + (c.no_uninit ? "_no_uninit" : "") + fmt_suffix(c.fmt) +
-           (c.mx_out ? "_mxout" : "") + (c.dense ? "_dense" : "");
+           (c.mx_out ? "_mxout" : "") + (c.dense ? "_dense" : "") + (c.relu_before ? "_after_relu" : "");
 }
 
 // Host reference: output tile o reduces data tiles [o * n, (o + 1) * n) (tile mode) or tile o alone (block mode).
@@ -95,6 +96,8 @@ std::vector<ReduceCase> reduce_cases() {
         {ROW, MAX, true, 4, 8},
         {COL, AVG, true, 4, 8},
         {SCALAR, SUM, true, 4, 8},
+        // Negative row sums must survive: reduce_init leaves no packer ReLU of an earlier pack init behind.
+        {.dim = ROW, .pool = SUM, .block = false, .n = 1, .num_out = 2, .relu_before = true},
     };
 }
 
@@ -129,7 +132,8 @@ void run_reduce_case(distributed::MeshDevice& device, const ReduceCase& c) {
         {"num_out", c.num_out},
         {"tiles_per_out", c.n},
         {"block", c.block},
-        {"tail", c.no_uninit}};
+        {"tail", c.no_uninit},
+        {"relu_before", c.relu_before}};
     const std::uint32_t tail = c.no_uninit ? 1 : 0;  // extra data tile, copied to one extra output tile
     const std::uint32_t in_tiles = c.block ? c.num_out : c.num_out * c.n;
     const bool f32 = c.fmt == tt::DataFormat::Float32;
