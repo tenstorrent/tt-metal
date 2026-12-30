@@ -35,8 +35,10 @@ from ttml.common.utils import (
     create_optimizer,
     deallocate_tensors,
     get_tt_metal_runtime_root,
+    no_grad,
     resolve_pad_token_id,
     round_up_to_tile,
+    run_mode,
     validate_precision,
 )
 from ttml.modules import RunMode
@@ -343,9 +345,23 @@ class GRPOConfig:
     # "ttt_remote_async": tt-transformers on rank 1, generating and scoring continuously with the newest pushed weights.
     rollout_backend: str
     # Token aggregation of the clipped surrogate; values follow TRL's ``loss_type``:
-    #   "grpo"    -> divide each completion's token sum by its length, then average over completions.
-    #   "dr_grpo" -> divide the token sum of all completions by completions * ``max_completion_length``.
+    #   "grpo" / "per_completion" -> divide each completion's token sum by its length, then average over completions.
+    #   "dr_grpo"                 -> divide the token sum of all completions by completions * ``max_completion_length``.
+    #   "token_mean"              -> mean over all unmasked completion tokens across the entire optimizer step.
     loss_type: str = "grpo"
+    # Asymmetric upper clip offset for the PPO/GRPO ratio: clip(ratio, 1 - epsilon, 1 + epsilon_high).
+    # None defaults to symmetric clipping (epsilon_high = epsilon). Set e.g. epsilon_high=0.28 for upper clip 1.28.
+    epsilon_high: Optional[float] = None
+    # Weight on the C^1 tangent-capped Schulman k3 KL penalty to the base/reference policy:
+    #   kl(d) = exp(d_c) - d_c - 1 + (d - d_c) * (exp(cap) - 1), d = log pi_ref - log pi_new.
+    # 0.0 disables the reference forward pass entirely.
+    kl_coef: float = 0.0
+    # Upper tangent-continuation cap for k3 KL log-ratio d = log(pi_ref / pi_new) (default 2.0 -> max slope ~6.39).
+    kl_log_ratio_cap: float = 2.0
+    # Optional probability-ratio bounds [ratio_mask_min, ratio_mask_max] (trainer pi_new / sampler pi_old).
+    # Tokens whose ratio falls outside the configured bounds receive zero surrogate gradient (KL stays active).
+    ratio_mask_min: Optional[float] = None
+    ratio_mask_max: Optional[float] = None
     # How the loss corrects the gap between the rollout log-probs and the trainer's (see GRPO_TRAINER.md):
     #   "ppo-is"        -> the PPO ratio is pi / pi_rollout.
     #   "decoupled-tis" -> the trainer recomputes pi_prox once per generation batch; the PPO ratio is pi / pi_prox,
@@ -406,6 +422,37 @@ class GRPOConfig:
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
 
+        def _is_finite_num(v: Any) -> bool:
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+
+        if not _is_finite_num(self.epsilon) or not (0.0 <= float(self.epsilon) < 1.0):
+            raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 and < 1.0 and finite (got {self.epsilon!r}).")
+        if self.epsilon_high is not None and (not _is_finite_num(self.epsilon_high) or float(self.epsilon_high) < 0.0):
+            raise ValueError(f"grpo_config: 'epsilon_high' must be >= 0.0 and finite (got {self.epsilon_high!r}).")
+        if not _is_finite_num(self.kl_coef) or float(self.kl_coef) < 0.0:
+            raise ValueError(f"grpo_config: 'kl_coef' must be >= 0.0 and finite (got {self.kl_coef!r}).")
+        if not _is_finite_num(self.kl_log_ratio_cap) or not (0.0 < float(self.kl_log_ratio_cap) <= 20.0):
+            raise ValueError(
+                f"grpo_config: 'kl_log_ratio_cap' must be in (0.0, 20.0] and finite (got {self.kl_log_ratio_cap!r})."
+            )
+        if self.ratio_mask_min is not None and (
+            not _is_finite_num(self.ratio_mask_min) or float(self.ratio_mask_min) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_min' must be > 0.0 and finite (got {self.ratio_mask_min!r}).")
+        if self.ratio_mask_max is not None and (
+            not _is_finite_num(self.ratio_mask_max) or float(self.ratio_mask_max) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_max' must be > 0.0 and finite (got {self.ratio_mask_max!r}).")
+        if (
+            self.ratio_mask_min is not None
+            and self.ratio_mask_max is not None
+            and float(self.ratio_mask_min) >= float(self.ratio_mask_max)
+        ):
+            raise ValueError(
+                f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be < "
+                f"'ratio_mask_max' ({self.ratio_mask_max})."
+            )
+
         # num_generations is the GRPO group size: each prompt must produce at least
         # one completion to form a group (advantages are computed within a group,
         # and the loss normalizes by the completion count). A value <= 0 yields
@@ -450,8 +497,11 @@ class GRPOConfig:
                 f"grpo_config: 'lr_scheduler_type' must be one of {sorted(_allowed_lr_scheduler)} "
                 f"(got {self.lr_scheduler_type!r})."
             )
-        if self.loss_type not in ("grpo", "dr_grpo"):
-            raise ValueError(f"grpo_config: 'loss_type' must be one of ['dr_grpo', 'grpo'] (got {self.loss_type!r}).")
+        _allowed_loss_types = ("dr_grpo", "grpo", "per_completion", "token_mean")
+        if not isinstance(self.loss_type, str) or self.loss_type not in _allowed_loss_types:
+            raise ValueError(
+                f"grpo_config: 'loss_type' must be one of {list(_allowed_loss_types)} (got {self.loss_type!r})."
+            )
         # ``min_lr_rate`` is a fraction of base_lr (TRL semantics). Only
         # consulted by "cosine_with_min_lr"; still validate the range so a
         # misconfigured yaml fails at construction rather than silently.
@@ -748,6 +798,10 @@ _CSV_BASE_COLUMNS = (
     "logprob_mismatch_mean",
     "logprob_mismatch_max",
     "clip_frac",
+    "ratio_masked_frac",
+    "ratio_masked_below_frac",
+    "ratio_masked_above_frac",
+    "kl_mean",
 )
 
 
@@ -1255,14 +1309,18 @@ def layout_microbatch(
 def completion_weights(
     mask_np: np.ndarray, *, loss_type: str = "grpo", max_completion_length: Optional[int] = None
 ) -> np.ndarray:
-    """Weight of each token in the loss, float32 ``[B, Tp]``: ``mask[i,t] / max(sum_t(mask[i,t]), 1)`` with
-    ``"grpo"``, the constant ``mask[i,t] / max_completion_length`` with ``"dr_grpo"``.
+    """Weight of each token in the loss, float32 ``[B, Tp]``:
+      * ``"grpo"`` / ``"per_completion"``: ``mask[i,t] / max(sum_t(mask[i,t]), 1)``
+      * ``"dr_grpo"``: ``mask[i,t] / max_completion_length``
+      * ``"token_mean"``: ``mask[i,t]`` (normalized later by global ``step_total_tokens``)
 
     Computed on the host so that the token count and the division are not rounded to BF16.
     """
     mask_np = np.asarray(mask_np, dtype=np.float32)
     if loss_type == "dr_grpo":
         return mask_np / np.float32(max_completion_length)
+    if loss_type == "token_mean":
+        return mask_np
     return mask_np / np.maximum(mask_np.sum(axis=1, keepdims=True), 1.0)
 
 
@@ -1310,19 +1368,176 @@ def place_old_nlog_probs(
 
 
 def clipping_stats(
-    old_np: np.ndarray, new_np: np.ndarray, mask_np: np.ndarray, adv_np: np.ndarray, eps: float
+    old_np: np.ndarray,
+    new_np: np.ndarray,
+    mask_np: np.ndarray,
+    adv_np: np.ndarray,
+    eps: float,
+    *,
+    eps_high: Optional[float] = None,
 ) -> np.ndarray:
     """Per completion token: whether the clipped term is the minimum (zero gradient).
 
     ``old_np`` / ``new_np`` are ``[B, Tp]`` negative log-probs, ``mask_np`` the completion mask, ``adv_np`` ``[B]``.
+    ``eps_high`` defaults to ``eps`` (symmetric clipping).
     """
+    hi = float(eps if eps_high is None else eps_high)
     tokens = mask_np > 0
     if not np.any(tokens):
         return np.empty(0, dtype=bool)
-    ratio = np.exp(old_np[tokens] - new_np[tokens])
+    log_ratio = old_np[tokens] - new_np[tokens]
+    ratio = np.exp(np.clip(log_ratio, -80.0, 80.0))
     adv = np.broadcast_to(adv_np[:, None], mask_np.shape)[tokens]
-    clipped = ((ratio > 1.0 + eps) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
+    clipped = ((ratio > 1.0 + hi) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
     return clipped
+
+
+def ratio_mask_split_stats(
+    old_np: np.ndarray,
+    new_np: np.ndarray,
+    mask_np: np.ndarray,
+    *,
+    ratio_mask_min: Optional[float] = None,
+    ratio_mask_max: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per completion token ``(below_min, above_max)`` boolean masks evaluated in log space (overflow-safe)."""
+    tokens = mask_np > 0
+    n = int(tokens.sum())
+    if n == 0 or (ratio_mask_min is None and ratio_mask_max is None):
+        return np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    log_ratio = old_np[tokens] - new_np[tokens]
+    below = log_ratio < math.log(float(ratio_mask_min)) if ratio_mask_min is not None else np.zeros(n, dtype=bool)
+    above = log_ratio > math.log(float(ratio_mask_max)) if ratio_mask_max is not None else np.zeros(n, dtype=bool)
+    return below, above
+
+
+def ratio_mask_stats(
+    old_np: np.ndarray,
+    new_np: np.ndarray,
+    mask_np: np.ndarray,
+    *,
+    ratio_mask_min: Optional[float] = None,
+    ratio_mask_max: Optional[float] = None,
+) -> np.ndarray:
+    """Per completion token: whether ``ratio = exp(old_np - new_np)`` fell outside ``[ratio_mask_min, ratio_mask_max]``."""
+    below, above = ratio_mask_split_stats(
+        old_np, new_np, mask_np, ratio_mask_min=ratio_mask_min, ratio_mask_max=ratio_mask_max
+    )
+    return below | above
+
+
+def kl_stats(
+    new_np: np.ndarray,
+    ref_np: np.ndarray,
+    mask_np: np.ndarray,
+    *,
+    kl_log_ratio_cap: float = 2.0,
+) -> np.ndarray:
+    """Per completion token C^1 tangent-capped Schulman k3 KL where ``d = new_np - ref_np = log(pi_ref / pi_new)``."""
+    tokens = mask_np > 0
+    if not np.any(tokens):
+        return np.empty(0, dtype=np.float32)
+    cap = float(kl_log_ratio_cap)
+    d = new_np[tokens] - ref_np[tokens]
+    d_c = np.clip(d, -20.0, cap)
+    slope = math.exp(cap) - 1.0
+    return (np.exp(d_c) - d_c - 1.0) + (d - d_c) * slope
+
+
+def _count_batch_unmasked_tokens(batch: RolloutBatch) -> float:
+    """Global count of unmasked completion tokens across all completions in ``batch``."""
+    if batch.loss_mask is None:
+        return float(sum(len(c) for c in batch.completions))
+    return float(sum(float(batch.loss_mask[i, : len(c)].sum()) for i, c in enumerate(batch.completions)))
+
+
+def grpo_per_token_objective(
+    nlog_probs_old: ttml.autograd.Tensor,
+    nlog_probs_new: ttml.autograd.Tensor,
+    weights: ttml.autograd.Tensor,
+    adv_ttml: ttml.autograd.Tensor,
+    *,
+    eps: float,
+    eps_high: Optional[float] = None,
+    tis_weights: Optional[ttml.autograd.Tensor] = None,
+    nlog_probs_ref: Optional[ttml.autograd.Tensor] = None,
+    kl_coef: float = 0.0,
+    kl_log_ratio_cap: float = 2.0,
+    ratio_mask_min: Optional[float] = None,
+    ratio_mask_max: Optional[float] = None,
+) -> ttml.autograd.Tensor:
+    """Compute the per-token weighted GRPO objective ``surr * surr_weight - kl_term * kl_weight``.
+
+    Standalone helper shared by :meth:`GRPOTrainer._compute_grpo_loss` and token-chunked GRPO loss.
+    Keeps all tensor operations in ``nlog_probs_new``'s layout (``TILE``) with zero layout round-trips,
+    clamps ``log_ratio`` before ``exp`` to prevent ``inf * 0 = NaN`` on extreme off-policy tokens,
+    uses C^1 tangent-capped Schulman k3 KL, and applies ``ratio_mask``/``tis_weights`` only to ``surr``
+    so KL-to-base remains active across the full completion mask.
+    """
+    if kl_coef > 0.0 and nlog_probs_ref is None:
+        raise ValueError("kl_coef > 0 requires nlog_probs_ref")
+
+    hi = float(eps if eps_high is None else eps_high)
+    log_cap = 20.0
+    if ratio_mask_max is not None:
+        log_cap = min(max(log_cap, math.log(float(ratio_mask_max)) + 1.0), 80.0)
+    log_ratio = ttml.ops.unary.clip(nlog_probs_old - nlog_probs_new, -log_cap, log_cap)
+    ratio = ttml.ops.unary.exp(log_ratio)
+    clipped_ratio = ttml.ops.unary.clip(ratio, 1.0 - eps, 1.0 + hi)
+
+    surr1 = ratio * adv_ttml
+    surr2 = clipped_ratio * adv_ttml
+    surr = ttml.ops.binary.min(surr1, surr2)
+
+    kl_term = None
+    if kl_coef > 0.0 and nlog_probs_ref is not None:
+        cap = float(kl_log_ratio_cap)
+        d = nlog_probs_new - nlog_probs_ref
+        d_c = ttml.ops.unary.clip(d, -20.0, cap)
+        ones = ttml.autograd.create_tensor(ttml.core.ones_like(d_c.get_value()), requires_grad=False)
+        slope = float(math.exp(cap) - 1.0)
+        kl = (ttml.ops.unary.exp(d_c) - d_c - ones) + (d - d_c) * slope
+        kl_term = kl * float(kl_coef)
+
+    new_val = nlog_probs_new.get_value()
+    target_layout = new_val.layout
+    target_dtype = new_val.dtype
+
+    base_weight_val = weights.get_value()
+    if base_weight_val.layout != target_layout:
+        base_weight_val = ttnn.to_layout(base_weight_val, target_layout)
+    if base_weight_val.dtype != target_dtype:
+        base_weight_val = ttnn.typecast(base_weight_val, target_dtype)
+
+    surr_weight_val = base_weight_val
+    if ratio_mask_min is not None or ratio_mask_max is not None:
+        ratio_val = ratio.get_value()
+        in_bounds = None
+        if ratio_mask_min is not None:
+            in_bounds = ttnn.ge(ratio_val, float(ratio_mask_min))
+        if ratio_mask_max is not None:
+            le_max = ttnn.le(ratio_val, float(ratio_mask_max))
+            in_bounds = le_max if in_bounds is None else ttnn.multiply(in_bounds, le_max)
+        if in_bounds.layout != target_layout:
+            in_bounds = ttnn.to_layout(in_bounds, target_layout)
+        if in_bounds.dtype != target_dtype:
+            in_bounds = ttnn.typecast(in_bounds, target_dtype)
+        surr_weight_val = ttnn.multiply(surr_weight_val, in_bounds)
+
+    if tis_weights is not None:
+        tis_val = tis_weights.get_value()
+        if tis_val.layout != target_layout:
+            tis_val = ttnn.to_layout(tis_val, target_layout)
+        if tis_val.dtype != target_dtype:
+            tis_val = ttnn.typecast(tis_val, target_dtype)
+        surr_weight_val = ttnn.multiply(surr_weight_val, tis_val)
+
+    surr_weight_tt = ttml.autograd.create_tensor(surr_weight_val, requires_grad=False)
+    weighted_obj = surr * surr_weight_tt
+    if kl_term is not None:
+        kl_weight_tt = ttml.autograd.create_tensor(base_weight_val, requires_grad=False)
+        weighted_obj = weighted_obj - kl_term * kl_weight_tt
+    return weighted_obj
 
 
 def compute_tis_weights(old_np: np.ndarray, prox_np: np.ndarray, mask_np: np.ndarray, cap: float) -> np.ndarray:
@@ -1575,6 +1790,8 @@ class GRPOTrainer:
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
         tools: Sequence[Callable[..., str]] = (),
+        ref_model: Optional[Any] = None,
+        ref_model_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         """
         Args:
@@ -1635,7 +1852,17 @@ class GRPOTrainer:
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
 
+        if ref_model is not None and ref_model_factory is not None:
+            raise ValueError("GRPOTrainer: pass at most one of 'ref_model' or 'ref_model_factory', not both.")
+        if (ref_model is not None or ref_model_factory is not None) and config.kl_coef == 0.0:
+            logging.warning(
+                "GRPOTrainer: ref_model/ref_model_factory was provided while config.kl_coef == 0.0; "
+                "the reference model will not be used."
+            )
+
         self.model: Any = None
+        self._ref_model: Any = ref_model
+        self._ref_model_factory: Optional[Callable[[], Any]] = ref_model_factory
         self.tokenizer: Any = None
         self.rollout_sampler: Optional[RolloutSampler] = None
 
@@ -1695,6 +1922,7 @@ class GRPOTrainer:
                 transformer_config, device_config, self.model_source, precision=self.config.precision
             )
             self._batch_layout = resolve_batch_layout()
+            self._init_ref_model()
             self.rollout_sampler = build_rollout_sampler(
                 cfg.backend.sampler,
                 model=self.model,
@@ -1720,12 +1948,23 @@ class GRPOTrainer:
                     precision=self.config.precision,
                 )
                 self._batch_layout = resolve_batch_layout()
+                self._init_ref_model()
                 self._rollout_client = self._build_rollout_client(autograd_ctx.get_device())
             try:
                 self._setup(dataset_func())
             except BaseException:
                 self._rollout_client.shutdown()
                 raise
+
+    def _init_ref_model(self) -> None:
+        """Build ``ref_model_factory`` (if set) after device open and validate ``kl_coef > 0`` upfront."""
+        if self._ref_model is None and self._ref_model_factory is not None and self.config.kl_coef > 0.0:
+            self._ref_model = self._ref_model_factory()
+        if self.config.kl_coef > 0.0 and self._ref_model is None and not hasattr(self.model, "disable_adapters"):
+            raise ValueError(
+                "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
+                "or an explicit ref_model / ref_model_factory."
+            )
 
     def _build_rollout_client(self, mesh_device: Any) -> Any:
         cfg = self.config
@@ -1952,39 +2191,57 @@ class GRPOTrainer:
         eps: float,
         ddp_world_size: int = 1,
         tis_weights: Optional[ttml.autograd.Tensor] = None,
+        *,
+        eps_high: Optional[float] = None,
+        loss_type: str = "grpo",
+        step_total_tokens: Optional[float] = None,
+        nlog_probs_ref: Optional[ttml.autograd.Tensor] = None,
+        kl_coef: float = 0.0,
+        kl_log_ratio_cap: float = 2.0,
+        ratio_mask_min: Optional[float] = None,
+        ratio_mask_max: Optional[float] = None,
     ) -> ttml.autograd.Tensor:
-        """Compute the clipped GRPO surrogate loss.
+        """Compute the configurable clipped GRPO surrogate loss.
 
-        ``weights`` is :func:`completion_weights` of the completion mask.
+        ``weights`` is :func:`completion_weights` of the completion mask (for ``"token_mean"``,
+        the unnormalized completion mask; for ``"grpo"``/``"per_completion"``/``"dr_grpo"``,
+        the per-token completion weights).
 
-        ``completions_batch_len`` is the *global* number of completions in the
-        optimizer step. Under DDP, ``ttml.core.distributed.synchronize_gradients``
-        *averages* (not sums) the per-device gradients, so normalising the loss
-        by the global count would leave an extra ``1 / ddp_world_size`` factor
-        after that averaging. To keep gradients invariant to the device count we
-        normalise by the *per-device* completion count instead
-        (``completions_batch_len / ddp_world_size``); the gradient averaging then
-        restores the intended global-mean gradient. ``ddp_world_size`` is 1 when
-        DDP is disabled, leaving the single-device path unchanged. ``tis_weights``, when given, multiplies the term of
-        each token (decoupled TIS).
+        Supports asymmetric clipping (``eps_high``), ``loss_type`` in
+        ``{"grpo", "per_completion", "dr_grpo", "token_mean"}``, C^1 tangent-capped
+        Schulman k3 KL penalty (``kl_coef`` / ``kl_log_ratio_cap``), probability-ratio
+        masking (``ratio_mask_min`` / ``ratio_mask_max``), and decoupled TIS (``tis_weights``).
+
+        Under DDP, ``ttml.core.distributed.synchronize_gradients`` *averages*
+        (not sums) the per-device gradients, so normalising by the *per-device*
+        denominator (``global_denom / ddp_world_size``) keeps gradients invariant
+        to device count.
         """
+        if loss_type == "token_mean":
+            if step_total_tokens is None:
+                raise ValueError("loss_type='token_mean' requires step_total_tokens")
+            global_denom = max(float(step_total_tokens), 1.0)
+        else:
+            global_denom = float(completions_batch_len)
+
         B_local, Tp = nlog_probs_old.shape()
-        ratio = ttml.ops.unary.exp(nlog_probs_old - nlog_probs_new)
-        clipped_ratio = ttml.ops.unary.clip(ratio, 1.0 - eps, 1.0 + eps)
-
-        surr1 = ratio * adv_ttml
-        surr2 = clipped_ratio * adv_ttml
-        surr = ttml.ops.binary.min(surr1, surr2)
-
-        weight_tt = weights
-        if tis_weights is not None:
-            weight_tt = ttml.autograd.create_tensor(
-                ttnn.multiply(weights.get_value(), tis_weights.get_value()), requires_grad=False
-            )
-        weighted_surr = surr * weight_tt
-        weighted_surr_4d = ttml.ops.reshape.reshape(weighted_surr, [1, 1, B_local, Tp])
-        per_device_batch_len = completions_batch_len / ddp_world_size
-        return ttml.ops.unary.mean(weighted_surr_4d) * (-float(B_local) * float(Tp) / per_device_batch_len)
+        weighted_obj = grpo_per_token_objective(
+            nlog_probs_old,
+            nlog_probs_new,
+            weights,
+            adv_ttml,
+            eps=eps,
+            eps_high=eps_high,
+            tis_weights=tis_weights,
+            nlog_probs_ref=nlog_probs_ref,
+            kl_coef=kl_coef,
+            kl_log_ratio_cap=kl_log_ratio_cap,
+            ratio_mask_min=ratio_mask_min,
+            ratio_mask_max=ratio_mask_max,
+        )
+        weighted_obj_4d = ttml.ops.reshape.reshape(weighted_obj, [1, 1, B_local, Tp])
+        per_device_denom = global_denom / ddp_world_size
+        return ttml.ops.unary.mean(weighted_obj_4d) * (-float(B_local) * float(Tp) / per_device_denom)
 
     def _setup(self, dataset: Any) -> None:
         """One-shot training setup: validate config, build optimizer, resolve
@@ -2150,53 +2407,96 @@ class GRPOTrainer:
             )
             self.metrics["rewards"] = rewards[:k].tolist()
 
-    def _record_clipping_stats(self, micro_batch_logprobs: List[Tuple[np.ndarray, ...]]) -> None:
-        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl`` and the decoupled TIS metrics over every
-        completion token of the step.
+    def _record_clipping_stats(
+        self,
+        micro_batch_logprobs: List[Tuple[np.ndarray, ...]],
+        micro_batch_ref_logprobs: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+    ) -> None:
+        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl``, ratio-mask, KL, and TIS metrics.
 
-        Each entry is one micro-batch's ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``; ``ppo_old_np`` is
+        Each entry of ``micro_batch_logprobs`` is one micro-batch's
+        ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``; ``ppo_old_np`` is
         the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
         """
-        eps = self.config.epsilon
+        cfg = self.config
+        eps = cfg.epsilon
         mismatch = np.concatenate([np.abs(o - n)[m > 0] for o, _, n, m, _, _ in micro_batch_logprobs])
-        clipped = np.concatenate([clipping_stats(p, n, m, a, eps) for _, p, n, m, a, _ in micro_batch_logprobs])
+        clipped = np.concatenate(
+            [clipping_stats(p, n, m, a, eps, eps_high=cfg.epsilon_high) for _, p, n, m, a, _ in micro_batch_logprobs]
+        )
         ppo_kl = np.concatenate([(n - p)[m > 0] for _, p, n, m, _, _ in micro_batch_logprobs])
         self.metrics["logprob_mismatch_mean"] = float(mismatch.mean()) if mismatch.size else 0.0
         self.metrics["logprob_mismatch_max"] = float(mismatch.max()) if mismatch.size else 0.0
         self.metrics["clip_frac"] = float(clipped.mean()) if clipped.size else 0.0
         self.metrics["ppo_kl"] = float(ppo_kl.mean()) if ppo_kl.size else 0.0
-        if self.config.importance_sampling == "decoupled-tis":
+
+        split_stats = [
+            ratio_mask_split_stats(
+                p,
+                n,
+                m,
+                ratio_mask_min=cfg.ratio_mask_min,
+                ratio_mask_max=cfg.ratio_mask_max,
+            )
+            for _, p, n, m, _, _ in micro_batch_logprobs
+        ]
+        below = np.concatenate([b for b, _ in split_stats]) if split_stats else np.empty(0, dtype=bool)
+        above = np.concatenate([a for _, a in split_stats]) if split_stats else np.empty(0, dtype=bool)
+        masked = below | above
+        self.metrics["ratio_masked_frac"] = float(masked.mean()) if masked.size else 0.0
+        self.metrics["ratio_masked_below_frac"] = float(below.mean()) if below.size else 0.0
+        self.metrics["ratio_masked_above_frac"] = float(above.mean()) if above.size else 0.0
+
+        if micro_batch_ref_logprobs:
+            kl_list = [
+                kl_stats(new_np, ref_np, mask_np, kl_log_ratio_cap=cfg.kl_log_ratio_cap)
+                for new_np, ref_np, mask_np in micro_batch_ref_logprobs
+            ]
+            kl_all = np.concatenate(kl_list) if kl_list else np.empty(0, dtype=np.float32)
+            self.metrics["kl_mean"] = float(kl_all.mean()) if kl_all.size else float("nan")
+        else:
+            self.metrics["kl_mean"] = float("nan")
+
+        if cfg.importance_sampling == "decoupled-tis":
             gap = np.concatenate([np.abs(o - p)[m > 0] for o, p, _, m, _, _ in micro_batch_logprobs])
             w = np.concatenate([t[m > 0] for _, _, _, m, _, t in micro_batch_logprobs])
             self.metrics["prox_mismatch_mean"] = float(gap.mean()) if gap.size else 0.0
             self.metrics["tis_weight_mean"] = float(w.mean()) if w.size else 1.0
             self.metrics["tis_weight_max"] = float(w.max()) if w.size else 1.0
-            self.metrics["tis_truncated_frac"] = float((w >= self.config.tis_cap).mean()) if w.size else 0.0
+            self.metrics["tis_truncated_frac"] = float((w >= cfg.tis_cap).mean()) if w.size else 0.0
 
     def _compute_advantages(self, rewards_np: np.ndarray) -> np.ndarray:
         """Group-relative advantages on host (per-prompt mean subtracted)."""
         return compute_advantages_host(rewards_np, self.config.num_generations)
 
     def _optimize(
-        self, batch: RolloutBatch, advantages_np: np.ndarray, prox_nlogs: Optional[List[np.ndarray]] = None
+        self,
+        batch: RolloutBatch,
+        advantages_np: np.ndarray,
+        prox_nlogs: Optional[List[np.ndarray]] = None,
+        ref_nlogs: Optional[List[np.ndarray]] = None,
     ) -> None:
         """Per-micro-batch forward-with-grad + GRPO loss + backward.
 
         ``pi_old`` comes from ``batch.logprobs`` (the sampler's per-token
         ``log pi_old``) and stays on the host until its micro-batch runs, so it
         is fixed across ``num_iterations`` passes. With ``prox_nlogs`` (decoupled TIS), ``pi_old`` is
-        ``prox_nlogs[i]`` and each token gets the weight of :func:`compute_tis_weights`. Accumulates gradients across
-        the whole generation batch; does NOT call ``optimizer.step()`` — that is
-        ``_apply_gradients``.
+        ``prox_nlogs[i]`` and each token gets the weight of :func:`compute_tis_weights`. With ``ref_nlogs``
+        (``kl_coef > 0``), the frozen reference forward runs once on the first mini-epoch and its host
+        arrays are reused across subsequent mini-epochs. Accumulates gradients across the whole generation
+        batch; does NOT call ``optimizer.step()`` — that is ``_apply_gradients``.
         """
         assert (
             self.model.get_run_mode() == RunMode.TRAIN
         ), "GRPOTrainer: model left in eval mode (a sampler or callback didn't restore it)"
         self._optimizer.zero_grad()
+        cfg = self.config
         mb = self._completions_per_microbatch
         global_len = len(batch.completions)
         loss_mask = batch.loss_mask
+        step_total_tokens = _count_batch_unmasked_tokens(batch) if cfg.loss_type == "token_mean" else None
         micro_batch_logprobs = []
+        micro_batch_ref_logprobs = []
         for i, (p, c) in enumerate(iter_micro_batch(batch.prompts, batch.completions, mb)):
             rows = slice(i * mb, i * mb + len(c))
             loss_mask_rows = None if loss_mask is None else loss_mask[rows]
@@ -2206,19 +2506,79 @@ class GRPOTrainer:
             # cannot poison BF16 autograd (0 * NaN == NaN), TIS weights, or clipping_stats.
             old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
             ppo_old_np, tis_np = old_np, None
+            nlog_ref = None
+            cached_ref_np = None
+            if cfg.kl_coef > 0.0:
+                if ref_nlogs is not None and i < len(ref_nlogs):
+                    cached_ref_np = ref_nlogs[i]
+                else:
+                    nlog_ref = self._compute_ref_nlog_probs(inputs, targets)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
             if prox_nlogs is not None:
                 if len(prox_nlogs) == i:  # First pass: the weights are still those of pi_prox.
                     prox_nlogs.append(new_np)
                 ppo_old_np = prox_nlogs[i]
-                tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, self.config.tis_cap)
+                tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, cfg.tis_cap)
+            loss_kwargs: dict[str, Any] = {}
+            if tis_np is not None:
+                loss_kwargs["tis_np"] = tis_np
+            if nlog_ref is not None:
+                loss_kwargs["nlog_ref"] = nlog_ref
+            elif cached_ref_np is not None:
+                loss_kwargs["ref_np"] = cached_ref_np
+            if step_total_tokens is not None:
+                loss_kwargs["step_total_tokens"] = step_total_tokens
             self._compute_loss_and_backward(
-                nlog_new, mask_np, ppo_old_np, advantages_np[rows], global_len, tis_np=tis_np
+                nlog_new, mask_np, ppo_old_np, advantages_np[rows], global_len, **loss_kwargs
             )
-            deallocate_tensors([nlog_new])
+            if nlog_ref is not None:
+                ref_np = nlog_ref.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
+                if ref_nlogs is not None:
+                    ref_nlogs.append(ref_np)
+                micro_batch_ref_logprobs.append((new_np, ref_np, mask_np))
+                deallocate_tensors([nlog_new, nlog_ref])
+            elif cached_ref_np is not None:
+                micro_batch_ref_logprobs.append((new_np, cached_ref_np, mask_np))
+                deallocate_tensors([nlog_new])
+            else:
+                deallocate_tensors([nlog_new])
             micro_batch_logprobs.append((old_np, ppo_old_np, new_np, mask_np, advantages_np[rows], tis_np))
-        self._record_clipping_stats(micro_batch_logprobs)
+        self._record_clipping_stats(micro_batch_logprobs, micro_batch_ref_logprobs or None)
+
+    def _compute_ref_nlog_probs(self, inputs: np.ndarray, targets: np.ndarray) -> ttml.autograd.Tensor:
+        """Teacher-forced ``no_grad`` forward for the base/reference policy.
+
+        Uses ``self._ref_model`` when explicitly provided; otherwise disables
+        LoRA adapters on ``self.model`` for zero-extra-VRAM KL-to-base.
+        """
+        if self._ref_model is not None:
+            supports_run_mode = all(hasattr(self._ref_model, a) for a in ("modules", "get_run_mode", "set_run_mode"))
+            ctx = run_mode(self._ref_model, RunMode.EVAL) if supports_run_mode else contextlib.nullcontext()
+            with no_grad(), ctx:
+                nlog_ref = policy_nlog_probs(
+                    self._ref_model,
+                    inputs,
+                    targets,
+                    mapper=self._batch_layout.mapper,
+                    temperature=self.config.temperature,
+                )
+        elif hasattr(self.model, "disable_adapters"):
+            with run_mode(self.model, RunMode.EVAL), no_grad(), self.model.disable_adapters():
+                nlog_ref = policy_nlog_probs(
+                    self.model,
+                    inputs,
+                    targets,
+                    mapper=self._batch_layout.mapper,
+                    temperature=self.config.temperature,
+                )
+        else:
+            raise ValueError(
+                "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
+                "or an explicit ref_model / ref_model_factory."
+            )
+        nlog_ref.set_requires_grad(False)
+        return nlog_ref
 
     def _compute_policy_nlog_probs(self, inputs: np.ndarray, targets: np.ndarray) -> ttml.autograd.Tensor:
         """Teacher-forced forward with grad over the :func:`layout_microbatch`
@@ -2236,6 +2596,10 @@ class GRPOTrainer:
         adv_slice: np.ndarray,
         global_len: int,
         tis_np: Optional[np.ndarray] = None,
+        *,
+        nlog_ref: Optional[ttml.autograd.Tensor] = None,
+        ref_np: Optional[np.ndarray] = None,
+        step_total_tokens: Optional[float] = None,
     ) -> None:
         """One autograd transaction: upload advantages, ``pi_old`` and the
         completion weights, build the clipped GRPO surrogate on ``nlog_new``,
@@ -2249,30 +2613,38 @@ class GRPOTrainer:
         # Advantages, pi_old, the weights and the policy log-probs are all sharded
         # along axis 0 over the identical host-order rows, so device-local row r
         # of every tensor refers to the same completion.
+        cfg = self.config
+        new_val = nlog_new.get_value()
         adv_slice_val = upload_micro_advantages(adv_slice, self._batch_layout.mapper, self._batch_layout.num_shards)
         adv_ttml = ttml.autograd.create_tensor(adv_slice_val, requires_grad=False)
         weights = ttml.autograd.Tensor.from_numpy(
             completion_weights(
                 mask_np,
-                loss_type=self.config.loss_type,
-                max_completion_length=self.config.max_completion_length,
+                loss_type=cfg.loss_type,
+                max_completion_length=cfg.max_completion_length,
             ),
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.BFLOAT16,
+            new_val.layout,
+            new_val.dtype,
             self._batch_layout.mapper,
         )
         weights.set_requires_grad(False)
         tis = None
         if tis_np is not None:
-            tis = ttml.autograd.Tensor.from_numpy(
-                tis_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
-            )
+            tis = ttml.autograd.Tensor.from_numpy(tis_np, new_val.layout, new_val.dtype, self._batch_layout.mapper)
             tis.set_requires_grad(False)
+
+        uploaded_ref = None
+        if nlog_ref is None and ref_np is not None:
+            safe_ref_np = np.where(mask_np > 0, ref_np, np.float32(0.0))
+            uploaded_ref = ttml.autograd.Tensor.from_numpy(
+                safe_ref_np, new_val.layout, new_val.dtype, self._batch_layout.mapper
+            )
+            uploaded_ref.set_requires_grad(False)
+            nlog_ref = uploaded_ref
 
         # Zero masked-out positions so sentinel logprobs (e.g. NaN/-inf/-100 on tool output tokens)
         # cannot poison BF16 autograd (0 * NaN == NaN).
         safe_old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
-        new_val = nlog_new.get_value()
         nlog_old = ttml.autograd.Tensor.from_numpy(
             safe_old_np, new_val.layout, new_val.dtype, self._batch_layout.mapper
         )
@@ -2287,13 +2659,21 @@ class GRPOTrainer:
             weights,
             adv_ttml,
             global_len,
-            self.config.epsilon,
+            cfg.epsilon,
             ddp_world_size=self._batch_layout.grad_sync_world_size,
             tis_weights=tis,
+            eps_high=getattr(cfg, "epsilon_high", None),
+            loss_type=getattr(cfg, "loss_type", "grpo"),
+            step_total_tokens=step_total_tokens,
+            nlog_probs_ref=nlog_ref,
+            kl_coef=getattr(cfg, "kl_coef", 0.0),
+            kl_log_ratio_cap=getattr(cfg, "kl_log_ratio_cap", 2.0),
+            ratio_mask_min=getattr(cfg, "ratio_mask_min", None),
+            ratio_mask_max=getattr(cfg, "ratio_mask_max", None),
         )
         loss.backward(retain_graph=False)
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        deallocate_tensors([nlog_old, weights, adv_ttml, loss, tis])
+        deallocate_tensors([nlog_old, weights, adv_ttml, loss, tis, uploaded_ref])
 
     def _apply_gradients(self) -> None:
         """Grad sync + ``on_before_optimizer_step`` + optional grad clip +
@@ -2437,8 +2817,9 @@ class GRPOTrainer:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 advantages_np = self._resolve_advantages(scored)
-                # The forward pass of the first mini-epoch gives pi_prox.
+                # The forward pass of the first mini-epoch gives pi_prox and (when kl_coef > 0) caches pi_ref.
                 prox_nlogs = [] if self.config.importance_sampling == "decoupled-tis" else None
+                ref_nlogs = [] if self.config.kl_coef > 0.0 else None
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:
@@ -2454,7 +2835,7 @@ class GRPOTrainer:
                         self._step_start_time = time.perf_counter()
                     staleness = self.global_step - scored.rollout.weight_version
                     self.metrics["rollout_staleness_mean"] = self.metrics["rollout_staleness_max"] = staleness
-                    self._optimize(scored.rollout, advantages_np, prox_nlogs)
+                    self._optimize(scored.rollout, advantages_np, prox_nlogs, ref_nlogs)
                     self._apply_gradients()
                     self.global_step += 1
                     self._publish_step_metrics()
