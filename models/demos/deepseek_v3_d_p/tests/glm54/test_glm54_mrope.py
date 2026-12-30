@@ -184,6 +184,8 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
         entries = mesh_device.num_program_cache_entries()
         for start, media in [
             (3 * TILE, [MediaGrid(620, 24, 16)]),
+            (0, [MediaGrid(620, 24, 16), MediaGrid(2048, 16, 24)]),
+            (CHUNK, [MediaGrid(620, 24, 16), MediaGrid(CHUNK + 620, 16, 24)]),
             (0, []),
             (CHUNK, []),
             (CHUNK, [MediaGrid(CHUNK - 1, 16, 24)]),
