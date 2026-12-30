@@ -174,8 +174,6 @@ class PromptResponseProvider:
 
 def _carve(dataset: Any, validation_ratio: float) -> tuple[Any, Any]:
     """A train and a validation split out of one, after a fixed shuffle."""
-    if not 0.0 < validation_ratio < 1.0:
-        raise ValueError(f"validation_ratio must be in (0, 1), got {validation_ratio}")
     shuffled = dataset.shuffle(seed=SPLIT_SEED)
     end = int(round((1.0 - validation_ratio) * len(shuffled)))
     if end <= 0 or end >= len(shuffled):
@@ -245,20 +243,26 @@ CUSTOM_TEMPLATES = {"alpaca": {"required": {"instruction", "output"}, "optional"
 FILE_TYPES = {"json": "json", "jsonl": "json", "csv": "csv", "parquet": "parquet"}
 
 
+def _check_template(template: str, *, prefix: str = "") -> str:
+    normalized = template.strip().lower() if isinstance(template, str) else template
+    if normalized not in CUSTOM_TEMPLATES:
+        raise ValueError(f"{prefix}{normalized!r} is not one of {sorted(CUSTOM_TEMPLATES)}")
+    return normalized
+
+
+def _check_mapping_fields(template: str, mapping: Mapping[str, Any], *, prefix: str = "") -> None:
+    allowed = CUSTOM_TEMPLATES[template]["required"] | CUSTOM_TEMPLATES[template]["optional"]
+    if unsupported := sorted(set(mapping) - allowed, key=str):
+        raise ValueError(f"{prefix}template {template!r} reads no {unsupported}; it reads {sorted(allowed)}")
+
+
 def resolve_column_mapping(template: str, column_mapping: Optional[Mapping[str, str]], columns: set[str]) -> dict:
     """*column_mapping* completed with the template's fields that are dataset columns of the same name. Refuses a
     mapping onto a column the dataset lacks, a field the template doesn't read, and a required field left unmapped."""
-    if template not in CUSTOM_TEMPLATES:
-        raise ValueError(
-            f"training_config.sft_config.data.options.template: {template!r} is not one of {sorted(CUSTOM_TEMPLATES)}"
-        )
+    template = _check_template(template, prefix=f"{DATA_OPTIONS}.template: ")
     required, optional = CUSTOM_TEMPLATES[template]["required"], CUSTOM_TEMPLATES[template]["optional"]
     resolved = dict(column_mapping or {})
-    if unsupported := set(resolved) - required - optional:
-        raise ValueError(
-            f"training_config.sft_config.data.options.column_mapping: template {template!r} reads no "
-            f"{sorted(unsupported, key=str)}; it reads {sorted(required | optional)}"
-        )
+    _check_mapping_fields(template, resolved, prefix=f"{DATA_OPTIONS}.column_mapping: ")
     if missing := set(resolved.values()) - columns:
         raise ValueError(
             f"training_config.sft_config.data.options.column_mapping: no dataset columns "
@@ -294,9 +298,7 @@ class CustomOptions(PromptResponseOptions):
     @field_validator("template")
     @classmethod
     def _known_template(cls, value: str) -> str:
-        if value not in CUSTOM_TEMPLATES:
-            raise ValueError(f"{value!r} is not one of {sorted(CUSTOM_TEMPLATES)}")
-        return value
+        return _check_template(value)
 
     def reader_for(self, path: str) -> Optional[str]:
         if self.file_type is not None:
@@ -314,11 +316,7 @@ class CustomOptions(PromptResponseOptions):
                 f"the validation file's extension is not a type the custom data reads, one of {sorted(FILE_TYPES)}"
             )
         if self.column_mapping is not None:
-            allowed = CUSTOM_TEMPLATES[self.template]["required"] | CUSTOM_TEMPLATES[self.template]["optional"]
-            if unsupported := sorted(set(self.column_mapping) - allowed):
-                raise ValueError(
-                    f"column_mapping: template {self.template!r} reads no {unsupported}; it reads {sorted(allowed)}"
-                )
+            _check_mapping_fields(self.template, self.column_mapping, prefix="column_mapping: ")
         return self
 
 
