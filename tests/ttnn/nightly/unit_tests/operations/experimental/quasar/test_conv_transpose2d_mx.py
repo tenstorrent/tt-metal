@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.utils_for_testing import assert_with_pcc
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.mx_test_utils import (
     check,
     skip_unless_quasar,
@@ -56,3 +57,40 @@ def test_conv_transpose2d_mx_output_dram_sliced(device, out_dtype):
     assert out.dtype == out_dtype
     actual = ttnn.to_torch(ttnn.from_device(out)).reshape(batch, out_h, out_w, -1)[..., :out_ch].permute(0, 3, 1, 2)
     check(golden, actual, _PCC_FLOOR[out_dtype])
+
+
+# A middle height slice can need the whole input. It is still one of several slices, so its output width must be
+# tile-rounded. The width 32 case is a control: its output width is already aligned.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize("input_width", [16, 32])
+def test_conv_transpose2d_dram_slice_needs_whole_input(device, input_width):
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 3, input_width).to(torch.bfloat16)
+    w = torch.randn(32, 32, 5, 5).to(torch.bfloat16)
+    golden = torch.nn.functional.conv_transpose2d(x.float(), w.float(), padding=2)
+    out, [out_h, out_w] = ttnn.experimental.quasar.conv_transpose2d(
+        input_tensor=ttnn.from_torch(
+            x.permute(0, 2, 3, 1).contiguous(),
+            ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        ),
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        device=device,
+        in_channels=32,
+        out_channels=32,
+        batch_size=1,
+        input_height=3,
+        input_width=input_width,
+        kernel_size=(5, 5),
+        stride=(1, 1),
+        padding=(2, 2),
+        output_padding=(0, 0),
+        dilation=(1, 1),
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16),
+        dram_slice_config=ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=2),
+        return_output_dim=True,
+    )
+    actual = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 32).permute(0, 3, 1, 2)
+    assert_with_pcc(golden, actual, 0.999)
