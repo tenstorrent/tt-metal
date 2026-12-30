@@ -85,8 +85,11 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_zones.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_common.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_zones.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 
 using namespace tt::tt_fabric;
 
@@ -157,21 +160,23 @@ void kernel_main() {
 
     // L1 landing: cb_land is defined on this port core too, at the matmul cores' address (same on every chip)
     const uint32_t land_addr = land_dram ? 0 : get_write_ptr(cb_land);
-    const uint32_t scratch_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t ready_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t mailbox_base = get_common_arg_val<uint32_t>(2);
-    const uint32_t send_ready = get_arg_val<uint32_t>(0);
-    const uint32_t ready_x = get_arg_val<uint32_t>(1);
-    const uint32_t ready_y = get_arg_val<uint32_t>(2);
-    const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(3));
-    const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(4));
-    const uint32_t num_cores = get_arg_val<uint32_t>(5);
-    const uint32_t num_units = get_arg_val<uint32_t>(6);
-    const uint32_t half_word[2] = {get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8)};
-    const uint32_t core_ctr = get_arg_val<uint32_t>(9);  // downstream cores' stream-d arrival counter (L1 address)
-    constexpr uint32_t cores_idx = 10;
-    const uint32_t units_idx = cores_idx + 2 * num_cores;
-    const uint32_t slots_idx = units_idx + 3 * num_units;
+    using namespace mrs_args::port_rt;
+    const uint32_t scratch_addr = get_common_arg_val<uint32_t>(mrs_args::port_common::SCRATCH_ADDR);
+    const uint32_t ready_addr = get_common_arg_val<uint32_t>(mrs_args::port_common::READY_ADDR);
+    const uint32_t mailbox_base = get_common_arg_val<uint32_t>(mrs_args::port_common::MAILBOX_ADDR);
+    const uint32_t send_ready = get_arg_val<uint32_t>(SEND_READY);
+    const uint32_t ready_x = get_arg_val<uint32_t>(READY_X);
+    const uint32_t ready_y = get_arg_val<uint32_t>(READY_Y);
+    const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(DST_MESH_ID));
+    const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(DST_CHIP_ID));
+    const uint32_t num_cores = get_arg_val<uint32_t>(N_CORES);
+    const uint32_t num_units = get_arg_val<uint32_t>(N_UNITS);
+    const uint32_t half_word[2] = {get_arg_val<uint32_t>(HALF_WORD0), get_arg_val<uint32_t>(HALF_WORD1)};
+    const uint32_t core_ctr =
+        get_arg_val<uint32_t>(CORE_CTR);  // downstream cores' stream-d arrival counter (L1 address)
+    constexpr uint32_t cores_idx = CORES;
+    const uint32_t units_idx = cores_idx + WORDS_PER_CORE * num_cores;
+    const uint32_t slots_idx = units_idx + WORDS_PER_UNIT * num_units;
     const uint32_t ring_word = get_arg_val<uint32_t>(slots_idx + num_units);
     const uint32_t d = ring_word & 0xFF;
     const uint32_t R = ring_word >> 8;

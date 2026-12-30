@@ -123,8 +123,11 @@
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_zones.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_common.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_zones.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 
 namespace ckl = compute_kernel_lib;
 
@@ -226,8 +229,8 @@ void kernel_main() {
     static_assert(!merge || (dest_res > 0 && NP >= 2), "first-pass merge: DEST-resident plans with >= 2 pieces");
     // the pending-finish machinery: a finish lag, or the merge's piece 1 waiting for its arrival
     constexpr bool lagged = finish_lag > 0 || merge;
-    const uint32_t i_r = get_arg_val<uint32_t>(0);
-    const uint32_t i_c = get_arg_val<uint32_t>(1);
+    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::compute_rt::I_R);
+    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::compute_rt::I_C);
     // Blackhole row MOP (host: half sync and the resident core block; every matmul_block_k passes the init's ct_dim /
     // rt_dim)
 #ifdef ARCH_BLACKHOLE

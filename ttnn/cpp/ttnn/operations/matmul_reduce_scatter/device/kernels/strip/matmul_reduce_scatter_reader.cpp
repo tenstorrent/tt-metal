@@ -16,16 +16,16 @@
 //
 // Port core (direction d, link l) — steps 0 .. G-2; final core (d, l) — step G-1 (the own block), same code:
 //   gather_strip       per (step t, half column c of my link: c = l, l + L, ...): the column's unit from every grid row
-//                      (10 x 4 tiles) of the grid column that computed it, each once its progress flag covers the round.
-//                      Links split the half's columns (not its rows): the four final cores then store four different
-//                      output columns, i.e. four different DRAM banks, at a time.
+//                      (10 x 4 tiles) of the grid column that computed it, each once its progress flag covers the
+//                      round. Links split the half's columns (not its rows): the four final cores then store four
+//                      different output columns, i.e. four different DRAM banks, at a time.
 //   load_landed_strip  steps >= 1: the strip upstream sent at its step t - 1, once the arrival counter covers it. L1
-//                      landing (MRS_L1_LAND): cb_landed_strip is backed by the landing shard and the upstream port wrote
-//                      the strip at its write slot (landed strip g of the call at slot g), so this is a reserve + push,
-//                      no copy. DRAM landing: read from my landing pages into cb_landed_strip.
-//                      With the L1 landing the own-block stream (final core, step G-1) is counted per packet: the own
-//                      strip is pushed first, then each landed packet as it arrives, so the final add starts on the
-//                      first packet.
+//                      landing (MRS_L1_LAND): cb_landed_strip is backed by the landing shard and the upstream port
+//                      wrote the strip at its write slot (landed strip g of the call at slot g), so this is a reserve +
+//                      push, no copy. DRAM landing: read from my landing pages into cb_landed_strip. With the L1
+//                      landing the own-block stream (final core, step G-1) is counted per packet: the own strip is
+//                      pushed first, then each landed packet as it arrives, so the final add starts on the first
+//                      packet.
 //   Step 0 (chain start) goes straight to the sender (cb_pass_strip); later steps go to compute (add).
 //   rearm              after my last flag and arrival wait (every write into my flags and counter of this call has
 //                      landed): decrement my arrival counter by what it received, zero my progress flags. Done here,
@@ -38,6 +38,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 #ifndef MRS_PORT
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
@@ -79,22 +82,22 @@ void kernel_main() {
     constexpr uint32_t run_full = KB / num_banks;
     constexpr uint32_t run_rem = KB % num_banks;
     constexpr uint32_t num_runs = KB < num_banks ? KB : num_banks;
-    constexpr auto mc = McastArgs<
-        get_named_compile_time_arg_val("act_ct_offset"),
-        get_named_compile_time_arg_val("act_rt_offset")>();
+    constexpr auto mc =
+        McastArgs<get_named_compile_time_arg_val("act_ct_offset"), get_named_compile_time_arg_val("act_rt_offset")>();
 
     constexpr uint32_t band_tiles = m_band * Kt;
     constexpr uint32_t kblock_tiles = m_band * KB;
     constexpr uint32_t num_kblocks = Kt / KB;
     static_assert(Kt % KB == 0, "K blocks tile K");
 
-    size_t a = 0;
-    const uint32_t a_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t band_row0 = get_arg_val<uint32_t>(a++);  // first tile row of my band
-    const uint32_t rounds = get_arg_val<uint32_t>(a++);
-    const uint32_t col_j = get_arg_val<uint32_t>(a++);
-    const uint32_t flag_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t flag_slot = get_arg_val<uint32_t>(a++);
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_reader_common::A_ADDR);
+    const uint32_t flag_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_reader_common::FLAG_ADDR);
+    const uint32_t band_row0 =
+        get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::BAND_ROW0);  // first tile row of my band
+    const uint32_t rounds = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::ROUNDS);
+    const uint32_t col_j = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::COL_J);
+    const uint32_t flag_slot = get_arg_val<uint32_t>(mrs_args::strip_mm_reader_rt::FLAG_SLOT);
+    size_t a = mrs_args::strip_mm_reader_rt::TARGETS;
     // flag targets: [0 .. 2L) ports (d * L + l), [2L .. 4L) final cores, each as (x, y)
     uint64_t target[4 * num_links];
     for (uint32_t k = 0; k < 4 * num_links; ++k) {
@@ -153,7 +156,8 @@ void kernel_main() {
             sender.send<SourceL1Guard::CallerManaged>(src, src, kblock_tiles * tile_bytes, b + 1);
 #endif
             cb_push_back(cb_act_band, kblock_tiles);
-            // Block b's linked sequence has left L1: reads, the next flag and any later unicast (signal_unit) may follow.
+            // Block b's linked sequence has left L1: reads, the next flag and any later unicast (signal_unit) may
+            // follow.
             noc_async_writes_flushed();
             if (b + 1 < num_kblocks) {
                 noc_async_read_barrier();
@@ -210,11 +214,11 @@ void kernel_main() {
     constexpr uint32_t strips_per_step = Ht / num_links;  // link l owns the half columns c = l, l + L, ...
     static_assert(strip_tiles == mm_rows * unit_tiles && Ht % num_links == 0);
 
-    size_t a = 0;
-    const uint32_t partial_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t flag_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t arrival_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t landing_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t partial_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::PARTIAL_ADDR);
+    const uint32_t flag_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::FLAG_ADDR);
+    const uint32_t arrival_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::ARRIVAL_ADDR);
+    const uint32_t landing_addr = get_common_arg_val<uint32_t>(mrs_args::strip_port_reader_common::LANDING_ADDR);
+    size_t a = mrs_args::strip_port_reader_rt::LAND_BASE;
     const uint32_t land_base = get_arg_val<uint32_t>(a++);
     const uint32_t d = get_arg_val<uint32_t>(a++);
     const uint32_t l = get_arg_val<uint32_t>(a++);
@@ -299,14 +303,14 @@ void kernel_main() {
 #ifdef ABL_NO_FABRIC
                 if (false)
 #endif
-                for (uint32_t q = 0; q < packets_per_strip; ++q) {
-                    const uint32_t first = q * packet_tiles;
-                    const uint32_t n = strip_tiles - first < packet_tiles ? strip_tiles - first : packet_tiles;
-                    noc_async_read(
-                        landing.get_noc_addr(land_base + g * packets_per_strip + q),
-                        land_l1 + first * tile_bytes,
-                        n * tile_bytes);
-                }
+                    for (uint32_t q = 0; q < packets_per_strip; ++q) {
+                        const uint32_t first = q * packet_tiles;
+                        const uint32_t n = strip_tiles - first < packet_tiles ? strip_tiles - first : packet_tiles;
+                        noc_async_read(
+                            landing.get_noc_addr(land_base + g * packets_per_strip + q),
+                            land_l1 + first * tile_bytes,
+                            n * tile_bytes);
+                    }
 #endif
             }
             noc_async_read_barrier();
@@ -323,8 +327,8 @@ void kernel_main() {
 #ifndef ABL_NO_FABRIC
         const uint32_t landed_strips = (t_end - (t_first > 0 ? t_first : 1)) * strips_per_step;
 #ifdef MRS_L1_LAND
-        const uint32_t total_incs = t_first == G - 1 ? landed_strips * packets_per_strip
-                                                     : (landed_strips + inc_every - 1) / inc_every;
+        const uint32_t total_incs =
+            t_first == G - 1 ? landed_strips * packets_per_strip : (landed_strips + inc_every - 1) / inc_every;
 #else
         const uint32_t total_incs = (landed_strips + inc_every - 1) / inc_every;
 #endif

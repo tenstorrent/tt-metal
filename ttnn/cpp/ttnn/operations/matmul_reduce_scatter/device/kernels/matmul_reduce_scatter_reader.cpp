@@ -29,8 +29,11 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_zones.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_common.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_zones.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 
 using namespace dataflow_kernel_lib;
 
@@ -63,7 +66,7 @@ void kernel_main() {
         get_named_compile_time_arg_val("stream_ct_offset"),
         get_named_compile_time_arg_val("stream_rt_offset")>();
     constexpr bool dyn_noc = get_named_compile_time_arg_val("dyn_noc") != 0;  // dynamic NoC mode (split shared reads)
-    constexpr uint32_t T0 = 2;                                                // piece table base in the common args
+    constexpr uint32_t T0 = mrs_args::reader_common::TABLE;                   // piece table base in the common args
     constexpr uint32_t trid_land = 9;  // landing read-back (window reads use 1..4; the writer's split reads 5..8)
     constexpr uint32_t win = sd_m2 ? CM * kb : kb * CN;
     constexpr uint32_t win_bytes = win * t_stream;
@@ -81,16 +84,17 @@ void kernel_main() {
     auto piece_of = [](uint32_t w) { return (merge && w < 2 * nkb) ? (w & 1) : w / nkb; };
     auto kblock_of = [](uint32_t w) { return (merge && w < 2 * nkb) ? (w >> 1) : w % nkb; };
 
-    const uint32_t stream_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t scratch_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t i_r = get_arg_val<uint32_t>(0);
-    const uint32_t i_c = get_arg_val<uint32_t>(1);
-    const uint32_t link = get_arg_val<uint32_t>(2);
-    const uint32_t k_global = get_arg_val<uint32_t>(3);
+    const uint32_t stream_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::STREAM_ADDR);
+    const uint32_t scratch_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::SCRATCH_ADDR);
+    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::reader_rt::I_R);
+    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::reader_rt::I_C);
+    const uint32_t link = get_arg_val<uint32_t>(mrs_args::reader_rt::LINK);
+    const uint32_t k_global = get_arg_val<uint32_t>(mrs_args::reader_rt::K_GLOBAL);
 
     const auto stream_acc = TensorAccessor(stream_args, stream_addr, t_stream);
     // this core's arrival counters, one per stream (global semaphores: same L1 address on every matmul core)
-    const uint32_t landed_addr[2] = {get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5)};
+    const uint32_t landed_addr[2] = {
+        get_arg_val<uint32_t>(mrs_args::reader_rt::LANDED0), get_arg_val<uint32_t>(mrs_args::reader_rt::LANDED1)};
     volatile tt_l1_ptr uint32_t* landed[2] = {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr[0]),
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr[1])};

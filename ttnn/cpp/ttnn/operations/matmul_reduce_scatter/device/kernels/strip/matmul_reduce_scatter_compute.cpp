@@ -8,8 +8,8 @@
 // m_band x COL_UNIT output into cb_partial_out. All rounds are batch slices of one helper call (one init). With
 // KB < Kt the K blocks accumulate in L1 (packer L1 acc, fp32 cb_mm_interm); with KB = Kt the whole K stays in DEST.
 //
-// Port / final core: add_strip per (step >= 1, half column) — compute_kernel_lib::add of own partial + landed partial sum,
-// accumulated in fp32 DEST (fp32_dest_acc_en) and packed bf16: every cross-device addition is fp32.
+// Port / final core: add_strip per (step >= 1, half column) — compute_kernel_lib::add of own partial + landed partial
+// sum, accumulated in fp32 DEST (fp32_dest_acc_en) and packed bf16: every cross-device addition is fp32.
 
 #include <cstdint>
 
