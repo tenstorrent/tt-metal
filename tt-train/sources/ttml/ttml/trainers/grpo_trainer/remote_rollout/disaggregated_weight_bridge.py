@@ -114,6 +114,9 @@ class DisaggregatedWeightSender:
         self.host_name = host_name
         self.receiver_id = receiver_id
         self.http_timeout_s = float(http_timeout_s)
+        self._session_id: int = int(time.time_ns())
+        self._seq: int = 0
+        self._unsettled_migration_id: Optional[int] = None
 
         self.manifest = extract_weight_manifest(template_weights)
         self.send_pads: Dict[str, "ttnn.Tensor"] = allocate_weight_pads(self.manifest, mesh_device, num_slots=1)[0]
@@ -131,9 +134,6 @@ class DisaggregatedWeightSender:
             self.close()
             raise
 
-        self._session_id: int = int(time.time_ns())
-        self._seq: int = 0
-        self._unsettled_migration_id: Optional[int] = None
         logger.info(
             "DisaggregatedWeightSender initialized: %d tensors, %d chunks (%.2f MiB) -> %s",
             self.summary.num_tensors,
