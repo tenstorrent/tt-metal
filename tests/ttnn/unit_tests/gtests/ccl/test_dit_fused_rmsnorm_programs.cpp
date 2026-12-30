@@ -58,8 +58,10 @@ TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
         GTEST_SKIP() << "a T3K has no torus";
     }
     const bool line = GetParam() == FabricConfig::FABRIC_1D || GetParam() == FabricConfig::FABRIC_2D;
-    const ttnn::MeshShape mesh_shape =
-        num_devices == 32 ? ttnn::MeshShape{8, 4} : (line ? ttnn::MeshShape{2, 4} : ttnn::MeshShape{1, 8});
+    ttnn::MeshShape mesh_shape{8, 4};
+    if (num_devices == 8) {
+        mesh_shape = line ? ttnn::MeshShape{2, 4} : ttnn::MeshShape{1, 8};
+    }
     const uint32_t chips = mesh_shape[kAxis];
     tt::tt_fabric::SetFabricConfig(GetParam());
     mesh_device_ = MeshDevice::create(MeshDeviceConfig(mesh_shape));
