@@ -84,6 +84,7 @@ from helpers.test_variant_parameters import (
     FAST_MODE,
     FUSED_SORT,
     INP_FLOAT32,
+    INP_FLOAT32_ARM,
     ITERATIONS,
     LOOP_FACTOR,
     MATH_OP,
@@ -2649,6 +2650,22 @@ def eltwise_unary_sfpu(
     return res_from_L1
 
 
+# The ops whose WH/BH kernel has an INP_FLOAT32 arm. Every other op builds the same kernel with
+# or without the define, so its Float32 perf rows stay comparable with older reports.
+INP_FLOAT32_ARM_OPS = frozenset(
+    {
+        MathOperation.Celu,
+        MathOperation.Digamma,
+        MathOperation.Elu,
+        MathOperation.Erf,
+        MathOperation.Expm1Cw,
+        MathOperation.I1,
+        MathOperation.Selu,
+        MathOperation.Softplus,
+    }
+)
+
+
 def build_eltwise_unary_sfpu_config(
     formats,
     dest_acc,
@@ -2716,6 +2733,10 @@ def build_eltwise_unary_sfpu_config(
             DEST_SYNC(dest_sync),
             # ttnn defines INP_FLOAT32 for a float32 input; build the kernel arm it selects.
             *([INP_FLOAT32()] if formats.input_format == DataFormat.Float32 else []),
+            INP_FLOAT32_ARM(
+                formats.input_format == DataFormat.Float32
+                and mathop in INP_FLOAT32_ARM_OPS
+            ),
             *([] if shift_amount is None else [SFPU_SHIFT_AMOUNT(shift_amount)]),
             *(
                 []

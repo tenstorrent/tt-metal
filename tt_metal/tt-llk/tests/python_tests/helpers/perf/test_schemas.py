@@ -587,7 +587,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_sfpu": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "clamp_negative",
@@ -603,6 +603,7 @@ PERF_TEST_SCHEMAS = {
             "formats.sfpu_src",
             "formats.sfpu_dst",
             "fused_sort",
+            "inp_float32_arm",
             "iterations",
             "loop_factor",
             "marker",
@@ -626,6 +627,8 @@ PERF_TEST_SCHEMAS = {
         },
         "column_defaults": {
             "cumsum_compensated": False,
+            # Before the column, Float32 rows were built without INP_FLOAT32.
+            "inp_float32_arm": False,
             "scan_chain": False,
             "vector_mode": "VectorMode.None_",
         },

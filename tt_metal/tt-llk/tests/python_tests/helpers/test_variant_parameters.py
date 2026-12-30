@@ -425,6 +425,19 @@ class INP_FLOAT32(TemplateParameter):
 
 
 @dataclass
+class INP_FLOAT32_ARM(TemplateParameter):
+    """Records whether the op's kernel built its INP_FLOAT32 arm; emits nothing.
+
+    That arm is a different algorithm, so perf must not compare it with a row that timed the other one.
+    """
+
+    inp_float32_arm: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return ""
+
+
+@dataclass
 class SFPU_INT_OP(TemplateParameter):
     """Emit a #define to select the integer SFPU operation in a shared C++ test source.
 
