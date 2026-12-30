@@ -33,6 +33,9 @@ class GLM54Config(GLM53Config):
     # Storage encoding of the bank-B window, an MlaKvCacheFormat value (A2). Default as the GLM-5.3 KVPE cache.
     LOOP_WINDOW_FORMAT = "scaled_fp8"
 
+    # Rotary pairs per position axis (time, row, column): HF's rope_parameters.mrope_section.
+    MROPE_SECTION = (8, 12, 12)
+
     # Damp gate after each loop pass (A1): one gate per pass, each with its own RMSNorm gain, Linear weight and bias,
     # bf16. Its width (1 = scalar per token, EMB_SIZE = per channel) is read from the Linear weight, its bias and
     # dtype are the weights' own, so the gates have no config fields.
@@ -43,13 +46,14 @@ class GLM54Config(GLM53Config):
 
 
 def glm_5_4_hf_config(max_seq: int = 8192):
-    """HF-attribute-style config: ``glm_5_3_hf_config`` plus the GLM-5.4 loop fields."""
+    """HF-attribute-style config: ``glm_5_3_hf_config`` plus the GLM-5.4 loop fields and MRoPE section."""
     config = glm_5_3_hf_config(max_seq)
     config.loop_first_layer = GLM54Config.LOOP_FIRST_LAYER
     config.loop_last_layer = GLM54Config.LOOP_LAST_LAYER
     config.loop_count = GLM54Config.LOOP_COUNT
     config.loop_window_size = GLM54Config.LOOP_WINDOW_SIZE
     config.loop_window_format = GLM54Config.LOOP_WINDOW_FORMAT
+    config.mrope_section = GLM54Config.MROPE_SECTION
     return config
 
 

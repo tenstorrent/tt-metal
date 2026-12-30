@@ -73,6 +73,7 @@
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/ozaki_matmul/ozaki_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/isin/isin_nanobind.hpp"
+#include "ttnn/operations/experimental/diagnostics/tile_hash/tile_hash_nanobind.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_split_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/moe_gate_mm/moe_gate_mm_nanobind.hpp"
 #include "ttnn/operations/experimental/topk_router_gpt/topk_router_gpt_nanobind.hpp"
@@ -98,6 +99,7 @@
 #include "ttnn/operations/experimental/all_to_all_matmul/all_to_all_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/high_bw_all_gather/high_bw_all_gather_nanobind.hpp"
 #include "ttnn/operations/experimental/sparse_kv_dispatch/sparse_kv_dispatch_nanobind.hpp"
+#include "ttnn/operations/experimental/transfer_sliding_window_kv_cache/transfer_sliding_window_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_block_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.hpp"
@@ -185,6 +187,7 @@ void py_module(nb::module_& mod) {
     bind_all_to_all_matmul(mod);
     high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(mod);
     sparse_kv_dispatch::detail::bind_experimental_sparse_kv_dispatch_operations(mod);
+    transfer_sliding_window_kv_cache::detail::bind_transfer_sliding_window_kv_cache(mod);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(mod);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(mod);
     deepseek_prefill::mhc_split_sinkhorn::detail::bind_experimental_mhc_split_sinkhorn_operation(mod);
@@ -233,6 +236,7 @@ void py_module(nb::module_& mod) {
     ozaki_matmul::detail::bind_ozaki_matmul(mod);
 
     isin::detail::bind_isin_operation(mod);
+    diagnostics::detail::bind_tile_hash(mod);
     deepseek::moe::detail::bind_moe_gate_mm(mod);
     deepseek::moe::detail::bind_deepseek_moe_gate(mod);
     deepseek::moe::detail::bind_generalized_moe_gate(mod);
