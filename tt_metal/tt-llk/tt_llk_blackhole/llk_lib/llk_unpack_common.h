@@ -311,8 +311,8 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
     // The ch1 (register-side) Z/Y strides are format-derived (datum size), so re-commit them on EVERY format
     // change, independent of dim_stride_target. They drive partial-face unpack addressing (e.g. partial-face
     // matmul, which reads them without setting them), so leaving them stale across a datum-size change (e.g.
-    // fp16 -> fp32) mislands faces (tt-llk#1161 follow-up). Per-op brackets (unpack-to-dest, bcastA_B) restore
-    // to this same canonical baseline, so re-committing it here is what keeps those restores correct.
+    // fp16 -> fp32) mislands faces (tt-llk#1161 follow-up). Per-op inits and uninits (e.g. tilize) restore to this
+    // same canonical baseline, so re-committing it here is what keeps those restores correct.
     constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
     cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0>(canonical_unpA_z_stride(unpack_dst_format));
     cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Ystride, cfg::Sec::S0>(canonical_unpA_y_stride(unpack_dst_format));

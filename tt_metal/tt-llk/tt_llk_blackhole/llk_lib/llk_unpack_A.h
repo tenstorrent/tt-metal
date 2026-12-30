@@ -53,6 +53,7 @@ constexpr hal::Operation unpack(const hal::unpack::Engine engine, const std::uin
 
 inline constexpr std::uint32_t unpack_srca = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 inline constexpr std::uint32_t unpack_srca_to_dest        = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+inline constexpr std::uint32_t unpack_srca_to_dest_full_tile = unpack(hal::unpack::Engine::Unpacker0, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
 inline constexpr std::uint32_t unpack_srca_to_dest_column = unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 2 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
 inline constexpr std::uint32_t unpack_srca_to_dest_transpose_of_faces =
     unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
@@ -178,6 +179,12 @@ inline void _llk_unpack_A_mop_config_(
             constexpr std::uint32_t outerloop = 2;
             constexpr std::uint32_t innerloop = 1;
             hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srca_to_dest_column)));
+        }
+        else if (!transpose_of_faces && BType == BroadcastType::NONE && tensor_shape.face_r_dim == FACE_R_DIM)
+        {
+            constexpr std::uint32_t outerloop = 1;
+            constexpr std::uint32_t innerloop = 1;
+            hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srca_to_dest_full_tile)));
         }
         else
         {
@@ -337,7 +344,9 @@ template <
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false>
-inline void _llk_unpack_A_init_(
+// Always inlined: the full-tile unpack-to-dest branch makes the body large enough that GCC would otherwise emit
+// an out-of-line constprop clone and pay a call plus lost constant folding in every init.
+[[gnu::always_inline]] inline void _llk_unpack_A_init_(
     const std::uint32_t transpose_of_faces          = 0,
     const std::uint32_t within_face_16x16_transpose = 0,
     const ckernel::TensorShape tensor_shape         = ckernel::DEFAULT_TENSOR_SHAPE,
@@ -387,6 +396,12 @@ inline void _llk_unpack_A_init_(
         if constexpr (BType == BroadcastType::ROW || BType == BroadcastType::SCALAR)
         {
             hal_lib::config_unpacker_x_end<p_setadc::UNP_A>(1);
+        }
+        else if (BType == BroadcastType::NONE && !transpose_of_faces && face_r_dim == FACE_R_DIM)
+        {
+            // One UNPACR covers all faces: X end is the last datum of the tile (up to 1023, within the X counter).
+            LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+            TT_SETADCXX(p_setadc::UNP_A, num_faces * FACE_R_DIM * FACE_C_DIM - 1 /*x_end*/, 0x0 /*x_start*/);
         }
         else
         {
@@ -485,7 +500,7 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     {
         if (is_32bit_input(unpack_src_format, unpack_dst_format))
         {
-            hal_lib::set_dst_write_addr(unp_cfg_context, unpack_dst_format);
+            hal_lib::set_unpack_to_dest_write_addr(unp_cfg_context);
             hal_lib::wait_for_dest_available();
         }
     }
@@ -510,7 +525,7 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     {
         if (is_32bit_input(unpack_src_format, unpack_dst_format))
         {
-            hal_lib::unpack_to_dest_tile_done(unp_cfg_context, unpack_dst_format);
+            hal_lib::unpack_to_dest_tile_done(unp_cfg_context);
         }
     }
 

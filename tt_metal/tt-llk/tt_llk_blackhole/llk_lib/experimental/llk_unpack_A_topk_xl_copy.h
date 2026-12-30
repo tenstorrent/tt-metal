@@ -101,7 +101,7 @@ inline void _llk_unpack_topk_xl_copy_(
                 .clear<hal::unpack::Clear {.value = hal::unpack::ClearValue::NegativeInfinity, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
             hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
         }
-        hal_lib::set_dst_write_addr(unp_cfg_context, unpack_dst_format);
+        hal_lib::set_unpack_to_dest_write_addr(unp_cfg_context);
         hal_lib::wait_for_dest_available();
     }
 
@@ -112,7 +112,7 @@ inline void _llk_unpack_topk_xl_copy_(
 
     if (is_32bit_input(unpack_src_format, unpack_dst_format))
     {
-        hal_lib::unpack_to_dest_tile_done(unp_cfg_context, unpack_dst_format);
+        hal_lib::unpack_to_dest_tile_done(unp_cfg_context);
     }
 
     // T6::SEMGET for context release, after unpack_to_dest_tile_done's config writes so that

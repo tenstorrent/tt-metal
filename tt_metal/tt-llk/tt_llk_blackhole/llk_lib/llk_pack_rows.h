@@ -25,18 +25,20 @@
  */
 inline void _llk_pack_rows_configure_addrmod_()
 {
-    constexpr hal_lib::addr_mod::Pack next_row {.y_src = {.incr = 1}};
+    constexpr hal_lib::addr_mod::Pack next_4_rows {.y_src = {.incr = 4}};
     constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
-    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_row>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_4_rows>();
     hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
 }
 
 /**
  * @brief Configures the MOP template for packing rows.
  *
- * The MOP uses a single outer loop with num_rows inner iterations:
- * - Each inner iteration packs one row (16 datums) using hal::AddressModifier::AddrMod0 (Y += 1)
- * - The last outer loop iteration uses hal::AddressModifier::AddrMod1 with Last=1 to reset Y to 0 after num_rows rows
+ * Packs up to 4 contiguous Dst rows per PACR instruction using all 4 packer read interfaces,
+ * with a masked final PACR (1..4 active interfaces) when num_rows is not a multiple of 4:
+ * - Each inner iteration packs 4 rows (64 datums) using hal::AddressModifier::AddrMod0 (Y += 4)
+ * - The last outer loop iteration uses hal::AddressModifier::AddrMod1 with Last=1 to pack the
+ *   remaining 1..4 rows and reset Y to 0.
  *
  * @param num_rows: Number of rows to pack from the destination register.
  */
@@ -45,18 +47,21 @@ inline void _llk_pack_rows_mop_config_(const std::uint32_t num_rows)
     constexpr auto packer = hal::pack::Packer0.operation();
 
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    const std::uint32_t MOP_INNER_LOOP     = num_rows;
+    const std::uint32_t MOP_INNER_LOOP     = (num_rows + 3u) >> 2;
 
-    // Normal dest access, single interface, ADDR_MOD_0 (Y += 1), zero output disabled.
-    constexpr std::uint32_t row =
-        packer.transfer(hal::pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod0, .interfaces = hal::pack::ReadInterfaces::Row0});
-    // Last outer loop instruction must have Last=1 to close the block
-    // and use ADDR_MOD_1 to reset Y counter
-    constexpr std::uint32_t last_row = packer.transfer(hal::pack::Transfer {
-        .address_modifier = hal::AddressModifier::AddrMod1, .interfaces = hal::pack::ReadInterfaces::Row0, .boundary = hal::pack::TileBoundary::Last});
+    // Pack 4 contiguous Dst rows per PACR with ADDR_MOD_0 (Y += 4), zero output disabled.
+    constexpr std::uint32_t four_rows =
+        packer.transfer(hal::pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod0, .interfaces = hal::pack::ReadInterfaces::All});
+
+    // Final PACR closes the tile (Last=1), resets Y (ADDR_MOD_1), and selects 1..4 rows per (num_rows & 3):
+    // ReadInterfaces encodings are 0b0000 (All=4), 0b0001 (Row0=1), 0b0011 (Row0To1=2), 0b0111 (Row0To2=3),
+    // which equals (1u << (num_rows & 3u)) - 1u with zero .rodata table load.
+    const auto last_interfaces   = static_cast<hal::pack::ReadInterfaces>((1u << (num_rows & 3u)) - 1u);
+    const std::uint32_t last_row = packer.transfer(
+        hal::pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod1, .interfaces = last_interfaces, .boundary = hal::pack::TileBoundary::Last});
 
     // Outer count is 1, so the last-inner op is never issued and is left equal to the loop op.
-    hal::mop::program(hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_row));
+    hal::mop::program(hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, four_rows)).patch(hal::mop::last_outer, last_row));
 }
 
 /**
