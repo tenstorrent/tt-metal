@@ -10,6 +10,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -76,6 +78,77 @@ sfpi_inline sfpi::vFloat _ceil_body_(sfpi::vFloat val) {
     return sfpi::l_reg[sfpi::LRegs::LReg1];
 }
 
+/** @brief Truncation (toward zero) math policy, by masking the fractional mantissa bits; shared by Dest and SrcS. */
+struct TruncMath {
+    using value_type = sfpi::vFloat;
+
+    // The constant 23 (fp32 mantissa bits), kept in a register across the rows.
+    struct Setup {
+        sfpi::vInt k23;
+    };
+
+    sfpi_inline static Setup setup() { return {23}; }
+
+    // exp < 0 keeps the sign bit only; 0 <= exp <= 23 drops the 23 - exp fractional bits; exp > 23 keeps all bits.
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
+        sfpi::vUInt mask = 0x80000000u;
+        sfpi::vInt exp = sfpi::exexp(val);
+        // nearby(): the compiler folds this test into SFPEXEXP; a plain compare costs an SFPLE.
+        v_if(sfpi::nearby(exp >= 0)) {
+            mask = 0xffffffffu;
+            exp = setup.k23 - exp;
+            // Plain compare: the compiler folds it into the SFPIADD above; nearby() costs an SFPSETCC. It only
+            // narrows the lanes, so the shift amount stays in [0, 23].
+            v_and(exp >= 0);
+            mask <<= sfpi::as<sfpi::vUInt>(exp);
+        }
+        v_endif;
+        return sfpi::as<sfpi::vFloat>(mask & sfpi::as<sfpi::vUInt>(val));
+    }
+};
+
+/** @brief Floor math policy, shared by Dest and SrcS: trunc, then trunc - 1 on lanes where val < trunc. */
+struct FloorMath {
+    using value_type = sfpi::vFloat;
+    using Setup = TruncMath::Setup;
+
+    sfpi_inline static Setup setup() { return TruncMath::setup(); }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
+        sfpi::vFloat result = TruncMath::apply(setup, val);
+        v_if(result > val) { result = result - 1.0f; }
+        v_endif;
+        return result;
+    }
+};
+
+/** @brief Ceil math policy, shared by Dest and SrcS: trunc, then trunc + 1 on lanes where val > trunc. */
+struct CeilMath {
+    using value_type = sfpi::vFloat;
+    using Setup = TruncMath::Setup;
+
+    sfpi_inline static Setup setup() { return TruncMath::setup(); }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
+        sfpi::vFloat result = TruncMath::apply(setup, val);
+        v_if(val > result) { result = result + 1.0f; }
+        v_endif;
+        return result;
+    }
+};
+
+/** @brief Fractional-part math policy, out = x - trunc(x); shared by Dest and SrcS. */
+struct FracMath {
+    using value_type = sfpi::vFloat;
+    using Setup = TruncMath::Setup;
+
+    sfpi_inline static Setup setup() { return TruncMath::setup(); }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
+        return val - TruncMath::apply(setup, val);
+    }
+};
+
 // Round-to-nearest-even for |x| < 2^23 via the 2^23 magic add; larger magnitudes are already
 // integral. Uses abs + copysgn so the add is performed on a non-negative value (same as BH).
 sfpi_inline sfpi::vFloat _round_even_(sfpi::vFloat v) {
@@ -97,6 +170,12 @@ inline constexpr std::array<float, 84> PRECOMPUTED_POW10_TABLE = {
     1e25F,  1e26F,  1e27F,  1e28F,  1e29F,  1e30F,  1e31F,  1e32F,  1e33F,  1e34F,  1e35F,  1e36F,  1e37F,  1e38F,
 };
 
+/** @brief Math of op::Floor on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Floor, LAYOUT> {
+    using type = FloorMath;
+};
+
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_floor_() {
     _load_trunc_k23_();
@@ -106,6 +185,12 @@ inline void _calculate_floor_() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Math of op::Ceil on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Ceil, LAYOUT> {
+    using type = CeilMath;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_ceil_() {
@@ -117,6 +202,12 @@ inline void _calculate_ceil_() {
     }
 }
 
+/** @brief Math of op::Trunc on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Trunc, LAYOUT> {
+    using type = TruncMath;
+};
+
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_trunc_() {
     _load_trunc_k23_();
@@ -126,6 +217,12 @@ inline void _calculate_trunc_() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Math of op::Frac on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Frac, LAYOUT> {
+    using type = FracMath;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_frac_() {
@@ -137,6 +234,42 @@ inline void _calculate_frac_() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Round-to-decimals math policy: scale by 10^decimals, round-even, scale back; shared by Dest and SrcS. */
+struct RoundMath {
+    using value_type = sfpi::vFloat;
+
+    // 10^decimals and 10^-decimals, kept in registers across the rows.
+    struct Setup {
+        sfpi::vFloat coeff;
+        sfpi::vFloat inverse;
+    };
+
+    // decimals: number of decimal places to round to.
+    sfpi_inline static Setup setup(const int decimals) {
+        const auto exp10i = [](int n) {
+            if (n > 38) {
+                return 1.0F / 0.0F;
+            }
+            if (n < -45) {
+                return 0.0F;
+            }
+            return PRECOMPUTED_POW10_TABLE[n + 45];
+        };
+
+        return {exp10i(decimals), exp10i(-decimals)};
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        return setup.inverse * _round_even_(v * setup.coeff);
+    }
+};
+
+/** @brief Math of op::Round on Dest and SrcS; value: the number of decimals. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Round, LAYOUT> {
+    using type = RoundMath;
+};
 
 // Scale by 10^decimals, round-even to integer, scale back. Template name APPROXIMATION_MODE
 // (BH used APPROXIMATE) so the compute-API pack (APPROX, ITERATIONS) matches other unaries.

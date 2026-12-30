@@ -16,13 +16,14 @@ patches each, and encode writes one stored value for it, so segments are encoded
 the resize: a frame is resized to a quarter of an image's patches, so the item carries its kind as its type, not as
 the shape of its pixels.
 
-The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every image is padded to
-`max_patches` (73,728) patch rows and `logical_n` is a device tensor, so one encoder trace captured in `load` (patch
-embed through the final norm, `TT_MoonViT_Vision_Model.encode`) serves every image size. The merger and projector
+The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every grid is padded to the
+rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/bucket_config.py:BUCKETS`), and `logical_n` is
+a device tensor, so one encoder trace per bucket (patch embed through the final norm,
+`TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and projector
 (`merge_and_project`) depend on the grid's frame count t, 1 for an image and up to `pos_emb_time` for a video segment,
-so `load` captures one small merge-and-project trace per t, each reading the encoder trace's output; encode replays
-the encoder trace, then the merge-and-project trace of the item's t (`tt/trace.py:ModelTraces`). Only the encoder
-trace has collectives (ring attention).
+so `load` captures one small merge-and-project trace per bucket and t, each reading its bucket's encoder trace's
+output; encode replays the encoder trace of the item's bucket, then its merge-and-project trace of the item's t
+(`tt/trace.py:ModelTraces`). Only the encoder traces have collectives (ring attention).
 
 ttnn is imported only where the chips are used, in `device_params` and `load`: `prepare`, `prepare_image`,
 `plan_video`, `prepare_video_segment`, `expansion` and `stored_nbytes` must also run in a process without ttnn, and
@@ -30,9 +31,9 @@ they are thread safe. PyAV is never imported: `plan_video` reads the `VideoInfo`
 `prepare_video_segment` the frames it hands over. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
-The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint folder,
-its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it. `expansion` uses
-it to tokenize each item's prompt. Each folder is loaded once per process.
+The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint
+folder, its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it.
+`expansion` uses it to tokenize each item's prompt. Each folder is loaded once per process.
 
 The service must not call `load`, `encode` or `close` from several threads at once: they share the device inputs and
 the captured traces.
@@ -58,7 +59,8 @@ from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import KimiK3VideoSegment, plan_segments, segment_frames
 
 if TYPE_CHECKING:
@@ -67,8 +69,6 @@ if TYPE_CHECKING:
     from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
     from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
-# The ring is along mesh axis 1.
-SP_AXIS = 1
 TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
 RESERVED_SPECIAL_TOKENS = 256
 PAT_STR = "|".join(
@@ -136,7 +136,8 @@ def load_tokenizer(source: str) -> KimiTokenizer:
 class K3Image:
     pixels: np.ndarray
     """Resized and padded RGB image, uint8 [height, width, 3], alpha already composited; height and width are
-    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
+    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs
+    (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
     grid_w: int
@@ -256,7 +257,7 @@ class KimiK3Media:
         # The token whose positions get the item's embeddings, in every kind's expansion.
         self.embedding_token_ids = dict.fromkeys(KINDS, pad)
         self._model: TT_MoonViT_Vision_Model | None = None
-        # The encoder trace, and one merge-and-project trace per frame count t that reads its output (`load`).
+        # Per bucket, the encoder trace, and one merge-and-project trace per frame count t that reads its output.
         self._traces: ModelTraces | None = None
         self._stub = False
 
@@ -266,8 +267,8 @@ class KimiK3Media:
 
         kind must be "image": media is non-empty uint8 RGB [height, width, 3], any size, resized as HF's processor
         does, bit for bit (`tt/image_prep.py:resize_array`): the largest grid it makes (67,320 patches) fits the
-        device's 73,728 rows. An image converted to RGB before this call has lost its alpha and, if it is resized,
-        may differ from HF in other modes too: `prepare_image` takes the image itself. A video goes through
+        device's longest bucket, 73,728 rows. An image converted to RGB before this call has lost its alpha and, if it
+        is resized, may differ from HF in other modes too: `prepare_image` takes the image itself. A video goes through
         `plan_video` and `prepare_video_segment`.
         """
         if kind == "video":
@@ -301,10 +302,11 @@ class KimiK3Media:
     def prepare_video_segment(self, frames: Sequence[av.VideoFrame], segment: KimiK3VideoSegment) -> K3VideoItem:
         """Convert and resize one segment's decoded frames on the CPU, the video counterpart of `prepare_image`:
         `frames` are the frames `segment.frame_indices` names, in that order, in the pixel format they were decoded
-        to and already turned by the rotation tag, so of the size `plan_video` was given. Each is converted to RGB with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at
-        the per-frame limit (`tt/video_prep.py:segment_frames`). An alpha plane is dropped: Moonshot has published no
-        video path whose handling of it this could match. The item holds no frame, so the service may free them, and
-        it pickles as one array.
+        to and already turned by the rotation tag, so of the size `plan_video` was given. Each is converted to RGB
+        with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at the per-frame limit
+        (`tt/video_prep.py:segment_frames`). An alpha plane is dropped: Moonshot has published no video path whose
+        handling of it this could match. The item holds no frame, so the service may free them, and it pickles as one
+        array.
 
         ValueError for frames that are not the segment's in number or size."""
         pixels = segment_frames([frame.to_ndarray(format="rgb24") for frame in frames], segment, self.config)
@@ -354,8 +356,9 @@ class KimiK3Media:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
 
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
-        """Put the vision weights on `mesh_device`, run the model once for every frame count and capture its traces: the
-        encoder trace, and a merge-and-project trace (merger and projector) per frame count t, 1 to `pos_emb_time`.
+        """Put the vision weights on `mesh_device`, run the model once in every bucket for every frame count and capture
+        its traces: per bucket, the encoder trace, and a merge-and-project trace (merger and projector) per frame count
+        t, 1 to `pos_emb_time`.
 
         mesh_device: the (1, 4) ring, opened by the service with `device_params`; it is not opened, closed or reset
         here, and any other width along axis 1, or 4 chips wired as a line, raises ValueError. weights_path: the
@@ -385,6 +388,7 @@ class KimiK3Media:
         import ttnn
         from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import load_vision_state_dict
         from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+            RING_MESH_AXIS,
             RING_NUM_LINKS,
             TT_CCL,
             ParallelFactor,
@@ -394,22 +398,24 @@ class KimiK3Media:
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
         from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
-        ccl = model = inputs = None
+        ccl = model = None
         try:
             ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
             model = self._model = TT_MoonViT_Vision_Model(
-                self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl
+                self.config,
+                mesh_device=mesh_device,
+                sequence_parallel=ParallelFactor(RING_SIZE, RING_MESH_AXIS),
+                ccl=ccl,
             )
-            check_ring(mesh_device, SP_AXIS)
+            check_ring(mesh_device, RING_MESH_AXIS)
             load_cached(model, options.get("cache_dir"), lambda: load_vision_state_dict(weights_path))
-            # The inputs are written in place on every call, so traces captured on this image replay any other grid.
-            # Allocated here, before any capture (`ModelTraces`). merge_and_project untilizes on the chips, inside its
-            # trace, so the replay's output is read back as plain rows.
-            inputs = model.prepare_image(np.zeros((28, 28, 3), np.uint8))
-            self._traces = ModelTraces(model, inputs)
+            # Allocates every bucket's inputs before any capture. They are written in place on every call, so the traces
+            # replay any other grid. merge_and_project untilizes on the chips, inside its trace, so the replay's output
+            # is read back as plain rows.
+            self._traces = ModelTraces(model)
         except BaseException as error:
             # This frame is still running, so _clear_frames cannot clear it: drop its device objects here.
-            ccl = model = inputs = None
+            ccl = model = None
             self.close()
             _clear_frames(error)  # the failed call's frames hold device tensors
             gc.collect()
@@ -422,11 +428,11 @@ class KimiK3Media:
         out holds one slot per item: a writable, C-contiguous memoryview of `stored_nbytes(item)` bytes, in any format.
         Every slot is checked (writable, C-contiguous, the right size) before anything is written. For each item's grid
         (an image, or a video segment's frames), encode normalizes and patchifies it on the CPU straight into the device
-        inputs (`TT_MoonViT_Vision_Model.prepare_image`; the position embeddings and RoPE tables are rebuilt and copied
-        only when the grid differs from the previous one), replays the encoder trace and the merge-and-project trace of
-        the grid's frame count, then the rows of the chips that hold them are copied straight into the grid's rows of
-        the slot (`TT_MoonViT_Vision_Model.read_output`); the waits on the chips release the GIL. If encode raises, the
-        caller must not use the slots of that call.
+        inputs of the shortest bucket that holds it (`TT_MoonViT_Vision_Model.prepare_image`; the position embeddings
+        and RoPE tables are rebuilt and copied only when the grid differs from the bucket's previous one), replays that
+        bucket's encoder trace and its merge-and-project trace of the grid's frame count, then the rows of the chips
+        that hold them are copied straight into the grid's rows of the slot (`TT_MoonViT_Vision_Model.read_output`); the
+        waits on the chips release the GIL. If encode raises, the caller must not use the slots of that call.
 
         Raises ValueError for a slot that is read-only, not C-contiguous or of the wrong size, and RuntimeError before
         load or after close.
@@ -454,8 +460,8 @@ class KimiK3Media:
                 rows[:] = _stub_rows(item, self.hidden)
                 continue
             try:
-                frames = self._model.prepare_image(item.grid)["frames"]
-                self._model.read_output(self._traces.replay(frames), rows)
+                bucket, frames = self._model.prepare_image(item.grid)
+                self._model.read_output(self._traces.replay(bucket, frames), rows)
             except BaseException as error:
                 _clear_frames(error)  # so that close, while the caller holds the error, frees the device tensors
                 raise

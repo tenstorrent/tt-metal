@@ -26,6 +26,7 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -35,6 +36,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    PACK_UNTILIZE_REDUCE_ROW_MASK,
     TEST_FACE_DIMS,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
@@ -162,6 +164,7 @@ def test_pack_untilize(
     block_ct_dim=None,
     compile_time_formats=False,
     benchmark=PackUntilizeBenchmark.Functional,
+    reduce_row_mask=False,
 ):
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
@@ -252,6 +255,14 @@ def test_pack_untilize(
         tile_dimensions=tile_dimensions,
     )
 
+    if reduce_row_mask:
+        if tile_dimensions[1] != 32:
+            raise ValueError("The Untilize REDUCE_ROW mask needs two faces per row")
+        # The REDUCE_ROW mask keeps column 0 of each tile and zeroes the rest.
+        golden_tensor.view(input_dimensions[0], full_ct_dim, tile_dimensions[1])[
+            ..., 1:
+        ] = 0
+
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
     # Full tiles already run the full face height, so only tiny tiles need the guard.
@@ -275,6 +286,7 @@ def test_pack_untilize(
             DEST_SYNC(dest_sync),
             TILE_DST_CT_OFFSET(tile_dst_ct_offset),
             PACK_UNTILIZE_BENCHMARK(benchmark),
+            compile_only(PACK_UNTILIZE_REDUCE_ROW_MASK(reduce_row_mask)),
             NUM_FACES(num_faces),
             # Compile time, like NUM_FACES: a runtime face_r_dim keeps the Wormhole
             # pack row loop from unrolling and slows the full-tile rows.
@@ -339,6 +351,39 @@ def test_pack_untilize(
     ), "Assert against golden failed"
 
 
+def reduce_row_mask_tile_dimensions(formats):
+    # Wormhole's Untilize REDUCE_ROW mask fails on 1x32 tiles; this covers Blackhole's.
+    if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
+        return [PACK_UNTILIZE_FULL_TILE, [1, 32]]
+    return [PACK_UNTILIZE_FULL_TILE]
+
+
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=[DestAccumulation.No],
+    tile_dimensions=reduce_row_mask_tile_dimensions,
+    input_dimensions=lambda tile_dimensions: [
+        [tile_dimensions[0], 2 * tile_dimensions[1]],
+        [2 * tile_dimensions[0], 3 * tile_dimensions[1]],
+    ],
+    dest_sync=[DestSync.Half],
+    tile_dst_ct_offset=[0],
+)
+def test_pack_untilize_reduce_row_mask(
+    formats, dest_acc, tile_dimensions, input_dimensions, dest_sync, tile_dst_ct_offset
+):
+    """Pack-untilize through _llk_pack_reduce_mask_config_<REDUCE_ROW, PackMode::Untilize>."""
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        input_dimensions,
+        dest_sync,
+        tile_dst_ct_offset,
+        reduce_row_mask=True,
+    )
+
+
 # Rows split into blocks of 6 and 8 tiles of 4-byte output datums (tt-llk#1405): Float32
 # out of a 16-bit Dest in Half sync, and Float32 and Int32 out of a 32-bit Dest, which
 # only reaches blocks this wide in Full sync. test_pack_untilize already runs Float16_b
@@ -362,6 +407,37 @@ def test_pack_untilize(
     input_dimensions=[[64, 384], [64, 512]],
 )
 def test_pack_untilize_wide_blocks(formats, dest_acc, dest_sync, input_dimensions):
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        input_dimensions,
+        dest_sync,
+        0,
+    )
+
+
+# Rows wider than PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM (llk_pack_untilize.h, Blackhole): past that bound
+# the packer cannot carry the L1 row offset in its channel-1 Y counter, and the pack falls back to the
+# replay that reprograms the L1 base once per row. 72 tiles is the first row past the bound that still
+# splits into whole 8-tile blocks. The Float32 output gives the widest row in bytes.
+PACK_UNTILIZE_REPLAY_CT_DIM = 72
+
+
+@pytest.mark.skipif(
+    get_chip_architecture() != ChipArchitecture.BLACKHOLE,
+    reason="The channel-1 Y stride path and its replay fallback are Blackhole only.",
+)
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    ],
+    dest_acc=[DestAccumulation.No],
+    dest_sync=[DestSync.Half],
+    input_dimensions=[[32, PACK_UNTILIZE_REPLAY_CT_DIM * 32]],
+)
+def test_pack_untilize_replay_rows(formats, dest_acc, dest_sync, input_dimensions):
     test_pack_untilize(
         formats,
         dest_acc,

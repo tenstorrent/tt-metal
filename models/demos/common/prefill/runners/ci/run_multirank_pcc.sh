@@ -22,15 +22,16 @@ RUN_NAME="${MODEL}${VARIANT}"
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
-# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
-# galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank; sc1_media runs it on a 10k prompt with images.
+# Mistral-Large-4 runs only as two 4x4 stages on one galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy,
+# sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
   mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_media" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -146,6 +147,8 @@ EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
 EXPECTED_MEDIA_REFS=""
+# The M-RoPE positions the runner must stage, one "mrope [start, end) offset O grids [...]" line per chunk with any.
+EXPECTED_MROPE=""
 # A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
 KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
@@ -252,19 +255,19 @@ case "${MODEL}" in
     # GLM-5.4 (GLM-5.3 with layers 27-54 run twice) on its production placement: four 8x4 stages, one per galaxy, over
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
-    # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
+    # with MTP on G3 (glm54_mtp_kv_share.json).
     # Use the released BF16 checkpoint and learned loop gates on both scales. The adapter verifies the
     # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
     if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
       GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
     fi
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
-    MANIFEST="${MANIFEST_DIR}/glm54.json"
+    MANIFEST="${MANIFEST_DIR}/glm54_mtp_kv_share.json"
     PERF_ONLY=1
     READY_RANKS=4
     MTP_ENV=""
     for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
-      MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
+      MTP_ENV+=" export ${k}=$(manifest_env "${k}");"
     done
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
@@ -278,9 +281,8 @@ case "${MODEL}" in
       fi
     done
     REQUEST_LEN=1044480
-    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
-    # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
-    # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
+    # Gated on perf_baselines.json glm54/sc4 at every probe (throughput, TTFT and chunk time, two-sided). Demand a
+    # measurement, so a run that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
     # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
@@ -291,9 +293,26 @@ case "${MODEL}" in
     if [ "${SCALE}" = sc1 ]; then
       # One 8x4 stage holds every layer's KV, so use fewer slots than the SC4 manifest.
       # Both layouts reserve all slots and time one 1M request with the same MTP settings and checks.
-      # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
+      # Gated on perf_baselines.json glm54/sc1 at @1020k (throughput and TTFT).
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
+    fi
+    if [ "${CONFIG}" = sc1_media ]; then
+      # The media manifest with stub images, perf not gated: two 5,120-token chunks, the second image across their
+      # boundary. The stub grids are 16x24, 16x32 and 24x25 (stub_token_grid), so the second chunk is shifted by the
+      # first image's max(16, 24) - 16 * 24 = -360.
+      MANIFEST="${MANIFEST_DIR}/glm54_mtp_kv_share_media.json"
+      RUNNER_ENV+=" export PREFILL_MEDIA_STUB_EMBEDDINGS=1;"
+      SC1_REQUEST_LEN=10240
+      EXPECTED_MEDIA_REFS=4
+      EXPECTED_MROPE="mrope [0, 5120) offset 0 grids [(2048, 16, 24), (4864, 16, 32)]
+mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
+      WARMUP_CHUNKS=0
+      PROBE_CHUNKS=0
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-0}"
+      # PREFILL_MEDIA_MAX_REFS is read when the producer is imported, before it applies the manifest.
+      PRODUCER_ENV+=" export PREFILL_MEDIA_MAX_REFS=$(manifest_env PREFILL_MEDIA_MAX_REFS);"
+      PRODUCER_ENV+=" export PREFILL_PRODUCER_MEDIA=2048:384,4864:512,6144:600;"
     fi
     ;;
   kimi_k3)
@@ -352,7 +371,7 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
-    elif [ "${VARIANT}" = _dflash ]; then
+    elif [[ "${VARIANT}" =~ ^_dflash(_packed4?)?$ ]]; then
       # Only the ring/ring layout has a measured DFlash2 baseline. Keep sc4 available for calibration.
       case "${CONFIG}" in
         sc4_rr) ;;
@@ -364,11 +383,16 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       DFLASH=1
-      MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_1${VARIANT}.json"
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
-      # Keep the captured prompt's final window in a spare slot through the 1M timing run.
-      PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;"
+      # Keep each probe window in a spare slot through the 1M run. With ten warmup chunks,
+      # 3 + 1 + 1 + 4 probe chunks put all four users in one forward and leave one empty tail.
+      case "${VARIANT}" in
+        _dflash_packed4) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,1024,1536,8192;" ;;
+        _dflash_packed) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,8192;" ;;
+        *) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;" ;;
+      esac
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not
@@ -472,11 +496,11 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
-# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
-# sc1_4x4 checks accuracy only.
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs, GLM-5.4's sc4 leg and Mistral-Large-4's perf leg are perf legs: one with no
+# baseline fails (after reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
+# Mistral-Large-4's sc1_4x4 checks accuracy only.
 case "${MODEL}/${CONFIG}" in
-  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  kimi_k3/*|kimi_k3_1/*|glm53/*|glm54/sc4|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
@@ -1049,10 +1073,17 @@ fi
 
 MEDIA_GATE_RC=0
 if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
-  SPLICED_REFS=$( (grep -rhoE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
+  SPLICED_REFS=$( (grep -rhoaE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
   MEDIA_GATE=PASS
   [ "${SPLICED_REFS}" -eq "${EXPECTED_MEDIA_REFS}" ] || { MEDIA_GATE=FAIL; MEDIA_GATE_RC=1; }
   echo "MEDIA GATE ${MEDIA_GATE}: the runner spliced ${SPLICED_REFS} media refs, expected ${EXPECTED_MEDIA_REFS}" | tee -a "${GATE_LOG}"
+fi
+if [ -n "${EXPECTED_MROPE}" ] && [ "${PROD_RC}" -eq 0 ]; then
+  STAGED_MROPE=$( (grep -rhoaE 'mrope \[[0-9]+, [0-9]+\) offset .*' "${RANKLOGS}" || true) | sort)
+  MROPE_GATE=PASS
+  [ "${STAGED_MROPE}" = "$(sort <<< "${EXPECTED_MROPE}")" ] || { MROPE_GATE=FAIL; MEDIA_GATE_RC=1; }
+  printf 'MROPE GATE %s: the runner staged\n%s\nexpected\n%s\n' "${MROPE_GATE}" "${STAGED_MROPE:-nothing}" "${EXPECTED_MROPE}" |
+    tee -a "${GATE_LOG}"
 fi
 
 PERF_GATE_RC=0

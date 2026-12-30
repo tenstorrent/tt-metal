@@ -24,7 +24,7 @@ from typing import Callable
 from . import sensors
 from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_lines
 from .common import SUITE_DIR, kill_process_group, log, run_group
-from .device_tests import SLOW_DISPATCH, resolve_pytest
+from .device_tests import SETUP_ERR, SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import dev_bdfs, resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf, name_chips
@@ -77,12 +77,6 @@ HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
 HARDWARE_ERR = re.compile(
     ETH_TIMEOUT + "|" + HANG_ERR.pattern, re.I
 )  # errors a crash of the test itself cannot produce
-# A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
-SETUP_ERR = re.compile(
-    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
-    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*",
-    re.I,
-)
 LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"

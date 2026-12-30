@@ -26,14 +26,17 @@ from models.demos.common.prefill.adapter import (
     validate_manifest_model,
 )
 from models.demos.common.prefill.packed_activations import tile_aligned_chunks
-from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
+from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES, CHUNK_WORDS
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import (
     check_packed_forward_support,
     decode_forward_metadata,
+    decode_media_grids,
     decode_media_refs,
     forward_metadata_words,
+    media_grid_word_count,
+    media_grid_words,
     media_refs_capacity,
     metadata_size_bytes,
     packed_forward_capabilities,
@@ -283,16 +286,22 @@ NUM_MTP_TOKENS_PER_CHUNK = num_mtp_tokens(MTP_LEVELS)
 NUM_MTP_TOKENS = FORWARD_CHUNKS * NUM_MTP_TOKENS_PER_CHUNK
 TOKEN_ID_BYTES = 4
 _MTP_PAD_AS_INT32 = MTP_PAD_TOKEN_ID - (1 << 32)
-CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
-# Most media items the first rank's H2D metadata lists per forward; the engine must use the same value. Only that
-# metadata grows: D2D records, D2H acks and the indices channel keep their sizes.
+# Most media items the first rank's H2D metadata lists per forward; the engine must use the same value.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
+# A model that positions media by M-RoPE takes the engine's offset with every chunk record whenever it takes media.
+ROPE_OFFSET = bool(MEDIA_MAX_REFS and _CAPABILITIES.supports_rope_offset)
+assert not ROPE_OFFSET or FORWARD_CHUNKS == 1, (
+    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: {ADAPTER.name!r} positions media by M-RoPE at one chunk per forward, "
+    f"not PREFILL_FORWARD_TOKENS_BUDGET={FORWARD_TOKENS_BUDGET}"
+)
+CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, rope_offset=ROPE_OFFSET)
+H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
 
-# With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
+# The D2D record: the chunk metadata, one MTP provided-levels word per chunk, then with ROPE_OFFSET the image grids.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
-D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * MTP_LEVEL_WORDS
+MEDIA_GRID_WORDS = media_grid_word_count(MEDIA_MAX_REFS) if ROPE_OFFSET else 0
+D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * (MTP_LEVEL_WORDS + MEDIA_GRID_WORDS)
 # The D2D FIFO must hold the L1-aligned metadata: 256 B, grown in 256 B steps for a wide packed forward.
 _D2D_FIFO_MIN_BYTES = -(-D2D_METADATA_SIZE_BYTES // 256) * 256
 D2D_FIFO_SIZE_BYTES = int(os.environ.get("PREFILL_PP_D2D_FIFO_BYTES", _D2D_FIFO_MIN_BYTES))
@@ -374,16 +383,16 @@ assert not (
     f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
-assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
     int(make_h2d_spec(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, FORWARD_CHUNKS).shape[-1])
     * TOKEN_ID_BYTES
 )
-assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES), (
+_H2D_REFS_CAPACITY = media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES, ROPE_OFFSET)
+assert MEDIA_MAX_REFS <= _H2D_REFS_CAPACITY, (
     f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata must fit one {_H2D_PAGE_BYTES} B socket page, "
-    f"which holds at most {media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES)} refs"
+    f"which holds at most {_H2D_REFS_CAPACITY} refs"
 )
 
 check_packed_forward_support(
@@ -428,10 +437,14 @@ def _first_local_shard(t: ttnn.Tensor) -> torch.Tensor:
 
 
 def _meta_from_words(words) -> dict:
-    """Chunk 0 as slot_id / actual_start / actual_end (sentinels, MTP, logs), plus all FORWARD_CHUNKS chunks."""
+    """Chunk 0 as slot_id / actual_start / actual_end (sentinels, MTP, logs), plus all FORWARD_CHUNKS chunks, and with
+    ROPE_OFFSET the chunk's rope_offset."""
     chunks = decode_forward_metadata(words, FORWARD_CHUNKS)
     head = chunks[0]
-    return {"slot_id": head.slot_id, "actual_start": head.actual_start, "actual_end": head.actual_end, "chunks": chunks}
+    meta = {"slot_id": head.slot_id, "actual_start": head.actual_start, "actual_end": head.actual_end, "chunks": chunks}
+    if ROPE_OFFSET:
+        meta["rope_offset"] = int(words[CHUNK_WORDS])
+    return meta
 
 
 def provided_levels_from_words(words) -> object:
@@ -459,18 +472,27 @@ def _attach_media_failure_sink(runtime, connect):
     return None
 
 
-def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
+def _decode_metadata(
+    metadata_msg: ttnn.Tensor,
+    with_provided_levels: bool = False,
+    with_media: bool = False,
+    with_media_grids: bool = False,
+) -> dict:
     """The forward's metadata from one D2H read: the words after the chunk metadata are MTP provided_levels (one per
-    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
+    chunk), then the image grids, on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the
+    runner."""
     m = _first_local_shard(metadata_msg).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
     if with_media and not meta["chunks"][0].is_sentinel:
-        meta["media_refs"] = decode_media_refs(m.numpy().tobytes(), FORWARD_CHUNKS, MEDIA_MAX_REFS)
+        meta["media_refs"] = decode_media_refs(m.numpy().tobytes(), FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
         validate_media_refs(meta["media_refs"], meta["chunks"])
     # Mirror _metadata_record_words: those words exist only when MTP is on.
     if with_provided_levels and m.numel() >= n + MTP_LEVEL_WORDS > n:
         meta["provided_levels"] = provided_levels_from_words(m[n : n + MTP_LEVEL_WORDS].tolist())
+    if with_media_grids and MEDIA_GRID_WORDS and not meta["chunks"][0].is_sentinel:
+        g = n + MTP_LEVEL_WORDS
+        meta["media_grids"] = decode_media_grids(m[g : g + MEDIA_GRID_WORDS].tolist())
     return meta
 
 
@@ -555,13 +577,13 @@ def _make_socket_metadata_buffer(mesh_device, metadata_size_bytes: int) -> ttnn.
     )
 
 
-def _layer_ack_record_bytes(rank: int) -> int:
+def _layer_ack_record_bytes(is_first_rank: bool) -> int:
     """The D2H layer-ack record: with more than one chunk per forward, each chunk's own 12 B record (whether
     the runner runs the chunks one by one or the adapter's prefill_forward runs them), else the metadata this
-    rank received."""
+    rank received, without image grids."""
     if FORWARD_CHUNKS > 1:
         return CHUNK_BYTES
-    return CHUNK_METADATA_SIZE_BYTES if rank == 0 else D2D_METADATA_SIZE_BYTES
+    return CHUNK_METADATA_SIZE_BYTES if is_first_rank else D2D_METADATA_SIZE_BYTES - 4 * MEDIA_GRID_WORDS
 
 
 def _next_power_of_two(n: int) -> int:
@@ -852,7 +874,7 @@ def _d2d_recv(inbound, sockets, stage_metadata=None, before_read=None) -> tuple:
         stage_metadata(sockets.metadata)
     if before_read is not None:
         before_read()
-    meta = _decode_metadata(sockets.metadata, with_provided_levels=bool(MTP_LEVELS))
+    meta = _decode_metadata(sockets.metadata, with_provided_levels=bool(MTP_LEVELS), with_media_grids=True)
     where = f"[{meta['actual_start']},{meta['actual_end']}) slot={meta['slot_id']}{_chunks_str(meta)}"
     logger.info(f"[pp] RECV-d2d {where} [xfer] sync={(time.perf_counter() - t0) * 1000.0:.2f}ms")
     return act, extras, meta
@@ -860,8 +882,12 @@ def _d2d_recv(inbound, sockets, stage_metadata=None, before_read=None) -> tuple:
 
 def _metadata_record_words(meta: dict) -> torch.Tensor:
     words = forward_metadata_words(meta["chunks"], FORWARD_CHUNKS)
+    if ROPE_OFFSET:
+        words.append(meta["rope_offset"])
     if MTP_LEVELS:
         words += provided_levels_words(meta["provided_levels"])
+    if MEDIA_GRID_WORDS:
+        words += media_grid_words(meta.get("media_grids", ()), MEDIA_MAX_REFS)
     return torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, -1)
 
 
@@ -878,26 +904,28 @@ def _device_record(words: torch.Tensor, dev) -> ttnn.Tensor:
     )
 
 
+def _sends_host_record(is_first_rank: bool) -> bool:
+    """Whether the D2D record carries words only the host has: the first rank's MTP provided levels, or image grids."""
+    return bool(MTP_LEVELS and is_first_rank or MEDIA_GRID_WORDS)
+
+
 def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
     return _device_record(_metadata_record_words(meta), outbound.get_backing_tensor().device())
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
-    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
-    received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
-    chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
-    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record. A traced
-    first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
+    """The metadata_msg for this forward: the received metadata, or a refilled record without refs and grids where an
+    eager D2H ack at one chunk per forward, or a traced packed first rank, reads the record itself."""
     if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
         return sockets.metadata
     if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
         words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
         _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
         return sockets.ack_record
-    if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
+    first = runtime.config.is_first_rank
+    if not (FORWARD_CHUNKS == 1 and d2h_service is not None and (MEDIA_MAX_REFS and first or MEDIA_GRID_WORDS)):
         return sockets.metadata
-    words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
+    words = _metadata_record_words(meta)[..., : _layer_ack_record_bytes(first) // 4]
     # Refilling in place is safe: _socket_next's blocking metadata read already waited for the previous forward,
     # whose D2H ack read this record.
     if sockets.ack_record is not None and sockets.ack_record.is_allocated():
@@ -971,7 +999,7 @@ def _forward_shutdown(
         )
     extras = [ttnn.zeros_like(b) for b in d2d_out.get_backing_tensors()[1:]]
     sentinel = {
-        **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)),
+        **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS, rope_offset=ROPE_OFFSET)),
         "provided_levels": _no_provided_levels(),
     }
     _d2d_send(d2d_out, [dummy, *extras], rank, sentinel)
@@ -983,7 +1011,8 @@ def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_indices
     """Compile the traced send before this rank's capture; the next rank drops the record."""
     d2d_out = outbound.activation
     get_inputs = getattr(runtime, "send_warmup_inputs", None)
-    words = tuple(sentinel_words(WARMUP_METADATA_WORD, FORWARD_CHUNKS)) + (0,) * MTP_LEVEL_WORDS
+    words = tuple(sentinel_words(WARMUP_METADATA_WORD, FORWARD_CHUNKS, rope_offset=ROPE_OFFSET))
+    words += (0,) * (MTP_LEVEL_WORDS + MEDIA_GRID_WORDS)
     inputs = get_inputs(words) if get_inputs is not None else None
     if inputs is None:
         return
@@ -1031,7 +1060,8 @@ class SocketBuffers:
         # Persistent destinations of the inbound D2D extra segments, in segment order, or None.
         self.extras = extras
         self.send_record = send_record
-        # The first rank's media-free record (_ack_metadata). Traced packed: allocated here, before the capture.
+        # The ack record without media refs or image grids (_ack_metadata). Traced packed: allocated here, before the
+        # capture.
         self.ack_record = ack_record
         self.per_chunk = PerChunkBuffers()
         self.drain_trace = None
@@ -1087,8 +1117,8 @@ def _capture_socket_ops(
         send_skip = "last rank, nothing to forward"
     elif segments is None or forward_md is None:
         send_skip = "the forward keeps no persistent output/metadata pair"
-    elif MTP_LEVELS and is_first and sockets.send_record is None:
-        send_skip = "MTP's first rank has no persistent outgoing record"
+    elif _sends_host_record(is_first) and sockets.send_record is None:
+        send_skip = "the host-filled D2D record has no persistent buffer"
     elif send_indices and (
         indices is None or indices.memory_config() != d2d_out.get_backing_tensors()[-1].memory_config()
     ):
@@ -1254,6 +1284,10 @@ def _compute_and_send(
     )
 
     media_kwargs = {"media_refs": meta["media_refs"]} if meta.get("media_refs") else {}
+    if ROPE_OFFSET:
+        media_kwargs["rope_offset"] = meta["rope_offset"]
+        if "media_grids" in meta:
+            media_kwargs["media_grids"] = meta["media_grids"]
     with _with_hang_timeout(runtime.mesh_device):
         if PER_CHUNK_FORWARDS:
             out = _prefill_chunks(
@@ -1288,6 +1322,7 @@ def _compute_and_send(
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
                 **media_kwargs,
+                **({"dflash_partial": dflash_partial} if dflash_partial is not None else {}),
                 **({"indexer_indices": indices} if indices is not None else {}),
             )
         else:
@@ -1315,10 +1350,12 @@ def _compute_and_send(
                 **({"loop_handoff": loop_handoff} if loop_handoff is not None else {}),
                 **({"dflash_partial": dflash_partial} if dflash_partial is not None else {}),
             )
+    if MEDIA_GRID_WORDS and runtime.config.is_first_rank:
+        meta["media_grids"] = runtime.media_grids
     forward_md = None
     if not runtime.config.is_last_rank:
         if sockets.send_trace is None:
-            if runtime.config.use_trace and not (MTP_LEVELS and runtime.config.is_first_rank):
+            if runtime.config.use_trace and not _sends_host_record(runtime.config.is_first_rank):
                 persistent_md = getattr(runtime, "trace_metadata_msg", None)
                 forward_md = persistent_md if persistent_md is not None else sockets.metadata
         elif sockets.send_record is not None:
@@ -1606,6 +1643,7 @@ def _print_config() -> None:
         ("PREFILL_MTP_LEVELS", f"{MTP_LEVELS} (adapter.supports_mtp={ADAPTER.supports_mtp})"),
         ("PREFILL_MTP_DECODE_LEVELS", str(MTP_DECODE_LEVELS)),
         ("PREFILL_MEDIA_MAX_REFS", f"{MEDIA_MAX_REFS} (H2D metadata {H2D_METADATA_SIZE_BYTES} B)"),
+        ("ROPE_OFFSET", f"{ROPE_OFFSET} (D2D metadata {D2D_METADATA_SIZE_BYTES} B)"),
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
         ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
@@ -1838,6 +1876,7 @@ def main() -> None:
             mtp_decode_levels=MTP_DECODE_LEVELS,
             forward_chunks=FORWARD_CHUNKS,
             media_max_refs=MEDIA_MAX_REFS,
+            rope_offset=ROPE_OFFSET,
             weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
             tp_shard_kv=TP_SHARD_KV,
             sp_axis=SP_AXIS,
@@ -2044,7 +2083,7 @@ def _serve_request(
         extra_layers=extra_layers,
         pass_schedule=PASS_SCHEDULE,
     )
-    # A packed forward acks every one of its chunks on a layer before the next layer.
+    # Target layers acknowledge all chunks per layer. DFlash then acknowledges all draft layers per chunk.
     open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
     if reports:
         _unlink_stale_shm(ring_shm_name)
@@ -2067,7 +2106,7 @@ def _serve_request(
                 global_spec=None,
                 fifo_size_bytes=fifo_size_bytes,
                 worker_cores=SYNC_WORKER_CORES,
-                metadata_size_bytes=_layer_ack_record_bytes(stage),
+                metadata_size_bytes=_layer_ack_record_bytes(runtime.config.is_first_rank),
                 metadata_ring=True,
             )
             # The D2H record is the chunk's metadata {slot_id, actual_start, actual_end}; LayerAckService labels it
@@ -2114,7 +2153,7 @@ def _serve_request(
             global_spec=None,
             fifo_size_bytes=fifo_size_bytes,
             worker_cores=SYNC_WORKER_CORES,
-            metadata_size_bytes=_layer_ack_record_bytes(stage),
+            metadata_size_bytes=_layer_ack_record_bytes(runtime.config.is_first_rank),
             metadata_ring=True,
         )
         layer_ack_service = ttnn.LayerAckService(
@@ -2199,7 +2238,7 @@ def _serve_request(
         ),
         send_record=(
             _make_socket_metadata_buffer(mesh_device, D2D_METADATA_SIZE_BYTES)
-            if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
+            if traced and _sends_host_record(is_first_rank) and outbound.activation is not None
             else None
         ),
         # A traced packed first rank's media-free chunk record (_ack_metadata), allocated before the capture.
@@ -2245,6 +2284,15 @@ def _serve_request(
             d2d_out=outbound.activation,
             send_indices=send_indices,
         )
+        if DFLASH_ENABLED and FORWARD_CHUNKS > 1:
+            trace = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
+            print(
+                f"[pp rank {rank}/{layout.num_ranks}] packed DFlash trace after socket capture: "
+                f"{trace.total_bytes_free_per_bank * trace.num_banks / mib:.1f} MiB free, "
+                f"{trace.largest_contiguous_bytes_free_per_bank * trace.num_banks / mib:.1f} MiB contiguous, "
+                f"{_TRACE_REGION_SIZE / mib:.1f} MiB configured",
+                flush=True,
+            )
         if use_d2h and layer_ack_service is not None:
             n_warm = getattr(runtime, "warmup_ack_count", lambda: 0)()
             for _ in range(n_warm):
@@ -2293,20 +2341,6 @@ def _serve_request(
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
-        if output_check.enabled() and runtime.config.is_last_rank:
-            kv = kv_caches.kvpe
-            num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
-            output_check.check_output_finite(
-                rank,
-                kv,
-                mesh_device,
-                layer=num_cache_layers - 1,
-                num_layers=num_cache_layers,
-                slot_extents=extents,
-                chunk_size=CHUNK_SIZE,
-                sp_axis=SP_AXIS,
-                tp_axis=TP_AXIS,
-            )
     finally:
         if hang_detector is not None:
             hang_detector.stop()
@@ -2322,6 +2356,22 @@ def _serve_request(
             producer.shutdown()
         if router is not None:
             router.stop()
+
+    # Stop the local router before scanning so a long read cannot delay its shutdown sentinel.
+    if output_check.enabled() and runtime.config.is_last_rank:
+        kv = kv_caches.kvpe
+        num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+        output_check.check_output_finite(
+            rank,
+            kv,
+            mesh_device,
+            layer=num_cache_layers - 1,
+            num_layers=num_cache_layers,
+            slot_extents=extents,
+            chunk_size=CHUNK_SIZE,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
+        )
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ def test_glu(device, dim):
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
     golden_function = ttnn.get_golden_function(ttnn.glu)
-    golden = golden_function(input_tensor, dim=dim, device=device)
+    golden = golden_function(input_tensor.double(), dim=dim, device=device).float()
 
     result = ttnn.to_torch(ttnn.glu(tt_in, dim=dim))
 

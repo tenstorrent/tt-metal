@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 reduce: in0 (data) + in1 (one scaler tile) -> reduce -> Dest -> pack -> out0, using only the id-free 2.0
-// compute API. Compile-time args: pool (0 MAX, 1 SUM, 2 AVG), dim (0 ROW, 1 COL, 2 SCALAR), num_out, tiles_per_out,
-// block. block = 0: each output accumulates tiles_per_out data tiles into DST 0 (reduce_tile at a fixed idst).
-// block = 1: tiles_per_out data tiles reduce each into its own DST slot (reduce_block), tiles_per_out outputs per step.
+// 2.0 reduce (Quasar and Blackhole): in0 (data) + in1 (one scaler tile) -> reduce -> Dest -> pack -> out0, using only
+// the id-free 2.0 compute API. Compile-time args: pool (0 MAX, 1 SUM, 2 AVG), dim (0 ROW, 1 COL, 2 SCALAR), num_out,
+// tiles_per_out, block. block = 0: each output accumulates tiles_per_out data tiles into DST 0 (reduce_tile at a fixed
+// idst). block = 1: tiles_per_out data tiles reduce each into its own DST slot (reduce_block), tiles_per_out outputs
+// per step.
 // tail = 1: no reduce_uninit; one more data tile is then copied and packed whole with the plain 2.0 copy and pack
 // inits, so that pack init is what clears the reduce edge mask.
 

@@ -80,62 +80,9 @@ inline void matmul_configure_addrmod_no_mop(
 {
     static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 5, "THROTTLE_LEVEL must be in range [0, 5]");
 
-    // For 16x32 tiny tiles (or any non-full-tile geometry) delegate to the tile-shape-aware regular
-    // matmul address-modifier programming. That path programs the SrcB cr-reset / reduced increments
-    // so the fixed no-mop replay stays confined to the tile's actual face-rows (mirrors the WH no-mop
-    // path, which likewise delegates to matmul_configure_addrmod). The hardcoded full-32x32 addrmods
-    // below are retained unchanged for the common full-tile case.
-    const bool is_full_tile =
-        (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM) && !partial_face;
-    if (!is_full_tile)
-    {
-        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*ROW_MOP*/>(
-            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-        return;
-    }
-
-    constexpr bool high_fidelity     = math_fidelity != MathFidelity::LoFi;
-    constexpr int fidelity_increment = high_fidelity ? 1 : 0;
-
-    // MVMUL does D = B*A
-
-    // Inner Loop --> 32/8 = 4 times for the full 32x16 face
-    // DEST -- 8 rows are calculated each time
-    // SRCB -- 8 rows are needed
-    // SRCA -- full 16x16 gets used -- hardware will pair cols of A with rows of B
-    // D[8,16] = B[8,16] * A[16,16]
-    constexpr hal_lib::addr_mod::Math step_srcb_dest_rows {.srcb = {.incr = 8}, .dest = {.incr = 8}};
-    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_srcb_dest_rows>();
-
-    // reset all, increment fidelity if we have more fidelity phases
-    constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
-        .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = fidelity_increment}};
-    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
-
-    if (transpose)
-    {
-        constexpr hal_lib::addr_mod::Math next_srca_face_transposed_rewind_srcb {.srca = {.incr = 32}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();
-    }
-    else
-    {
-        constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();
-    }
-
-    constexpr hal_lib::addr_mod::Math rewind_srca_next_srcb_half {.srca = {.cr = 1}, .srcb = {.incr = 32, .cr = 1}, .dest = {.incr = 8}};
-    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half>();
-
-    if (transpose)
-    {
-        constexpr hal_lib::addr_mod::Math wrap_srcb_transposed {.srca = {.incr = 16, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb_transposed>();
-    }
-    else
-    {
-        constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();
-    }
+    // Same MVMUL sequences as the per-tile MOP matmul, so the same address mods
+    matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*ROW_MOP*/>(
+        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0>
@@ -147,10 +94,8 @@ inline void matmul_configure_addrmod_reinit(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    // Reinit must restore the address-modifier contract used by replay. For tiny tiles this
-    // re-establishes the shape-aware addrmods (see matmul_configure_addrmod_no_mop); for full tiles
-    // it restores the hardcoded 32x32 addrmods. transpose affects ADDR_MOD_1/4, fidelity uses ADDR_MOD_5
-    // (slot 6 is the throttled-execute counter reset, programmed in the execute itself).
+    // Reinit must restore the address mods the replay buffer was recorded for; it does not record the replay buffer again.
+    // Slot 6 is the throttled execute's counter reset, programmed in the execute itself.
     matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
@@ -166,9 +111,11 @@ inline std::uint32_t matmul_no_mop_replay_len(
 {
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
-    const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
-    const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
-    return (is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16);
+    if (matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+    {
+        return 16;
+    }
+    return (is_in0_16x32 && (is_in1_32x16 || partial_face)) ? 4 : 8;
 }
 
 template <MathFidelity math_fidelity>
@@ -190,8 +137,8 @@ inline void matmul_configure_mop_custom(
     // if col major layout faces are ordered as f0,f2,f1,f3
     //
     // 16x32 / 32x16 tiny tiles record a shorter, face-row-confined MVMUL sequence (identical to the proven
-    // regular matmul_configure_mop) so the replay never marches SrcB into non-existent faces; full 32x32
-    // tiles keep the original 16-MVMUL 4-face walk. The no-mop path drives this via direct TT_REPLAY.
+    // regular matmul_configure_mop) so the replay never marches SrcB into non-existent faces. The no-mop path
+    // drives this via direct TT_REPLAY.
 
     constexpr bool high_fidelity = math_fidelity != MathFidelity::LoFi;
 
@@ -200,16 +147,21 @@ inline void matmul_configure_mop_custom(
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
-    const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
     const std::uint32_t replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+
+    const bool full_tiles = matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 
     hal::replay::record(
         hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len},
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, full_tiles]
         {
-            if (is_in1_32x16)
+            if (full_tiles)
+            {
+                matmul_full_tile_mvmuls();
+            }
+            else if (is_in1_32x16)
             {
                 if (is_in0_16x32)
                 {
@@ -249,7 +201,7 @@ inline void matmul_configure_mop_custom(
                     hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
                 }
             }
-            else
+            else // in1 16x32
             {
                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
@@ -259,35 +211,21 @@ inline void matmul_configure_mop_custom(
                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
-                if (!is_in1_16x32)
-                {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B2A1 // srca=32/16,srcb=16,  dest=0 (addr_mod_4) // A1 -> A2 && srca=16 if
-                                                                             // transposed
-
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A3 // srca=32,   srcb=48,  dest+=8
-
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B3A2 // srca+=16,  srcb=0,   dest+=8 // A2 -> A1 if transposed
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A3 // srca=srca, srcb+=8,  dest+=8
-                }
             }
 
             if constexpr (high_fidelity)
             {
-                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // reset srca/srcb/dest, increment phase (addr_mod_5)
+                matmul_last_mvmul<hal::fpu::SourceRelease::None>(full_tiles);
             }
             else
             {
                 if (reuse_a)
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // reset + increment phase (addr_mod_5), clear src A
+                    matmul_last_mvmul<hal::fpu::SourceRelease::SrcA>(full_tiles);
                 }
                 else
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // reset + increment phase (addr_mod_5), clear src B
+                    matmul_last_mvmul<hal::fpu::SourceRelease::SrcB>(full_tiles);
                 }
             }
         });

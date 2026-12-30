@@ -13,6 +13,7 @@ changes the core count and reduction order, so that case uses the pre-send toler
 
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from loguru import logger
@@ -20,9 +21,13 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check  # noqa: E402
-from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import LOOP_LAYERS, two_bank_mesh_params
+from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
+    LOOP_LAYERS,
+    topk_to_device,
+    two_bank_mesh_params,
+)
 from models.demos.deepseek_v3_d_p.tests.measure.trace import segmented_traced_us
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START, glm_1m_topk
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 from tt_py_test_utils_common.measure.timing import free
@@ -42,41 +47,61 @@ def _bitwise_failure(expected, actual, layer):
     return None
 
 
-def _overwrite_receiver_prefix(case, compact):
+def _overwrite_receiver_bank_a(case, compact):
     """Replace only the receiver's bank-A rows, leaving the window in the compact buffer intact."""
     sender = case.mla_by_layer[LOOP_LAYERS[0]]
-    plan = sender._pass2_plan(sender._two_bank._joint[1])
+    plan = case.plans[0]
     storage = case.cache.storage
     slot = sender._sparse_dispatch_slot_kwargs(storage, sender._cache_batch_idx(0, 0), case.metadata)
-    sender._kv_send(storage, compact, plan, Part.PREFIX, slot)
+    sender._kv_send(storage, compact, plan, Part.ALL, slot)
 
 
 def _attention_outputs(case, presend: bool):
     """Capture each layer's query and attention output before the buffers are reused."""
     recorded = {}
-    wrong_prefix = None
-    for layer in LOOP_LAYERS:
+    wrong_bank_a = None
+    case._record_routes()
+    first, second = LOOP_LAYERS
+    sender, receiver = case._bank_a(first), case._bank_a(second)
+    if presend:
+        sender.presend(case.mla_by_layer[first], case.cache, 0, case.metadata)()
+    for layer, incoming, outgoing in ((first, sender, receiver if presend else None), (second, receiver, None)):
         mla = case.mla_by_layer[layer]
         original = mla._finish_sparse_chunked_attn
 
         def wrapper(*, tt_q, _layer=layer, _original=original, **kw):
-            nonlocal wrong_prefix
+            nonlocal wrong_bank_a
+            # Overlapped attention restores the next layer's history into the shared window.
+            case.snapshot_active_kv(_layer)
             q_copy = ttnn.clone(tt_q, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             out = _original(tt_q=tt_q, **kw)
             recorded[_layer] = [q_copy, ttnn.clone(out, memory_config=ttnn.DRAM_MEMORY_CONFIG)]
             if presend and _layer == LOOP_LAYERS[1]:
-                _overwrite_receiver_prefix(case, kw["kvpe_dev"].storage)
-                wrong_prefix = _original(tt_q=ttnn.clone(q_copy, memory_config=ttnn.DRAM_MEMORY_CONFIG), **kw)
+                _overwrite_receiver_bank_a(case, kw["kvpe_dev"].storage)
+                wrong_bank_a = _original(tt_q=ttnn.clone(q_copy, memory_config=ttnn.DRAM_MEMORY_CONFIG), **kw)
             return out
 
         with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
-            free(case.forward(layer, presend=presend))
-            case.snapshot_active_kv(layer)
+            free(case._run_layer(layer, incoming, outgoing))
+            assert receiver.sent == presend
     ttnn.synchronize_device(case.mesh)
-    return recorded, wrong_prefix
+    return recorded, wrong_bank_a
 
 
-def _dense_reference(case, layer, q_copy):
+def _dense_indices(case):
+    """Build original slot positions independently of the compact dispatch plans."""
+    chunk = case.capacity - case.prior
+    window = case.config.loop_window_size
+    # The 1M trace ends on a full chunk. The preceding history wraps into the second workspace slab.
+    assert case.prior % chunk == 0 and case.prior >= window
+    offsets = np.arange(chunk)[:, None] + np.arange(1 - window, 1)
+    rows = case.capacity + offsets % (2 * chunk)
+    topk = glm_1m_topk(case.staged_layer, required=True).reshape(chunk, -1)
+    joint = np.concatenate((rows, topk), axis=1).astype(np.int32)
+    return topk_to_device(case.mesh, joint, case.prior)
+
+
+def _dense_reference(case, layer, q_copy, joint):
     """Run attention on the full cache slot with the original joint list."""
     mla = case.mla_by_layer[layer]
     # Pass 2 reserves only the compact dispatch rows. The reference gathers the entire slot.
@@ -87,7 +112,6 @@ def _dense_reference(case, layer, q_copy):
     seq_local = mla.indexer_indices_shape()[2] * case.tp
     with patch.object(mla, "_sparse_kv_gather_spec", spec):
         kv = mla._gather_kvpe_prefix(case.dense, slot, capacity, block_cyclic_chunk_local=seq_local, metadata=None)
-    joint = mla._two_bank._joint[1]
     out = mla._sparse_mla(q_copy, kv, joint, block_cyclic_chunk_local=seq_local, cache_batch_idx=None, compact=False)
     ttnn.synchronize_device(case.mesh)
     return out
@@ -100,13 +124,14 @@ def _dense_reference(case, layer, q_copy):
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_device, device_params, layer, presend):
     case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,), distinct_bank_a=True)
-    recorded, wrong_prefix = _attention_outputs(case, presend)
+    recorded, wrong_bank_a = _attention_outputs(case, presend)
+    joint = _dense_indices(case)
     failures = []
     refs = {}
     outputs = {}
     for loop_layer in LOOP_LAYERS:
         q_copy, got = recorded[loop_layer]
-        ref = _dense_reference(case, loop_layer, q_copy)
+        ref = _dense_reference(case, loop_layer, q_copy, joint)
         refs[loop_layer] = _per_chip(ref)
         outputs[loop_layer] = _per_chip(got)
         mismatch = _bitwise_failure(refs[loop_layer], outputs[loop_layer], loop_layer)
@@ -135,33 +160,34 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_d
         free([ref, q_copy])
     if presend:
         receiver = LOOP_LAYERS[1]
-        control = _per_chip(wrong_prefix)
+        control = _per_chip(wrong_bank_a)
         if not all(torch.isfinite(t).all() for t in control):
-            failures.append("wrong-prefix control produced non-finite values")
+            failures.append("wrong-bank-A control produced non-finite values")
         elif _bitwise_failure(refs[receiver], control, receiver) is None:
-            failures.append("receiver still matches dense gather with the sender's prefix")
-        free(wrong_prefix)
+            failures.append("receiver still matches dense gather with the sender's bank A")
+        free(wrong_bank_a)
     else:
         for current, other in zip(LOOP_LAYERS, reversed(LOOP_LAYERS)):
             if _bitwise_failure(refs[other], outputs[current], current) is None:
                 failures.append(f"layer {current}: equals layer {other}'s reference (control)")
+    free(joint)
     free([recorded[L][1] for L in LOOP_LAYERS])
     assert not failures, "; ".join(failures)
 
 
-# Keep step names aligned with the GLM-5.3 dispatch benchmark.
 DISPATCH_STEPS = (
-    "plan",
-    "dispatch all rows",
-    "dispatch prefix",
-    "dispatch rest, one program",
+    "plan bank A",
+    "plan window",
+    "dispatch bank A",
+    "dispatch window",
     "attention, full grid",
-    "attention + prefix dispatch on sub-devices",
+    "attention + bank A dispatch on sub-devices",
 )
-# Ceilings use the faster time per step from two local 14 kW Galaxy runs plus 10%, rounded up to 0.1 us.
+# Use the faster of two 14 kW Galaxy runs per step plus 10%, rounded up to 0.1 us.
+# Attention keeps the tighter of this limit and its existing budget.
 DISPATCH_CEILINGS_US = {
-    14: dict(zip(DISPATCH_STEPS, (141.1, 274.8, 267.3, 61.0, 442.2, 546.9))),
-    62: dict(zip(DISPATCH_STEPS, (147.4, 669.4, 660.7, 60.7, 564.0, 1020.5))),
+    14: dict(zip(DISPATCH_STEPS, (136.1, 31.7, 206.1, 57.1, 442.2, 546.9))),
+    62: dict(zip(DISPATCH_STEPS, (142.4, 32.2, 636.2, 57.8, 564.0, 985.4))),
 }
 
 
@@ -173,29 +199,24 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     """Time the six dispatch steps as mean host time per traced replay.
 
     The joint list has 128 window entries and 2,048 top-k entries. Its width
-    requires k_chunk=128. Only steps with a ceiling can fail on time.
+    requires k_chunk=128.
     """
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
     require_high_power("GLM-5.4 two-bank dispatch perf")
     case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,))
-    first = LOOP_LAYERS[0]
-    free(case.forward(first))  # Build the joint list and record dispatches.
-    ttnn.synchronize_device(mesh_device)
+    first, second = LOOP_LAYERS
     mla = case.mla_by_layer[first]
+    case._record_routes()
+    incoming, outgoing = case._bank_a(first), case._bank_a(second)
+    send_bank_a = incoming.presend(mla, case.cache, 0, case.metadata)
+    send_next = outgoing.presend(mla, case.cache, 0, case.metadata)
+    send_bank_a()
+    free(case._run_layer(first, incoming, outgoing))
+    assert outgoing.sent
+    buffer = mla._pass2_buffer(incoming.parity)
     joint = mla._two_bank._joint[1]
-    storage = case.cache.storage
-    plan = mla._pass2_plan(joint)
-    slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
-    plan_kw = dict(
-        stripe_chunk=plan.stripe_chunk,
-        max_rows=plan.max_rows,
-        chunk_start=mla.max_seq_len,
-    )
-
-    # Prefill the compact buffer so attention can run independently.
-    buffer = mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.ALL, slot)
-    next_slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 1), case.metadata)
+    window_plan = mla._two_bank._chunk.window_plan
     rows = mla.indexer_indices_shape()[2]  # query rows per chip after the head-to-sequence reshard
     n = mesh_device.get_num_devices()
     k_dim = mla.kv_lora_rank + mla.qk_rope_head_dim
@@ -207,7 +228,7 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=2),
     )
-    width = plan.compact_indices.shape[-1]
+    width = joint.shape[-1]
     k_chunk = next(c for c in (256, 128, 64, 32) if width % c == 0)  # ttMLA._sparse_mla's pick for scaled FP8
     ttnn.synchronize_device(mesh_device)
 
@@ -215,33 +236,40 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
         return ttnn.transformer.sparse_sdpa(
             q,
             buffer,
-            plan.compact_indices,
+            joint,
             mla.kv_lora_rank,
             kv_format=case.cache.format.sparse_sdpa_format,
             scale=mla.scale,
             k_chunk_size=k_chunk,
         )
 
-    def attention_beside_prefix(controller):
-        """Overlap attention on sub-device 0 with the next layer's prefix send on sub-device 1."""
+    def attention_beside_bank_a(controller):
+        """Overlap attention on sub-device 0 with the next layer's bank A send on sub-device 1."""
         manager = mla._dispatch_prefetch_manager
         (controller.sub_device_load if controller else mesh_device.load_sub_device_manager)(manager)
         out = attention()
-        mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.PREFIX, next_slot)
+        send_next()
         (controller.sub_device_clear if controller else mesh_device.clear_loaded_sub_device_manager)()
         return out
 
-    def plan_only(controller):
-        for t in ttnn.experimental.sparse_kv_plan(joint, **plan_kw):
-            ttnn.deallocate(t)
+    def plan_bank_a(controller):
+        mla._dispatch.build(
+            mla._dispatch_plan_slot,
+            case.topks[0],
+            incoming.plan.stripe_chunk,
+            incoming.plan.max_rows,
+            chunk_start_tensor=case.metadata[1],
+        )
 
     steps = {
-        "plan": plan_only,
-        "dispatch all rows": lambda c: mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.ALL, slot),
-        "dispatch prefix": lambda c: mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.PREFIX, slot),
-        "dispatch rest, one program": lambda c: mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.REST, slot),
+        "plan bank A": plan_bank_a,
+        "plan window": lambda c: mla._plan_window(mla._two_bank._window_outputs[0]),
+        "dispatch bank A": lambda c: send_bank_a(),
+        "dispatch window": lambda c: mla._kv_send(
+            case.window.active_kv, buffer, window_plan, Part.REST, {"batch_index": 0}
+        ),
         "attention, full grid": lambda c: ttnn.deallocate(attention()),
-        "attention + prefix dispatch on sub-devices": lambda c: ttnn.deallocate(attention_beside_prefix(c)),
+        "attention + bank A dispatch on sub-devices": lambda c: ttnn.deallocate(attention_beside_bank_a(c)),
     }
     assert tuple(steps) == DISPATCH_STEPS
     measured = {name: segmented_traced_us(mesh_device, fn) for name, fn in steps.items()}
@@ -251,10 +279,10 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     print(f"GLM-5.4 two-bank dispatch perf L{layer}: attention over {width} keys, k_chunk {k_chunk}")
     free(q)
     assert all(us > 0 for us in measured.values())
-    ceilings = DISPATCH_CEILINGS_US.get(layer, {})
+    ceilings = DISPATCH_CEILINGS_US[layer]
     over = [
         f"{name}: {us:.1f} us above the ceiling {ceilings[name]:.1f} us"
         for name, us in measured.items()
-        if name in ceilings and us > ceilings[name]
+        if us > ceilings[name]
     ]
     assert not over, f"GLM-5.4 two-bank dispatch L{layer}: " + "; ".join(over)

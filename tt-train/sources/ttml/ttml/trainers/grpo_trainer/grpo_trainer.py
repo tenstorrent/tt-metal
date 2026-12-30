@@ -1040,6 +1040,20 @@ def layout_microbatch(
     return inputs, targets, mask, Tp
 
 
+def completion_weights(
+    mask_np: np.ndarray, *, loss_type: str = "grpo", max_completion_length: Optional[int] = None
+) -> np.ndarray:
+    """Weight of each token in the loss, float32 ``[B, Tp]``: ``mask[i,t] / max(sum_t(mask[i,t]), 1)`` with
+    ``"grpo"``, the constant ``mask[i,t] / max_completion_length`` with ``"dr_grpo"``.
+
+    Computed on the host so that the token count and the division are not rounded to BF16.
+    """
+    mask_np = np.asarray(mask_np, dtype=np.float32)
+    if loss_type == "dr_grpo":
+        return mask_np / np.float32(max_completion_length)
+    return mask_np / np.maximum(mask_np.sum(axis=1, keepdims=True), 1.0)
+
+
 def policy_nlog_probs(
     model: Any, inputs: np.ndarray, targets: np.ndarray, *, mapper: Any = None, temperature: float = 1.0
 ) -> ttml.autograd.Tensor:
@@ -1476,16 +1490,16 @@ class GRPOTrainer:
         self,
         nlog_probs_old: ttml.autograd.Tensor,
         nlog_probs_new: ttml.autograd.Tensor,
-        mask: ttml.autograd.Tensor,
+        weights: ttml.autograd.Tensor,
         adv_ttml: ttml.autograd.Tensor,
         completions_batch_len: int,
         eps: float,
         ddp_world_size: int = 1,
-        loss_type: str = "grpo",
-        max_completion_length: Optional[int] = None,
         tis_weights: Optional[ttml.autograd.Tensor] = None,
     ) -> ttml.autograd.Tensor:
         """Compute the clipped GRPO surrogate loss.
+
+        ``weights`` is :func:`completion_weights` of the completion mask.
 
         ``completions_batch_len`` is the *global* number of completions in the
         optimizer step. Under DDP, ``ttml.core.distributed.synchronize_gradients``
@@ -1506,18 +1520,11 @@ class GRPOTrainer:
         surr2 = clipped_ratio * adv_ttml
         surr = ttml.ops.binary.min(surr1, surr2)
 
-        mask_val = mask.get_value()
-        if loss_type == "dr_grpo":
-            # Constant weight: w[i,t] = mask[i,t] / max_completion_length
-            weight_val = ttnn.multiply(mask_val, 1.0 / max_completion_length)
-        else:
-            # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1)
-            tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
-            weight_val = ttnn.div(mask_val, tokens_per_completion)
+        weight_tt = weights
         if tis_weights is not None:
-            weight_val = ttnn.multiply(weight_val, tis_weights.get_value())
-        weight_tt = ttml.autograd.create_tensor(weight_val, requires_grad=False)
-
+            weight_tt = ttml.autograd.create_tensor(
+                ttnn.multiply(weights.get_value(), tis_weights.get_value()), requires_grad=False
+            )
         weighted_surr = surr * weight_tt
         weighted_surr_4d = ttml.ops.reshape.reshape(weighted_surr, [1, 1, B_local, Tp])
         per_device_batch_len = completions_batch_len / ddp_world_size
@@ -1772,7 +1779,7 @@ class GRPOTrainer:
         tis_np: Optional[np.ndarray] = None,
     ) -> None:
         """One autograd transaction: upload advantages, ``pi_old`` and the
-        completion mask, build the clipped GRPO surrogate on ``nlog_new``,
+        completion weights, build the clipped GRPO surrogate on ``nlog_new``,
         backward, and free the intermediates.
 
         ``global_len`` is the completion count across the whole generation
@@ -1780,15 +1787,22 @@ class GRPOTrainer:
         it to yield a mean-over-effective-batch gradient after all micro-batch
         contributions accumulate.
         """
-        # Advantages, pi_old, the mask and the policy log-probs are all sharded
+        # Advantages, pi_old, the weights and the policy log-probs are all sharded
         # along axis 0 over the identical host-order rows, so device-local row r
         # of every tensor refers to the same completion.
         adv_slice_val = upload_micro_advantages(adv_slice, self._batch_layout.mapper, self._batch_layout.num_shards)
         adv_ttml = ttml.autograd.create_tensor(adv_slice_val, requires_grad=False)
-        mask = ttml.autograd.Tensor.from_numpy(
-            mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
+        weights = ttml.autograd.Tensor.from_numpy(
+            completion_weights(
+                mask_np,
+                loss_type=self.config.loss_type,
+                max_completion_length=self.config.max_completion_length,
+            ),
+            ttnn.Layout.ROW_MAJOR,
+            ttnn.DataType.BFLOAT16,
+            self._batch_layout.mapper,
         )
-        mask.set_requires_grad(False)
+        weights.set_requires_grad(False)
         tis = None
         if tis_np is not None:
             tis = ttml.autograd.Tensor.from_numpy(
@@ -1806,18 +1820,16 @@ class GRPOTrainer:
         loss = self._compute_grpo_loss(
             nlog_old,
             nlog_new,
-            mask,
+            weights,
             adv_ttml,
             global_len,
             self.config.epsilon,
             ddp_world_size=self._batch_layout.grad_sync_world_size,
-            loss_type=self.config.loss_type,
-            max_completion_length=self.config.max_completion_length,
             tis_weights=tis,
         )
         loss.backward(retain_graph=False)
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        deallocate_tensors([nlog_old, mask, adv_ttml, loss, tis])
+        deallocate_tensors([nlog_old, weights, adv_ttml, loss, tis])
 
     def _apply_gradients(self) -> None:
         """Grad sync + ``on_before_optimizer_step`` + optional grad clip +
