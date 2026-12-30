@@ -6,10 +6,11 @@ same tower with ``out_hidden_size=6144`` and no SwiGLU clamp (``swiglu_limit=Non
 Pipeline (HF names in parentheses), all per image token unless noted:
     patches [N, 3*2*14*14] -> patch_embed (Conv3d, kernel == stride, i.e. a matmul over the already
     unfolded patches) -> 24 x [RMSNorm -> qkv (+bias) -> q/k RMSNorm per head -> 2D axial RoPE ->
-    non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> clamped SwiGLU
-    (gate/up/down with bias, limit 10) -> residual] -> post_layernorm (RMSNorm) -> downsample
+    non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> SwiGLU
+    (gate/up/down with bias, clamped at 10 in GLM-5.3-Flash) -> residual] -> post_layernorm (RMSNorm) -> downsample
     (Conv2d 2x2 stride 2 over each 2x2 merge block == matmul over 4 consecutive rows) -> merger
-    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, out_hidden_size] (4096 in GLM-5.3-Flash).
+    (proj -> LayerNorm -> GELU -> SwiGLU 10240, clamped at 10 in GLM-5.3-Flash -> down) -> [N/4, out_hidden_size]
+    (4096 in GLM-5.3-Flash).
 
 Token order: the HF image processor emits patches block-major over 2x2 merge blocks, so a merge group
 is 4 consecutive rows and the RoPE position ids follow the same order (``vision_position_ids``).
