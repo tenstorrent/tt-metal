@@ -373,11 +373,10 @@ void kernel_main() {
                                 }
                             } else if constexpr (PASSES == 1) {  // one chunk: the bias alone
                                 const Bias bf = bias.front<Bias>();
-                                if constexpr (ROW_BIAS) {  // the op reads src tile 0: window the bias per tile
+                                if constexpr (ROW_BIAS) {
                                     ex::unary_bcast_init<BroadcastType::ROW>(bf);
                                     for (std::uint32_t i = 0; i < SUB; ++i) {
-                                        ex::unary_bcast_tile<BroadcastType::ROW>(
-                                            Bias{bf.l1_address, bf.tile(bias_tile(i)), bf.stride_tiles}, 0, i);
+                                        ex::unary_bcast_tile<BroadcastType::ROW>(bf, bias_tile(i), i);
                                     }
                                 } else {
                                     ex::copy_src_to_dest_init(bf);
@@ -416,10 +415,7 @@ void kernel_main() {
                                 ckernel::tile_regs_wait();
                                 activate();
                                 for (std::uint32_t r = 0; r < SH; ++r) {
-                                    ex::pack_untilize_dest_block<SW, OUT_W>(
-                                        Out{ob.l1_address, ob.tile((sh * SH + r) * OUT_W), ob.stride_tiles},
-                                        sw,
-                                        r * SW);
+                                    ex::pack_untilize_dest_block<SW, OUT_W>(ob, sw, r * SW, (sh * SH + r) * OUT_W);
                                 }
                                 ckernel::tile_regs_release();
                             } else {
