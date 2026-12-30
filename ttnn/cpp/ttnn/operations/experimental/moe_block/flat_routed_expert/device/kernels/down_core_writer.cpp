@@ -74,9 +74,12 @@ void kernel_main() {
     constexpr uint32_t mt = flat_options::row_tiles_per_sub_block;
     constexpr uint32_t pcd = flat_options::down_columns;
     constexpr uint32_t ht = flat_options::hidden_tiles;
-    static_assert(hbuf <= 3);
-    const uint32_t gath_ids[3] = {
-        flat_options::h_gather_sem_0, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2};
+    static_assert(hbuf <= 4);
+    const uint32_t gath_ids[4] = {
+        flat_options::h_gather_sem_0,
+        flat_options::h_gather_sem_1,
+        flat_options::h_gather_sem_2,
+        flat_options::h_gather_sem_3};
     constexpr uint32_t h_bytes = h_all_tiles * h_tile_bytes;
     constexpr uint32_t piece_bytes = h_bytes / h_pieces;
     constexpr uint32_t link_depth = 3;
@@ -104,7 +107,7 @@ void kernel_main() {
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
     volatile tt_l1_ptr uint32_t* harr = sem(harr_sem_id);
     volatile tt_l1_ptr uint32_t* hsfree = sem(hsfree_sem_id);
-    volatile tt_l1_ptr uint32_t* gath[3] = {sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2])};
+    volatile tt_l1_ptr uint32_t* gath[4] = {sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2]), sem(gath_ids[3])};
     volatile tt_l1_ptr uint32_t* done_sem = sem(done_sem_id);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(hsfree_sem_id));
     const uint64_t succ_harr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(harr_sem_id));

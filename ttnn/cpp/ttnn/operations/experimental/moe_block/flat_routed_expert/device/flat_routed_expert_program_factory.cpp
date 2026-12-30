@@ -45,9 +45,10 @@ constexpr uint32_t kFlatSemaphoreCount = 16;
 constexpr uint32_t MAILBOX = 0, GRANT = 1, XCONS = 2, XEND = 3;
 constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, SCHED_READY = 11, HSFREE = 12,
                    GATH1 = 14, GATH2 = 15;
-// The down cores' own, for the K split's reduce: partials arrived in and freed from each of its two landing buffers,
-// relayed columns arrived.
-constexpr uint32_t REDUCE_RELAY = 3, REDUCE_FREE1 = 6, REDUCE_ARRIVED0 = 9, REDUCE_FREE0 = 10, REDUCE_ARRIVED1 = 13;
+// The down cores' own: a fourth h buffer's gather count, and the K split's reduce - partials arrived in and freed from
+// each of its two landing buffers, relayed columns arrived.
+constexpr uint32_t GATH3 = 0, REDUCE_RELAY = 3, REDUCE_FREE1 = 6, REDUCE_ARRIVED0 = 9, REDUCE_FREE0 = 10,
+                   REDUCE_ARRIVED1 = 13;
 constexpr std::array<uint32_t, 4> kFeederArrivalSem = {HARR, DONE, HSFREE, GATH1};
 constexpr uint32_t X_HEAD0_FREED = HARR, X_HEAD1_FREED = GO;
 
@@ -84,6 +85,7 @@ static_assert(valid_role_semaphores(
      GATH,
      GATH1,
      GATH2,
+     GATH3,
      REDUCE_ARRIVED0,
      REDUCE_ARRIVED1,
      REDUCE_FREE0,
@@ -394,6 +396,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["h_gather_sem_0"] = GATH;
     options["h_gather_sem_1"] = GATH1;
     options["h_gather_sem_2"] = GATH2;
+    options["h_gather_sem_3"] = GATH3;
     options["go_sem"] = GO;
     options["half_width_gate_up"] = p.half_width_gate_up ? 1 : 0;
     const uint32_t KS = p.down_projection_k_split, Ks = p.down_k_tiles;
@@ -877,16 +880,18 @@ FlatProgramHandles add_flat_routed_expert_program(
     const auto hf = cfg.layout.h_bf16 ? tt::DataFormat::Float16_b : bfp8;  // (h after gate/up)
     // the down output CB in the arena's out region (bytes = the bfp8 double block): bfp8 tiles, or with row-major y
     // bf16 row tiles of PCD pages each (as many whole row tiles as the region holds: MT for MT <= 16)
-    auto out_cb = [&](const std::vector<CoreCoord>& cores, uint32_t pw, uint32_t bytes) {
+    auto out_cb = [&](const std::vector<CoreCoord>& cores, uint32_t pw, uint32_t bytes, bool relays) {
         if (!yrm) {
             arena_cb(16, p.down_output_offset, bytes, cores, bfp8, kBfp8TileBytes);
             return;
         }
-        TT_FATAL(yrm_rows(pw) >= 1, "flat_routed_expert: row-major y: no room for one row tile");
+        // (a relayed column is packed, and sent, a whole sub-block at a time: the ring must not wrap inside one)
+        const uint32_t rows = relays ? yrm_rows(pw) / MT * MT : yrm_rows(pw);
+        TT_FATAL(rows >= 1, "flat_routed_expert: row-major y: no room for one {}", relays ? "sub-block" : "row tile");
         arena_cb(
             16,
             p.down_output_offset,
-            yrm_rows(pw) * pw * kBf16TileBytes,
+            rows * pw * kBf16TileBytes,
             cores,
             tt::DataFormat::Float16_b,
             kBf16TileBytes);
@@ -920,7 +925,7 @@ FlatProgramHandles add_flat_routed_expert_program(
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes);
+        out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes, !group.writes_y);
         if (KS > 1) {  // (the partials of the team's columns, the reduce's landing buffers)
             constexpr auto bf16 = tt::DataFormat::Float16_b;
             const uint32_t depth = p.down_rs_depth;

@@ -106,7 +106,8 @@ CB 18, both in the down cores' arena.
 `choose_down_projection_k_split` (`flat_routed_expert_plan.cpp`) picks k from the shape. A core's load is its tile
 products a row tile. The even split over columns stays while its busiest down core has no more load than a gate/up core.
 Otherwise the plan takes the teams that lower the busiest core's load the most, then the fewest cores, then the smallest
-team. A team has at least five output columns: a core receives its K slice's h once for all of them, and with fewer it
+team. A team has at least four output columns (five when it relays), and an even split with fewer is replaced by a K split
+that is no busier: a core receives its K slice's h once for all of them, and with fewer it
 waits for h.
 
 | | gate/up load | down load, even split | choice | down load |
@@ -164,7 +165,7 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
   slice for every row in the range.
 * The planner starts with up to 128 rows per sub-block. Within the L1 budget (`arena_bytes`), it tries
   three H buffers per down core, then two, before reducing the row count.
-  Half-sync row passes use at most 64 rows when streaming Y to combine or running 16 or more experts per
+  A K split that relays takes 128 rows and up to four h buffers. Otherwise half-sync row passes use at most 64 rows when streaming Y to combine or running 16 or more experts per
   chip. Standalone calls with fewer experts can use 128 rows to amortize the H handoff on long runs.
   With 16 or more experts, one gate/up pair per core and 32 down cores, the 64-row path uses eight shorter
   H chains. Down can start on the first half of H when the K blocks divide evenly.

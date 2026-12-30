@@ -78,7 +78,7 @@ void kernel_main() {
         noc_async_write(src, dst, bytes, noc_index, h_vc);
     };
     constexpr uint32_t half_bytes = h_all_tiles * h_tile_bytes;
-    static_assert(hbuf >= 1 && hbuf <= 3);
+    static_assert(hbuf >= 1 && hbuf <= 4);
 
     const uint32_t credit_sem_id = moe_block_args::arg(0);
     const uint32_t cg = moe_block_args::arg(1);
@@ -209,7 +209,8 @@ void kernel_main() {
         }
         if (h_pending && ncrisc_noc_nonposted_writes_flushed(noc_index)) {
             // Slices of h(v) are counted per down-core buffer v % HBUF (h_gather_sem_1 / _2 give buffers 1, 2).
-            const uint32_t gids[3] = {gath_sem_id, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2};
+            const uint32_t gids[4] = {
+                gath_sem_id, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2, flat_options::h_gather_sem_3};
             const uint32_t gid = gids[h_sent % hbuf];
             for (uint32_t hd = 0; hd < nh; ++hd) {
                 const uint32_t hxy = get_common_arg_val<uint32_t>(head_base + hd);

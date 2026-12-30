@@ -75,6 +75,7 @@ def _op(device, model, chunk, weights, layout=None):
         ("k3", 2560, 0, 2),
         ("k3", 10240, 0, 2),
         ("k3", 2560, 4, 4),
+        ("narrow", 10240, 0, 2),  # (two output columns a core without the split)
     ],
     ids=lambda v: str(v),
 )

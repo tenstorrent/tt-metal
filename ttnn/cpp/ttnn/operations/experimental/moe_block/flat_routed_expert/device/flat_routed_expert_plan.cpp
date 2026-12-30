@@ -379,10 +379,9 @@ uint32_t even_down_core_load(const FlatRoutedExpertPlan& p, uint32_t free_cores)
 }
 
 // The down projection K split of a plan whose gate/up side is set. A core's load is its tile products a row tile.
-// Automatic: the even split over the output columns stays while its busiest core has no more to do than a gate/up core;
-// and has at least kMinSplitColumns columns;
-// otherwise the teams that bring the busiest core down the most, then the fewest cores, then the smallest team (fewer
-// partials to exchange).
+// Automatic: the even split over the output columns stays while its busiest core has no more to do than a gate/up core
+// and each core has at least kMinSplitColumns columns; otherwise the teams that bring the busiest core down the most, then
+// the fewest cores, then the smallest team (fewer partials to exchange).
 DownProjectionKSplit choose_down_projection_k_split(
     const FlatRoutedExpertPlan& p, uint32_t requested, uint32_t free_cores) {
     if (requested == 1 || free_cores == 0) {
@@ -653,13 +652,18 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t free_cores = grid.x * nrows - p.column_groups - Layout::kDirectFeederRowOffsets.size();
     const DownProjectionKSplit split =
         choose_down_projection_k_split(p, cfg.layout.down_projection_k_split, free_cores);
+    // A split that relays its columns takes 128 rows a sub-block in row passes: its large teams amortize their
+    // hand-offs, and each h buffer holds one small K slice only. Each pass stays within the half-sync destination limit.
+    const bool long_blocks = split.writers < split.members && p.gate_up_row_passes &&
+                             p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles;
     // Short passes feed the streaming combine earlier and leave more L1 for its rings. They also help
     // with many local experts. Standalone runs with fewer experts can amortize the H handoff over 128 rows.
     const bool many_experts = p.experts_per_chip >= 16;
     const bool short_passes =
         (cfg.y_l1 || many_experts) && p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles;
     const uint32_t effective_mt_max = short_passes ? std::min(MT_MAX, 2u) : MT_MAX;
-    const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
+    const uint32_t mt_cap =
+        long_blocks ? MT_MAX : std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
     p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
     p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles && p.gate_up_row_passes &&
@@ -679,7 +683,7 @@ FlatRoutedExpertPlan make_plan(
         p.gate_up_col_pass_units = 0;
     }
     TT_FATAL(
-        p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles,
+        p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles || long_blocks,
         "flat_routed_expert: sub-block split");
     // pinning needs the gate/up ring's two whole-expert regions (the pinned expert's and a cycling one); a stream ring
     // (not whole experts) only runs the plain order
@@ -1090,15 +1094,21 @@ FlatRoutedExpertPlan make_plan(
                                      p.global_experts,
                                      p.experts_per_chip,
                                      tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
-    const uint32_t three_h_bytes = p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + split_bytes +
-                                   out_bytes + kDownOutMarginBytes;
-    p.down_h_buffers = hbuf_max >= 3 && three_h_bytes <= budget ? 3 : 2;
+    // (long sub-blocks: one more h buffer than hbuf_max)
+    p.down_h_buffers = hbuf_max + (long_blocks ? 1 : 0);
+    while (p.down_h_buffers > 2 && p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes) +
+                                           split_bytes + out_bytes + kDownOutMarginBytes >
+                                       budget) {
+        --p.down_h_buffers;
+    }
     p.down_partial_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
     p.down_reduce_offset = p.down_partial_offset + partial_bytes;
     p.down_output_offset = p.down_reduce_offset + reduce_bytes;
     const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, budget);
     TT_FATAL(
-        p.down_output_offset + al(pcd * kBf16TileBytes) + kDownOutMarginBytes <= budget,
+        p.down_output_offset + al(std::max(pcd, p.down_relays() ? p.row_tiles_per_sub_block : 0u) * kBf16TileBytes) +
+                kDownOutMarginBytes <=
+            budget,
         "flat_routed_expert: down core arena does not fit");
     // gate/up: h_local (CB 3: hbuf x MT x hpc h tiles) and the pack CB (16: one bf16 tile) after the x ring
     p.pack_cb_offset =

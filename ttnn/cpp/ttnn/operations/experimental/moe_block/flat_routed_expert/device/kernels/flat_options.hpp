@@ -113,6 +113,7 @@ constexpr uint32_t h_buffers = get_named_compile_time_arg_val("h_buffers");
 constexpr uint32_t h_gather_sem_0 = get_named_compile_time_arg_val("h_gather_sem_0");
 constexpr uint32_t h_gather_sem_1 = get_named_compile_time_arg_val("h_gather_sem_1");
 constexpr uint32_t h_gather_sem_2 = get_named_compile_time_arg_val("h_gather_sem_2");
+constexpr uint32_t h_gather_sem_3 = get_named_compile_time_arg_val("h_gather_sem_3");
 // a gate/up core's go semaphore (the down cores' coordinator releases the next h with it)
 constexpr uint32_t go_sem = get_named_compile_time_arg_val("go_sem");
 // gate/up weights interleaved at 16 columns (half tiles) instead of 32: the activation works on faces (glu_faces.hpp)
