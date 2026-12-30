@@ -566,8 +566,9 @@ class QwenImagePipeline(PipelineAPIMixin):
         logger.info("pipeline allocation run...")
         self._warm_up(traced=False)
 
-        logger.info("pipeline capture run...")
-        self._warm_up(traced=True)
+        if not __import__("os").environ.get("QWEN_SCRATCH_UNTRACED"):  # scratch
+            logger.info("pipeline capture run...")
+            self._warm_up(traced=True)
 
     def _warm_up(self, *, traced: bool) -> None:
         """Runs every prompt bucket with every spatial bucket, and the VAE at every resolution."""
