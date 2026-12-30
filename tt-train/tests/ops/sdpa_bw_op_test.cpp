@@ -2733,6 +2733,81 @@ TEST_F(SDPABackwardTest, KeyTileRangesMatchFullMaskAndReassignOnCacheHit) {
     }
 }
 
+// More key rows than the dK/dV op's cores hold as one-row units (40 per core): long keys, several KV heads and a
+// batch. Each query tile visits a shared context of key tiles and its own block of them, so each key row is visited by
+// one query tile (all four for the context). Consecutive key rows then share a unit, whose query tile ranges cover all
+// of theirs; where a unit straddles two blocks, the extra query tile only reaches its rows through the mask.
+TEST_F(SDPABackwardTest, KeyTileRangesMoreKeyRowsThanUnitSlots) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = static_cast<uint32_t>(grid.x * grid.y);
+
+    constexpr uint32_t B = 2U;
+    constexpr uint32_t qH = 8U;
+    constexpr uint32_t kvH = 4U;
+    constexpr uint32_t Sq = 128U;
+    constexpr uint32_t D = 64U;
+    constexpr uint32_t St = Sq / 32U;
+    constexpr uint32_t kContextTiles = 2U;
+    constexpr uint32_t kMaxUnitsPerCore = 40U;  // sdpa_bw_kv_program_factory.cpp
+    const uint32_t block_tiles = (6U * num_cores + St - 1U) / St;
+    const uint32_t Kt = kContextTiles + St * block_tiles;
+    const uint32_t Sk = Kt * 32U;
+    ASSERT_GT(B * kvH * Kt, kMaxUnitsPerCore * num_cores);
+
+    std::vector<uint32_t> ranges;
+    for (uint32_t qt = 0; qt < St; ++qt) {
+        const uint32_t start = kContextTiles + qt * block_tiles;
+        ranges.insert(ranges.end(), {0U, kContextTiles, start, start + block_tiles});
+    }
+    xt::xarray<float> mask_data = xt::zeros<float>({1U, 1U, Sq, Sk});
+    for (uint32_t qt = 0; qt < St; ++qt) {
+        for (uint32_t r = qt * 32U; r < (qt + 1U) * 32U; ++r) {
+            for (uint32_t span = 0; span < 2U; ++span) {
+                for (uint32_t c = ranges[4U * qt + 2U * span] * 32U; c < ranges[4U * qt + 2U * span + 1U] * 32U; ++c) {
+                    mask_data(0, 0, r, c) = 1.0F;
+                }
+            }
+        }
+    }
+
+    const auto q_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, Sq, D}, -1.0F, 1.0F, 601U);
+    const auto k_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, kvH, Sk, D}, -1.0F, 1.0F, 602U);
+    const auto v_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, kvH, Sk, D}, -1.0F, 1.0F, 603U);
+    const auto dout_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, Sq, D}, -4.0F, 4.0F, 604U);
+
+    auto run = [&](const std::vector<uint32_t>& use_ranges) {
+        auto q = autograd::create_tensor(core::from_xtensor(q_data, device), /*requires_grad=*/true);
+        auto k = autograd::create_tensor(core::from_xtensor(k_data, device), /*requires_grad=*/true);
+        auto v = autograd::create_tensor(core::from_xtensor(v_data, device), /*requires_grad=*/true);
+        auto mask = autograd::create_tensor(core::from_xtensor(mask_data, device), /*requires_grad=*/false);
+        auto out = ops::scaled_dot_product_attention(q, k, v, mask, 0.0F, std::nullopt, use_ranges);
+        out->set_grad(core::from_xtensor(dout_data, device));
+        out->backward();
+        auto res = std::array{
+            core::to_xtensor(out->get_value()),
+            core::to_xtensor(q->get_grad()),
+            core::to_xtensor(k->get_grad()),
+            core::to_xtensor(v->get_grad())};
+        autograd::ctx().reset_graph();
+        return res;
+    };
+
+    const auto ranged = run(ranges);
+    const auto full = run({});
+    EXPECT_FALSE(xt::allclose(xt::zeros<float>(full[2].shape()), full[2], 5e-2F, 5e-2F));
+    EXPECT_FALSE(xt::allclose(xt::zeros<float>(full[3].shape()), full[3], 5e-2F, 5e-2F));
+    EXPECT_TRUE(xt::allclose(ranged[0], full[0], 3e-2F, 3e-2F));
+    EXPECT_TRUE(xt::allclose(ranged[1], full[1], 5e-2F, 5e-2F));
+    EXPECT_TRUE(xt::allclose(ranged[2], full[2], 5e-2F, 5e-2F));
+    EXPECT_TRUE(xt::allclose(ranged[3], full[3], 5e-2F, 5e-2F));
+}
+
 TEST(SDPAKeyTileRanges, TransposeKeepsEmptySecondRangeOrdered) {
     using namespace ttml::metal;
     // Query tiles 0-3 all visit key tile 0 (one contiguous run); query tiles 0 and 2 visit key tile 1 (two runs).

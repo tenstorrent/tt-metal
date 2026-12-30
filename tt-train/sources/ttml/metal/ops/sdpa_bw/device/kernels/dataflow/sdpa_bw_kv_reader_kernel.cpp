@@ -143,20 +143,12 @@ void kernel_main() {
         read_item(seq_idx, pair_in_seq);
     }
 #else
-    // process rows of K and V assigned to this core
-    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
-#ifdef KV_RANGES
-        // Units (key row, query heads [head_begin, head_end), the row's query tile ranges): 7 runtime arguments each
-        // after the 9 fixed ones, whose 8th holds the unit count.
-        const uint32_t unit_arg = 9U + 7U * i;
-        const uint32_t global_row_idx = get_arg_val<uint32_t>(unit_arg);
-        const uint32_t head_begin = get_arg_val<uint32_t>(unit_arg + 1U);
-        const uint32_t head_end = get_arg_val<uint32_t>(unit_arg + 2U);
-#else
-        const uint32_t global_row_idx = start_row + i;
-        constexpr uint32_t head_begin = 0U;
-        constexpr uint32_t head_end = heads_per_group;
-#endif
+    // One K/V row: K (and V), then the Q-side rows of query heads [head_begin, head_end) that visit it. KV_RANGES:
+    // the query tile ranges are the 4 runtime arguments from range_arg on.
+    auto read_row = [&](const uint32_t global_row_idx,
+                        const uint32_t head_begin,
+                        const uint32_t head_end,
+                        [[maybe_unused]] const uint32_t range_arg) {
         const uint32_t k_start_idx = global_row_idx * kWt;
         const uint32_t v_start_idx = global_row_idx * vWt;
 
@@ -218,7 +210,6 @@ void kernel_main() {
             };
 #ifdef KV_RANGES
             // Only this key row's query tile ranges.
-            const uint32_t range_arg = unit_arg + 3U;
             for (uint32_t r = 0; r < 2U; ++r) {
                 const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
                 for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {
@@ -232,6 +223,26 @@ void kernel_main() {
 #endif
             intermediates_offset += Ht * num_of_interm_tiles;
         }
+    };
+
+#ifdef KV_RANGES
+    // Units (first key row, key rows, query heads [head_begin, head_end), the rows' query tile ranges): 8 runtime
+    // arguments each after the 9 fixed ones, whose 8th holds the unit count.
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        const uint32_t unit_arg = 9U + 8U * i;
+        const uint32_t first_row = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t end_row = first_row + get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t head_begin = get_arg_val<uint32_t>(unit_arg + 2U);
+        const uint32_t head_end = get_arg_val<uint32_t>(unit_arg + 3U);
+        for (uint32_t row = first_row; row < end_row; ++row) {
+            read_row(row, head_begin, head_end, unit_arg + 4U);
+        }
     }
+#else
+    // process rows of K and V assigned to this core
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        read_row(start_row + i, 0U, heads_per_group, 0U);
+    }
+#endif
 #endif
 }

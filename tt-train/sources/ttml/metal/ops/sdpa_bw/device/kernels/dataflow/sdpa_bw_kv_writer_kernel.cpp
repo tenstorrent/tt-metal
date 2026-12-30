@@ -101,19 +101,15 @@ void kernel_main() {
         write_item(seq_idx, pair_in_seq);
     }
 #elif defined(KV_RANGES)
-    // Units (key row, query heads [h0, h1)): fp32 partial sums of each requested output into slot
-    // h0 * slots / heads_per_group of the row's KV head in a [B, groups * slots, Kt, D] tensor, zeros into the slots
-    // of the further pieces [h0, h1) covers, so every slot of every row is written once.
+    // Units (first key row, key rows, query heads [h0, h1)): for each row, fp32 partial sums of each requested output
+    // into slot h0 * slots / heads_per_group of the row's KV head in a [B, groups * slots, Kt, D] tensor, zeros into
+    // the slots of the further pieces [h0, h1) covers, so every slot of every row is written once.
     constexpr uint32_t cb_zero = tt::CBIndex::c_17;
     const uint32_t zero_tile_bytes = get_tile_size(cb_zero);  // fp32, like both partial-sum outputs
     const uint32_t zero_l1 = get_write_ptr(cb_zero);
     fill_tile_zeros(zero_l1, zero_tile_bytes);
     noc_async_read_barrier();
-    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
-        const uint32_t unit_arg = 4U + 3U * i;
-        const uint32_t r = get_arg_val<uint32_t>(unit_arg);
-        const uint32_t h0 = get_arg_val<uint32_t>(unit_arg + 1U);
-        const uint32_t h1 = get_arg_val<uint32_t>(unit_arg + 2U);
+    auto write_row_slots = [&](const uint32_t r, const uint32_t h0, const uint32_t h1) {
         const uint32_t batch_idx = r / (num_of_groups * Kt);
         const uint32_t s_tile_idx = r % Kt;
         const uint32_t group_idx = (r / Kt) % num_of_groups;
@@ -144,6 +140,16 @@ void kernel_main() {
                         zero_tile_bytes);
                 }
             }
+        }
+    };
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        const uint32_t unit_arg = 4U + 4U * i;
+        const uint32_t first_row = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t end_row = first_row + get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t h0 = get_arg_val<uint32_t>(unit_arg + 2U);
+        const uint32_t h1 = get_arg_val<uint32_t>(unit_arg + 3U);
+        for (uint32_t r = first_row; r < end_row; ++r) {
+            write_row_slots(r, h0, h1);
         }
     }
     noc_async_write_barrier();

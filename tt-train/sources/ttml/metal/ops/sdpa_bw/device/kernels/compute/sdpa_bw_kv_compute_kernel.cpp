@@ -130,13 +130,13 @@ constexpr uint32_t cb_last_accum = compute_grad_key ? cb_grad_key_accum : cb_gra
  * and dO rows once and accumulates every row's dK and dV.
  *
  * @param k_row_tile The item's first K/V row within the sequence
- * @param unit       KV_RANGES: the unit's index on this core (its query tile count is a runtime argument)
+ * @param range_q_tiles KV_RANGES: the query tiles in the item's ranges, which the reader streams
  * @param head_begin First query head of the group the item covers
  * @param head_end   End of the item's query heads
  */
 FORCE_INLINE void process_item(
     uint32_t k_row_tile,
-    [[maybe_unused]] uint32_t unit = 0U,
+    [[maybe_unused]] uint32_t range_q_tiles = 0U,
     uint32_t head_begin = 0U,
     uint32_t head_end = heads_per_group) {
     constexpr uint32_t k_tiles_per_item = kv_rows_per_item * qk_tiles;
@@ -158,10 +158,10 @@ FORCE_INLINE void process_item(
     const uint32_t q_start_tile = k_row_tile;
     const uint32_t num_q_tiles_to_process = Ht - k_row_tile;
 #elif defined(KV_RANGES)
-    // The reader sends only this unit's query tile ranges; their length is the unit's third runtime argument.
+    // The reader sends only the unit's query tile ranges.
     constexpr bool causal = false;
     [[maybe_unused]] const uint32_t q_start_tile = 0;
-    const uint32_t num_q_tiles_to_process = get_arg_val<uint32_t>(3U + 3U * unit);
+    const uint32_t num_q_tiles_to_process = range_q_tiles;
 #else
     constexpr bool causal = false;
     const uint32_t q_start_tile = 0;
@@ -369,11 +369,18 @@ void kernel_main() {
     }
 #elif defined(KV_RANGES)
     static_assert(kv_rows_per_item == 1U, "Several K/V rows per item only with balanced pairing");
-    // Units: arg 0 holds their count, then (first query head, end query head, query tiles) per unit. The reader and
-    // writer know each unit's key row; this kernel only needs its query heads and query tile count.
+    // Units: arg 0 holds their count, then (first query head, end query head, query tiles, key rows) per unit. The
+    // reader and writer know each unit's key rows; this kernel only needs their count, query heads and query tiles.
     const uint32_t num_units = start_idx;
     for (uint32_t u = 0; u < num_units; ++u) {
-        process_item(0U, u, get_arg_val<uint32_t>(1U + 3U * u), get_arg_val<uint32_t>(2U + 3U * u));
+        const uint32_t arg = 1U + 4U * u;
+        const uint32_t head_begin = get_arg_val<uint32_t>(arg);
+        const uint32_t head_end = get_arg_val<uint32_t>(arg + 1U);
+        const uint32_t q_tiles = get_arg_val<uint32_t>(arg + 2U);
+        const uint32_t rows = get_arg_val<uint32_t>(arg + 3U);
+        for (uint32_t row = 0; row < rows; ++row) {
+            process_item(0U, q_tiles, head_begin, head_end);
+        }
     }
 #else
     static_assert(kv_rows_per_item == 1U, "Several K/V rows per item only with balanced pairing");

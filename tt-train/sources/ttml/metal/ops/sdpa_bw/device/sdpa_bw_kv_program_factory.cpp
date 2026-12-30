@@ -184,53 +184,109 @@ KVLayout plan_kv(
     return layout;
 }
 
-// Key-tile-range mode: the work of key row r is (its visited query tiles) x (query heads of its group). A row holding
-// more than a core's even share is split into 2 or 4 (up to kv_partial_slots) equal query head ranges, and the units
-// go to cores longest first, each to the least loaded core (LPT). A unit writes its fp32 partial dK/dV to its slot
-// (zeros to the slots of the pieces it covers beyond its first), and sdpa_bw sums the slots: one key row's work no
-// longer bounds the op's time.
+// Key-tile-range mode: the work of key row r is (its visited query tiles) x (query heads of its group). A unit is a
+// block of consecutive key rows and a range of query heads. The blocks are single rows unless the rows outnumber the
+// units the cores' runtime arguments hold (kv_row_blocks). A block holding more than a core's even share is split
+// into 2 or 4 (up to kv_partial_slots) equal query head ranges while the unit budget allows, and the units go to cores
+// longest first, each to the least loaded core (LPT). A unit writes its fp32 partial dK/dV to its slot (zeros to the
+// slots of the pieces it covers beyond its first), and sdpa_bw sums the slots: one key row's work no longer bounds the
+// op's time.
 constexpr uint32_t kMaxUnitsPerCore = 40U;
-constexpr uint32_t kReaderUnitArgs = 7U;   // row, h0, h1, 4 range values
-constexpr uint32_t kComputeUnitArgs = 3U;  // h0, h1, query tiles
-constexpr uint32_t kWriterUnitArgs = 3U;   // row, h0, h1
+constexpr uint32_t kReaderUnitArgs = 8U;   // first row, rows, h0, h1, 4 range values
+constexpr uint32_t kComputeUnitArgs = 4U;  // h0, h1, query tiles, rows
+constexpr uint32_t kWriterUnitArgs = 4U;   // first row, rows, h0, h1
 constexpr uint32_t kReaderFixedArgs = 9U;
 constexpr uint32_t kWriterFixedArgs = 4U;
+static_assert(kReaderFixedArgs + kReaderUnitArgs * kMaxUnitsPerCore <= tt::tt_metal::max_runtime_args);
 
 struct KVUnit {
-    uint32_t row;
+    uint32_t row;   // first key row (global: batch, KV head, key tile)
+    uint32_t rows;  // consecutive key rows; they share the query tile ranges, the union of theirs
     uint32_t h0;
     uint32_t h1;
     std::array<uint32_t, 4> ranges;
     uint32_t q_tiles;
 };
 
-std::vector<std::vector<KVUnit>> assign_kv_units(
-    const std::vector<uint32_t>& q_tile_ranges, uint32_t num_rows, uint32_t Kt, uint32_t heads, uint32_t num_cores) {
-    const uint32_t slots = ttml::metal::kv_partial_slots(heads);
-    std::vector<KVUnit> rows(num_rows);
-    uint64_t total = 0;
-    for (uint32_t r = 0; r < num_rows; ++r) {
-        const auto c = ttml::metal::chunk_ranges(q_tile_ranges, r % Kt, 1U);
-        rows[r] = KVUnit{r, 0U, heads, c, ttml::metal::range_length(c)};
-        total += static_cast<uint64_t>(rows[r].q_tiles) * heads + 1U;
+// Blocks of consecutive key rows, at most `capacity` of them: `rows_per_block` rows from the start of each
+// `sequence_rows`-row sequence (the last block of a sequence may be shorter). Within a sequence when one block per
+// sequence fits (a sequence is the Kt key rows of one batch and KV head), otherwise across sequences.
+struct KVRowBlocks {
+    uint32_t rows_per_block = 1U;
+    uint32_t sequence_rows = 1U;
+};
+
+KVRowBlocks kv_row_blocks(uint32_t num_rows, uint32_t Kt, uint32_t capacity) {
+    if (num_rows <= capacity) {
+        return {1U, Kt};
     }
-    const uint64_t share = std::max<uint64_t>(1U, (total + num_cores - 1U) / num_cores);
-    std::vector<std::pair<uint64_t, KVUnit>> units;  // (work, unit)
-    units.reserve(num_rows);
-    for (const auto& row : rows) {
-        const uint64_t work = static_cast<uint64_t>(row.q_tiles) * heads;
-        uint32_t pieces = 1U;
-        while (pieces < slots && work > share * pieces) {
-            pieces *= 2U;
+    const uint32_t num_sequences = num_rows / Kt;
+    if (num_sequences > capacity) {
+        return {tt::div_up(num_rows, capacity), num_rows};
+    }
+    uint32_t rows_per_block = tt::div_up(num_rows, capacity);
+    while (num_sequences * tt::div_up(Kt, rows_per_block) > capacity) {
+        ++rows_per_block;
+    }
+    return {rows_per_block, Kt};
+}
+
+std::vector<std::vector<KVUnit>> assign_kv_units(
+    const std::vector<uint32_t>& q_tile_ranges,
+    uint32_t num_rows,
+    uint32_t Kt,
+    uint32_t St,
+    uint32_t heads,
+    uint32_t num_cores) {
+    const uint32_t slots = ttml::metal::kv_partial_slots(heads);
+    const uint32_t capacity = num_cores * kMaxUnitsPerCore;
+    const KVRowBlocks layout = kv_row_blocks(num_rows, Kt, capacity);
+    std::vector<KVUnit> blocks;
+    uint64_t total = 0;
+    for (uint32_t seq_start = 0; seq_start < num_rows; seq_start += layout.sequence_rows) {
+        for (uint32_t offset = 0; offset < layout.sequence_rows; offset += layout.rows_per_block) {
+            const uint32_t row = seq_start + offset;
+            const uint32_t rows = std::min(layout.rows_per_block, layout.sequence_rows - offset);
+            const auto c = rows == 1U ? ttml::metal::chunk_ranges(q_tile_ranges, row % Kt, 1U)
+                                      : ttml::metal::union_chunk_ranges(q_tile_ranges, row, rows, Kt, 1U, St);
+            const uint32_t q_tiles = ttml::metal::range_length(c);
+            blocks.push_back(KVUnit{row, rows, 0U, heads, c, q_tiles});
+            total += (static_cast<uint64_t>(q_tiles) * heads + 1U) * rows;
         }
-        for (uint32_t i = 0; i < pieces; ++i) {
-            KVUnit u = row;
-            u.h0 = i * heads / pieces;
-            u.h1 = (i + 1U) * heads / pieces;
-            units.emplace_back(static_cast<uint64_t>(u.q_tiles) * (u.h1 - u.h0) + 1U, u);
+    }
+    TT_FATAL(blocks.size() <= capacity, "SDPA backward KV: {} row blocks exceed {} units", blocks.size(), capacity);
+
+    // Head pieces, heaviest blocks first, within the units left over by the blocks.
+    const uint64_t share = std::max<uint64_t>(1U, (total + num_cores - 1U) / num_cores);
+    const auto work_of = [&](const KVUnit& b) { return static_cast<uint64_t>(b.q_tiles) * heads * b.rows; };
+    std::vector<uint32_t> order(blocks.size());
+    for (uint32_t b = 0; b < blocks.size(); ++b) {
+        order[b] = b;
+    }
+    std::stable_sort(
+        order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return work_of(blocks[a]) > work_of(blocks[b]); });
+    std::vector<uint32_t> pieces(blocks.size(), 1U);
+    uint64_t spare = capacity - blocks.size();
+    for (const uint32_t b : order) {
+        const uint64_t work = work_of(blocks[b]);
+        while (pieces[b] < slots && work > share * pieces[b] && spare >= pieces[b]) {
+            spare -= pieces[b];
+            pieces[b] *= 2U;
+        }
+    }
+
+    std::vector<std::pair<uint64_t, KVUnit>> units;  // (work, unit)
+    units.reserve(blocks.size());
+    for (uint32_t b = 0; b < blocks.size(); ++b) {
+        for (uint32_t i = 0; i < pieces[b]; ++i) {
+            KVUnit u = blocks[b];
+            u.h0 = i * heads / pieces[b];
+            u.h1 = (i + 1U) * heads / pieces[b];
+            units.emplace_back((static_cast<uint64_t>(u.q_tiles) * (u.h1 - u.h0) + 1U) * u.rows, u);
         }
     }
     std::stable_sort(units.begin(), units.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    // At most capacity units, so the least loaded core with room always exists.
     std::vector<std::vector<KVUnit>> per_core(num_cores);
     std::vector<uint64_t> load(num_cores, 0U);
     for (const auto& [work, u] : units) {
@@ -247,32 +303,33 @@ std::vector<std::vector<KVUnit>> assign_kv_units(
     return per_core;
 }
 
-// Each core's unit arguments (zero-padded to kMaxUnitsPerCore, so cached programs keep their argument counts).
-void write_kv_unit_args(
-    const std::vector<KVUnit>& units,
-    tt::tt_metal::RuntimeArgsData& reader,
-    tt::tt_metal::RuntimeArgsData& compute,
-    tt::tt_metal::RuntimeArgsData& writer) {
-    reader[7] = static_cast<uint32_t>(units.size());
+// Each core's unit arguments after the fixed ones (zero-padded to kMaxUnitsPerCore, so cached programs keep their
+// argument counts); the reader's 8th, the writer's 3rd and the compute kernel's 1st argument hold the unit count.
+template <typename Args>
+void write_kv_unit_args(const std::vector<KVUnit>& units, Args& reader, Args& compute, Args& writer) {
+    reader[kReaderFixedArgs - 2U] = static_cast<uint32_t>(units.size());
     compute[0] = static_cast<uint32_t>(units.size());
-    writer[2] = static_cast<uint32_t>(units.size());
+    writer[kWriterFixedArgs - 2U] = static_cast<uint32_t>(units.size());
     for (uint32_t i = 0; i < units.size(); ++i) {
         const auto& u = units[i];
         const uint32_t rb = kReaderFixedArgs + kReaderUnitArgs * i;
         reader[rb] = u.row;
-        reader[rb + 1] = u.h0;
-        reader[rb + 2] = u.h1;
+        reader[rb + 1] = u.rows;
+        reader[rb + 2] = u.h0;
+        reader[rb + 3] = u.h1;
         for (uint32_t k = 0; k < 4U; ++k) {
-            reader[rb + 3 + k] = u.ranges[k];
+            reader[rb + 4 + k] = u.ranges[k];
         }
         const uint32_t cb = 1U + kComputeUnitArgs * i;
         compute[cb] = u.h0;
         compute[cb + 1] = u.h1;
         compute[cb + 2] = u.q_tiles;
+        compute[cb + 3] = u.rows;
         const uint32_t wb = kWriterFixedArgs + kWriterUnitArgs * i;
         writer[wb] = u.row;
-        writer[wb + 1] = u.h0;
-        writer[wb + 2] = u.h1;
+        writer[wb + 1] = u.rows;
+        writer[wb + 2] = u.h0;
+        writer[wb + 3] = u.h1;
     }
 }
 
@@ -656,31 +713,13 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
             num_cores_y,
             pair_distribution);
     } else if (has_ranges) {
-        const auto units = assign_kv_units(args.tile_ranges, total_rows_to_process, Kt, heads_per_group, num_cores);
+        const auto units = assign_kv_units(args.tile_ranges, total_rows_to_process, Kt, St, heads_per_group, num_cores);
         for_each_core(num_cores, num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
-            const auto& core_units = units[i];
-            std::vector<uint32_t> reader_tail(kReaderUnitArgs * kMaxUnitsPerCore, 0U);
-            std::vector<uint32_t> compute_args(1U + kComputeUnitArgs * kMaxUnitsPerCore, 0U);
-            std::vector<uint32_t> writer_tail(kWriterUnitArgs * kMaxUnitsPerCore, 0U);
-            compute_args[0] = static_cast<uint32_t>(core_units.size());
-            for (uint32_t idx = 0; idx < core_units.size(); ++idx) {
-                const auto& u = core_units[idx];
-                const uint32_t rb = kReaderUnitArgs * idx;
-                reader_tail[rb] = u.row;
-                reader_tail[rb + 1] = u.h0;
-                reader_tail[rb + 2] = u.h1;
-                for (uint32_t k = 0; k < 4U; ++k) {
-                    reader_tail[rb + 3 + k] = u.ranges[k];
-                }
-                const uint32_t cb = 1U + kComputeUnitArgs * idx;
-                compute_args[cb] = u.h0;
-                compute_args[cb + 1] = u.h1;
-                compute_args[cb + 2] = u.q_tiles;
-                const uint32_t wb = kWriterUnitArgs * idx;
-                writer_tail[wb] = u.row;
-                writer_tail[wb + 1] = u.h0;
-                writer_tail[wb + 2] = u.h1;
-            }
+            std::vector<uint32_t> reader_vals(kReaderFixedArgs + kReaderUnitArgs * kMaxUnitsPerCore, 0U);
+            std::vector<uint32_t> compute_vals(1U + kComputeUnitArgs * kMaxUnitsPerCore, 0U);
+            std::vector<uint32_t> writer_vals(kWriterFixedArgs + kWriterUnitArgs * kMaxUnitsPerCore, 0U);
+            write_kv_unit_args(units[i], reader_vals, compute_vals, writer_vals);
+
             tt::tt_metal::KernelDescriptor::RTArgList reader_args;
             reader_args.push_back(grad_output_buffer);
             reader_args.push_back(query_buffer);
@@ -689,21 +728,18 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
             reader_args.push_back(mask_buffer);
             reader_args.push_back(intermediates_buffer);
             reader_args.push_back(u_scaler_buffer);
-            reader_args.push_back(static_cast<uint32_t>(core_units.size()));
-            reader_args.push_back(0U);
-            reader_args.append(reader_tail);
+            reader_args.append(std::vector<uint32_t>(reader_vals.begin() + kReaderUScalerIdx + 1U, reader_vals.end()));
             desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
 
             tt::tt_metal::KernelDescriptor::RTArgList writer_args;
             writer_args.push_back(grad_key_buffer);
             writer_args.push_back(grad_value_buffer);
-            writer_args.push_back(static_cast<uint32_t>(core_units.size()));
-            writer_args.push_back(0U);
-            writer_args.append(writer_tail);
+            writer_args.append(
+                std::vector<uint32_t>(writer_vals.begin() + kGradValueBufferIdx + 1U, writer_vals.end()));
             desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
 
             tt::tt_metal::KernelDescriptor::RTArgList compute_rt;
-            compute_rt.append(compute_args);
+            compute_rt.append(compute_vals);
             desc.kernels[kComputeGroup1Kernel].emplace_runtime_args(core, compute_rt);
         });
     } else {
@@ -796,7 +832,7 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
         ttml::metal::validate_tile_ranges(operation_attributes.tile_ranges, Kt, St, "SDPABackwardKV");
         const uint32_t rows = kB * kNH * Kt;
         const uint32_t heads = query_shape[1] / kNH;
-        const auto units = assign_kv_units(operation_attributes.tile_ranges, rows, Kt, heads, num_cores);
+        const auto units = assign_kv_units(operation_attributes.tile_ranges, rows, Kt, St, heads, num_cores);
         auto& compute_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);
         for_each_core(num_cores, static_cast<uint32_t>(grid.y), [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
             write_kv_unit_args(

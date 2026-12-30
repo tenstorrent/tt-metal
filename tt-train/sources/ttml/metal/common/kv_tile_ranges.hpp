@@ -64,18 +64,19 @@ inline std::array<uint32_t, 4> chunk_ranges(const std::vector<uint32_t>& tile_ra
     return c;
 }
 
-// The K/V steps (`step` key tiles each, `num_steps` in all) that query tile rows [first_row, first_row + num_rows)
-// visit, as two ranges like chunk_ranges: the union of the rows' ranges in steps, covered by its first run and one
-// range from the next run to its last step. The steps in a gap only add key tiles the mask zeroes.
-inline std::array<uint32_t, 4> row_block_step_ranges(
+// The union of rows' ranges as two ranges like chunk_ranges: rows [first_row, first_row + num_rows), row r using the
+// ranges of row r % rows_per_sequence, in `step`-tile chunks out of `num_steps`. The union is covered by its first run
+// and one range from the next run to its last chunk; the chunks in a gap only add tiles the mask zeroes.
+inline std::array<uint32_t, 4> union_chunk_ranges(
     const std::vector<uint32_t>& tile_ranges,
     uint32_t first_row,
     uint32_t num_rows,
+    uint32_t rows_per_sequence,
     uint32_t step,
     uint32_t num_steps) {
     std::vector<bool> visited(num_steps, false);
     for (uint32_t row = first_row; row < first_row + num_rows; ++row) {
-        const auto c = chunk_ranges(tile_ranges, row, step);
+        const auto c = chunk_ranges(tile_ranges, row % rows_per_sequence, step);
         std::fill(visited.begin() + c[0], visited.begin() + c[1], true);
         std::fill(visited.begin() + c[2], visited.begin() + c[3], true);
     }
@@ -99,6 +100,17 @@ inline std::array<uint32_t, 4> row_block_step_ranges(
         --e1;
     }
     return {s0, e0, s1, e1};
+}
+
+// The K/V steps (`step` key tiles each, `num_steps` in all) that query tile rows [first_row, first_row + num_rows)
+// of one sequence visit (union_chunk_ranges).
+inline std::array<uint32_t, 4> row_block_step_ranges(
+    const std::vector<uint32_t>& tile_ranges,
+    uint32_t first_row,
+    uint32_t num_rows,
+    uint32_t step,
+    uint32_t num_steps) {
+    return union_chunk_ranges(tile_ranges, first_row, num_rows, first_row + num_rows, step, num_steps);
 }
 
 // SDPA backward dK/dV under key tile ranges: a key row's query heads are split into up to this many pieces (a power of
