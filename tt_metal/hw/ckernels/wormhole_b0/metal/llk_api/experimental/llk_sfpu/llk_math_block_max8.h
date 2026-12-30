@@ -12,8 +12,9 @@ namespace ckernel {
 /**
  * @brief Initialize standard SFPU configuration and address modifiers for BF16 block max.
  *
- * SfpuType::unused selects generic initialization: this callback uses ADDR_MOD_7
- * and needs no operation-specific address modifier configuration.
+ * SfpuType::unused selects generic initialization: this callback encodes ADDR_MOD_3, which
+ * the dispatcher's addr mod base maps to ADDR_MOD_7, and needs no operation-specific
+ * address modifier configuration.
  * @tparam FP32: Must be false; this operation supports BF16 DST only.
  * @note Use BF16 DST with SyncHalf or SyncFull. Call before @ref llk_math_block_max8.
  */
