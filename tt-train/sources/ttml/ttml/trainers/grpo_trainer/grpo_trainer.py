@@ -16,9 +16,7 @@ import logging
 import math
 import random
 import sys
-import tempfile
 import time
-import urllib.error
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 
@@ -73,6 +71,9 @@ class RolloutBatch:
             (1.0 for model-generated assistant tokens, 0.0 for environment/tool
             observation tokens and padding). When ``None``, every completion
             token is treated as model-generated (single-turn behavior).
+        rewards: Optional [B] float32 array of rollout-side environment rewards.
+            When set, ``score_rollout`` uses these rewards directly instead of
+            re-scoring completions with host-side ``reward_funcs``.
     """
 
     weight_version: int
@@ -80,6 +81,7 @@ class RolloutBatch:
     completions: List[List[int]]
     logprobs: np.ndarray
     loss_mask: Optional[np.ndarray] = None
+    rewards: Optional[np.ndarray] = None
 
 
 class RolloutSampler(ABC):
@@ -244,48 +246,37 @@ class MultiTurnConfig:
 
 
 @dataclass
-class HttpRolloutConfig:
-    """Disaggregated HTTP rollout settings for ``http_remote_sync`` and ``http_remote_async``."""
+class DisaggregatedWeightSyncConfig:
+    """Disaggregated DRAM weight-transfer settings under ``http_rollout_config.weight_sync``."""
 
-    worker_url: str
-    weight_transfer_url: str
+    transfer_url: str
     weight_table_path: str
-    control_url: Optional[str] = None
     manifest_path: Optional[str] = None
     sender_id: str = "trainer-0"
     receiver_id: Optional[str] = None
-    mesh_id: int = 0
+    mesh_id: Optional[int] = None
     max_chunk_bytes: int = 256 * 1024
-    ready_timeout_s: float = 180.0
-    protocol: str = "auto"
-    model_name: Optional[str] = None
-    agent_orchestrator_url: Optional[str] = None
-    env_id: Optional[str] = None
-    max_turns: int = 4
+    type: Literal["disaggregated"] = "disaggregated"
 
     def __post_init__(self) -> None:
-        from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS
         from .remote_rollout.weight_table import BF16_TILE_BYTES
 
-        for field_name in ("worker_url", "weight_transfer_url", "weight_table_path", "sender_id"):
+        if self.type != "disaggregated":
+            raise ValueError(f"http_rollout_config.weight_sync: 'type' must be 'disaggregated', got {self.type!r}")
+        for field_name in ("transfer_url", "weight_table_path", "sender_id"):
             val = getattr(self, field_name)
             if not isinstance(val, str) or not val.strip():
-                raise ValueError(f"http_rollout_config: '{field_name}' must be a non-empty string, got {val!r}")
-        for opt_field in (
-            "control_url",
-            "manifest_path",
-            "receiver_id",
-            "model_name",
-            "agent_orchestrator_url",
-            "env_id",
-        ):
+                raise ValueError(
+                    f"http_rollout_config.weight_sync: '{field_name}' must be a non-empty string, got {val!r}"
+                )
+        for opt_field in ("manifest_path", "receiver_id"):
             val = getattr(self, opt_field)
             if val is not None and (not isinstance(val, str) or not val.strip()):
-                raise ValueError(f"http_rollout_config: '{opt_field}' must be a non-empty string when set, got {val!r}")
-        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns < 1:
-            raise ValueError(f"http_rollout_config: 'max_turns' must be an int >= 1, got {self.max_turns!r}")
-        if isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int):
-            raise ValueError(f"http_rollout_config: 'mesh_id' must be an int, got {self.mesh_id!r}")
+                raise ValueError(
+                    f"http_rollout_config.weight_sync: '{opt_field}' must be a non-empty string when set, got {val!r}"
+                )
+        if self.mesh_id is not None and (isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int)):
+            raise ValueError(f"http_rollout_config.weight_sync: 'mesh_id' must be an int or None, got {self.mesh_id!r}")
         if (
             isinstance(self.max_chunk_bytes, bool)
             or not isinstance(self.max_chunk_bytes, int)
@@ -293,9 +284,50 @@ class HttpRolloutConfig:
             or self.max_chunk_bytes % BF16_TILE_BYTES != 0
         ):
             raise ValueError(
-                f"http_rollout_config: 'max_chunk_bytes' must be a positive multiple of {BF16_TILE_BYTES}, "
+                f"http_rollout_config.weight_sync: 'max_chunk_bytes' must be a positive multiple of {BF16_TILE_BYTES}, "
                 f"got {self.max_chunk_bytes!r}"
             )
+
+
+def _parse_weight_sync_config(raw: Any) -> DisaggregatedWeightSyncConfig:
+    if isinstance(raw, DisaggregatedWeightSyncConfig):
+        return raw
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "http_rollout_config: 'weight_sync' must be a mapping or DisaggregatedWeightSyncConfig, "
+            f"got {type(raw).__name__}"
+        )
+    ws_type = raw.get("type")
+    if ws_type == "disaggregated":
+        return DisaggregatedWeightSyncConfig(**raw)
+    raise ValueError(f"http_rollout_config.weight_sync: unsupported 'type'={ws_type!r}; expected 'disaggregated'.")
+
+
+@dataclass
+class HttpRolloutConfig:
+    """HTTP rollout server settings and nested weight-sync configuration."""
+
+    worker_url: str
+    weight_sync: Any
+    control_url: Optional[str] = None
+    protocol: str = "auto"
+    model_name: Optional[str] = None
+    ready_timeout_s: float = 180.0
+    agent_orchestrator_url: Optional[str] = None
+    env_id: Optional[str] = None
+    max_turns: int = 4
+
+    def __post_init__(self) -> None:
+        from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS
+
+        if not isinstance(self.worker_url, str) or not self.worker_url.strip():
+            raise ValueError(f"http_rollout_config: 'worker_url' must be a non-empty string, got {self.worker_url!r}")
+        for opt_field in ("control_url", "model_name", "agent_orchestrator_url", "env_id"):
+            val = getattr(self, opt_field)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(f"http_rollout_config: '{opt_field}' must be a non-empty string when set, got {val!r}")
+        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns < 1:
+            raise ValueError(f"http_rollout_config: 'max_turns' must be an int >= 1, got {self.max_turns!r}")
         if (
             isinstance(self.ready_timeout_s, bool)
             or not isinstance(self.ready_timeout_s, (int, float))
@@ -307,6 +339,7 @@ class HttpRolloutConfig:
             )
         if str(self.protocol).lower().strip() not in VALID_PROTOCOLS:
             raise ValueError(f"http_rollout_config: 'protocol' must be one of {VALID_PROTOCOLS}, got {self.protocol!r}")
+        self.weight_sync = _parse_weight_sync_config(self.weight_sync)
 
 
 @dataclass
@@ -1421,147 +1454,6 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
             )
 
 
-def _is_http_unsupported(exc: RuntimeError) -> bool:
-    cause = exc.__cause__
-    return isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 405, 501)
-
-
-def _normalize_model_ref(ref: str) -> str:
-    return os.path.realpath(ref) if os.path.exists(ref) else ref.strip()
-
-
-def _is_local_checkpoint_dir(model_source: str) -> bool:
-    return os.path.isdir(model_source) and os.path.exists(os.path.join(model_source, CHECKPOINT_FILE))
-
-
-def _check_worker_model_match(url: str, worker_model: str, model_source: str) -> None:
-    if not worker_model:
-        return
-    if _is_local_checkpoint_dir(model_source):
-        # Resuming GRPO from a local checkpoint directory while the rollout worker booted from
-        # the base HuggingFace model id is expected; step-0 weight push overwrites the weights.
-        if _normalize_model_ref(worker_model) != _normalize_model_ref(model_source):
-            logging.warning(
-                "Rollout worker at %s reports model %r while trainer resumes from local checkpoint %r; "
-                "assuming compatible architecture (weights will be pushed at step 0).",
-                url,
-                worker_model,
-                model_source,
-            )
-        return
-    if _normalize_model_ref(worker_model) != _normalize_model_ref(model_source):
-        raise ValueError(
-            f"Rollout worker model mismatch at {url}: worker reports {worker_model!r}, trainer has {model_source!r}."
-        )
-
-
-def _validate_http_worker_info(
-    url: str,
-    *,
-    sender: Any,
-    model_source: str,
-    timeout_s: float,
-    max_completion_length: Optional[int] = None,
-    max_sequence_length: Optional[int] = None,
-    expected_model_name: Optional[str] = None,
-) -> str:
-    """Validate worker metadata via ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback).
-
-    Returns the resolved ``model_name`` to send on generation requests.
-    """
-    from .remote_rollout.http_client import http_json
-    from .remote_rollout.http_rollout_codec import service_root_url
-    from .remote_rollout.weight_table import verify_matching_weight_table_layout
-
-    base = service_root_url(url)
-    expected_model = expected_model_name or model_source
-    req_timeout = min(float(timeout_s), 10.0)
-    info: Optional[Dict[str, Any]] = None
-    try:
-        info = http_json(f"{base}/get_server_info", method="GET", timeout_s=req_timeout, strict_json=True)
-    except RuntimeError as exc:
-        if not _is_http_unsupported(exc):
-            raise
-
-    if info is not None:
-        has_table_meta = any(
-            k in info and info[k] is not None
-            for k in ("weight_table_layout_digest", "layout_digest", "num_chunks", "total_bytes")
-        )
-        for field, expected in (("num_chunks", sender.summary.num_chunks), ("total_bytes", sender.summary.total_bytes)):
-            if field in info and info[field] is not None:
-                val = info[field]
-                if isinstance(val, bool) or not isinstance(val, int):
-                    raise ValueError(f"Rollout worker at {url} returned invalid {field}={val!r}; expected integer.")
-                if val != expected:
-                    raise ValueError(
-                        f"Rollout worker weight table mismatch at {url}: {field}={val} != sender {field}={expected}."
-                    )
-        if has_table_meta:
-            worker_digest = info.get("weight_table_layout_digest") or info.get("layout_digest")
-            verify_matching_weight_table_layout(
-                sender.summary.layout_digest,
-                worker_digest if isinstance(worker_digest, str) else None,
-                context=f"Rollout worker at {url}",
-            )
-        seq_bounds = [v for v in (max_sequence_length, max_completion_length) if v is not None]
-        if seq_bounds and info.get("max_seq_len") is not None:
-            max_seq = info["max_seq_len"]
-            if isinstance(max_seq, bool) or not isinstance(max_seq, int):
-                raise ValueError(f"Rollout worker at {url} returned invalid max_seq_len={max_seq!r}; expected integer.")
-            required_seq = max(seq_bounds)
-            bound_name = (
-                "max_sequence_length"
-                if max_sequence_length is not None and required_seq == max_sequence_length
-                else "max_completion_length"
-            )
-            if max_seq < required_seq:
-                raise ValueError(
-                    f"Rollout worker at {url} reports max_seq_len={max_seq} < {bound_name}={required_seq}."
-                )
-        worker_model = info.get("model_path") or info.get("model")
-        if isinstance(worker_model, str):
-            _check_worker_model_match(url, worker_model, expected_model)
-        return expected_model
-
-    # OpenAI-compatible fallback: check GET /v1/models for model identity.
-    models_url = f"{base}/v1/models"
-    try:
-        models_resp = http_json(models_url, method="GET", timeout_s=req_timeout, strict_json=True)
-    except RuntimeError as exc:
-        if _is_http_unsupported(exc):
-            if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
-                raise ValueError(
-                    f"Rollout worker at {url} did not expose /v1/models and model_source={expected_model!r} is a "
-                    "local checkpoint directory; set http_rollout_config.model_name explicitly."
-                ) from exc
-            return expected_model
-        raise
-
-    data = models_resp.get("data")
-    if isinstance(data, list) and data:
-        model_ids = [item.get("id") for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
-        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
-            if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
-                if len(model_ids) == 1:
-                    logging.info(
-                        "Resuming from local checkpoint %s against OpenAI worker at %s; using served model id %r.",
-                        expected_model,
-                        url,
-                        model_ids[0],
-                    )
-                    return model_ids[0]
-                raise ValueError(
-                    f"Resuming from local checkpoint {expected_model!r} against OpenAI worker at {url} serving "
-                    f"multiple models {model_ids!r}; set http_rollout_config.model_name explicitly."
-                )
-            raise ValueError(
-                f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
-                f"trainer expects {expected_model!r}."
-            )
-    return expected_model
-
-
 class GRPOTrainer:
     def __init__(
         self,
@@ -1751,89 +1643,20 @@ class GRPOTrainer:
                     ),
                 )
             case "http_remote_sync" | "http_remote_async":
-                from .grpo_ttml_model import weights_ref_hf_dict
-                from .remote_rollout.disaggregated_weight_bridge import DisaggregatedWeightSender
-                from .remote_rollout.http_rollout_client import HttpRolloutClient, wait_for_worker_ready
+                from .remote_rollout.http_rollout_factory import build_http_rollout_client
 
-                hc = cfg.http_rollout
-                os.makedirs(os.path.dirname(os.path.abspath(hc.weight_table_path)), exist_ok=True)
-                template_weights = weights_ref_hf_dict(self.model)
-                try:
-                    sender = DisaggregatedWeightSender(
-                        mesh_device=mesh_device,
-                        template_weights=template_weights,
-                        transfer_url=hc.weight_transfer_url,
-                        host_name=hc.sender_id,
-                        receiver_id=hc.receiver_id,
-                        mesh_id_override=hc.mesh_id,
-                        max_chunk_bytes=hc.max_chunk_bytes,
-                        pb_path=hc.weight_table_path,
-                    )
-                finally:
-                    del template_weights
-                    gc.collect()
-
-                try:
-                    if hc.manifest_path:
-                        manifest_dir = os.path.dirname(os.path.abspath(hc.manifest_path))
-                        os.makedirs(manifest_dir, exist_ok=True)
-                        tmp_fd, tmp_path = tempfile.mkstemp(dir=manifest_dir, prefix=".manifest_", suffix=".tmp")
-                        try:
-                            with os.fdopen(tmp_fd, "w", encoding="utf-8") as mf:
-                                json.dump(sender.manifest, mf)
-                            os.replace(tmp_path, hc.manifest_path)
-                        except BaseException:
-                            if os.path.exists(tmp_path):
-                                os.unlink(tmp_path)
-                            raise
-                    from .remote_rollout.http_rollout_codec import service_root_url
-                    import hashlib
-
-                    with open(hc.weight_table_path, "rb") as pb_f:
-                        pb_sha256 = hashlib.sha256(pb_f.read()).hexdigest()
-                    transfer_health = sender.wait_ready(timeout_s=hc.ready_timeout_s)
-                    reported_pb_sha = transfer_health.get("weight_table_sha256") or transfer_health.get(
-                        "train_weight_table_sha256"
-                    )
-                    if isinstance(reported_pb_sha, str) and reported_pb_sha != pb_sha256:
-                        raise RuntimeError(
-                            f"Transfer service at {hc.weight_transfer_url} is loaded with stale weight table "
-                            f"sha256={reported_pb_sha!r} != freshly exported {hc.weight_table_path!r} "
-                            f"sha256={pb_sha256!r}; restart or reload the transfer service after trainer restart."
-                        )
-                    wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
-                    if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
-                        wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
-                    if hc.agent_orchestrator_url:
-                        wait_for_worker_ready(hc.agent_orchestrator_url, timeout_s=hc.ready_timeout_s)
-                    trainer_max_seq = getattr(getattr(self, "transformer_config", None), "max_sequence_length", None)
-                    resolved_model_name = _validate_http_worker_info(
-                        hc.control_url or hc.worker_url,
-                        sender=sender,
-                        model_source=self.model_source,
-                        timeout_s=hc.ready_timeout_s,
-                        max_completion_length=cfg.max_completion_length,
-                        max_sequence_length=trainer_max_seq,
-                        expected_model_name=hc.model_name,
-                    )
-                    return HttpRolloutClient(
-                        worker_url=hc.worker_url,
-                        control_url=hc.control_url,
-                        weight_sender=sender,
-                        num_generations=cfg.num_generations,
-                        max_completion_length=cfg.max_completion_length,
-                        temperature=cfg.temperature,
-                        top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
-                        top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
-                        protocol=hc.protocol,
-                        model_name=resolved_model_name,
-                        agent_orchestrator_url=hc.agent_orchestrator_url,
-                        env_id=hc.env_id,
-                        max_turns=hc.max_turns,
-                    )
-                except BaseException:
-                    sender.close()
-                    raise
+                return build_http_rollout_client(
+                    cfg.http_rollout,
+                    self.model,
+                    mesh_device,
+                    model_source=self.model_source,
+                    num_generations=cfg.num_generations,
+                    max_completion_length=cfg.max_completion_length,
+                    max_sequence_length=getattr(getattr(self, "transformer_config", None), "max_sequence_length", None),
+                    temperature=cfg.temperature,
+                    top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
+                    top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
+                )
         raise ValueError(f"unsupported rollout_backend {cfg.rollout_backend!r}")
 
     def _init_remote_rollout(self, device_config: Any, dataset_func: Callable[[], Any]) -> None:

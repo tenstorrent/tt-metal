@@ -12,9 +12,17 @@ to a single serving stack:
   ``meta_info.{output_token_logprobs, weight_version}``.
 * ``"openai"`` — OpenAI-compatible ``POST /v1/completions`` accepting integer
   token-ID prompts (``prompt: list[int]``) and returning token IDs, per-token
-  logprobs, and ``weight_version``.
+  logprobs, and ``weight_version``. Note: a stock OpenAI ``/v1/completions``
+  server does **not** return integer token IDs or ``weight_version``; this
+  protocol requires a serving backend that implements the RL vendor extensions
+  (``return_tokens_as_token_ids=True`` and ``weight_version`` reported in
+  ``nvext.engine_data.rl.weight_version``, ``nvext.weight_version``,
+  ``choices[0].weight_version``, ``meta_info.weight_version``,
+  ``usage.weight_version``, or top-level ``weight_version``).
 * ``"auto"`` — Infers ``"openai"`` when ``worker_url`` ends with
-  ``/v1/completions`` or ``/v1``, otherwise ``"sglang"``.
+  ``/v1/completions`` or ``/v1``, otherwise ``"sglang"``. ``/v1/chat/completions``
+  URLs are rejected because this codec sends token-ID prompts rather than chat
+  messages.
 """
 
 from __future__ import annotations
@@ -44,12 +52,18 @@ def service_root_url(url: str) -> str:
 
 def resolve_protocol(worker_url: str, protocol: str = "auto") -> str:
     """Resolve ``protocol`` to ``"sglang"`` or ``"openai"``."""
+    trimmed = str(worker_url).rstrip("/")
+    if trimmed.endswith("/v1/chat/completions"):
+        raise ValueError(
+            f"Unsupported worker_url={worker_url!r}: /v1/chat/completions is not supported because "
+            "this codec sends token-ID prompts to /generate or /v1/completions. "
+            "Pass the service root URL or /v1/completions instead."
+        )
     kind = str(protocol).lower().strip()
     if kind not in VALID_PROTOCOLS:
         raise ValueError(f"Unsupported protocol={protocol!r}; expected one of {VALID_PROTOCOLS}")
     if kind != "auto":
         return kind
-    trimmed = worker_url.rstrip("/")
     if trimmed.endswith("/v1/completions") or trimmed.endswith("/v1"):
         return "openai"
     return "sglang"
@@ -345,6 +359,14 @@ def _parse_generate_response_impl(
         if container.get("weight_version") is not None:
             raw_ver = container["weight_version"]
             break
+    if raw_ver is None:
+        raise RuntimeError(
+            "/v1/completions response missing 'weight_version'. Stock OpenAI-compatible servers do not "
+            "include weight_version; the 'openai' protocol requires a backend implementing RL vendor "
+            "extensions returning weight_version in nvext.engine_data.rl.weight_version, "
+            "nvext.weight_version, choices[0].weight_version, meta_info.weight_version, "
+            "usage.weight_version, or top-level weight_version."
+        )
     version = _parse_int_not_bool(raw_ver, field_name="weight_version")
     return output_ids, logprobs, version, (loss_mask if has_masked else None)
 

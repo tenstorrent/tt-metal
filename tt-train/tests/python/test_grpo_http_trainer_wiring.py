@@ -21,6 +21,7 @@ from ttml.models.llama import Llama, LlamaConfig
 from ttml.models.nanogpt import WeightTyingType
 from ttml.trainers.grpo_trainer import (
     ROLLOUT_BACKENDS,
+    DisaggregatedWeightSyncConfig,
     GRPOConfig,
     GRPOTrainer,
     HttpRolloutConfig,
@@ -32,12 +33,15 @@ from ttml.trainers.grpo_trainer import (
 from ttml.trainers.grpo_trainer.distributed import init_distributed_training, is_rollout_rank
 from ttml.trainers.grpo_trainer.grpo_trainer import (
     CHECKPOINT_FILE,
-    _validate_http_worker_info,
     _validate_remote_inputs,
 )
 from ttml.trainers.grpo_trainer.grpo_ttml_model import weights_ref_hf_dict
 from ttml.trainers.grpo_trainer.remote_rollout import disaggregated_weight_bridge as bridge
 from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import HttpRolloutClient
+from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_factory import (
+    build_http_rollout_client,
+    validate_http_worker_info,
+)
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import (
     SyncRemoteRolloutBatchSource,
 )
@@ -104,26 +108,28 @@ def test_rollout_backend_properties_and_http_config_validation(expect_error):
     with expect_error(TypeError, "async_rollout"):
         RolloutBackend(sampler="http", weight_push_before_training=True, transport="http")  # type: ignore[call-arg]
 
-    # HttpRolloutConfig upfront validation.
+    valid_ws = {
+        "type": "disaggregated",
+        "transfer_url": "http://x",
+        "weight_table_path": "/tmp/a.pb",
+    }
+    # HttpRolloutConfig + nested DisaggregatedWeightSyncConfig upfront validation.
     with expect_error(ValueError, "worker_url"):
-        HttpRolloutConfig(worker_url="  ", weight_transfer_url="http://x", weight_table_path="/tmp/a.pb")
-    with expect_error(ValueError, "weight_transfer_url"):
-        HttpRolloutConfig(worker_url="http://x", weight_transfer_url="", weight_table_path="/tmp/a.pb")
+        HttpRolloutConfig(worker_url="  ", weight_sync=valid_ws)
+    with expect_error(ValueError, "transfer_url"):
+        DisaggregatedWeightSyncConfig(transfer_url="", weight_table_path="/tmp/a.pb")
     with expect_error(ValueError, "max_chunk_bytes"):
-        HttpRolloutConfig(
-            worker_url="http://x", weight_transfer_url="http://y", weight_table_path="/tmp/a.pb", max_chunk_bytes=1024
-        )
+        DisaggregatedWeightSyncConfig(transfer_url="http://y", weight_table_path="/tmp/a.pb", max_chunk_bytes=1024)
+    with expect_error(ValueError, "unsupported 'type'"):
+        HttpRolloutConfig(worker_url="http://x", weight_sync={"type": "bogus"})
     with expect_error(ValueError, "ready_timeout_s"):
         HttpRolloutConfig(
             worker_url="http://x",
-            weight_transfer_url="http://y",
-            weight_table_path="/tmp/a.pb",
+            weight_sync=valid_ws,
             ready_timeout_s=float("nan"),
         )
     with expect_error(ValueError, "protocol"):
-        HttpRolloutConfig(
-            worker_url="http://x", weight_transfer_url="http://y", weight_table_path="/tmp/a.pb", protocol="bogus"
-        )
+        HttpRolloutConfig(worker_url="http://x", weight_sync=valid_ws, protocol="bogus")
 
 
 def test_grpo_config_http_section_cross_backend_and_top_k_top_p(expect_error):
@@ -133,15 +139,20 @@ def test_grpo_config_http_section_cross_backend_and_top_k_top_p(expect_error):
 
     valid_http = {
         "worker_url": "http://127.0.0.1:30000",
-        "weight_transfer_url": "http://127.0.0.1:18080",
-        "weight_table_path": "/tmp/train.pb",
+        "weight_sync": {
+            "type": "disaggregated",
+            "transfer_url": "http://127.0.0.1:18080",
+            "weight_table_path": "/tmp/train.pb",
+        },
     }
     valid_mpi = {"mesh_shape": [1, 1], "max_batch_size": 4, "max_seq_len": 128}
 
-    # Valid http_remote_sync config parses cleanly with top_k / top_p.
+    # Valid http_remote_sync config parses cleanly with top_k / top_p and nested weight_sync.
     cfg = get_grpo_config({**_base_yaml("http_remote_sync", top_k=-1, top_p=0.9), "http_rollout_config": valid_http})
     assert isinstance(cfg.http_rollout, HttpRolloutConfig)
-    assert cfg.http_rollout.sender_id == "trainer-0"
+    assert isinstance(cfg.http_rollout.weight_sync, DisaggregatedWeightSyncConfig)
+    assert cfg.http_rollout.weight_sync.sender_id == "trainer-0"
+    assert cfg.http_rollout.weight_sync.mesh_id is None
     assert cfg.top_k == -1
     assert cfg.top_p == pytest.approx(0.9)
 
@@ -191,8 +202,11 @@ def test_grpo_config_http_section_cross_backend_and_top_k_top_p(expect_error):
 def test_http_distributed_and_validate_remote_inputs(tmp_path, expect_error):
     valid_http = {
         "worker_url": "http://127.0.0.1:30000",
-        "weight_transfer_url": "http://127.0.0.1:18080",
-        "weight_table_path": str(tmp_path / "train.pb"),
+        "weight_sync": {
+            "type": "disaggregated",
+            "transfer_url": "http://127.0.0.1:18080",
+            "weight_table_path": str(tmp_path / "train.pb"),
+        },
     }
     cfg = get_grpo_config({**_base_yaml("http_remote_sync"), "http_rollout_config": valid_http})
 
@@ -362,7 +376,7 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
 
     srv, thread, base_url = _serve_http(_InfoHandler)
     try:
-        resolved = _validate_http_worker_info(
+        resolved = validate_http_worker_info(
             base_url,
             sender=sender,
             model_source="meta-llama/Llama-3.2-1B-Instruct",
@@ -375,21 +389,21 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
 
         # Trailing slash / realpath normalization + "model" fallback key.
         mode["val"] = "model_key_fallback"
-        _validate_http_worker_info(base_url, sender=sender, model_source=str(local_model_dir), timeout_s=5.0)
+        validate_http_worker_info(base_url, sender=sender, model_source=str(local_model_dir), timeout_s=5.0)
 
         # Local checkpoint resume tolerates base HF model ID on worker.
         mode["val"] = "ok"
-        _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+        validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
 
         # Missing or mismatched layout_digest fails closed before any write.
         mode["val"] = "missing_digest"
         with expect_error(RuntimeError, "missing canonical weight table layout digest"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
         mode["val"] = "bad_digest"
         with expect_error(RuntimeError, "layout digest mismatch"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
@@ -432,7 +446,7 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
         ):
             mode["val"] = val
             with expect_error(ValueError, msg):
-                _validate_http_worker_info(
+                validate_http_worker_info(
                     base_url,
                     sender=sender,
                     model_source="meta-llama/Llama-3.2-1B-Instruct",
@@ -443,7 +457,7 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
         # Worker max_seq_len=512 fits max_completion_length=256 but fails trainer max_sequence_length=1024.
         mode["val"] = "seq_len_below_trainer_max"
         with expect_error(ValueError, "max_sequence_length=1024"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url,
                 sender=sender,
                 model_source="meta-llama/Llama-3.2-1B-Instruct",
@@ -454,45 +468,45 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
 
         mode["val"] = "non_dict"
         with expect_error(RuntimeError, "non-object JSON"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
         # 404 / 405 / 501 skip cleanly when /v1/models is also unavailable.
         for code_mode in ("http_404", "http_405", "http_501"):
             mode["val"] = code_mode
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
         # HTTP 500 must NOT be swallowed even when error body contains "HTTP 404"!
         mode["val"] = "http_500_with_404_text"
         with expect_error(RuntimeError, "HTTP 500"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
         # OpenAI /v1/models fallback validates model identity.
         mode["val"] = "openai_fallback_ok"
-        _validate_http_worker_info(
+        validate_http_worker_info(
             base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
         )
 
         mode["val"] = "openai_fallback_mismatch"
         with expect_error(ValueError, "/v1/models reports"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
         # OpenAI local checkpoint dir with model_name=None resolves single served ID, rejects ambiguous multi-model.
         mode["val"] = "openai_local_single"
         assert (
-            _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+            validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
             == "served-base-model"
         )
         mode["val"] = "openai_local_multi"
         with expect_error(ValueError, "set http_rollout_config.model_name explicitly"):
-            _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+            validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -542,10 +556,13 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
                 "http_rollout_config": {
                     "worker_url": worker_url + "/",
                     "control_url": control_url,
-                    "weight_transfer_url": transfer_url,
-                    "weight_table_path": nested_pb,
-                    "manifest_path": nested_manifest,
                     "ready_timeout_s": 5.0,
+                    "weight_sync": {
+                        "type": "disaggregated",
+                        "transfer_url": transfer_url,
+                        "weight_table_path": nested_pb,
+                        "manifest_path": nested_manifest,
+                    },
                 },
             }
         )
@@ -592,9 +609,12 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
                 "http_rollout_config": {
                     "worker_url": worker_url,
                     "control_url": worker_url + "/",
-                    "weight_transfer_url": transfer_url,
-                    "weight_table_path": str(tmp_path / "same.pb"),
                     "ready_timeout_s": 5.0,
+                    "weight_sync": {
+                        "type": "disaggregated",
+                        "transfer_url": transfer_url,
+                        "weight_table_path": str(tmp_path / "same.pb"),
+                    },
                 },
             }
         )
@@ -701,7 +721,7 @@ def test_http_worker_info_strips_openai_endpoint_and_validates_boolq_yaml(expect
     srv, thr, base_url = _serve_http(_OpenAIOnlyHandler)
     dummy_sender = types.SimpleNamespace(summary=types.SimpleNamespace(num_chunks=1, total_bytes=2048))
     try:
-        _validate_http_worker_info(
+        validate_http_worker_info(
             f"{base_url}/v1/completions",
             sender=dummy_sender,
             model_source="/tmp/local-ckpt",
@@ -711,7 +731,7 @@ def test_http_worker_info_strips_openai_endpoint_and_validates_boolq_yaml(expect
         assert seen_paths == ["/get_server_info", "/v1/models"]
 
         with expect_error(ValueError, "model mismatch"):
-            _validate_http_worker_info(
+            validate_http_worker_info(
                 f"{base_url}/v1/completions",
                 sender=dummy_sender,
                 model_source="/tmp/local-ckpt",
