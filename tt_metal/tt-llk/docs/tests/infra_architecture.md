@@ -18,7 +18,7 @@ These static variables of the TestConfig class abstract the usage of file paths 
 class TestConfig:
 
 	# Paths in the tmpfs as to where all build and runtime artefacts end up
-	DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = Path("/tmp/tt-llk-build/")
+	DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = Path(f"/tmp/tt-llk-build-{os.getuid()}/")
     ARTEFACTS_DIR: ClassVar[Path]
     SHARED_DIR: ClassVar[str]
     SHARED_OBJ_DIR: ClassVar[str]
@@ -48,7 +48,7 @@ All of these variables are initialized in `pytest`'s `def pytest_configure(confi
 
 # TestConfig object
 ## Build.h generation
-Every compiled kernel variant has its own build.h header used to pass Python parameters to the C++ part of the test. That file is located at `/tmp/tt-llk-build/test/path/variant_hash/build.h`. In order to generate this file, the following `TestConfig` constructor arguments are used:
+Every compiled kernel variant has its own build.h header used to pass Python parameters to the C++ part of the test. That file is located at `/tmp/tt-llk-build-<uid>/test/path/variant_hash/build.h`. In order to generate this file, the following `TestConfig` constructor arguments are used:
 `formats`, `templates`, `runtimes`, `unpack_to_dest`, `disable_format_inference`, `dest_acc`.
 Most importantly, `templates` and `runtimes` lists can be populated with object instances of classes defined in `helpers.test_variant_parameters`. These classes wrap types defined in `llk_params.py` and enable C++ code generation.
 Elements of the `templates` list generate concrete `constexpr`-like variables used as template arguments to LLK API calls. When the list is processed, the `def convert_to_cpp(self) -> str:` method of every list element is called to generate C++ variable definitions.

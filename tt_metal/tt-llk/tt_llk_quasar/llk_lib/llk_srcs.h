@@ -126,6 +126,8 @@ inline void _llk_pack_srcs_config_for_tile_(const bool srcs_32bit_mode)
  * @param buf_desc_id_0: Buffer descriptor id for L1 input 0 (SrcS slice 0)
  * @param buf_desc_id_1: Buffer descriptor id for L1 input 1 (SrcS slice 1)
  * @note @ref _llk_unpack_srcs_binary_ is the matching execute call on this thread.
+ * @note @ref _llk_unpack_srcs_binary_in0_ and @ref _llk_unpack_srcs_binary_in1_ issue the same two instructions with the
+ *       ids as template arguments; their BUF_DESC_ID_0/1 must match the ids passed here, because one run() mixes both forms.
  */
 inline void _llk_unpack_srcs_binary_mop_config_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1)
 {
@@ -149,4 +151,32 @@ inline void _llk_unpack_srcs_binary_mop_config_(const std::uint32_t buf_desc_id_
 inline void _llk_unpack_srcs_binary_()
 {
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+}
+
+/**
+ * @brief Issues only the in0 UNPACR2 of the slice pair that @ref _llk_unpack_srcs_binary_ would unpack.
+ *
+ * Same operands as the MOP's first instruction. Must be followed by @ref _llk_unpack_srcs_binary_in1_ for the
+ * same slice before the next in0, so the unpack thread order matches the MOP.
+ *
+ * @tparam BUF_DESC_ID_0: Buffer descriptor id for L1 input 0; must match buf_desc_id_0 of
+ *         @ref _llk_unpack_srcs_binary_mop_config_
+ */
+template <std::uint32_t BUF_DESC_ID_0>
+inline void _llk_unpack_srcs_binary_in0_()
+{
+    TTI_UNPACR2_TILE_INC(0b1 /*SrcS tile inc*/, 0b0 /*no L1 inc*/, BUF_DESC_ID_0, 0b0 /*no dvalid*/);
+}
+
+/**
+ * @brief Issues only the in1 UNPACR2 (L1 inc, dvalid) of the slice pair; second half of
+ *        @ref _llk_unpack_srcs_binary_in0_.
+ *
+ * @tparam BUF_DESC_ID_1: Buffer descriptor id for L1 input 1; must match buf_desc_id_1 of
+ *         @ref _llk_unpack_srcs_binary_mop_config_
+ */
+template <std::uint32_t BUF_DESC_ID_1>
+inline void _llk_unpack_srcs_binary_in1_()
+{
+    TTI_UNPACR2_TILE_INC(0b0 /*no SrcS tile inc*/, 0b1 /*L1 inc*/, BUF_DESC_ID_1, 0b1 /*Set dvalid*/);
 }

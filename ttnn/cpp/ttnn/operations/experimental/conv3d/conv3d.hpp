@@ -36,7 +36,6 @@ ttnn::Tensor conv3d(
     const std::optional<ttnn::Tensor>& pad_offset_tensor = std::nullopt,
     uint32_t output_pad_h = 0,
     uint32_t output_pad_w = 0,
-    const std::optional<ttnn::Tensor>& weight_lo_tensor = std::nullopt,
-    bool runtime_shape = false);
+    const std::optional<ttnn::Tensor>& weight_lo_tensor = std::nullopt);
 
 }  // namespace ttnn::experimental

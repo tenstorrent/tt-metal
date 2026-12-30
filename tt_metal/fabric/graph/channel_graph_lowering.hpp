@@ -49,8 +49,8 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options);
 using RingQueries = std::function<ProtectedRingQueries(const FabricNodeId&)>;
 
 // Which senders acquire a protected ring (the kernel's injection flag, for bubble flow control): the
-// stock injection policy, asked about each channel's producer. Run after the legacy pass so its slots get
-// flags too.
+// stock injection policy, asked about each channel's producer. Also marks the turns on no route, which only
+// express meshes have. Run after the legacy pass so its slots get flags too.
 void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const RingQueries& ring_queries);
 
 }  // namespace tt::tt_fabric::graph

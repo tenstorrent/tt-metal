@@ -592,6 +592,62 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherIn0IsAnotherProgram
     }
 }
 
+// With a barrier semaphore every call takes a gather buffer of its own, allocated where an ordinary tensor was filled
+// and freed just before, with either operand gathered. Such a call is another program than one without the barrier.
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, BarrierSemaphoreWithABufferPerCall) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto semaphores = make_semaphores(device);
+    const auto barrier = make_semaphores(device).front();
+    for (const bool gather_in0 : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "gather_in0=" << gather_in0);
+        const Shape s = gather_in0 ? Shape{1024, 512, 256} : Shape{256, 512, 1024};
+        const Problem p = make_problem(s, gather_in0);
+        const Operands operands = make_operands(p, true);
+        const ttnn::Shape g_shape = gathered_shape(s, true, gather_in0);
+        std::vector<ttnn::Tensor> gathered = {operands.gathered};  // call_scale(0) is 1
+        for (size_t v = 1; v < kCallScales.size(); ++v) {
+            gathered.push_back(scaled_gathered(p, true, kCallScales[v]));
+        }
+        const auto call = [&](uint32_t i,
+                              const ttnn::Tensor& buffer,
+                              const std::optional<tt::tt_metal::GlobalSemaphore>& barrier_semaphore) {
+            return ttml::metal::all_gather_minimal_matmul_outer_dim_async(
+                operands.input,
+                gathered[i % gathered.size()],
+                buffer,
+                semaphores,
+                kClusterAxis,
+                ttnn::ccl::Topology::Ring,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                2,
+                true,
+                gather_in0,
+                false,
+                barrier_semaphore);
+        };
+        const auto kept = ttml::core::zeros(g_shape, device);
+        std::vector<ttnn::Tensor> outputs = {call(0, kept, std::nullopt)};
+        const size_t entries = device->num_program_cache_entries();
+        for (uint32_t i = 1; i <= kCalls; ++i) {
+            {
+                const auto filled_and_freed = ttml::core::zeros(g_shape, device);
+            }
+            outputs.push_back(call(i, ttml::core::empty(g_shape, device, ttnn::DRAM_MEMORY_CONFIG), barrier));
+        }
+        EXPECT_EQ(device->num_program_cache_entries(), entries + 1);
+        for (uint32_t i = 0; i < outputs.size(); ++i) {
+            SCOPED_TRACE(testing::Message() << "call " << i);
+            const xt::xarray<float> ref = p.y * call_scale(i);
+            for (const auto& device_y : ttnn::distributed::get_device_tensors(outputs[i])) {
+                expect_close(ref, ttml::core::to_xtensor(device_y));
+            }
+        }
+    }
+}
+
 // The checks that gather_in0 adds or changes.
 TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOperandShapes) {
     auto* device = &ttml::autograd::ctx().get_device();

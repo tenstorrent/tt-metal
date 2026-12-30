@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 import torch
 from diffusers import WanTransformer3DModel as TorchWanTransformer3DModel
@@ -49,14 +48,9 @@ class WanTransformerBlock(Module):
         is_fsdp: bool = False,
         sdpa_chunk_size_overrides: dict | None = None,
         lora_enabled: bool = False,
-        row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity` is the maximum number of rows per device of the spatial stream (a multiple of
-        32). If set, one program and one set of buffers serve all row counts up to it (see
-        `WanAttention`). If None, they are created per row count."""
         super().__init__()
 
-        self.row_capacity = row_capacity
         self.dim = dim
         self.ffn_dim = ffn_dim
         self.num_heads = num_heads
@@ -77,7 +71,6 @@ class WanTransformerBlock(Module):
             mesh_axis=parallel_config.tensor_parallel.mesh_axis,
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
-            row_capacity=row_capacity,
         )
 
         self.attn1 = WanAttention(
@@ -91,7 +84,6 @@ class WanTransformerBlock(Module):
             is_self=True,
             sdpa_chunk_size_overrides=sdpa_chunk_size_overrides,
             lora_enabled=lora_enabled,
-            row_capacity=row_capacity,
         )
 
         self.attn2 = WanAttention(
@@ -105,7 +97,6 @@ class WanTransformerBlock(Module):
             is_self=False,
             sdpa_chunk_size_overrides=sdpa_chunk_size_overrides,
             lora_enabled=lora_enabled,
-            row_capacity=row_capacity,
         )
 
         self.norm2 = (
@@ -116,7 +107,6 @@ class WanTransformerBlock(Module):
                 mesh_axis=parallel_config.tensor_parallel.mesh_axis,
                 mesh_device=mesh_device,
                 ccl_manager=ccl_manager,
-                row_capacity=row_capacity,
             )
             if cross_attention_norm
             else None
@@ -142,7 +132,6 @@ class WanTransformerBlock(Module):
             mesh_axis=parallel_config.tensor_parallel.mesh_axis,
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
-            row_capacity=row_capacity,
         )
 
         self.scale_shift_table = Parameter(
@@ -240,22 +229,11 @@ class WanTransformerBlock(Module):
         tp_axis = self.parallel_config.tensor_parallel.mesh_axis
         if self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Ring:
             if self.parallel_config.tensor_parallel.factor > 1:
-                # Not the persistent-buffer gather: it returns its buffer as the output, so it would
-                # need a buffer pair per row count.
-                spatial_normed_1BND = self.ccl_manager.all_gather(
-                    spatial_normed_1BND,
-                    dim=3,
-                    mesh_axis=tp_axis,
-                    use_hyperparams=self.row_capacity is not None,
-                    hyperparam_rows=self.row_capacity,
-                    use_persistent_buffer=self.row_capacity is None,
+                spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
+                    spatial_normed_1BND, dim=3, mesh_axis=tp_axis
                 )
 
-            spatial_ff_1BND = self.ffn(
-                spatial_normed_1BND,
-                compute_kernel_config=self.ff_compute_kernel_config,
-                ff2_persistent_buffer_rows=self.row_capacity,
-            )
+            spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
             # spatial_1BND = spatial_1BND + spatial_ff_1BND * c_gate_msa_1B1D
             # NOTE: higher precision compute config in addcmul may be needed for correctness
             spatial_1BND = ttnn.addcmul(spatial_1BND, spatial_ff_1BND, c_gate_msa_1B1D)
@@ -270,7 +248,6 @@ class WanTransformerBlock(Module):
                 scalar=1.0,
                 compute_kernel_config=self.ff_compute_kernel_config,
                 parallel_config=self.parallel_config,
-                persistent_buffer_rows=self.row_capacity,
             )
 
         return spatial_1BND
@@ -299,15 +276,9 @@ class WanTransformer3DModel(Module):
         model_type: str = "t2v",
         output_dtype: ttnn.DataType = ttnn.float32,
         lora_enabled: bool = False,
-        row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity` is the maximum number of rows per device of the padded spatial sequence (a
-        multiple of 32). If set, `inner_step` serves all padded lengths up to `row_capacity` times the
-        SP factor with one program per op and one set of buffers, and takes `N` as a device tensor.
-        If None, programs and buffers are created per length."""
         super().__init__()
 
-        self.row_capacity = row_capacity
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.parallel_config = parallel_config
@@ -366,7 +337,6 @@ class WanTransformer3DModel(Module):
                 parallel_config=parallel_config,
                 is_fsdp=is_fsdp,
                 lora_enabled=lora_enabled,
-                row_capacity=row_capacity,
             )
             for i in range(num_layers)
         )
@@ -379,7 +349,6 @@ class WanTransformer3DModel(Module):
             mesh_axis=parallel_config.tensor_parallel.mesh_axis,
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
-            row_capacity=row_capacity,
         )
 
         self.proj_out = Linear(
@@ -445,11 +414,10 @@ class WanTransformer3DModel(Module):
             raise ValueError(msg)
         return torch_pad(t, padded_n - t.shape[2], dim=2)
 
-    def prepare_rope_features(self, hidden_states, padded_n: int | None = None, *, on_host: bool = False):
+    def prepare_rope_features(self, hidden_states, padded_n: int | None = None):
         """
         Given video input, compute RoPE features.
-        Returns device tensors. With ``on_host``, returns host tensors already laid out for the mesh,
-        so that no device conversion program depends on the sequence length.
+        Return tensors on device.
         """
         logger.info(f"Preparing rope features for shape {hidden_states.shape}")
         rope_cos, rope_sin = self.rope(hidden_states)
@@ -466,16 +434,14 @@ class WanTransformer3DModel(Module):
             device=self.mesh_device,
             dtype=ttnn.float32,
             mesh_axes=[..., sp_axis, None],
-            on_host=on_host,
         )
         tt_rope_sin_1HND = from_torch(
             rope_sin_1HND,
             device=self.mesh_device,
             dtype=ttnn.float32,
             mesh_axes=[..., sp_axis, None],
-            on_host=on_host,
         )
-        tt_trans_mat = bf16_tensor(trans_mat, device=self.mesh_device)  # fixed size, so always on device
+        tt_trans_mat = bf16_tensor(trans_mat, device=self.mesh_device)
 
         logger.info(f"TT rope cos shape: {tt_rope_cos_1HND.shape}")
         logger.info(f"TT rope sin shape: {tt_rope_sin_1HND.shape}")
@@ -679,7 +645,7 @@ class WanTransformer3DModel(Module):
         )
 
         if self.parallel_config.tensor_parallel.factor > 1:
-            spatial_norm_1BND = self._gather(
+            spatial_norm_1BND = self.ccl_manager.all_gather_persistent_buffer(
                 spatial_norm_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
             )
 
@@ -689,18 +655,11 @@ class WanTransformer3DModel(Module):
 
         # Gather fp32 spatial output across sequence parallel devices (remains on device)
         if gather_output:
-            spatial_1BNI = self._gather(spatial_1BNI, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis)
+            spatial_1BNI = self.ccl_manager.all_gather_persistent_buffer(
+                spatial_1BNI, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis
+            )
 
         return spatial_1BNI
-
-    def _gather(self, x: ttnn.Tensor, *, dim: int, mesh_axis: int) -> ttnn.Tensor:
-        if self.row_capacity is None:
-            return self.ccl_manager.all_gather_persistent_buffer(x, dim=dim, mesh_axis=mesh_axis)
-        # Not the persistent-buffer gather: it returns its buffer as the output, so it would need a
-        # buffer pair per row count.
-        return self.ccl_manager.all_gather(
-            x, dim=dim, mesh_axis=mesh_axis, use_hyperparams=True, hyperparam_rows=self.row_capacity
-        )
 
     def combined_step(
         self,
@@ -948,11 +907,6 @@ class WanCheckpoint:
         self._state_dict = torch_transformer.state_dict()
 
     @property
-    def config(self) -> Any:  # noqa: ANN401
-        """The diffusers transformer config."""
-        return self._config
-
-    @property
     def model_name(self) -> str:
         return os.path.basename(self._name)
 
@@ -971,12 +925,10 @@ class WanCheckpoint:
         is_fsdp: bool,
         model_type: str,
         lora_enabled: bool = False,
-        row_capacity: int | None = None,
     ) -> WanTransformer3DModel:
         """Construct a ``WanTransformer3DModel`` for this checkpoint (weights NOT loaded).
 
         Loading is deferred so the caller can manage the lifecycle (deallocate / reload).
-        `row_capacity`: see `WanTransformer3DModel`.
         """
         c = self._config
         return WanTransformer3DModel(
@@ -997,5 +949,4 @@ class WanCheckpoint:
             is_fsdp=is_fsdp,
             model_type=model_type,
             lora_enabled=lora_enabled,
-            row_capacity=row_capacity,
         )

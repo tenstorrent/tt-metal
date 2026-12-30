@@ -20,7 +20,7 @@
 #include "mesh_event_impl.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
-#include <tt-umd/system_memory/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/system_memory_buffer.hpp>
 #include "impl/dispatch/host_cq.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <distributed/mesh_device_impl.hpp>
@@ -145,7 +145,7 @@ void PinnedMemoryImpl::initialize_from_devices(
     void* aligned_host_ptr = reinterpret_cast<void*>(aligned_base_addr);
 
     // Create one buffer per unique MMIO device, all mapping the same aligned host memory
-    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SysmemBuffer>> mmio_buffers;
+    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SystemMemoryBuffer>> mmio_buffers;
     if (metal_env_->get_hal().get_supports_64_bit_pcie_addressing()) {
         // On Blackhole, we can use 64-bit address space, so we don't need to use the iATU.
         map_to_noc = false;
@@ -159,7 +159,7 @@ void PinnedMemoryImpl::initialize_from_devices(
                 mmio_device_id, aligned_host_ptr, mapped_size, through_iatu, to_umd_access(access));
             if (!buffer) {
                 throw std::runtime_error(
-                    "Failed to create SysmemBuffer for MMIO device " + std::to_string(mmio_device_id));
+                    "Failed to create SystemMemoryBuffer for MMIO device " + std::to_string(mmio_device_id));
             }
             return buffer;
         };
@@ -189,7 +189,7 @@ void PinnedMemoryImpl::initialize_from_devices(
     device_to_mmio_map_ = std::move(device_to_mmio_map);
 }
 
-tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
+tt::umd::SystemMemoryBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
     auto mmio_it = device_to_mmio_map_.find(device_id);
     if (mmio_it == device_to_mmio_map_.end()) {
         throw std::invalid_argument("Device " + std::to_string(device_id) + " not found in PinnedMemory");
@@ -204,7 +204,7 @@ tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
     return *buffer_it->second;
 }
 
-const tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) const {
+const tt::umd::SystemMemoryBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) const {
     auto mmio_it = device_to_mmio_map_.find(device_id);
     if (mmio_it == device_to_mmio_map_.end()) {
         throw std::invalid_argument("Device " + std::to_string(device_id) + " not found in PinnedMemory");
@@ -376,9 +376,11 @@ PinnedMemory::~PinnedMemory() = default;
 PinnedMemory::PinnedMemory(PinnedMemory&& other) noexcept = default;
 PinnedMemory& PinnedMemory::operator=(PinnedMemory&& other) noexcept = default;
 
-tt::umd::SysmemBuffer& PinnedMemory::get_buffer(ChipId device_id) { return pImpl->get_buffer(device_id); }
+tt::umd::SystemMemoryBuffer& PinnedMemory::get_buffer(ChipId device_id) { return pImpl->get_buffer(device_id); }
 
-const tt::umd::SysmemBuffer& PinnedMemory::get_buffer(ChipId device_id) const { return pImpl->get_buffer(device_id); }
+const tt::umd::SystemMemoryBuffer& PinnedMemory::get_buffer(ChipId device_id) const {
+    return pImpl->get_buffer(device_id);
+}
 
 void* PinnedMemory::get_host_ptr() { return pImpl->get_host_ptr(); }
 

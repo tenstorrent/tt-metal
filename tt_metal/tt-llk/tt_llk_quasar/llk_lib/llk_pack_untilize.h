@@ -38,12 +38,18 @@ inline void _llk_pack_untilize_set_dst_offset_(const TensorShape& tensor_shape, 
  *
  * Packs out tile by tile while untilizing.
  *
+ * Workaround for a packer hardware bug (tt-metal issue #58567): MX exponent writes advance a packer request counter by half
+ * its period per tile, and nothing else resets it. After an odd number of MX tiles the next pack starts mid period and takes
+ * a stale L1 address or stride, or never completes. An MX block with an odd c_dim therefore packs its last tile twice, which
+ * rewrites the same bytes and keeps the count even.
+ *
  * @tparam BLOCK_CT_DIM: c_dim of tiles in each block (<= MOP_LOOP_LEN_MAX).
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
+ * @param pack_dst_format: L1 output data format, the one programmed in buf_desc_id.
  */
 template <std::uint32_t BLOCK_CT_DIM>
-inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id)
+inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id, const DataFormat pack_dst_format)
 {
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
     constexpr std::uint32_t MOP_INNER_LOOP = BLOCK_CT_DIM;
@@ -55,6 +61,15 @@ inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id)
         TT_OP_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0, buf_desc_id, 0 /*Clr Dvalid*/);
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn);
     temp.set_last_outer_loop_instr(reset_src_and_dst_reg_instrn);
+    if constexpr (BLOCK_CT_DIM % 2 != 0)
+    {
+        if (is_mx_format(pack_dst_format))
+        {
+            // Workaround for #58567: hold both counters on the last tile so that the end op packs it again.
+            temp.set_last_outer_loop_instr(TT_OP_PACR_UNTILIZE(0, 0, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0 /*Packer 0 Sel*/, buf_desc_id, 0));
+            temp.set_end_op(reset_src_and_dst_reg_instrn);
+        }
+    }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -131,18 +146,20 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
+ * @param pack_dst_format: L1 output data format, the one programmed in buf_desc_id. MX formats need 32x32 tiles.
  * @note Program buf_desc_id with L1AccessMode::Strided when @ref _llk_pack_untilize_is_strided_ is true.
  * @note The dst register is produced by the datacopy trio: on the unpack thread pair with @ref _llk_unpack_unary_operand_init_ (T0) and on the math thread with
  *       @ref _llk_math_eltwise_unary_datacopy_init_ (T1, A2D).
  * @note @ref _llk_pack_untilize_ is the matching execute call on this thread.
  */
 template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
-inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape)
+inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const DataFormat pack_dst_format)
 {
     static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
     static_assert(BLOCK_CT_DIM <= MOP_LOOP_LEN_MAX, "BLOCK_CT_DIM exceeds the MOP inner loop length");
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Unsupported tile shape for pack untilize");
     LLK_ASSERT(tensor_shape.total_num_faces() > 1 || tensor_shape.face_r_dim == FACE_R_DIM, "Pack untilize of 1-face tiles needs 16-row faces");
+    LLK_ASSERT(!_llk_pack_untilize_is_strided_(tensor_shape) || !is_mx_format(pack_dst_format), "PACR_STRIDE cannot pack MX output formats");
 
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
@@ -158,7 +175,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
         cfg[THCON_PACKER0_REG1_PACK_UNTILIZE_SRC_Z_STRIDE_ADDR32] = pk_cfg.val[0];
         cfg[THCON_PACKER0_REG1_PACK_STRIDE_OFFSET_0_ADDR32]       = pk_cfg.val[1];
 
-        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id);
+        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id, pack_dst_format);
         return;
     }
 
