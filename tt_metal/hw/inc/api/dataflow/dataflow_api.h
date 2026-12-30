@@ -506,8 +506,8 @@ void cb_wait_front(int32_t operand, int32_t num_pages) {
  * | Argument                          | Description                                        | Data type | Valid range                      | required |
  * |-----------------------------------|----------------------------------------------------|-----------|----------------------------------|----------|
  * | src_noc_addr                      | Encoding of the source NOC location (x,y)+address  | uint64_t  | Results of \a get_noc_addr calls | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..1MB                           | True     |
- * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
+ * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..L1 size                       | True     |
+ * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..NOC_MAX_BURST_SIZE            | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
@@ -538,8 +538,8 @@ FORCE_INLINE void noc_async_read_one_packet(
  * | Argument                          | Description                                        | Data type | Valid range                      | required |
  * |-----------------------------------|----------------------------------------------------|-----------|----------------------------------|----------|
  * | src_noc_addr                      | Encoding of the source NOC location (x,y)+address  | uint64_t  | Results of \a get_noc_addr calls | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..1MB                           | True     |
- * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
+ * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..L1 size                       | True     |
+ * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..L1 size                       | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number              | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
@@ -570,7 +570,7 @@ inline void noc_async_read(
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
  * |-----------------------------------|----------------------------------------------------|-----------|------------------------------------------|----------|
  * | src_noc_addr                      | Encoding of the source NOC location (x,y)+address  | uint64_t  | Results of \a get_noc_addr calls         | True     |
- * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                                   | True     |
+ * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..NOC_MAX_BURST_SIZE                    | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)                        | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                        | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number                      | False    |
@@ -594,7 +594,7 @@ FORCE_INLINE void noc_async_read_one_packet_set_state(
  * | Argument                          | Description                                        | Data type | Valid range         | required |
  * |-----------------------------------|----------------------------------------------------|-----------|-------------------- |----------|
  * | src_local_l1_addr                 | Address in local L1 memory on source core          | uint32_t  | 0..1MB              | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
+ * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..L1 size          | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)   | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
@@ -671,10 +671,10 @@ FORCE_INLINE void noc_async_read_set_state(uint64_t src_noc_addr, uint8_t noc = 
  * | Argument                          | Description                                        | Data type | Valid range         | required |
  * |-----------------------------------|----------------------------------------------------|-----------|-------------------- |----------|
  * | src_local_l1_addr                 | Address in local L1 memory on source core          | uint32_t  | 0..1MB              | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
- * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB              | True     |
+ * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..L1 size          | True     |
+ * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..L1 size          | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
+ * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
  * | skip_cmdbuf_chk (template arg)    | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
  *
  * Set skip_cmdbuf_chk only when read_cmd_buf is known to be ready: on the first call after
@@ -789,8 +789,8 @@ inline void noc_async_read_set_pcie_state(uint64_t src_noc_addr, uint8_t noc = n
  * | Argument          | Description                                        | Data type | Valid range                      | required |
  * |-------------------|----------------------------------------------------|-----------|-----------------------------------|----------|
  * | src_noc_addr      | PCIe-routed NOC address                            | uint64_t  | Results of a PCIe NOC encoding   | True     |
- * | dst_local_l1_addr | Address in local L1 memory                         | uint32_t  | 0..1MB                           | True     |
- * | size              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
+ * | dst_local_l1_addr | Address in local L1 memory                         | uint32_t  | 0..L1 size                       | True     |
+ * | size              | Size of data transfer in bytes                     | uint32_t  | 0..L1 size                       | True     |
  * | noc               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                | False    |
  */
 // clang-format on
@@ -843,9 +843,9 @@ void noc_async_read_inc_num_issued(std::uint32_t num_issued_reads_inc, uint8_t n
  *
  * | Argument                               | Description                                            | Type     | Valid Range                      | Required |
  * |----------------------------------------|--------------------------------------------------------|----------|----------------------------------|----------|
- * | src_local_l1_addr                      | Source address in local L1 memory                      | uint32_t | 0..1MB                           | True     |
+ * | src_local_l1_addr                      | Source address in local L1 memory                      | uint32_t | 0..L1 size                       | True     |
  * | dst_noc_addr                           | Encoding of the destination NOC location (x,y)+address | uint64_t | Results of \a get_noc_addr calls | True     |
- * | size                                   | Size of data transfer in bytes                         | uint32_t | 0..1MB                           | True     |
+ * | size                                   | Size of data transfer in bytes                         | uint32_t | 0..NOC_MAX_BURST_SIZE            | True     |
  * | noc                                    | Which NOC to use for the transaction                   | uint8_t  | 0 to NUM_NOCS - 1                | False    |
  * | vc                                     | Which VC to use for the transaction                    | uint32_t | 0-3 (Unicast VCs)                | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                     | bool     | true or false                    | False    |
@@ -878,9 +878,9 @@ FORCE_INLINE void noc_async_write_one_packet(
  *
  * | Argument                               | Description                                             | Type     | Valid Range                      | Required |
  * |----------------------------------------|---------------------------------------------------------|----------|----------------------------------|----------|
- * | src_local_l1_addr                      | Source address in local L1 memory                       | uint32_t | 0..1MB                           | True     |
+ * | src_local_l1_addr                      | Source address in local L1 memory                       | uint32_t | 0..L1 size                       | True     |
  * | dst_noc_addr                           | Encoding of the destination NOC location (x,y)+address  | uint64_t | Results of \a get_noc_addr calls | True     |
- * | size                                   | Size of data transfer in bytes                          | uint32_t | 0..1MB                           | True     |
+ * | size                                   | Size of data transfer in bytes                          | uint32_t | 0..L1 size                       | True     |
  * | noc                                    | Which NOC to use for the transaction                    | uint8_t  | 0 to NUM_NOCS - 1                | False    |
  * | max_page_size (template argument)      | Maximum size of a single transaction in bytes           | uint32_t | Any uint32_t number              | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                      | bool     | true or false                    | False    |
@@ -960,9 +960,9 @@ FORCE_INLINE void noc_async_write_multicast_one_packet(
  *
  * | Argument                          | Description                                                              | Type     | Valid Range                                | Required |
  * |-----------------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
- * | src_local_l1_addr                 | Source address in local L1 memory                                        | uint32_t | 0..1MB                                     | True     |
+ * | src_local_l1_addr                 | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
  * | dst_noc_addr_multicast            | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
- * | size                              | Size of data transfer in bytes                                           | uint32_t | 0..1MB                                     | True     |
+ * | size                              | Size of data transfer in bytes                                           | uint32_t | 0..L1 size                                 | True     |
  * | num_dests                         | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores -1)                    | True     |
  * | linked                            | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                               | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
@@ -1003,7 +1003,7 @@ inline void noc_async_write_multicast(
  * | Argument                       | Description                                            | Data type | Valid range                      | required |
  * |--------------------------------|--------------------------------------------------------|-----------|----------------------------------|----------|
  * | dst_noc_addr                   | Encoding of the destination NOC location (x,y)+address | uint64_t  | Results of \a get_noc_addr calls | True     |
- * | size                           | Size of data transfer in bytes                         | uint32_t  | 0..1MB                           | True     |
+ * | size                           | Size of data transfer in bytes                         | uint32_t  | 0..NOC_MAX_BURST_SIZE            | True     |
  * | noc                            | Which NOC to use for the transaction                   | uint8_t   | 0 to NUM_NOCS - 1                | False    |
  * | vc                             | Which VC to use for the transaction                    | uint8_t   | 0-3                              | False    |
  * | posted (template argument)     | Whether the write is posted (i.e. no ack required)     | bool      | true or false                    | False    |
@@ -1029,7 +1029,7 @@ FORCE_INLINE void noc_async_write_one_packet_set_state(
  *
  * | Argument                       | Description                                        | Data type | Valid range   | required |
  * |--------------------------------|----------------------------------------------------|-----------|---------------|----------|
- * | src_local_l1_addr              | Address in local L1 memory on source core          | uint32_t  | 0..1MB        | True     |
+ * | src_local_l1_addr              | Address in local L1 memory on source core          | uint32_t  | 0..L1 size    | True     |
  * | dst_local_l1_addr              | Address in local L1 memory on destination core     | uint32_t  | 0..1MB        | True     |
  * | noc                            | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1 | False    |
  * | posted (template argument)     | Whether the write is posted (i.e. no ack required) | bool      | true or false | False    |
@@ -1101,9 +1101,9 @@ FORCE_INLINE void noc_async_write_set_state(
  *
  * | Argument                            | Description                                        | Data type | Valid range         | required |
  * |-------------------------------------|----------------------------------------------------|-----------|---------------------|----------|
- * | src_local_l1_addr                   | Address in local L1 memory on source core          | uint32_t  | 0..1MB              | True     |
+ * | src_local_l1_addr                   | Address in local L1 memory on source core          | uint32_t  | 0..L1 size          | True     |
  * | dst_local_l1_addr                   | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
- * | size                                | Size of data transfer in bytes                     | uint32_t  | 0..1MB              | True     |
+ * | size                                | Size of data transfer in bytes                     | uint32_t  | 0..L1 size          | True     |
  * | noc                                 | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | posted (template argument)          | Whether the write is posted (i.e. no ack required) | bool      | true or false       | False    |
  * | update_counter (template argument)  | Whether to increment write counters                | bool      | true or false       | False    |
@@ -1228,9 +1228,9 @@ inline bool noc_cmd_bufs_mid_clear([[maybe_unused]] uint8_t noc = noc_index) {
  *
  * | Argument            | Description                             | Data type   | Valid range                        | required   |
  * |---------------------|-----------------------------------------|-------------|------------------------------------|------------|
- * | src_local_l1_addr   | Source address in local L1 memory       | uint32_t    | 0..1MB                             | True       |
+ * | src_local_l1_addr   | Source address in local L1 memory       | uint32_t    | 0..L1 size                         | True       |
  * | dst_noc_addr        | PCIe-routed NOC address                 | uint64_t    | Results of a PCIe NOC encoding     | True       |
- * | size                | Size of data transfer in bytes          | uint32_t    | 0..1MB                             | True       |
+ * | size                | Size of data transfer in bytes          | uint32_t    | 0..L1 size                         | True       |
  * | noc                 | Which NOC to use for the transaction    | uint8_t     | 0 to NUM_NOCS - 1                  | False      |
  */
 // clang-format on
@@ -1265,7 +1265,7 @@ inline void noc_async_write_pcie(
  * |------------------------------|--------------------------------------|-----------|------------------------------------------------|----------|
  * | id                           | Page id                              | uint32_t  | Any uint32_t number                            | True     |
  * | addrgen                      | Address generator object             | AddrGen   | N/A                                            | True     |
- * | dst_local_l1_addr            | Address in local L1 memory           | uint32_t  | 0..1MB                                         | True     |
+ * | dst_local_l1_addr            | Address in local L1 memory           | uint32_t  | 0..L1 size                                     | True     |
  * | offset                       | Custom address offset                | uint32_t  | 0..1MB                                         | False    |
  * | noc                          | Which NOC to use for the transaction | uint8_t   | 0 to NUM_NOCS - 1                              | False    |
  * | AddrGen (template parameter) | Address generator class              | typename  | Any AddrGen class in \a dataflow_api_addrgen.h | True     |
@@ -1438,7 +1438,7 @@ FORCE_INLINE void noc_async_read_page(
  * |-----------------------------------------|---------------------------------------------------------|-----------|------------------------------------------------|----------|
  * | id                                      | Page id                                                 | uint32_t  | Any uint32_t number                            | True     |
  * | addrgen                                 | Address generator object                                | AddrGen   | N/A                                            | True     |
- * | src_local_l1_addr                       | Address in local L1 memory                              | uint32_t  | 0..1MB                                         | True     |
+ * | src_local_l1_addr                       | Address in local L1 memory                              | uint32_t  | 0..L1 size                                     | True     |
  * | size                                    | Size of data in bytes                                   | uint32_t  | 0..NOC_MAX_BURST_SIZE MB                       | False    |
  * | offset                                  | Custom address offset                                   | uint32_t  | 0..1MB                                         | False    |
  * | noc                                     | Which NOC to use for the transaction                    | uint8_t   | 0 to NUM_NOCS - 1                              | False    |
@@ -1646,7 +1646,7 @@ FORCE_INLINE void noc_async_write_page(
  * |----------------------------|--------------------------------------------------|----------------|----------------------------------------------------------|----------|
  * | shard_id                   | Row-major index of a shard in the sharded tensor | uint32_t       | Any uint32_t number                                      | True     |
  * | s                          | TensorAccessor object                            | TensorAccessor | Any TensorAccessor object, refer to \a tensor_accessor.h | True     |
- * | dst_local_l1_addr          | Destination address in local L1 memory           | uint32_t       | 0..1MB                                                   | True     |
+ * | dst_local_l1_addr          | Destination address in local L1 memory           | uint32_t       | 0..L1 size                                               | True     |
  * | noc                        | Which NOC to use for the transaction             | uint8_t        | 0 to NUM_NOCS - 1                                        | False    |
  * | DSpec (template parameter) | DistributionSpec type                            | typename       | Deduced from s                                           | False    |
  */
@@ -1685,7 +1685,7 @@ FORCE_INLINE void noc_async_read_shard(
  * |-----------------------------|----------------------------------------------------|----------------|----------------------------------------------------------|----------|
  * | shard_id                    | Row-major index of a shard in the sharded tensor   | uint32_t       | Any uint32_t number                                      | True     |
  * | s                           | TensorAccessor object                              | TensorAccessor | Any TensorAccessor object, refer to \a tensor_accessor.h | True     |
- * | src_local_l1_addr           | Source address in local L1 memory                  | uint32_t       | 0..1MB                                                   | True     |
+ * | src_local_l1_addr           | Source address in local L1 memory                  | uint32_t       | 0..L1 size                                               | True     |
  * | noc                         | Which NOC to use for the transaction               | uint8_t        | 0 to NUM_NOCS - 1                                        | False    |
  * | DSpec (template parameter)  | DistributionSpec type                              | typename       | Any DistributionSpec object                              | False    |
  * | posted (template parameter) | Whether the write is posted (i.e. no ack required) | bool           | true or false                                            | False    |
@@ -1741,7 +1741,7 @@ FORCE_INLINE uintptr_t get_semaphore(uint32_t semaphore_id) {
  *
  * | Argument               | Description                          | Type     | Valid Range                     | Required |
  * |------------------------|--------------------------------------|----------|---------------------------------|----------|
- * | src_local_l1_addr      | Source address in local L1 memory    | uint32_t | 0..1MB                          | True     |
+ * | src_local_l1_addr      | Source address in local L1 memory    | uint32_t | 0..L1 size                      | True     |
  * | dst_noc_addr           | Destination NOC address              | uint64_t | Results of \a get_noc_addr call | True     |
  * | noc                    | Which NOC to use for the transaction | uint8_t  | 0 to NUM_NOCS - 1               | False    |
  */
@@ -1801,7 +1801,7 @@ inline void noc_semaphore_set_remote(
  *
  * | Argument               | Description                                                              | Type     | Valid Range                                | Required |
  * |------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
- * | src_local_l1_addr      | Source address in local L1 memory                                        | uint32_t | 0..1MB                                     | True     |
+ * | src_local_l1_addr      | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
  * | dst_noc_addr_multicast | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
  * | num_dests              | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores - 1)                   | True     |
  * | linked                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
@@ -1868,7 +1868,7 @@ inline void noc_semaphore_set_multicast(
  *
  * | Argument               | Description                                                              | Type     | Valid Range                                | Required |
  * |------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
- * | src_local_l1_addr      | Source address in local L1 memory                                        | uint32_t | 0..1MB                                     | True     |
+ * | src_local_l1_addr      | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
  * | dst_noc_addr_multicast | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
  * | num_dests              | Number of destinations that the multicast source is targeting (including self)  | uint32_t | 0..(number of cores)                       | True     |
  * | linked                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
@@ -1924,9 +1924,9 @@ inline void noc_semaphore_set_multicast_loopback_src(
  *
  * | Argument                          | Description                                                              | Type     | Valid Range                                | Required |
  * |-----------------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
- * | src_local_l1_addr                 | Source address in local L1 memory                                        | uint32_t | 0..1MB                                     | True     |
+ * | src_local_l1_addr                 | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
  * | dst_noc_addr_multicast            | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
- * | size                              | Size of data transfer in bytes                                           | uint32_t | 0..1MB                                     | True     |
+ * | size                              | Size of data transfer in bytes                                           | uint32_t | 0..L1 size                                 | True     |
  * | num_dests                         | Number of destinations that the multicast source is targeting (including self) | uint32_t | 0..(number of cores)                       | True     |
  * | linked                            | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                               | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
@@ -2158,7 +2158,7 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..L1 size   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2187,7 +2187,7 @@ void noc_semaphore_wait(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..L1 size         | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2216,7 +2216,7 @@ void noc_semaphore_wait_min(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val)
  *
  * | Argument  | Description                             | Type     | Valid Range        |Required |
  * |-----------|-----------------------------------------|----------|--------------------|---------|
- * | sem_addr  | Semaphore address in local L1 memory    | volatile uint32_t* | 0..1MB   | True    |
+ * | sem_addr  | Semaphore address in local L1 memory    | volatile uint32_t* | 0..L1 size   | True    |
  * | val       | Value to set the semaphore to           | uint32_t | Any uint32_t value | True    |
  */
 // clang-format on
@@ -2794,9 +2794,9 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  *
  * | Argument                           | Description                                        | Data type | Valid range   | required |
  * |------------------------------------|----------------------------------------------------|-----------|---------------|----------|
- * | src_local_l1_addr                  | Address in local L1 memory on source core          | uint32_t  | 0..1MB        | True     |
+ * | src_local_l1_addr                  | Address in local L1 memory on source core          | uint32_t  | 0..L1 size    | True     |
  * | dst_local_l1_addr                  | Address in local L1 memory on destination core     | uint32_t  | 0..1MB        | True     |
- * | size                               | Size of the data transfer in bytes                 | uint32_t  | 0..1MB        | True     |
+ * | size                               | Size of the data transfer in bytes                 | uint32_t  | 0..NOC_MAX_BURST_SIZE | True     |
  * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
  * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
  * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 to NUM_NOCS - 1 | False    |

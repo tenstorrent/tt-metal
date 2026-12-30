@@ -110,7 +110,7 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 
 | Config | LLK on Quasar | Class |
 |---|---|---|
-| Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in the LLK (int32 add/mul compile, matrix `✓!`), but the Metal 2.0 factory would unpack Int32 through SrcA, which Quasar does not support — see §2 and §7 | **B** — op-side work: the factory needs unpack-to-Dest for `Int32`. Until then the `is_scalar` branch excludes every int32 op, and the native gate refuses int32 by dtype |
+| Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in the LLK (int32 add/mul compile, matrix `✓!`), but the Metal 2.0 factory would unpack Int32 through SrcA, which Quasar does not support — see §2 and §7 | **B** — op-side work: the factory needs unpack-to-Dest for `Int32`. Until then the `is_scalar` branch excludes every int32 op, and the native gate admits int32 only as a plain tensor-tensor add (§2) |
 | where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
 | Row-major (non-TILE) in/out | capable — the front end tilizes | **runs through the front end**: a `ttnn.experimental.quasar` binary op tilizes each row-major operand (the Quasar `to_layout`), runs the TILE op, and untilizes the result when both operands are row-major (a scalar counts as row-major). That is 4 programs for tensor-tensor and 3 for tensor-scalar. A preallocated output beside row-major inputs stays refused, as in production. The device op takes TILE operands only; native row-major kernels are a follow-up |
 | Non-32×32 tile | — | not a gap: production `binary_ng` refuses it too |
@@ -132,13 +132,16 @@ Quasar"). Per-op LLK status is in the **matrix** (Table 1) — not re-listed her
 | bf8_b / bf4_b (block-float), uint32 / uint16 | host format validator throws — not in Quasar's format set (MX/microscaling) | `format` |
 | Integer / float SFPU ops outside the native slice (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, isclose, quant) | xlogy: the JIT compile fails (the Quasar `calculate_sfpu_binary` has no XLOGY). fmod, isclose and remainder beside a tensor b: the kernel did not build on the Metal 2.0 factory (the census above); the cause is not found. The int32 ops and quant never reach the factory: the gate refuses int32 (below) and quantization | `kernel` (xlogy) · `broken?` (fmod, isclose, remainder) · static `✓` (the others) |
 
-int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). int32 add/mul
-still cannot run: the factory's `set_unpack_mode` sets unpack-to-Dest only for `Float32`, so Int32 would unpack
-through SrcA, which Quasar does not support (32-bit data unpacks only to Dest or SrcS). With the int32 refusal
-lifted, ttsim v1.18.0 stops every int32 add and multiply, tensor and scalar, with `UnimplementedFunctionality:
-check_unpack_formats` (2026-12-15). **Both gate branches exclude int32** — the tensor-tensor no-broadcast branch
-and the tensor-scalar `is_scalar` branch (§7) — and the native gate refuses int32 by dtype, so `int32 == int32`
-raises a clean "not supported" error. int32 stays refused until the factory sets unpack-to-Dest for `Int32`.
+int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). One int32
+config runs: a plain tensor-tensor add (no broadcast, no scalar, no activation) passes the native gate and runs as
+an SFPU op type on SrcS, L1 to L1, so nothing unpacks through SrcA (`test_int32_add_route`). Every other int32
+add and every int32 multiply still cannot run: the Metal 2.0 factory's `set_unpack_mode` sets unpack-to-Dest only
+for `Float32`, so Int32 would unpack through SrcA, which Quasar does not support (32-bit data unpacks only to Dest
+or SrcS). With the int32 refusal lifted, ttsim v1.18.0 stops every int32 add and multiply on that factory, tensor
+and scalar, with `UnimplementedFunctionality: check_unpack_formats` (2026-12-15). **Both Metal 2.0 gate branches
+exclude int32** — the tensor-tensor no-broadcast branch and the tensor-scalar `is_scalar` branch (§7) — and the
+native gate refuses every int32 config but the plain add, so those raise a clean "not supported" error. They stay
+refused until the factory sets unpack-to-Dest for `Int32`.
 **Gate hygiene is done:** on Quasar the native gate is the
 boundary, so a refused op raises "not supported" before any build (PR #67698).
 
@@ -183,8 +186,8 @@ the no-broadcast path (`test_binary_ng_quasar_native.py`).
 The max/min pair is deliberately kept symmetric in the test table: they share one ckernel
 (`binary_max_min.h`), are both always-SFPU, and get identical gate treatment, so covering one and not the
 other would leave a gate-admitted op silently unvalidated. Still uncovered:
-- `add_int` / `mul_int` (int32) — blocked because the factory cannot unpack Int32 on Quasar (§2), not by
-  coverage.
+- `add_int` / `mul_int` (int32) — beyond the plain tensor-tensor add (§2), blocked because the factory cannot
+  unpack Int32 on Quasar (§2), not by coverage.
 - `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
   gate-blocked → §1, class B.
 
@@ -318,8 +321,8 @@ tensor and a scalar never subtile-broadcasts (`SubtileBroadcastType::NONE` alway
     the derived RHS format is int32 == `a`). But the factory sets unpack-to-Dest only for `Float32`, so Int32 would
     unpack through SrcA, which Quasar does not support. With the refusal lifted, ttsim v1.18.0 stops scalar add and
     multiply with `UnimplementedFunctionality: check_unpack_formats` (2026-12-15). So the `is_scalar` branch
-    excludes every int32 op, as the tensor-tensor no-broadcast branch does (§2), and the native gate refuses int32
-    by dtype.
+    excludes every int32 op, as the tensor-tensor no-broadcast branch does (§2), and the native gate admits int32
+    only as a plain tensor-tensor add.
   - **maximum / minimum tensor-scalar** — not deferred: they run on Quasar. Their `ttnn.experimental.quasar`
     scalar overloads (`binary_composite_op.cpp`) route through `ttnn::operations::unary::detail::unary_impl` with
     `UnaryOpType::MAXIMUM`/`MINIMUM` and never call `invoke_binary_ng`, so this factory is never consulted for
@@ -361,8 +364,9 @@ define.
 
 1. **Unpack Int32 to Dest** (§2, §7) — int32 needs unpack-to-Dest for `Int32` in the factory that runs it. The
    Metal 2.0 factory's `set_unpack_mode` sets it only for `Float32`, so Int32 would unpack through SrcA, which
-   Quasar does not support; both of its gate branches exclude int32, and the native gate refuses int32 by dtype.
-   Then validate int32 add and multiply on ttsim and lift the refusal.
+   Quasar does not support; both of its gate branches exclude int32, and the native gate admits int32 only as a
+   plain tensor-tensor add, which runs on SrcS (§2). Then validate the other int32 adds and multiply on ttsim and
+   lift the refusal.
 2. **Remaining class-(C) coverage** (§5) — int `add`/`mul`, once int32 runs and is validated (Priority 1). No LLK
    work.
 3. ~~**Reroute `maximum`/`minimum` tensor-scalar**~~ (§7) — obsolete. Their `ttnn.experimental.quasar`

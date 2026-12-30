@@ -2276,6 +2276,7 @@ _UNARY_VECTOR_MODES = {
     MathOperation.Gelu: [VectorMode.RC],
     MathOperation.GeluTanh: [VectorMode.RC],
     MathOperation.Log: [VectorMode.RC],
+    MathOperation.Lrelu: [VectorMode.RC],
     MathOperation.Prelu: [VectorMode.RC],
     MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
     MathOperation.Rsqrt: [VectorMode.RC],
@@ -2341,8 +2342,8 @@ def test_eltwise_unary_sfpu_vector_mode(
     )
 
 
-# The ops that are llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Prelu]
+# The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
+_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
