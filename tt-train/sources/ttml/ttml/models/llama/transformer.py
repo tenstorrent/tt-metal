@@ -15,6 +15,11 @@ from ttml.modules import AbstractModuleBase, Parameter, RunMode, LinearLayer, Co
 from .gqattn import GroupedQueryAttention
 from ttml.parallel import TPStrategy, mark_partial
 
+# The fused gate+up projection's segments in row order, the order swiglu_packed reads them in. The layer's
+# fused_segments declaration and the HF loader take the order from here, and
+# tt-train/tests/python/test_fused_projections.py checks the declaration against swiglu_packed.
+GATE_UP_SEGMENTS = ("gate", "up")
+
 
 def compute_swiglu_intermediate_size(hidden_size: int, multiple_of: int = 256) -> int:
     """Compute the default MLP intermediate size for Llama.
@@ -88,7 +93,8 @@ class LlamaMLP(AbstractModuleBase):
         # [gate_0 | up_0 | gate_1 | up_1 | ...] and its row order changes with the TP size.
         # ttml.checkpointing re-shards it without knowing this order
         # (https://github.com/tenstorrent/tt-metal/issues/60900); ttml.distributed_checkpointing knows it from the
-        # fused_segments declared below.
+        # fused_segments declared on both paths below.
+        gate_up_segments = tuple((name, intermediate_size) for name in GATE_UP_SEGMENTS)
         gate_up_size = 2 * intermediate_size
 
         # Each device's gate|up half is I/tp wide and must stay tile-aligned, or the packed
@@ -112,8 +118,7 @@ class LlamaMLP(AbstractModuleBase):
                 gather_output=False,
                 sequence_parallel=sequence_parallel,
                 axis_name="tp",
-                # Global segment sizes of the fused [gate | up] weight, so checkpoints can reshard it across TP sizes.
-                fused_segments=(intermediate_size, intermediate_size),
+                fused_segments=gate_up_segments,
             )
             self.w2 = RowParallelLinear(
                 intermediate_size,
@@ -128,6 +133,7 @@ class LlamaMLP(AbstractModuleBase):
                 embedding_size,
                 gate_up_size,
                 False,
+                fused_segments=gate_up_segments,
             )
             self.w2 = LinearLayer(
                 intermediate_size,

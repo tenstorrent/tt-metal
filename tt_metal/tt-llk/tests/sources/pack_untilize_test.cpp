@@ -82,7 +82,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, TEST_FACE_R_DIM, TEST_FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            // Built in place from the compile-time sizes so the shape folds; passing tensor_shape reloads it from the stack.
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces),
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces));
         PROFILER_SYNC();
     }
 
@@ -242,8 +248,15 @@ constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNT
 
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
-    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_wrapper_<
+        BLOCK_CT_DIM,
+        FULL_CT_DIM,
+        false /* diagonal */,
+        false /* narrow_row */,
+        TILE_C_DIM,
+        TILE_DST_CT_OFFSET,
+        false /* dense */,
+        is_fp32_dest_acc_en>(output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)

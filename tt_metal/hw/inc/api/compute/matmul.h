@@ -116,8 +116,8 @@ ALWI void matmul_init(
     const std::uint32_t transpose = 0,
     std::uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
-#ifndef ARCH_QUASAR
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#ifndef ARCH_QUASAR
     MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose)));
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose)));
 #else
@@ -130,18 +130,22 @@ ALWI void matmul_init(
 /**
  * (Quasar) Undo the automatic MxFp4 -> MxFp4_2x_B src-format selection applied by matmul_init.
  *
- * matmul_init overrides an MxFp4 operand's unpacker OUT_DATA_FORMAT to the 2x-packed MxFp4_2x_B,
- * diverging from the op-agnostic unpack_dst_format[] table. That override PERSISTS: the non-matmul
- * unpack inits do not reprogram OUT_DATA_FORMAT, and reconfig_data_format is silently skipped for a
- * same-format operand. There is one exception, in a kernel that unpacks to a 32-bit DEST. In such a
- * kernel, each init that unpacks an operand into SrcB sets unpacker 1 to that operand's format, and so
- * do copy_init, pack_untilize_init and transpose_init of an operand that takes the SrcA route.
- * Unpacker 0 still needs mm_uninit.
- * The ALU src formats need no undo: every FPU math init programs its own.
- * So a kernel that feeds the SAME MxFp4 buffer to matmul and then
- * to a non-matmul op (datacopy/SFPU/eltwise) MUST call mm_uninit(in0, in1) after the matmuls and
- * before the next op, or that op will keep unpacking the buffer as MxFp4_2x_B and produce garbage.
+ * Base Quasar (8-row): matmul_init overrides an MxFp4 operand's unpacker OUT_DATA_FORMAT to the 2x-packed MxFp4_2x_B,
+ * diverging from the op-agnostic unpack_dst_format[] table. That override PERSISTS: the non-matmul unpack inits do
+ * not reprogram OUT_DATA_FORMAT, and reconfig_data_format is silently skipped for a same-format operand. There is one
+ * exception, in a kernel that unpacks to a 32-bit DEST. In such a kernel, each init that unpacks an operand into SrcB
+ * sets unpacker 1 to that operand's format, and so do copy_init, pack_untilize_init and transpose_init of an operand
+ * that takes the SrcA route. Unpacker 0 still needs mm_uninit. The ALU src formats need no undo: every FPU math init
+ * programs its own. So a kernel that feeds the SAME MxFp4 buffer to matmul and then to a non-matmul op
+ * (datacopy/SFPU/eltwise) MUST call mm_uninit(in0, in1) after the matmuls and before the next op, or that op will
+ * keep unpacking the buffer as MxFp4_2x_B and produce garbage.
+ * 4-row variant: it has no MxFp4_2x formats, so matmul_init keeps an MxFp4 operand on the table format (Float16_b),
+ * there is nothing to undo, and mm_uninit compiles to an empty body. Calling it there is harmless, so the call can
+ * stay in kernels that build for both variants.
  * A no-op on non-MxFp4 operands and on non-Quasar architectures.
+ *
+ * Known limit: the 4-row MxFp4 matmul has only been compiled; it has not run on the emulator or on hardware.
+ * A transposed MxFp4 operand is rejected by an LLK_ASSERT on both variants.
  *
  * | Argument  | Description                                            | Type     | Valid Range | Required |
  * |-----------|--------------------------------------------------------|----------|-------------|----------|
@@ -230,8 +234,8 @@ ALWI void matmul_block_init(
     std::uint32_t kt_dim = 1,
     std::uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
-#ifndef ARCH_QUASAR
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
     MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE, row_mop>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
 #ifdef ARCH_BLACKHOLE
@@ -287,8 +291,8 @@ ALWI void matmul_block(
     std::uint32_t kt_dim,
     std::uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
-#ifndef ARCH_QUASAR
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_AB_matmul(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
 #ifdef ARCH_BLACKHOLE
     // Dynamic throttling is only available on Blackhole architecture

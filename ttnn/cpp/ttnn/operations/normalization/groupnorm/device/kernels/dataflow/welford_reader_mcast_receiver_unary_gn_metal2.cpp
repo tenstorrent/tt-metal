@@ -16,6 +16,9 @@
 #include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
+#ifdef GN_RUNTIME_SIZE_ARGS
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#endif
 
 void kernel_main() {
     constexpr std::uint32_t num_batch_group = get_arg(args::num_batch_group);
@@ -25,22 +28,32 @@ void kernel_main() {
     constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
     const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
-    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr std::uint32_t tile_height = get_arg(args::tile_height);
     constexpr std::uint32_t tile_width = get_arg(args::tile_width);
-
-    constexpr std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
-
-    constexpr std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
-
-    constexpr std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    const std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
-    constexpr std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
-
-    const auto start_id = get_arg(args::start_id);
     const auto num_channels_tiles = get_arg(args::num_channels_tiles);
+#ifdef GN_RUNTIME_SIZE_ARGS
+    const std::uint32_t pad_row_first_page = get_arg(args::pad_row_first_page);
+    const std::uint32_t pad_row_valid_rows = get_arg(args::pad_row_valid_rows);
+    // This core's tile rows, split as the host splits them (runtime_length.hpp), by the core's
+    // slot in its group and its column of the channels, both fixed when the program is built.
+    const auto [first_row, end_row] = ttnn::runtime_length::balanced_range(
+        get_arg(args::tile_row_slot), get_arg(args::num_tile_rows), get_arg(args::num_mcast_cores));
+    const std::uint32_t per_core_M = end_row - first_row;
+    const std::uint32_t block_h = per_core_M;
+    const std::uint32_t num_tiles_per_batch = per_core_M * num_channels_tiles;
+    const std::uint32_t num_rows_per_group = per_core_M * tile_height;
+    const std::uint32_t start_id = (first_row * num_channels_tiles) + (per_core_N * get_arg(args::channel_slot));
+#else
+    const std::uint32_t per_core_M = get_arg(args::per_core_M);
+    const std::uint32_t block_h = get_arg(args::block_h);
+    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const auto start_id = get_arg(args::start_id);
+#endif
 
     const auto mcast_sender_noc_x = get_arg(args::mcast_sender_noc_x);
     const auto mcast_sender_noc_y = get_arg(args::mcast_sender_noc_y);
@@ -122,11 +135,11 @@ void kernel_main() {
     }
 #endif
 
-    constexpr std::uint32_t out_block_h_normal = block_h / num_out_blocks;
+    const std::uint32_t out_block_h_normal = block_h / num_out_blocks;
     std::uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     std::uint32_t out_block_h_last = out_block_h_normal;
-    if constexpr (block_h % num_out_blocks != 0) {
+    if (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = block_h % num_out_blocks;
@@ -166,12 +179,22 @@ void kernel_main() {
                         input_ring_end,
                         start_id + index_b_offset + mt_offset,
                         num_channels_tiles,
-                        out_block_h_actual);
+                        out_block_h_actual
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        ,
+                        pad_row_first_page,
+                        pad_row_valid_rows
+#endif
+                    );
                     mt_offset += out_block_h_actual * num_channels_tiles;
                 } else
 #endif
                 {
                     for (std::uint32_t mt = 0; mt < out_block_h_actual; ++mt) {
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        const bool pad_row = start_id + index_b_offset + mt_offset >= pad_row_first_page &&
+                                             pad_row_valid_rows < tile_height;
+#endif
                         for (std::uint32_t nt = 0; nt < per_core_N; ++nt) {
                             dfb_in0.reserve_back(1);
                             const std::uint32_t l1_write_addr = dfb_in0.get_write_ptr();
@@ -182,6 +205,15 @@ void kernel_main() {
                                 {.page_id = start_id + index_b_offset + mt_offset + nt},
                                 {});
                             noc.async_read_barrier();
+#ifdef GN_RUNTIME_SIZE_ARGS
+                            // Only bfloat16 and float32 tiles are zeroed. The
+                            // fused op uses bfloat16.
+                            if constexpr (src0_tile_bytes == 32 * 32 * 2 || src0_tile_bytes == 32 * 32 * 4) {
+                                if (pad_row) {
+                                    zero_tile_rows_from<src0_tile_bytes / (32 * 32)>(l1_write_addr, pad_row_valid_rows);
+                                }
+                            }
+#endif
                             dfb_in0.push_back(1);
                             if constexpr (welford_fp32_alias) {
                                 // Mirror the push on the shared-SRAM alias; the read above filled both
@@ -213,6 +245,10 @@ void kernel_main() {
 #ifdef WELFORD_SFPU_LOCAL_COMBINE
             const auto local_result =
                 make_welford_stats(p_local_means[0], p_local_vars[0], num_channels_per_group * num_rows_per_group);
+#elif defined(GN_RUNTIME_SIZE_ARGS)
+            static_assert(!stats_is_fp32, "GN_RUNTIME_SIZE_ARGS supports bf16 stats only");
+            const auto local_result = combine_welford_stats<local_stride>(
+                p_local_means, p_local_vars, tile_width, num_channels_per_group * num_rows_per_group / tile_width);
 #else
             const auto local_result = combine_welford_stats<
                 tile_width,

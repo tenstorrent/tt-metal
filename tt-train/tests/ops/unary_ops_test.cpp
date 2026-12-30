@@ -157,7 +157,7 @@ TEST_F(UnaryOpsTest, LogSoftmax) {
     std::vector<float> test_data = {-0.1F, -0.2F, -0.3F, -0.4F, 0.F, -0.2F, -0.3F, -0.4F};
     auto tensor = core::from_vector(test_data, ttnn::Shape({2, 1, 1, 4}), device);
     auto tensor_ptr = autograd::create_tensor(tensor, /* requires_grad */ true);
-    auto result = log_softmax_moreh(tensor_ptr, 3);
+    auto result = log_softmax(tensor_ptr, 3);
     auto result_data = core::to_vector(result->get_value());
     std::vector<float> expected_data = {
         -1.24253553F, -1.34253553F, -1.44253553F, -1.54253553F, -1.17244159F, -1.37244159F, -1.47244159F, -1.57244159F};
@@ -168,10 +168,12 @@ TEST_F(UnaryOpsTest, LogSoftmax) {
 
     result->backward();
     auto tensor_grad = core::to_vector(tensor_ptr->get_grad());
-    std::vector<float> expected_grad = {-0.156F, -0.03906F, 0.05078F, 0.1406F, -0.25F, -0.0156F, 0.07421F, 0.16406F};
+    // backward() seeds the output gradient with ones, so the input gradient is 1 - 4 * softmax(row).
+    std::vector<float> expected_grad = {
+        -0.15461F, -0.04473F, 0.05469F, 0.14465F, -0.23844F, -0.01395F, 0.08254F, 0.16985F};
     EXPECT_EQ(tensor_grad.size(), expected_grad.size());
     for (uint32_t idx = 0; idx < tensor_grad.size(); ++idx) {
-        EXPECT_NEAR(tensor_grad[idx], expected_grad[idx], 2e-2F);
+        EXPECT_NEAR(tensor_grad[idx], expected_grad[idx], 1e-2F);
     }
 }
 

@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
-#include <vector>
 
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -42,13 +41,11 @@ struct AllToAllMatmulParams {
     // Converse only: the output is (1, 1, T*G, H/G*V), this chip's heads concatenated along the width
     // (nlp_concat_heads of the per-head (1, H/G, T*G, V) output).
     bool concat_heads = false;
-    // L1 addresses of the caller's global semaphores (from all_to_all_matmul_resources), in the order the factory reads
-    // them: forward: arrival[slots_per_core_max], ready[n_ready], then rope (q-stem only); converse: ready, done,
-    // counters[heads_per_core]. Kernels take them as runtime args, which a program-cache hit does not refresh, so they
-    // are part of the key: resources at other addresses get their own program.
-    std::vector<uint32_t> semaphore_addresses;
-    // Forward only: the cores the program may use (every worker core when empty), e.g. one sub-device's. The forward
-    // entries always take it from the resources, whose semaphores sit on those cores.
+    // L1 address of the caller's ready_semaphore, the op's only state across calls (the ports' / fabric_tx cores' ready
+    // handshake; everything else is the call's program's). Kernels take it as a runtime arg, which a program-cache hit
+    // does not refresh, so it is part of the key: a semaphore at another address gets its own program.
+    uint32_t ready_semaphore_address = 0;
+    // Forward only: the cores the program may use (every worker core when empty), e.g. one sub-device's.
     std::optional<tt::tt_metal::CoreRangeSet> core_grid;
 
     bool is_converse() const { return in_dim == 2 && out_dim == 1; }

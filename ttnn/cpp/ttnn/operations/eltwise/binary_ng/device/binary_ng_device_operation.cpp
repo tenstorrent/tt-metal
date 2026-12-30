@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <bit>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -48,17 +49,22 @@ void validate_fast_and_approximate_mode(
 bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
     using enum BinaryOpType;
     using enum DataType;
+    // The FPU reads a float32 operand through a source register with 10 mantissa bits. When the other operand is a
+    // narrower float, the SFPU keeps the float32 operand exact.
+    const bool mixed_fp32 = binary::dtype_policy::is_mixed_float_pair(a, b) && (a == FLOAT32 || b == FLOAT32);
     switch (val) {
         case RSUB:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode || mixed_fp32 ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case ADD:
         case SUB:
-            return !fast_and_approximate_mode ||
+            return !fast_and_approximate_mode || mixed_fp32 ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case LOGICAL_AND:
         case LOGICAL_OR:
-        case LOGICAL_XOR:
-        case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case LOGICAL_XOR: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case SQUARED_DIFFERENCE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case MUL:
             return !fast_and_approximate_mode ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
@@ -70,16 +76,21 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         // output take the fp32 body rather than the narrow one. Left on the composed
         // EXP/ADD/LOG route, all of them overflow exactly where the fused kernels do not.
         case LOGADDEXP:
-        case LOGADDEXP2: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
-        case LDEXP:
-        case BIAS_GELU:
-        case HYPOT: return (a == FLOAT32 && b == FLOAT32);
+        case LOGADDEXP2:
+        // hypot is a fused SFPU kernel that scales both operands before squaring them, in fp32 whatever the
+        // destination; the FPU route's squares flush below 2^-63 and overflow from 2^64.
+        case HYPOT:
+        // ldexp is a fused SFPU kernel templated on the destination precision too. On the FPU route EXP2 forms 2**b
+        // on its own, which is 0 below b = -126 and saturated from 128 even where a * 2**b is a normal value.
+        case LDEXP: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
+        case BIAS_GELU: return (a == FLOAT32 && b == FLOAT32);
         case EQ:
         case NE:
         case GT:
         case LT:
         case GE:
-        case LE: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32);
+        case LE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32));
         case LCM:
         case GCD: return (a == INT32 && b == INT32);
         case LEFT_SHIFT:
@@ -301,6 +312,19 @@ std::optional<tt::tt_metal::Shape> sharded_tensor_shape_in_pages(const Tensor& t
     }
     return sharded_tensor_shape_in_pages(tensor.tensor_spec());
 }
+// A preallocated output's alignment, when it is not the default for the output's dtype, page config and memory
+// config. Such an output (e.g. one tilize_with_val_padding padded past its tile) pads its shape differently from an
+// output the op allocates, which compute_output_specs always gives the default alignment, so it needs its own
+// program. A default alignment keys nothing, so in-place and out-of-place calls still share one.
+std::optional<tt::tt_metal::Alignment> nondefault_output_alignment(const std::optional<Tensor>& output) {
+    if (!output.has_value()) {
+        return std::nullopt;
+    }
+    const auto& layout = output->tensor_spec().tensor_layout();
+    const auto default_alignment =
+        TensorLayout(layout.get_data_type(), layout.get_page_config(), layout.get_memory_config()).get_alignment();
+    return layout.get_alignment() == default_alignment ? std::nullopt : std::optional{layout.get_alignment()};
+}
 }  // namespace
 
 ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
@@ -317,7 +341,8 @@ ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
         sharded_tensor_shape_in_pages(input_tensor_a),
         input_tensor_b.has_value() ? sharded_tensor_shape_in_pages(*input_tensor_b) : std::nullopt,
         // Output dtype can change the program (fp32 DEST). Falls back to a's dtype so in-place calls still share.
-        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype());
+        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype(),
+        nondefault_output_alignment(output_tensor));
 }
 
 void BinaryNgDeviceOperation::validate_on_program_cache_miss(
@@ -1171,6 +1196,14 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::BIAS_GELU) {
         operation_attributes.op_params =
             ttnn::operations::binary::BiasGeluParams{.fast_and_approximate = fast_and_approximate_mode.value_or(false)};
+    }
+    if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
+        const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
+        // A FLOAT32 input takes a FLOAT32 exponent tile either way, so only other inputs depend on the flag. The flag
+        // puts a bfloat16 a in a 32-bit DST, whose copy changes values below about 2^-115 until #69727 (#68872): with
+        // such an exponent, ldexp of a bfloat16 that small is off by up to 50%.
+        operation_attributes.ldexp_fp32_exponent =
+            dtype_a != DataType::FLOAT32 && (!std::isfinite(value) || (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0);
     }
 
     auto tensor_args = OperationType::tensor_args_t{tensor_a, std::nullopt, output_tensor};

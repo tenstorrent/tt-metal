@@ -1452,9 +1452,16 @@ bool auto_enable_kernel_folding(
     std::array<uint32_t, 2>& kernel_size,
     std::array<uint32_t, 2>& stride,
     std::array<uint32_t, 2>& dilation,
-    std::array<uint32_t, 4>& padding_n4) {
+    std::array<uint32_t, 4>& padding_n4,
+    sliding_window::PaddingMode padding_mode) {
     validate_stride(stride);
+    const bool is_zero_padding = padding_n4[0] == 0 && padding_n4[1] == 0 && padding_n4[2] == 0 && padding_n4[3] == 0;
+    // Folding pads the input with zeros, so it can't implement replicate padding.
+    const bool replicate_padding = padding_mode == sliding_window::PaddingMode::Replicate && !is_zero_padding;
     if (!enable_folding_.has_value()) {
+        if (replicate_padding) {
+            return false;
+        }
         if (stride[0] != kernel_size[0] || stride[1] != kernel_size[1]) {
             return false;
         }
@@ -1470,10 +1477,16 @@ bool auto_enable_kernel_folding(
         if (input_padded_height % stride[0] != 0 || input_padded_width % stride[1] != 0) {
             return false;
         }
-        auto is_zero_padding = padding_n4[0] == 0 && padding_n4[1] == 0 && padding_n4[2] == 0 && padding_n4[3] == 0;
         return (
             (input_memory_config.is_dram() && (input_layout == Layout::ROW_MAJOR || is_zero_padding)) ||
             (input_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED));
+    }
+    if (enable_folding_.value() && replicate_padding) {
+        // Nothing is folded with stride 1, so leave that case unfolded.
+        TT_FATAL(
+            stride[0] == 1 && stride[1] == 1,
+            "Conv2D kernel stride folding doesn't support padding_mode Replicate with nonzero padding");
+        return false;
     }
     return enable_folding_.value();
 }
@@ -1502,7 +1515,8 @@ Tensor fold_input_tensor_if_required(
         kernel_size,
         stride,
         dilation,
-        padding_n4);
+        padding_n4,
+        conv_config.padding_mode);
 
     if (conv_config.enable_kernel_stride_folding.value() && (stride[0] > 1 || stride[1] > 1)) {
         auto folding_result = compute_kernel_stride_folding_params(

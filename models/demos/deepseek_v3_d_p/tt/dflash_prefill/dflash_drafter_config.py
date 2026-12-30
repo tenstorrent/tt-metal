@@ -6,9 +6,7 @@
 
 Two attention modes:
 
-* ``"gqa"`` (default): Kimi-K2.6/K2.7-DFlash and RadixArk's Kimi-K3-DSpark. Values are from the HF
-  checkout ``Kimi-K2.6-DFlash/config.json`` (architecture ``DFlashDraftModel``, a Qwen3-style GQA model).
-  Prefill writes separate K and V caches per kv-head. See issue #49586.
+* ``"gqa"`` (default): RadixArk's Kimi-K3-DSpark. Prefill writes separate K and V caches per kv-head. See issue #49586.
 * ``"mla"``: ``lightseekorg/kimi-k3-dflash2`` (``DFlash2DraftModel``, ``attention_mode: mla``) and
   Inferact's ``Kimi-K3-DSpark`` (``K3DSparkModel``), the two drafters tt-blaze decodes with MLA
   (``blaze/models/dflash/k3_mla_blaze_config.py``). Prefill writes ONE latent cache row per token,
@@ -40,25 +38,19 @@ def yarn_get_mscale(scale: float, mscale: float) -> float:
 
 @dataclass(frozen=True)
 class DFlashDrafterConfig:
-    hidden_size: int = 7168
-    head_dim: int = 128
-    num_attention_heads: int = 64
-    num_key_value_heads: int = 8  # GQA
-    num_hidden_layers: int = 6  # draft layers
-    # Verifier layers this drafter attaches to. None = the checkpoint config did not declare it: this field
-    # exists ONLY to be cross-checked against the loaded verifier, so it must never default to a value that
-    # would satisfy that check (61 is Kimi-K2.x's own depth, i.e. exactly the answer being verified). None is
-    # falsy, so the build guard (`assert num_target_layers`) rejects a checkpoint that omits the key.
+    hidden_size: int
+    head_dim: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    num_hidden_layers: int
+    target_layer_ids: tuple[int, ...]
     num_target_layers: int | None = None
     base_model: str | None = None
+    mask_token_id: int | None = None
     rms_norm_eps: float = 1e-5
     initializer_range: float = 0.02  # std for random-weight tests (config.json initializer_range)
     block_size: int = 8  # speculative block (decode-time)
     context_len: int = 4096  # spec-decode KV window
-    mask_token_id: int = 163838
-    # residual-stream taps of the 61-layer verifier (0-indexed layer OUTPUTS) whose hiddens
-    # are concatenated (in this order) into the FC context feature.
-    target_layer_ids: tuple[int, ...] = (1, 12, 24, 35, 47, 58)
     # deepseek_yarn rope (config.json rope_parameters) — identical params to the Kimi target,
     # but applied to the FULL head_dim (128) in Qwen3 half-split style, not the MLA 64-dim pe.
     rope_theta: float = 50000.0
@@ -137,7 +129,7 @@ class DFlashDrafterConfig:
 
     @property
     def target_feature_size(self) -> int:
-        return len(self.target_layer_ids) * self.hidden_size  # 6 * 7168 = 43008
+        return len(self.target_layer_ids) * self.hidden_size
 
     def validate_fc_shape(self, shape) -> None:
         """The checkpoint stores one full hidden-width column block per tap, in checkpoint order."""
@@ -169,26 +161,28 @@ class DFlashDrafterConfig:
             return cls._from_hf_config_mla(c)
         rs = dict(getattr(c, "rope_scaling", None) or getattr(c, "rope_parameters", None) or {})
         dfc = dict(getattr(c, "dflash_config", None) or {})
-        d = cls()  # defaults fill anything the checkpoint config omits
+        taps = dfc.get("target_layer_ids")
+        if not taps:
+            raise ValueError("Drafter checkpoint must specify dflash_config.target_layer_ids")
         return cls(
             hidden_size=c.hidden_size,
             head_dim=getattr(c, "head_dim", c.hidden_size // c.num_attention_heads),
             num_attention_heads=c.num_attention_heads,
             num_key_value_heads=c.num_key_value_heads,
             num_hidden_layers=c.num_hidden_layers,
-            # Top-level key in the drafter's config.json (61 for Kimi-K2.x), NOT under dflash_config. It is
+            # Top-level key in the drafter's config.json, NOT under dflash_config. It is
             # the drafter's own declaration of which verifier it attaches to, so the runtime cross-checks it
             # against the verifier's num_hidden_layers before building. Absent -> None (the fail-closed default).
             num_target_layers=(int(v) if (v := getattr(c, "num_target_layers", None)) is not None else None),
             rms_norm_eps=c.rms_norm_eps,
-            target_layer_ids=tuple(dfc.get("target_layer_ids", d.target_layer_ids)),
-            rope_theta=float(rs.get("rope_theta") or getattr(c, "rope_theta", None) or d.rope_theta),
-            rope_factor=float(rs.get("factor", d.rope_factor)),
-            rope_beta_fast=float(rs.get("beta_fast", d.rope_beta_fast)),
-            rope_beta_slow=float(rs.get("beta_slow", d.rope_beta_slow)),
-            rope_orig_max_pos=int(rs.get("original_max_position_embeddings", d.rope_orig_max_pos)),
-            rope_mscale=float(rs.get("mscale", d.rope_mscale)),
-            rope_mscale_all_dim=float(rs.get("mscale_all_dim", d.rope_mscale_all_dim)),
+            target_layer_ids=tuple(taps),
+            rope_theta=float(rs.get("rope_theta") or getattr(c, "rope_theta", None) or cls.rope_theta),
+            rope_factor=float(rs.get("factor", cls.rope_factor)),
+            rope_beta_fast=float(rs.get("beta_fast", cls.rope_beta_fast)),
+            rope_beta_slow=float(rs.get("beta_slow", cls.rope_beta_slow)),
+            rope_orig_max_pos=int(rs.get("original_max_position_embeddings", cls.rope_orig_max_pos)),
+            rope_mscale=float(rs.get("mscale", cls.rope_mscale)),
+            rope_mscale_all_dim=float(rs.get("mscale_all_dim", cls.rope_mscale_all_dim)),
             is_dspark="DSparkDraftModel" in (getattr(c, "architectures", None) or ()),
         )
 

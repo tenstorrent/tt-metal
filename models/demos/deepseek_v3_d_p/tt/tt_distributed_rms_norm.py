@@ -163,7 +163,7 @@ class TtDistributedRmsNorm(LightweightModule):
         cache_name_prefix: Optional[str] = None,
         output_memcfg: ttnn.MemoryConfig = None,
         use_fused: bool = False,
-        post_use_2d_core_grid: bool = False,
+        row_capacity: Optional[int] = None,
     ):
         """
         Initialize TtDistributedRmsNorm module.
@@ -180,7 +180,8 @@ class TtDistributedRmsNorm(LightweightModule):
             sharded_progcfg: Optional sharded program config for layernorm
             stats_memcfg: Optional memory config for gathered stats (e.g., L1 sharded)
             output_memcfg: Optional memory config for the normalized output
-            use_fused: Use the fused distributed op; unsupported tensor shapes raise in the op.
+            use_fused: Use the fused distributed op. Unsupported tensor shapes raise in the op.
+            row_capacity: Maximum rows per device shared by packed variants of the fused op.
         """
         super().__init__()
         self.mesh_device = mesh_device
@@ -201,14 +202,12 @@ class TtDistributedRmsNorm(LightweightModule):
         # Memory configs (None = use DRAM interleaved)
         self.input_memcfg = input_memcfg
         self.output_memcfg = output_memcfg
-        # Split the post-all-gather normalize over tile rows AND width (one row per core) instead of
-        # rows only. Measured per shape, so opt-in: at [640, 1024] per device it is 17.9 us vs 33.9.
-        self.post_use_2d_core_grid = post_use_2d_core_grid
         self.sharded_progcfg = sharded_progcfg
         self.stats_memcfg = stats_memcfg
         self.weight_cache_path = weight_cache_path
         self.cache_name_prefix = cache_name_prefix
-        self._gathered_stats = None
+        self._gathered_stats_by_shape = {}
+        self.row_capacity = row_capacity
         self._use_fused = False
         self.fused_weight = None
         self.tt_ccl = None
@@ -311,7 +310,12 @@ class TtDistributedRmsNorm(LightweightModule):
 
         if self.use_fused:
             semaphores, stats = self.tt_ccl.get_fused_rmsnorm_resources(
-                x, self.fused_weight, self.cluster_axis, self.num_links, memo=self._fused_resources_memo
+                x,
+                self.fused_weight,
+                self.cluster_axis,
+                self.num_links,
+                memo=self._fused_resources_memo,
+                row_capacity=self.row_capacity,
             )
             return ttnn.experimental.dit_fused_distributed_rmsnorm(
                 x,
@@ -322,6 +326,7 @@ class TtDistributedRmsNorm(LightweightModule):
                 epsilon=self.epsilon,
                 weight=self.fused_weight,
                 persistent_output_buffer=stats,
+                row_capacity=self.row_capacity,
                 num_preferred_links=self.num_links,
                 dtype=x.dtype,
                 memory_config=self.output_memcfg or ttnn.DRAM_MEMORY_CONFIG,
@@ -356,12 +361,13 @@ class TtDistributedRmsNorm(LightweightModule):
         # distribution on a 2D mesh, so preserve the general all_gather path for those tensors.
         use_high_bw_all_gather = _supports_high_bw_all_gather(tt_stats, self.cluster_axis)
         if use_high_bw_all_gather:
-            # high_bw_all_gather writes into a caller-provided DRAM tensor, so allocate its
-            # fixed-shape output once and reuse it across forwards.
-            if self._gathered_stats is None:
+            # Packed partial traces use different token counts. Each captured
+            # gather must keep its own correctly sized destination alive.
+            key = tuple(tt_stats.shape)
+            if key not in self._gathered_stats_by_shape:
                 gathered_shape = list(tt_stats.shape)
                 gathered_shape[3] *= self.mesh_device.shape[self.cluster_axis]
-                self._gathered_stats = ttnn.empty(
+                self._gathered_stats_by_shape[key] = ttnn.empty(
                     gathered_shape,
                     dtype=tt_stats.dtype,
                     layout=tt_stats.layout,
@@ -371,7 +377,7 @@ class TtDistributedRmsNorm(LightweightModule):
             tt_gathered_stats = ttnn.experimental.high_bw_all_gather(
                 tt_stats,
                 dim=3,
-                output_tensor=self._gathered_stats,
+                output_tensor=self._gathered_stats_by_shape[key],
                 cluster_axis=self.cluster_axis,
                 num_links=self.num_links,
             )
@@ -401,7 +407,6 @@ class TtDistributedRmsNorm(LightweightModule):
             dtype=ttnn.bfloat16,
             memory_config=self.output_memcfg,
             program_config=self.sharded_progcfg,
-            use_2d_core_grid=self.post_use_2d_core_grid or None,
         )
         if not use_high_bw_all_gather:
             ttnn.deallocate(tt_gathered_stats)

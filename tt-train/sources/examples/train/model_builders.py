@@ -66,6 +66,10 @@ class MoEParams:
     n_limited_groups: int = 1
     score_func: str = "sigmoid"
     route_scale: float = 2.5
+    # Activation of the routed experts, "silu" or "swigluoai", and swigluoai's two constants (see DeepSeekConfig).
+    routed_expert_activation: str = DeepSeekConfig.routed_expert_activation
+    swiglu_alpha: float = DeepSeekConfig.swiglu_alpha
+    swiglu_limit: float = DeepSeekConfig.swiglu_limit
 
 
 @dataclass
@@ -196,7 +200,7 @@ def _build_llama(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             num_hidden_layers=cfg.num_blocks,
             num_attention_heads=cfg.num_heads,
             num_key_value_heads=spec.num_groups,
-            vocab_size=round_up_to_tile(cfg.vocab_size, 32),
+            vocab_size=cfg.vocab_size,
             max_position_embeddings=cfg.max_sequence_length,
             rope_theta=spec.theta,
             attention_dropout=cfg.dropout_prob,
@@ -239,6 +243,9 @@ def _parse_deepseek(tc: dict) -> DeepSeekSpec:
     h.n_limited_groups = moe.get("n_limited_groups", h.n_limited_groups)
     h.score_func = moe.get("score_func", h.score_func)
     h.route_scale = moe.get("route_scale", h.route_scale)
+    h.routed_expert_activation = moe.get("routed_expert_activation", h.routed_expert_activation)
+    h.swiglu_alpha = moe.get("swiglu_alpha", h.swiglu_alpha)
+    h.swiglu_limit = moe.get("swiglu_limit", h.swiglu_limit)
     return spec
 
 
@@ -268,7 +275,7 @@ def _build_deepseek(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
     inter_dim = spec.inter_dim or _default_mlp_inter_dim(cfg.embedding_dim)
     return DeepSeek(
         DeepSeekConfig(
-            vocab_size=round_up_to_tile(cfg.vocab_size, 32),
+            vocab_size=cfg.vocab_size,
             dim=cfg.embedding_dim,
             inter_dim=inter_dim,
             moe_inter_dim=h.moe_inter_dim,
@@ -282,6 +289,9 @@ def _build_deepseek(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             n_limited_groups=h.n_limited_groups,
             score_func=h.score_func,
             route_scale=h.route_scale,
+            routed_expert_activation=h.routed_expert_activation,
+            swiglu_alpha=h.swiglu_alpha,
+            swiglu_limit=h.swiglu_limit,
             moe_type=spec.moe_type,
             q_lora_rank=spec.q_lora_rank,
             kv_lora_rank=spec.kv_lora_rank,
@@ -394,8 +404,8 @@ def parse_model_config(yaml_config: dict) -> ModelConfig:
 def create_model(cfg: ModelConfig, tp_strategy: TPStrategy = TPStrategy.NONE) -> Model:
     """Dispatch on `cfg.model_type` to the registered builder.
 
-    `cfg.vocab_size` is the raw (unpadded) vocab; each builder tile-pads it to a 32-multiple
-    for the model, since the embedding/LM-head weights must be tile-aligned.
+    `cfg.vocab_size` is the unpadded vocabulary size. Llama and DeepSeek pad their weights
+    internally and use the original size to slice or mask padded logits.
 
     ``tp_strategy`` selects tensor / sequence parallelism (llama only; see ``TPStrategy``).
     """

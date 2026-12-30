@@ -54,6 +54,8 @@ struct WriteRequest {
 struct CompletionRegion {
     tt_metal::CoreCoord virtual_core;
     uint32_t addr = 0;
+
+    bool operator==(const CompletionRegion&) const = default;
 };
 
 // Where the service's writes into another domain count their completions: that domain's region, and the slot it gave

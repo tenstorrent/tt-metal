@@ -205,6 +205,7 @@ struct McastArgsImpl<true, METADATA, Runtime, DataReadyBinding, ConsumerReadyBin
                 DataReadyBinding,
                 pre_handshake,
                 ConsumerReadyBinding,
+                SignalSourceBinding,
                 signal,
                 rotating,
                 sender_mcast_mode,
