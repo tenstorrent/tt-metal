@@ -38,10 +38,12 @@ def _attention(mask):
         ttml.autograd.Tensor.from_numpy(rng.uniform(-1, 1, shape).astype(np.float32), ttnn.Layout.TILE)
         for shape in shapes
     ]
+    for tensor in inputs:
+        tensor.set_requires_grad(True)
     out = ttml.ops.attention.scaled_dot_product_attention(*inputs, mask)
     ttml.ops.unary.mean(out).backward(False)
     result = [out.to_numpy(ttnn.DataType.FLOAT32)]
-    result += [ttnn.to_torch(t.get_grad()).float().numpy() for t in inputs]
+    result += [t.get_grad_tensor().to_numpy(ttnn.DataType.FLOAT32) for t in inputs]
     ttml.autograd.AutoContext.get_instance().reset_graph()
     return result
 
