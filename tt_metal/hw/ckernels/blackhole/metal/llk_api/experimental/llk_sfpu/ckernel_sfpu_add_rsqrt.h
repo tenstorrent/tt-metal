@@ -40,10 +40,11 @@ inline void calculate_add_rsqrt(uint32_t param0) {
         TT_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, param0 & 0xFFFFu);
         TT_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, (param0 >> 16) & 0xFFFFu);
 
-        // Preload row 0: L2 = dst[0], L6 = +inf (filling SFPLOAD latency), L2 = L2 + L7
+        // Preload row 0: L2 = dst[0] + L7, then L6 = +inf. In this order the SFPLOADI fills the SFPADD's latency slot
+        // before the SFPSHFT that opens the first row reads L2.
         TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);
         TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG7, p_sfpu::LREG2, 0);
+        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);
 
         constexpr auto store_mod =
             (!fp32_dest_acc_en && typed_bf16_store) ? InstrModLoadStore::FP16B : InstrModLoadStore::DEFAULT;
@@ -87,6 +88,9 @@ inline void calculate_add_rsqrt(uint32_t param0) {
 
         constexpr int TAIL_LEN = fp32_dest_acc_en ? 0 : 1;
         constexpr int HEAD_LEN = 16;
+        static_assert(
+            HEAD_LEN <= static_cast<int>(ckernel::math::replay_buf_offset),
+            "the recorded row must stay inside the SFPU's replay slots");
 
         if constexpr (ITERATIONS == 1) {
             emit_row(
@@ -119,28 +123,26 @@ inline void calculate_add_rsqrt(uint32_t param0) {
                 store();
             }
 
-            load_replay_buf<ExecBool::Exec>(16, HEAD_LEN, [&] {
+            // Rows alternate between LREG2 and LREG5. One of the two bodies fills the SFPU's replay slots, so the odd
+            // rows are issued inline.
+            auto odd_row = [&] {
                 emit_row(
                     std::integral_constant<int, p_sfpu::LREG5>{},
                     std::integral_constant<int, p_sfpu::LREG2>{},
                     std::true_type{});
-                if constexpr (TAIL_LEN == 0) {
-                    store();
-                }
-            });
-            if constexpr (TAIL_LEN == 1) {
                 store();
-            }
+            };
+            odd_row();
 
 #pragma GCC unroll 8
             for (int d = 2; d < ITERATIONS - 1; d++) {
                 if ((d & 1) == 0) {
                     TTI_REPLAY(0, HEAD_LEN, 0, 0);
+                    if constexpr (TAIL_LEN == 1) {
+                        store();
+                    }
                 } else {
-                    TTI_REPLAY(16, HEAD_LEN, 0, 0);
-                }
-                if constexpr (TAIL_LEN == 1) {
-                    store();
+                    odd_row();
                 }
             }
 

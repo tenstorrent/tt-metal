@@ -3448,6 +3448,17 @@ class CLAMPED_SILU_PARAMS(TemplateParameter):
 
 
 @dataclass
+class CLAMPED_SILU_RUNTIME_SCALARS(TemplateParameter):
+    """``#define CLAMPED_SILU_RUNTIME_SCALARS``: the clamped-SiLU driver reads its two scalars through a volatile.
+
+    The kernel then sees values the compiler cannot fold, as it does from a caller that takes them as function arguments.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define CLAMPED_SILU_RUNTIME_SCALARS"
+
+
+@dataclass
 class GATED_REDUCE_PARAMS(TemplateParameter):
     gate: str
     up: str

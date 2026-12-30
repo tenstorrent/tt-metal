@@ -51,10 +51,8 @@ inline void sdpa_calculate_exponential_face_init() {
     }
     TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
 
-    // LREG13 = c2 = 4.791750143340323e-15f (0x27aca418)
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x27ac);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xa418);
-    TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
+    // LREG13 = c2 of the exp polynomial
+    ckernel::sfpu::_sfpu_exp_21f_bf16_tti_load_c2_();
 }
 
 // exp(x) on one face's even columns, which hold column 0: the replayed FP32 accurate exp body that exp_tile<false>
