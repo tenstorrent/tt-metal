@@ -3,6 +3,7 @@
 
 """Element-wise binary operations."""
 
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
@@ -12,6 +13,7 @@ from helpers.llk_params import BroadcastType, MathFidelity, MathOperation
 
 from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
+from .sfpu import TileOp, sfpu_on_dest_step
 
 if TYPE_CHECKING:
     # Annotation only, since arch imports this module.
@@ -19,7 +21,8 @@ if TYPE_CHECKING:
 
 
 class EltwiseBinaryGolden(Golden):
-    """L1 -> SrcA, L1 -> SrcB -> op -> Dest -> L1.
+    """L1 -> SrcA, L1 -> SrcB -> op -> Dest -> L1, with an optional SFPU op
+    on each Dest tile before the pack.
 
     Add and subtract are exact, since the FPU splits only multiplies into
     fidelity phases. A multiply runs one step per phase, so HiFi4 has four.
@@ -33,13 +36,22 @@ class EltwiseBinaryGolden(Golden):
         blocks=None,
         *,
         broadcast: BroadcastType = BroadcastType.None_,
+        sfpu: Optional[TileOp] = None,
     ):
         """`broadcast` is the kernel's ``BROADCAST_TYPE``: the FPU reads SrcB
-        with part of each tile replicated."""
+        with part of each tile replicated. `sfpu` runs on each output tile in
+        Dest once its FPU op is done, as a kernel that calls an SFPU op on
+        the tile before packing it does."""
         super().__init__(arch, blocks)
+        if sfpu is not None and not isinstance(sfpu, TileOp):
+            raise ValueError(
+                f"{type(sfpu).__name__} after an eltwise op is not modelled, "
+                f"only an op on one Dest tile at a time"
+            )
         self.operation = operation
         self.math_fidelity = math_fidelity
         self.broadcast_type = broadcast
+        self.sfpu = sfpu
         self.op_name = f"eltwise:{operation.name.lower()}"
 
     # ------------------------------------------------------------------
@@ -77,6 +89,12 @@ class EltwiseBinaryGolden(Golden):
         output tile ``t`` together.
         """
         depth = cfg.tiles_per_output
+        pack_cfg = cfg
+        if self.sfpu is not None:
+            # The packer reads what the SFPU op leaves in Dest.
+            pack_cfg = replace(
+                cfg, dest_format=self.sfpu.dest_format_after(cfg.dest_format)
+            )
         chain = Chain()
         for group in self.tile_groups(cfg):
             dests = [Dest(out) for out in group]
@@ -93,8 +111,13 @@ class EltwiseBinaryGolden(Golden):
                 if self.broadcast_type != BroadcastType.None_:
                     chain.then(self.broadcast(cfg, Reg.SRC_B, self.broadcast_type))
                 self._math_steps(chain, cfg, accumulate=tile > 0, dest=dests)
+            if self.sfpu is not None and self.sfpu.runs_on_sfpu:
+                for dest in dests:
+                    chain.then(sfpu_on_dest_step(self.blocks, self.sfpu, cfg, dest))
             chain.then(
-                self.dest_to_l1(cfg, into=[Out(out) for out in group], source=dests)
+                self.dest_to_l1(
+                    pack_cfg, into=[Out(out) for out in group], source=dests
+                )
             )
         return chain
 

@@ -93,16 +93,22 @@ class DataCopySpec:
 @dataclass(frozen=True)
 class EltwiseBinarySpec:
     """``Op.EltwiseBinary``. `broadcast` is the kernel's ``BROADCAST_TYPE``,
-    which the FPU applies to SrcB."""
+    which the FPU applies to SrcB. `sfpu` is an SFPU op on one Dest tile,
+    which runs on each output tile before the pack."""
 
     operation: MathOperation
     math_fidelity: MathFidelity
     broadcast: BroadcastType = BroadcastType.None_
+    sfpu: Optional[SfpuOp] = None
     OP: ClassVar[Op] = Op.EltwiseBinary
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
         return pipeline(
-            self.operation, self.math_fidelity, arch=arch, broadcast=self.broadcast
+            self.operation,
+            self.math_fidelity,
+            arch=arch,
+            broadcast=self.broadcast,
+            sfpu=self.sfpu,
         )
 
 

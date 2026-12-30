@@ -570,8 +570,13 @@ HiFi3 and HiFi4 settles it.
 ```python
 EltwiseBinaryGolden(operation=MathOperation.Elwadd,
                     math_fidelity=MathFidelity.HiFi4,
-                    arch=None, blocks=None)
+                    arch=None, blocks=None, *,
+                    broadcast=BroadcastType.None_, sfpu=None)
 ```
+
+`sfpu` is an SFPU `TileOp`, such as `MathFunction(UnaryFunction.TANH)`, run
+on each output tile in Dest after the FPU op and before the pack. The pack
+reads the format the op leaves in Dest.
 
 Add and subtract are exact — the FPU splits only **multiplies** into fidelity
 phases, so a multiply runs one accumulate step per phase and the HiFi4 chain has

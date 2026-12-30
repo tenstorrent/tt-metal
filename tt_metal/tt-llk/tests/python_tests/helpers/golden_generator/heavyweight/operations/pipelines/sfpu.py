@@ -1351,6 +1351,30 @@ class SrcsTileOp(Protocol):
 #: An op `SfpuGolden` runs on each tile in Dest, or in SrcS.
 SfpuOp = Union[TileOp, SrcsTileOp, MultiDestOp, DestBlockOp]
 
+
+def sfpu_on_dest_step(
+    blocks: "DataTransferBlocks", op: TileOp, cfg: OpConfig, slot: Slot
+) -> Step:
+    """`op`, in place on the Dest tile `slot`, which holds `cfg`'s Dest
+    format."""
+
+    def run(regs: Registers) -> None:
+        regs[slot] = op.apply(
+            blocks,
+            regs[slot],
+            cfg.dest_format,
+            cfg.geometry,
+            cfg.sfpu_model,
+        )
+
+    return Step(
+        f"{type(op).__name__.lower()}({slot})",
+        run,
+        reads=(slot,),
+        writes=(slot,),
+    )
+
+
 #: The ops `SfpuGolden` runs on SrcS and the ones it runs on Dest. An op
 #: that is its own module (``pipelines/sfpu_<name>.py``) is one of these by
 #: its shape, so this module never imports it.
@@ -1531,22 +1555,7 @@ class SfpuGolden(Golden):
 
     def sfpu_on_dest(self, cfg: OpConfig, slot: Slot) -> Step:
         """The op, in place on the Dest tile `slot`."""
-
-        def run(regs: Registers) -> None:
-            regs[slot] = self.op.apply(
-                self.blocks,
-                regs[slot],
-                cfg.dest_format,
-                cfg.geometry,
-                cfg.sfpu_model,
-            )
-
-        return Step(
-            f"{type(self.op).__name__.lower()}({slot})",
-            run,
-            reads=(slot,),
-            writes=(slot,),
-        )
+        return sfpu_on_dest_step(self.blocks, self.op, cfg, slot)
 
     def _srcs_chain(self, cfg: OpConfig) -> Chain:
         """Per tile, each operand unpacked to its SrcS slot, the op, and the

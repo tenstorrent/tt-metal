@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-import torch
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    BroadcastGolden,
-    EltwiseBinaryGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    EltwiseBinarySpec,
+    MathFunction,
+    UnaryFunction,
+    get_golden,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -16,12 +17,11 @@ from helpers.llk_params import (
     DestSync,
     MathFidelity,
     MathOperation,
-    format_dict,
 )
 from helpers.param_config import parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     BROADCAST_TYPE,
@@ -114,30 +114,22 @@ def test_eltwise_binary_broadcast_sfpu_tanh_quasar(broadcast_type, approx_mode):
         tile_dimensions=TILE_DIMENSIONS,
     )
 
-    bcast_src_B = get_golden_generator(BroadcastGolden)(
-        broadcast_type,
-        src_B,
-        formats.output_format,
+    skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
+    # tanh's SFPNONLINEAR is not modelled, so the golden is tanh of the product rounded once to fp32.
+    golden = get_golden(
+        EltwiseBinarySpec(
+            MathOperation.Elwmul,
+            math_fidelity,
+            broadcast=broadcast_type,
+            sfpu=MathFunction(UnaryFunction.TANH),
+        ),
+        QUASAR,
+    )
+    stimuli_A, stimuli_B = golden.pack_stimuli(
+        [src_A, src_B],
+        formats.input_format,
         num_faces=num_faces,
-        tile_cnt=tile_cnt,
         face_r_dim=tile_shape.face_r_dim,
-        input_format=formats.input_format,
-    )
-    product = get_golden_generator(EltwiseBinaryGolden)(
-        MathOperation.Elwmul,
-        src_A,
-        bcast_src_B,
-        formats.output_format,
-        math_fidelity,
-        input_format=formats.input_format,
-        input_format_B=formats.input_format,
-        acc_to_dest=False,
-        tile_shape=tile_shape,
-        num_tiles_per_accumulation=1,
-        dest_acc=dest_acc,
-    )
-    golden_tensor = torch.tanh(product.to(torch.float32)).to(
-        format_dict[formats.output_format]
     )
 
     configuration = TestConfig(
@@ -156,9 +148,9 @@ def test_eltwise_binary_broadcast_sfpu_tanh_quasar(broadcast_type, approx_mode):
             TEST_FACE_DIMS(tile_shape.face_r_dim),
         ],
         variant_stimuli=StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt,
@@ -174,6 +166,15 @@ def test_eltwise_binary_broadcast_sfpu_tanh_quasar(broadcast_type, approx_mode):
     )
 
     res_from_L1 = configuration.run().result
+    golden_tensor = golden.run(
+        [stimuli_A, stimuli_B],
+        formats.input_format,
+        formats.output_format,
+        dest_acc=(dest_acc == DestAccumulation.Yes),
+        num_faces=num_faces,
+        face_r_dim=tile_shape.face_r_dim,
+        num_faces_r_dim=tile_shape.num_faces_r_dim,
+    )
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     math_elf = (

@@ -4181,3 +4181,32 @@ def test_mul_bcast_scalar_runs_only_the_named_vectors():
     expected[:4] = expected[:4] * 2.0
     assert torch.equal(granular[1], expected)
     assert torch.equal(simplified[1], expected)
+
+
+def test_eltwise_binary_runs_its_sfpu_op_on_dest_before_the_pack():
+    """Elwsub then Abs gives |a - b|, which the sum alone never does."""
+    generator = torch.Generator().manual_seed(17)
+    a, b = (
+        (torch.rand(TILE, generator=generator) * 4 - 2).to(torch.bfloat16)
+        for _ in range(2)
+    )
+    golden = get_golden(
+        EltwiseBinarySpec(MathOperation.Elwsub, MathFidelity.LoFi, sfpu=Abs()),
+        QUASAR,
+    )
+    out = golden.run([a, b], DataFormat.Float16_b, DataFormat.Float32, dest_acc=True)
+    assert torch.equal(out, (a.float() - b.float()).abs())
+
+
+def test_eltwise_binary_refuses_an_sfpu_op_that_is_not_per_tile():
+    with pytest.raises(
+        ValueError, match="one Dest tile at a time"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(
+            EltwiseBinarySpec(
+                MathOperation.Elwadd,
+                MathFidelity.LoFi,
+                sfpu=SfpuMulBcastScalar(scalar_tile=0, data_tiles=(1,)),
+            ),
+            QUASAR,
+        )

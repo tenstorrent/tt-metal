@@ -134,7 +134,7 @@ argument fails where it is written:
 | Spec | Fields |
 |---|---|
 | `DataCopySpec` | `data_copy_type`, `tilize_ct_dim`, `untilize_ct_dim`, `transpose`, `transpose_dest_faces`, `unpack_to_dest`, `broadcast` and `acc_to_dest`, all optional |
-| `EltwiseBinarySpec` | `operation`, `math_fidelity`, and `broadcast` (defaults to `BroadcastType.None_`) |
+| `EltwiseBinarySpec` | `operation`, `math_fidelity`, `broadcast` (defaults to `BroadcastType.None_`) and `sfpu`, an op on one Dest tile run before the pack (optional) |
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 | `ReduceSpec` | `reduce_dim`, `pool_type`, `math_fidelity` (defaults to `LoFi`) and `tilize_ct_dim` (optional) |
