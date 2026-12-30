@@ -27,11 +27,6 @@ void kernel_main() {
     static_assert(
         static_cast<uint32_t>(cb_post_lhs_id) == static_cast<uint32_t>(BINARY_FPU_SRCA_FORMAT_CB),
         "binary_ng: FPU SrcA startup operand disagrees with the preprocessing restore reference");
-#if HAS_ACTIVATIONS(RHS)
-    constexpr auto cb_post_rhs_id = dfb::rhs;
-#else
-    constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
-#endif
     DataflowBuffer cb_pre_lhs(cb_pre_lhs_id);
     DataflowBuffer cb_pre_rhs(cb_pre_rhs_id);
     DataflowBuffer cb_out(dfb::out);
@@ -41,7 +36,7 @@ void kernel_main() {
     auto& cb_post_lhs = cb_pre_lhs;
 #endif
 #if HAS_ACTIVATIONS(RHS)
-    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+    DataflowBuffer cb_post_rhs(dfb::rhs);
 #else
     auto& cb_post_rhs = cb_pre_rhs;
 #endif
