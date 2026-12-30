@@ -336,10 +336,6 @@ void py_module(nb::module_& mod) {
     auto nb_mesh_device = static_cast<nb::class_<MeshDevice>>(mod.attr("MeshDevice"));
     nb_mesh_device.def("get_num_devices", &MeshDevice::num_devices)
         .def("id", &MeshDevice::id)
-        .def_prop_ro(
-            "dispatch_core_config",
-            [](const MeshDevice& self) { return tt::tt_metal::experimental::get_dispatch_core_config(self); },
-            "Dispatch configuration this mesh was opened with; its type and axis are always resolved.")
         .def("get_device_ids", &MeshDevice::get_device_ids)
         .def(
             "get_device_id",

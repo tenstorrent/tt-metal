@@ -25,6 +25,7 @@
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include "impl/trace/trace_buffer.hpp"
+#include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/experimental/device.hpp>
@@ -45,10 +46,9 @@ class DispatchContext;
 }  // namespace experimental
 
 // Shared by a Device and the programs that allocated CBs on it. A program pins the lifetime while it uses the Device
-// (without holding the mutex across callbacks, so re-entrant program cleanup cannot deadlock), and Device::close /
-// ~Device mark it dead and wait for in-flight pins on other threads to finish before tearing down service-core state,
-// the allocator, or the Device. Tracking pins per thread also avoids self-deadlock if a synchronous graph callback
-// closes the device on the same thread.
+// (without holding the mutex across callbacks), and Device::close / ~Device mark it dead and wait for in-flight pins
+// on other threads to finish before tearing down service-core state, the allocator, or the Device. Closing a device on
+// a thread that already holds a pin (e.g. from a GraphTracker callback) is not supported and fails with TT_FATAL.
 struct DeviceLifetime {
     struct Pin {
         std::shared_ptr<DeviceLifetime> lifetime;
@@ -93,13 +93,21 @@ struct DeviceLifetime {
         return Pin(std::move(shared), tid);
     }
 
+    bool is_pinned_by_current_thread() const {
+        const auto tid = std::this_thread::get_id();
+        std::lock_guard lock(mutex);
+        return thread_pins.contains(tid);
+    }
+
     void close_and_wait() {
         const auto tid = std::this_thread::get_id();
         std::unique_lock lock(mutex);
+        TT_FATAL(
+            !thread_pins.contains(tid),
+            "Closing a device while this thread holds a DeviceLifetime pin (e.g. from a GraphTracker callback) is "
+            "not supported");
         alive = false;
-        const auto it = thread_pins.find(tid);
-        const size_t self_pins = (it != thread_pins.end()) ? it->second : 0;
-        cv.wait(lock, [this, self_pins] { return active_users <= self_pins; });
+        cv.wait(lock, [this] { return active_users == 0; });
     }
 
 private:
@@ -116,7 +124,7 @@ private:
         }
     }
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable cv;
     bool alive = true;
     size_t active_users = 0;

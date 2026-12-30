@@ -24,8 +24,8 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/device/mock_device_util.hpp"
@@ -443,14 +443,49 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
-    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
-    const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 1u});
-    // A single Wormhole chip resolves to WORKER, so ETH shows the preference was applied; ETH dispatch is on ROW.
-    auto mesh = distributed::MeshDevice::open_mesh_device(env, config, {.dispatch_core_type = DispatchCoreType::ETH});
-    EXPECT_EQ(
-        experimental::get_dispatch_core_config(*mesh),
-        DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
-    mesh->close();
+    struct Case {
+        const char* name;
+        int num_chips;
+        distributed::MeshShape shape;
+        distributed::OpenMeshDeviceOptions options;
+        DispatchCoreConfig expected;
+    };
+    const Case cases[] = {
+        {"n150-default",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n300-default",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        {"n300-worker",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_type = DispatchCoreType::WORKER},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n150-eth",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {.dispatch_core_type = DispatchCoreType::ETH},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        {"n300-row",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_axis = DispatchCoreAxis::ROW},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        MetalEnv env(
+            {.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, c.num_chips)});
+        const distributed::MeshDeviceConfig config(c.shape);
+        auto mesh = distributed::MeshDevice::open_mesh_device(env, config, c.options);
+        EXPECT_EQ(mesh->impl().metal_context().get_dispatch_core_config(), c.expected);
+        mesh->close();
+    }
 }
 
 // --- Context leaks on failed mesh device creation (#57286) ---

@@ -399,7 +399,6 @@ MeshDeviceImpl::MeshDeviceImpl(
     context_id_(metal_context.get_context_id()),
     metal_context_(&metal_context),
     metal_env_(&MetalEnvAccessor(metal_context_->get_env()).impl()),
-    dispatch_core_config_(metal_context.get_dispatch_core_config()),
     scoped_devices_(std::move(mesh_handle)),
     mesh_id_(generate_unique_mesh_id()),
     view_(std::move(mesh_device_view)),
@@ -1239,6 +1238,14 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
     if (is_initialized()) {
+        for (const auto* device : local_devices_) {
+            if (auto lifetime = device->lifetime().lock()) {
+                TT_FATAL(
+                    !lifetime->is_pinned_by_current_thread(),
+                    "Closing a MeshDevice while this thread holds a DeviceLifetime pin (e.g. from a GraphTracker "
+                    "callback) is not supported");
+            }
+        }
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
@@ -1447,9 +1454,7 @@ void MeshDeviceImpl::clear_program_cache() {
 
 void MeshDeviceImpl::release_programs_after_close() {
     program_cache_->clear();
-    // Detach before destroying in case a program destructor reentrantly invokes close/release.
-    decltype(closed_held_workloads_) workloads;
-    workloads.swap(closed_held_workloads_);
+    closed_held_workloads_.clear();
 }
 
 void MeshDeviceImpl::disable_and_clear_program_cache() {

@@ -14,7 +14,6 @@
 
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
-#include "impl/device/device_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 
@@ -107,21 +106,7 @@ void GraphTracker::track_deallocate_cb(const IDevice* device) {
     if (processors.empty()) {
         return;
     }
-    // Snapshot processors and re-pin before each callback: if a synchronous callback closes or destroys the
-    // device on this thread, subsequent processors must not receive the freed IDevice*.
-    std::optional<std::weak_ptr<DeviceLifetime>> lifetime;
-    if (const auto* local_device = dynamic_cast<const Device*>(device)) {
-        lifetime = local_device->lifetime();
-    }
-    auto active_processors = processors;
-    for (auto& it : active_processors) {
-        DeviceLifetime::Pin pin;
-        if (lifetime.has_value()) {
-            pin = DeviceLifetime::try_pin(*lifetime);
-            if (!pin) {
-                break;
-            }
-        }
+    for (auto& it : processors) {
         it->track_deallocate_cb(device);
     }
 }

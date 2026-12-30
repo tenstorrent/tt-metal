@@ -155,8 +155,6 @@ private:
     // context_id_ is retained while thread pools, DriscL1Arena, and context teardown still take an id.
     MetalContext* metal_context_ = nullptr;
     MetalEnvImpl* metal_env_ = nullptr;
-    // Kept apart from metal_context_, which a mesh that owns its MetalContext destroys on close.
-    DispatchCoreConfig dispatch_core_config_;
     // Legacy path (MeshDevice::create): the MetalContext instance is managed externally and is
     // not destroyed when the MeshDevice closes.
     // New path (MeshDevice::open_mesh_device): a MetalContext instance is created for the
@@ -313,8 +311,6 @@ public:
     ContextId get_context_id() const { return context_id_; }
     MetalContext& metal_context() const;
     MetalEnvImpl& metal_env() const;
-    // The dispatch configuration this mesh was opened with; still readable after close.
-    const DispatchCoreConfig& dispatch_core_config() const { return dispatch_core_config_; }
     // The MeshDevice will call MetalContext::destroy_instance on close when this is set to true.
     // This was added to cleanup the MetalContext after MeshDevice closes.
     // It needs to be removed to enable https://github.com/tenstorrent/tt-metal/issues/21500.

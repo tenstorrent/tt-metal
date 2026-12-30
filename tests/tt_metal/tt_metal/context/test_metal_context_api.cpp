@@ -441,70 +441,20 @@ TEST(DeviceLifetimeTest, CloseWaitsForOtherThreadPinAndRejectsNewPins) {
     closer.join();
 }
 
-TEST(DeviceLifetimeTest, ClosePermitsClosingThreadsOwnPin) {
+TEST(DeviceLifetimeTest, CloseRejectsClosingThreadsOwnPin) {
     auto lifetime = std::make_shared<DeviceLifetime>();
-    std::promise<void> done;
-    auto done_future = done.get_future();
-
-    std::thread runner([&]() {
+    {
         auto self_pin = DeviceLifetime::try_pin(lifetime);
         ASSERT_TRUE(self_pin);
-        lifetime->close_and_wait();
-        EXPECT_FALSE(DeviceLifetime::try_pin(lifetime));
-        done.set_value();
-    });
-
-    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(5)), std::future_status::ready)
-        << "close_and_wait() deadlocked on the closing thread's own pin";
-    runner.join();
+        EXPECT_TRUE(lifetime->is_pinned_by_current_thread());
+        EXPECT_THROW(lifetime->close_and_wait(), std::runtime_error);
+    }
+    EXPECT_FALSE(lifetime->is_pinned_by_current_thread());
+    lifetime->close_and_wait();
     EXPECT_FALSE(DeviceLifetime::try_pin(lifetime));
 }
 
-TEST(DeviceLifetimeTest, CloseWithOwnPinStillWaitsForOtherThreadPin) {
-    auto lifetime = std::make_shared<DeviceLifetime>();
-    std::promise<void> other_pinned;
-    std::promise<void> release_other;
-    auto other_pinned_future = other_pinned.get_future();
-    auto release_other_future = release_other.get_future();
-
-    std::thread other([&]() {
-        auto pin = DeviceLifetime::try_pin(lifetime);
-        ASSERT_TRUE(pin);
-        other_pinned.set_value();
-        EXPECT_EQ(release_other_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    });
-
-    ASSERT_EQ(other_pinned_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-
-    std::promise<void> closed;
-    auto closed_future = closed.get_future();
-    std::thread closer([&]() {
-        auto self_pin = DeviceLifetime::try_pin(lifetime);
-        ASSERT_TRUE(self_pin);
-        lifetime->close_and_wait();
-        closed.set_value();
-    });
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    bool rejected = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (!DeviceLifetime::try_pin(lifetime)) {
-            rejected = true;
-            break;
-        }
-        std::this_thread::yield();
-    }
-    ASSERT_TRUE(rejected);
-    EXPECT_EQ(closed_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-
-    release_other.set_value();
-    EXPECT_EQ(closed_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-
-    other.join();
-    closer.join();
-}
-
-TEST_F(MetalContextTest, DeallocateCircularBuffersSkipsLaterProcessorsAfterCallbackClosesDevice) {
+TEST_F(MetalContextTest, DeallocateCircularBuffersRejectsMeshCloseFromGraphCallback) {
     MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
     auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
     IDevice* device = mesh->get_device(0, 0);
@@ -519,48 +469,31 @@ TEST_F(MetalContextTest, DeallocateCircularBuffersSkipsLaterProcessorsAfterCallb
     program.impl().allocate_circular_buffers(device);
 
     struct ClosingProcessor : public IGraphProcessor {
-        std::shared_ptr<distributed::MeshDevice>* mesh_ptr;
+        distributed::MeshDevice* mesh_ptr;
         int* calls;
-        ClosingProcessor(std::shared_ptr<distributed::MeshDevice>* m, int* c) : mesh_ptr(m), calls(c) {}
+        ClosingProcessor(distributed::MeshDevice* m, int* c) : mesh_ptr(m), calls(c) {}
         void track_deallocate_cb(const IDevice* /*device*/) override {
             ++(*calls);
-            (*mesh_ptr)->close();
-            mesh_ptr->reset();
+            mesh_ptr->close();
         }
     };
-    struct CountingProcessor : public IGraphProcessor {
-        int* calls;
-        explicit CountingProcessor(int* c) : calls(c) {}
-        void track_deallocate_cb(const IDevice* /*device*/) override { ++(*calls); }
-    };
 
-    int first_calls = 0;
-    int second_calls = 0;
-    auto first = std::make_shared<ClosingProcessor>(&mesh, &first_calls);
-    auto second = std::make_shared<CountingProcessor>(&second_calls);
-
-    std::promise<void> done;
-    auto done_future = done.get_future();
-    std::thread runner([&]() {
+    int calls = 0;
+    {
+        auto processor = std::make_shared<ClosingProcessor>(mesh.get(), &calls);
         auto& tracker = GraphTracker::instance();
-        tracker.push_processor(first);
-        tracker.push_processor(second);
+        tracker.push_processor(processor);
         struct ProcessorGuard {
             GraphTracker& tracker;
-            ~ProcessorGuard() {
-                tracker.pop_processor();
-                tracker.pop_processor();
-            }
+            ~ProcessorGuard() { tracker.pop_processor(); }
         } guard{tracker};
-        program.impl().deallocate_circular_buffers();
-        done.set_value();
-    });
-    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(5)), std::future_status::ready)
-        << "deallocate_circular_buffers() deadlocked when a GraphTracker callback closed the device";
-    runner.join();
 
-    EXPECT_EQ(first_calls, 1);
-    EXPECT_EQ(second_calls, 0);
+        EXPECT_THROW(program.impl().deallocate_circular_buffers(), std::runtime_error);
+    }
+    EXPECT_EQ(calls, 1);
+
+    // After unwinding out of the callback and releasing the DeviceLifetime pin, closing succeeds normally.
+    mesh->close();
 }
 
 TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReopen) {
@@ -641,51 +574,6 @@ TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReope
     EXPECT_EQ(recorder->dealloc_calls, 1);
     EXPECT_EQ(recorder->last_dealloc_device, dev_reopened);
     EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
-}
-
-TEST_F(MetalContextTest, ClearProgramCacheAllowsReentrantMeshCloseFromGraphCallback) {
-    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
-    auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
-    auto* dev = dynamic_cast<Device*>(mesh->get_device(0, 0));
-    ASSERT_NE(dev, nullptr);
-
-    Program program = CreateProgram();
-    const CoreRangeSet cores({CoreRange({0, 0}, {0, 0})});
-    CircularBufferConfig cb_cfg(1024, {{0, tt::DataFormat::Float16_b}});
-    cb_cfg.set_page_size(0, 1024);
-    CreateCircularBuffer(program, cores, cb_cfg);
-    program.impl().prepare_ephemeral_allocation(dev);
-    program.impl().allocate_circular_buffers(dev);
-
-    mesh->get_program_cache().insert(
-        program_cache::detail::ProgramCacheKey{1, "reentrant_close_test"},
-        program_cache::detail::CachedProgramFactory(
-            program_cache::detail::CachedProgram<int>(std::move(program), 0), 0));
-
-    struct ClosingProcessor : public IGraphProcessor {
-        distributed::MeshDevice* mesh_ptr;
-        int* calls;
-        ClosingProcessor(distributed::MeshDevice* m, int* c) : mesh_ptr(m), calls(c) {}
-        void track_deallocate_cb(const IDevice* /*device*/) override {
-            ++(*calls);
-            mesh_ptr->close();
-        }
-    };
-
-    int calls = 0;
-    auto processor = std::make_shared<ClosingProcessor>(mesh.get(), &calls);
-    auto& tracker = GraphTracker::instance();
-    tracker.push_processor(processor);
-    struct ProcessorGuard {
-        GraphTracker& tracker;
-        ~ProcessorGuard() { tracker.pop_processor(); }
-    } guard{tracker};
-
-    // Destroying the cached program invokes track_deallocate_cb, which synchronously closes the mesh
-    // and calls ProgramCache::clear() reentrantly via release_programs_after_close().
-    mesh->clear_program_cache();
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(mesh->num_program_cache_entries(), 0u);
 }
 
 }  // namespace tt::tt_metal

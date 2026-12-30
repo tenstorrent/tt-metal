@@ -252,18 +252,6 @@ def test_mesh_with_compiled_programs_closes_with_a_sub_device_manager_loaded(mes
 
 
 @needs_physical_metal_env
-def test_dispatch_core_config_is_readable_after_the_mesh_closes(mesh_owned_context_env):
-    """A mesh that owns its MetalContext destroys it on close; the mesh still reports how it dispatched."""
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=mesh_owned_context_env)
-    opened_with = mesh.dispatch_core_config
-    ttnn.close_mesh_device(mesh)
-    after_close = mesh.dispatch_core_config
-    assert (after_close.type, after_close.axis) == (opened_with.type, opened_with.axis)
-    del mesh
-    gc.collect()
-
-
-@needs_physical_metal_env
 def test_compiled_program_outliving_its_closed_mesh_can_be_released(mesh_owned_context_env):
     """A caller may hold a compiled program past the close of a mesh that owned its MetalContext, which deleted the
     devices. Releasing it then must not touch them: the CBs went with the devices, so it frees none."""
@@ -343,7 +331,9 @@ def test_open_mesh_device_overload_with_env_opens_in_given_env():
     )
     try:
         assert mesh.get_num_devices() == 1
-        assert mesh.dispatch_core_config.type == ttnn.DispatchCoreType.WORKER
+        # N150 has an 8x9 worker grid; WORKER ROW dispatch reserves one row -> 8x8 compute grid.
+        grid = mesh.compute_with_storage_grid_size()
+        assert (grid.x, grid.y) == (8, 8)
     finally:
         ttnn.close_mesh_device(mesh)
 
@@ -378,37 +368,41 @@ ROW = ttnn.DispatchCoreAxis.ROW
 COL = ttnn.DispatchCoreAxis.COL
 
 
-def opened_dispatch(desc, mesh_shape, **dispatch_request):
-    """(type, axis) a mesh in a fresh mock env resolves to, read back from mesh.dispatch_core_config."""
+def opened_compute_grid(desc, mesh_shape, **dispatch_request):
+    """(x, y) compute_with_storage_grid_size of a mesh in a fresh mock env."""
     env = ttnn.MetalEnv(mock_cluster_desc_path=desc)
     mesh = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env, **dispatch_request)
     try:
         assert mesh.get_num_devices() == mesh_shape.mesh_size()
-        config = mesh.dispatch_core_config
-        return (config.type, config.axis)
+        grid = mesh.compute_with_storage_grid_size()
+        return (grid.x, grid.y)
     finally:
         ttnn.close_mesh_device(mesh)
 
 
 @pytest.mark.parametrize(
-    "desc, mesh_shape, request_, expected",
+    "desc, mesh_shape, request_, expected_grid",
     [
-        (MOCK_WORMHOLE_1_CHIP, (1, 1), {}, (WORKER, ROW)),
-        (MOCK_WORMHOLE_N300, (1, 2), {}, (ETH, ROW)),
-        (MOCK_WORMHOLE_N300, (1, 2), {"dispatch_core_type": WORKER}, (WORKER, ROW)),
-        (MOCK_WORMHOLE_1_CHIP, (1, 1), {"dispatch_core_type": ETH}, (ETH, ROW)),
-        (MOCK_WORMHOLE_N300, (1, 2), {"dispatch_core_axis": ROW}, (ETH, ROW)),
+        # N300 has an 8x8 worker grid: ETH leaves 8x8, WORKER+ROW reserves 1 row (8x7), WORKER+COL reserves 1 col (7x8).
+        # N150 has an 8x9 worker grid: WORKER+ROW reserves 1 row (8x8), WORKER+COL reserves 1 col (7x9), ETH caps at 8x8.
+        (MOCK_WORMHOLE_1_CHIP, (1, 1), {}, (8, 8)),
+        (MOCK_WORMHOLE_N300, (1, 2), {}, (8, 8)),
+        (MOCK_WORMHOLE_N300, (1, 2), {"dispatch_core_type": WORKER}, (8, 7)),
+        (MOCK_WORMHOLE_N300, (1, 2), {"dispatch_core_type": WORKER, "dispatch_core_axis": COL}, (7, 8)),
+        (MOCK_WORMHOLE_1_CHIP, (1, 1), {"dispatch_core_type": ETH}, (8, 8)),
+        (MOCK_WORMHOLE_N300, (1, 2), {"dispatch_core_axis": ROW}, (8, 8)),
+        (MOCK_WORMHOLE_1_CHIP, (1, 1), {"dispatch_core_type": WORKER, "dispatch_core_axis": COL}, (7, 9)),
     ],
-    ids=["n150-default", "n300-default", "n300-worker", "n150-eth", "n300-row"],
+    ids=["n150-default", "n300-default", "n300-worker", "n300-worker-col", "n150-eth", "n300-row", "n150-worker-col"],
 )
-def test_open_mesh_device_with_env_resolves_dispatch_request(desc, mesh_shape, request_, expected):
+def test_open_mesh_device_with_env_resolves_dispatch_request(desc, mesh_shape, request_, expected_grid):
     """Requested fields are kept; each unset field is chosen for the board of the env."""
-    assert opened_dispatch(desc, ttnn.MeshShape(*mesh_shape), **request_) == expected
+    assert opened_compute_grid(desc, ttnn.MeshShape(*mesh_shape), **request_) == expected_grid
 
 
 def test_open_mesh_device_with_env_rejects_eth_with_col(expect_error):
     with expect_error(RuntimeError, "COL dispatch core axis is not supported for ETH"):
-        opened_dispatch(MOCK_WORMHOLE_N300, ttnn.MeshShape(1, 2), dispatch_core_type=ETH, dispatch_core_axis=COL)
+        opened_compute_grid(MOCK_WORMHOLE_N300, ttnn.MeshShape(1, 2), dispatch_core_type=ETH, dispatch_core_axis=COL)
 
 
 def test_open_mesh_device_without_env_rejects_dispatch_request(expect_error):

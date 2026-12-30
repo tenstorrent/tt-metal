@@ -677,7 +677,7 @@ def open_mesh_device(
             DISABLED, WORKER otherwise.
         dispatch_core_axis (ttnn.DispatchCoreAxis, optional): Requested dispatch core axis; requires ``env``. When
             None, it is ROW for ETH dispatch and otherwise follows the architecture and fabric tensix mode. ETH with
-            COL is rejected. The resolved values are available as ``mesh.dispatch_core_config``.
+            COL is rejected.
 
     Returns:
         ttnn._ttnn.multi_device.MeshDevice: The opened mesh device.
