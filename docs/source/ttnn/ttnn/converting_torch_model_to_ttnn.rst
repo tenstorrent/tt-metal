@@ -230,7 +230,7 @@ And the optimized model can be something like this:
         hidden_states,
         *,
         parameters,
-        num_cores_x=12,
+        num_cores_x=8,
     ):
         batch_size, *_ = hidden_states.shape
 
