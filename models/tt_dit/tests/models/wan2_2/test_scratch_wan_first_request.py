@@ -121,7 +121,8 @@ class _Fallback(dict):
 def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.MonkeyPatch) -> None:
     kernel_root = Path(os.environ["TT_METAL_CACHE"])
     layers = int(os.environ.get("WAN_SCRATCH_LAYERS", "4"))
-    steps = int(os.environ.get("WAN_SCRATCH_STEPS", "2"))
+    # A comma list gives the cases their step counts in turn.
+    step_list = [int(n) for n in os.environ.get("WAN_SCRATCH_STEPS", "2").split(",")]
 
     model_cls = transformer_wan.WanTransformer3DModel
     monkeypatch.setattr(transformer_wan, "WanTransformer3DModel", lambda **kw: model_cls(num_layers=layers, **kw))
@@ -216,7 +217,8 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
         for name, mb in sorted(held.items(), key=lambda kv: -kv[1]):
             print(f"WAN_HELD warmup {mb:9.3f} MB {name}", flush=True)
     transient = bool(os.environ.get("WAN_SCRATCH_TRANSIENT"))
-    for w, h, frames in cases:
+    for case_idx, (w, h, frames) in enumerate(cases):
+        steps = step_list[case_idx % len(step_list)]
         if max_tokens is None:
             pipe._num_frames = frames
         length = pipe._padded_sequence_length(w, h)
@@ -261,8 +263,9 @@ def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=Fals
         dt = time.perf_counter() - t
         print(f"WAN_STEP end {w}x{h}x{frames} {run} at {time.time():.3f}", file=sys.stderr, flush=True)
         print(
-            f"WAN {w}x{h}x{frames} {run}: {dt:.2f} s, {entries() - e0} entries, "
-            f"{_kernels(kernel_root) - k0} kernels, DRAM/chip {d0:.0f} -> {_dram_mb(mesh_device):.0f} MB",
+            f"WAN {w}x{h}x{frames} {run} ({steps} steps): {dt:.2f} s, {entries() - e0} entries, "
+            f"{_kernels(kernel_root) - k0} kernels, DRAM/chip {d0:.0f} -> {_dram_mb(mesh_device):.0f} MB "
+            f"({round((_dram_mb(mesh_device) - d0) * 1e6):+d} bytes)",
             flush=True,
         )
         if run == "first" and os.environ.get("WAN_SCRATCH_OUT"):
