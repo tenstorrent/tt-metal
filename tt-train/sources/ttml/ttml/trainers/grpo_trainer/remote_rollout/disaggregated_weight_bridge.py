@@ -84,6 +84,8 @@ def _is_connection_refused(exc: BaseException) -> bool:
         if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED:
             return True
     return False
+
+
 def wait_for_transfer_service(
     transfer_url: str, *, timeout_s: float = 120.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
