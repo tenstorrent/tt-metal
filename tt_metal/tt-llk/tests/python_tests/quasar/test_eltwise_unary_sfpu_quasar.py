@@ -29,6 +29,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReshuffleRows,
     Rounding,
     RoundingOp,
+    Scan,
     SfpuModel,
     SfpuSpec,
     Signbit,
@@ -1873,6 +1874,7 @@ HEAVYWEIGHT_UNARY_OPS = {
     MathOperation.Dropout: Dropout(DROPOUT_SCALE),
     # Whole-tile ops, each tile with its own chain (first = true).
     MathOperation.Cumsum: Cumsum(),
+    MathOperation.Cumprod: Cumsum(Scan.PRODUCT),
     MathOperation.Ema: Ema(EMA_ALPHA_BITS, EMA_BETA_BITS, chain=EmaChain.TILE),
     # relu_tile runs relu_min with a zero threshold.
     MathOperation.Relu: ReluMin(0.0),

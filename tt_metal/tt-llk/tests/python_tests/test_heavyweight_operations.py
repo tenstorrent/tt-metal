@@ -73,6 +73,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReuseDestLayout,
     Rounding,
     RoundingOp,
+    Scan,
     SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
@@ -4136,3 +4137,17 @@ def test_zero_comp_and_signbit_on_an_integer_dest(fmt, values):
     assert run(ZeroComp(ZeroCompare.LESS)) == negative
     assert run(ZeroComp(ZeroCompare.EQUAL)) == [int(v == 0) for v in values]
     assert run(Signbit()) == negative
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumprod_multiplies_down_each_column_of_each_tile(model):
+    """A 2 in row 0 and a 3 in row 3 give 2, 2, 2, then 6 down to the end of
+    the tile, and the second tile starts again from its own row 0."""
+    rows = torch.ones(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    rows[3] = 3.0
+    out = _ema(Cumsum(Scan.PRODUCT), rows, True, model)
+    expected = torch.full((32, 32), 6.0, dtype=torch.float64)
+    expected[:3] = 2.0
+    assert torch.equal(out[0], expected)
+    assert torch.equal(out[1], torch.ones(32, 32, dtype=torch.float64))

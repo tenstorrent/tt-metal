@@ -57,7 +57,7 @@ from .pipelines.sfpu import (
 )
 from .pipelines.sfpu_binary import BinarySfpu
 from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
-from .pipelines.sfpu_cumsum import Cumsum
+from .pipelines.sfpu_cumsum import Cumsum, Scan
 from .pipelines.sfpu_ema import Ema, EmaChain
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
@@ -158,6 +158,7 @@ __all__ = [
     "Square",
     "Swiglu",
     "Cumsum",
+    "Scan",
     "Ema",
     "EmaChain",
     "ReshuffleRows",
