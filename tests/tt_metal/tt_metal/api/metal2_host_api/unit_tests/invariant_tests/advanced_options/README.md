@@ -2,12 +2,14 @@
 
 Local invariants of the `*AdvancedOptions` structs in `advanced_options.hpp`.  Rules that span several structs (DFB alias
 groups, compute-bound semaphore options, PrefetcherPipe roles, lanes and relays, fabric connection binders and links)
-are structural and live in `../program_spec/`.
+are structural and live in `../program_spec/`. The tests of the host-device socket invariants live in
+`../kernel_spec/host_device_socket_binding.cpp`.
 
 ## Listed invariants
 
 `DFBAdvancedOptions` as declared in `advanced_options.hpp`.
-`KernelAdvancedOptions` and `ProgramAdvancedOptions` list only their fabric connection fields.
+`KernelAdvancedOptions` and `ProgramAdvancedOptions` list only their fabric connection and host-device socket
+fields.
 Listings for the other advanced options remain to be added.
 
 ```cpp
@@ -32,7 +34,7 @@ struct DFBAdvancedOptions {
 };
 
 struct KernelAdvancedOptions {
-    // (Fields other than the fabric connection bindings are not listed yet.)
+    // (Fields other than the fabric connection and host-device socket bindings are not listed yet.)
 
     struct FabricConnectionBinding {
         FabricConnectionsSpecName fabric_connections_spec_name;
@@ -46,15 +48,32 @@ struct KernelAdvancedOptions {
     // - Must be empty if the kernel is a compute kernel.
     // - Gen2: must be empty (not supported yet).
     Group<FabricConnectionBinding> fabric_connection_bindings;
+
+    struct HostDeviceSocketBinding {
+        HostDeviceSocketParamName host_device_socket_parameter_name;
+
+        // Invariant: A valid C++ identifier shorter than (or equal to) MAX_ACCESSOR_NAME_LENGTH.
+        std::string accessor_name;
+    };
+    // Invariant:
+    // - host_device_socket_parameter_name must be unique across all host_device_socket_bindings.
+    // - accessor_name must be unique across all host_device_socket_bindings.
+    // - Must be empty if the kernel is a compute kernel.
+    // - Gen2: must be empty (not supported yet).
+    Group<HostDeviceSocketBinding> host_device_socket_bindings;
 };
 
 struct ProgramAdvancedOptions {
-    // (Fields other than the fabric connection fields are not listed yet.)
+    // (Fields other than the fabric connection and host-device socket fields are not listed yet.)
 
     // Invariant:
     // - Must not have repeated FabricConnectionsSpec::unique_id.
     Group<FabricConnectionsSpec> fabric_connections;
 
     FabricConnectionAdvancedOptions fabric_connection_options;
+
+    // Invariant:
+    // - Must not have repeated HostDeviceSocketParameter::unique_id.
+    Group<HostDeviceSocketParameter> host_device_socket_parameters;
 };
 ```

@@ -63,7 +63,8 @@ inline void llk_pack_hw_configure(const std::uint32_t pack_output) {
         static_cast<DataFormat>(pack_src_format[output_id]), ckernel::ReluConfig::none());
 }
 
-inline bool should_reconfig_pack_in_data_format(const std::uint32_t old_output, const std::uint32_t new_output) {
+TT_ALWAYS_INLINE bool should_reconfig_pack_in_data_format(
+    const std::uint32_t old_output, const std::uint32_t new_output) {
     const std::uint32_t old_output_id = get_output_id(old_output);
     const std::uint32_t new_output_id = get_output_id(new_output);
     return (pack_src_format[old_output_id] != pack_src_format[new_output_id]) ||
@@ -81,7 +82,7 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
 }
 
 template <bool EN_32BIT_DEST>
-inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const std::uint32_t new_output) {
+TT_ALWAYS_INLINE void llk_pack_reconfig_data_format(const std::uint32_t old_output, const std::uint32_t new_output) {
     if (!should_reconfig_pack_in_data_format(old_output, new_output)) {
         return;
     }

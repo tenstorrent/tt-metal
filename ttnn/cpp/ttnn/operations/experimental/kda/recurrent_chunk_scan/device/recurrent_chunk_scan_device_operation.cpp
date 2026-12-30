@@ -241,6 +241,11 @@ RecurrentChunkScanOperation::create_op_performance_model(
             .fpu_multiply_ops = instances * 2.0 * key_dim * value_dim,
             .fpu_add_ops = instances * 2.0 * chunk * value_dim,
         };
+        if (attrs.emit_outputs) {
+            // compute_summary also emits q_decay @ S + intra @ v_new on both the zero and identity paths.
+            work.fpu_matrix_flops += instances * 4.0 * chunk * (key_dim + chunk) * value_dim;
+            work.fpu_add_ops += instances * 2.0 * chunk * value_dim;
+        }
     }
     std::vector<const Tensor*> inputs = {
         &in.v_beta, &in.kd, &in.q_decay, &in.intra, &in.k_dec_t, &in.final_decay, &in.t_inv};

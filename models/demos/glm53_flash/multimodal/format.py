@@ -4,8 +4,9 @@
 """Stored value of one media item: a Header, then n_tokens bf16 embeddings of width hidden.
 
 Written by the media module's encode and read by the prefill runtime, which knows n_tokens from the media ref and
-takes the media kind from the header. Header and embeddings take a C-contiguous view of any item format, count it in
-bytes, and keep no view of it when they raise.
+takes the media kind and the image's grid from the header: MRoPE positions an image's tokens by their merged row and
+column, so two images of the same token count can need different positions. Header and embeddings take a C-contiguous
+view of any item format, count it in bytes, and keep no view of it when they raise.
 """
 
 import struct
@@ -20,26 +21,32 @@ class MediaKind(str, Enum):
 
 
 KINDS = tuple(MediaKind)  # the header stores the kind's index here
-_HEADER = struct.Struct("<B15x")  # kind, padded so the rows stay 16-byte aligned
+_HEADER = struct.Struct("<B7xII")  # kind, padding, token rows, token columns: 16 bytes, so the rows stay aligned
 _BF16_BYTES = 2
 
 
 @dataclass(frozen=True)
 class Header:
     kind: MediaKind
+    grid: tuple[int, int] | None = None
+    """Rows and columns of the image's tokens (its 2x2-merged patches), or None in a value that records none (zeros)."""
+
+    def __post_init__(self) -> None:
+        if self.grid is not None and not (len(self.grid) == 2 and all(type(n) is int and n > 0 for n in self.grid)):
+            raise ValueError(f"grid {self.grid} is not two positive token counts")
 
     def write(self, buf: memoryview) -> None:
-        _HEADER.pack_into(buf, 0, KINDS.index(self.kind))
+        _HEADER.pack_into(buf, 0, KINDS.index(self.kind), *(self.grid or (0, 0)))
 
     @classmethod
     def read(cls, buf: memoryview) -> "Header":
         nbytes = memoryview(buf).nbytes
         if nbytes < _HEADER.size:
             raise ValueError(f"stored value of {nbytes} B is shorter than its {_HEADER.size} B header")
-        (kind,) = _HEADER.unpack_from(buf)
+        kind, rows, cols = _HEADER.unpack_from(buf)
         if kind >= len(KINDS):
             raise ValueError(f"unknown media kind {kind}")
-        return cls(KINDS[kind])
+        return cls(KINDS[kind], (rows, cols) if rows or cols else None)
 
 
 def stored_nbytes(n_tokens: int, hidden: int) -> int:

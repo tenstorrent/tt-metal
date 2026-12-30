@@ -43,13 +43,19 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     stage_config,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import BankA, Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SAME_CHUNK_NEXT_LAYER
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.glm53_flash.multimodal import format as media_format
+
+
+def _handoff_split():
+    """G1 uses the seed producer's SDPA grid to keep split-K reductions bit-identical to SC1.
+    The next mesh dispatches its own bank A after the handoff, so G1 sends no rows here.
+    """
 
 
 def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
@@ -111,12 +117,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         )
         self._ack_positions = {step: pos for pos, step in enumerate(schedule)}
         self._loop_count = loop_count(config)
-        # The loop's pass-1 top-k sets (A5), one persistent set per full loop layer in layer order, numbered by the
-        # model's own indexer map (pass1_index_set). Pass 1 fills them as each full layer makes its top-k (its output
-        # can alias scratch the next full layer reuses); pass 2 injects them into every layer of that reuse group;
-        # the loop handoff sends them G1 -> G2 (tt.loop_handoff), so G2 receives straight into them.
+        # Only a pipeline boundary needs persistent copies of raw top-k. On one mesh
+        # the pass-1 plans already hold the compact indices needed by pass 2.
         self.loop_index_sets = []
-        if self.loop_gates:
+        if self.sends_loop_handoff or self.receives_loop_handoff:
             mla = self.layers[max(config.loop_first_layer, first_layer_idx) - first_layer_idx].mla
             num_sets = pass1_index_set(self._model_config, config.loop_last_layer) + 1
             spec = ttnn.TensorSpec(
@@ -127,8 +131,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
 
-        # Media (first rank): the runtime arms media_refs_hook for one forward, whose image rows are read from
-        # media_embedding_reader; a chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
+        # Media (first rank): the runtime arms media_refs_hook, (refs, rows_of) from fetch_images, for one forward; a
+        # chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
         self.media_embedding_reader = None
         self.media_refs_hook = None
         self.chunk_failure_sink = None
@@ -248,15 +252,30 @@ class TtGlm54Transformer(TtPrefillTransformer):
         step, nxt = self.steps[k : k + 2]
         return step.kind == nxt.kind == "layer" and step.loop_pass == nxt.loop_pass == 2 and nxt.layer == step.layer + 1
 
-    def _pass2_presends_next(self, k: int) -> bool:
-        return self._consecutive_pass2(k) and pass1_index_set(
-            self._model_config, self.steps[k + 1].layer
-        ) == pass1_index_set(self._model_config, self.steps[k].layer)
+    def _bank_a(self, layer, plans):
+        """One forward's physical routes and the target layer's own cache slot."""
+        config = self._model_config
+        group = pass1_index_set(config, layer)
+        slot = layer - self.first_layer_idx
+        if group not in plans:
+            # G2 receives indices, not the sending mesh's routes. Plan locally before the
+            # first send of each group. All pass-1 rows are ready, so no prefix split.
+            assert self.receives_loop_handoff
+            mla = self.layers[slot].mla
+            # G2 needs only the current group and its successor. Their sends can overlap
+            # attention, so alternate two routing slots and release older plan tensors.
+            plans.clear()
+            plans[group] = mla._dispatch.build(
+                ("glm54_g2", group % 2), self.loop_index_sets[group], mla._dispatch_stripe_chunk, mla.max_seq_len
+            )
+        # Seed into pass 2's private buffer. The dense buffer may still be in use by pass 1.
+        parity = 0 if (layer - config.loop_first_layer) % 2 == 0 else None
+        return BankA(plans[group], slot, parity)
 
     def _run_layers(self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **kw):
         """The blocks in schedule order (``self.steps``): each loop pass's blocks then its gate, which reads the pass
-        input x_{k-1} and the pass output. Pass 1's full loop layers keep their top-k in ``loop_index_sets``; a later
-        pass reruns the pass-1 block with two-bank attention at its group's set and acks under the pass's own id."""
+        input x_{k-1} and the pass output. Pass 2 reuses the pass-1 blocks and plans, or plans the
+        received top-k locally on G2. Each layer acks under its own pass's id."""
         reuse = self.indexer_types is not None
         if reuse:
             assert (
@@ -272,9 +291,13 @@ class TtGlm54Transformer(TtPrefillTransformer):
         pass_input = None
         # Local to this forward (and thus to one trace body). Never keep a
         # prepared bit on the model across chunks, slots, or aborted calls.
+        plans = {}
+        incoming = None
         prepared = False
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
+                if step.loop_pass == 2:
+                    plans.clear()
                 name = f"gate{step.loop_pass}"
                 signpost(f"forward_{name}_start")
                 h = self.loop_gates[step.loop_pass](pass_input, h)
@@ -293,27 +316,36 @@ class TtGlm54Transformer(TtPrefillTransformer):
             signpost(f"forward_{name}_start")
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
-                index_set = pass1_index_set(self._model_config, step.layer)
+                bank_a = incoming or self._bank_a(step.layer, plans)
                 prepare_next = self._consecutive_pass2(k)
+                incoming = self._bank_a(step.layer + 1, plans) if prepare_next else None
                 h, _ = layer(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
-                    indexer_indices=self.loop_index_sets[index_set],
+                    indexer_indices=bank_a.plan.compact_indices,
                     attention=Pass2Attention(
                         layer.mla,
-                        index_set=index_set,
+                        index_set=bank_a.plan.generation,
+                        bank_a=bank_a,
                         window_prepared=prepared,
                         prepare_next=prepare_next,
                     ),
                     ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
-                    next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
+                    next_step=incoming,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
                 prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
+                next_step = SAME_CHUNK_NEXT_LAYER
+                if step.loop_pass == 1 and step.layer == self._model_config.loop_last_layer:
+                    if plans:
+                        incoming = self._bank_a(self._model_config.loop_first_layer, plans)
+                        next_step = incoming.presend(layer.mla, kvpe_cache, kw["cache_user_id"], kw["metadata"])
+                    elif self.sends_loop_handoff and step.layer != self._model_config.loop_first_layer:
+                        next_step = _handoff_split
                 ret = layer(
                     h,
                     rope_tensors,
@@ -322,12 +354,18 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
                     return_indexer_indices=reuse,
+                    next_step=next_step,
                     **kw,
                 )
                 if reuse:
                     h, _, new_idx = ret
                     if mode == "full" and step.loop_pass == 1:
-                        ttnn.copy(new_idx, self.loop_index_sets[pass1_index_set(self._model_config, step.layer)])
+                        group = pass1_index_set(self._model_config, step.layer)
+                        if self._pass2_layers:
+                            # Hit the pass-1 plan before the next indexer invalidates the address cache.
+                            plans[group] = layer.mla._sparse_dispatch_plan(new_idx, kw["actual_start"], kw["metadata"])
+                        if self.sends_loop_handoff:
+                            ttnn.copy(new_idx, self.loop_index_sets[group])
                     if mode == "full":
                         # As TtPrefillTransformer._run_layers: keep the full layer's indices alive through every shared
                         # consumer, never deallocated here (they can alias persistent scratch).
@@ -347,10 +385,11 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def forward(self, token_ids, *args, **kwargs):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
-        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. Traced
-        (``traces_media``), it splices the rows ``stage_media`` wrote. With ``input_is_embedded`` (MTP's union trunk) it
-        splices that embedding, which the splice never writes."""
-        media_refs, self.media_refs_hook = self.media_refs_hook, None
+        embeddings at the refs' positions are replaced with their fetched rows, then the layers run on that embedding.
+        Traced (``traces_media``), it splices the rows ``stage_media`` wrote. With ``input_is_embedded`` (MTP's union
+        trunk) it splices that embedding, which the splice never writes."""
+        media_refs, rows_of = self.media_refs_hook or ((), None)
+        self.media_refs_hook = None
         if media_refs:
             self._check_media()
             chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
@@ -360,7 +399,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if self.traces_media:
                 token_ids = splice_media(token_ids, self._media_buffers)
             else:
-                token_ids = self._splice_media(token_ids, [chunk], media_refs)
+                token_ids = self._splice_media(token_ids, [chunk], media_refs, rows_of)
             kwargs["input_is_embedded"] = True
         return super().forward(token_ids, *args, **kwargs)
 
@@ -371,7 +410,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
             raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
 
-    def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
+    def _splice_media(self, hidden, chunks, media_refs, rows_of):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
         positions (``stage_media``)."""
         rows = hidden.shape[2]
@@ -403,22 +442,34 @@ class TtGlm54Transformer(TtPrefillTransformer):
             by_position=True,
         )
 
-    def stage_media(self, chunks, media_refs, rows_of=None) -> bool:
-        """Write the image rows of ``media_refs`` into the splice's buffers, or clear them when no ref has rows; returns
-        whether any ref has rows. ``rows_of(ref)`` gives a ref's rows; by default they are read from
-        ``media_embedding_reader``, and a chunk whose rows cannot be served keeps its token embeddings and fails alone
-        (fetch_media, report_failed)."""
-        failed = {}
-        if media_refs and rows_of is None:
-            if self.media_embedding_reader is None:
-                raise ValueError("media refs need a media_embedding_reader")
-            media_refs, rows_of, failed = fetch_media(
-                self.media_embedding_reader,
-                media_refs,
-                image_rows(media_format, self.embed.emb_dim),
-                self.chunk_failure_sink,
-                self.media_failures,
-            )
+    def fetch_images(self, chunks, media_refs) -> tuple:
+        """The refs whose rows can be served, ``rows_of`` for stage_media, and each such ref's (start, rows, columns)
+        from its stored value's header, read from ``media_embedding_reader``. A chunk whose rows cannot be served, or
+        with a value without a matching grid, keeps its token embeddings and fails alone (fetch_media,
+        report_failed)."""
+        self._check_media()
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        grids, rows = {}, image_rows(media_format, self.embed.emb_dim)
+
+        def decode(key, buf):
+            got = rows(key, buf)
+            grid = grids[key] = media_format.Header.read(buf).grid
+            if grid is None:
+                raise ValueError(f"media key {key.hex()} has no token grid")
+            if grid[0] * grid[1] != len(got):
+                raise ValueError(f"grid {grid[0]}x{grid[1]} does not hold the stored value's {len(got)} tokens")
+            return got
+
+        refs, rows_of, failed = fetch_media(
+            self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
+        )
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return refs, rows_of, tuple((r.start_pos, *grids[r.media_key]) for r in refs)
+
+    def stage_media(self, chunks, media_refs, rows_of) -> bool:
+        """Write the image rows of ``media_refs``, ``rows_of(ref)`` each (fetch_images), into the splice's buffers, or
+        clear them when there are no refs; returns whether there are."""
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
             rows = self._media_rows // len(chunks)
@@ -428,7 +479,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             self._media_buffers.refill(plan)
         elif self._media_buffers is not None:
             self._media_buffers.clear()
-        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
         return bool(media_refs)
 
     def warm_media(self, refs, chunk_size: int) -> None:

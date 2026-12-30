@@ -227,7 +227,7 @@ pytest models/demos/gpt_oss/tests/unit/ -v
 
 # Run specific test files
 pytest models/demos/gpt_oss/tests/unit/test_modules.py -v     # Core components
-pytest models/demos/gpt_oss/tests/unit/test_model.py -v       # Full model accuracy
+pytest models/demos/gpt_oss/tests/accuracy/test_model.py -v   # Full model accuracy
 ```
 
 ### Test Files Overview
@@ -235,7 +235,7 @@ pytest models/demos/gpt_oss/tests/unit/test_model.py -v       # Full model accur
 | File | Purpose | Tests |
 |------|---------|-------|
 | **`test_modules.py`** | Core MoE components | • Attention component<br>• RMSNorm<br>• TopK router<br>• Experts<br>• Full MLP pipeline<br>• Complete decoder layer |
-| **`test_model.py`** | Full model integration | • End-to-end accuracy<br>• Teacher forcing<br>• Reference model comparison |
+| **`../accuracy/test_model.py`** | Full model integration | • End-to-end accuracy<br>• Teacher forcing<br>• Reference model comparison |
 | **`../test_dflash.py`** (`pytest models/demos/gpt_oss/tests/test_dflash.py`) | DFlash speculative decoding (QuietBox 2) | • Teacher-forced top-1 agreement with the target's greedy decode<br>• Mean accepted tokens per round |
 
 ### Host sampling readback
