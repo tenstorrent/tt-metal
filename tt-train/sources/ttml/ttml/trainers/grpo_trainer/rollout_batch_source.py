@@ -31,8 +31,7 @@ class RolloutBatchSource(ABC):
     """Yields scored rollout batches to the trainer and receives its weight updates."""
 
     @abstractmethod
-    def __iter__(self) -> Iterator[ScoredRolloutBatch]:
-        ...
+    def __iter__(self) -> Iterator[ScoredRolloutBatch]: ...
 
     @abstractmethod
     def update_weights(self, model: Any, step: int) -> float:
@@ -123,11 +122,13 @@ def tokenize_prompts(
     """A "prompt" that is a list of chat messages gets the chat template, with the tool schemas in the system prompt."""
     dataset = dataset.select(range(num_prompts))
     prompts = [
-        tokenizer.apply_chat_template(
-            row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
+        (
+            tokenizer.apply_chat_template(
+                row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
+            )
+            if isinstance(row["prompt"], list)
+            else tokenizer.encode(row["prompt"], add_special_tokens=False)
         )
-        if isinstance(row["prompt"], list)
-        else tokenizer.encode(row["prompt"], add_special_tokens=False)
         for row in dataset
     ]
     extra_columns = {k: list(dataset[k]) for k in dataset.column_names if k != "prompt"}

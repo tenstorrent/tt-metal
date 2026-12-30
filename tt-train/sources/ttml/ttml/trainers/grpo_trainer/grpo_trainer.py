@@ -2252,8 +2252,13 @@ class GRPOTrainer:
             )
             tis.set_requires_grad(False)
 
+        # Zero masked-out positions so sentinel logprobs (e.g. NaN/-inf/-100 on tool output tokens)
+        # cannot poison BF16 autograd (0 * NaN == NaN).
+        safe_old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
         new_val = nlog_new.get_value()
-        nlog_old = ttml.autograd.Tensor.from_numpy(old_np, new_val.layout, new_val.dtype, self._batch_layout.mapper)
+        nlog_old = ttml.autograd.Tensor.from_numpy(
+            safe_old_np, new_val.layout, new_val.dtype, self._batch_layout.mapper
+        )
         nlog_old.set_requires_grad(False)
         assert list(nlog_old.shape()) == list(
             nlog_new.shape()
@@ -2372,6 +2377,21 @@ class GRPOTrainer:
 
     # -- training loop -------------------------------------------------------
 
+    def _resolve_advantages(self, scored: ScoredRolloutBatch) -> np.ndarray:
+        """Return validated precomputed advantages if provided, else compute group advantages from rewards."""
+        if scored.advantages is not None:
+            advantages_np = np.asarray(scored.advantages, dtype=np.float32)
+            expected_shape = (len(scored.rollout.completions),)
+            if advantages_np.shape != expected_shape or advantages_np.shape != scored.rewards.shape:
+                raise ValueError(
+                    f"Precomputed advantages shape {advantages_np.shape} does not match "
+                    f"completions {expected_shape} / rewards {scored.rewards.shape}"
+                )
+            if not np.all(np.isfinite(advantages_np)):
+                raise ValueError("Precomputed advantages must be finite")
+            return advantages_np
+        return self._compute_advantages(scored.rewards)
+
     def train(self) -> None:
         if self._train_called:
             raise RuntimeError("GRPOTrainer.train() can only be called once. Build a new GRPOTrainer to train again.")
@@ -2399,18 +2419,7 @@ class GRPOTrainer:
             if self.config.backend.weight_push_before_training:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
-                if scored.advantages is not None:
-                    advantages_np = np.asarray(scored.advantages, dtype=np.float32)
-                    expected_shape = (len(scored.rollout.completions),)
-                    if advantages_np.shape != expected_shape or advantages_np.shape != scored.rewards.shape:
-                        raise ValueError(
-                            f"Precomputed advantages shape {advantages_np.shape} does not match "
-                            f"completions {expected_shape} / rewards {scored.rewards.shape}"
-                        )
-                    if not np.all(np.isfinite(advantages_np)):
-                        raise ValueError("Precomputed advantages must be finite")
-                else:
-                    advantages_np = self._compute_advantages(scored.rewards)
+                advantages_np = self._resolve_advantages(scored)
                 # The forward pass of the first mini-epoch gives pi_prox.
                 prox_nlogs = [] if self.config.importance_sampling == "decoupled-tis" else None
                 batch_metrics = dict(self.metrics)
