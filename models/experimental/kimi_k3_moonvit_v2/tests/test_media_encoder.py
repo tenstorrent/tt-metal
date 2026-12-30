@@ -37,7 +37,12 @@ from models.experimental.kimi_k3_moonvit_v2.tests.media_helpers import (
     write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
-from models.experimental.kimi_k3_moonvit_v2.tests.grids import SERVICE_INPUTS, SERVICE_VIDEO_FPS, bucket_grid
+from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
+    SERVICE_INPUTS,
+    SERVICE_VIDEO_FPS,
+    bucket_grid,
+    processor_reaches,
+)
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS
 
@@ -93,7 +98,8 @@ def untraced_gather(media: KimiK3Media, pixels: np.ndarray, n_tokens: int) -> to
 @RING_TRACE
 @REAL
 def test_load_encode_close(mesh_device, reference, expect_error):
-    """Load, encode images of every bucket, close, then all of it again on the same mesh, with the same values."""
+    """Load, encode images of every bucket the processor's images go to, close, then all of it again on the same mesh,
+    with the same values."""
     media, weights_path = build_media()
     golden_model = to_fp32(copy.deepcopy(reference))
     images = SERVICE_INPUTS["images"]
@@ -117,6 +123,8 @@ def test_load_encode_close(mesh_device, reference, expect_error):
         patch = media.config.patch_size
         bucket_images, bucket_values = [], []
         for bucket in BUCKETS:
+            if not processor_reaches(bucket, 1):
+                continue
             ((_, h, w),) = bucket_grid(bucket, "large")
             hw = (h * patch, w * patch)
             item = media.prepare("image", random_array(*hw))
@@ -125,7 +133,7 @@ def test_load_encode_close(mesh_device, reference, expect_error):
             bucket_images.append(hw)
             bucket_values.append(value)
             assert_same_as_untraced(old, rows, f"encode {hw} in {bucket.padded_length} rows")
-        assert encode(media, random_array(*images[0]))[1] == values[0], "an image after the longest bucket differs"
+        assert encode(media, random_array(*images[0]))[1] == values[0], "an image after the longer buckets differs"
 
         # Two items in one call, and a slot that is not bytes.
         items = [media.prepare("image", random_array(*hw)) for hw in images[:2]]
@@ -174,13 +182,13 @@ def test_encode_video(mesh_device, reference):
                 assert_same_as_untraced(untraced_gather(media, item.frames, item.n_tokens), rows, label)
                 check_rows(media, reference, golden_model, item.frames, rows, label, VIDEO_RELATIVE_RMSE, bf16_factor=1)
         assert sorted(set(frame_counts)) == [1, 2, 3, 4]
-        # Chunks of 2 to 4 frames in every bucket, each with real rows on at least two chips, so read_output copies from
-        # several.
+        # Chunks of 2 to 4 frames in every bucket the processor's go to, each with real rows on every chip, so
+        # read_output copies from all of them.
         patch = media.config.patch_size
         for bucket in BUCKETS:
             for t in bucket.frame_counts:
-                if t == 1:
-                    continue  # an image: `test_load_encode_close`
+                if t == 1 or not processor_reaches(bucket, t):
+                    continue  # t = 1 is an image: `test_load_encode_close`
                 ((_, h, w),) = bucket_grid(bucket, "large", t)
                 frames = np.stack([random_array(h * patch, w * patch, seed=f) for f in range(t)])
                 ((segment, item),) = video_segments(media, frames, SERVICE_VIDEO_FPS)

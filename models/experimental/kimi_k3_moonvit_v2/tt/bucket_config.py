@@ -53,14 +53,15 @@ def bucket_length_multiple(
     return sp_factor * merge_area * TILE_SIZE * math.lcm(*frame_counts)
 
 
-# The lengths of the short, medium and long buckets (`BUCKETS`).
-SHORT_BUCKET_LENGTH = bucket_length_multiple(ALL_FRAME_COUNTS)  # 6,144
-MEDIUM_BUCKET_LENGTH = 4 * SHORT_BUCKET_LENGTH  # 24,576
-LONG_BUCKET_LENGTH = (
-    -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // SHORT_BUCKET_LENGTH) * SHORT_BUCKET_LENGTH
+# The length of the longest bucket (`BUCKETS`): the largest image or video chunk, rounded up to a length that serves
+# every frame count.
+LONGEST_BUCKET_LENGTH = -(
+    -max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // bucket_length_multiple(ALL_FRAME_COUNTS)
+) * bucket_length_multiple(
+    ALL_FRAME_COUNTS
 )  # 73,728
-# One device without the split runs at most one ring chip's share of the long bucket.
-ONE_DEVICE_MAX_PATCHES = LONG_BUCKET_LENGTH // RING_SIZE
+# One device without the split runs at most one ring chip's share of the longest bucket.
+ONE_DEVICE_MAX_PATCHES = LONGEST_BUCKET_LENGTH // RING_SIZE
 
 
 class MatmulBlocks(NamedTuple):
@@ -120,9 +121,11 @@ class BucketConfig:
         return t in self.frame_counts and t * h * w <= self.padded_length
 
 
+# In order of length.
 BUCKETS = (
     BucketConfig(
-        padded_length=SHORT_BUCKET_LENGTH,
+        padded_length=1024,
+        frame_counts=(1, 2),
         op_configs=OpConfigs(
             q_chunk_size=192,
             k_chunk_size=512,
@@ -138,7 +141,8 @@ BUCKETS = (
         ),
     ),
     BucketConfig(
-        padded_length=MEDIUM_BUCKET_LENGTH,
+        padded_length=2048,
+        frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
             q_chunk_size=192,
             k_chunk_size=512,
@@ -154,7 +158,229 @@ BUCKETS = (
         ),
     ),
     BucketConfig(
-        padded_length=LONG_BUCKET_LENGTH,
+        padded_length=4096,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=6144,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=8192,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=10240,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=12288,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=16384,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=20480,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=24576,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=30720,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=36864,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=45056,
+        frame_counts=(1, 2, 4),
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=55296,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=67584,
+        frame_counts=ALL_FRAME_COUNTS,
+        op_configs=OpConfigs(
+            q_chunk_size=192,
+            k_chunk_size=512,
+            patch_embed=Matmul2DBlocks(
+                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+            ),
+            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
+            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+        ),
+    ),
+    BucketConfig(
+        padded_length=LONGEST_BUCKET_LENGTH,
+        frame_counts=ALL_FRAME_COUNTS,
         op_configs=OpConfigs(
             q_chunk_size=192,
             k_chunk_size=512,

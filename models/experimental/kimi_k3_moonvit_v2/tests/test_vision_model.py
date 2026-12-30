@@ -12,7 +12,7 @@ the other on the same weights, each against the reference.
 `test_vision_model_video` runs small video chunks of 2 to 4 frames: the time embedding, RoPE repeated per frame,
 attention over every frame of the chunk and the merger's mean over frames.
 
-`test_vision_model_small_image` is the CI end-to-end check: a 48x48-patch image (672x672 px), so the
+`test_vision_model_small_image` is the CI end-to-end check: images of 28x32 and 48x48 patches (672x672 px), so the
 CPU reference takes seconds. The config and kernels stay at production size.
 
 `test_replay_alternates_buckets` replays the traces of every bucket in turn and checks that none changes another's
