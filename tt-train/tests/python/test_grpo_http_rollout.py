@@ -622,11 +622,11 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
 
 
 def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
-    assert codec.service_root_url("http://127.0.0.1:8000/v1/completions/") == "http://127.0.0.1:8000"
-    assert codec.service_root_url("http://127.0.0.1:8000/v1/chat/completions") == "http://127.0.0.1:8000"
-    assert codec.service_root_url("http://127.0.0.1:8000/v1") == "http://127.0.0.1:8000"
-    assert codec.service_root_url("http://127.0.0.1:8000/generate") == "http://127.0.0.1:8000"
-    assert codec.service_root_url("http://127.0.0.1:8000/prefix/") == "http://127.0.0.1:8000/prefix"
+    assert http_rollout_codec.service_root_url("http://127.0.0.1:8000/v1/completions/") == "http://127.0.0.1:8000"
+    assert http_rollout_codec.service_root_url("http://127.0.0.1:8000/v1/chat/completions") == "http://127.0.0.1:8000"
+    assert http_rollout_codec.service_root_url("http://127.0.0.1:8000/v1") == "http://127.0.0.1:8000"
+    assert http_rollout_codec.service_root_url("http://127.0.0.1:8000/generate") == "http://127.0.0.1:8000"
+    assert http_rollout_codec.service_root_url("http://127.0.0.1:8000/prefix/") == "http://127.0.0.1:8000/prefix"
 
     # OpenAI worker_url defaults control_url to the stripped service root.
     c = http_rollout_client.HttpRolloutClient(
@@ -639,14 +639,14 @@ def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
 
     # Fractional float weight_version / token_ids are rejected instead of truncated.
     with expect_error(RuntimeError, "Expected integer"):
-        codec.parse_generate_response(
+        http_rollout_codec.parse_generate_response(
             {"output_ids": [1], "meta_info": {"output_token_logprobs": [[-0.1, 1]], "weight_version": 1.5}},
             protocol="sglang",
         )
 
     # Non-token-id text strings raise RuntimeError mentioning return_tokens_as_token_ids=True.
     with expect_error(RuntimeError, "return_tokens_as_token_ids=True"):
-        codec.parse_generate_response(
+        http_rollout_codec.parse_generate_response(
             {
                 "choices": [{"logprobs": {"tokens": ["hello"], "token_logprobs": [-0.1]}}],
                 "weight_version": 1,
@@ -656,7 +656,7 @@ def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
 
     # Contradictory token IDs across choice.token_ids and logprobs.token_ids fail closed.
     with expect_error(RuntimeError, "contradictory token IDs"):
-        codec.parse_generate_response(
+        http_rollout_codec.parse_generate_response(
             {
                 "choices": [
                     {
