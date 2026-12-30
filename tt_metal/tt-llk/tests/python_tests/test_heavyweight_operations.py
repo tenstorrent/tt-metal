@@ -54,6 +54,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceSpec,
     Registers,
     ReuseDestLayout,
+    SfpuMaxPoolWithIndices,
     SfpuModel,
     SfpuReduce,
     SfpuSpec,
@@ -68,6 +69,7 @@ from helpers.golden_generator.heavyweight.operations import (
 from helpers.llk_params import (
     BroadcastType,
     DataCopyType,
+    DataLayout,
     DestAccumulation,
     DstRoundingMode,
     EltwiseBinaryReuseDestType,
@@ -2322,6 +2324,143 @@ def test_sfpu_reduce_models_agree(dim, block_ct_dim, tiles, pool, fmt):
     assert torch.equal(granular.isnan(), simplified.isnan())
     keep = ~granular.isnan()
     assert torch.equal(granular[keep], simplified[keep])
+
+
+def _dest_tile(rows, layout):
+    """A [32, 32] tile as Dest holds it in `layout`."""
+    if layout == DataLayout.ROW_MAJOR:
+        return rows.flatten()
+    return rows.reshape(2, 16, 2, 16).permute(0, 2, 1, 3).flatten()
+
+
+def _tile_row0(tile, layout):
+    """Tile row 0 of a Dest tile in `layout`."""
+    if layout == DataLayout.ROW_MAJOR:
+        return tile[:32]
+    faces = tile.reshape(4, 16, 16)
+    return torch.cat([faces[0, 0], faces[1, 0]])
+
+
+def _max_pool(op, tiles, fmt, model):
+    """Dest tiles `tiles` after the max pool in a Dest of `fmt`, one per row."""
+    return (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            torch.cat(tiles).to(format_dict[fmt]),
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .reshape(len(tiles), -1)
+        .to(torch.float64)
+    )
+
+
+def _row_codes():
+    """Each tile row's index: its row number, in every column."""
+    return torch.arange(32, dtype=torch.float64).reshape(32, 1).expand(32, 32)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "layout, num_rows, tied, winner",
+    [
+        (DataLayout.TILE, 9, (1, 2), 1),
+        (DataLayout.ROW_MAJOR, 9, (1, 2), 2),
+        (DataLayout.ROW_MAJOR, 32, (0, 31), 31),
+    ],
+    ids=["tile", "row_major", "row_major_32"],
+)
+def test_sfpu_max_pool_tie_goes_the_networks_way(model, layout, num_rows, tied, winner):
+    """The TILE network keeps the lower row of a tie. The ROW_MAJOR one folds
+    the even rows of each 8 before the odd, and a later 8 rows before an
+    earlier."""
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[list(tied)] = 5.0
+    op = SfpuMaxPoolWithIndices(0, 1, layout, num_rows)
+    tiles = [_dest_tile(rows, layout), _dest_tile(_row_codes(), layout)]
+    out = _max_pool(op, tiles, DataFormat.Float32, model)
+    assert torch.equal(_tile_row0(out[0], layout), torch.full((32,), 5.0))
+    assert torch.equal(_tile_row0(out[1], layout), torch.full((32,), float(winner)))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "chunk, running, expected",
+    [(0, 9.0, (2.0, 7.0)), (1, 9.0, (9.0, -1.0)), (1, 2.0, (2.0, 7.0))],
+    ids=["seeds", "folds", "tie_keeps_the_current_chunk"],
+)
+def test_sfpu_max_pool_accumulates_into_the_tiles_above(
+    model, chunk, running, expected
+):
+    """Chunk 0 overwrites the running result. A later chunk folds into it, and
+    keeps its own index on a tie."""
+    layout = DataLayout.ROW_MAJOR
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[7] = 2.0
+    running_rows = torch.full((32, 32), running, dtype=torch.float64)
+    op = SfpuMaxPoolWithIndices(0, 2, layout, 32, accumulate=True, chunk=chunk)
+    tiles = [
+        _dest_tile(rows, layout),
+        _dest_tile(running_rows, layout),
+        _dest_tile(_row_codes(), layout),
+        _dest_tile(torch.full((32, 32), -1.0, dtype=torch.float64), layout),
+    ]
+    out = _max_pool(op, tiles, DataFormat.Float16_b, model)
+    for values, indices in ((0, 2), (1, 3)):
+        assert torch.equal(
+            _tile_row0(out[values], layout), torch.full((32,), expected[0])
+        )
+        assert torch.equal(
+            _tile_row0(out[indices], layout), torch.full((32,), expected[1])
+        )
+
+
+@pytest.mark.parametrize(
+    "layout, num_rows, accumulate, match",
+    [
+        (DataLayout.TILE, 32, False, "ROW_MAJOR"),
+        (DataLayout.ROW_MAJOR, 9, True, "accumulates"),
+    ],
+)
+def test_sfpu_max_pool_refuses_a_network_the_kernel_lacks(
+    layout, num_rows, accumulate, match
+):
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
+        SfpuMaxPoolWithIndices(0, 2, layout, num_rows, accumulate)
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize(
+    "layout, num_rows, accumulate, chunk",
+    [
+        (DataLayout.TILE, 9, False, 0),
+        (DataLayout.ROW_MAJOR, 9, False, 0),
+        (DataLayout.ROW_MAJOR, 32, False, 0),
+        (DataLayout.ROW_MAJOR, 32, True, 0),
+        (DataLayout.ROW_MAJOR, 32, True, 1),
+    ],
+    ids=["tile", "row_major", "row_major_32", "acc_seed", "acc_fold"],
+)
+def test_sfpu_max_pool_models_agree(layout, num_rows, accumulate, chunk, fmt):
+    """On row 0 of every tile, with ties, NaNs and denormals among the values.
+    Simplified leaves the kernel's scratch rows alone, so only row 0 counts."""
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.randint(-4, 4, (32, 32), generator=generator).to(torch.float64)
+    rows[3, ::5] = float("nan")
+    rows[6, 1::7] = 2.0**-130
+    tiles = [_dest_tile(rows, layout), _dest_tile(-rows.flip(0), layout)]
+    tiles += [_dest_tile(_row_codes(), layout), _dest_tile(-_row_codes(), layout)]
+    op = SfpuMaxPoolWithIndices(0, 2, layout, num_rows, accumulate, chunk)
+    granular = _max_pool(op, tiles, fmt, SfpuModel.Granular)
+    simplified = _max_pool(op, tiles, fmt, SfpuModel.Simplified)
+    for tile in range(4):
+        g = _tile_row0(granular[tile], layout)
+        s = _tile_row0(simplified[tile], layout)
+        assert torch.equal(g.isnan(), s.isnan())
+        assert torch.equal(g[~g.isnan()], s[~s.isnan()])
 
 
 def _swiglu(gate, up, fmt, model):

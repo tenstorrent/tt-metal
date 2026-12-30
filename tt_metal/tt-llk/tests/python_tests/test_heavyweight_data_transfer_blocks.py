@@ -43,11 +43,14 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import (
     AbsMod1,
     CastMod1,
+    ConfigMod1,
     EnccMod1,
     GtMod1,
     IaddMod1,
+    LaneConfig,
     MadMod1,
     Mod0,
+    MovMod1,
     NonlinearMod1,
     RoundingMode,
     SetccMod1,
@@ -1338,7 +1341,45 @@ def test_sfpload_refuses_a_mode_that_reads_another_format():
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="not modelled"
     ):  # allow-pytest.raises: host-only test
-        vu.sfpload(0, Mod0.INT32, torch.tensor([0]))
+        vu.sfpload(0, Mod0.INT16, torch.tensor([0]))
+
+
+@pytest.mark.parametrize(
+    "mode, dest_format, value, loaded",
+    [
+        (Mod0.UINT16, DataFormat.Float16_b, -2.0, 0xC000),
+        (Mod0.UINT16, DataFormat.Float16_b, 2.0**-130, 0x0008),
+        (Mod0.INT32, DataFormat.Float32, -(2.0**-130), -(2.0**-130)),
+    ],
+    ids=["bf16_bits", "bf16_denormal", "fp32_denormal"],
+)
+def test_an_integer_mode_moves_a_float_dests_bits_opaquely(
+    mode, dest_format, value, loaded
+):
+    """UINT16 loads a Float16_b datum's 16 bits, and INT32 an fp32 datum as it
+    is. Stored back in the same mode, the datum keeps its bits, a denormal the
+    float modes would flush included, and Dest keeps its format."""
+    dst, vu = _vector_unit()
+    dst.write_values(
+        torch.full((16,), value, dtype=format_dict[dest_format]), dest_format
+    )
+    vu.sfpload(0, mode, torch.tensor([0]))
+    assert _lane0(vu) == loaded
+    vu.sfpstore(0, mode, torch.tensor([2]))
+    assert dst.format == dest_format
+    stored = dst.read_values(dest_format, 16)
+    assert torch.equal(stored[1], stored[0]) and stored[1].item() != 0.0
+
+
+def test_an_integer_store_of_a_value_not_loaded_opaquely_retypes_dest():
+    """A typecast's integer goes into a Float32 Dest in the same INT32 mode, and
+    Dest then holds Int32."""
+    dst, vu = _vector_unit()
+    dst.write_values(torch.full((16,), 3.0), DataFormat.Float32)
+    vu.sfpload(0, Mod0.INT32, torch.tensor([0]))
+    vu.sfpmov(0, 1, MovMod1(0))
+    vu.sfpstore(1, Mod0.INT32, torch.tensor([0]))
+    assert dst.format == DataFormat.Int32
 
 
 def test_sfpstore_of_bf16_truncates():
@@ -1691,6 +1732,42 @@ def test_sfpswap_swap_is_unconditional():
     vu.lreg[1] = 3.0
     vu.sfpswap(0, 0, 1, SwapMod1.SWAP)
     assert (_lane0(vu, 0), _lane0(vu, 1)) == (3.0, 1.0)
+
+
+def _track_indices(vu):
+    """init_max_pool_with_indices: ENABLE_DEST_INDEX set from LReg[0]."""
+    vu.sfploadi(0, int(LaneConfig.ENABLE_DEST_INDEX))
+    vu.sfpconfig(0, 15, ConfigMod1(0))
+
+
+@pytest.mark.parametrize(
+    "c, d, after", [(1.0, 3.0, (3.0, 1.0, 11, 10)), (3.0, 3.0, (3.0, 3.0, 10, 11))]
+)
+def test_sfpswap_with_dest_index_moves_the_index_with_its_value(c, d, after):
+    """LReg[4] and LReg[5] follow LReg[0] and LReg[1], and a tie moves
+    neither."""
+    _, vu = _vector_unit()
+    _track_indices(vu)
+    vu.lreg[0], vu.lreg[1], vu.lreg[4], vu.lreg[5] = c, d, 10, 11
+    vu.sfpswap(1, 0, 1, SwapMod1.VEC_MIN_MAX)
+    assert tuple(_lane0(vu, vd) for vd in (0, 1, 4, 5)) == after
+
+
+def test_sfpswap_with_dest_index_writes_no_value_past_lreg_3():
+    """VC = LReg[4] swaps only the index registers, LReg[4] and LReg[5]."""
+    _, vu = _vector_unit()
+    _track_indices(vu)
+    vu.lreg[1], vu.lreg[4], vu.lreg[5] = 3.0, 1.0, 11
+    vu.sfpswap(1, 4, 1, SwapMod1.VEC_MIN_MAX)
+    assert tuple(_lane0(vu, vd) for vd in (1, 4, 5)) == (1.0, 11, 1.0)
+
+
+def test_sfpconfig_refuses_an_unmodelled_lane_config_field():
+    _, vu = _vector_unit()
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not modelled"
+    ):
+        vu.sfpconfig(8, 15, ConfigMod1.IMM16_IS_VALUE)
 
 
 def test_sfptransp_trades_row_i_of_register_j_with_row_j_of_register_i():
