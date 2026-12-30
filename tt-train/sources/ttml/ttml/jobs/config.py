@@ -348,6 +348,13 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
             ttml.optimizers.create_optimizer(opt_dict, ttml.NamedParameters())
         except (ValueError, RuntimeError) as error:
             raise ValueError(f"training_config.optimizer: {error}") from None
+    else:
+        if "weight_decay_skip_1d" in optimizer:
+            raise ValueError(
+                f"training_config.optimizer: weight_decay_skip_1d is not supported by optimizer type {kind!r}"
+            )
+        if "param_groups" in optimizer:
+            raise ValueError(f"training_config.optimizer: param_groups is not supported by optimizer type {kind!r}")
 
 
 # ── Reading the shared blocks ──

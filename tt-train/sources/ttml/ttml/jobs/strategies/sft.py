@@ -255,6 +255,10 @@ def validate_sft(config: SFTSettings, *, check_dataset: bool = True) -> "MeshPla
     check_optimizer(config.optimizer)
     check(config)
     check_model_options(config.model, f"{BLOCK}.model.options")
+    if config.model.provider == "hf" and config.model.embedding_placement is not None:
+        from ..model import _validate_placement
+
+        _validate_placement(config.model.embedding_placement, config.model.model_type, mesh)
     if check_dataset:
         check_dataset_options(config.data, f"{BLOCK}.data.options")
     return mesh

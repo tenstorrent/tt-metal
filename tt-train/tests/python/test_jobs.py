@@ -544,18 +544,35 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
         read_config(cfg_bad_loss, has_dataset=True)
     refused_before_device(cfg_bad_loss, ValueError, "no loss named 'focal'", expect_error)
 
-    # Static placement checks reject bad embedding_placement BEFORE calling resolve_hf_dir (no Hub download).
+    # Static placement checks reject bad embedding_placement directly in read_config() (no Hub download).
     monkeypatch.setattr(
         "ttml.jobs.model.resolve_hf_dir",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("resolve_hf_dir must not run before placement check")),
     )
     cfg_no_tp = job_config("org/unreached")
     cfg_no_tp["transformer_config"]["embedding_placement"] = "vocab_parallel"
+    with expect_error(ValueError, "requires device_config.enable_tp: true"):
+        read_config(cfg_no_tp, has_dataset=True)
     refused_before_device(cfg_no_tp, ValueError, "requires device_config.enable_tp: true", expect_error)
     cfg_qwen_place = {**job_config("org/unreached"), "device_config": {"mesh_shape": [1, 2], "enable_tp": True}}
     cfg_qwen_place["transformer_config"].update(model_type="qwen3", embedding_placement="vocab_parallel")
+    with expect_error(ValueError, "only supported for 'llama' models"):
+        read_config(cfg_qwen_place, has_dataset=True)
     refused_before_device(cfg_qwen_place, ValueError, "only supported for 'llama' models", expect_error)
     monkeypatch.undo()
+
+    # Python-registered optimizers reject unsupported param_groups / weight_decay_skip_1d right in read_config().
+    py_reg = getattr(ttml.optimizers, "_py_optimizer_registry", {})
+    ttml.optimizers.register_optimizer("_JobsTestPyOpt", lambda cfg, params: None)
+    try:
+        for bad_py_opt, pat in [
+            ({"type": "_JobsTestPyOpt", "param_groups": [{"modules": ["tok_emb"], "lr": 1e-4}]}, "param_groups"),
+            ({"type": "_JobsTestPyOpt", "weight_decay_skip_1d": True}, "weight_decay_skip_1d"),
+        ]:
+            with expect_error(ValueError, pat):
+                read_config(job_config(hf_dir, optimizer=bad_py_opt), has_dataset=True)
+    finally:
+        py_reg.pop("_JobsTestPyOpt", None)
 
     # TP head divisibility, tied-Llama auto-VocabParallel, and DP batch divisibility (checked at read_config()).
     bad_tp = {**job_config(hf_dir), "device_config": {"mesh_shape": [1, 4], "enable_tp": True}}
@@ -1182,6 +1199,41 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
     fused_job.train()
     fused_job.cleanup()
     assert events == ["open", "fused_train", "close"]
+
+    # read_config(..., has_dataset=True) works with 1-arg, has_dataset-aware, and **kwargs custom strategies.
+    assert read_config({"training_config": {"fused_config": {}}}, has_dataset=True).strategy == "fused"
+
+    class _KwDatasetStrategy:
+        name = "kw_ds"
+        config_key = "kw_ds_config"
+
+        def read_config(self, cfg, *, has_dataset=False):
+            return SimpleNamespace(strategy="kw_ds", has_dataset=has_dataset)
+
+        def prepare(self, cfg, *, dataset=None):
+            return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
+
+        def build_trainer(self, prepared, built, callbacks):
+            return SimpleNamespace(train=lambda: None)
+
+    class _VarKwStrategy:
+        name = "varkw_ds"
+        config_key = "varkw_ds_config"
+
+        def read_config(self, cfg, **kwargs):
+            return SimpleNamespace(strategy="varkw_ds", kwargs=kwargs)
+
+        def prepare(self, cfg, *, dataset=None):
+            return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
+
+        def build_trainer(self, prepared, built, callbacks):
+            return SimpleNamespace(train=lambda: None)
+
+    register_strategy(_KwDatasetStrategy())
+    register_strategy(_VarKwStrategy())
+    assert read_config({"training_config": {"kw_ds_config": {}}}, has_dataset=True).has_dataset is True
+    assert read_config({"training_config": {"kw_ds_config": {}}}, has_dataset=False).has_dataset is False
+    assert read_config({"training_config": {"varkw_ds_config": {}}}, has_dataset=True).kwargs == {"has_dataset": True}
 
 
 def test_import_ttml_jobs_stays_lightweight():
