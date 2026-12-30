@@ -146,9 +146,9 @@ bool uses_strip_path(const MatmulReduceScatterParams& attrs, const MatmulReduceS
 MatmulReduceScatterDeviceOperation::program_factory_t MatmulReduceScatterDeviceOperation::select_program_factory(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     if (uses_strip_path(attrs, t)) {
-        return StripProgramFactory{};
+        return StripMeshWorkloadFactory{};
     }
-    return PieceProgramFactory{};
+    return PieceMeshWorkloadFactory{};
 }
 
 void MatmulReduceScatterDeviceOperation::validate_on_program_cache_miss(
