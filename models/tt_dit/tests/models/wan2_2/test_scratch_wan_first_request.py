@@ -150,7 +150,10 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
     # The image encoder runs out of DRAM on a Wormhole 2x4 when it encodes all frames at once, as at
     # the stack tip; chunked like the Blackhole 2x2's, it fits.
     # Unset, the pipeline keeps its shipped chunk sizes.
-    if os.environ.get("WAN_SCRATCH_ENCODER_CHUNK"):
+    if os.environ.get("WAN_SCRATCH_ENCODER_CHUNK") == "full":
+        # All frames at once, as on meshes without a chunk size (Blackhole 2x4).
+        monkeypatch.delitem(pipeline_wan_i2v._ENCODER_T_CHUNK_BY_MESH, tuple(mesh_device.shape), raising=False)
+    elif os.environ.get("WAN_SCRATCH_ENCODER_CHUNK"):
         chunk = int(os.environ["WAN_SCRATCH_ENCODER_CHUNK"])
         monkeypatch.setitem(pipeline_wan_i2v._ENCODER_T_CHUNK_BY_MESH, tuple(mesh_device.shape), chunk)
 
