@@ -184,3 +184,18 @@ def test_tensor_conversion_with_python_dtype(python_lib, shape, python_dtype_str
 
     passing = allclose(py_tensor, py_tensor_after_round_trip, **allclose_kwargs)
     assert passing
+
+
+@pytest.mark.parametrize("height,width", [(1, 32), (1, 96), (1, 65), (2, 96), (1, 262144)])
+@pytest.mark.parametrize("pad_value", [512.0, -384.0])
+def test_tiled_readback_with_nonzero_padding(device, height, width, pad_value):
+    values = torch.arange(height * width, dtype=torch.int32).remainder(127) - 63
+    expected = values.to(torch.bfloat16).reshape(1, 1, height, width)
+    tiles = ttnn.from_torch(expected, layout=ttnn.TILE_LAYOUT, pad_value=pad_value, device=device)
+    actual = ttnn.to_torch(ttnn.from_device(tiles))
+    assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+
+    if width != 262144:
+        reuploaded = ttnn.from_torch(actual, layout=ttnn.TILE_LAYOUT, device=device)
+        consumed = ttnn.to_torch(ttnn.add(reuploaded, 1))
+        assert torch.equal(consumed.view(torch.uint16), (expected + 1).view(torch.uint16))
