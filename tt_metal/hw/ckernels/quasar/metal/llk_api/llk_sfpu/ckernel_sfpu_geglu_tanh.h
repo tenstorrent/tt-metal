@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_sfpu_gelu_tanh_bf16.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -32,7 +33,7 @@ inline void calculate_geglu_tanh(
         vFloat gate_x = dst_reg[gate_tile_idx * dst_tile_size];
         vFloat gate_a = sfpi::setsgn(gate_x, 0 /*sgn*/);
         vFloat gate_c2 = gate_x * gate_x;
-        vFloat gate_g = gate_c2 * -0.10294324159622192f + -2.302208185195923f;
+        vFloat gate_g = gate_c2 * vConstFloatPrgm1 + vConstFloatPrgm2;
         // e^-|z| by the exponent ALU: w_c is its biased exponent, held at 0.5 so e^-|z| underflows to 0;
         // the polynomial in w_f, w_c's fraction, is 2^fraction. gate_g folds -log2(e) * z / x.
         vFloat w_c = gate_a * gate_g + 127.0f;
@@ -42,13 +43,13 @@ inline void calculate_geglu_tanh(
         vFloat w_y = sfpi::as<vFloat>(w_s);
         vMag w_q = sfpi::exman(w_y);
         vFloat w_f = sfpi::convert<vFloat>(w_q, RoundMode::Nearest);
-        vFloat w = w_f * vConstFloatPrgm0 + 3.235038207097512e-15f;
+        vFloat w = w_f * vConstFloatPrgm0 + vConstFloatPrgm3;
         w = w * w_f + 8.286510677635306e-08f;
         w = w * w_f + 1.0f;
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
         vFloat gate_n = gate_x;
         v_if(gate_x < 0.0f) { gate_n = gate_n * w; }
-        v_endif;
+        v_endif
         vFloat w1 = w + 1.0f;
         vFloat num = gate_n;
         vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];
@@ -65,11 +66,16 @@ inline void calculate_geglu_tanh(
     }
 }
 
-// geglu_tanh_init resets the SFPU address counters and loads vConstFloatPrgm0, which the body reads:
-// it runs after any other SFPU op's init.
+// geglu_tanh_init resets the SFPU address counters and loads vConstFloatPrgm0..3, which the body reads:
+// it runs after any other SFPU op's init. Each of these is a 32-bit literal, so holding it in a constant
+// register saves two SFPLOADIs on every row of the unrolled loop. The four values are the same tanh
+// coefficients calculate_gelu_tanh_bf16 uses, in a different register order.
 inline void geglu_tanh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.305414094153441e-22f;
+    sfpi::vConstFloatPrgm0 = GELU_TANH_BF16_W3;
+    sfpi::vConstFloatPrgm1 = GELU_TANH_BF16_G1;
+    sfpi::vConstFloatPrgm2 = GELU_TANH_BF16_G0;
+    sfpi::vConstFloatPrgm3 = GELU_TANH_BF16_W2;
 }
 
 }  // namespace ckernel::sfpu

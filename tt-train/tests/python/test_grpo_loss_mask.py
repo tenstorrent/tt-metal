@@ -6,11 +6,29 @@
 
 from __future__ import annotations
 
+import types
+
 import numpy as np
 import pytest
 import ttml
 import ttnn
 from ttml.trainers.grpo_trainer import grpo_trainer, rollout_batch_source
+
+
+def _make_minimal_trainer(epsilon: float = 0.2, max_completion_length: int = 6) -> grpo_trainer.GRPOTrainer:
+    trainer = grpo_trainer.GRPOTrainer.__new__(grpo_trainer.GRPOTrainer)
+    trainer.config = types.SimpleNamespace(
+        epsilon=epsilon,
+        loss_type="grpo",
+        max_completion_length=max_completion_length,
+        num_generations=2,
+    )
+    trainer._batch_layout = types.SimpleNamespace(
+        mapper=None,
+        num_shards=1,
+        grad_sync_world_size=1,
+    )
+    return trainer
 
 
 @pytest.mark.requires_device
@@ -39,63 +57,202 @@ def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(expect_e
     assert inputs[0, 4:7].tolist() == [102, 900, 901]
     assert mask_np[1, :5].tolist() == [0.0, 1.0, 1.0, 1.0, 0.0]
 
-    old_np = grpo_trainer.place_old_nlog_probs(prompts, completions, rb.logprobs, Tp)
-    new_np = old_np.copy()
-    new_np[0, 4] = 99.0
-    new_np[0, 5] = 99.0
-    adv_np = np.array([1.0, -1.0], dtype=np.float32)
-    mismatch, clipped = grpo_trainer.clipping_stats(old_np, new_np, mask_np, adv_np, eps=0.2)
-    assert mismatch.size == 6
-    assert float(mismatch.max()) == pytest.approx(0.0)
-    assert float(clipped.mean()) == pytest.approx(0.0)
-
-    # Real Blackhole autograd check: masked-out observation tokens (cols 4, 5 on row 0) must get
-    # exact 0.0 gradient even with large log-prob perturbation, while assistant tokens get non-zero grad.
-    nlog_old = ttml.autograd.Tensor.from_numpy(old_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
-    nlog_old.set_requires_grad(False)
-    nlog_new = ttml.autograd.Tensor.from_numpy(new_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
-    nlog_new.set_requires_grad(True)
-    mask_t = ttml.autograd.Tensor.from_numpy(mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16)
-    mask_t.set_requires_grad(False)
-    adv_val = grpo_trainer.upload_micro_advantages(adv_np, None, 1)
-    adv_t = ttml.autograd.create_tensor(adv_val, requires_grad=False)
-
-    loss = grpo_trainer.GRPOTrainer._compute_grpo_loss(
-        None, nlog_old, nlog_new, mask_t, adv_t, 2, 0.2, ddp_world_size=1
+    # loss_mask=None parity against an all-ones loss_mask in layout_microbatch.
+    ones_mask = rollout_batch_source.pad_loss_mask(completions, [[1.0] * len(c) for c in completions], width=6)
+    in_none, tgt_none, mask_none, tp_none = grpo_trainer.layout_microbatch(
+        prompts, completions, pad_token=0, loss_mask_rows=None
     )
-    loss.backward(retain_graph=False)
-    grad = ttnn.to_torch(nlog_new.get_grad()).float().numpy()
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-
-    assert float(grad[0, 4]) == 0.0
-    assert float(grad[0, 5]) == 0.0
-    assert float(grad[0, 0]) == 0.0
-    assert float(grad[0, 1]) == 0.0
-    assert np.all(np.abs(grad[0, [2, 3, 6]]) > 0.0)
-    assert np.all(np.abs(grad[1, [1, 2, 3]]) > 0.0)
-
-    bad_mask = padded_mask.copy()
-    bad_mask[0, 0] = 0.5
-    bad_rb = grpo_trainer.RolloutBatch(
-        weight_version=1, prompts=prompts, completions=completions, logprobs=padded_lps, loss_mask=bad_mask
+    in_ones, tgt_ones, mask_ones, tp_ones = grpo_trainer.layout_microbatch(
+        prompts, completions, pad_token=0, loss_mask_rows=ones_mask
     )
-    with expect_error(RuntimeError, "loss_mask values must be binary"):
-        rollout_batch_source.validate_rollout_batch(bad_rb, num_prompts=2, num_generations=1, max_completion_length=6)
+    assert tp_none == tp_ones
+    assert np.array_equal(in_none, in_ones)
+    assert np.array_equal(tgt_none, tgt_ones)
+    assert np.array_equal(mask_none, mask_ones)
 
-    # Sentinel NaN/-inf log-probs on masked-out observation tokens validate cleanly and do not poison clipping_stats.
+    # Real Blackhole autograd check through _compute_loss_and_backward with sentinel
+    # NaN, -inf, and -100.0 logprobs on loss_mask == 0 positions for BOTH adv > 0 and adv < 0.
+    trainer = _make_minimal_trainer(epsilon=0.2, max_completion_length=6)
     sentinel_lps = rollout_batch_source.pad_logprobs(
-        completions, [[-0.2, -0.3, float("nan"), float("-inf"), -0.4], [-0.1, -0.2, -0.3]], width=6
+        completions,
+        [[-0.2, -0.3, float("nan"), float("-inf"), -0.4], [-0.1, -100.0, -0.3]],
+        width=6,
+    )
+    sentinel_mask = rollout_batch_source.pad_loss_mask(
+        completions,
+        [[1.0, 1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0]],
+        width=6,
     )
     sentinel_rb = grpo_trainer.RolloutBatch(
-        weight_version=1, prompts=prompts, completions=completions, logprobs=sentinel_lps, loss_mask=padded_mask
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=sentinel_lps,
+        loss_mask=sentinel_mask,
     )
     rollout_batch_source.validate_rollout_batch(sentinel_rb, num_prompts=2, num_generations=1, max_completion_length=6)
-    sentinel_old = grpo_trainer.place_old_nlog_probs(prompts, completions, sentinel_rb.logprobs, Tp)
-    mismatch_s, clipped_s = grpo_trainer.clipping_stats(sentinel_old, new_np, mask_np, adv_np, eps=0.2)
-    assert np.all(np.isfinite(mismatch_s))
-    assert mismatch_s.size == 6
-    assert float(clipped_s.mean()) == pytest.approx(0.0)
+    _, _, smask_np, sTp = grpo_trainer.layout_microbatch(
+        prompts, completions, pad_token=0, loss_mask_rows=sentinel_rb.loss_mask
+    )
+    sentinel_old = grpo_trainer.place_old_nlog_probs(prompts, completions, sentinel_rb.logprobs, sTp)
+    new_np = np.where(smask_np > 0, sentinel_old + 0.05, np.float32(0.5)).astype(np.float32)
 
-    # MPI wire encoder refuses silent loss_mask drops.
-    with expect_error(NotImplementedError, "loss_mask"):
-        rollout_batch_source.encode_rollout(rb)
+    for adv_pair in ([1.0, -1.0], [-1.0, 1.0]):
+        adv_np = np.array(adv_pair, dtype=np.float32)
+        clipped = grpo_trainer.clipping_stats(sentinel_old, new_np, smask_np, adv_np, eps=0.2)
+        assert clipped.size == 5
+        assert np.all(np.isfinite(clipped.astype(np.float32)))
+
+        nlog_new = ttml.autograd.Tensor.from_numpy(new_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+        nlog_new.set_requires_grad(True)
+        trainer._compute_loss_and_backward(nlog_new, smask_np, sentinel_old, adv_np, global_len=2)
+        grad = ttnn.to_torch(nlog_new.get_grad()).float().numpy()
+        assert np.all(np.isfinite(grad))
+        # Masked-out observation positions and prompt/pad positions must have exact 0.0 grad.
+        assert float(grad[0, 4]) == 0.0
+        assert float(grad[0, 5]) == 0.0
+        assert float(grad[0, 0]) == 0.0
+        assert float(grad[0, 1]) == 0.0
+        assert float(grad[1, 2]) == 0.0  # -100.0 masked position
+        # Unmasked assistant tokens receive non-zero gradients.
+        assert np.all(np.abs(grad[0, [2, 3, 6]]) > 0.0)
+        assert np.all(np.abs(grad[1, [1, 3]]) > 0.0)
+
+    # All-zero loss_mask row validates cleanly, gives 0 clipped stats and 0 grad on that row.
+    zero_row_mask = rollout_batch_source.pad_loss_mask(
+        completions,
+        [[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+        width=6,
+    )
+    zero_rb = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=zero_row_mask,
+    )
+    rollout_batch_source.validate_rollout_batch(zero_rb, num_prompts=2, num_generations=1, max_completion_length=6)
+    _, _, zmask_np, zTp = grpo_trainer.layout_microbatch(
+        prompts, completions, pad_token=0, loss_mask_rows=zero_rb.loss_mask
+    )
+    zold_np = grpo_trainer.place_old_nlog_probs(prompts, completions, zero_rb.logprobs, zTp)
+    znew_np = (zold_np + 0.05).astype(np.float32)
+    zadv_np = np.array([1.0, -1.0], dtype=np.float32)
+    assert grpo_trainer.clipping_stats(zold_np, znew_np, zmask_np, zadv_np, eps=0.2).size == 3
+    z_all_zero_mask = np.zeros_like(zmask_np)
+    assert grpo_trainer.clipping_stats(zold_np, znew_np, z_all_zero_mask, zadv_np, eps=0.2).size == 0
+
+    znlog_new = ttml.autograd.Tensor.from_numpy(znew_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    znlog_new.set_requires_grad(True)
+    trainer._compute_loss_and_backward(znlog_new, zmask_np, zold_np, zadv_np, global_len=2)
+    zgrad = ttnn.to_torch(znlog_new.get_grad()).float().numpy()
+    assert np.all(np.isfinite(zgrad))
+    assert np.all(zgrad[0] == 0.0)
+    assert np.all(np.abs(zgrad[1, [1, 2, 3]]) > 0.0)
+
+    # encode_rollout preserves unpadded loss_mask alongside completions and logprobs.
+    encoded = rollout_batch_source.encode_rollout(rb)
+    assert encoded["loss_mask"] == token_masks
+
+
+def test_loss_mask_validation_pad_errors_and_precomputed_advantages(expect_error):
+    prompts = [[10, 11], [20, 21]]
+    completions = [[101, 102, 103], [201, 202]]
+    padded_lps = rollout_batch_source.pad_logprobs(completions, [[-0.1, -0.2, -0.3], [-0.4, -0.5]], width=4)
+
+    # pad_loss_mask error paths.
+    with expect_error(RuntimeError, "loss-mask rows"):
+        rollout_batch_source.pad_loss_mask(completions, [[1.0, 1.0, 1.0]], width=4)
+    with expect_error(RuntimeError, "mask entries"):
+        rollout_batch_source.pad_loss_mask(completions, [[1.0, 1.0], [1.0, 1.0]], width=4)
+    with expect_error(RuntimeError, "max_completion_length"):
+        rollout_batch_source.pad_loss_mask(completions, [[1.0, 1.0, 1.0], [1.0, 1.0]], width=2)
+
+    # validate_rollout_batch shape, dtype, and binary checks.
+    bad_shape = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=np.ones((2, 3), dtype=np.float32),
+    )
+    with expect_error(RuntimeError, "float32 array"):
+        rollout_batch_source.validate_rollout_batch(
+            bad_shape, num_prompts=2, num_generations=1, max_completion_length=4
+        )
+
+    bad_dtype = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=np.ones((2, 4), dtype=np.float64),
+    )
+    with expect_error(RuntimeError, "float32 array"):
+        rollout_batch_source.validate_rollout_batch(
+            bad_dtype, num_prompts=2, num_generations=1, max_completion_length=4
+        )
+
+    bad_val = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=np.full((2, 4), 0.5, dtype=np.float32),
+    )
+    with expect_error(RuntimeError, "loss_mask values must be binary"):
+        rollout_batch_source.validate_rollout_batch(bad_val, num_prompts=2, num_generations=1, max_completion_length=4)
+
+    # Precomputed advantages branch in GRPOTrainer._resolve_advantages.
+    trainer = _make_minimal_trainer()
+    rb_ok = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+    )
+    rewards = np.array([1.0, 3.0], dtype=np.float32)
+
+    scored_pre = rollout_batch_source.ScoredRolloutBatch(
+        rollout=rb_ok,
+        rewards=rewards,
+        reward_components={},
+        generation_time_s=0.1,
+        reward_time_s=0.0,
+        advantages=np.array([-0.5, 0.5], dtype=np.float32),
+    )
+    assert np.allclose(trainer._resolve_advantages(scored_pre), [-0.5, 0.5])
+
+    scored_none = rollout_batch_source.ScoredRolloutBatch(
+        rollout=rb_ok,
+        rewards=rewards,
+        reward_components={},
+        generation_time_s=0.1,
+        reward_time_s=0.0,
+        advantages=None,
+    )
+    computed = trainer._resolve_advantages(scored_none)
+    assert computed.shape == (2,)
+    assert np.allclose(computed, [-1.0, 1.0], atol=1e-3)
+
+    scored_bad_shape = rollout_batch_source.ScoredRolloutBatch(
+        rollout=rb_ok,
+        rewards=rewards,
+        reward_components={},
+        generation_time_s=0.1,
+        reward_time_s=0.0,
+        advantages=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+    )
+    with expect_error(ValueError, "Precomputed advantages shape"):
+        trainer._resolve_advantages(scored_bad_shape)
+
+    scored_nan = rollout_batch_source.ScoredRolloutBatch(
+        rollout=rb_ok,
+        rewards=rewards,
+        reward_components={},
+        generation_time_s=0.1,
+        reward_time_s=0.0,
+        advantages=np.array([float("nan"), 0.5], dtype=np.float32),
+    )
+    with expect_error(ValueError, "must be finite"):
+        trainer._resolve_advantages(scored_nan)

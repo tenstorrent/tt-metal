@@ -119,15 +119,11 @@ class AsyncHttpRolloutClient:
         self._closed = False
 
     def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
-        gen_result = self._http_client.remote_generate(
+        completions, token_logprobs, version, token_masks = self._http_client.remote_generate(
             prompts,
             check_version_match=False,
+            daemon_threads=True,
         )
-        if len(gen_result) == 4:
-            completions, token_logprobs, version, token_masks = gen_result
-        else:
-            completions, token_logprobs, version = gen_result
-            token_masks = None
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
         padded_mask = (
@@ -447,7 +443,11 @@ class AsyncHttpRolloutClient:
             except queue.Empty:
                 break
         if self._producer_thread is not None:
-            self._producer_thread.join(timeout=10.0)
+            # If a background sync failed (e.g. failed commit left the worker paused),
+            # in-flight daemon generation threads will not unblock until request_timeout_s;
+            # use a short join timeout so shutdown returns promptly without hanging exit.
+            producer_join_timeout = 1.0 if self._sync_error is not None else 10.0
+            self._producer_thread.join(timeout=producer_join_timeout)
             self._producer_thread = None
         if not sync_still_alive:
             self._http_client.shutdown()

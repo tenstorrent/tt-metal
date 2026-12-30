@@ -149,3 +149,68 @@ TEST_F(MeshWatcherFixture, QuasarWatcherAddrgenRegRangeAihwe6064) {
         },
         this->devices_[0]);
 }
+
+// AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes, so Quasar refuses inline multicast.
+// Checks that inline multicast does not build for Quasar, whichever NOC API is selected (V2 by default, V3 with
+// TT_METAL_NOC_ATT), and the unicast form builds. Compile-only: ttsim cannot issue inline writes.
+TEST_F(MeshWatcherFixture, QuasarInlineMulticastRefusedAtCompileAihwe8610) {
+    if (!is_quasar()) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    const auto& mesh_device = this->devices_[0];
+    auto compile = [&](bool trip) {
+        const KernelSpecName kernel{"errata"};
+        KernelSpec spec{
+            .unique_id = kernel,
+            .source = kErrataKernel,
+            .num_threads = 1,
+            .compiler_options = {.defines = {{"ERRATA_AIHWE_8610_INLINE_MULTICAST", "1"}}},
+            .runtime_arg_schema = {.runtime_arg_names = {"trip", "scratch"}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        if (trip) {
+            spec.compiler_options.defines["ERRATA_TRIP"] = "1";
+        }
+        ProgramSpec program_spec{
+            .name = "inline_mcast_refused",
+            .kernels = {spec},
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {kernel}, .target_nodes = NodeCoord{CoreCoord{0, 0}}}},
+        };
+        Program program(*mesh_device, program_spec);
+        program.impl().compile(mesh_device->impl().get_devices()[0]);
+    };
+    EXPECT_NO_THROW(compile(false));
+    try {
+        compile(true);
+        ADD_FAILURE() << "inline multicast compiled for Quasar";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("is not supported on Quasar"), std::string::npos) << e.what();
+    }
+}
+
+// AIHWE-6651, AIHWE-2605: the iDMA accumulate helper has no caller. Its guards (it runs alone on the iDMA path, and
+// only the accumulate operation is allowed) sit in templates, which the compiler checks only when a kernel uses them.
+// Checks that a kernel that calls the helper builds. Compile-only: the kernel is never run.
+TEST_F(MeshWatcherFixture, QuasarIdmaAccumulateHelperBuildsAihwe6651Aihwe2605) {
+    if (!is_quasar()) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    const auto& mesh_device = this->devices_[0];
+    const KernelSpecName kernel{"errata"};
+    KernelSpec spec{
+        .unique_id = kernel,
+        .source = kErrataKernel,
+        .num_threads = 1,
+        .compiler_options = {.defines = {{"ERRATA_AIHWE_6651_2605_IDMA_ACCUM", "1"}}},
+        .runtime_arg_schema = {.runtime_arg_names = {"trip", "scratch"}},
+        .hw_config = DataMovementHardwareConfig{},
+    };
+    ProgramSpec program_spec{
+        .name = "idma_accumulate_helper",
+        .kernels = {spec},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {kernel}, .target_nodes = NodeCoord{CoreCoord{0, 0}}}},
+    };
+    Program program(*mesh_device, program_spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device->impl().get_devices()[0]));
+}

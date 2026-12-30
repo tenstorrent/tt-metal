@@ -5,53 +5,27 @@
 // sparse_dispatch_2d_port_reader: feeds a dispatch port's sender the rows to forward one hop over its link
 // Runs on: dispatch port cores (one per direction with a neighbour and per link), RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
-//  - reads the route plan and each row to send from xbuf (`out`, DRAM) over NoC 0; polls the manifest rings (L1)
-//  - merges own rows (trees starting in its direction) with the input rings (continue, turn +, turn -) and END(g)s
+//  - reads the route plan and gathers packed rows from worker L1 on NoC 0
+//  - merges own rows (trees starting in its direction) with the input rings (continue, turn +, turn -) and END markers
 //  - pushes rows to CB_ROWS and 16-byte entries to CB_META `group` at a time for sparse_dispatch_2d_port_writer
 //  - waits on the ring counters (bumped over the fabric by the neighbours' senders), resets them at the end
-// Note: rows land in xbuf through the fabric router's NoC-1 DRAM endpoint and are read here through NoC 0's. The BH
-//       DRAM cross-port stale read needs small pages under heavy DRAM background reads; these reads are whole rows.
 //
 // The 16-byte metadata page of each row has word 0 as the manifest entry and word 1 the mask.
 //
-// The main loop makes one step a pass, the first that applies, in this order:
-//  1. Drain the rings: take at most one entry from each input ring whose counter is ahead of what was consumed. A row
-//     entry is read from xbuf into the batch; an END entry only records its generation in end_in[k].
-//  2. Only if no ring had an entry: start the next own row of this port (own_t walks the S own rows once; a row that
-//     does not use this port's direction and link is skipped without a step).
-//  3. Only if there was neither and every own row is looked at: emit END(g) for g = end_out + 1 once every ordering
-//     input has delivered END(g - 1) (END(0) has no condition). After END(GMAX) is out, wait for every input's
-//     END(GMAX) and leave the loop.
-//  4. Only if nothing above applied: flush a partial batch, so the sender is never starved of rows that are already
-//     read while this port waits for the neighbours.
-// After the loop: flush, and give the counters back by what was consumed.
+// A port first injects its local rows. Its three non-wrapping input rings have space for the entire call.
+// For an axis with maximum arm H, the H-1 straight markers close the first-leg continuations in hop order.
+// Then one turn marker closes all first legs. After the other axis has closed its turns, another H-1
+// straight markers drain second-leg continuations. Payloads may run ahead of markers. A row turns at most
+// once, so a second-leg continuation never opens a new turn. The last local END asks the writer to fence
+// the link. This also covers edges with no outgoing manifest stream and lines with no incoming straight ring.
 //
-// Why it is built this way:
-//  - Rings come before own rows: forwarded rows are what the downstream chips' trees wait on. Own rows only wait
-//    while ring entries are pending, and every ring carries a finite number of entries (it ends with END(GMAX)), so
-//    own rows are delayed, never starved. No fairer mix is implemented.
-//  - A ring entry may be read as soon as its counter is ahead. The neighbour's sender puts the entries after the rows
-//    they describe on the same fabric connection, and raises the counter with the fused write + atomic increment that
-//    carries the entries; a connection delivers in order, so the counter rising means the entries are in the ring and
-//    the rows sent before them have landed in xbuf. That is why a row is read from xbuf right after its entry,
-//    without another wait.
-//  - END carries a generation. The ports form cycles on a torus (a port's output feeds the neighbours whose outputs
-//    feed it), so waiting for an END from every input before sending one would deadlock. END(g) waits only for
-//    END(g - 1) of the inputs: END(0) waits for nothing, which breaks the cycle. An entry's generation is the number of
-//    hops its row has taken, a row takes at most (C - 1) + (R - 1) hops and the last hop makes no entry, so the last
-//    generation is GMAX = (C - 1) + (R - 1) - 1.
-//  - END(GMAX) is the last entry every sender writes on a ring, and the reader leaves only after END(GMAX) of every
-//    ring, so its counters then hold exactly what it consumed. Subtracting that (an atomic add of -consumed, not a
-//    write of 0) leaves them at zero for the next call, as the persistent words must be.
-//
-// State: ring_consumed[k] entries taken from ring k (the next entry's index); end_in[k] the last END generation
-// seen on ring k (-1: none); end_out the last END generation emitted (-1: none); own_t the next own row to try;
-// `did` whether the pass made a step.
+// The sender issues each fused manifest write + increment after the corresponding payloads on the same link.
+// The reader can fetch a row when its entry arrives and gives back exactly the increments it consumed.
 //
 // Compile-time args: named (sparse_dispatch_2d_names.hpp): manifest_cb (this port core's input rings, at the same
 // address on every port core of every chip: the program's first CB), rows_cb, meta_cb, plan_cb, row_bytes, group,
-// plan_bytes and the mesh constants; then the TensorAccessorArgs of out, plan at offset 0.
-// Runtime args (sparse_dispatch_2d_layout.hpp reader_arg): out, plan, words (the port's semaphore words), ring_offs,
+// plan_bytes and the mesh constants; then the TensorAccessorArgs of plan after the span tables.
+// Runtime args (sparse_dispatch_2d_layout.hpp reader_arg): plan, words (the port's semaphore words), ring_offs,
 // ring_mask, my_r, my_c, dir, link: the core's block in the DRAM args table (common/args_table.hpp).
 
 #include "sparse_dispatch_2d_common.hpp"
@@ -60,13 +34,11 @@
 namespace sparse_dispatch {
 
 struct ReaderArgs {
-    uint32_t out_addr;
     uint32_t plan_addr;
     uint32_t man_addr;  // this port core's manifest rings (the same address on every port core of every chip)
     uint32_t ring_offs;
-    uint32_t cnt_addr[3];
-    // which inputs exist (bit k: ring k); bit 3 + k: ring k is a terminal stream (only the link's END(GMAX): it gates
-    // this port's completion - the link's rows landed - not its END order)
+    uint32_t cnt_addr[lay::kStreamCount];
+    // Input bits 0..2 identify the straight, positive turn and negative turn streams.
     uint32_t ring_mask;
     uint32_t my_r;
     uint32_t my_c;
@@ -77,12 +49,11 @@ struct ReaderArgs {
 FORCE_INLINE ReaderArgs reader_args(uint32_t man_addr) {
     namespace reader_arg = lay::reader_arg;
     ReaderArgs r{};
-    r.out_addr = moe_block_args::arg(reader_arg::kOut);
     r.plan_addr = moe_block_args::arg(reader_arg::kPlan);
     const uint32_t words = moe_block_args::arg(reader_arg::kWords);
     r.man_addr = man_addr;
     r.ring_offs = moe_block_args::arg(reader_arg::kRingOffsets);
-    for (uint32_t k = 0; k < 3; ++k) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         r.cnt_addr[k] = words + k * SEM_STRIDE;
     }
     r.ring_mask = moe_block_args::arg(reader_arg::kRingMask);
@@ -97,10 +68,10 @@ FORCE_INLINE ReaderArgs reader_args(uint32_t man_addr) {
 // the L1 cache first (once a pass: it polls the three counters without blocking, which no semaphore wait can do)
 FORCE_INLINE uint32_t entries_arrived(volatile tt_l1_ptr uint32_t* cnt) { return *cnt; }
 
-// whether every input in `mask` (bit k: ring k) has delivered END(g) or later
-FORCE_INLINE bool inputs_reached(const int32_t (&end_in)[3], int32_t g, uint32_t mask) {
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (((mask >> k) & 1) && end_in[k] < g) {
+// whether every input in `mask` (bit k: ring k) has delivered END(phase) or later
+FORCE_INLINE bool inputs_reached(const int32_t (&end_in)[lay::kStreamCount], int32_t phase, uint32_t mask) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
+        if (((mask >> k) & 1) && end_in[k] < phase) {
             return false;
         }
     }
@@ -137,8 +108,10 @@ struct OwnRows {
 // The rows and metadata pages being filled for the sender: `group` of each, pushed to the sender together. A group's
 // pages are reserved when its first row is put and pushed (after the row reads land) when it is full or flushed.
 // put / put_end / flush are the only places that reserve, push or read from xbuf.
-template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes>
+template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group>
 struct RowBatch {
+    uint32_t base = 0;
+    uint32_t row_offset = 0;
     uint32_t filled = 0;  // pages of the open group already written
     uint32_t rows_w = 0;  // the open group's first row page / metadata page (L1)
     uint32_t meta_w = 0;
@@ -164,11 +137,13 @@ struct RowBatch {
             meta_w = get_write_ptr(cb_meta);
         }
     }
-    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full group)
-    template <typename OUT>
-    FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1) {
+    // Local and forwarded tokens both come from the workers' packed L1 pages.
+    FORCE_INLINE void put(uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
         open_group();
-        noc_async_read(out.get_noc_addr(slot), rows_w + filled * row_bytes, row_bytes);
+        for (uint32_t p = 0; p < pieces; ++p) {
+            noc_async_read(
+                packet_address(base, slot, local, p, row_offset), rows_w + filled * packed_bytes + p * wire, wire);
+        }
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w) + filled * META_WORDS;
         mp[0] = w0;
         mp[1] = w1;
@@ -176,10 +151,10 @@ struct RowBatch {
             flush();
         }
     }
-    // an END(g) entry (no row; its row page is not written)
-    FORCE_INLINE void put_end(uint32_t g) {
+    // an END(phase) entry (no row; its row page is not written)
+    FORCE_INLINE void put_end(uint32_t phase) {
         open_group();
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[filled * META_WORDS] = lay::end_word0(g);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[filled * META_WORDS] = lay::end_word0(phase);
         if (++filled == group) {
             flush();
         }
@@ -190,18 +165,15 @@ void read(const ReaderArgs& args) {
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsCb);
     constexpr uint32_t cb_meta = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMetaCb);
     constexpr uint32_t cb_plan = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanCb);
-    constexpr uint32_t row_bytes = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t PLAN_BYTES = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanBytes);
-    constexpr auto out_args = TensorAccessorArgs<0>();
-    constexpr auto plan_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr auto plan_args = TensorAccessorArgs<accessor_offset>();
 
     const uint32_t ring_offs = args.ring_offs, ring_mask = args.ring_mask;
     const uint32_t my_r = args.my_r, my_c = args.my_c, dir = args.dir, link = args.link;
     const uint32_t me = my_r * C + my_c;
     const bool axis_x = dir < 2;
     const bool plus = (dir & 1) == 0;
-    const auto out = TensorAccessor(out_args, args.out_addr, row_bytes);
     const auto plan = TensorAccessor(plan_args, args.plan_addr, PLAN_BYTES);
 
     cb_reserve_back(cb_plan, 1);
@@ -210,73 +182,99 @@ void read(const ReaderArgs& args) {
     noc_async_read_barrier();
     const uint32_t* words = reinterpret_cast<const uint32_t*>(plan_l1);
 
-    volatile tt_l1_ptr uint32_t* cnt[3];
-    volatile tt_l1_ptr uint32_t* ring[3];
-    for (uint32_t k = 0; k < 3; ++k) {
+    volatile tt_l1_ptr uint32_t* cnt[lay::kStreamCount];
+    volatile tt_l1_ptr uint32_t* ring[lay::kStreamCount];
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         cnt[k] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.cnt_addr[k]);
         ring[k] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             args.man_addr + lay::ring_offset(ring_offs, k) * lay::kEntryBytes);
     }
-    uint32_t ring_consumed[3] = {0, 0, 0};
-    int32_t end_in[3] = {-1, -1, -1};
-    int32_t end_out = -1;
-    uint32_t own_t = 0;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        const uint32_t row_offset = pass * pass_rows;
+        uint32_t ring_consumed[lay::kStreamCount]{};
+        int32_t end_in[lay::kStreamCount] = {-1, -1, -1};
+        int32_t end_out = 0;
 
-    const OwnRows own{words, my_r, my_c, axis_x, plus, link};
-    RowBatch<cb_rows, cb_meta, group, row_bytes> batch;
-    const uint32_t order_mask = ring_mask & ~(ring_mask >> 3) & 7;  // the inputs END(g) waits on
+        const OwnRows own{words, my_r, my_c, axis_x, plus, link};
+        RowBatch<cb_rows, cb_meta, group> batch{.base = args.man_addr, .row_offset = row_offset};
 
-    while (true) {
-        bool did = false;
-        invalidate_l1_cache();
-        for (uint32_t k = 0; k < 3; ++k) {
-            if (((ring_mask >> k) & 1) && ring_consumed[k] < entries_arrived(cnt[k])) {
-                volatile tt_l1_ptr uint32_t* entry = &ring[k][lay::kEntryWords * ring_consumed[k]];
-                const uint32_t word0 = entry[0], word1 = entry[1];
-                ++ring_consumed[k];
-                if (word0 & END) {
-                    end_in[k] = static_cast<int32_t>(lay::kGeneration.get(word0));
-                } else {
-                    batch.put(out, lay::kSlot.get(word0), word0, word1);
-                }
-                did = true;
+        const uint32_t hops = axis_x ? x_hops : y_hops;
+        const int32_t turn = lay::turn_phase(hops);
+        const int32_t peer_turn = static_cast<int32_t>(axis_x ? y_hops : x_hops) - 1;
+        const int32_t last = lay::final_phase(hops);
+        // Issue the local rows before draining relays. The input rings can hold their entire streams.
+        for (uint32_t own_t = 0; own_t < pass_rows && row_offset + own_t < S; ++own_t) {
+            uint32_t m = 0, order = 0;
+            // All ports wait once per wave, including ports with no sends in it.
+            if (own_t % relay::kWorkers == 0) {
+                do {
+                    noc_async_read(
+                        wave_counter(own_t / relay::kWorkers), get_semaphore(wave_read_sem), sizeof(uint32_t));
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                } while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(wave_read_sem)) <
+                         (pass + 1) * relay::kWorkers);
+            }
+            const uint32_t h = own.hops(row_offset + own_t, m, order);
+            if (h) {
+                const uint32_t slot = me * S + row_offset + own_t;
+                batch.put(slot, lay::entry_word0(slot, h, order), m, true);
             }
         }
-        if (!did) {
-            while (own_t < S) {
-                const uint32_t t = own_t++;
-                uint32_t m = 0, order = 0;
-                const uint32_t h = own.hops(t, m, order);
-                if (h) {
-                    const uint32_t slot = me * S + t;
-                    batch.put(out, slot, lay::entry_word0(slot, h, 0, order), m);
-                    did = true;
+        batch.put_end(0);
+        while (true) {
+            bool did = false;
+            invalidate_l1_cache();
+            for (uint32_t i = 0; i < lay::kStreamCount; ++i) {
+                const bool take_turns = end_out == turn;
+                const uint32_t k = take_turns ? (i == lay::kStreamCount - 1 ? lay::kStraight : i + 1) : i;
+                if (take_turns && i == lay::kStreamCount - 1 && did) {
                     break;
                 }
+                if (((ring_mask >> k) & 1) && ring_consumed[k] < entries_arrived(cnt[k])) {
+                    volatile tt_l1_ptr uint32_t* entry = &ring[k][lay::kEntryWords * ring_consumed[k]];
+                    const uint32_t word0 = entry[0], word1 = entry[1];
+                    ++ring_consumed[k];
+                    if (word0 & END) {
+                        end_in[k] = static_cast<int32_t>(lay::kPhase.get(word0));
+                    } else {
+                        batch.put(lay::kSlot.get(word0), word0, word1, false);
+                    }
+                    did = true;
+                    if (k == lay::kStraight && end_out < turn && end_in[lay::kStraight] < end_out) {
+                        break;
+                    }
+                }
             }
-        }
-        if (!did && own_t >= S) {
-            const int32_t g = end_out + 1;
-            if (g <= static_cast<int32_t>(GMAX) && (g == 0 || inputs_reached(end_in, g - 1, order_mask))) {
-                batch.put_end(g);
-                end_out = g;
+            // Missing inputs on line edges are already closed. An END is ordered after all
+            // previously consumed rows in the same CB, even when it fills a partial group.
+            const bool ready = end_out == turn
+                                   ? inputs_reached(end_in, peer_turn, ring_mask & lay::kTurnMask)
+                                   : !(ring_mask & (1u << lay::kStraight)) || end_in[lay::kStraight] >= end_out;
+            if (ready) {
+                batch.put_end(++end_out);
+                if (end_out == last) {
+                    break;
+                }
                 did = true;
-            } else if (g > static_cast<int32_t>(GMAX) && inputs_reached(end_in, GMAX, ring_mask)) {
-                break;
+            }
+            if (!did) {
+                batch.flush();
             }
         }
-        if (!did) {
-            batch.flush();
+        batch.flush();
+        for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
+            if (ring_consumed[k]) {
+                noc_semaphore_inc(get_noc_addr(args.cnt_addr[k]), 0u - ring_consumed[k]);
+            }
+        }
+        noc_async_atomic_barrier();
+        // The final group has finished reading its sources, and this port's incoming rings are empty.
+        if (pass + 1 < passes) {
+            noc_semaphore_inc(relay_counter(), 1);
+            noc_async_atomic_barrier();
         }
     }
-    batch.flush();
-    // the counters were raised by the neighbours' senders (END(GMAX) was their last entry): give back what was taken
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (ring_consumed[k]) {
-            noc_semaphore_inc(get_noc_addr(args.cnt_addr[k]), 0u - ring_consumed[k]);
-        }
-    }
-    noc_async_atomic_barrier();
 }
 
 }  // namespace sparse_dispatch

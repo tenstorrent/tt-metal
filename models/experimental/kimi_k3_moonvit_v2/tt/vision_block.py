@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .model_config import MoonViTConfig, VisionParallel, linear_kernel_config
 from .module import Module, rename_substate
 from .rms_norm import RMSNorm
@@ -64,14 +65,14 @@ class TT_Vision_Block(Module):
         rename_substate(state, "wqkv", "attention.wqkv")
         rename_substate(state, "wo", "attention.wo")
 
-    def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, rows, hidden_size] fp32 -> the same shape, fp32; rows are this device's shard of
         the padded, window-ordered sequence. `x` is left allocated: the caller owns it."""
-        attn = self.attention(self.norm0(x), rope, logical_n)  # frees the norm's output
+        attn = self.attention(self.norm0(x), rope, logical_n, op_configs)  # frees the norm's output
         h = ttnn.add(x, attn, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
 
-        mlp = self.mlp(self.norm1(h))  # frees the norm's output
+        mlp = self.mlp(self.norm1(h), op_configs)  # frees the norm's output
         out = ttnn.add(h, mlp, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(h)
         ttnn.deallocate(mlp)

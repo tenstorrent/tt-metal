@@ -149,6 +149,22 @@ def _parse_token_id_entry(tok: Any) -> int:
     )
 
 
+def parse_generate_response_with_mask(
+    resp: Dict[str, Any],
+    *,
+    protocol: str = "sglang",
+) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+    """Parse an HTTP completion response into ``(output_ids, logprobs, weight_version, loss_mask)``.
+
+    Tokens whose serving backend returned ``null`` for their logprob (for
+    example, forced or rewritten non-sampled tokens) are mapped to
+    ``logprob=0.0`` with ``loss_mask=0.0`` so they are excluded from the policy
+    gradient; sampled tokens receive ``loss_mask=1.0``. When every token has a
+    valid logprob, ``loss_mask`` is ``None``.
+    """
+    return _parse_generate_response_impl(resp, protocol=protocol, mask_null_logprobs=True)
+
+
 def parse_generate_response(
     resp: Dict[str, Any],
     *,
@@ -157,8 +173,18 @@ def parse_generate_response(
     """Parse an HTTP completion response into ``(output_ids, logprobs, weight_version)``.
 
     Strictly validates required fields, token-ID alignment when logprob tuples
-    carry token IDs, and non-null ``weight_version``.
+    carry token IDs, non-null logprobs, and non-null ``weight_version``.
     """
+    output_ids, logprobs, version, _ = _parse_generate_response_impl(resp, protocol=protocol, mask_null_logprobs=False)
+    return output_ids, logprobs, version
+
+
+def _parse_generate_response_impl(
+    resp: Dict[str, Any],
+    *,
+    protocol: str = "sglang",
+    mask_null_logprobs: bool = False,
+) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
     if not isinstance(resp, dict):
         raise RuntimeError(f"Expected JSON object response, got {type(resp).__name__}")
 
@@ -180,28 +206,51 @@ def parse_generate_response(
             raise RuntimeError(f"/generate returned {len(raw_lps)} logprobs for {len(output_ids)} output_ids")
 
         logprobs: List[float] = []
+        loss_mask: List[float] = []
+        has_masked = False
         for idx, item in enumerate(raw_lps):
             if isinstance(item, (list, tuple)):
-                if len(item) < 1 or item[0] is None or isinstance(item[0], bool):
+                if len(item) < 1 or isinstance(item[0], bool):
                     raise RuntimeError(f"/generate invalid logprob entry at index {idx}: {item!r}")
-                lp_val = float(item[0])
                 if len(item) >= 2 and item[1] is not None:
                     tok_id = _parse_int_not_bool(item[1], field_name=f"output_token_logprobs[{idx}][1]")
                     if tok_id != output_ids[idx]:
                         raise RuntimeError(
                             f"/generate token_id mismatch at index {idx}: logprob token {tok_id} != output_ids[{idx}] {output_ids[idx]}"
                         )
-                logprobs.append(lp_val)
+                if item[0] is None:
+                    if not mask_null_logprobs:
+                        raise RuntimeError(
+                            f"/generate received null logprob at token index {idx} "
+                            "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
+                        )
+                    logprobs.append(0.0)
+                    loss_mask.append(0.0)
+                    has_masked = True
+                else:
+                    logprobs.append(float(item[0]))
+                    loss_mask.append(1.0)
             else:
-                if item is None or isinstance(item, bool):
+                if isinstance(item, bool):
                     raise RuntimeError(f"/generate invalid scalar logprob at index {idx}: {item!r}")
-                logprobs.append(float(item))
+                if item is None:
+                    if not mask_null_logprobs:
+                        raise RuntimeError(
+                            f"/generate received null logprob at token index {idx} "
+                            "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
+                        )
+                    logprobs.append(0.0)
+                    loss_mask.append(0.0)
+                    has_masked = True
+                else:
+                    logprobs.append(float(item))
+                    loss_mask.append(1.0)
 
         raw_ver = meta.get("weight_version")
         if raw_ver is None:
             raw_ver = resp.get("weight_version")
         version = _parse_int_not_bool(raw_ver, field_name="meta_info.weight_version")
-        return output_ids, logprobs, version
+        return output_ids, logprobs, version, (loss_mask if has_masked else None)
 
     # OpenAI-compatible `/v1/completions` response format
     choices = resp.get("choices")
@@ -267,10 +316,23 @@ def parse_generate_response(
             f"/v1/completions length mismatch: len(output_ids)={len(output_ids)} != len(logprobs)={len(raw_token_lps)}"
         )
     logprobs = []
+    loss_mask = []
+    has_masked = False
     for idx, x in enumerate(raw_token_lps):
-        if x is None or isinstance(x, bool):
+        if isinstance(x, bool):
             raise RuntimeError(f"/v1/completions invalid logprob at index {idx}: {x!r}")
-        logprobs.append(float(x))
+        if x is None:
+            if not mask_null_logprobs:
+                raise RuntimeError(
+                    f"/v1/completions received null logprob at token index {idx} "
+                    "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
+                )
+            logprobs.append(0.0)
+            loss_mask.append(0.0)
+            has_masked = True
+        else:
+            logprobs.append(float(x))
+            loss_mask.append(1.0)
 
     meta = resp.get("meta_info") if isinstance(resp.get("meta_info"), dict) else {}
     nvext = resp.get("nvext") if isinstance(resp.get("nvext"), dict) else choice.get("nvext")
@@ -286,7 +348,28 @@ def parse_generate_response(
             raw_ver = container["weight_version"]
             break
     version = _parse_int_not_bool(raw_ver, field_name="weight_version")
-    return output_ids, logprobs, version
+    return output_ids, logprobs, version, (loss_mask if has_masked else None)
+
+
+def generate_tokens_with_mask(
+    worker_url: str,
+    input_ids: Sequence[int],
+    sampling_params: Dict[str, Any],
+    *,
+    protocol: str = "auto",
+    model_name: Optional[str] = None,
+    timeout_s: float = 300.0,
+) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+    """Send one completion request and parse ``(output_ids, logprobs, weight_version, loss_mask)``."""
+    url, payload, resolved = build_generate_request(
+        worker_url,
+        input_ids,
+        sampling_params,
+        protocol=protocol,
+        model_name=model_name,
+    )
+    resp = http_json(url, payload, method="POST", timeout_s=timeout_s, strict_json=True)
+    return parse_generate_response_with_mask(resp, protocol=resolved)
 
 
 def generate_tokens(

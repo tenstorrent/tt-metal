@@ -67,6 +67,7 @@ void SparseKvPlanDeviceOperation::validate_on_program_cache_miss(
         kPlanTableMaxDevices,
         num_devices);
     validate_stripe_chunk(attrs.stripe_chunk, attrs.max_rows);
+    TT_FATAL(attrs.compact_offset <= UINT32_MAX - attrs.max_rows, "compact pages must fit below the masked index");
     TT_FATAL(
         plan_word_ranks_fit(num_devices, attrs.stripe_chunk, attrs.max_rows),
         "sparse_kv_plan: stripe_chunk {} on {} chips overflows its 16-bit word ranks",
@@ -109,7 +110,7 @@ ttsl::hash::hash_t SparseKvPlanDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     // A host chunk start is a runtime arg: only whether there is one, and in which form, shapes the program.
     return tt::tt_metal::operation::hash_operation<SparseKvPlanDeviceOperation>(
-        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), args);
+        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), attrs.compact_offset, args);
 }
 
 SparseKvPlanDeviceOperation::spec_return_value_t SparseKvPlanDeviceOperation::compute_output_specs(
@@ -151,10 +152,15 @@ std::vector<Tensor> sparse_kv_plan(
     uint32_t stripe_chunk,
     uint32_t max_rows,
     std::optional<uint32_t> chunk_start,
-    const std::optional<Tensor>& chunk_start_tensor) {
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t compact_offset) {
     using Op = ttnn::operations::experimental::sparse_kv_dispatch::SparseKvPlanDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.stripe_chunk = stripe_chunk, .max_rows = max_rows, .chunk_start = chunk_start},
+        Op::operation_attributes_t{
+            .stripe_chunk = stripe_chunk,
+            .max_rows = max_rows,
+            .chunk_start = chunk_start,
+            .compact_offset = compact_offset},
         Op::tensor_args_t{.indices = indices, .chunk_start_tensor = chunk_start_tensor});
 }
 

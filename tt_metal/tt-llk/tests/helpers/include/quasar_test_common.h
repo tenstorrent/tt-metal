@@ -13,16 +13,17 @@
 #include "tensor_shape.h"
 
 /**
- * @brief Tiles per Dest section when a run of tile_cnt 32x32 tiles is split into full sections.
+ * @brief Tiles per Dest section when a run of tile_cnt tiles is split into full sections.
  *
  * @tparam DST_SYNC: Destination synchronization mode, values = <SyncHalf/SyncFull>
  * @tparam EN_32BIT_DEST: Whether the Dest register is in 32-bit mode
+ * @tparam TILE_SHAPE: Dest footprint of one tile of the run, a 32x32 tile unless given.
  * @param tile_cnt: Tiles in the run; a run longer than one section must be a multiple of it.
  */
-template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST>
+template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST, ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32>
 inline std::uint32_t tiles_per_dest_section(const std::uint32_t tile_cnt)
 {
-    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, ckernel::trisc::DstTileShape::Tile32x32>();
+    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, TILE_SHAPE>();
     return tile_cnt < section_tiles ? tile_cnt : section_tiles;
 }
 

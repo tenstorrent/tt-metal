@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""routed_experts_combine (the flat routed experts + the combine) with the flat expert's x / h data formats
-(FlatLayoutOptions.x_bf16 / h_bf16, bfp8 by default) on a Galaxy, each (x, h) combination on the real head + dispatch
-outputs (block_stages.py, uniform routing):
+"""Check the intermediate precision of routed_experts_combine with packed BFP8 inputs
+from the real head and dispatch (block_stages.py, uniform routing).
 
 * test_experts_combine_xh_accuracy: SAMPLE tokens a chip against torch - PCC and the largest absolute difference
   (XH_ACCURACY lines).
@@ -37,12 +36,12 @@ moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 OPS = {"routed_experts_combine": BLOCK_OPS["routed_experts_combine"]}
 WARMUP = 25  # (at least 20 warm-up replays before any measured one)
 RUNS = 10
-XH = [(False, False), (True, False), (False, True), (True, True)]
+# Dispatch delivers packed BFP8 inputs. Only the intermediate format varies.
 CASES = [Case("glm53", "8x4", 5120), Case("kimi_k3", "8x4", 5120), Case("dsv41_flash", "8x4", 5120)]
 
 
-def _xh_id(x, h):
-    return f"x{'bf16' if x else 'bfp8'}-h{'bf16' if h else 'bfp8'}"
+def _xh_id(h):
+    return f"xbfp8-h{'bf16' if h else 'bfp8'}"
 
 
 def _params():
@@ -51,18 +50,18 @@ def _params():
         shape, make_params, topology = MESHES[c.mesh]
         dp = make_params(**MODELS[c.model].mesh_params())
         mark = pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology)
-        for xh in XH:
-            out.append(pytest.param(c, xh, shape, dp, marks=mark, id=f"{c.id}-{_xh_id(*xh)}"))
+        for h_bf16 in (False, True):
+            out.append(pytest.param(c, h_bf16, shape, dp, marks=mark, id=f"{c.id}-{_xh_id(h_bf16)}"))
     return out
 
 
 PARAMS = pytest.mark.parametrize(
-    "case, xh, mesh_device, device_params", _params(), indirect=["mesh_device", "device_params"]
+    "case, h_bf16, mesh_device, device_params", _params(), indirect=["mesh_device", "device_params"]
 )
 
 
-def _stages(mesh_device, case, xh, host_weights):
-    layout = moe_block_utils.FlatLayoutOptions(x_bf16=xh[0], h_bf16=xh[1])
+def _stages(mesh_device, case, h_bf16, host_weights):
+    layout = moe_block_utils.FlatLayoutOptions(h_bf16=h_bf16)
     op = BlockStages(mesh_device, case, host_weights, layout=layout)
     op.route("uniform")
     return op
@@ -70,33 +69,33 @@ def _stages(mesh_device, case, xh, host_weights):
 
 @PARAMS
 @pytest.mark.timeout(1800)
-def test_experts_combine_xh_accuracy(case, xh, mesh_device, device_params, host_weights):
+def test_experts_combine_xh_accuracy(case, h_bf16, mesh_device, device_params, host_weights):
     skip_unless_galaxy()
-    op = _stages(mesh_device, case, xh, host_weights)
+    op = _stages(mesh_device, case, h_bf16, host_weights)
     try:
         y = op()
         ids, ws, xin = op.routing_on_host()
         got = op.y_on_host(y)
-        assert torch.isfinite(got).all(), f"{case.id} {_xh_id(*xh)}: non-finite outputs"
+        assert torch.isfinite(got).all(), f"{case.id} {_xh_id(h_bf16)}: non-finite outputs"
         g = torch.Generator().manual_seed(77)
         pick = torch.cat([me * op.S + torch.randperm(op.S, generator=g)[:SAMPLE] for me in range(op.N)])
         want = op.reference(ids[pick], ws[pick], xin[pick])
         ok, pcc = comp_pcc(want, got[pick], PCC)
         diff = (want - got[pick]).abs()
         logger.info(
-            f"XH_ACCURACY experts+combine {case.id} {_xh_id(*xh)}: pcc {float(pcc):.6f}, max abs diff "
+            f"XH_ACCURACY experts+combine {case.id} {_xh_id(h_bf16)}: pcc {float(pcc):.6f}, max abs diff "
             f"{diff.max().item():.5f}, mean abs diff {diff.mean().item():.6f} over {len(pick)} tokens"
         )
-        assert ok, f"{case.id} {_xh_id(*xh)}: pcc {pcc} < {PCC}"
+        assert ok, f"{case.id} {_xh_id(h_bf16)}: pcc {pcc} < {PCC}"
     finally:
         op.close()
 
 
 @PARAMS
 @pytest.mark.timeout(1800)
-def test_experts_combine_xh_perf(case, xh, mesh_device, device_params, host_weights):
+def test_experts_combine_xh_perf(case, h_bf16, mesh_device, device_params, host_weights):
     skip_unless_galaxy()
-    op = _stages(mesh_device, case, xh, host_weights)
+    op = _stages(mesh_device, case, h_bf16, host_weights)
     barrier = MeshBarrier(mesh_device)
     try:
         op()  # (program build)
@@ -116,6 +115,6 @@ def test_experts_combine_xh_perf(case, xh, mesh_device, device_params, host_weig
         op.close()
     us = median_us(t)
     logger.info(
-        f"XH_PERF experts+combine {case.id} {_xh_id(*xh)}: median {us:.1f} us (min {min(t) / 1e3:.1f}, "
+        f"XH_PERF experts+combine {case.id} {_xh_id(h_bf16)}: median {us:.1f} us (min {min(t) / 1e3:.1f}, "
         f"max {max(t) / 1e3:.1f}) over {len(t)} replays after {WARMUP} warm-up"
     )

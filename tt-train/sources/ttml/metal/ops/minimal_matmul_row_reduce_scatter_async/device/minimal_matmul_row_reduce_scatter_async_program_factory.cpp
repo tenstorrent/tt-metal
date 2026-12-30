@@ -35,6 +35,7 @@ constexpr uint32_t kRtBufferAddrIdx = 2;
 constexpr uint32_t kRtLandedSemIdx = 14;
 constexpr uint32_t kRtSenderBufferAddrIdx = 0;
 constexpr uint32_t kRtSenderLandedSemIdx = 1;
+constexpr uint32_t kRtSenderBarrierSemIdx = 3;  // with a start barrier, behind the ring index
 // A sender gets as many packet slots as L1 has room for next to the matmul's CBs, up to this many.
 constexpr uint32_t kMaxSendSlots = 16;
 // Each send slot has its packet header in front of the payload (send_on_grid.cpp). The header area holds the fabric's
@@ -130,19 +131,25 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     const uint32_t ring_size = operation_attributes.ring_size;
     const uint32_t ring_index =
         ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, mesh_coordinate, axis);
-    std::optional<ttnn::MeshCoordinate> forward_coord =
-        ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, mesh_coordinate, 1, topology, axis);
-    std::optional<ttnn::MeshCoordinate> backward_coord =
-        ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, mesh_coordinate, -1, topology, axis);
-    // Two devices are each other's neighbour both ways, whichever of them comes first on the mesh axis.
-    if (ring_size == 2) {
-        forward_coord = backward_coord = forward_coord.has_value() ? forward_coord : backward_coord;
-    }
-    TT_FATAL(
-        forward_coord.has_value() && backward_coord.has_value(),
-        "Device {} has no ring neighbour on mesh axis {}",
-        mesh_coordinate,
-        axis.value_or(0));
+    // A device's forward and backward neighbour on the ring.
+    const auto ring_neighbours = [&](const ttnn::MeshCoordinate& coord) {
+        std::array<std::optional<ttnn::MeshCoordinate>, 2> peers = {
+            ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, coord, 1, topology, axis),
+            ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, coord, -1, topology, axis)};
+        // Two devices are each other's neighbour both ways, whichever of them comes first on the mesh axis.
+        if (ring_size == 2) {
+            peers[0] = peers[1] = peers[0].has_value() ? peers[0] : peers[1];
+        }
+        TT_FATAL(
+            peers[0].has_value() && peers[1].has_value(),
+            "Device {} has no ring neighbour on mesh axis {}",
+            coord,
+            axis.value_or(0));
+        return peers;
+    };
+    const auto neighbours = ring_neighbours(mesh_coordinate);
+    const std::optional<ttnn::MeshCoordinate>& forward_coord = neighbours[mmrs::kForward];
+    const std::optional<ttnn::MeshCoordinate>& backward_coord = neighbours[mmrs::kBackward];
 
     const auto grid_size =
         config.has_value() ? config.value().compute_with_storage_grid_size : device->compute_with_storage_grid_size();
@@ -476,53 +483,60 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
 
     // Senders run on the sink row's free data movers, one per link and direction. Each one takes the free column with
     // the fewest NOC hops to the worker closest to its link's Ethernet core: its packets leave on large_input_noc.
-    std::array<std::vector<SenderPlacement>, 2> senders_by_dir;
-    const tt::tt_metal::IDevice* chip = tt::tt_metal::internal::get_device(*device, mesh_coordinate);
-    const auto src_node_id = device->get_fabric_node_id(mesh_coordinate);
-    std::set<uint32_t> sender_columns;
-    for (uint32_t link = 0; link < num_links; ++link) {
-        for (uint32_t dir = 0; dir < num_dirs; ++dir) {
-            const auto& peer = dir == mmrs::kForward ? forward_coord : backward_coord;
-            const auto peer_node_id = device->get_fabric_node_id(peer.value());
-            const auto fabric_links = tt::tt_fabric::get_forwarding_link_indices(*device, src_node_id, peer_node_id);
-            TT_FATAL(
-                link < fabric_links.size(),
-                "num_links={} but only {} fabric links lead to the neighbour in direction {}",
-                num_links,
-                fabric_links.size(),
-                dir);
-            const ttnn::CoreCoord eth_core =
-                tt::tt_fabric::get_forwarding_eth_core(*device, src_node_id, peer_node_id, fabric_links[link]);
-            const auto closest =
-                tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(*chip, eth_core, large_input_noc);
-            std::optional<uint32_t> best_column;
-            uint32_t best_hops = 0;
-            for (uint32_t x = 0; x < grid_size.x; ++x) {
-                if (sender_columns.contains(x)) {
-                    continue;
+    // As a function of the device: the start barrier needs the neighbours' sender cores too.
+    const auto sender_placements_at = [&](const ttnn::MeshCoordinate& coord) {
+        std::array<std::vector<SenderPlacement>, 2> senders_by_dir;
+        const tt::tt_metal::IDevice* chip = tt::tt_metal::internal::get_device(*device, coord);
+        const auto src_node_id = device->get_fabric_node_id(coord);
+        const auto peers = ring_neighbours(coord);
+        std::set<uint32_t> sender_columns;
+        for (uint32_t link = 0; link < num_links; ++link) {
+            for (uint32_t dir = 0; dir < num_dirs; ++dir) {
+                const auto peer_node_id = device->get_fabric_node_id(peers[dir].value());
+                const auto fabric_links =
+                    tt::tt_fabric::get_forwarding_link_indices(*device, src_node_id, peer_node_id);
+                TT_FATAL(
+                    link < fabric_links.size(),
+                    "num_links={} but only {} fabric links lead to the neighbour in direction {}",
+                    num_links,
+                    fabric_links.size(),
+                    dir);
+                const ttnn::CoreCoord eth_core =
+                    tt::tt_fabric::get_forwarding_eth_core(*device, src_node_id, peer_node_id, fabric_links[link]);
+                const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
+                    *chip, eth_core, large_input_noc);
+                std::optional<uint32_t> best_column;
+                uint32_t best_hops = 0;
+                for (uint32_t x = 0; x < grid_size.x; ++x) {
+                    if (sender_columns.contains(x)) {
+                        continue;
+                    }
+                    const uint32_t hops =
+                        closest.distance_in_noc_hops +
+                        tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                            device, coord, ttnn::CoreCoord{x, sink_row}, closest.logical_coord, large_input_noc);
+                    if (!best_column.has_value() || hops < best_hops) {
+                        best_column = x;
+                        best_hops = hops;
+                    }
                 }
-                const uint32_t hops =
-                    closest.distance_in_noc_hops +
-                    tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                        device, mesh_coordinate, ttnn::CoreCoord{x, sink_row}, closest.logical_coord, large_input_noc);
-                if (!best_column.has_value() || hops < best_hops) {
-                    best_column = x;
-                    best_hops = hops;
-                }
+                TT_FATAL(
+                    best_column.has_value(),
+                    "No free core on the sink row for the sender of link {} in direction {}: {} senders need {} "
+                    "columns",
+                    link,
+                    dir,
+                    num_dirs * num_links,
+                    grid_size.x);
+                sender_columns.insert(*best_column);
+                const ttnn::CoreCoord core{*best_column, sink_row};
+                senders_by_dir[dir].push_back({core, device->worker_core_from_logical_core(core), fabric_links[link]});
             }
-            TT_FATAL(
-                best_column.has_value(),
-                "No free core on the sink row for the sender of link {} in direction {}: {} senders need {} columns",
-                link,
-                dir,
-                num_dirs * num_links,
-                grid_size.x);
-            sender_columns.insert(*best_column);
-            const ttnn::CoreCoord core{*best_column, sink_row};
-            senders_by_dir[dir].push_back({core, device->worker_core_from_logical_core(core), fabric_links[link]});
         }
-    }
-    // A direction none of a core's N blocks travels in has nothing to send and gets no sender kernel.
+        return senders_by_dir;
+    };
+    const std::array<std::vector<SenderPlacement>, 2> senders_by_dir = sender_placements_at(mesh_coordinate);
+    // A direction none of a core's N blocks travels in has nothing to send.
     const std::array<bool, 2> dir_active = {
         layout.blocks_per_step(mmrs::kForward) > 0, layout.blocks_per_step(mmrs::kBackward) > 0};
 
@@ -631,10 +645,17 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     std::vector<shared_variables_t::Sender> senders;
     const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_unicast_configuration(
         mesh_coordinate, forward_coord, backward_coord, device);
+    // With a start barrier a sender needs the core of the sender that writes back to it.
+    const bool start_barrier = operation_attributes.barrier_semaphore.has_value();
+    std::array<std::array<std::vector<SenderPlacement>, 2>, 2> neighbour_senders;
+    if (start_barrier) {
+        neighbour_senders = {sender_placements_at(forward_coord.value()), sender_placements_at(backward_coord.value())};
+    }
 
     for (uint32_t link = 0; link < num_links; ++link) {
         for (uint32_t dir = 0; dir < num_dirs; ++dir) {
-            if (!dir_active[dir]) {
+            // No sender for a direction with nothing to send, unless the start barrier needs its handshake.
+            if (!dir_active[dir] && !start_barrier) {
                 continue;
             }
             const auto& neighbour = dir == mmrs::kForward ? forward_coord : backward_coord;
@@ -671,7 +692,8 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 N_block_tiles,
                 out_cb_blocks,
                 taken_semaphore_ids[dir],
-                static_cast<uint32_t>(stage_in_l1)};
+                static_cast<uint32_t>(stage_in_l1),
+                static_cast<uint32_t>(start_barrier)};
             TT_FATAL(
                 send_ct.size() == mmrs::kSendScalarCtArgs,
                 "The sender reads {} scalar arguments",
@@ -686,10 +708,21 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 tt::tt_metal::DataMovementConfig{
                     .processor = large_input_risc, .noc = large_input_noc, .compile_args = send_ct});
             std::vector<uint32_t> send_rt = {ring_buffer.buffer()->address(), landed_sem_addrs[dir], ring_index};
+            if (start_barrier) {
+                // The sender on the neighbour that writes into this device over this link: the other
+                // direction's, or on a ring of 2 (one direction) the neighbour's own.
+                const uint32_t writer_dir = num_dirs == 2 ? 1U - dir : dir;
+                const ttnn::CoreCoord barrier_peer = neighbour_senders[dir][writer_dir][link].virtual_core;
+                send_rt.insert(
+                    send_rt.end(),
+                    {static_cast<uint32_t>(operation_attributes.barrier_semaphore->address()),
+                     static_cast<uint32_t>(barrier_peer.x),
+                     static_cast<uint32_t>(barrier_peer.y)});
+            }
             // Router connection for this link; the kernel opens it with open_connections.
             tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
                 *device,
-                src_node_id,
+                device->get_fabric_node_id(mesh_coordinate),
                 {device->get_fabric_node_id(neighbour.value())},
                 {placement.fabric_link},
                 program,
@@ -771,6 +804,10 @@ void MinimalMatmulRowReduceScatterAsyncProgramFactory::override_runtime_argument
             auto& sender_args = core_args(sender.kernel, sender.core);
             sender_args[kRtSenderBufferAddrIdx] = buffer_addr;
             sender_args[kRtSenderLandedSemIdx] = landed_sem_addrs[sender.dir];
+            if (operation_attributes.barrier_semaphore.has_value()) {
+                sender_args[kRtSenderBarrierSemIdx] =
+                    static_cast<uint32_t>(operation_attributes.barrier_semaphore->address());
+            }
         }
     }
 }

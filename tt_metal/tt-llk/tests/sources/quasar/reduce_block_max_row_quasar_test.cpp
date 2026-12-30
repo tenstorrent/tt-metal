@@ -210,8 +210,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
         // Follow-on datacopy of the one tile unpack delivers (one SrcA dvalid per tile).
-        _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-            num_faces * tensor_shape_A.face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+        _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape_A);
         _llk_math_eltwise_unary_datacopy_(0 /*tile_idx*/);
         _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
     }
@@ -232,8 +231,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const Operand& buffer_Res       = params.buffer_Res;
-    const std::uint32_t NUM_BLOCKS  = params.NUM_BLOCKS;
+    const Operand& buffer_Res      = params.buffer_Res;
+    const std::uint32_t NUM_BLOCKS = params.NUM_BLOCKS;
 #endif
     const auto tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
 

@@ -4,8 +4,9 @@
 
 """Export DRAM-interleaved model weight staging pads as a ``KvChunkAddressTable``.
 
-Each weight tensor is a 4D ``(1, 1, H, W)`` ``bfloat16`` ``TILE_LAYOUT`` (32x32)
-``DRAM_MEMORY_CONFIG`` tensor, replicated across every chip in the mesh.
+Each weight tensor has rank >= 2 (e.g. ``(1, 1, H, W)``), ``bfloat16`` dtype,
+``TILE_LAYOUT`` (32x32), and ``DRAM_MEMORY_CONFIG``, replicated across every
+chip in the mesh.
 
 In tt-metal's DRAM-interleaved allocator, tile page ``p`` lives on DRAM bank
 ``b = p % num_banks`` at bank offset ``base_addr + (p // num_banks) * 2048``.
@@ -20,9 +21,14 @@ with zero padding past any tensor's allocated DRAM buffer.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import ttnn
@@ -51,6 +57,114 @@ class WeightTableSummary:
     keys: Tuple[str, ...]
     pb_path: Optional[str] = None
     tier_chunk_counts: Tuple[Tuple[int, int], ...] = ()
+    layout_digest: str = ""
+
+
+def _relative_bank_chunks_for_padded_shape(
+    padded: Sequence[int],
+    *,
+    num_banks: int,
+    tier_sizes: Sequence[int],
+) -> Dict[int, List[Tuple[int, int]]]:
+    """Return base-address-independent ``{tier_bytes: [(bank, relative_offset), ...]}`` for ``padded``."""
+    if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
+        raise ValueError(f"unexpected tile padded_shape={list(padded)}")
+    num_tiles = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
+    by_tier: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
+    for bank in range(num_banks):
+        if bank >= num_tiles:
+            break
+        tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
+        remaining = tiles_on_bank * BF16_TILE_BYTES
+        rel_offset = 0
+        for tb in tier_sizes:
+            while remaining >= tb:
+                by_tier[tb].append((bank, rel_offset))
+                rel_offset += tb
+                remaining -= tb
+        if remaining != 0:
+            raise RuntimeError(f"non-zero bank remainder {remaining} bytes after tier decomposition {tier_sizes}")
+    return by_tier
+
+
+def compute_weight_table_layout_digest(
+    tensor_specs: Sequence[Tuple[str, Sequence[int], Sequence[int]]],
+    *,
+    num_dram_banks: int,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    dtype: str = "BFLOAT16",
+    layout: str = "TILE",
+) -> str:
+    """Compute a canonical SHA-256 layout digest independent of local DRAM base addresses.
+
+    Covers ordered tensor keys, logical and padded shapes, dtype/layout, DRAM bank
+    count, chunk tier sizes, and the exact per-tier ``(tensor_idx, bank, rel_offset)``
+    chunk order so sender and receiver tables can reject any layout mismatch before
+    transferring bytes.
+    """
+    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
+    per_tier_chunks: Dict[int, List[List[int]]] = {tb: [] for tb in tier_sizes}
+    normalized_specs: List[Dict[str, Any]] = []
+    for tensor_idx, (key, logical_shape, padded_shape) in enumerate(tensor_specs):
+        logical_list = [int(d) for d in logical_shape]
+        padded_list = [int(d) for d in padded_shape]
+        normalized_specs.append(
+            {
+                "key": str(key),
+                "shape": logical_list,
+                "padded_shape": padded_list,
+                "dtype": str(dtype),
+                "layout": str(layout),
+            }
+        )
+        rel_by_tier = _relative_bank_chunks_for_padded_shape(
+            padded_list,
+            num_banks=int(num_dram_banks),
+            tier_sizes=tier_sizes,
+        )
+        for tb in tier_sizes:
+            for bank, rel_offset in rel_by_tier[tb]:
+                per_tier_chunks[tb].append([tensor_idx, bank, rel_offset])
+
+    active_tiers = [tb for tb in tier_sizes if per_tier_chunks[tb]]
+    canonical = {
+        "v": 1,
+        "dtype": str(dtype),
+        "layout": str(layout),
+        "num_dram_banks": int(num_dram_banks),
+        "max_chunk_bytes": int(max_chunk_bytes),
+        "tensors": normalized_specs,
+        "tiers": [
+            {
+                "chunk_size_bytes": int(tb),
+                "chunks": per_tier_chunks[tb],
+            }
+            for tb in active_tiers
+        ],
+    }
+    encoded = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_matching_weight_table_layout(
+    sender_layout_digest: str,
+    receiver_layout_digest: str,
+    *,
+    context: str = "weight transfer",
+) -> None:
+    """Raise ``RuntimeError`` unless sender and receiver weight table layout digests match."""
+    if not sender_layout_digest or not receiver_layout_digest:
+        raise RuntimeError(
+            f"{context}: missing canonical weight table layout digest "
+            f"(sender={sender_layout_digest!r}, receiver={receiver_layout_digest!r})"
+        )
+    if sender_layout_digest != receiver_layout_digest:
+        raise RuntimeError(
+            f"{context}: weight table layout digest mismatch "
+            f"(sender={sender_layout_digest}, receiver={receiver_layout_digest}); "
+            "sender and receiver must match on ordered tensor keys, shapes, dtype, "
+            "DRAM bank count, and chunk tiers"
+        )
 
 
 def validate_weight_tensor(
@@ -597,7 +711,23 @@ def build_weight_chunk_table(
                 table.set(layer=0, position=pos, slot=slot_idx, location=loc, config_id=cfg_idx)
 
     if pb_path is not None:
-        disagg.export_to_protobuf_file(table, pb_path)
+        pb_dest = Path(pb_path)
+        pb_dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=pb_dest.parent, prefix=f".{pb_dest.name}.", suffix=".tmp")
+        os.close(fd)
+        try:
+            disagg.export_to_protobuf_file(table, tmp_path)
+            os.replace(tmp_path, pb_dest)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    layout_digest = compute_weight_table_layout_digest(
+        [(key, expected_shapes[key][0], expected_shapes[key][1]) for key in keys],
+        num_dram_banks=num_banks,
+        max_chunk_bytes=max_chunk_bytes,
+    )
 
     summary = WeightTableSummary(
         num_tensors=len(keys),
@@ -609,5 +739,6 @@ def build_weight_chunk_table(
         keys=keys,
         pb_path=pb_path,
         tier_chunk_counts=tier_chunk_counts,
+        layout_digest=layout_digest,
     )
     return table, summary

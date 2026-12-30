@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Tuple
@@ -449,17 +450,179 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
             sender.send_weights({"w": w}, dst_slot=0)
 
         # Unsettled migration fences the publish pad against overwrite and premature close().
+        assert sender.unsettled_migration_id is not None
         with expect_error(RuntimeError, "unsettled"):
             sender.send_weights({"w": w}, dst_slot=0)
         sender.close()
         assert sender.send_pads
+        with expect_error(ValueError, "confirmed_stopped=True"):
+            sender.abandon_unsettled_migration()
+        sender.abandon_unsettled_migration(confirmed_stopped=True)
+        assert sender.unsettled_migration_id is None
+        sender.close()
+        assert sender.send_pads == {}
     finally:
         if sender is not None:
-            sender._unsettled_migration_id = None
+            if sender.unsettled_migration_id is not None:
+                sender.abandon_unsettled_migration(confirmed_stopped=True)
             sender.close()
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
+
+
+def test_disaggregated_weight_sender_connection_refused_does_not_fence(tmp_path, expect_error):
+    device = _device()
+    w, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=431)
+    # Grab an unused loopback port and close it immediately so TCP connect fails with ECONNREFUSED.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+
+    sender = bridge.DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights={"w": w},
+        transfer_url=f"http://127.0.0.1:{unused_port}",
+        pb_path=str(tmp_path / "conn_refused.pb"),
+        http_timeout_s=2.0,
+    )
+    try:
+        with expect_error(RuntimeError, "transport error"):
+            sender.send_weights({"w": w}, dst_slot=0)
+        assert sender.unsettled_migration_id is None
+        sender.close()
+        assert sender.send_pads == {}
+    finally:
+        sender.close()
+
+
+def test_disaggregated_weight_sender_timeout_fences_pads_until_settled(tmp_path, expect_error):
+    device = _device()
+    w1, exp1 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=441)
+    w2, exp2 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=442)
+    release_first = threading.Event()
+    first_entered = threading.Event()
+    settled_ids: set[int] = set()
+    post_count = {"n": 0}
+
+    class _SlowMigrateHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            mid = payload["migration_id"]
+            post_count["n"] += 1
+            if post_count["n"] == 1:
+                first_entered.set()
+                release_first.wait(timeout=10.0)
+            settled_ids.add(mid)
+            body = json.dumps({"status": "SUCCESSFUL", "settled": True, "migrationId": mid}).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            if self.path.startswith("/migrations/"):
+                mid = int(self.path.rsplit("/", 1)[-1])
+                is_settled = mid in settled_ids
+                body = json.dumps(
+                    {
+                        "migrationId": mid,
+                        "settled": is_settled,
+                        "status": "SUCCESSFUL" if is_settled else "IN_PROGRESS",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    srv, thread, base_url = _serve_http(_SlowMigrateHandler)
+    sender = None
+    try:
+        sender = bridge.DisaggregatedWeightSender(
+            mesh_device=device,
+            template_weights={"w": w1},
+            transfer_url=base_url,
+            pb_path=str(tmp_path / "timeout_fence.pb"),
+            http_timeout_s=0.15,
+        )
+        with expect_error(RuntimeError, "transport error"):
+            sender.send_weights({"w": w1}, dst_slot=0)
+        assert first_entered.is_set()
+        assert sender.unsettled_migration_id is not None
+
+        # Retry with different weights is refused and leaves the pad contents bit-exact unchanged.
+        with expect_error(RuntimeError, "unsettled"):
+            sender.send_weights({"w": w2}, dst_slot=0)
+        assert torch.equal(ttnn.to_torch(sender.send_pads["w"]), exp1)
+
+        # close() also refuses to deallocate pads while the transfer is still unsettled.
+        sender.close()
+        assert sender.send_pads
+        assert torch.equal(ttnn.to_torch(sender.send_pads["w"]), exp1)
+        assert sender.wait_settled(timeout_s=0.05, poll_interval_s=0.01) is False
+
+        # Once the server finishes the first migration, wait_settled() clears the fence.
+        release_first.set()
+        assert sender.wait_settled(timeout_s=2.0, poll_interval_s=0.01) is True
+        assert sender.unsettled_migration_id is None
+
+        # Subsequent send and close now succeed cleanly.
+        stats2 = sender.send_weights({"w": w2}, dst_slot=0)
+        assert stats2.response["status"] == "SUCCESSFUL"
+        assert torch.equal(ttnn.to_torch(sender.send_pads["w"]), exp2)
+        sender.close()
+        assert sender.send_pads == {}
+    finally:
+        release_first.set()
+        if sender is not None:
+            if sender.unsettled_migration_id is not None:
+                sender.abandon_unsettled_migration(confirmed_stopped=True)
+            sender.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_disaggregated_weight_bridge_layout_digest_handshake(tmp_path, expect_error):
+    device = _device()
+    w, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=451)
+    w_other, _ = _make_bf16_tensor(device, (1, 1, 32, 128), seed=452)
+    sender = bridge.DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights={"w": w},
+        transfer_url="http://127.0.0.1:1",
+        pb_path=str(tmp_path / "s.pb"),
+    )
+    receiver_ok = bridge.DisaggregatedWeightReceiver(
+        submeshes=[device],
+        manifest=weight_table.extract_weight_manifest({"w": w}),
+        pb_path=str(tmp_path / "r_ok.pb"),
+    )
+    receiver_bad = bridge.DisaggregatedWeightReceiver(
+        submeshes=[device],
+        manifest=weight_table.extract_weight_manifest({"w": w_other}),
+        pb_path=str(tmp_path / "r_bad.pb"),
+    )
+    try:
+        assert sender.layout_digest == receiver_ok.layout_digest
+        sender.verify_receiver_layout(receiver_ok.layout_digest)
+        with expect_error(RuntimeError, "layout digest mismatch"):
+            sender.verify_receiver_layout(receiver_bad.layout_digest)
+    finally:
+        sender.close()
+        receiver_ok.close()
+        receiver_bad.close()
 
 
 def test_disaggregated_weight_receiver_single_slot_default_validation_and_close(monkeypatch, tmp_path, expect_error):

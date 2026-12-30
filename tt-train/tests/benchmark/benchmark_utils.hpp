@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <numeric>
 #include <string>
@@ -32,6 +33,17 @@ struct BenchmarkIterationConfig {
 
 inline uint32_t seed_from_name(std::string_view name) {
     return static_cast<uint32_t>(std::hash<std::string_view>{}(name));
+}
+
+// A positive integer from the environment, e.g. a benchmark's warmup or iteration count; else the fallback.
+inline uint32_t env_or(const char* name, uint32_t fallback) {
+    if (const char* value = std::getenv(name)) {
+        const long parsed = std::strtol(value, nullptr, 10);
+        if (parsed > 0) {
+            return static_cast<uint32_t>(parsed);
+        }
+    }
+    return fallback;
 }
 
 // Relative change from reference (%). Positive means value increased.
