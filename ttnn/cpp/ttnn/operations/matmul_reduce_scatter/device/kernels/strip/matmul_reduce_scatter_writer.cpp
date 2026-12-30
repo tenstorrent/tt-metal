@@ -37,6 +37,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 #ifndef MRS_PORT
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
@@ -71,8 +74,8 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(6);
     constexpr uint32_t mm_cols = get_compile_time_arg_val(7);
     constexpr uint32_t num_banks = get_compile_time_arg_val(8);
-    constexpr uint32_t w_half = get_compile_time_arg_val(9);        // K positions of the first W sender (Kt: one sender)
-    constexpr uint32_t w_depth = get_compile_time_arg_val(10);      // rounds cb_weight_block holds
+    constexpr uint32_t w_half = get_compile_time_arg_val(9);    // K positions of the first W sender (Kt: one sender)
+    constexpr uint32_t w_depth = get_compile_time_arg_val(10);  // rounds cb_weight_block holds
     constexpr uint32_t cb_act_band = get_compile_time_arg_val(11);  // this core's A band ...
     constexpr uint32_t band_tiles = get_compile_time_arg_val(12);   // ... is resident once this many tiles were pushed
     constexpr auto w_args = TensorAccessorArgs<13>();
@@ -81,19 +84,16 @@ void kernel_main() {
     constexpr uint32_t run_full = KB / num_banks;
     constexpr uint32_t run_rem = KB % num_banks;
     static_assert(Kt % KB == 0, "K blocks tile K");
-    constexpr auto mc = McastArgs<
-        get_named_compile_time_arg_val("wgt_ct_offset"),
-        get_named_compile_time_arg_val("wgt_rt_offset")>();
+    constexpr auto mc =
+        McastArgs<get_named_compile_time_arg_val("wgt_ct_offset"), get_named_compile_time_arg_val("wgt_rt_offset")>();
 #ifdef MRS_W_SPLIT
-    constexpr auto mc2 = McastArgs<
-        get_named_compile_time_arg_val("wgt2_ct_offset"),
-        get_named_compile_time_arg_val("wgt2_rt_offset")>();
+    constexpr auto mc2 =
+        McastArgs<get_named_compile_time_arg_val("wgt2_ct_offset"), get_named_compile_time_arg_val("wgt2_rt_offset")>();
 #endif
-    size_t a = 0;
-    const uint32_t w_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t s = get_arg_val<uint32_t>(a++);  // my position on the ring
-    const uint32_t col_j = get_arg_val<uint32_t>(a++);
-    const uint32_t rounds = get_arg_val<uint32_t>(a++);
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(mrs_args::strip_mm_writer_common::W_ADDR);
+    const uint32_t s = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::S);  // my position on the ring
+    const uint32_t col_j = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::COL_J);
+    const uint32_t rounds = get_arg_val<uint32_t>(mrs_args::strip_mm_writer_rt::ROUNDS);
 
     const uint32_t w_tile_bytes = get_tile_size(cb_weight_block);
     const uint32_t slot_bytes = Kt * w_tile_bytes;
@@ -277,7 +277,8 @@ void kernel_main() {
     constexpr uint32_t num_links = get_compile_time_arg_val(10);
     constexpr uint32_t strips_per_step = Ht / num_links;
     constexpr uint32_t sent_strips = (G - 1) * strips_per_step;  // strips this port sends per call
-    constexpr uint32_t relay_strips = (G - 2) * strips_per_step;  // ... the downstream port relays (the rest: its final)
+    constexpr uint32_t relay_strips =
+        (G - 2) * strips_per_step;  // ... the downstream port relays (the rest: its final)
     constexpr uint32_t num_headers = packets_per_strip;
     (void)num_flags;
 
@@ -348,31 +349,34 @@ void kernel_main() {
 #ifdef ABL_NO_FABRIC
         if (false)
 #endif
-        for (uint32_t q = 0; q < packets_per_strip; ++q) {
-            const uint32_t first = q * packet_tiles;
-            const uint32_t n = strip_tiles - first < packet_tiles ? strip_tiles - first : packet_tiles;
-            const uint32_t bytes = n * tile_bytes;
+            for (uint32_t q = 0; q < packets_per_strip; ++q) {
+                const uint32_t first = q * packet_tiles;
+                const uint32_t n = strip_tiles - first < packet_tiles ? strip_tiles - first : packet_tiles;
+                const uint32_t bytes = n * tile_bytes;
 #ifdef MRS_L1_LAND
-            const uint64_t dst = get_noc_addr(
-                to_final ? fin_x : down_x, to_final ? fin_y : down_y, landing_addr + gs * strip_bytes + first * tile_bytes);
+                const uint64_t dst = get_noc_addr(
+                    to_final ? fin_x : down_x,
+                    to_final ? fin_y : down_y,
+                    landing_addr + gs * strip_bytes + first * tile_bytes);
 #else
             const uint64_t dst = landing.get_noc_addr(land_base + g * packets_per_strip + q, 0, 0);
 #endif
-            volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[q];
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[q];
 #ifdef MRS_L1_LAND
-            const bool inc_pkt = to_final || (inc_strip && q + 1 == packets_per_strip);  // own-block stream: per packet
+                const bool inc_pkt =
+                    to_final || (inc_strip && q + 1 == packets_per_strip);  // own-block stream: per packet
 #else
             const bool inc_pkt = inc_strip && q + 1 == packets_per_strip;
 #endif
-            if (inc_pkt) {
-                hdr->to_noc_fused_unicast_write_atomic_inc(
-                    NocUnicastAtomicIncFusedCommandHeader{dst, ctr, 1, true}, bytes);
-            } else {
-                hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                if (inc_pkt) {
+                    hdr->to_noc_fused_unicast_write_atomic_inc(
+                        NocUnicastAtomicIncFusedCommandHeader{dst, ctr, 1, true}, bytes);
+                } else {
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                }
+                conn.wait_for_empty_write_slot();
+                conn.send_current_slot_non_blocking(src + first * tile_bytes, bytes, reinterpret_cast<uint32_t>(hdr));
             }
-            conn.wait_for_empty_write_slot();
-            conn.send_current_slot_non_blocking(src + first * tile_bytes, bytes, reinterpret_cast<uint32_t>(hdr));
-        }
         noc_async_writes_flushed();  // headers and the strip have left L1
         cb_pop_front(cb, strip_tiles);
     }
@@ -383,7 +387,6 @@ void kernel_main() {
 #endif
     (void)flag_addr;
 }
-
 
 #else  // MRS_FINAL
 
@@ -401,14 +404,14 @@ void kernel_main() {
     (void)inc_every;
     (void)num_flags;
 
-    size_t a = 0;
-    const uint32_t out_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t arrival_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t flag_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t out_row0 = get_arg_val<uint32_t>(a++);
-    const uint32_t out_col0 = get_arg_val<uint32_t>(a++);
-    const uint32_t col_reversed = get_arg_val<uint32_t>(a++);  // West half: columns right to left
-    const uint32_t l = get_arg_val<uint32_t>(a++);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(mrs_args::strip_final_writer_common::OUT_ADDR);
+    const uint32_t arrival_addr = get_common_arg_val<uint32_t>(mrs_args::strip_final_writer_common::ARRIVAL_ADDR);
+    const uint32_t flag_addr = get_common_arg_val<uint32_t>(mrs_args::strip_final_writer_common::FLAG_ADDR);
+    const uint32_t out_row0 = get_arg_val<uint32_t>(mrs_args::strip_final_writer_rt::OUT_ROW0);
+    const uint32_t out_col0 = get_arg_val<uint32_t>(mrs_args::strip_final_writer_rt::OUT_COL0);
+    // West half: columns right to left
+    const uint32_t col_reversed = get_arg_val<uint32_t>(mrs_args::strip_final_writer_rt::COL_REVERSED);
+    const uint32_t l = get_arg_val<uint32_t>(mrs_args::strip_final_writer_rt::L);
     const uint32_t tile_bytes = get_tile_size(cb_sum_strip);
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
 

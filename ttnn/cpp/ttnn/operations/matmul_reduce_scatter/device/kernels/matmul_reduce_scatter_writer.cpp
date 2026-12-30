@@ -64,8 +64,11 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_zones.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_args.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_common.hpp"
+#include "ttnn/cpp/ttnn/operations/matmul_reduce_scatter/device/kernels/matmul_reduce_scatter_zones.hpp"
+
+namespace mrs_args = matmul_reduce_scatter;
 
 using namespace dataflow_kernel_lib;
 
@@ -106,16 +109,16 @@ void kernel_main() {
     constexpr auto mc = McastArgs<
         get_named_compile_time_arg_val("shared_ct_offset"),
         get_named_compile_time_arg_val("shared_rt_offset")>();
-    constexpr uint32_t T0 = 4;  // piece table base in the common args
+    constexpr uint32_t T0 = mrs_args::writer_common::TABLE;  // piece table base in the common args
     constexpr uint32_t win = sd_m2 ? kb * CN : CM * kb;
     constexpr uint32_t win_bytes = win * t_shared;
 
-    const uint32_t shared_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t out_hi_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t i_r = get_arg_val<uint32_t>(0);
-    const uint32_t i_c = get_arg_val<uint32_t>(1);
+    const uint32_t shared_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::SHARED_ADDR);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::OUT_ADDR);
+    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::MAILBOX_ADDR);
+    const uint32_t out_hi_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::OUT_HI_ADDR);
+    const uint32_t i_r = get_arg_val<uint32_t>(mrs_args::writer_rt::I_R);
+    const uint32_t i_c = get_arg_val<uint32_t>(mrs_args::writer_rt::I_C);
     // per direction d: [mailbox offset, port xy, push word (i | n_c << 8 | R << 16)]
     uint64_t mailbox_noc[2];
     uint64_t stage_noc[2];
@@ -124,9 +127,10 @@ void kernel_main() {
     // the port's staging ring ends where cb_finished ends (the port core holds no matmul CB below it: free L1)
     const uint32_t fin_end = get_read_ptr(cb_finished) + d_fin * P * out_tile_bytes;
     for (uint32_t d = 0; d < 2; ++d) {
-        const uint32_t off = get_arg_val<uint32_t>(2 + 3 * d);
-        const uint32_t xy = get_arg_val<uint32_t>(3 + 3 * d);
-        const uint32_t pw = get_arg_val<uint32_t>(4 + 3 * d);
+        const uint32_t dir0 = mrs_args::writer_rt::DIR0 + (mrs_args::writer_rt::WORDS_PER_DIR * d);
+        const uint32_t off = get_arg_val<uint32_t>(dir0);
+        const uint32_t xy = get_arg_val<uint32_t>(dir0 + 1);
+        const uint32_t pw = get_arg_val<uint32_t>(dir0 + 2);
         mailbox_noc[d] = get_noc_addr(xy & 0xFFFF, xy >> 16, mailbox_addr + off);
         push_i[d] = pw & 0xFF;
         push_n[d] = (pw >> 8) & 0xFF;
@@ -266,7 +270,7 @@ void kernel_main() {
     constexpr uint32_t fs_d = get_named_compile_time_arg_val("fs_d");
     static_assert(fs_d >= 1 && fs_n <= fs_d, "fs_n of fs_d tiles on NoC 0");
     constexpr uint8_t other_noc = 1 - noc_index;
-    const bool other_ok = rd_split && get_arg_val<uint32_t>(8) != 0;
+    const bool other_ok = rd_split && get_arg_val<uint32_t>(mrs_args::writer_rt::OTHER_OK) != 0;
     auto trid_of = [](uint32_t w) { return (rd_split ? 5 : 1) + (w & 3); };
     // packed4_feed knobs (host plan): res_spread = the resident K-blocks spread over the K loop (mrs::res_block);
     // sh_ahead = D > 0: the streamed K-suffix (cb_shared_str) is software-pipelined like the stream feed: its
@@ -331,11 +335,11 @@ void kernel_main() {
     auto trid_ff = [](uint32_t q) { return (rd_split ? 5 : 1) + (q & 3); };
     uint32_t fq = 0, fq_issued = 0;  // fill sub-windows sent / whose reads are issued (sender)
     uint32_t cw = 0, cs = 0;         // the next fill sub-window to issue: window cw, sub-window cs
-    uint32_t ahead = num_windows;  // window whose reads were issued as look-ahead (none)
-    MRS_ACC(acc_slot);             // waiting for a free window slot (compute has not consumed the window it replaces)
-    MRS_ACC(acc_dram);             // sender: DRAM read issue + barrier of the window
-    MRS_ACC(acc_mcast);            // sender: multicast incl. the receivers' handshake; receiver: waiting for the window
-    MRS_ACC(acc_ahead);            // sender (sh_ahead): issuing the look-ahead window's DRAM reads
+    uint32_t ahead = num_windows;    // window whose reads were issued as look-ahead (none)
+    MRS_ACC(acc_slot);               // waiting for a free window slot (compute has not consumed the window it replaces)
+    MRS_ACC(acc_dram);               // sender: DRAM read issue + barrier of the window
+    MRS_ACC(acc_mcast);  // sender: multicast incl. the receivers' handshake; receiver: waiting for the window
+    MRS_ACC(acc_ahead);  // sender (sh_ahead): issuing the look-ahead window's DRAM reads
     // sh_ahead: streamed windows (ordinal k in cb_shared_str) whose reads are issued: [0, sh_issued); sh_next = the
     // window index of ordinal sh_issued (num_windows: none left)
     auto next_streamed = [&](uint32_t w) {
