@@ -49,3 +49,28 @@ def test_l1_interleaved_inputs_sharded_output(device, op, output):
         output = ttnn.addcmul(inputs[0], inputs[1], inputs[2], value=0.5, memory_config=memory_config)
         expected = a + 0.5 * b * c
     assert_with_pcc(expected, ttnn.to_torch(output), 0.999)
+
+
+# On five cores the last one holds no shard of a. A per-core schedule that expects a full shard everywhere waits there
+# for a broadcast tile that never comes. The values are small integers, which add exactly in bfloat16.
+@pytest.mark.parametrize(
+    "b_shape, b_sharded",
+    [((1, 1, 256, 1), False), ((1, 1, 1, 1), False), ((1, 1, 256, 1), True)],
+    ids=["column", "scalar", "sharded_column"],
+)
+@pytest.mark.parametrize("num_cores", [4, 5], ids=["no_spare_core", "one_spare_core"])
+def test_height_sharded_input_subtile_broadcast(device, num_cores, b_shape, b_sharded):
+    torch.manual_seed(0)
+    a, b = (torch.randint(-9, 10, shape).bfloat16() for shape in ((1, 1, 256, 64), b_shape))
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+
+    def height_sharded(width):
+        shard_spec = ttnn.ShardSpec(grid, [64, width], ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    b_memory_config = height_sharded(32) if b_sharded else ttnn.DRAM_MEMORY_CONFIG
+    output = ttnn.add(
+        ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=height_sharded(64)),
+        ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=b_memory_config),
+    )
+    assert torch.equal(ttnn.to_torch(output), a + b)
