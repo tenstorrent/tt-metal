@@ -14,6 +14,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/config.hpp"
 
 namespace ttnn::prim {
 
@@ -21,6 +22,16 @@ using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace {
+
+// The cores of the interleaved program. split_work_to_cores gives each of its cores at least one page, so with fewer
+// pages than cores the core set follows the page count. With size-dependent programs turned off the program runs on
+// the whole grid instead, and the cores past the last page get none.
+CoreRangeSet interleaved_cores(const CoreCoord& grid, const CoreRangeSet& split_cores) {
+    if (ttnn::CONFIG.get<"size_dependent_eltwise_programs">()) {
+        return split_cores;
+    }
+    return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid.x - 1, grid.y - 1}));
+}
 
 // Kernel sources shared by both factories in this file. The two interleaved dataflow kernels are the
 // shared eltwise/unary Metal 2.0 forks, so their binding names (dfb::in / dfb::out, tensor::src /
@@ -90,7 +101,7 @@ ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
     (void)num_cores;
 
     // Use row_wise=true for row-major layout to match row distribution, false for tile layout
-    const auto cores_vec = corerange_to_cores(all_cores, std::nullopt, is_row_major);
+    const auto cores_vec = corerange_to_cores(interleaved_cores(grid, all_cores), std::nullopt, is_row_major);
 
     KernelRunArgs reader_run_args{.kernel = KernelSpecName{"reader"}};
     KernelRunArgs writer_run_args{.kernel = KernelSpecName{"writer"}};
@@ -102,6 +113,8 @@ ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
             num_items_per_core = num_items_per_core_group_1;
         } else if (core_group_2.contains(core)) {
             num_items_per_core = num_items_per_core_group_2;
+        } else if (!all_cores.contains(core)) {
+            num_items_per_core = 0;  // a core of the whole grid past the last page (interleaved_cores)
         } else {
             TT_THROW("Core not in specified core ranges");
         }
@@ -280,7 +293,10 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     Group<KernelSpec> kernels = {reader, writer, compute};
     Group<WorkUnitSpec> work_units = {
-        WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
+        WorkUnitSpec{
+            .name = "typecast",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = interleaved_cores(compute_with_storage_grid_size, all_cores)}};
 
     ProgramSpec spec{
         .name = "typecast",
