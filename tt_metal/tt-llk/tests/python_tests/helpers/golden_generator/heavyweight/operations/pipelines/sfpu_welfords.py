@@ -12,7 +12,7 @@ runs the same recurrence in torch on the 32 lanes.
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -357,6 +357,9 @@ class TwoPassMode(Enum):
     COMBINE = 1
     #: Two blocks in place, each kept in its own group slot.
     SWITCH = 2
+    #: One core's view of a width-sharded reduction: each shard folds its own
+    #: tiles against the shared anchor, and the shard states merge.
+    WIDTH_SHARD = 3
 
 
 class TwoPassFinalize(Enum):
@@ -395,6 +398,14 @@ class WelfordsTwoPass:
     keeps block A in group `group_a` and block B in `group_b` of those state
     tiles: A's mean and variance, B's mean and M2. With `last_tile_rows` the
     last tile folds only those rows.
+
+    WIDTH_SHARD folds the first ``sum(shard_tiles)`` tiles, `shard_tiles[s]`
+    of them for shard s, and `last_tile_rows` cuts the last shard's last tile.
+    Every shard is shifted by the same anchor, row 0 of tile 0, which the
+    kernel never adds back, so row 0 of tile `final_dst` holds the mean of the
+    shifted samples and row 0 of the next tile their M2. The compact shard
+    states in the tiles from `state_dst` on are not modelled, so those tiles
+    keep what they held.
     """
 
     mode: TwoPassMode = TwoPassMode.STREAM
@@ -408,11 +419,23 @@ class WelfordsTwoPass:
     group_b: int = 0
     #: COMBINED: the variance over every datum, or that times 32.
     average_variance: bool = True
+    #: WIDTH_SHARD: the tiles each shard folds, in Dest order.
+    shard_tiles: Tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         rows = self.last_tile_rows
         if rows.step != 1 or rows.start < 0 or rows.stop > _TILE_ROWS:
             raise ValueError(f"last_tile_rows must be a window of the tile, got {rows}")
+        sharded = self.mode == TwoPassMode.WIDTH_SHARD
+        if sharded != bool(self.shard_tiles):
+            raise ValueError("shard_tiles is WIDTH_SHARD's, and WIDTH_SHARD needs it")
+        if sharded and (len(self.shard_tiles) < 2 or min(self.shard_tiles) < 1):
+            raise ValueError(
+                f"the merge needs two or more shards of a tile or more, got "
+                f"{self.shard_tiles}"
+            )
+        if sharded and rows.start != 0:
+            raise ValueError("a width shard's short tile counts from row 0")
         for group in (self.group_a, self.group_b):
             WelfordsSlot(group=group)
 
@@ -431,6 +454,10 @@ class WelfordsTwoPass:
             )
         if self.mode == TwoPassMode.SWITCH and tiles != 2 * self.stats_block_tiles:
             raise ValueError("group switching runs exactly two blocks")
+        if self.mode == TwoPassMode.WIDTH_SHARD and sum(self.shard_tiles) > tiles:
+            raise ValueError(
+                f"shards of {self.shard_tiles} tiles do not fit in {tiles} tiles"
+            )
         return tiles
 
     def apply_block(
@@ -457,6 +484,15 @@ class WelfordsTwoPass:
         count = len(tiles)
         if self.mode == TwoPassMode.STREAM:
             self._stream(out, tiles, dest_format)
+        elif self.mode == TwoPassMode.WIDTH_SHARD:
+            # Only the last of the folded tiles is cut, as the run passes more.
+            rows = self._rows(
+                tiles[: sum(self.shard_tiles)], range(sum(self.shard_tiles))
+            )
+            shifted = rows - rows[0]
+            mean = shifted.mean(dim=0)
+            m2 = ((shifted - mean) ** 2).sum(dim=0)
+            self._store_rows(out, self.final_dst, (mean, m2), dest_format)
         elif self.mode == TwoPassMode.COMBINE:
             mean, m2, var = self._stats(tiles, range(count))
             self._store_raw(out, self.state_dst, 0, (mean, m2), dest_format)

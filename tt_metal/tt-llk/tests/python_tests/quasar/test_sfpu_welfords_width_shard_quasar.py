@@ -14,10 +14,18 @@ from dataclasses import dataclass
 import pytest
 import torch
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuModel,
+    SfpuSpec,
+    TwoPassMode,
+    WelfordsTwoPass,
+    get_golden,
+)
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import DestAccumulation, DestSync, UnpackerEngine
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -29,7 +37,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import result_tensor
-from helpers.welfords_two_pass import row_slot, tile_view
+from helpers.welfords_two_pass import tile_view
 
 # Float32 Dest in SyncFull holds eight 32x32 tiles.
 DEST_TILES = 8
@@ -135,26 +143,35 @@ def make_stimuli(scenario):
     return torch.cat(tiles, dim=1)
 
 
-def golden_mean_m2(block, scenario):
-    """Per-column mean and M2 of the shifted samples, in the kernel's anchor frame."""
-    parts = []
-    for shard in range(scenario.shards):
-        first = scenario.first_tile_of(shard)
-        tiles = scenario.tiles_in(shard)
-        for block_index in range(tiles):
-            view = tile_view(block, first + block_index)
-            tail = shard + 1 == scenario.shards and block_index + 1 == tiles
-            parts.append(view[: scenario.tail_rows] if tail else view)
-    samples = torch.cat(parts).double()
-    # The kernel never folds the anchor back in, so the mean it reports is of the shifted samples.
-    shifted = samples - samples[0]
-    mean = shifted.mean(dim=0)
-    return mean, (shifted - mean).square().sum(dim=0)
+def width_shard_golden(scenario, src_A, dims):
+    """The packed result as the heavyweight golden models the kernel, untilized to `dims`."""
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.WIDTH_SHARD,
+        shard_tiles=scenario.shard_tiles,
+        last_tile_rows=range(scenario.tail_rows),
+        final_dst=scenario.final_dst,
+        state_dst=scenario.state_dst,
+    )
+    golden = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        src_A,
+        FORMAT.input_format,
+        FORMAT.output_format,
+        dest_acc=True,
+        dest_format=FORMAT.input_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    return untilize_block(golden, FORMAT.output_format, dims).to(torch.float64)
+
+
+def row_slot(golden_tile, tile):
+    """(golden, device) of tile rows 0 to 3: a statistic, then three zero rows."""
+    return golden_tile[:4].flatten(), tile[:4].flatten()
 
 
 @pytest.mark.quasar
 @pytest.mark.parametrize("scenario_name", SCENARIOS)
 def test_sfpu_welfords_width_shard_quasar(scenario_name):
+    skip_if_direct_golden_unsupported("the heavyweight two-pass Welford golden")
     scenario = SCENARIOS[scenario_name]
     scenario.validate()
     dims = [TILE_DIM, DEST_TILES * TILE_DIM]
@@ -208,10 +225,10 @@ def test_sfpu_welfords_width_shard_quasar(scenario_name):
         dims,
     ).to(torch.float64)
 
-    mean, m2 = golden_mean_m2(block, scenario)
+    golden = width_shard_golden(scenario, src_A, dims)
     checks = [
-        ("mean", *row_slot(tile_view(res, scenario.final_dst), mean)),
-        ("m2", *row_slot(tile_view(res, scenario.final_dst + 1), m2)),
+        (name, *row_slot(tile_view(golden, tile), tile_view(res, tile)))
+        for name, tile in (("mean", scenario.final_dst), ("m2", scenario.final_dst + 1))
     ]
 
     failed = []

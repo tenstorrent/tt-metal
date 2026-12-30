@@ -4325,3 +4325,41 @@ def test_mul_reduce_scalar_folds_every_tile_into_one_output():
             MathFidelity.LoFi,
             False,
         )
+
+
+def test_welfords_two_pass_width_shard_reports_the_shifted_statistics():
+    """Shards of two tiles and one, the last cut to 20 rows. The mean is of
+    the samples less row 0, which the kernel never adds back."""
+    generator = torch.Generator().manual_seed(13)
+    rows = torch.rand(160, 32, generator=generator, dtype=torch.float64) * 4 + 8
+    rows = rows.float().double()
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.WIDTH_SHARD,
+        shard_tiles=(2, 1),
+        last_tile_rows=range(20),
+        final_dst=3,
+    )
+    out = _welfords(op, rows.clone(), DataFormat.Float32, SfpuModel.Simplified)
+    folded = rows[:84] - rows[0]
+    mean = folded.mean(dim=0)
+    m2 = ((folded - mean) ** 2).sum(dim=0)
+    assert torch.equal(out[3, 0], mean.float().double())
+    assert torch.equal(out[4, 0], m2.float().double())
+    assert not out[3:, 1:4].any()
+    assert torch.equal(out[:3].reshape(96, 32), rows[:96])
+
+
+@pytest.mark.parametrize(
+    "shard_tiles, rows, match",
+    [
+        ((), range(32), "needs it"),
+        ((2,), range(32), "two or more"),
+        ((1, 0), range(32), "two or more"),
+        ((1, 1), range(4, 20), "from row 0"),
+    ],
+)
+def test_welfords_two_pass_width_shard_refuses_a_bad_split(shard_tiles, rows, match):
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
+        WelfordsTwoPass(
+            mode=TwoPassMode.WIDTH_SHARD, shard_tiles=shard_tiles, last_tile_rows=rows
+        )
