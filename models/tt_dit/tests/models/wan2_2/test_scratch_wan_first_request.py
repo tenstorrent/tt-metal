@@ -268,6 +268,8 @@ def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=Fals
             f"({round((_dram_mb(mesh_device) - d0) * 1e6):+d} bytes)",
             flush=True,
         )
+        cached = [s["cached_steps"] for s in pipe.cache_summary()]
+        print(f"WAN_DBCACHE {w}x{h}x{frames} {run}: cached steps per expert and branch {cached}", flush=True)
         if run == "first" and os.environ.get("WAN_SCRATCH_OUT"):
             # The first, middle and last frames side by side, to check the video.
             import numpy as np
