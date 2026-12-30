@@ -98,6 +98,106 @@ struct math_for<op::Div, LAYOUT> {
     using type = DivFloatMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
+
+constexpr std::uint32_t SFPU_BINARY_MOD1_NEGATE_C = 0x2;
+
+/// Replay slots 0..15 hold the recorded 4-row tile body (8 SFPLOAD, 4 op, 4 SFPSTORE); the INCRWC is issued after each replay.
+constexpr std::uint32_t SFPU_BINARY_TILE_REPLAY_SLOT = 0;
+constexpr std::uint32_t SFPU_BINARY_TILE_REPLAY_LEN = 16;
+// The HiFi phase-major eltwise binary schedule records its phase 0 at slot 16 (broadcast_replay_base<2 * 8 - 1>()) on a 32x32 tile.
+static_assert(
+    SFPU_BINARY_TILE_REPLAY_SLOT + SFPU_BINARY_TILE_REPLAY_LEN <= 16,
+    "the tile replay body must stay below the HiFi phase-major replay slots");
+
+/// Explicit Dest format per float layout, so a replay loads and stores the same format DestLoop would.
+template <sfpi::DataLayout LAYOUT>
+constexpr std::uint32_t sfpu_binary_sfpmem_mode() {
+    if constexpr (LAYOUT == sfpi::DataLayout::F32) {
+        return p_sfpu::sfpmem::FP32;
+    } else if constexpr (LAYOUT == sfpi::DataLayout::F16b) {
+        return p_sfpu::sfpmem::FP16B;
+    } else if constexpr (LAYOUT == sfpi::DataLayout::F16a) {
+        return p_sfpu::sfpmem::FP16A;
+    } else {
+        return p_sfpu::sfpmem::DEFAULT;
+    }
+}
+
+template <BinaryOp BINOP, std::uint32_t LREG_A, std::uint32_t LREG_B>
+sfpi_inline void emit_sfpu_binary_single_op() {
+    if constexpr (BINOP == BinaryOp::ADD) {
+        TTI_SFPADD(p_sfpu::LCONST_1, LREG_A, LREG_B, LREG_A, 0 /*instr_mod1*/);
+    } else if constexpr (BINOP == BinaryOp::SUB) {
+        TTI_SFPADD(p_sfpu::LCONST_1, LREG_A, LREG_B, LREG_A, SFPU_BINARY_MOD1_NEGATE_C);
+    } else if constexpr (BINOP == BinaryOp::RSUB) {
+        TTI_SFPADD(p_sfpu::LCONST_1, LREG_B, LREG_A, LREG_A, SFPU_BINARY_MOD1_NEGATE_C);
+    } else {
+        static_assert(BINOP == BinaryOp::MUL, "emit_sfpu_binary_single_op supports ADD, SUB, RSUB, MUL");
+        TTI_SFPMUL(LREG_A, LREG_B, p_sfpu::LCONST_0, LREG_A, 0 /*instr_mod1*/);
+    }
+}
+
+/**
+ * @brief Once-per-tile 4-row Replay for single-instruction float binary ops (ADD, SUB, RSUB, MUL).
+ *
+ * Records 16 Tensix instructions into replay slots 0..15 once per tile (8 SFPLOAD + 4 SFPADD/SFPMUL + 4 SFPSTORE).
+ * A single INCRWC(dst += 4 * SFP_ROWS) follows each replay, outside the recorded body. Interleaving 4 rows leaves
+ * a gap between every load->op and op->store, with zero ADDR_MOD modifications.
+ *
+ * Records replay slots 0..15 on every call, so an op that records into those slots at init time must be
+ * re-initialised after this one. Only ITERATIONS == 8 is supported.
+ *
+ * VectorMode: RC runs all 4 faces, R faces 0 and 1, C faces 0 and 2, any other mode face 0 only.
+ *
+ * @tparam BINOP: ADD, SUB, RSUB or MUL
+ * @tparam LAYOUT: Dest layout; selects the explicit SFPLOAD/SFPSTORE format (Default uses the implied format)
+ * @tparam ITERATIONS: SFPU passes per face; must be 8
+ * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
+ */
+template <
+    BinaryOp BINOP,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default,
+    int ITERATIONS = SFPU_ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_sfpu_binary_tile_replay(
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::RC) {
+    static_assert(ITERATIONS == 8, "calculate_sfpu_binary_tile_replay expects 8 SFP row pairs per face");
+    constexpr std::uint32_t SFPMEM_MODE = sfpu_binary_sfpmem_mode<LAYOUT>();
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t in0 = dst_index_in0 * tile_stride;
+    const std::uint32_t in1 = dst_index_in1 * tile_stride;
+    const std::uint32_t out = dst_index_out * tile_stride;
+    constexpr std::uint32_t S = ckernel::math::SFP_ROWS;
+
+    _llk_math_eltwise_sfpu_start_<TILE_SHAPE>(0);
+    TTI_REPLAY(SFPU_BINARY_TILE_REPLAY_SLOT, SFPU_BINARY_TILE_REPLAY_LEN, 0, 0, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+    TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0);
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1);
+    TT_SFPLOAD(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + S);
+    TT_SFPLOAD(p_sfpu::LREG3, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + S);
+    TT_SFPLOAD(p_sfpu::LREG4, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + 2 * S);
+    TT_SFPLOAD(p_sfpu::LREG5, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + 2 * S);
+    TT_SFPLOAD(p_sfpu::LREG6, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + 3 * S);
+    TT_SFPLOAD(p_sfpu::LREG7, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + 3 * S);
+    emit_sfpu_binary_single_op<BINOP, p_sfpu::LREG0, p_sfpu::LREG1>();
+    emit_sfpu_binary_single_op<BINOP, p_sfpu::LREG2, p_sfpu::LREG3>();
+    emit_sfpu_binary_single_op<BINOP, p_sfpu::LREG4, p_sfpu::LREG5>();
+    emit_sfpu_binary_single_op<BINOP, p_sfpu::LREG6, p_sfpu::LREG7>();
+    TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out);
+    TT_SFPSTORE(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + S);
+    TT_SFPSTORE(p_sfpu::LREG4, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + 2 * S);
+    TT_SFPSTORE(p_sfpu::LREG6, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + 3 * S);
+    _llk_math_eltwise_sfpu_replay_incr_faces_<
+        ITERATIONS / 4,
+        SFPU_BINARY_TILE_REPLAY_SLOT,
+        SFPU_BINARY_TILE_REPLAY_LEN,
+        4 * S>(vector_mode);
+    _llk_math_eltwise_sfpu_done_();
+}
+
 // True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
 // bf16 rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
 // instead; every caller passes 8 rows per face.
@@ -436,7 +536,7 @@ inline void calculate_binary_comp_fp32(
 }
 
 /**
- * @brief MUL entry point with the BH name and signature, so mul_binary_tile is one call on every arch.
+ * @brief MUL entry point with the BH name and signature, kept so the Quasar BH-named entry point stays available (Quasar mul_binary_tile calls SfpuDestOp directly).
  *
  * @note Signature matches BH, arithmetic does not: on a 16-bit Dest BH rounds to bf16 with software
  *       RNE and forces 0 * x = 0, Quasar truncates and keeps the product (so 0 * inf is NaN here).
@@ -505,6 +605,59 @@ inline void sfpu_binary_init() {
         log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, true /*is_fp32_dest_acc_en*/>();
     }
 }
+
+
+template <sfpi::DataLayout LAYOUT, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<AddFloatMath<false>, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<AddFloatMath<false>, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        detail::DestLoop<2, AddFloatMath<false>, LAYOUT, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>::calculate(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+    template <DstSync DST_SYNC, bool DST_ACCUM>
+    static void run(
+        const std::uint32_t dst_index_in0,
+        const std::uint32_t dst_index_in1,
+        const std::uint32_t dst_index_out,
+        const VectorMode vector_mode = VectorMode::RC) {
+        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        if (vector_mode == VectorMode::None) {
+            _llk_math_eltwise_binary_sfpu_params_<TILE_SHAPE>(
+                calculate, dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        } else {
+            calculate_sfpu_binary_tile_replay<BinaryOp::ADD, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>(
+                dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        }
+    }
+};
+
+template <BinaryOp BINOP, sfpi::DataLayout LAYOUT, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<BinaryFloatMath<BINOP>, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<BinaryFloatMath<BINOP>, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        detail::DestLoop<2, BinaryFloatMath<BINOP>, LAYOUT, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>::calculate(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+    template <DstSync DST_SYNC, bool DST_ACCUM>
+    static void run(
+        const std::uint32_t dst_index_in0,
+        const std::uint32_t dst_index_in1,
+        const std::uint32_t dst_index_out,
+        const VectorMode vector_mode = VectorMode::RC) {
+        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        if (vector_mode == VectorMode::None) {
+            _llk_math_eltwise_binary_sfpu_params_<TILE_SHAPE>(
+                calculate, dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        } else {
+            calculate_sfpu_binary_tile_replay<BINOP, LAYOUT, SFPU_ITERATIONS, TILE_SHAPE>(
+                dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        }
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

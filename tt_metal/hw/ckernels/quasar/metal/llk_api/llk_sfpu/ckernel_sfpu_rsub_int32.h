@@ -9,6 +9,7 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
@@ -119,6 +120,71 @@ void calculate_rsub_scalar_int32(std::uint32_t scalar) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = s - a;
         sfpi::dst_reg++;
     }
+}
+
+
+/// Replay slots 0..15 hold the recorded rsub_int tile body; the HiFi phase-major eltwise binary schedule starts at slot 16.
+constexpr std::uint32_t RSUB_INT_TILE_REPLAY_SLOT = 0;
+constexpr std::uint32_t RSUB_INT_TILE_REPLAY_LEN = 16;
+static_assert(RSUB_INT_TILE_REPLAY_SLOT + RSUB_INT_TILE_REPLAY_LEN <= 16, "must stay below the HiFi phase-major replay slots");
+
+/**
+ * @brief Once-per-tile 4-row replay for integer reverse subtract, out = in1 - in0 (two's complement).
+ *
+ * Records 16 instructions into replay slots 0..15 on every call (8 SFPLOAD, 4 SFPIADD, 4 SFPSTORE), so an op that
+ * records into those slots at init time must be re-initialised after this one. A single INCRWC(dst += 4 * SFP_ROWS)
+ * follows each replay. Only ITERATIONS == 8 is supported.
+ *
+ * VectorMode: RC runs all 4 faces, R faces 0 and 1, C faces 0 and 2, any other mode face 0 only.
+ *
+ * @tparam INSTRUCTION_MODE: UINT16 or INT32 load/store format
+ * @tparam ITERATIONS: SFPU passes per face; must be 8
+ * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
+ */
+template <
+    InstrModLoadStore INSTRUCTION_MODE,
+    int ITERATIONS = SFPU_ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_rsub_int_tile_replay(
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::RC) {
+    static_assert(ITERATIONS == 8, "calculate_rsub_int_tile_replay expects 8 SFP row pairs per face");
+    constexpr std::uint32_t SFPMEM_MODE =
+        (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? p_sfpu::sfpmem::UINT16 : p_sfpu::sfpmem::INT32;
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t in0 = dst_index_in0 * tile_stride;
+    const std::uint32_t in1 = dst_index_in1 * tile_stride;
+    const std::uint32_t out = dst_index_out * tile_stride;
+    constexpr std::uint32_t S = ckernel::math::SFP_ROWS;
+    constexpr std::uint32_t MOD1 = sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE;
+
+    _llk_math_eltwise_sfpu_start_<TILE_SHAPE>(0);
+    TTI_REPLAY(RSUB_INT_TILE_REPLAY_SLOT, RSUB_INT_TILE_REPLAY_LEN, 0, 0, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+    TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0);
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1);
+    TT_SFPLOAD(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + S);
+    TT_SFPLOAD(p_sfpu::LREG3, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + S);
+    TT_SFPLOAD(p_sfpu::LREG4, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + 2 * S);
+    TT_SFPLOAD(p_sfpu::LREG5, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + 2 * S);
+    TT_SFPLOAD(p_sfpu::LREG6, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in0 + 3 * S);
+    TT_SFPLOAD(p_sfpu::LREG7, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, in1 + 3 * S);
+    // SFPIADD(imm=0, lreg_c=B, lreg_dest=A, mod1=2SCOMP_DST|CC_NONE): lreg_dest = B - A
+    TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, MOD1);
+    TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, MOD1);
+    TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, MOD1);
+    TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG6, MOD1);
+    TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out);
+    TT_SFPSTORE(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + S);
+    TT_SFPSTORE(p_sfpu::LREG4, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + 2 * S);
+    TT_SFPSTORE(p_sfpu::LREG6, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, out + 3 * S);
+    _llk_math_eltwise_sfpu_replay_incr_faces_<
+        ITERATIONS / 4,
+        RSUB_INT_TILE_REPLAY_SLOT,
+        RSUB_INT_TILE_REPLAY_LEN,
+        4 * S>(vector_mode);
+    _llk_math_eltwise_sfpu_done_();
 }
 
 }  // namespace ckernel::sfpu

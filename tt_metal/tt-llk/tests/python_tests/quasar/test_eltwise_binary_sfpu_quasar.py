@@ -220,7 +220,7 @@ def _run_sfpu_binary_llk_golden(
     extra assertion (e.g. div's x/x special-case lanes). ``sfpu_bcast_dim``
     broadcasts the ``src1_idx`` tile in the golden. ``num_blocks`` runs that many independent
     operand sets, each in its own Dest section with its own result tile. ``compute_api_kernels``
-    runs float ADD through ``calculate_sfpu_binary`` instead of the op type. ``tile_dimensions``
+    runs float ADD through the compute-API kernel (``SfpuDestOp<BinaryFloatMath<ADD>>``, or ``calculate_sfpu_binary`` for NearestEven on a 16-bit Dest) instead of the op type. ``tile_dimensions``
     other than 32x32 needs a ``prepare_stimuli`` that lays the operands out in that tile.
     """
     src0_idx, src1_idx, dst_idx = tile_indices
@@ -1048,8 +1048,9 @@ def test_eltwise_binary_sfpu_tile_sizes_quasar(
     )
 
 
-# add_binary_tile reaches the kernel through calculate_sfpu_binary (HW-implied Dest format). The float sweep
-# above runs ADD through the Dest op type with an explicit layout, so this keeps that entry covered.
+# add_binary_tile reaches the kernel through SfpuDestOp<BinaryFloatMath<ADD>> (HW-implied Dest format), or
+# calculate_sfpu_binary for NearestEven on a 16-bit Dest. The float sweep above runs ADD through the Dest op type with
+# an explicit layout, so this keeps that entry covered.
 # Perf ids time this kernel, so the axes are FLOAT_SWEEP's, which the perf float ids use: every (format, Dest mode)
 # a perf id times has a golden-checked run here.
 @pytest.mark.quasar
@@ -1059,7 +1060,7 @@ def test_eltwise_binary_sfpu_tile_sizes_quasar(
     dest_acc=FLOAT_SWEEP["dest_acc"],
 )
 def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
-    """Float ADD through calculate_sfpu_binary, the kernel add_binary_tile calls, on every format and Dest mode the perf ids time."""
+    """Float ADD through the compute-API kernel add_binary_tile calls, on every format and Dest mode the perf ids time."""
     format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
     assert (
         format_variant is not None
@@ -1075,7 +1076,7 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
     )
 
 
-# The tile-size perf ids time ADD through calculate_sfpu_binary as well, so it gets a golden check on those tiles.
+# The tile-size perf ids time ADD through the compute-API kernel as well, so it gets a golden check on those tiles.
 @pytest.mark.quasar
 @parametrize(
     formats=TILE_SIZE_SWEEP["formats"],
@@ -1083,7 +1084,7 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
     tile_dimensions=TILE_SIZE_SWEEP["tile_dimensions"],
 )
 def test_add_compute_api_kernel_tile_sizes_quasar(formats, dest_acc, tile_dimensions):
-    """Float ADD through calculate_sfpu_binary on the tiles narrower than 32x32 the tile-size perf ids time."""
+    """Float ADD through the compute-API kernel on the tiles narrower than 32x32 the tile-size perf ids time."""
     format_variant = resolve_quasar_sfpu_variant(
         MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=False
     )
