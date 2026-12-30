@@ -14,6 +14,10 @@ MediaRef records of ``REF_BYTES``: ``chunk_index``, ``start_pos``, ``end_pos`` (
 ``media_key``. Records past ``n_refs`` are zero; a sentinel fills these words too. ``max_refs`` = 0 keeps the bytes
 above unchanged.
 
+With ``rope_offset`` (M-RoPE models, one chunk per forward) the chunk record carries a fourth int32 word after
+``actual_end``: the engine's offset of the media before the chunk (its ``prefill_rope_offset``). The refs, if
+any, follow it.
+
 Pure Python: the runner and host tests import it without a device.
 """
 
@@ -74,18 +78,20 @@ def media_refs_size_bytes(max_refs: int) -> int:
     return _REF_COUNT.size + max_refs * REF_BYTES if max_refs else 0
 
 
-def media_refs_capacity(forward_chunks: int, page_bytes: int) -> int:
+def media_refs_capacity(forward_chunks: int, page_bytes: int, rope_offset: bool = False) -> int:
     """Most refs whose H2D metadata fits ``page_bytes``, the socket page it must fit."""
-    return max(0, (page_bytes - metadata_size_bytes(forward_chunks) - _REF_COUNT.size) // REF_BYTES)
+    return max(0, (page_bytes - metadata_size_bytes(forward_chunks, 0, rope_offset) - _REF_COUNT.size) // REF_BYTES)
 
 
-def metadata_size_bytes(forward_chunks: int, max_refs: int = 0) -> int:
+def metadata_size_bytes(forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> int:
     if forward_chunks < 1:
         raise ValueError(
             f"a forward of {forward_chunks} chunks; PREFILL_FORWARD_TOKENS_BUDGET must be >= the chunk size"
         )
+    if rope_offset and forward_chunks != 1:
+        raise ValueError(f"a chunk record carries rope_offset at one chunk per forward, not {forward_chunks}")
     text = CHUNK_BYTES if forward_chunks == 1 else 4 * (HEADER_WORDS + CHUNK_WORDS * forward_chunks)
-    return text + media_refs_size_bytes(max_refs)
+    return text + 4 * rope_offset + media_refs_size_bytes(max_refs)
 
 
 def pad_chunks(chunks, forward_chunks: int) -> list:
@@ -136,20 +142,27 @@ def pack_media_refs(refs, max_refs: int) -> bytes:
     return bytes(out)
 
 
-def pack_forward_metadata(chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0) -> bytes:
+def pack_forward_metadata(
+    chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0, rope_offset: int | None = None
+) -> bytes:
+    """``rope_offset``: the chunk record's offset word, or None for a record without one."""
+    metadata_size_bytes(forward_chunks, rope_offset=rope_offset is not None)
     if chunks and chunks[0].is_sentinel:
         if media_refs:
             raise ValueError("a sentinel carries no media refs")
-        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs)
-    return _pack_words(forward_metadata_words(chunks, forward_chunks)) + pack_media_refs(media_refs, max_media_refs)
+        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs, rope_offset is not None)
+    words = forward_metadata_words(chunks, forward_chunks)
+    if rope_offset is not None:
+        words.append(rope_offset)
+    return _pack_words(words) + pack_media_refs(media_refs, max_media_refs)
 
 
-def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0) -> list:
-    return [word] * (metadata_size_bytes(forward_chunks, max_refs) // 4)
+def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> list:
+    return [word] * (metadata_size_bytes(forward_chunks, max_refs, rope_offset) // 4)
 
 
-def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0) -> bytes:
-    return _pack_words(sentinel_words(word, forward_chunks, max_refs))
+def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> bytes:
+    return _pack_words(sentinel_words(word, forward_chunks, max_refs, rope_offset))
 
 
 def decode_forward_metadata(words, forward_chunks: int) -> list:
@@ -180,20 +193,42 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     return [PrefillChunk(*r) for r in records[:num_chunks]] + [EMPTY_CHUNK] * (forward_chunks - num_chunks)
 
 
-def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int) -> list:
+def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int, rope_offset: bool = False) -> list:
     """The MediaRefs of a forward's metadata bytes; not for a sentinel."""
     if not max_refs:
         return []
-    offset = metadata_size_bytes(forward_chunks)
-    if len(raw) < metadata_size_bytes(forward_chunks, max_refs):
-        raise ValueError(
-            f"metadata of {len(raw)} B, {max_refs} media refs need {metadata_size_bytes(forward_chunks, max_refs)}"
-        )
+    offset = metadata_size_bytes(forward_chunks, 0, rope_offset)
+    need = metadata_size_bytes(forward_chunks, max_refs, rope_offset)
+    if len(raw) < need:
+        raise ValueError(f"metadata of {len(raw)} B, {max_refs} media refs need {need}")
     (count,) = _REF_COUNT.unpack_from(raw, offset)
     if count > max_refs:
         raise ValueError(f"n_refs={count}, the metadata holds {max_refs}")
     offset += _REF_COUNT.size
     return [MediaRef(*_MEDIA_REF.unpack_from(raw, offset + i * REF_BYTES)) for i in range(count)]
+
+
+def media_grid_word_count(max_refs: int) -> int:
+    return 1 + 3 * max_refs if max_refs else 0
+
+
+def media_grid_words(grids, max_refs: int) -> list:
+    """A chunk's image grids, ``(start, rows, columns)`` each, as words: their count, then the grids, zero-padded to
+    ``max_refs`` grids; none for ``max_refs`` = 0."""
+    if len(grids) > max_refs:
+        raise ValueError(f"{len(grids)} image grids, the record holds {max_refs}")
+    if not max_refs:
+        return []
+    words = [len(grids), *(int(v) for g in grids for v in g)]
+    return words + [0] * (media_grid_word_count(max_refs) - len(words))
+
+
+def decode_media_grids(words) -> tuple:
+    """media_grid_words' inverse."""
+    count, room = int(words[0]), (len(words) - 1) // 3
+    if not 0 <= count <= room:
+        raise ValueError(f"{count} image grids, the record holds {room}")
+    return tuple(tuple(int(w) for w in words[1 + 3 * i : 4 + 3 * i]) for i in range(count))
 
 
 def validate_media_refs(refs, chunks) -> None:
@@ -302,6 +337,7 @@ def packed_forward_refusals(
     forward_d2h_acks: bool = False,
     forward_indexer_indices: bool = False,
     forward_mtp: bool = False,
+    forward_dflash: bool = False,
 ) -> list:
     """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can).
 
@@ -315,13 +351,16 @@ def packed_forward_refusals(
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
       indexer_indices_shape().
     - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
-      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``)."""
+      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``).
+    - ``forward_dflash`` (supports_packed_forward_dflash): a traced forward passes a packed FC partial
+      between pipeline ranks and writes the drafter cache with per-chunk metadata."""
     if forward_chunks == 1:
         return []
     reasons = []
     if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
-    if dflash:
+    can_pack_dflash = supports_packed_forward and forward_dflash and use_trace and mtp_levels == 0
+    if dflash and not can_pack_dflash:
         reasons.append("PREFILL_DFLASH=1")
     if use_trace and not (supports_packed_forward and traced_forward):
         reasons.append("PREFILL_USE_TRACE=1 (per-chunk arguments are not trace inputs)")
@@ -344,6 +383,7 @@ def packed_forward_capabilities(adapter) -> dict:
         "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
         "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,
         "forward_mtp": adapter.supports_packed_forward_mtp,
+        "forward_dflash": getattr(adapter, "supports_packed_forward_dflash", False),
     }
 
 

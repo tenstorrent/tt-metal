@@ -52,6 +52,9 @@ from models.demos.glm53_flash.reference.checkpoint import (
 from models.demos.glm53_flash.tt.memory_plan import tower_mm_plan
 
 VISUAL_PREFIX = "model.visual."
+# The fast SDPA (``fast_sdpa_from``): its (q, k) chunk rows, and the smallest call that uses it
+FAST_SDPA_CHUNKS = (256, 512)
+FAST_SDPA_MIN_ROWS = 10240
 TILE = 32
 
 
@@ -415,6 +418,7 @@ class TtVisionAttention(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         mm: TowerMatmuls | None = None,
     ):
         self.cfg = cfg
@@ -431,11 +435,22 @@ class TtVisionAttention(LightweightModule):
         self.compute = _compute(device)
         self.hifi4 = _compute(device, ttnn.MathFidelity.HiFi4, packer_l1_acc=False)
         grid = device.compute_with_storage_grid_size()
+
+        def sdpa(chunks, fp32_acc):
+            q_chunk, k_chunk = (int(v) for v in chunks)
+            return dict(
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=grid,
+                    q_chunk_size=q_chunk,
+                    k_chunk_size=k_chunk,
+                    exp_approx_mode=False,
+                ),
+                compute_kernel_config=_compute(device, ttnn.MathFidelity.HiFi4, fp32_acc=fp32_acc, packer_l1_acc=False),
+            )
+
         # one K chunk per 1024-token window: no online-softmax rescaling of bf16 partials for a 448x448 image
-        q_chunk, k_chunk = (int(v) for v in sdpa_chunks)
-        self.sdpa_cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid, q_chunk_size=q_chunk, k_chunk_size=k_chunk, exp_approx_mode=False
-        )
+        self.sdpa_kw = sdpa(sdpa_chunks, fp32_acc=True)
+        self.fast_sdpa_kw = sdpa(FAST_SDPA_CHUNKS, fp32_acc=False) if fast_sdpa else self.sdpa_kw
 
     def _norm_rope(self, x: ttnn.Tensor, w: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """per-head RMSNorm then ``x * cos + rotate_half(x) * sin`` ([1, H, S, D], cos/sin [1, 1, S, D])."""
@@ -465,8 +480,7 @@ class TtVisionAttention(LightweightModule):
             is_causal=False,
             scale=self.scale,
             cu_window_seqlens=cu_window,
-            program_config=self.sdpa_cfg,
-            compute_kernel_config=self.hifi4,
+            **(self.fast_sdpa_kw if q.shape[-2] >= FAST_SDPA_MIN_ROWS else self.sdpa_kw),
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -490,6 +504,7 @@ class TtVisionBlock(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         split_swiglu: bool = False,
         mm: TowerMatmuls | None = None,
     ):
@@ -507,6 +522,7 @@ class TtVisionBlock(LightweightModule):
             act_dtype=act_dtype,
             rot_mat=rot_mat,
             sdpa_chunks=sdpa_chunks,
+            fast_sdpa=fast_sdpa,
             mm=mm,
         )
         self.mlp = TtClampedSwiGLUBias(
@@ -572,11 +588,15 @@ class TtVisionTower(LightweightModule):
         out_dtype=ttnn.bfloat16,
         mm_l1_budget: int | None = None,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa_from: int | None = None,
         split_swiglu: bool = False,
     ):
         """``mm_l1_budget`` (bytes per core): every linear with an explicit program config within it (TowerMatmuls);
         ``sdpa_chunks``: the SDPA's (q, k) chunk rows; ``split_swiglu``: the SwiGLU gate / up as two weights. The
         defaults are the validated default-L1 tower; the persistent stack's encoder sets all three (module docstring).
+        ``fast_sdpa_from``: from this block on, calls of FAST_SDPA_MIN_ROWS or more run the SDPA with FAST_SDPA_CHUNKS
+        and a 16-bit dest, which selects the op's faster streaming kernel (neither change alone helps). It rounds
+        more, and an early block's error grows through the later ones, so the first blocks should stay out.
         """
         self.device = device
         self.cfg = cfg
@@ -600,6 +620,7 @@ class TtVisionTower(LightweightModule):
                 act_dtype=act_dtype,
                 rot_mat=self.rot_mat,
                 sdpa_chunks=sdpa_chunks,
+                fast_sdpa=fast_sdpa_from is not None and i >= fast_sdpa_from,
                 split_swiglu=split_swiglu,
                 mm=self.mm,
             )

@@ -103,13 +103,14 @@ class Plan:
     """One sparse_kv_plan build: the table the dispatch exchanges, the rank table it lands rows by, and the indices
     rewritten to compact pages."""
 
-    def __init__(self, indices, max_rows, chunk_start=None, chunk_start_tensor=None):
+    def __init__(self, indices, max_rows, chunk_start=None, chunk_start_tensor=None, *, compact_offset=0):
         self.table, self.pages, self.rank = ttnn.experimental.sparse_kv_plan(
             indices,
             stripe_chunk=STRIPE,
             max_rows=max_rows,
             chunk_start=chunk_start,
             chunk_start_tensor=chunk_start_tensor,
+            compact_offset=compact_offset,
         )
 
 
@@ -710,6 +711,7 @@ def test_dispatch_rejects(mesh_device, expect_error):
     one_core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
     l1 = ttnn.L1_MEMORY_CONFIG
     plan_cases = {
+        "compact pages must fit": dict(compact_offset=0xFFFFFFFF),
         "must be below max_rows": dict(chunk_start=max_rows),
         "indices must be allocated in DRAM": dict(indices=ttnn.to_memory_config(idx, l1)),
         "indices must be UINT32 ROW_MAJOR": dict(indices=words((1, 1, STRIPE, TOPK), ttnn.int32)),
@@ -997,6 +999,23 @@ def test_dispatch_rebinds_kv_suffix(mesh_device):
                     )
                     assert torch.equal(out[chip, pages[keep]], virtual[rows[keep]]), (part, replay, slot, chip)
                     assert (out[chip, pages[~keep]] == sentinel).all()
+    # Land just the second bank in a reserved tail. Every requester needs local and remote
+    # rows. Invalid indices stay masked, and the first bank must remain untouched.
+    selected = natural.copy()
+    selected[selected >= split] = -1
+    idx = _indices(mesh, selected)
+    shifted = Plan(idx, split, compact_offset=split)
+    ttnn.copy(poison, d.output)
+    tail = Dispatch(mesh, split, width, dtype)
+    tail.output = d.output
+    tail(suffixes[0], shifted)
+    got = raw(d.output)[:, 0]
+    assert (got[:, :split] == sentinel).all()
+    for chip, (pages, rows, _) in enumerate(_landing(mesh, shifted, selected, split)):
+        assert pages.min() == split and pages.max() == total - 1
+        assert torch.equal(got[chip, pages], snapshots[0].reshape(-1, width)[rows])
+        ids = ttnn.to_torch(ttnn.get_device_tensors(shifted.pages)[chip]).reshape(-1).long()
+        assert ((ids[torch.from_numpy(selected[chip].reshape(-1)) < 0] & 0xFFFFFFFF) == 0xFFFFFFFF).all()
     assert torch.equal(before, raw(cache))
     for snapshot, suffix in zip(snapshots, suffixes, strict=True):
         assert torch.equal(snapshot, raw(suffix))

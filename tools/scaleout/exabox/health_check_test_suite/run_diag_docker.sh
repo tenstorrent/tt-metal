@@ -64,7 +64,7 @@ Every option has a default, so a bare \`$(basename "$0")\` runs the daily tier
 into ./test_output_<date>-<time>/.
 
 Wrapper options:
-  -t, --tier {flash|daily|weekly|full|pre_bmc_reboot|post_bmc_reboot}
+  -t, --tier {flash|daily|weekly|full|install|pre_bmc_reboot|post_bmc_reboot}
                          Tier to run (default: ${TIER}). Also accepted
                          positionally, like run_diag.sh itself. The old
                          names light, medium, deploy and pre_reboot are
@@ -130,6 +130,12 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
                              galaxy load) and the retest
       --gddr-mbytes N        MB tested per GDDR controller by the GDDR tests
                              (DRAM_TEST_MBYTES; default: the test's own 32 MB)
+      --boots N              Boots every retest test runs on, counting the first
+                             run (install: 5); 1 runs each test once
+      --eth-expected-links N Ethernet links each chip must have up in the ETH
+                             tests (install: 10); 0 does not count them
+      --mgd PATH             Mesh graph descriptor for every test and the DIDT
+                             runner: a path in the image, relative to its tt-metal
       --skip-triage          Skip the post-test reset and the triage phase
       --triage-gating        Let triage FAILs gate the run (default: held at WARN)
       --triage-dir PATH      Host triage scripts dir; mounted read-only
@@ -208,12 +214,12 @@ while (( $# )); do
 
         # Old names are passed on as given, not translated: this script is
         # fetched on its own and may drive an image that predates the rename.
-        flash|daily|weekly|full|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) TIER="$1"; shift ;;
+        flash|daily|weekly|full|install|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) TIER="$1"; shift ;;
         -t|--tier)
             require_value "$1" "${2:-}"
             case "$2" in
-                flash|daily|weekly|full|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) ;;
-                *) die "unknown tier '$2'. Expected: flash, daily, weekly, full, pre_bmc_reboot, post_bmc_reboot" ;;
+                flash|daily|weekly|full|install|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) ;;
+                *) die "unknown tier '$2'. Expected: flash, daily, weekly, full, install, pre_bmc_reboot, post_bmc_reboot" ;;
             esac
             TIER="$2"; shift 2 ;;
 
@@ -249,11 +255,11 @@ while (( $# )); do
             TELEMETRY_RECORD=false; FORWARD+=("$1"); shift ;;
 
         # Forwarded, in-container value.
-        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out)
+        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out|--mgd)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, plain value.
-        --gddr-mbytes|--telemetry-source|--telemetry-lease)
+        --gddr-mbytes|--boots|--eth-expected-links|--telemetry-source|--telemetry-lease)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, host value that needs mounting.
@@ -280,11 +286,14 @@ case "${TIER}" in
     flash|full|pre_bmc_reboot|pre_reboot|post_bmc_reboot) ${SKIP_SYS_TRIAGE} || WANT_SYS_TRIAGE=true ;;
 esac
 
-# flash runs no QSFP tests, so it needs neither the stub nor the BMC API
-# credentials the QSFP collector reads, and the syseng package only for
-# sys-triage.
+# flash and install run no QSFP tests, so they need neither the stub nor the
+# BMC API credentials the QSFP collector reads, and the syseng package only
+# for sys-triage.
 WANT_QSFP=false
-[[ ${TIER} != flash ]] && ! ${SKIP_QSFP} && WANT_QSFP=true
+case "${TIER}" in
+    flash|install) ;;
+    *) ${SKIP_QSFP} || WANT_QSFP=true ;;
+esac
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Output directory. Bind-mounted at the same path inside the container so the

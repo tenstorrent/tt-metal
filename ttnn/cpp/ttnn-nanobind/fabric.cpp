@@ -598,7 +598,6 @@ void bind_fabric_api(nb::module_& mod) {
         .def_ro("dram_read_alignment", &HostRdmaChipService::dram_read_alignment)
         .def_ro("dram_cores", &HostRdmaChipService::dram_cores)
         .def_ro("entries", &HostRdmaChipService::entries)
-        .def_ro("domains", &HostRdmaChipService::domains)
         .def_ro("sources", &HostRdmaChipService::sources)
         .def_ro("completions_x", &HostRdmaChipService::completions_x)
         .def_ro("completions_y", &HostRdmaChipService::completions_y)

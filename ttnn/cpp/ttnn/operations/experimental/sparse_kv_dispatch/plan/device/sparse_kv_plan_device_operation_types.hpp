@@ -16,6 +16,7 @@ struct SparseKvPlanParams {
     uint32_t max_rows = 0;
     // The chunk start row from the host: a runtime arg, not hashed. Rows of blocks before it are the prefix part.
     std::optional<uint32_t> chunk_start;
+    uint32_t compact_offset = 0;  // First destination page in the compact buffer.
 };
 
 struct SparseKvPlanInputs {

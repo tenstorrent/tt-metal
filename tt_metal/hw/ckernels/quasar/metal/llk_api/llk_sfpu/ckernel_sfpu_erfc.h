@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -36,6 +40,38 @@ constexpr float ERFC_T2 = -9.3445399060121030e-01f;
 // Whether BF16 DEST runs the generated erfc kernel as one call over the whole tile.
 inline constexpr bool erfc_bf16_whole_tile = false;
 
+/** @brief Erfc math policy, shared by Dest and SrcS. */
+struct ErfcMath {
+    using value_type = sfpi::vFloat;
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        // Clamp |x| to 5.0 before evaluation (avoids extrapolation)
+        sfpi::vFloat ax = sfpi::min(sfpi::abs(x), ERFC_CLAMP);
+        sfpi::vFloat x2 = ax * ax;
+        sfpi::vFloat p = ERFC_C4;
+        p = p * x2 + ERFC_C3;
+        p = p * x2 + ERFC_C2;
+        p = p * x2 + ERFC_C1;
+        p = p * x2 + ERFC_C0;
+        sfpi::vFloat r = ax * p + 1.0f;
+        sfpi::vFloat t = (ERFC_T2 * ax + ERFC_T1) * ax + ERFC_T0;
+        // Strict > (a float >= is unreliable at the boundary on Quasar, issue #50208); the polynomial
+        // is accurate at the split point itself.
+        v_if(ax > ERFC_SPLIT) { r = sfpi::approx_exp(t); }
+        v_endif;
+        // erfc(-x) = 2 - erfc(x)
+        v_if(x < 0.0f) { r = 2.0f - r; }
+        v_endif;
+        return r;
+    }
+};
+
+/** @brief Math of op::Erfc on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Erfc, LAYOUT> {
+    using type = ErfcMath;
+};
+
 template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfc() {
     for (int d = 0; d < ITERATIONS; d++) {
@@ -61,6 +97,28 @@ inline void calculate_erfc() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest erfc op type: its own row loop, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<ErfcMath, 1 /*ITERATIONS*/>(math_setup<ErfcMath>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 void erfc_init() {

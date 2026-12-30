@@ -23,7 +23,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
-from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key, stub_token_grid
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
     MediaRef,
@@ -138,7 +138,7 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE, ROPE_OFFSET
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
@@ -154,6 +154,7 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+    ROPE_OFFSET = False
     H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
@@ -174,6 +175,13 @@ def _load_env_config(check_budget: bool = True) -> None:
         NUM_LAYERS = NUM_ACK_LAYERS = 0
         return
     ADAPTER = selected_adapter()
+    # As the runner: an M-RoPE model with media gets each chunk's offset, the engine's (_rope_offset).
+    ROPE_OFFSET = bool(MEDIA_MAX_REFS and ADAPTER.supports_rope_offset)
+    assert not ROPE_OFFSET or FORWARD_CHUNKS == 1, (
+        f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: {ADAPTER.name!r} positions media by M-RoPE at one chunk per "
+        f"forward, not PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget}"
+    )
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
@@ -199,9 +207,17 @@ def _media_refs(chunks, prompt_lens) -> list:
     ]
 
 
+def _rope_offset(chunk) -> int:
+    """The engine's M-RoPE offset of ``chunk``: max(h, w) - h*w summed over the images (MEDIA) that end at or before
+    the chunk."""
+    grids = [stub_token_grid(n) for start, n in MEDIA if start + n <= chunk.actual_start]
+    return sum(max(h, w) - h * w for h, w in grids)
+
+
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
-    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS)
+    rope_offset = _rope_offset(chunks[0]) if ROPE_OFFSET else None
+    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, rope_offset)
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -306,7 +322,7 @@ def _shutdown_payload() -> tuple:
     mtp = _mtp_rows([], 0)
     if mtp is not None:
         mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
-    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):
@@ -1803,17 +1819,19 @@ def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> boo
     return False
 
 
-def _dflash_snapshot_probe(table) -> tuple[int, int] | None:
-    """Optional untimed prompt for CI. Its slot must survive the measured request until all ranks read it."""
-    tokens = int(os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0"))
-    if not tokens or table is None:
-        return None
+def _dflash_snapshot_probes(table) -> list[tuple[int, int]]:
+    """Keep each CI prompt's final window in a spare slot until all ranks have checked it."""
+    spec = os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0")
+    if spec == "0" or table is None:
+        return []
     cfg = table.config(table.config_id_of("dflash_latent"))
     if cfg.tensor_type != ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot:
-        return None
-    if not 0 < tokens <= MAX_SEQ_LEN:
-        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={tokens} for max sequence length {MAX_SEQ_LEN}")
-    return int(cfg.num_slots) - 1, tokens
+        return []
+    lengths = [int(value) for value in spec.split(",")]
+    if any(not 0 < tokens <= MAX_SEQ_LEN for tokens in lengths):
+        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={spec} for max sequence length {MAX_SEQ_LEN}")
+    first = int(cfg.num_slots) - len(lengths)
+    return list(enumerate(lengths, start=first))
 
 
 def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush]:
@@ -1823,11 +1841,9 @@ def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush
         ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
         for cidx in range(warmup_chunks)
     ]
-    probe = _dflash_snapshot_probe(kv_table)
-    if probe is not None:
-        slot, tokens = probe
-        if slot < cfg.num_users or FORWARD_CHUNKS != 1:
-            raise ValueError("DFlash snapshot PCC requires a spare slot and one chunk per forward")
+    for slot, tokens in _dflash_snapshot_probes(kv_table):
+        if slot < cfg.num_users:
+            raise ValueError("DFlash snapshot PCC requires a spare slot per probe")
         slot_traces[slot] = slot_traces[0]
         if len(pools_by_trace[slot_traces[slot]]) < tokens:
             raise ValueError("DFlash snapshot PCC prompt exceeds the loaded token pool")
@@ -1880,7 +1896,8 @@ def _verify_resident_slots(
     min_pcc_overall = 1.0
     per_cache = {}
     min_dflash_overall = None
-    probe = _dflash_snapshot_probe(kv_table) if check_dflash else None
+    draft_checked = 0
+    probes = _dflash_snapshot_probes(kv_table) if check_dflash else []
     checked = 0
     failures = []
     dflash_failures = []
@@ -1903,8 +1920,9 @@ def _verify_resident_slots(
         }
         if below:
             failures.append((slot_id, real_len, min(below.values())))
-        if check_dflash and (probe is None or slot_id == 0):
-            draft_slot, draft_len = probe or (slot_id, real_len)
+    if check_dflash:
+        resident = [(slot, res.real_len) for slot, res in stats.resident.items() if res.real_len > 0]
+        for draft_slot, draft_len in probes or resident:
             dflash_pcc = dflash_kv_table_pcc_check(
                 kv_table,
                 draft_slot,
@@ -1915,7 +1933,10 @@ def _verify_resident_slots(
                 threshold=dflash_threshold,
                 rope_convention=ADAPTER.dflash_rope_convention,
             )
+            if probes and dflash_pcc is None:
+                raise RuntimeError(f"Missing DFlash snapshot PCC for slot {draft_slot} at {draft_len} tokens")
             if dflash_pcc is not None:
+                draft_checked += 1
                 min_dflash_overall = dflash_pcc if min_dflash_overall is None else min(min_dflash_overall, dflash_pcc)
                 if dflash_pcc < dflash_threshold:
                     dflash_failures.append((draft_slot, draft_len, dflash_pcc))
@@ -1964,7 +1985,7 @@ def _verify_resident_slots(
     if min_dflash_overall is not None:
         logger.success(
             f"[producer] drafter KV PCC PASSED (min {min_dflash_overall:.6f} >= {dflash_threshold} "
-            f"across {checked} slots)"
+            f"across {draft_checked} slots)"
         )
     return True
 
