@@ -20,6 +20,17 @@ constexpr std::uint32_t PACK_MOP_OUTER_LOOP_LO_BITS  = 6;
 constexpr std::uint32_t PACK_MOP_OUTER_LOOP_LO_MASK  = 0x3F;
 constexpr std::uint32_t PACK_MOP_OUTER_LOOP_LO_SHIFT = 9;
 
+namespace ckernel::trisc
+{
+// Pre-encoded TT_OP_PACR0_TILE_INC for single-tile fast path (0 when num_tiles != 1 or unsupported face count).
+// Per pack TRISC (tt-llk#1678): ENV_LLK_INFRA uses a plain static, the metal build a thread_local.
+#ifdef ENV_LLK_INFRA
+static std::uint32_t pack0_direct_op = 0;
+#else
+inline thread_local std::uint32_t pack0_direct_op = 0;
+#endif
+} // namespace ckernel::trisc
+
 /**
  * @brief Builds the MOP for packing contiguous tiles from the math destination register via Packer 0.
  *
@@ -37,14 +48,11 @@ inline void _llk_pack_mop_config_(const std::uint8_t buf_desc_id, const std::uin
     const std::uint32_t MOP_INNER_LOOP =
         (static_cast<std::uint32_t>(tensor_shape.total_num_faces()) == NUM_FACES) ? 1 : static_cast<std::uint32_t>(tensor_shape.total_num_faces());
 
-    // RT: Use defines to remove these constexpr, and replace with a single TT_OP_PACR_FACE_INC
-    std::uint32_t pack_instrn;
-    pack_instrn = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
+    const std::uint32_t src_tile_idx_inc = tensor_shape.total_num_faces() < NUM_FACES ? tiny_face_stride(tensor_shape) : 1;
+    const std::uint32_t pack_instrn =
+        TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, src_tile_idx_inc /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
 
-    const std::uint32_t src_tile_idx_inc  = tensor_shape.total_num_faces() < NUM_FACES ? tiny_face_stride(tensor_shape) : 1;
-    const std::uint32_t incr_to_next_face = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, src_tile_idx_inc);
-
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn, incr_to_next_face);
+    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -66,6 +74,18 @@ inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& t
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
+    const std::uint32_t total_faces = static_cast<std::uint32_t>(tensor_shape.total_num_faces());
+    const bool is_full              = (total_faces == NUM_FACES);
+    if (num_tiles == 1 && (is_full || total_faces == 1 || total_faces == 2))
+    {
+        const std::uint32_t src_inc     = is_full ? 1 : tiny_face_stride(tensor_shape);
+        ckernel::trisc::pack0_direct_op = TT_OP_PACR0_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, src_inc /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*ClrDatValid*/);
+    }
+    else
+    {
+        ckernel::trisc::pack0_direct_op = 0;
+    }
+
     _llk_pack_mop_config_(buf_desc_id, num_tiles, tensor_shape);
 }
 
@@ -82,26 +102,38 @@ inline void _llk_pack_(
     const std::uint32_t start_math_dest_tile_idx, const std::uint32_t start_l1_tile_idx, const TensorShape& tensor_shape, const std::uint32_t num_tiles = 0)
 {
     LLK_ASSERT(num_tiles <= PACK_MOP_MAX_OUTER_LOOP, "Pack tile count must fit the 10-bit MOP outer loop count");
-    //(TODO) RT: for the best performance, setting counters should be placed in a REPLAY buffer
-    // in the mop_config, but for back compatibility with APIs, the counter functions must
-    // be programmable with users offset idx
 
-    // Set Source (math destination) counter to face index offset
-    // Set Dest (l1 output) counter to face index offset
+    const std::uint32_t total_faces  = static_cast<std::uint32_t>(tensor_shape.total_num_faces());
+    const bool is_full               = (total_faces == NUM_FACES);
     std::uint32_t math_dest_tile_idx = start_math_dest_tile_idx;
     std::uint32_t l1_tile_idx        = start_l1_tile_idx;
 
-    if (tensor_shape.total_num_faces() != NUM_FACES) // using tiny-tiles
+    if (!is_full) // using tiny-tiles
     {
         // For face_r_dim >= 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse and tiles are placed every 8 rows.
         // HW defined tiny-tile is registered with 1 face. To map to SW defined tile with different faces, the indices must be multiplied to get the correct
         // offset.
-        math_dest_tile_idx *= tensor_shape.total_num_faces() * tiny_face_stride(tensor_shape);
-        l1_tile_idx *= tensor_shape.total_num_faces();
+        math_dest_tile_idx = start_math_dest_tile_idx * total_faces * tiny_face_stride(tensor_shape);
+        l1_tile_idx        = start_l1_tile_idx * total_faces;
     }
 
     TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, math_dest_tile_idx);
     TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, l1_tile_idx);
+
+    // Direct single-tile fast path: emit pre-encoded PACR0_TILE_INC without MOP launch overhead.
+    if (num_tiles == 0)
+    {
+        const std::uint32_t direct_op = ckernel::trisc::pack0_direct_op;
+        if (direct_op != 0)
+        {
+            TT_INSN(direct_op);
+            if (!is_full && total_faces == 2)
+            {
+                TT_INSN(direct_op);
+            }
+            return;
+        }
+    }
 
     if (num_tiles == 0)
     {
