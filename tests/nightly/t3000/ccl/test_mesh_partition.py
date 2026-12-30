@@ -406,7 +406,11 @@ def test_mesh_partition_1d_tile(mesh_device, mesh_shape, cluster_axis, length):
         layout=ttnn.TILE_LAYOUT,
         dtype=ttnn.bfloat16,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        # One placement per mesh axis, so that the output's label can be read by axis.
+        mesh_mapper=ttnn.create_mesh_mapper(
+            mesh_device,
+            ttnn.MeshMapperConfig([ttnn.PlacementReplicate(), ttnn.PlacementReplicate()], ttnn.MeshShape(*mesh_shape)),
+        ),
     )
 
     tt_output = ttnn.mesh_partition(tt_input, 0, cluster_axis=cluster_axis)
@@ -415,6 +419,9 @@ def test_mesh_partition_1d_tile(mesh_device, mesh_shape, cluster_axis, length):
     share = length // cluster_size
     assert tt_output.shape == ttnn.Shape([share])
     assert tt_output.layout == ttnn.TILE_LAYOUT
+    placements = tt_output.tensor_topology().placements()
+    placement = placements[cluster_axis]
+    assert isinstance(placement, ttnn.PlacementShard) and placement.dim == 0, f"expected Shard(0), got {placements}"
     for coord, device_tensor in zip(ttnn.MeshCoordinateRange(mesh_device.shape), ttnn.get_device_tensors(tt_output)):
         index = coord[cluster_axis]
         expected = torch_input[index * share : (index + 1) * share]
