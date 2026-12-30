@@ -10,10 +10,11 @@ of an in1 tile has its own MX format and all-zero faces are not stored.
 
 The inputs, the golden, the result check and the test source are those of
 test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
-unpack kernel differ. As there, both tests run on a 16-bit and on a 32-bit Dest, each in both Dest
-sync modes, and split the K tiles over two calls of the op where kt_dim is even. The widest shape of
-the sweep is the one of the tile test whose output takes three Dest sections, run as one block of
-calls per section.
+unpack kernel differ, and the sweep test puts the metadata one word into its buffer, see
+FACE_KERNEL_WORD_ALIGNED. As there, both tests run on a 16-bit and on a 32-bit Dest, each in both
+Dest sync modes, and split the K tiles over two calls of the op where kt_dim is even. The widest
+shape of the sweep is the one of the tile test whose output takes three Dest sections, run as one
+block of calls per section.
 """
 
 import pytest
@@ -56,15 +57,41 @@ TTSIM_SKIP_REASON = (
     "explicitly out of scope)."
 )
 
-# What the runner of the tile test needs to run this kernel instead. The template parameter makes
-# the test source call the face version, and the unpack thread pushes its ARG FIFO entries with
-# vector stores.
-FACE_KERNEL = dict(
-    kernel_templates=[COMPRESSED_MM_PER_FACE()],
-    pack_in1=pack_face_compressed_in1,
-    requires_vector_ext=True,
-    ttsim_skip_reason=TTSIM_SKIP_REASON,
-)
+# The metadata buffer is 16 B aligned in L1, and the kernel asks for a word-aligned metadata address.
+# One word into the buffer the metadata is word-aligned and no more.
+WORD_ALIGNED_META_OFFSET_BYTES = 4
+# What the buffer holds in front of the metadata. A word of it is not a valid entry.
+META_FILLER_BYTE = b"\xff"
+
+
+def _face_kernel(meta_offset_bytes):
+    """What the runner of the tile test needs to run this kernel instead.
+
+    The template parameter makes the test source call the face version and tells it that the
+    metadata starts meta_offset_bytes into its buffer, which is where the packing here puts it.
+    The unpack thread pushes its ARG FIFO entries with vector stores.
+    """
+
+    def pack_in1(in1, kt_dim, ct_dim, assignment, ct_dim_per_block=None):
+        stream, metadata, in1_dequant = pack_face_compressed_in1(
+            in1, kt_dim, ct_dim, assignment, ct_dim_per_block
+        )
+        filler = META_FILLER_BYTE * meta_offset_bytes
+        return stream, filler + metadata, in1_dequant
+
+    return dict(
+        kernel_templates=[COMPRESSED_MM_PER_FACE(meta_offset_bytes)],
+        pack_in1=pack_in1,
+        requires_vector_ext=True,
+        ttsim_skip_reason=TTSIM_SKIP_REASON,
+    )
+
+
+# The DeepSeek test has the metadata at the start of its buffer. The sweep test has it one word in,
+# so the group loads and the tail loads of the kernel also read from an address that is not 16 B
+# aligned, for every tail length.
+FACE_KERNEL = _face_kernel(meta_offset_bytes=0)
+FACE_KERNEL_WORD_ALIGNED = _face_kernel(WORD_ALIGNED_META_OFFSET_BYTES)
 
 
 def _assign_tile_matched(kt_dim, ct_dim):
@@ -145,7 +172,7 @@ def test_face_compressed_custom_mm_quasar(
         dest_sync,
         in0_start_tile=IN0_START_TILE,
         **CALL_MODES[calls],
-        **FACE_KERNEL,
+        **FACE_KERNEL_WORD_ALIGNED,
     )
 
 

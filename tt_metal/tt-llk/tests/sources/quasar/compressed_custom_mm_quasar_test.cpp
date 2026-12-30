@@ -21,7 +21,8 @@
 // all calls run between one init and one uninit.
 //
 // With COMPRESSED_MM_PER_FACE the unpack thread runs the face version of the op. buffer_B then holds one stored face
-// after another and buffer_C four words per in1 tile. The math and the pack thread are the same for both versions.
+// after another and buffer_C four words per in1 tile, from byte COMPRESSED_MM_FACE_META_OFFSET_BYTES of the buffer on.
+// The math and the pack thread are the same for both versions.
 //
 // The source is laid out as the L1_TO_L1 run of a perf test: the profiler zones INIT, TILE_LOOP and UNINIT, and the
 // work of TILE_LOOP repeated LOOP_FACTOR times. The functional test runs it with a loop factor of 1.
@@ -136,8 +137,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // The unpacker takes the address of the weight stream in 16 B units. The metadata address is a byte address, not
     // L1_ADDRESS(): the RISC-V reads it.
-    const std::uint32_t base_address_in1  = L1_ADDRESS(params.buffer_B[0]);
+    const std::uint32_t base_address_in1 = L1_ADDRESS(params.buffer_B[0]);
+#ifdef COMPRESSED_MM_PER_FACE
+    // The metadata of the face version starts COMPRESSED_MM_FACE_META_OFFSET_BYTES into buffer_C, which is 16 B
+    // aligned. One word in, the vector loads of the op read from an address that is word-aligned and no more, which is
+    // all the op asks for.
+    static_assert(
+        COMPRESSED_MM_FACE_META_OFFSET_BYTES % sizeof(std::uint32_t) == 0, "compressed_custom_mm: the metadata offset must keep the metadata word-aligned");
+    const std::uint32_t base_address_meta = params.buffer_C[0] + COMPRESSED_MM_FACE_META_OFFSET_BYTES;
+#else
     const std::uint32_t base_address_meta = params.buffer_C[0];
+#endif
 
     // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA.
     // The in1 descriptor only gives the shape of what one UNPACR0_TILE of the op unpacks: a 32x32 tile, or one 16x16
