@@ -15,7 +15,7 @@ namespace {
 
 // Like capnp::TwoPartyServer, but without a limit for the size of messages. Cap'n Proto doesn't send messages over the
 // limit for received ones, which is 64 MiB in a TwoPartyServer, but the list of programs can be larger. The client has
-// a limit of its own; tt-triage raises it until the reply fits.
+// a limit of its own, which tt-triage turns off.
 class UnlimitedTwoPartyServer final : private kj::TaskSet::ErrorHandler {
 public:
     explicit UnlimitedTwoPartyServer(capnp::Capability::Client inspector) :

@@ -40,9 +40,8 @@ script_config = ScriptConfig(
 
 InspectorData = inspector_capnp.Inspector
 
-# Cap'n Proto's limit, in words of 8 bytes. It refuses larger messages, and also stops when that much has been read from
-# one. Data that is read again counts again.
-DEFAULT_LIMIT = 64 * 1024 * 1024 // 8
+# By default, Cap'n Proto refuses messages over 64 MiB, and lets only that much be read from one, counting repeated
+# reads. The list of programs can be larger, and semaphore_provider reads all global semaphores again for every core.
 NO_LIMIT = 2**64 - 1
 
 
@@ -52,10 +51,6 @@ class InspectorException(TTTriageError):
 
 class InspectorRpcRemoteException(InspectorException):
     pass
-
-
-class InspectorRpcDisconnectedException(InspectorException):
-    """The connection to Inspector is lost. Cap'n Proto also drops it to refuse a reply that is over the limit."""
 
 
 def read_message(message_type: Any, path: str) -> Any:
@@ -77,7 +72,6 @@ class InspectorRpcController(InspectorData):
         self.host = host
         self.port = port
         self.running = None
-        self.message_limit = DEFAULT_LIMIT
         self.queue: asyncio.Queue[object | None] = asyncio.Queue()
         self.loop = asyncio.new_event_loop()
         self.task = self.loop.create_task(self.__connect_client())
@@ -112,7 +106,9 @@ class InspectorRpcController(InspectorData):
             # `capnp_scheme` are invisible to static checkers but exist at runtime.
             async with capnp.kj_loop():  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                 try:
-                    await self.__connect()
+                    connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
+                    client = capnp.TwoPartyClient(connection, traversal_limit_in_words=NO_LIMIT)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                    self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                     self.running = True
                 except:
                     self.loop.stop()
@@ -128,42 +124,12 @@ class InspectorRpcController(InspectorData):
         finally:
             self.loop.stop()
 
-    async def __connect(self):
-        self.connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
-        client = capnp.TwoPartyClient(self.connection, traversal_limit_in_words=self.message_limit)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-        self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-
-    async def __call_once(self, method_name: str, *args, **kwargs):
-        try:
-            results = await getattr(self.inspector_rpc, method_name)(*args, **kwargs)
-            # Return a copy, because Cap'n Proto counts every read of a reply towards the limit, repeats included.
-            # Scripts read the programs many times, so even a small reply would fail at some point. A copy has no limit.
-            # as_builder() is meant for this, but it returns None for a reply.
-            fields = {name: getattr(results, name) for name in results.schema.fieldnames}
-            return capnp.lib.capnp._StructModule(results.schema, "Results").new_message(**fields).as_reader()  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-        except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-            if e.type == capnp.lib.capnp.KjException.Type.DISCONNECTED:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                raise InspectorRpcDisconnectedException(e.description)
-            raise
-
     async def __call_rpc(self, method_name: str, *args, **kwargs):
         if not self.running:
             raise RuntimeError("RPC client is not running")
 
-        while True:
-            try:
-                return await self.__call_once(method_name, *args, **kwargs)
-            except InspectorRpcDisconnectedException as disconnected:
-                if self.message_limit == NO_LIMIT:
-                    raise
-                # The reply may have been over the limit. Try again on a new connection, with twice the limit. Close this
-                # one first, because Inspector keeps a refused reply until then.
-                self.connection.close()
-                self.message_limit = min(2 * self.message_limit, NO_LIMIT)
-                try:
-                    await self.__connect()
-                except OSError:
-                    raise disconnected  # Inspector is gone
+        method = getattr(self.inspector_rpc, method_name)
+        return await method(*args, **kwargs)
 
     REMOTE_EXCEPTION_TEXT_START = "remote exception: e.what() = "
 

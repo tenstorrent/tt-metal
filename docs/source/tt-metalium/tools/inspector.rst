@@ -108,8 +108,8 @@ Methods of the ``Inspector`` interface that do not require arguments are automat
 If you add a method that requires arguments, you must implement serialization and deserialization for that data yourself.
 Serialization should be implemented in the Metal host runtime code, and deserialization in the ``tt-triage`` tool.
 
-By default, Cap'n Proto refuses messages over 64 MiB, but a method can return more than that. Inspector's server has no limit, and ``tt-triage`` doubles its own each time a reply is too large.
-A client that you write yourself has to raise its limit too.
+By default, Cap'n Proto refuses messages over 64 MiB, but a method can return more than that. It also stops when 64 MiB have been read from a message, repeated reads included.
+Inspector's server and ``tt-triage`` have no limit. A client that you write yourself has to raise its limit too.
 
 It is acceptable to add methods that require arguments and query Metal host runtime state during execution, and use this data in
 ``tt-triage`` scripts to provide insights into the system's state during execution.
