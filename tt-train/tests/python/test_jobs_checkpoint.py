@@ -96,46 +96,46 @@ def _write_minimal_dcp_state(state_dir, user_header: dict) -> None:
 
 def test_checkpoint_format_cadence_constructor_and_path_guards(tmp_path, monkeypatch, expect_error):
     for lora, fmt in [(True, "peft"), (True, "tt"), (False, "hf"), (False, "tt")]:
-        ckpt = read_config(job_config(out=tmp_path, lora=lora, fmt=fmt)).checkpoint
+        ckpt = read_config(job_config(out=tmp_path, lora=lora, fmt=fmt), has_dataset=True).checkpoint
         assert ckpt is not None and ckpt.format == fmt
 
     with expect_error(ValueError, "needs training_config.sft_config.lora"):
-        read_config(job_config(out=tmp_path, lora=False, fmt="peft"))
+        read_config(job_config(out=tmp_path, lora=False, fmt="peft"), has_dataset=True)
     with expect_error(ValueError, "adapters are not merged"):
-        read_config(job_config(out=tmp_path, lora=True, fmt="hf"))
+        read_config(job_config(out=tmp_path, lora=True, fmt="hf"), has_dataset=True)
     with expect_error(ValueError, r"format: Input should be 'peft', 'hf' or 'tt'"):
-        read_config(job_config(out=tmp_path, fmt="auto"))
+        read_config(job_config(out=tmp_path, fmt="auto"), has_dataset=True)
 
     # Schema checks for missing format, bool/zero keep_last, blank checkpoint_dir / base_model, and null defaults.
     missing_fmt = job_config(out=tmp_path)
     sft_block(missing_fmt)["checkpoint"] = {}
     with expect_error(ValueError, r"checkpoint\.format"):
-        read_config(missing_fmt)
+        read_config(missing_fmt, has_dataset=True)
     for bad_keep in (True, 0, -1):
         bad_cfg = job_config(out=tmp_path)
         sft_block(bad_cfg)["checkpoint"]["keep_last"] = bad_keep
         with expect_error(ValueError, "keep_last"):
-            read_config(bad_cfg)
+            read_config(bad_cfg, has_dataset=True)
     with expect_error(ValueError, "checkpoint_dir"):
-        read_config(job_config(out="   "))
+        read_config(job_config(out="   "), has_dataset=True)
     blank_base = job_config(out=tmp_path)
     sft_block(blank_base)["checkpoint"]["base_model_name_or_path"] = "   "
     with expect_error(ValueError, "base_model_name_or_path"):
-        read_config(blank_base)
+        read_config(blank_base, has_dataset=True)
     null_defaults = job_config(out=tmp_path, checkpoint_dir=None, model_save_interval=None)
-    parsed_nulls = read_config(null_defaults)
+    parsed_nulls = read_config(null_defaults, has_dataset=True)
     assert parsed_nulls.checkpoint.output_dir == "checkpoints" and parsed_nulls.checkpoint.every is None
 
     # model_save_interval > 0 without sft_config.checkpoint is refused rather than silently saving nothing.
     no_ckpt_block = job_config(model_save_interval=2)
     with expect_error(ValueError, "sft_config\\.checkpoint is not set"):
-        read_config(no_ckpt_block)
+        read_config(no_ckpt_block, has_dataset=True)
 
     # save_last=False with model_save_interval=0 (or invalid every / bool flags on CheckpointSettings) is refused.
     no_save = job_config(out=tmp_path, model_save_interval=0)
     sft_block(no_save)["checkpoint"]["save_last"] = False
     with expect_error(ValueError, "no checkpoints would be saved"):
-        read_config(no_save)
+        read_config(no_save, has_dataset=True)
     for bad_every in (0, -1, True):
         with expect_error(ValueError, r"every|greater than 0|valid integer"):
             CheckpointSettings(output_dir=str(tmp_path), format="tt", every=bad_every, save_last=False)
@@ -150,7 +150,8 @@ def test_checkpoint_format_cadence_constructor_and_path_guards(tmp_path, monkeyp
 
     periodic_only = job_config(out=tmp_path, model_save_interval=2)
     sft_block(periodic_only)["checkpoint"]["save_last"] = False
-    assert read_config(periodic_only).checkpoint.save_last is False and read_config(periodic_only).checkpoint.every == 2
+    parsed_periodic = read_config(periodic_only, has_dataset=True)
+    assert parsed_periodic.checkpoint.save_last is False and parsed_periodic.checkpoint.every == 2
 
     # checkpoint_dir expands `~`; regular files and regular-file ancestors are rejected pre-device.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -627,23 +628,35 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     # Real on-disk DCP index/header find_resume: picks newest step (10 over 9), logs config diffs on load,
     # enforces run-owned checkpoint_dir unless fresh=True, and checks every sft_resume_identity field.
     tt_dir = tmp_path / "tt_resume"
-    base_cfg = read_config(job_config(out=tt_dir, fmt="tt", max_steps=10))
+    base_cfg = read_config(job_config(out=tt_dir, fmt="tt", max_steps=10), has_dataset=True)
+    base_identity = sft_resume_identity(base_cfg)
+    assert base_identity["schema_version"] == 1 and base_identity["strategy"] == "sft"
+    assert set(base_identity) == {
+        "schema_version",
+        "strategy",
+        "model",
+        "lora",
+        "data",
+        "optimizer",
+        "precision",
+        "run",
+    }
     for st in (9, 10):
         _write_minimal_dcp_state(
             tt_dir / f"ckpt-step-{st}" / "state",
-            {"step": st, "job": sft_resume_identity(base_cfg), "job_config": sft_run_config(base_cfg)},
+            {"step": st, "job": base_identity, "job_config": sft_run_config(base_cfg)},
         )
         (tt_dir / f"ckpt-step-{st}" / "trainer_state.json").write_text(json.dumps({"step": st}))
 
-    matching = Checkpoints(
-        base_cfg.checkpoint, sft_resume_identity(base_cfg), fake_provider, run_config=sft_run_config(base_cfg)
-    )
+    matching = Checkpoints(base_cfg.checkpoint, base_identity, fake_provider, run_config=sft_run_config(base_cfg))
     with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
         assert matching.find_resume(total_steps=10) == str(tt_dir / "ckpt-step-10")
     assert "has nothing left to train" in caplog.text
 
     # load() logs non-identity settings that changed since the saved checkpoint (e.g. max_steps, lr).
-    extended_cfg = read_config(job_config(out=tt_dir, fmt="tt", max_steps=20, optimizer={"type": "AdamW", "lr": 5e-4}))
+    extended_cfg = read_config(
+        job_config(out=tt_dir, fmt="tt", max_steps=20, optimizer={"type": "AdamW", "lr": 5e-4}), has_dataset=True
+    )
     ext_ckpts = Checkpoints(
         extended_cfg.checkpoint,
         sft_resume_identity(extended_cfg),
@@ -805,7 +818,8 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
                         "loss": {"type": "cross_entropy", "options": {}},
                     },
                 },
-            }
+            },
+            has_dataset=True,
         )
     )
     assert run_cfg_logged["model_save_interval"] == 5
@@ -814,7 +828,7 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     # SFTStrategy.prepare() fails fast on mismatched resume state BEFORE building/loading the dataset provider.
     from ttml.jobs.strategies import get_strategy
 
-    mismatch_cfg = read_config(job_config(out=tt_dir, fmt="tt", seed=99, lora=False))
+    mismatch_cfg = read_config(job_config(out=tt_dir, fmt="tt", seed=99, lora=False), has_dataset=True)
     from dataclasses import replace as dc_replace
 
     mismatch_cfg = dc_replace(
@@ -845,7 +859,7 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
 
     _should_not_build.Options = EmptyOptions  # type: ignore[attr-defined]
     register_dataset_provider("should_not_build", _should_not_build)
-    with expect_error(ValueError, r"seed: saved 0 != expected 99"):
+    with expect_error(ValueError, r"run\.seed: saved 0 != expected 99"):
         get_strategy("sft").prepare(mismatch_cfg)
     assert not built_dataset, "find_resume() should fail before building/loading the dataset"
 
@@ -856,14 +870,11 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     _stub_data.Options = EmptyOptions  # type: ignore[attr-defined]
     register_dataset_provider("stub_res_data", _stub_data)
     ok_res_dir = tmp_path / "ok_res_none"
+    base_ok_res = read_config(job_config(out=ok_res_dir, fmt="tt", max_steps=10, lora=False), has_dataset=True)
     ok_res_cfg = dc_replace(
-        read_config(job_config(out=ok_res_dir, fmt="tt", max_steps=10, lora=False)),
-        model=dc_replace(
-            read_config(job_config(out=ok_res_dir, fmt="tt", max_steps=10, lora=False)).model, provider="stub_res_model"
-        ),
-        data=dc_replace(
-            read_config(job_config(out=ok_res_dir, fmt="tt", max_steps=10, lora=False)).data, provider="stub_res_data"
-        ),
+        base_ok_res,
+        model=dc_replace(base_ok_res.model, provider="stub_res_model"),
+        data=dc_replace(base_ok_res.data, provider="stub_res_data"),
     )
     _write_minimal_dcp_state(
         ok_res_dir / "ckpt-step-10" / "state", {"step": 10, "job": sft_resume_identity(ok_res_cfg)}
@@ -899,7 +910,7 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
         mp.setattr("ttml.trainers.SFTTrainer", _fake_sft_trainer)
         no_last_raw = job_config(out=tmp_path / "wired", fmt="tt", model_save_interval=2, lora=False)
         sft_block(no_last_raw)["checkpoint"]["save_last"] = False
-        no_last_cfg = read_config(no_last_raw)
+        no_last_cfg = read_config(no_last_raw, has_dataset=True)
         wired_ckpts = Checkpoints(no_last_cfg.checkpoint, {}, fake_provider)
         build_trainer(
             no_last_cfg,
@@ -920,57 +931,76 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     def _mutated_cfg(mutator):
         raw = job_config(out=tt_dir, fmt="tt", max_steps=10)
         mutator(raw)
-        return read_config(raw)
+        return read_config(raw, has_dataset=True)
 
-    for mutator, pattern in [
-        (lambda c: c["training_config"].update(model_source="/other/base"), r"model_source:.*'/other/base'"),
-        (lambda c: c["training_config"].update(seed=99), r"seed: saved 0 != expected 99"),
-        (lambda c: c["training_config"].update(batch_size=4), r"batch_size: saved 2 != expected 4"),
+    for diff_cfg, pattern in [
         (
-            lambda c: c["training_config"].update(gradient_accumulation_steps=2),
-            r"gradient_accumulation_steps: saved 1 != expected 2",
+            _mutated_cfg(lambda c: c["training_config"].update(model_source="/other/base")),
+            r"model\.source:.*'/other/base'",
+        ),
+        (_mutated_cfg(lambda c: c["training_config"].update(seed=99)), r"run\.seed: saved 0 != expected 99"),
+        (_mutated_cfg(lambda c: c["training_config"].update(batch_size=4)), r"run\.batch_size: saved 2 != expected 4"),
+        (
+            _mutated_cfg(lambda c: c["training_config"].update(gradient_accumulation_steps=2)),
+            r"run\.gradient_accumulation_steps: saved 1 != expected 2",
         ),
         (
-            lambda c: c["training_config"].update(optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True}),
-            r"amsgrad: missing \(expected True\)",
+            _mutated_cfg(
+                lambda c: c["training_config"].update(optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True})
+            ),
+            r"optimizer\.amsgrad: missing \(expected True\)",
         ),
         (
-            lambda c: c["training_config"].update(precision={"master_dtype": "float32"}),
+            _mutated_cfg(lambda c: c["training_config"].update(precision={"master_dtype": "float32"})),
             r"precision: saved None != expected",
         ),
         (
-            lambda c: sft_block(c).setdefault("model", {}).update(provider="other_prov"),
+            dc_replace(base_cfg, model=dc_replace(base_cfg.model, provider="other_prov")),
             r"model\.provider:.*'other_prov'",
         ),
-        (lambda c: sft_block(c).setdefault("model", {}).update(revision="rev-2"), r"model\.revision:.*'rev-2'"),
         (
-            lambda c: sft_block(c).setdefault("model", {}).update(options={"k": 1}),
+            _mutated_cfg(lambda c: sft_block(c).setdefault("model", {}).update(revision="rev-2")),
+            r"model\.revision:.*'rev-2'",
+        ),
+        (
+            dc_replace(base_cfg, model=dc_replace(base_cfg.model, options={"k": 1})),
             r"model\.options\.k: missing \(expected 1\)",
         ),
-        (lambda c: sft_block(c)["lora"].update(r=8), r"lora\.r: saved 4 != expected 8"),
-        (lambda c: sft_block(c)["data"].update(provider="other_data"), r"data\.provider:.*'other_data'"),
-        (lambda c: sft_block(c)["data"].update(options={"limit": 5}), r"data\.options\.limit: missing \(expected 5\)"),
-        (lambda c: sft_block(c)["data"].update(shuffle=False), r"data\.shuffle: saved True != expected False"),
-        (lambda c: c["transformer_config"].update(model_type="qwen3"), r"model_type: saved None != expected 'qwen3'"),
+        (_mutated_cfg(lambda c: sft_block(c)["lora"].update(r=8)), r"lora\.r: saved 4 != expected 8"),
         (
-            lambda c: c["transformer_config"].update(max_sequence_length=64),
-            r"max_sequence_length: saved 32 != expected 64",
+            dc_replace(base_cfg, data=dc_replace(base_cfg.data, provider="other_data")),
+            r"data\.provider:.*'other_data'",
         ),
+        (
+            dc_replace(base_cfg, data=dc_replace(base_cfg.data, options={"limit": 5})),
+            r"data\.options\.limit: missing \(expected 5\)",
+        ),
+        (
+            _mutated_cfg(lambda c: sft_block(c)["data"].update(shuffle=False)),
+            r"data\.shuffle: saved True != expected False",
+        ),
+        (
+            _mutated_cfg(lambda c: c["transformer_config"].update(model_type="qwen3")),
+            r"model\.model_type: saved None != expected 'qwen3'",
+        ),
+        (
+            _mutated_cfg(lambda c: c["transformer_config"].update(max_sequence_length=64)),
+            r"model\.max_sequence_length: saved 32 != expected 64",
+        ),
+        (dc_replace(base_cfg, strategy="grpo"), r"strategy: saved 'sft' != expected 'grpo'"),
     ]:
-        diff_cfg = _mutated_cfg(mutator)
         with expect_error(ValueError, pattern):
             Checkpoints(diff_cfg.checkpoint, sft_resume_identity(diff_cfg), fake_provider).find_resume(10)
+
+    with expect_error(ValueError, r"schema_version: saved 1 != expected 2"):
+        Checkpoints(base_cfg.checkpoint, {**base_identity, "schema_version": 2}, fake_provider).find_resume(10)
 
     # In-memory dataset= examples are hashed into resume_identity so swapping examples refuses resume.
     inmem_dir = tmp_path / "inmem_resume"
     ds_a = InMemoryProvider([{"input_ids": [1, 2, 3, 4], "labels": [2, 3, 4, 1]}] * 2)
     ds_b = InMemoryProvider([{"input_ids": [5, 6, 7, 8], "labels": [6, 7, 8, 5]}] * 2)
-    inmem_cfg = dc_replace(
-        read_config(job_config(out=inmem_dir, fmt="tt", max_steps=4, lora=False)),
-        model=dc_replace(
-            read_config(job_config(out=inmem_dir, fmt="tt", max_steps=4, lora=False)).model, provider="stub_res_model"
-        ),
-    )
+    base_inmem = read_config(job_config(out=inmem_dir, fmt="tt", max_steps=4, lora=False), has_dataset=True)
+    inmem_cfg = dc_replace(base_inmem, model=dc_replace(base_inmem.model, provider="stub_res_model"))
     prep_a = get_strategy("sft").prepare(inmem_cfg, dataset=ds_a)
     _write_minimal_dcp_state(inmem_dir / "ckpt-step-2" / "state", {"step": 2, "job": prep_a.checkpoints.identity})
     (inmem_dir / "ckpt-step-2" / "trainer_state.json").write_text('{"step": 2}')
@@ -1135,9 +1165,10 @@ def test_a_run_resumes_only_a_state_its_config_matches_and_applies_new_lr(hf_dir
         job_config(hf_dir, base_dir, fmt="tt", max_steps=2, eval_on_start=False, eval_on_end=False),
     )
     saved_hdr = dcp.read_header(str(base_dir / "ckpt-step-2" / "state"))
-    assert "job" in saved_hdr and "job_config" in saved_hdr and saved_hdr["job_config"]["max_steps"] == 2
+    assert "job" in saved_hdr and saved_hdr["job"]["schema_version"] == 1 and "training_config" not in saved_hdr["job"]
+    assert "job_config" in saved_hdr and saved_hdr["job_config"]["max_steps"] == 2
     different = job_config(hf_dir, base_dir, fmt="tt", max_steps=4, seed=99, eval_on_start=False, eval_on_end=False)
-    refused_before_device(different, ValueError, r"seed: saved 0 != expected 99", expect_error)
+    refused_before_device(different, ValueError, r"run\.seed: saved 0 != expected 99", expect_error)
 
     # Resuming at step == max_steps warns, updates live optimizer LRs, logs changed settings, and runs 0 new steps.
     at_end = job_config(

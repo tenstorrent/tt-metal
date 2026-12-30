@@ -301,27 +301,39 @@ def sft_run_config(config: SFTSettings) -> dict[str, Any]:
     }
 
 
+JOB_HEADER_SCHEMA_VERSION = 1
+
+
 def sft_resume_identity(config: SFTSettings, *, examples: Optional["Examples"] = None) -> dict[str, Any]:
-    """What a run resuming an SFT DCP state must share with the run that saved it."""
+    """What a run resuming an SFT DCP state must share with the run that saved it.
+
+    Keyed by canonical component concepts with an explicit ``schema_version`` (independent of the transitional
+    ``training_config`` / ``sft_config`` YAML layout).
+    """
     model, data = config.model, config.data
     data_id: dict[str, Any] = {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle}
     if examples is not None:
         data_id["examples_sha256"] = _hash_examples(examples)
     return {
-        "training_config": {
-            "model_source": model.name,
+        "schema_version": JOB_HEADER_SCHEMA_VERSION,
+        "strategy": config.strategy,
+        "model": {
+            "source": model.name,
+            "provider": model.provider,
+            "revision": model.revision,
+            "options": dict(model.options),
+            "model_type": model.model_type,
+            "max_sequence_length": model.max_sequence_length,
+        },
+        "lora": _lora_identity(model.lora),
+        "data": data_id,
+        "optimizer": optimizer_identity(config.optimizer),
+        "precision": precision_identity(config.precision),
+        "run": {
             "seed": config.run.seed,
             "batch_size": data.batch_size,
             "gradient_accumulation_steps": config.run.gradient_accumulation_steps,
-            "optimizer": optimizer_identity(config.optimizer),
-            "precision": precision_identity(config.precision),
-            "sft_config": {
-                "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
-                "lora": _lora_identity(model.lora),
-                "data": data_id,
-            },
         },
-        "transformer_config": {"model_type": model.model_type, "max_sequence_length": model.max_sequence_length},
     }
 
 
