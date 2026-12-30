@@ -299,8 +299,35 @@ until rank 0 pushes its weights as version 0, before the first batch.
 | `remote_rollout_config.mesh_shape` | Rank 1's parent mesh `[rows, cols]`, split into `rows * cols` `[1, 1]` submeshes that generate data-parallel. |
 | `remote_rollout_config.max_batch_size` | Per-submesh decode capacity. One tt-transformers call serves `max_batch_size * num_submeshes` completions; larger batches are split into several calls. |
 | `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. With `multi_turn`, it must hold the longest prompt + 2 × `max_completion_length`. |
-| `remote_rollout_config.top_k` / `top_p` | On-device sampling settings (defaults 32 / 1.0). |
+| `grpo_config.top_k` / `top_p` | On-device sampling settings for remote backends (defaults 32 / 1.0; `remote_rollout_config.top_k` / `top_p` is deprecated). |
 | `remote_rollout_config.seed` | Seed of the on-device sampling (default `training_config.seed`; `null` for a random seed). With the same seeds, a `ttt_remote_sync` run repeats; a `ttt_remote_async` run does not, because the weight version of each batch depends on timing. |
+
+---
+
+## Zero-MPI HTTP remote rollout (`http_remote_sync`)
+
+To drive an external HTTP rollout worker (SGLang `/generate` or OpenAI-compatible
+`/v1/completions`) and a disaggregated weight-transfer service without MPI / `tt-run`,
+set `grpo_config.rollout_backend: "http_remote_sync"` and add a top-level
+`http_rollout_config:` section. See
+[`grpo_boolq_llama_1b_http_rollout.yaml`](../../../configs/training_configs/grpo_boolq_llama_1b_http_rollout.yaml)
+and [`run_http_rollout.sh`](run_http_rollout.sh):
+
+```bash
+./tt-train/sources/examples/grpo/run_http_rollout.sh --example boolq
+```
+
+| Field | Description |
+| ----- | ----------- |
+| `http_rollout_config.worker_url` | Rollout generation endpoint (e.g. `http://127.0.0.1:30000` or `http://127.0.0.1:30000/v1`). |
+| `http_rollout_config.control_url` | Optional control plane URL for `/pause_generation`, `/commit_weights`, `/resume_generation` (defaults to the root of `worker_url`). |
+| `http_rollout_config.weight_transfer_url` | Disaggregated weight-transfer service URL exposing `/health` and `/migrate`. |
+| `http_rollout_config.weight_table_path` | Path where the trainer atomically exports its `KvChunkAddressTable` protobuf (`train_weights.pb`). |
+| `http_rollout_config.manifest_path` | Optional path to export the sorted weight manifest JSON. |
+| `http_rollout_config.sender_id` / `receiver_id` | Peer host names in the weight-transfer service (default `sender_id: "trainer-0"`). |
+| `http_rollout_config.protocol` | `"auto"` (default), `"sglang"`, or `"openai"`. |
+| `http_rollout_config.model_name` | Optional model ID sent on OpenAI `/v1/completions` requests (required when resuming from a local checkpoint directory against a multi-model OpenAI server). |
+| `http_rollout_config.ready_timeout_s` | Startup readiness timeout in seconds (default `180.0`). |
 
 ### Adapting the rank bindings to other hardware
 

@@ -96,12 +96,10 @@ class RolloutSampler(ABC):
 
     @property
     @abstractmethod
-    def weight_version(self) -> int:
-        ...
+    def weight_version(self) -> int: ...
 
     @abstractmethod
-    def update_weights(self, weights: Any, version: int) -> None:
-        ...
+    def update_weights(self, weights: Any, version: int) -> None: ...
 
     def close(self) -> None:
         pass
@@ -1404,11 +1402,16 @@ def _validate_http_worker_info(
     model_source: str,
     timeout_s: float,
     max_completion_length: Optional[int] = None,
+    max_sequence_length: Optional[int] = None,
     expected_model_name: Optional[str] = None,
-) -> None:
-    """Best-effort startup check against ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback)."""
+) -> str:
+    """Validate worker metadata via ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback).
+
+    Returns the resolved ``model_name`` to send on generation requests.
+    """
     from .remote_rollout.http_client import http_json
     from .remote_rollout.http_rollout_codec import service_root_url
+    from .remote_rollout.weight_table import verify_matching_weight_table_layout
 
     base = service_root_url(url)
     expected_model = expected_model_name or model_source
@@ -1421,6 +1424,10 @@ def _validate_http_worker_info(
             raise
 
     if info is not None:
+        has_table_meta = any(
+            k in info and info[k] is not None
+            for k in ("weight_table_layout_digest", "layout_digest", "num_chunks", "total_bytes")
+        )
         for field, expected in (("num_chunks", sender.summary.num_chunks), ("total_bytes", sender.summary.total_bytes)):
             if field in info and info[field] is not None:
                 val = info[field]
@@ -1430,18 +1437,32 @@ def _validate_http_worker_info(
                     raise ValueError(
                         f"Rollout worker weight table mismatch at {url}: {field}={val} != sender {field}={expected}."
                     )
-        if max_completion_length is not None and info.get("max_seq_len") is not None:
+        if has_table_meta:
+            worker_digest = info.get("weight_table_layout_digest") or info.get("layout_digest")
+            verify_matching_weight_table_layout(
+                sender.summary.layout_digest,
+                worker_digest if isinstance(worker_digest, str) else None,
+                context=f"Rollout worker at {url}",
+            )
+        seq_bounds = [v for v in (max_sequence_length, max_completion_length) if v is not None]
+        if seq_bounds and info.get("max_seq_len") is not None:
             max_seq = info["max_seq_len"]
             if isinstance(max_seq, bool) or not isinstance(max_seq, int):
                 raise ValueError(f"Rollout worker at {url} returned invalid max_seq_len={max_seq!r}; expected integer.")
-            if max_seq < max_completion_length:
+            required_seq = max(seq_bounds)
+            bound_name = (
+                "max_sequence_length"
+                if max_sequence_length is not None and required_seq == max_sequence_length
+                else "max_completion_length"
+            )
+            if max_seq < required_seq:
                 raise ValueError(
-                    f"Rollout worker at {url} reports max_seq_len={max_seq} < max_completion_length={max_completion_length}."
+                    f"Rollout worker at {url} reports max_seq_len={max_seq} < {bound_name}={required_seq}."
                 )
         worker_model = info.get("model_path") or info.get("model")
         if isinstance(worker_model, str):
             _check_worker_model_match(url, worker_model, expected_model)
-        return
+        return expected_model
 
     # OpenAI-compatible fallback: check GET /v1/models for model identity.
     models_url = f"{base}/v1/models"
@@ -1449,18 +1470,36 @@ def _validate_http_worker_info(
         models_resp = http_json(models_url, method="GET", timeout_s=req_timeout, strict_json=True)
     except RuntimeError as exc:
         if _is_http_unsupported(exc):
-            return
+            if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
+                raise ValueError(
+                    f"Rollout worker at {url} did not expose /v1/models and model_source={expected_model!r} is a "
+                    "local checkpoint directory; set http_rollout_config.model_name explicitly."
+                ) from exc
+            return expected_model
         raise
 
     data = models_resp.get("data")
     if isinstance(data, list) and data:
         model_ids = [item.get("id") for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
         if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
-            if expected_model_name is not None or not _is_local_checkpoint_dir(expected_model):
+            if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
+                if len(model_ids) == 1:
+                    logging.info(
+                        "Resuming from local checkpoint %s against OpenAI worker at %s; using served model id %r.",
+                        expected_model,
+                        url,
+                        model_ids[0],
+                    )
+                    return model_ids[0]
                 raise ValueError(
-                    f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
-                    f"trainer expects {expected_model!r}."
+                    f"Resuming from local checkpoint {expected_model!r} against OpenAI worker at {url} serving "
+                    f"multiple models {model_ids!r}; set http_rollout_config.model_name explicitly."
                 )
+            raise ValueError(
+                f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
+                f"trainer expects {expected_model!r}."
+            )
+    return expected_model
 
 
 class GRPOTrainer:
@@ -1530,6 +1569,7 @@ class GRPOTrainer:
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
+        self.transformer_config = transformer_config
         self.tools: List[Callable[..., str]] = tools
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
@@ -1687,17 +1727,31 @@ class GRPOTrainer:
                                 os.unlink(tmp_path)
                             raise
                     from .remote_rollout.http_rollout_codec import service_root_url
+                    import hashlib
 
-                    sender.wait_ready(timeout_s=hc.ready_timeout_s)
+                    with open(hc.weight_table_path, "rb") as pb_f:
+                        pb_sha256 = hashlib.sha256(pb_f.read()).hexdigest()
+                    transfer_health = sender.wait_ready(timeout_s=hc.ready_timeout_s)
+                    reported_pb_sha = transfer_health.get("weight_table_sha256") or transfer_health.get(
+                        "train_weight_table_sha256"
+                    )
+                    if isinstance(reported_pb_sha, str) and reported_pb_sha != pb_sha256:
+                        raise RuntimeError(
+                            f"Transfer service at {hc.weight_transfer_url} is loaded with stale weight table "
+                            f"sha256={reported_pb_sha!r} != freshly exported {hc.weight_table_path!r} "
+                            f"sha256={pb_sha256!r}; restart or reload the transfer service after trainer restart."
+                        )
                     wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
                     if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
                         wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
-                    _validate_http_worker_info(
+                    trainer_max_seq = getattr(getattr(self, "transformer_config", None), "max_sequence_length", None)
+                    resolved_model_name = _validate_http_worker_info(
                         hc.control_url or hc.worker_url,
                         sender=sender,
                         model_source=self.model_source,
                         timeout_s=hc.ready_timeout_s,
                         max_completion_length=cfg.max_completion_length,
+                        max_sequence_length=trainer_max_seq,
                         expected_model_name=hc.model_name,
                     )
                     return HttpRolloutClient(
@@ -1710,7 +1764,7 @@ class GRPOTrainer:
                         top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
                         top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
                         protocol=hc.protocol,
-                        model_name=hc.model_name or self.model_source,
+                        model_name=resolved_model_name,
                     )
                 except BaseException:
                     sender.close()

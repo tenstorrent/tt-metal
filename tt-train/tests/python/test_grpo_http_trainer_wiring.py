@@ -223,9 +223,14 @@ def test_http_distributed_and_validate_remote_inputs(tmp_path, expect_error):
 
 
 def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
+    from ttml.trainers.grpo_trainer.remote_rollout import weight_table
+
     seen_paths: List[str] = []
     mode = {"val": "ok"}
-    sender = types.SimpleNamespace(summary=types.SimpleNamespace(num_chunks=12, total_bytes=4096))
+    ok_digest = "a" * 64
+    sender = types.SimpleNamespace(
+        summary=types.SimpleNamespace(num_chunks=12, total_bytes=4096, layout_digest=ok_digest)
+    )
 
     local_model_dir = tmp_path / "local_model"
     local_model_dir.mkdir()
@@ -246,6 +251,7 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                         {
                             "num_chunks": 12,
                             "total_bytes": 4096,
+                            "layout_digest": ok_digest,
                             "model_path": "meta-llama/Llama-3.2-1B-Instruct",
                             "max_seq_len": 128,
                         }
@@ -253,25 +259,54 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                     code = 200
                 elif m == "model_key_fallback":
                     raw = json.dumps(
-                        {"num_chunks": 12, "total_bytes": 4096, "model": str(local_model_dir) + "/"}
+                        {
+                            "num_chunks": 12,
+                            "total_bytes": 4096,
+                            "layout_digest": ok_digest,
+                            "model": str(local_model_dir) + "/",
+                        }
                     ).encode("utf-8")
                     code = 200
+                elif m == "missing_digest":
+                    raw = json.dumps({"num_chunks": 12, "total_bytes": 4096}).encode("utf-8")
+                    code = 200
+                elif m == "bad_digest":
+                    raw = json.dumps({"num_chunks": 12, "total_bytes": 4096, "layout_digest": "b" * 64}).encode("utf-8")
+                    code = 200
                 elif m == "bad_chunks":
-                    raw = json.dumps({"num_chunks": 99, "total_bytes": 4096}).encode("utf-8")
-                    code = 200
-                elif m == "bool_chunks":
-                    raw = json.dumps({"num_chunks": True, "total_bytes": 4096}).encode("utf-8")
-                    code = 200
-                elif m == "bad_bytes":
-                    raw = json.dumps({"num_chunks": 12, "total_bytes": 9999}).encode("utf-8")
-                    code = 200
-                elif m == "bad_model":
-                    raw = json.dumps({"num_chunks": 12, "total_bytes": 4096, "model_path": "other/model"}).encode(
+                    raw = json.dumps({"num_chunks": 99, "total_bytes": 4096, "layout_digest": ok_digest}).encode(
                         "utf-8"
                     )
                     code = 200
+                elif m == "bool_chunks":
+                    raw = json.dumps({"num_chunks": True, "total_bytes": 4096, "layout_digest": ok_digest}).encode(
+                        "utf-8"
+                    )
+                    code = 200
+                elif m == "bad_bytes":
+                    raw = json.dumps({"num_chunks": 12, "total_bytes": 9999, "layout_digest": ok_digest}).encode(
+                        "utf-8"
+                    )
+                    code = 200
+                elif m == "bad_model":
+                    raw = json.dumps(
+                        {
+                            "num_chunks": 12,
+                            "total_bytes": 4096,
+                            "layout_digest": ok_digest,
+                            "model_path": "other/model",
+                        }
+                    ).encode("utf-8")
+                    code = 200
                 elif m == "bad_seq_len":
-                    raw = json.dumps({"num_chunks": 12, "total_bytes": 4096, "max_seq_len": 8}).encode("utf-8")
+                    raw = json.dumps(
+                        {"num_chunks": 12, "total_bytes": 4096, "layout_digest": ok_digest, "max_seq_len": 8}
+                    ).encode("utf-8")
+                    code = 200
+                elif m == "seq_len_below_trainer_max":
+                    raw = json.dumps(
+                        {"num_chunks": 12, "total_bytes": 4096, "layout_digest": ok_digest, "max_seq_len": 512}
+                    ).encode("utf-8")
                     code = 200
                 elif m == "non_dict":
                     raw = b"[1, 2]"
@@ -288,10 +323,12 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                 elif m == "http_500_with_404_text":
                     raw = b"upstream failed with HTTP 404 inside body"
                     code = 500
-                elif m == "openai_fallback_ok":
-                    raw = b"not found"
-                    code = 404
-                elif m == "openai_fallback_mismatch":
+                elif m in (
+                    "openai_fallback_ok",
+                    "openai_fallback_mismatch",
+                    "openai_local_single",
+                    "openai_local_multi",
+                ):
                     raw = b"not found"
                     code = 404
                 else:
@@ -303,6 +340,12 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                     code = 200
                 elif m == "openai_fallback_mismatch":
                     raw = json.dumps({"data": [{"id": "wrong/model"}]}).encode("utf-8")
+                    code = 200
+                elif m == "openai_local_single":
+                    raw = json.dumps({"data": [{"id": "served-base-model"}]}).encode("utf-8")
+                    code = 200
+                elif m == "openai_local_multi":
+                    raw = json.dumps({"data": [{"id": "model-a"}, {"id": "model-b"}]}).encode("utf-8")
                     code = 200
                 else:
                     raw = b"not found"
@@ -317,13 +360,15 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
 
     srv, thread, base_url = _serve_http(_InfoHandler)
     try:
-        _validate_http_worker_info(
+        resolved = _validate_http_worker_info(
             base_url,
             sender=sender,
             model_source="meta-llama/Llama-3.2-1B-Instruct",
             timeout_s=5.0,
             max_completion_length=16,
+            max_sequence_length=128,
         )
+        assert resolved == "meta-llama/Llama-3.2-1B-Instruct"
         assert seen_paths == ["/get_server_info"]
 
         # Trailing slash / realpath normalization + "model" fallback key.
@@ -333,6 +378,48 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
         # Local checkpoint resume tolerates base HF model ID on worker.
         mode["val"] = "ok"
         _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+
+        # Missing or mismatched layout_digest fails closed before any write.
+        mode["val"] = "missing_digest"
+        with expect_error(RuntimeError, "missing canonical weight table layout digest"):
+            _validate_http_worker_info(
+                base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+            )
+        mode["val"] = "bad_digest"
+        with expect_error(RuntimeError, "layout digest mismatch"):
+            _validate_http_worker_info(
+                base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+            )
+
+        # Adversarial fixtures: swapped 32x32 / 32x64 shapes and 8 vs 12 banks on 32x1536
+        # share aggregate chunk/byte counts but fail canonical layout_digest handshake.
+        d_sender_swap = weight_table.compute_weight_table_layout_digest(
+            [
+                ("a", (1, 1, 32, 32), (1, 1, 32, 32)),
+                ("b", (1, 1, 32, 64), (1, 1, 32, 64)),
+            ],
+            num_dram_banks=12,
+        )
+        d_recv_swap = weight_table.compute_weight_table_layout_digest(
+            [
+                ("a", (1, 1, 32, 64), (1, 1, 32, 64)),
+                ("b", (1, 1, 32, 32), (1, 1, 32, 32)),
+            ],
+            num_dram_banks=12,
+        )
+        with expect_error(RuntimeError, "layout digest mismatch"):
+            weight_table.verify_matching_weight_table_layout(d_sender_swap, d_recv_swap)
+
+        d_banks_8 = weight_table.compute_weight_table_layout_digest(
+            [("w", (1, 1, 32, 1536), (1, 1, 32, 1536))],
+            num_dram_banks=8,
+        )
+        d_banks_12 = weight_table.compute_weight_table_layout_digest(
+            [("w", (1, 1, 32, 1536), (1, 1, 32, 1536))],
+            num_dram_banks=12,
+        )
+        with expect_error(RuntimeError, "layout digest mismatch"):
+            weight_table.verify_matching_weight_table_layout(d_banks_8, d_banks_12)
 
         for val, msg in (
             ("bad_chunks", "num_chunks"),
@@ -350,6 +437,18 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                     timeout_s=5.0,
                     max_completion_length=16,
                 )
+
+        # Worker max_seq_len=512 fits max_completion_length=256 but fails trainer max_sequence_length=1024.
+        mode["val"] = "seq_len_below_trainer_max"
+        with expect_error(ValueError, "max_sequence_length=1024"):
+            _validate_http_worker_info(
+                base_url,
+                sender=sender,
+                model_source="meta-llama/Llama-3.2-1B-Instruct",
+                timeout_s=5.0,
+                max_completion_length=256,
+                max_sequence_length=1024,
+            )
 
         mode["val"] = "non_dict"
         with expect_error(RuntimeError, "non-object JSON"):
@@ -382,6 +481,16 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
             _validate_http_worker_info(
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
+
+        # OpenAI local checkpoint dir with model_name=None resolves single served ID, rejects ambiguous multi-model.
+        mode["val"] = "openai_local_single"
+        assert (
+            _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+            == "served-base-model"
+        )
+        mode["val"] = "openai_local_multi"
+        with expect_error(ValueError, "set http_rollout_config.model_name explicitly"):
+            _validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -518,6 +627,7 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
             def get_instance():
                 return types.SimpleNamespace(
                     get_device=real_autograd_ctx.get_device,
+                    reset_graph=real_autograd_ctx.reset_graph,
                     initialize_distributed_context=lambda *a, **k: mpi_called.__setitem__("init", True),
                 )
 
