@@ -272,6 +272,10 @@ class WanTransformerBlock(Module):
                 compute_kernel_config=self.ff_compute_kernel_config,
                 parallel_config=self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
+                # With a row capacity, one program and no buffer pair of its own per row count: the
+                # blockings come from the capacity, and the reduce-scatter allocates its output.
+                config_rows=self.row_capacity,
+                ff2_use_persistent_buffer=self.row_capacity is None,
             )
 
         return spatial_1BND
@@ -389,6 +393,7 @@ class WanTransformer3DModel(Module):
             patch_size[0] * patch_size[1] * patch_size[2] * self.out_channels,
             bias=True,
             mesh_device=mesh_device,
+            row_independent_matmul_config=row_capacity is not None,
         )
 
         self.scale_shift_table = Parameter(
