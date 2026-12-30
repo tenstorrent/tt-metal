@@ -391,3 +391,31 @@ def test_mesh_partition_tile(
         output_memory_config,
         scheme="random",
     )
+
+
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+@pytest.mark.parametrize("cluster_axis, length", [(1, 5376), (0, 2048), (1, 128)])
+def test_mesh_partition_1d_tile(mesh_device, mesh_shape, cluster_axis, length):
+    """A rank-1 TILE tensor partitions like a ROW_MAJOR one instead of failing slice's tile height check (#37676)."""
+    torch_input = torch.arange(length, dtype=torch.float32).bfloat16()
+    tt_input = ttnn.from_torch(
+        torch_input,
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+    tt_output = ttnn.mesh_partition(tt_input, 0, cluster_axis=cluster_axis)
+
+    cluster_size = mesh_shape[cluster_axis]
+    share = length // cluster_size
+    assert tt_output.shape == ttnn.Shape([share])
+    assert tt_output.layout == ttnn.TILE_LAYOUT
+    for coord, device_tensor in zip(ttnn.MeshCoordinateRange(mesh_device.shape), ttnn.get_device_tensors(tt_output)):
+        index = coord[cluster_axis]
+        expected = torch_input[index * share : (index + 1) * share]
+        assert torch.equal(ttnn.to_torch(device_tensor), expected), f"device {coord}"
