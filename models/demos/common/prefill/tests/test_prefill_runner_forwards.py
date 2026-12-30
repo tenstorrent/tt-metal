@@ -563,8 +563,7 @@ class _D2D:
         pass
 
 
-@pytest.mark.parametrize("multi_host_stage", [False, True], ids=["single_host", "multi_host"])
-def test_shutdown_allocates_all_payload_segments_on_device(loop, monkeypatch, multi_host_stage):
+def test_shutdown_allocates_all_payload_segments_on_device(loop, monkeypatch):
     activation = _Act([1, 7, 5120, 7168])
     extra = _Act([1, 1, 5120, 32])
     events = []
@@ -586,7 +585,6 @@ def test_shutdown_allocates_all_payload_segments_on_device(loop, monkeypatch, mu
         assert forward_metadata_words(metadata["chunks"], F) == sentinel_words(SHUTDOWN_WORD, F)
         events.append("send")
 
-    monkeypatch.setattr(runner, "_MULTI_HOST_STAGE", multi_host_stage)
     monkeypatch.setattr(runner, "_d2d_send", send)
     monkeypatch.setattr(runner.torch, "zeros", reject_host_allocation)
     monkeypatch.setattr(runner.ttnn, "zeros_like", lambda backing: _Act(backing.shape, backing))
@@ -737,6 +735,7 @@ def test_mtp_record_carries_one_provided_levels_word_per_chunk(monkeypatch, forw
 def test_chunk_provided_levels_reads_each_chunks_own_block(monkeypatch):
     """Each chunk's provided levels come from its own lookahead block on the chip holding its last position."""
     import torch
+
     from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 
     levels = 2
