@@ -359,7 +359,7 @@ def read_regs(bmc: Bmc, names, trays=HSC_BUS) -> dict[tuple[int, int], dict[str,
                     and bmc.failed != "ipmitool rc 124"
                     and bmc.listed(*cmd)
                 ):
-                    r[n] = bmc.hsc(t, a, n)  # not after a timeout (5 s each) or a read sudo does not list
+                    r[n] = bmc.hsc(t, a, n)  # not after a timeout (READ_TIMEOUT_S each) or a read sudo does not list
     return out
 
 

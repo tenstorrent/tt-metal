@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The routes of float32 add, an SFPU op type, on the Quasar-native binary_ng factory.
+"""The routes of an SFPU op type on the Quasar-native binary_ng factory.
 
-  SrcS   no activation, no held operand
-  mixed  an activation chain on exactly one operand
-  Dest   a post activation, a chain on both operands, or a held operand (COL, SCALAR)
+  SrcS   float32 or bfloat16 operands (int32 for add) and an output of their dtype, no activation, no held operand, no
+         ROW operand to expand
+  mixed  the same, with an activation chain on exactly one operand: on a, or on b of a commutative op
+  Dest   the rest: a post activation, a chain on both operands or on b of a non-commutative op, a held operand
+         (COL, SCALAR), a bfloat16 ROW operand, an output of another dtype
 
 Each case names its route; the test reads the route that ran from the compute kernel's defines.
 """
@@ -38,25 +40,37 @@ _RELU = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 _SHAPE = (1, 1, 8 * 32, 12 * 32)
 
 
-def _height_shards_of_33_tiles():
-    # Shards of 33 tiles on two clusters: 32 through the borrowed rings and 1 through the tail rings.
-    return ttnn.create_sharded_memory_config(
-        (33 * 32, 32),
-        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 1))}),
+def _height_shards(device, shard_tiles):
+    """(memory config, cluster count) of L1 height shards of `shard_tiles` tiles in column 0.
+
+    Two clusters, or one on a device with one row of them, which has no L1 bank for a second shard.
+    """
+    clusters = min(2, device.compute_with_storage_grid_size().y)
+    memory_config = ttnn.create_sharded_memory_config(
+        (shard_tiles * 32, 32),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, clusters - 1))}),
         strategy=ttnn.ShardStrategy.HEIGHT,
         use_height_and_width_as_shard_shape=True,
     )
+    return memory_config, clusters
 
 
-# name -> (a shape, b shape or a Python scalar, op arguments, the output's dtype, memory config, route, golden).
-# In fp32 the reader fills a ROW operand to whole tiles; a COL operand is held.
+def _height_shards_of_33_tiles(device):
+    # Shards of 33 tiles: 32 through the borrowed rings and 1 through the tail rings. The last of two shards holds 32.
+    memory_config, clusters = _height_shards(device, 33)
+    return memory_config, ((32 * clusters + 1) * 32, 32)
+
+
+# name -> (a shape, b shape or a Python scalar, op arguments, the output's dtype, memory config, route, golden), of
+# float32 add. In fp32 the reader fills a ROW operand to whole tiles; a COL operand is held. A case with a memory config
+# takes both shapes from it, sized to the device's grid.
 _CASES = {
     "plain": (_SHAPE, _SHAPE, {}, ttnn.float32, None, "SrcS", lambda a, b: a + b),
     "scalar_b": (_SHAPE, 0.75, {}, ttnn.float32, None, "SrcS", lambda a, b: a + b),
     "value_a": ((1, 1, 1, 1), _SHAPE, {}, ttnn.float32, None, "SrcS", lambda a, b: a + b),
     "row_b": (_SHAPE, (1, 1, 1, 12 * 32), {}, ttnn.float32, None, "SrcS", lambda a, b: a + b),
-    "tails": ((65 * 32, 32), (65 * 32, 32), {}, ttnn.float32, _height_shards_of_33_tiles, "SrcS", lambda a, b: a + b),
-    "narrowing": (_SHAPE, _SHAPE, {}, ttnn.bfloat16, None, "SrcS", lambda a, b: a + b),
+    "tails": (None, None, {}, ttnn.float32, _height_shards_of_33_tiles, "SrcS", lambda a, b: a + b),
+    "narrowing": (_SHAPE, _SHAPE, {}, ttnn.bfloat16, None, "Dest", lambda a, b: a + b),
     "square_a": (
         _SHAPE,
         _SHAPE,
@@ -90,7 +104,7 @@ _CASES = {
         {"input_tensor_a_activations": _SQUARE},
         ttnn.bfloat16,
         None,
-        "mixed",
+        "Dest",
         lambda a, b: a * a + b,
     ),
     "square_both": (
@@ -121,6 +135,121 @@ _CASES = {
         None,
         "Dest",
         lambda a, b: a * a + b,
+    ),
+}
+# name -> (op, the operands' dtype, op arguments, route, golden): subtract does not commute, multiply does.
+_OP_CASES = {
+    "subtract": ("subtract", ttnn.float32, {}, "SrcS", lambda a, b: a - b),
+    "subtract_square_a": (
+        "subtract",
+        ttnn.float32,
+        {"input_tensor_a_activations": _SQUARE},
+        "mixed",
+        lambda a, b: a * a - b,
+    ),
+    "subtract_square_b": (
+        "subtract",
+        ttnn.float32,
+        {"input_tensor_b_activations": _SQUARE},
+        "Dest",
+        lambda a, b: a - b * b,
+    ),
+    "subtract_square_post": (
+        "subtract",
+        ttnn.float32,
+        {"activations": _SQUARE},
+        "Dest",
+        lambda a, b: (a - b) * (a - b),
+    ),
+    "multiply_square_b": (
+        "multiply",
+        ttnn.float32,
+        {"input_tensor_b_activations": _SQUARE},
+        "mixed",
+        lambda a, b: a * (b * b),
+    ),
+    "lt": ("lt", ttnn.float32, {}, "SrcS", lambda a, b: (a < b).float()),
+    "gt": ("gt", ttnn.float32, {}, "SrcS", lambda a, b: (a > b).float()),
+    "le": ("le", ttnn.float32, {}, "SrcS", lambda a, b: (a <= b).float()),
+    "ge": ("ge", ttnn.float32, {}, "SrcS", lambda a, b: (a >= b).float()),
+    "eq": ("eq", ttnn.float32, {}, "SrcS", lambda a, b: (a == b).float()),
+    "ne": ("ne", ttnn.float32, {}, "SrcS", lambda a, b: (a != b).float()),
+    "rsub": ("rsub", ttnn.float32, {}, "SrcS", lambda a, b: b - a),
+    "maximum": ("maximum", ttnn.float32, {}, "SrcS", torch.maximum),
+    "minimum": ("minimum", ttnn.float32, {}, "SrcS", torch.minimum),
+    # The mixed route of the other ops with an exact golden. A RELU keeps the ties of the compares.
+    "rsub_square_a": ("rsub", ttnn.float32, {"input_tensor_a_activations": _SQUARE}, "mixed", lambda a, b: b - a * a),
+    "maximum_square_b": (
+        "maximum",
+        ttnn.float32,
+        {"input_tensor_b_activations": _SQUARE},
+        "mixed",
+        lambda a, b: torch.maximum(a, b * b),
+    ),
+    "minimum_square_a": (
+        "minimum",
+        ttnn.float32,
+        {"input_tensor_a_activations": _SQUARE},
+        "mixed",
+        lambda a, b: torch.minimum(a * a, b),
+    ),
+    "lt_relu_a": (
+        "lt",
+        ttnn.float32,
+        {"input_tensor_a_activations": _RELU},
+        "mixed",
+        lambda a, b: (torch.relu(a) < b).float(),
+    ),
+    "gt_relu_a": (
+        "gt",
+        ttnn.float32,
+        {"input_tensor_a_activations": _RELU},
+        "mixed",
+        lambda a, b: (torch.relu(a) > b).float(),
+    ),
+    "le_relu_a": (
+        "le",
+        ttnn.float32,
+        {"input_tensor_a_activations": _RELU},
+        "mixed",
+        lambda a, b: (torch.relu(a) <= b).float(),
+    ),
+    "ge_relu_a": (
+        "ge",
+        ttnn.float32,
+        {"input_tensor_a_activations": _RELU},
+        "mixed",
+        lambda a, b: (torch.relu(a) >= b).float(),
+    ),
+    "eq_relu_b": (
+        "eq",
+        ttnn.float32,
+        {"input_tensor_b_activations": _RELU},
+        "mixed",
+        lambda a, b: (a == torch.relu(b)).float(),
+    ),
+    "ne_relu_b": (
+        "ne",
+        ttnn.float32,
+        {"input_tensor_b_activations": _RELU},
+        "mixed",
+        lambda a, b: (a != torch.relu(b)).float(),
+    ),
+    # gt does not commute, so a chain on b takes Dest.
+    "gt_relu_b": (
+        "gt",
+        ttnn.float32,
+        {"input_tensor_b_activations": _RELU},
+        "Dest",
+        lambda a, b: (a > torch.relu(b)).float(),
+    ),
+    "multiply_bf16": ("multiply", ttnn.bfloat16, {}, "SrcS", lambda a, b: a * b),
+    "multiply_bf16_relu_a": (
+        "multiply",
+        ttnn.bfloat16,
+        {"input_tensor_a_activations": _RELU},
+        "mixed",
+        lambda a, b: torch.relu(a) * b,
     ),
 }
 
@@ -164,7 +293,10 @@ def test_fp32_add_route(device, name):
     a_shape, b_spec, op_kwargs, out_dtype, memory, route, model = _CASES[name]
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    memory_config = memory() if memory else ttnn.DRAM_MEMORY_CONFIG
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if memory:
+        memory_config, a_shape = memory(device)
+        b_spec = a_shape
     cfg = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     gen = torch.Generator().manual_seed(11)
     a = torch.rand(a_shape, generator=gen) * 8 - 4
@@ -195,11 +327,47 @@ def test_fp32_add_route(device, name):
     got = ttnn.to_torch(out)
     golden = model(a, b).expand(got.shape)
     if out_dtype == ttnn.bfloat16:
-        # The packer narrows the sum; here the result is within one bfloat16 ULP of it.
+        # Dest route: the packer narrows the float32 sum. The same bound as the fp32 to bf16 add cases of
+        # test_native_output_formats_match_the_model.
         assert got.dtype == torch.bfloat16, f"the output is {got.dtype}"
-        differ = _matches_none(got, [golden.to(torch.bfloat16)], 1)
+        golden = golden.to(torch.bfloat16)
+    differ = _matches_none(got, [golden], 0)
+    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from torch's result"
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name", list(_OP_CASES))
+def test_op_route(device, name):
+    """An op type other than float32 add runs native on the route its case names, and gives torch's result."""
+    op, dtype, op_kwargs, route, model = _OP_CASES[name]
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    cfg = dict(dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    gen = torch.Generator().manual_seed(11)
+    a = torch.rand(_SHAPE, generator=gen) * 8 - 4
+    b = torch.rand(_SHAPE, generator=gen) * 8 - 4
+    # Every other column of b equals a, so the compares see ties: le differs from lt there, and eq and ne have both
+    # results.
+    b[..., ::2] = a[..., ::2]
+    ta = ttnn.from_torch(a, **cfg)
+    tb = ttnn.from_torch(b, **cfg)
+    # The operands as the device holds them: bfloat16 rounds the random values.
+    a, b = ttnn.to_torch(ta).float(), ttnn.to_torch(tb).float()
+
+    before = len(_kernels_logged())
+    out = getattr(ttnn.experimental.quasar, op)(ta, tb, **op_kwargs)
+    kernel_dir, source = _compute_kernel_since(before)
+
+    assert "/kernels_qsr/compute/eltwise_binary_sfpu_dfb.cpp" in source, f"the op bound {source}"
+    ran, defines = _route(kernel_dir)
+    assert "BINARY_SFPU_OP_TAG" in defines, "the compute kernel names no op type"
+    assert ran == route, f"the op ran on the {ran} route, the case expects {route}"
+    got = ttnn.to_torch(out)
+    if dtype == ttnn.bfloat16:
+        # The store narrows the product; the result is within one bfloat16 ULP of it.
+        differ = _matches_none(got, [model(a, b).to(torch.bfloat16)], 1)
     else:
-        differ = _matches_none(got, [golden], 0)
+        differ = _matches_none(got, [model(a, b)], 0)
     assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from torch's result"
 
 
@@ -231,17 +399,13 @@ def test_fp32_add_in_place_route(device):
     """In-place float32 add of L1 height shards runs on SrcS: packer 1 writes each tile over the one unpacker 2 took."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    # Shards of 32 tiles on two clusters, which the four compute threads divide: no tail ring.
-    memory_config = ttnn.create_sharded_memory_config(
-        (32 * 32, 32),
-        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 1))}),
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        use_height_and_width_as_shard_shape=True,
-    )
+    # Shards of 32 tiles, which the four compute threads divide: no tail ring.
+    memory_config, clusters = _height_shards(device, 32)
     cfg = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
     gen = torch.Generator().manual_seed(13)
-    a = torch.rand((64 * 32, 32), generator=gen) * 8 - 4
-    b = torch.rand((64 * 32, 32), generator=gen) * 8 - 4
+    shape = (clusters * 32 * 32, 32)
+    a = torch.rand(shape, generator=gen) * 8 - 4
+    b = torch.rand(shape, generator=gen) * 8 - 4
     ta, tb = ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg)
 
     before = len(_kernels_logged())
