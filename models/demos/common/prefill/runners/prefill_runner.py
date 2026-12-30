@@ -310,7 +310,8 @@ VISIT_PLAN = configured_plan(os.environ, ADAPTER) if ADAPTER else None
 REVISITS = VISIT_PLAN is not None
 # A visit record also carries its visit, retention lane and status flags.
 VISIT_WORDS = 3
-_STREAM_END, _STREAM_SHUTDOWN, _STREAM_FAULT = 1, 2, 4
+_STREAM_END, _STREAM_SHUTDOWN, _STREAM_FAULT, _STREAM_FILLER = 1, 2, 4, 8
+_FILLER_WAIT_SECONDS = 0.002  # how long the input must be quiet before a filler takes the next chunk's place
 _RETURN_TAG = 0x5254  # MPI tag of the host return's address exchange
 D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * (
     MTP_LEVEL_WORDS + MEDIA_GRID_WORDS + VISIT_WORDS * REVISITS
@@ -1224,9 +1225,10 @@ class _VisitIO:
         # Traced transfers on a visit's own buffers, by visit.
         self.sends, self.drains = {}, {}
         self.host = self.returns = None
-        self.epoch = 0
+        self.epoch = self.taken = 0
 
         if h2d is not None:
+            self.arrived = h2d.get_input_counters(ttnn.MeshCoordinate(0, 0)).arrived
             ids = runtime.visit_inputs(0)
             self.host = SocketBuffers(
                 _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES),
@@ -1337,6 +1339,7 @@ class _VisitIO:
     def _read_stream(self):
         """S0's next chunk. The producer's empty record ends an epoch, its shutdown record ends the service."""
         ids, mtp, meta = _socket_next(self.h2d, self.host, NUM_MTP_TOKENS)
+        self.taken += 1
         meta["status"], meta["provided_levels"] = 0, 0
         if _is_shutdown_sentinel(meta):
             meta["status"] = _STREAM_END | _STREAM_SHUTDOWN
@@ -1346,16 +1349,34 @@ class _VisitIO:
             meta["provided_levels"] = mtp_provided_levels(mtp, meta)
         return meta, [ids, mtp] if MTP_LEVELS else [ids]
 
+    def _input_waiting(self) -> bool:
+        """Whether the producer has pushed anything that S0 has not read, on S0's first chip."""
+        core, addr, step = self.arrived.core, self.arrived.addr, self.arrived.step
+        (pushed,) = ttnn.experimental.reload.read_core_l1(self.mesh, core, addr, 4, ttnn.MeshCoordinate(0, 0))
+        return pushed != self.taken * step % 2**32
+
+    def _filler(self):
+        """A record for the next chunk's place in the order, or None once input arrives. Without it, the chunks in
+        flight would wait for the producer's next one."""
+        quiet_at = time.monotonic() + _FILLER_WAIT_SECONDS
+        while not self._input_waiting():
+            if time.monotonic() >= quiet_at:
+                empty = _meta_from_words([0] * (CHUNK_METADATA_SIZE_BYTES // 4))
+                return dict(empty, provided_levels=0, status=_STREAM_FILLER), None
+        return None
+
     def _stream_epoch(self, runtime, caches, extents, first=None) -> bool:
         """Run chunks in the plan's fixed order until the end record has crossed every visit. Returns whether to serve on.
 
-        The end record takes a chunk's place in the order, so a stage sees it before any step of a later chunk. After a
-        failed visit the ranks compute no more but keep every link moving, and all raise once the epoch is drained. Only
-        a stage on one host can start that: a failure on one host of a shared mesh ends its process at once.
+        A filler takes a chunk's place in the order without compute, KV or acks. So does the end record, and a stage
+        sees it before any step of a later chunk. After a failed visit the ranks compute no more but keep every link
+        moving, and all raise once the epoch is drained. Only a stage on one host can start that: a failure on one host
+        of a shared mesh ends its process at once.
         """
         visits, lanes = self.plan.visits, self.plan.depth
         own = [i for i, v in enumerate(visits) if v.stage == self.stage]
         ready, end, stop, fault = {}, None, False, None
+        newest = -math.inf  # S0's last chunk that is not a filler
         for run, take in self.plan.stream(self.stage):
             if end is not None:
                 run = run if run and run[1] <= end else None
@@ -1365,8 +1386,11 @@ class _VisitIO:
                 i, chunk = run
                 if i == 0:
                     # Outside the watchdog: the producer sets the pace.
-                    meta, inputs = first or self._read_stream()
+                    needed = chunk - newest <= self.plan.followers
+                    meta, inputs = first or (needed and self._filler()) or self._read_stream()
                     first = None
+                    if not meta["status"]:
+                        newest = chunk
                     if meta["status"] & _STREAM_END:
                         end, stop = chunk, bool(meta["status"] & _STREAM_SHUTDOWN)
                 else:
@@ -1376,7 +1400,7 @@ class _VisitIO:
                         if i == self.plan.host_visit and self.returns.take(chunk, inputs) & _STREAM_FAULT:
                             fault = fault or f"visit {i} of chunk {chunk} returned marked failed"
                         out = None
-                        if not (meta["status"] & _STREAM_END or fault):
+                        if not (meta["status"] or fault):
                             key = meta["slot_id"], meta["actual_start"], meta["actual_end"]
                             levels = meta["provided_levels"]
                             out = runtime.run_visit(i, chunk % lanes, inputs, caches, *key, provided_levels=levels)

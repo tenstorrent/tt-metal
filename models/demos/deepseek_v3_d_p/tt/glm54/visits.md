@@ -12,7 +12,9 @@ It has 12 processes: each odd stage spans two hosts.
 
 * The plan is in the GLM-5.4 adapter, the order in `visit_plan.py`. A chunk is admitted every two rounds, and each of its visits has a fixed round after that. Every stage repeats its own order and waits only for its own links, without agreement between ranks.
 * A stage sends at most once and receives at most once per round. A received chunk waits in the input buffers of the visit that will run it.
-* A chunk's later visits wait for the next chunk's input. The driver must therefore send an empty record before it waits for completions, or the last chunks never finish. The record follows the chunks through every visit and ends the epoch.
+* A chunk's second visits run after the first visits of the next two chunks. When input stops, stage 0 therefore sends up to two fillers behind the last chunk. A filler takes a chunk's place in the order, and every stage passes it on without compute, KV or acks. The driver may wait for a single chunk.
+* Stage 0 sends a filler when no input has arrived for 2 ms. It compares the byte count of the H2D service on its first chip with what it has read. With no chunk in flight it blocks on the next input.
+* An empty record from the driver ends the epoch. It follows the chunks through every visit.
 * The driver must wait for all completions of a slot before it reuses the slot.
 
 ## State

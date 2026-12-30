@@ -8,6 +8,7 @@ import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import islice
 from queue import Queue
 from threading import Barrier, BrokenBarrierError, Event, local
 from types import SimpleNamespace
@@ -55,7 +56,7 @@ def test_pp8_returns_through_host_memory():
     assert p.host_visit == 6 and (p.visits[5].stage, p.visits[6].stage) == (5, 2)
     assert p.links == tuple((i, i + 1) for i in range(7))
     # A chunk every two rounds. S2 holds one from round 2 to round 7, and receives only its first visit over a link.
-    assert (p.interval, p.depth) == (2, 3)
+    assert (p.interval, p.depth, p.followers) == (2, 3, 2)
     steps = p.stream(2)
     assert [next(steps) for _ in range(3)] == [(None, (2, 0)), ((2, 0), None), (None, (2, 1))]
     assert [next(steps) for _ in range(4)][-1] == ((6, 0), (2, 3))
@@ -163,6 +164,7 @@ def _visit_io(plan, stage, **fields):
     defaults = dict(
         h2d=None, host=None, returns=None, rx={}, tx={}, inbox={}, sends={}, drains={}, epoch=0, shared_mesh=False
     )
+    io.taken = 0
     vars(io).update(defaults, plan=plan, stage=stage, rank=stage, mesh=None, **fields)
     return io
 
@@ -233,7 +235,19 @@ def test_host_return_from_two_hosts_keeps_every_chips_bytes(monkeypatch, host_on
         end.close()
 
 
-@pytest.mark.parametrize("fault", [None, "visit", "visit2", "sender", "receiver", "idle"])
+def test_input_waiting_counts_transfers_across_the_wrap(monkeypatch):
+    step, pushed = 3 * 2**20, []
+    monkeypatch.setattr(runner.ttnn, "MeshCoordinate", lambda *at: at)
+    monkeypatch.setattr(runner.ttnn.experimental.reload, "read_core_l1", lambda *args: [pushed[-1] % 2**32])
+    io = _visit_io(pp8(), 0, arrived=SimpleNamespace(core=(0, 0), addr=0, step=step))
+    for io.taken in (0, 1, 2**32 // step, 2**32 // step + 1):
+        pushed.append(io.taken * step)
+        assert not io._input_waiting()
+        pushed.append((io.taken + 1) * step)
+        assert io._input_waiting()
+
+
+@pytest.mark.parametrize("fault", [None, "gaps", "visit", "visit2", "sender", "receiver", "idle"])
 def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, fault, expect_error):
     """Run every stage's serving loop on a host thread. Each follows its own steps and blocks only on its links."""
     p = pp8()
@@ -288,6 +302,7 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, fault, 
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", gather)
     monkeypatch.setattr(runner.ttnn, "distributed_context_barrier", barrier.wait)
     monkeypatch.setattr(runner, "_socket_next", read)
+    monkeypatch.setattr(runner._VisitIO, "_input_waiting", lambda _: not source.empty())
     monkeypatch.setattr(runner, "MTP_LEVELS", 1)
     monkeypatch.setattr(runner, "mtp_provided_levels", lambda ids, meta: provided(meta["actual_start"]))
     monkeypatch.setattr(runner, "_d2d_send", _send)
@@ -329,10 +344,19 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, fault, 
         proceed.set()
         assert completed.get(timeout=6) == 0  # producer withholds the measured request until the warm-up retires
         starts = range(0, 32 * 12, 32)
+        if fault == "gaps":
+            # The producer waits for all it sent, with no end record.
+            waiting = iter(starts)
+            for burst in (1, 1, 2, 3, 1, 4):
+                sent = list(islice(waiting, burst))
+                for start in sent:
+                    source.put([0, start, start + 32])
+                assert [completed.get(timeout=6) for _ in sent] == sent
+            starts = range(starts.stop, 32 * 14, 32)
         for start in starts:
             source.put([0, start, start + 32])
         source.put([0, 0, 0])
-        if fault:
+        if fault not in (None, "gaps"):
             for job in jobs:
                 with expect_error(RuntimeError, "a visit failed"):
                     job.result(timeout=8)
@@ -435,7 +459,8 @@ def test_visit_words_are_read_at_their_own_offset(monkeypatch, levels):
 def test_failed_epoch_keeps_no_reference_to_the_links(host_only):
     """A host that failed must free its services when its stage peer does, without a garbage collection."""
     steps = [((0, 0), None), ((0, 1), None)]
-    plan = SimpleNamespace(visits=[SimpleNamespace(stage=0)], depth=1, host_visit=None, stream=lambda _: iter(steps))
+    stage = SimpleNamespace(stage=0)
+    plan = SimpleNamespace(visits=[stage], depth=1, followers=0, host_visit=None, stream=lambda _: iter(steps))
     io = _visit_io(plan, 0)
     meta = dict(slot_id=0, actual_start=0, actual_end=32, provided_levels=0)
     records = iter([(dict(meta, status=status), [[0]]) for status in (0, runner._STREAM_END)])

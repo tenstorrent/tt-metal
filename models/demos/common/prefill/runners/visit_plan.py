@@ -59,6 +59,18 @@ class VisitPlan:
         """The visit whose input arrives through host memory: the first of the loop's second pass."""
         return next(i for i, (a, b) in enumerate(zip(self.visits, self.visits[1:]), 1) if b.stage < a.stage)
 
+    @property
+    def followers(self) -> int:
+        """Later chunks that must enter before a chunk can finish: those that a stage receives before its second
+        visit."""
+        first, waits = {}, [0]
+        for i, v in enumerate(self.visits):
+            if v.stage not in first:
+                first[v.stage] = self.starts[max(i - 1, 0)]
+            else:
+                waits.append((self.starts[i] - 1 - first[v.stage]) // self.interval)
+        return max(waits)
+
     def local(self, stage: int) -> tuple[Visit, ...]:
         return tuple(v for v in self.visits if v.stage == stage)
 
