@@ -295,14 +295,19 @@ Tensor to_memory_config(
     const auto original_memory_config = ttnn::get_memory_config(tensor);
     if (original_memory_config.has_value() && original_memory_config.value() == memory_config &&
         !output_tensor.has_value()) {
-        if (dtype.has_value() && dtype.value() != tensor.dtype()) {
-            // The tensor is already in the requested memory config, so only the dtype changes: typecast it. The
-            // data movement ops below change dtype through the CB data format, which is not a value conversion
-            // for every dtype pair.
-            // to_memory_config takes no sub_core_grids, so this cast always runs on the default grid.
+        if (!dtype.has_value() || dtype.value() == tensor.dtype()) {
+            return tensor;
+        }
+        // Tiled FP32 to BF16 uses the datacopy packer's rounding on Wormhole and Blackhole.
+        const bool use_rounding_datacopy =
+            tensor.is_allocated() && tensor.layout() == Layout::TILE && tensor.dtype() == DataType::FLOAT32 &&
+            dtype.value() == DataType::BFLOAT16 &&
+            operations::data_movement::datacopy_rounds_fp32_to_bf16(
+                tensor.device()->arch(), tt::DataFormat::Float32, tt::DataFormat::Float16_b);
+        if (!use_rounding_datacopy) {
+            // Changing the CB data format is not a value conversion for every dtype pair.
             return typecast_keeping_memory_config(tensor, dtype.value(), "ttnn::to_memory_config");
         }
-        return tensor;
     }
 
     // Legacy 2D-grid BLOCK_SHARDED on DRAM is unsupported across ttnn (a 2D block core-grid collides

@@ -94,7 +94,8 @@ Tensor to_layout_impl(
                 // every dtype pair.
                 if (memory_config.has_value() && tensor_arg.is_sharded() && !memory_config->is_sharded()) {
                     auto moved = ttnn::to_memory_config(tensor_arg, memory_config.value());
-                    return ttnn::typecast_keeping_memory_config(moved, dtype.value(), "ttnn::to_layout", sub_core_grids);
+                    return ttnn::typecast_keeping_memory_config(
+                        moved, dtype.value(), "ttnn::to_layout", sub_core_grids);
                 }
                 auto casted =
                     ttnn::typecast_keeping_memory_config(tensor_arg, dtype.value(), "ttnn::to_layout", sub_core_grids);
