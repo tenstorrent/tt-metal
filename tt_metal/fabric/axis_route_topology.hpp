@@ -86,4 +86,38 @@ AxisRouteTopology derive_line_axis_topology(const MeshGraph& mesh_graph, MeshId 
 // rely on a non-null answer for any 2D mesh -- which is what keeps a missing axis topology from
 // silently disabling multicast.
 AxisRouteTopology derive_axis_topology(const MeshGraph& mesh_graph, MeshId mesh_id, int axis);
+
+// The rings of an express mesh, for the per-link questions its injection policy asks: the express decomposition along
+// the chords' axis, and the ordinary ring along the other axis where it closes. Knows of no rings on any other mesh, a
+// plain torus included; AxisRouteTopology has those. A view: everything it is given must outlive it.
+class ExpressMeshRings {
+public:
+    // `express` is null on a mesh without express links, which then has no rings here. `orthogonal` is null when the
+    // other axis does not close.
+    ExpressMeshRings(
+        const MeshGraph& mesh_graph,
+        MeshId mesh_id,
+        const AxisRouteTopology* express,
+        const AxisRouteTopology* orthogonal) :
+        mesh_graph_(mesh_graph), mesh_id_(mesh_id), express_(express), orthogonal_(orthogonal) {}
+
+    // The ring `direction` rides (Z rides the express axis), or null.
+    const AxisRouteTopology* ring_for_direction(RoutingDirection direction) const;
+    // Whether the edge leaving `chip` in `egress` belongs to a protected ring.
+    bool is_protected_ring_edge(ChipId chip, RoutingDirection egress) const;
+    // Whether traffic arriving from the `ingress` neighbor and leaving on `egress` stays on the directed ring it is on.
+    bool are_same_directed_ring_edges(ChipId chip, RoutingDirection ingress, RoutingDirection egress) const;
+    // Whether that turn, when it is not transit, may acquire the ring. False for a terminal crossing.
+    bool continuation_allowed(ChipId chip, RoutingDirection ingress, RoutingDirection egress) const;
+
+private:
+    int coord_of(const AxisRouteTopology& rings, ChipId chip) const;
+    std::optional<int> coord_of_neighbor(const AxisRouteTopology& rings, ChipId chip, RoutingDirection direction) const;
+
+    const MeshGraph& mesh_graph_;
+    MeshId mesh_id_;
+    const AxisRouteTopology* express_;
+    const AxisRouteTopology* orthogonal_;
+};
+
 }  // namespace tt::tt_fabric

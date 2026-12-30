@@ -28,13 +28,13 @@ from loguru import logger
 from transformers import DynamicCache
 
 import ttnn
-from models.demos.common.prefill.adapter import get_adapter
 from models.demos.deepseek_v3.demo.demo import load_prompts_from_json
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import dequantize_state_dict
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.conftest import FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, moe_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -50,8 +50,6 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     tokenize_prompt_to_isl,
 )
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-DSV3 = get_adapter("deepseek_v3_d_p")
 
 PLOT_DIR = "models/demos/deepseek_v3_d_p/tests"
 
@@ -107,7 +105,7 @@ def _ci_unsupported_param_combos(**params):
         for param in (
             pytest.param(
                 (2, 4),
-                fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+                fabric2d_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
                 2,
                 marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
                 id="fabric2d-mesh-2x4-2link",
@@ -396,7 +394,7 @@ def test_prefill_block_loop(
         hf_model = None
     else:
         logger.info(f"Creating HF model with {num_layers_hf} layers (only layer {real_layer_idx} has real weights)...")
-        hf_model = create_hf_model_with_weights(DSV3, config, num_layers_hf, hf_sd)
+        hf_model = create_hf_model_with_weights(DenseReference(), config, num_layers_hf, hf_sd)
 
     # ------------------------------------------------------------------
     # 2. Tokenize & embed (shared initial input)

@@ -787,13 +787,20 @@ void repoint_rta_data_into_command_stream(
         rta_locations[slot_keys[j]] = data_in_sequence;
         // rt_args_data points to args; data.second.get().data() points to count when watcher enabled.
         auto& rta = data.first.get();
-        if (rta.data() == (data.second.get().data() + count_word_offset)) {
+        // A core with no runtime args has an empty backing vector and a null view. Don't offset a null pointer
+        // (UB, and with the watcher's count word it would also never compare equal to the null view).
+        const auto& stored = data.second.get();
+        const uint32_t* const stored_args = stored.empty() ? nullptr : stored.data() + count_word_offset;
+        if (rta.data() == stored_args) {
             rta = RuntimeArgsData{data_in_sequence, rta.size()};
         } else {
             TT_ASSERT(
                 rta.data() ==
                 (reinterpret_cast<const uint32_t*>(std::get<0>(kernel_data_and_sizes[j])) + count_word_offset));
-            rta_updates.emplace_back(rta.data(), data_in_sequence, rta.size() * sizeof(uint32_t));
+            // Nothing to copy for an empty view; skipping also keeps a null src out of the later memcpy.
+            if (rta.size() > 0) {
+                rta_updates.emplace_back(rta.data(), data_in_sequence, rta.size() * sizeof(uint32_t));
+            }
         }
         offset += std::get<2>(kernel_data_and_sizes[j]);
     }
@@ -1231,9 +1238,12 @@ BatchedTransfers assemble_runtime_args_commands(
                                         unique_rta_slot_key(device_local_kernel_handle, x, y));
                                     TT_ASSERT(runtime_args_data.size() * sizeof(uint32_t) <= kg->rta_sizes[idx]);
                                     // Back up pointer to include count word for dispatch
-                                    // Device expects [count | args...] layout for watcher bounds checking
+                                    // Device expects [count | args...] layout for watcher bounds checking.
+                                    // A core with no runtime args has a null view: pass null (writers skip the
+                                    // copy and just advance by the stride) rather than offsetting a null pointer.
+                                    const uint32_t* const rta_view_data = kernel->runtime_args_data(core_coord).data();
                                     unique_rt_data_and_sizes.back().emplace_back(
-                                        kernel->runtime_args_data(core_coord).data() - count_word_offset,
+                                        rta_view_data != nullptr ? rta_view_data - count_word_offset : nullptr,
                                         runtime_args_data.size() * sizeof(uint32_t),
                                         kg->rta_sizes[idx]);
                                 }
@@ -2825,7 +2835,10 @@ void update_circular_buffer_configs(ProgramCommandSequence& cached_program_comma
     }
 }
 
-void update_program_dispatch_commands(
+namespace {
+
+template <bool RecordMetadata>
+void update_program_dispatch_commands_impl(
     ProgramImpl& program,
     ProgramCommandSequence& cached_program_command_sequence,
     uint32_t multicast_cores_launch_message_wptr,
@@ -2875,7 +2888,9 @@ void update_program_dispatch_commands(
     cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
         program_host_id_offset, &runtime_id, sizeof(runtime_id));
 
-    RecordProgramMetadata(program.get_context_id(), program);
+    if constexpr (RecordMetadata) {
+        RecordProgramMetadata(program.get_context_id(), program);
+    }
 
     if (hal.get_programmable_core_type_count() >= 2) {
         cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
@@ -2982,6 +2997,40 @@ void update_program_dispatch_commands(
     // Update go signal to reflect the new launch_msg slot and wait count
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->go_ring_slot = multicast_cores_launch_message_wptr;
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->wait_count = expected_num_workers_completed;
+}
+
+}  // namespace
+
+void update_program_dispatch_commands(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<true>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
+}
+
+void update_program_dispatch_commands_without_metadata(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<false>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
 }
 
 void update_traced_program_dispatch_commands(

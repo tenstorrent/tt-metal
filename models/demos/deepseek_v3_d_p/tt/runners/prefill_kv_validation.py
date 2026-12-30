@@ -23,7 +23,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
+from models.demos.common.prefill.adapter import selected_adapter
 from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
 
 if TYPE_CHECKING:
@@ -32,8 +32,6 @@ if TYPE_CHECKING:
     # into this module lazily, so by the time these functions run the runtime is already imported.
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
-# Model-aware golden trace dir, used only when DEEPSEEK_PREFILL_TRACE_{PT,DIR} are unset.
-DEFAULT_PREFILL_TRACE_DIR = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL)).prefill_trace_default
 _kv_pt_trace_cache: dict = {}
 
 
@@ -204,7 +202,7 @@ def _load_golden_index_k(
     if rope_layout != "half_split":
         raise ValueError(f"unknown index rope layout {rope_layout!r} (expected 'interleaved' or 'half_split')")
     if hf_config is None:
-        hf_config = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL)).load_hf_config()
+        hf_config = selected_adapter().load_hf_config()
     return _rebase_index_k_rope(golden, hf_config, start if position0 is None else position0)
 
 
@@ -291,7 +289,7 @@ def kv_cache_pcc_check(
         resolved_dir = resolve_trace_dir(trace_dir)
         kv_pt = None
     else:
-        resolved_dir = Path(os.environ.get("DEEPSEEK_PREFILL_TRACE_DIR", DEFAULT_PREFILL_TRACE_DIR))
+        resolved_dir = Path(os.environ.get("DEEPSEEK_PREFILL_TRACE_DIR") or selected_adapter().prefill_trace_default)
         if not resolved_dir.exists():
             raise FileNotFoundError(
                 f"golden trace dir not found: {resolved_dir} "

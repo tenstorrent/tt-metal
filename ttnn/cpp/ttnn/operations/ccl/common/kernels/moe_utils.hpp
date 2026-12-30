@@ -99,6 +99,23 @@ inline void open_direction_connections_async(
     }
 }
 
+// Metal 2.0: the binding holds one target per enabled direction, in direction order.
+template <size_t Size>
+inline void open_direction_connections_async(
+    const std::array<bool, Size>& directions,
+    std::array<WorkerToFabricEdmSender, Size>& connections,
+    FabricConnectionBindingToken token) {
+    uint32_t target_index = 0;
+    for (uint32_t i = 0; i < Size; i++) {
+        if (directions[i]) {
+            size_t rt_args_idx = tt::tt_fabric::fabric_connection_binding::target_rta_word(token, target_index++);
+            connections[i] =
+                tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(rt_args_idx);
+            connections[i].open_start();
+        }
+    }
+}
+
 template <size_t Size>
 inline void open_direction_connections_barrier(
     const std::array<bool, Size>& directions, std::array<WorkerToFabricEdmSender, Size>& connections) {

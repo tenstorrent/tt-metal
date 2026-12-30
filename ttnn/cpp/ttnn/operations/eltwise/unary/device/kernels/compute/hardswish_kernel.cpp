@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/kernel_thread_globals.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/activations.hpp"  // Hardsigmoid
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
@@ -18,7 +19,10 @@ constexpr bool kIsInt = get_arg(args::is_int) == 1;
 constexpr bool kIsFloat = !kIsFloat32 && !kIsInt;
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg(args::num_tiles);
+    // With C compute threads, thread c takes tiles c, c + C, ..., the share a STRIDED binding gives it.
+    const uint32_t num_threads = get_num_threads();
+    const uint32_t total_tiles = get_arg(args::num_tiles);
+    const uint32_t num_tiles = total_tiles / num_threads + (get_my_thread_id() < total_tiles % num_threads ? 1u : 0u);
 
     DataflowBuffer dfb_in_obj(dfb::in);
     DataflowBuffer dfb_out_obj(dfb::out);

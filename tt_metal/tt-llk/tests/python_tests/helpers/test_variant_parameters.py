@@ -63,6 +63,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
 )
+from .tile_shape import construct_tile_shape
 
 
 def fp32_bits(value: float) -> int:
@@ -127,6 +128,14 @@ class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
 
 
 @dataclass
+class PACK_UNTILIZE_REDUCE_ROW_MASK(TemplateParameter):
+    reduce_row_mask: bool
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PACK_UNTILIZE_REDUCE_ROW_MASK = {str(self.reduce_row_mask).lower()};"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul: run each reuse row of the block as one MOP instead of one MOP per tile."""
 
@@ -134,6 +143,19 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool MATMUL_ROW_MOP = {str(self.row_mop).lower()};"
+
+
+@dataclass
+class MATMUL_IN0_OWN_SLOT(TemplateParameter):
+    """matmul_test.cpp: in0 and in1 differ in format, so in0 tiles are strided by in0's own L1 slot.
+
+    False builds the single-stride unpack loop every same-format row runs.
+    """
+
+    in0_own_slot: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_IN0_OWN_SLOT = {str(self.in0_own_slot).lower()};"
 
 
 @dataclass
@@ -184,6 +206,16 @@ class STOCHASTIC_ROUNDING(TemplateParameter):
 
 
 @dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
+
+@dataclass
 class DATA_COPY_TYPE(TemplateParameter):
     data_copy_type: DataCopyType
 
@@ -215,8 +247,9 @@ class SFPU_BCAST_DIM(TemplateParameter):
     ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
-    the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
-    add_top_row pass it so every binary-SFPU variant emits the same CSV column.
+    the pairing kernel. ``None_`` is unused by the bcast kernel (whose 3 to 5 tile
+    layout follows ``SFPU_BCAST_NORMALIZE``); pairing and add_top_row pass it so every
+    binary-SFPU variant emits the same CSV column.
     """
 
     sfpu_bcast_dim: BroadcastType = BroadcastType.None_
@@ -267,11 +300,88 @@ class SFPU_BCAST_KERNEL(TemplateParameter):
 
 
 @dataclass
+class SFPU_BCAST_SCALAR(TemplateParameter):
+    """``sfpu_mul_bcast_scalar`` arguments for ``quasar/sfpu_binary_bcast_forms_quasar_test.cpp``.
+
+    ``sfpu_bcast_tiles`` are the Dest operand tiles T0..T2 (data, scalar, data; see the C++ header comment)
+    plus a filler fourth tile; the iterations and vector mode are the ``sfpu_mul_bcast_scalar`` arguments.
+    """
+
+    sfpu_bcast_tiles: tuple = (0, 1, 2, 3)
+    sfpu_bcast_scalar_iterations: int = 8
+    sfpu_bcast_vector_mode: VectorMode = VectorMode.RC
+
+    def convert_to_cpp(self) -> str:
+        t0, t1, t2, _ = self.sfpu_bcast_tiles
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_T0 = {t0};",
+                f"constexpr std::uint32_t SFPU_BCAST_T1 = {t1};",
+                f"constexpr std::uint32_t SFPU_BCAST_T2 = {t2};",
+                f"constexpr int SFPU_BCAST_SCALAR_ITERATIONS = {self.sfpu_bcast_scalar_iterations};",
+                f"constexpr auto SFPU_BCAST_VECTOR_MODE = {self.sfpu_bcast_vector_mode.cpp_enum_value};",
+            ]
+        )
+
+
+@dataclass
 class ACC_TO_DEST(TemplateParameter):
     acc_to_dest: bool
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool ACC_TO_DEST = {str(self.acc_to_dest).lower()};"
+
+
+@dataclass
+class RUN_TWICE(TemplateParameter):
+    """``#define RUN_TWICE``: the plain eltwise binary kernel unpacks and runs every multiply twice onto the same Dest tile.
+
+    Without acc_to_dest the second run starts from the product of the first, so only a non-accumulating phase 0 gives
+    the plain product again; a phase 0 that is skipped accumulates onto it.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define RUN_TWICE"
+
+
+@dataclass
+class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
+    """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
+
+    The LoFi init has to clear the HiFi state the first init stored on this Neo and the second HiFi init has to store it again. The tile ends as the HiFi
+    product, so the host golden is the plain one, and with asserts on an execute whose fidelity differs from the last init's fails the run.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REINIT_LOFI_BETWEEN_RUNS"
+
+
+@dataclass
+class REINIT_DECOY_FORMAT(TemplateParameter):
+    """``#define REINIT_DECOY_FORMAT <format>``: the plain eltwise binary kernel runs one more init, with the ALU declared the same way, before its own.
+
+    Both inits have the ALU declared and the init formats equal, no data flows through the first, and the execute must follow the
+    second: the state the first init stored has to be rewritten.
+    """
+
+    decoy_format: DataFormat
+
+    def convert_to_cpp(self) -> str:
+        return f"#define REINIT_DECOY_FORMAT {self.decoy_format.cpp_enum_value}"
+
+
+@dataclass
+class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
+    """``#define ELTWISE_BCAST_HIFI_INIT <broadcast type>``: the binary SFPU kernel runs a Float32 HiFi3 Elwmul broadcast init after its SFPU init.
+
+    The multiply is never issued; the init records its replay body and programs the MOP, which must leave the SFPU body recorded by the
+    SFPU init alone for the SFPU calculate that follows.
+    """
+
+    bcast_hifi_init_type: BroadcastType
+
+    def convert_to_cpp(self) -> str:
+        return f"#define ELTWISE_BCAST_HIFI_INIT ckernel::BroadcastType::{self.bcast_hifi_init_type.value}"
 
 
 @dataclass
@@ -294,6 +404,16 @@ class PER_OPERAND_SRC_FORMATS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define PER_OPERAND_SRC_FORMATS"
+
+
+@dataclass
+class PER_TILE_RECONFIG(TemplateParameter):
+    """Reconfigure the SrcA/SrcB unpack and math formats before every tile, as op-to-op reconfig_data_format does."""
+
+    per_tile_reconfig: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_TILE_RECONFIG" if self.per_tile_reconfig else ""
 
 
 @dataclass
@@ -578,12 +698,20 @@ class RAND_RANGE(TemplateParameter):
 
 @dataclass
 class RAND_SEED(TemplateParameter):
-    """rand PRNG seed; emitted as a macro over the dispatcher default."""
+    """rand seed; emitted as a macro over the dispatcher default."""
 
     rand_seed: int = 0x12345678
 
     def convert_to_cpp(self) -> str:
         return f"#define RAND_SEED {self.rand_seed:#010x}u"
+
+
+@dataclass
+class RAND_NO_INIT(TemplateParameter):
+    """Skip init_rand: rand continues the persistent (GPR) stream, as after ttnn.manual_seed."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define RAND_NO_INIT"
 
 
 @dataclass
@@ -695,6 +823,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
     """Quasar: run exp / square / float ADD through ``calculate_exponential`` / ``calculate_square`` /
     ``calculate_sfpu_binary``, the kernels ``exp_tile`` / ``square_tile`` / ``add_binary_tile`` call
     (HW-implied Dest format), not the op types. Every perf id sets it.
+    Sigmoid and silu go through the init-function overload of ``llk_math_eltwise_unary_sfpu_init``
+    (``sigmoid_init`` as ``init_func``) and ``calculate_sigmoid`` / ``calculate_silu``.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """
@@ -705,6 +835,44 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
         if not self.compute_api_kernels:
             return ""
         return "#define SFPU_COMPUTE_API_KERNELS 1"
+
+
+@dataclass
+class SFPU_OP_TYPES(TemplateParameter):
+    """Quasar: run every op through its op type, with an explicit layout, not through its named kernel
+    (``calculate_*``). An op with no op type does not build. Never together with SFPU_COMPUTE_API_KERNELS.
+
+    A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
+    """
+
+    op_types: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.op_types:
+            return ""
+        return "#define SFPU_OP_TYPES 1"
+
+
+@dataclass
+class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32).
+    ``zero_comp_casts`` picks, of the two op types that compare a sign-magnitude Int32 with zero, the one that
+    casts to two's complement first (op::CompIntZero) over the one that reads the sign-magnitude word
+    (op::ZeroComp).
+
+    Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
+    """
+
+    unary_sign_magnitude: bool = False
+    zero_comp_casts: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.unary_sign_magnitude:
+            return ""
+        lines = ["#define SFPU_UNARY_SIGN_MAGNITUDE 1"]
+        if self.zero_comp_casts:
+            lines.append("#define SFPU_UNARY_ZERO_COMP_CASTS 1")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -789,6 +957,21 @@ class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
 
 
 @dataclass
+class SFPU_INPUT_OFFSET(TemplateParameter):
+    """Dest tile the unary op reads, relative to the one it writes.
+
+    0: in place, on every tile. Otherwise the op runs once per Dest block and writes tile 2
+    (OUT_OF_PLACE_TILE in eltwise_unary_sfpu_test.cpp), which only the llk::sfpu op classes
+    support. A macro for the same reason as :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    input_offset: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_INPUT_OFFSET ({self.input_offset})"
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 
@@ -863,6 +1046,23 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
 
 
 @dataclass
+class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack tilize: run unpack init, one block row and unpack uninit in TILE_LOOP per block row.
+
+    Unpack side of kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm
+    on row-major input); the math datacopy and pack re-init of those calls are not included. The perf
+    ``reinit_per_block`` column is True when the TILE_LOOP times that per-block unpack init/uninit.
+    """
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
+        )
+
+
+@dataclass
 class DISABLE_SRC_ZERO_FLAG(TemplateParameter):
     disable_src_zero_flag: bool
 
@@ -896,6 +1096,28 @@ class SFPU_IMPL(TemplateParameter):
     def convert_to_cpp(self) -> str:
         load_macro = str(self.sfpu_impl == SfpuImpl.LoadMacro).lower()
         return f"constexpr bool SFPU_IMPL_LOADMACRO = {load_macro};"
+
+
+@dataclass
+class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
+    """Emit a #define: SFPNOPs the SrcS SFPU thread issues before each load phase, so the unpack of the
+    slice ahead reaches its SrcS write while the read bank is still held."""
+
+    nops: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SRCS_FORCED_AHEAD_NOPS {self.nops}"
+
+
+@dataclass
+class SRCS_TTI_THREE_PAIRS(TemplateParameter):
+    """Emit a #define: the forced-ahead SrcS add runs the raw TTI add with the three-pair unpack order, whatever
+    impl the add takes by default."""
+
+    tti_three_pairs: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define SRCS_TTI_THREE_PAIRS" if self.tti_three_pairs else ""
 
 
 @dataclass
@@ -1026,6 +1248,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
             [
                 f"constexpr std::uint32_t CUSTOM_MM_NUM_CALLS = {self.num_calls}u;",
                 f"constexpr bool CUSTOM_MM_REARM = {str(self.rearm).lower()};",
+            ]
+        )
+
+
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
             ]
         )
 
@@ -1296,8 +1539,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0
@@ -1433,6 +1675,18 @@ class ENABLE_DIRECT_INDEXING(TemplateParameter):
 
 
 @dataclass
+class MATMUL_TILE_MODE(TemplateParameter):
+    """Run matmul one output tile per call at its own Dest index, as matmul_tiles does, instead of one block per call."""
+
+    matmul_tile_mode: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool MATMUL_TILE_MODE = {str(self.matmul_tile_mode).lower()};"
+        )
+
+
+@dataclass
 class UNPACKER_ENGINE_SEL(TemplateParameter):
     unpacker_engine_sel: UnpackerEngine = UnpackerEngine.UnpA
 
@@ -1441,11 +1695,31 @@ class UNPACKER_ENGINE_SEL(TemplateParameter):
 
 
 @dataclass
+class DENSE_TILES(TemplateParameter):
+    """Reduce writes its result in the compact Dest layout of the tiny output tile."""
+
+    dense_tiles: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool DENSE_TILES = {str(self.dense_tiles).lower()};"
+
+
+@dataclass
 class VECTOR_MODE(TemplateParameter):
     vector_mode: VectorMode = VectorMode.RC
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto VECTOR_MODE = {self.vector_mode.cpp_enum_value};"
+
+
+@dataclass
+class SFPU_DST_TILE_SHAPE(TemplateParameter):
+    """Dest tile shape a Quasar SFPU call addresses its operand tiles by (``ckernel::trisc::DstTileShape``)."""
+
+    sfpu_dst_tile_dims: tuple = (32, 32)
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = {construct_tile_shape(self.sfpu_dst_tile_dims).dst_tile_shape};"
 
 
 @dataclass
@@ -1775,6 +2049,28 @@ class TOPK_XL(TemplateParameter):
         if self.blaze_compat:
             lines.append("#define TOPK_XL_BLAZE_COMPAT 1")
         return "\n".join(lines)
+
+
+@dataclass
+class TOPK_XL_COPY(TemplateParameter):
+    """``topk_xl_test.cpp`` mode knob: ``copy_only`` runs only the topk_xl copy pair
+    (``_llk_unpack_topk_xl_copy_`` + ``_llk_math_topk_xl_copy_``) and packs every copied
+    chunk, so the copy is measured apart from the sort it feeds. Emitted as a define, so the
+    other configs that build that kernel need not carry the knob."""
+
+    copy_only: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
+
+
+@dataclass
+class TOPK_XL_CHECK_COPY_HANDOFF(TemplateParameter):
+    """Makes a copy-only ``topk_xl_test.cpp`` hold back a partial 32-bit tile's padding sources
+    and assert that math has not finished the tile's copy yet."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_CHECK_COPY_HANDOFF 1"
 
 
 @dataclass
@@ -2293,7 +2589,9 @@ class MAX_POOL_CHUNK(RuntimeParameter):
 
 @dataclass
 class SIGN_MAGNITUDE_FORMAT(TemplateParameter):
-    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM."""
+    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM,
+    and with SFPU_OP_TYPES (Quasar) also by bitwise, DIV_INT32, DIV_INT32_FLOOR, FMOD_INT32 and REMAINDER_INT32.
+    """
 
     sign_magnitude: bool = False
 
@@ -2349,6 +2647,55 @@ class TILE_COUNT(RuntimeParameter):
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t TILE_CNT;", "I"
+
+
+@dataclass
+class NUM_EXECUTE_CALLS(RuntimeParameter):
+    """Split the work of a test kernel's op over back to back execute calls.
+
+    The runtime counterpart of CUSTOM_MM_CALLS, which is a build parameter and carries the rearm case
+    of the Blackhole kernel.
+
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
+                           a functional build of the test kernel holds math back before each call,
+                           so the unpacker runs ahead of math and reaches the next call while math is
+                           still on the one before. A perf build has no such wait.
+    ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
+                           calls run between one init and one uninit.
+    """
+
+    num_execute_calls: int = 1
+    init_per_call: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t NUM_EXECUTE_CALLS = {self.num_execute_calls};",
+                f"constexpr bool INIT_PER_CALL = {str(self.init_per_call).lower()};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t NUM_EXECUTE_CALLS;\nbool INIT_PER_CALL;", "I?"
+
+
+@dataclass
+class START_L1_TILE_IDX_0(RuntimeParameter):
+    """The tile of the Input 0 L1 buffer where the op of a test kernel starts to read.
+
+    The kernel passes it as the ``start_l1_tile_idx_0`` of the unpack execute, so a test can put
+    other tiles in front of Input 0 and check that the op starts at the index it is given.
+    """
+
+    start_l1_tile_idx_0: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t START_L1_TILE_IDX_0 = {self.start_l1_tile_idx_0};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t START_L1_TILE_IDX_0;", "I"
 
 
 @dataclass
@@ -2868,7 +3215,9 @@ class WELFORDS(TemplateParameter):
 class TWO_PASS_STATS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_two_pass_quasar_test.cpp.
 
-    two_pass_mode: 0 STREAM, 1 COMBINE, 2 SWITCH; two_pass_finalize: 0 row, 1 raw, 2 split, 3 combined, 4 row w/o mean.
+    two_pass_mode: 0 STREAM, 1 COMBINE, 2 SWITCH, 3 WIDTH_SHARD; two_pass_finalize: 0 row, 1 raw,
+    2 split, 3 combined, 4 row w/o mean. WIDTH_SHARD takes its shard count and per-shard tile
+    counts from two_pass_shard_tiles; two_pass_num_rows then shortens the last shard's last tile.
     """
 
     two_pass_mode: int = 0
@@ -2885,6 +3234,8 @@ class TWO_PASS_STATS(TemplateParameter):
     two_pass_partial_last_tile: bool = False
     two_pass_start_row: int = 0
     two_pass_num_rows: int = 32
+    # WIDTH_SHARD only: tiles each shard folds, in Dest order.
+    two_pass_shard_tiles: tuple[int, ...] = (1,)
 
     def convert_to_cpp(self) -> str:
         def b(value: bool) -> str:
@@ -2905,6 +3256,9 @@ class TWO_PASS_STATS(TemplateParameter):
             f"constexpr bool TWO_PASS_PARTIAL_LAST_TILE = {b(self.two_pass_partial_last_tile)};",
             f"constexpr std::uint32_t TWO_PASS_START_ROW = {self.two_pass_start_row};",
             f"constexpr std::uint32_t TWO_PASS_NUM_ROWS = {self.two_pass_num_rows};",
+            "constexpr std::uint32_t TWO_PASS_SHARD_TILES[] = {"
+            + ", ".join(str(tiles) for tiles in self.two_pass_shard_tiles)
+            + "};",
         ]
         return "\n".join(lines)
 
@@ -3167,3 +3521,13 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reduce_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"

@@ -23,19 +23,30 @@
 #include "internal/local_mem/address_access.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
+// ckernel.h is unusable from a Quasar DM build and Quasar has no load_blocking.
+#include "ckernel.h"
+#endif
 
-// Fill the pad scratchpad with the broadcast packed pad value. The scoped lock's release makes the stores
-// visible to the loop-back NoC reads: on Quasar DM they land in the RISC's caches, and the release flushes
-// them to L1 (it does nothing on WH/BH).
+// Fill the pad scratchpad with the broadcast packed pad value. The loop-back NoC reads take it from L1, so the
+// stores must reach L1 first. On Quasar DM the scoped lock's release flushes them from the RISC's caches. On WH/BH a
+// load waits for an earlier store only if it starts at the same address, so the last word stored is read back.
 inline __attribute__((always_inline)) void fill_pad_with_val(
     const Scratchpad<uint32_t>& pad, const uint32_t num_bytes, const uint32_t val) {
     // Round up so a non-4-byte-aligned tail stick is fully filled (the loop-back read consumes all num_bytes).
     const uint32_t num_words = (num_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
-    const auto pad_lock = pad.scoped_lock(0, num_words);
     volatile tt_l1_ptr uint32_t* ptr = &pad[0];
-    for (uint32_t i = 0; i < num_words; ++i) {
-        ptr[i] = val;
+    {
+        const auto pad_lock = pad.scoped_lock(0, num_words);
+        for (uint32_t i = 0; i < num_words; ++i) {
+            ptr[i] = val;
+        }
     }
+#if !defined(ARCH_QUASAR)
+    if (num_words > 0) {
+        (void)ckernel::load_blocking(ptr + num_words - 1);
+    }
+#endif
 }
 
 // Read multiple input pages for a single stick into L1: (num_pages - 1) full pages followed by a

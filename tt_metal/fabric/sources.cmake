@@ -50,6 +50,7 @@ set(FABRIC_SOURCES
     graph/fabric_wiring_rules.cpp
     graph/logical_graph_lowering.cpp
     graph/logical_graph_validation.cpp
+    graph/ring_lowering.cpp
     graph/channel_graph_lowering.cpp
     graph/physical_graph_lowering.cpp
     graph/graph_fabric_build_session.cpp
@@ -73,9 +74,11 @@ set(FABRIC_SOURCES
     host_rdma/host_rdma.cpp
     host_rdma/host_rdma_client.cpp
     host_rdma/host_rdma_completions.cpp
+    host_rdma/host_rdma_services.cpp
     inter_domain.cpp
     inter_domain_mesh.cpp
     fabric_init.cpp
+    fabric_host_sync.cpp
     fabric_host_utils.cpp
     fabric_switch_manager.cpp
     fabric_telemetry_reader.cpp

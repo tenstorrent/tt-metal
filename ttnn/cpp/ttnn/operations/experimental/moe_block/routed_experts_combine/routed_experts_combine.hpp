@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 
+#include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/sparse_dispatch_2d.hpp"
 #include "device/combine_program.hpp"
 #include "device/routed_experts_combine_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -21,13 +22,13 @@ class MoEBlockResources;
 
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
-// dispatched: the gathered rows [N S, Hr] bf16 row-major (the dispatch's output); counts / regions / token_index /
+// dispatched: packed BFP8 rows from sparse_dispatch_2d; counts / regions / token_index /
 // table / plan: the MoE head's planner outputs; global_expert_ids / gate_up_weights / down_weights: the layer's flat
 // expert (prepared for the plan of this config). Returns y_own [1, 1, S, Hr] bf16 row-major (persistent: the
 // resources' "routed_experts_combine/out"). arena: the block's shared L1 arena (routed_experts_combine_arena_spec; the
 // MoE head ran in it first), else the op allocates one for the call.
 ttnn::Tensor routed_experts_combine(
-    const ttnn::Tensor& dispatched,
+    const sparse_dispatch_2d::PackedExpertRows& dispatched,
     const ttnn::Tensor& counts,
     const ttnn::Tensor& regions,
     const ttnn::Tensor& token_index,

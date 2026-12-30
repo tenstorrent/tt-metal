@@ -1,0 +1,37 @@
+# Exp after a row reduce: exp(0) = 1 shows any datum of tile column 16 the
+# pack mask lets through.
+
+dest_acc: false
+
+operands:
+  - name: "input_A"
+    dims: [32, 32]
+    format: "Float16_b"
+    stimuli: [-1.0, 0.0]
+  - name: "input_B"
+    dims: [32, 32]
+    format: "Float16_b"
+    stimuli: 1.0
+  - name: "reduce_row_exp_out"
+    dims: [32, 32]
+    format: "Float16_b"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_tiles: [1, 1]
+        in0: "input_A"
+        in1: "input_B"
+        operation: "Reduce"
+        reduce_dim: "REDUCE_ROW"
+        reduce_pool: "MAX"
+        unpacker: "ReduceUnpacker"
+        math_fidelity: "LoFi"
+      - type: "UnarySfpu"
+        block_tiles: [1, 1]
+        operation: "Exp"
+        iterations: "tile"
+    pack:
+      - output: "reduce_row_exp_out"
+        block_tiles: [1, 1]
+        packer: "Packer"

@@ -40,7 +40,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */,
             0 /* within_face_16x16_transpose */,
@@ -210,7 +215,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         if constexpr (PACK_RECONFIG == PackReconfig::DataFormat)
         {
-            _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(formats.pack_src, formats.pack_dst, tile_size, FACE_R_DIM, TILE_C_DIM, num_faces);
+            _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
+                formats.pack_src, formats.pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         }
         else if constexpr (PACK_RECONFIG == PackReconfig::Relu)
         {
@@ -223,13 +229,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src,
             formats.pack_dst,
             tile_size,
-            FACE_R_DIM,
-            TILE_C_DIM,
-            num_faces,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
             false /* partial_face */,
-            false /* narrow_tile */,
             RELU_CONFIG /* relu_config */);
-        _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
+        _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(
+            formats.pack_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }

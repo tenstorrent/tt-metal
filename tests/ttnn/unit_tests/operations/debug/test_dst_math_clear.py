@@ -94,15 +94,14 @@ void kernel_main() {
 @pytest.mark.parametrize("full_sync", [False, True], ids=["double_buffered", "single_buffered"])
 def test_dst_math_clear(device, enabled_program_cache, full_sync):
     # Revisit each DST half after both a write and a skipped write, then replay
-    # the cached program. Timing stress is kept out of routine simulator runs.
+    # the cached program. Timing stress is kept out of routine runs.
     _run_dst_math_clear(device, full_sync, math_delay=0, writer_delay=0, iterations=8, repeats=2)
 
 
 @pytest.mark.skipif(
     os.getenv("TT_METAL_DST_MATH_CLEAR_STRESS") != "1",
-    reason="set TT_METAL_DST_MATH_CLEAR_STRESS=1 to run the hardware timing stress test",
+    reason="set TT_METAL_DST_MATH_CLEAR_STRESS=1 to run the timing stress test",
 )
-@pytest.mark.skipif(bool(os.getenv("TT_METAL_SIMULATOR")), reason="timing stress requires hardware")
 @pytest.mark.parametrize("full_sync", [False, True], ids=["double_buffered", "single_buffered"])
 @pytest.mark.parametrize("math_delay,writer_delay", [(0, 0), (64, 0), (0, 256), (64, 256)])
 def test_dst_math_clear_stress(device, enabled_program_cache, full_sync, math_delay, writer_delay):

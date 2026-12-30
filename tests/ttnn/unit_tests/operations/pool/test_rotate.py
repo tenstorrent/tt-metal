@@ -6,7 +6,6 @@ import pytest
 import torch
 import ttnn
 from loguru import logger
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
 
@@ -267,6 +266,61 @@ def test_bilinear_rejects_non_tile_width_channels(device, channels, expect_error
 # ============================================================================
 
 
+@pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize(
+    "input_shape, angle, center, message",
+    [
+        ((1, 16, 16, 32), float("nan"), None, "angle must be finite"),
+        ((1, 16, 16, 32), float("inf"), None, "angle must be finite"),
+        ((1, 16, 16, 32), 30.0, (float("nan"), 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 30.0, (8.0, float("-inf")), "Q16.16 range"),
+        ((1, 16, 16, 32), 0.0, (40000.0, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 0.0, (8.0, -40000.0), "Q16.16 range"),
+        # The center fits, the source coordinates do not
+        ((1, 16, 16, 32), 180.0, (-32766.5, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 180.0, (16384.5, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 180.0, (8.0, 16384.5), "Q16.16 range"),
+        # Only the output coordinates do not fit
+        ((1, 1, 32769, 32), 90.0, None, "Q16.16 range"),
+        ((1, 32769, 1, 32), 90.0, None, "Q16.16 range"),
+    ],
+)
+def test_rejects_fixed_point_overflow(device, input_shape, angle, center, message, interpolation_mode, expect_error):
+    """Test that angles, centers and shapes outside the Q16.16 range of the kernels are rejected."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones(input_shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    with expect_error(RuntimeError, message):
+        ttnn.rotate(ttnn_input, angle=angle, center=center, interpolation_mode=interpolation_mode)
+
+
+@pytest.mark.parametrize("center", [(32700.5, 32700.5), (-32700.5, 32700.5)])
+def test_rotated_offset_overflow_rejected_for_bilinear_only(device, center, expect_error):
+    """Test that a rotated offset outside Q16.16 is rejected for bilinear, whose reader narrows it to int32."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones((1, 16, 16, 32), dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    with expect_error(RuntimeError, "Q16.16 range"):
+        ttnn.rotate(ttnn_input, angle=45.0, center=center, interpolation_mode="bilinear")
+
+    output = ttnn.to_torch(ttnn.rotate(ttnn_input, angle=45.0, center=center, interpolation_mode="nearest"))
+    assert torch.all(output == 0), "Every source pixel is outside the input, expected only fill"
+
+
+@pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize("center", [(16384.0, 8.0), (8.0, 16384.0), (-16375.0, 8.0)])
+def test_far_center_within_fixed_point_range(device, center, interpolation_mode):
+    """Test that far centers whose coordinates still fit Q16.16 are accepted and give only fill."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones((1, 16, 16, 32), dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    output = ttnn.to_torch(ttnn.rotate(ttnn_input, angle=180.0, center=center, interpolation_mode=interpolation_mode))
+    assert torch.all(output == 0), "Every source pixel is outside the input, expected only fill"
+
+
 @pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG])
 def test_memory_configs(device, memory_config):
     """Test different memory configurations."""
@@ -290,7 +344,6 @@ def test_memory_configs(device, memory_config):
     assert comparison_passed, f"Memory config test failed for {memory_config}"
 
 
-@skip_for_blackhole("Incorrect result on BH github issue #36263")
 @pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
 def test_height_sharded_memory(device, interpolation_mode):
     """Test rotation with height and block sharded memory configurations using full grid."""
@@ -327,7 +380,6 @@ def test_height_sharded_memory(device, interpolation_mode):
     assert comparison_passed, f"{interpolation_mode} height sharded memory test failed"
 
 
-@skip_for_blackhole("Incorrect result on BH: https://github.com/tenstorrent/tt-metal/issues/36263")
 @pytest.mark.parametrize(
     "interpolation_mode, input_shape, num_cores, shard_height",
     [
@@ -388,6 +440,44 @@ def test_data_types(device, dtype):
     atol, rtol = get_rotate_tolerances(input_shape, angle, "nearest")
     comparison_passed = torch.allclose(torch_output_nhwc, ttnn_output_torch, atol=atol, rtol=rtol)
     assert comparison_passed, f"Data type test failed for {dtype}"
+
+
+@pytest.mark.parametrize("angle", [0.0, 90.0])
+@pytest.mark.parametrize(
+    "dtype, max_mean_rel_err",
+    [
+        # fp32 must be computed with a 32-bit Dest; a 16-bit Dest gives about 2.8e-3 here.
+        (ttnn.float32, 1.5e-3),
+        # bf16 control
+        (ttnn.bfloat16, 1e-2),
+    ],
+)
+@pytest.mark.parametrize(
+    "input_shape",
+    [
+        (1, 32, 32, 32),
+        # 256 channels are 8 tiles: more than the 4 an fp32 half-sync Dest holds, so this needs dst_full_sync_en.
+        (1, 16, 16, 256),
+    ],
+)
+def test_bilinear_float32_precision(device, angle, dtype, max_mean_rel_err, input_shape):
+    """Bilinear rotation by multiples of 90 degrees selects exact pixels, so only the math precision is measured."""
+    torch.manual_seed(0)
+
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    torch_input_nhwc = torch.rand(input_shape, dtype=torch_dtype) + 0.5
+
+    golden_function = ttnn.get_golden_function(ttnn.rotate)
+    torch_output_nhwc = golden_function(torch_input_nhwc, angle=angle, interpolation_mode="bilinear")
+
+    ttnn_input = ttnn.from_torch(torch_input_nhwc, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, dtype=dtype)
+    ttnn_output = ttnn.rotate(ttnn_input, angle=angle, interpolation_mode="bilinear")
+    ttnn_output_torch = ttnn.to_torch(ttnn_output)
+
+    ref = torch_output_nhwc.double()
+    mean_rel_err = ((ttnn_output_torch.double() - ref).abs().mean() / ref.abs().mean()).item()
+    logger.info(f"mean relative error {mean_rel_err}")
+    assert mean_rel_err < max_mean_rel_err, f"mean relative error {mean_rel_err} for {dtype} angle {angle}"
 
 
 # ============================================================================

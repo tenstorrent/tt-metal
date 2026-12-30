@@ -393,7 +393,7 @@ void RMSNormForwardProgramFactory::override_runtime_arguments(
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx);
     // The reader and the writer run on the same cores.
-    rmsnorm::for_each_core_with_runtime_args(writer_runtime_args, [&](const tt::tt_metal::CoreCoord& core) {
+    ttml::metal::for_each_core_with_runtime_args(writer_runtime_args, [&](const tt::tt_metal::CoreCoord& core) {
         auto& reader_args = reader_runtime_args[core.x][core.y];
         reader_args[kInputAddrIdx] = input_addr;
         reader_args[kGammaAddrIdx] = gamma_addr;

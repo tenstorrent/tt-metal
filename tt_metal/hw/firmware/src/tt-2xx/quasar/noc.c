@@ -518,6 +518,23 @@ void noc_multicast_write_inline_src_include(
     noc_transfer(&transferParams);
 }
 
+// AIHWE-8733: a byte-enable write to a noc2axi target loses every byte after an all-zero 64 B segment that lies
+// between enabled segments, because the bridge counts the enabled segments and not their span. The enabled 64 B
+// segments of a byte-enable mask must therefore be adjacent. be[2 * s] and be[2 * s + 1] hold segment s.
+static bool byte_enable_segments_adjacent(const uint32_t* be) {
+    bool seen = false;
+    bool gap = false;
+    for (int s = 0; s < 4; s++) {
+        const bool enabled = (be[2 * s] | be[(2 * s) + 1]) != 0;
+        if (enabled && gap) {
+            return false;
+        }
+        seen = seen || enabled;
+        gap = gap || (seen && !enabled);
+    }
+    return true;
+}
+
 void noc_copy_word_be(
     uint32_t src_coordinate,
     uint64_t src_addr,
@@ -529,6 +546,9 @@ void noc_copy_word_be(
     uint32_t static_vc,
     uint32_t resp_static_vc,
     uint32_t transaction_id) {
+    if (!byte_enable_segments_adjacent(be)) {
+        __builtin_trap();  // AIHWE-8733
+    }
     // Create TransferParams struct and initialize to zero
     TransferParams transferParams = {0};
 
@@ -563,6 +583,9 @@ void noc_multicast_copy_word_be(
     uint32_t static_vc,
     uint32_t resp_static_vc,
     uint32_t transaction_id) {
+    if (!byte_enable_segments_adjacent(be)) {
+        __builtin_trap();  // AIHWE-8733
+    }
     // Create TransferParams struct and initialize to zero
     TransferParams transferParams = {0};
 

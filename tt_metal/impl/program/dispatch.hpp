@@ -201,6 +201,15 @@ void update_program_dispatch_commands(
     const ProgramDispatchMetadata& dispatch_md,
     ProgramBinaryStatus program_binary_status);
 
+// As above, without RecordProgramMetadata: for a caller that records the metadata itself.
+void update_program_dispatch_commands_without_metadata(
+    detail::ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status);
+
 void update_traced_program_dispatch_commands(
     const TraceNode& node,
     ProgramCommandSequence& cached_program_command_sequence,

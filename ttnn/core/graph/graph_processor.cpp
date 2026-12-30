@@ -32,6 +32,7 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/experimental/kernel_cores.hpp>
 #include <tt-metalium/experimental/op_profiler_support.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
@@ -187,6 +188,27 @@ std::string get_mesh_coordinate_mapping_content() {
     return buffer.str();
 }
 
+std::vector<tt::tt_metal::distributed::MeshDevice*> raw_pointers(
+    const std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>>& devices) {
+    std::vector<tt::tt_metal::distributed::MeshDevice*> pointers;
+    pointers.reserve(devices.size());
+    for (const auto& device : devices) {
+        pointers.push_back(device.get());
+    }
+    return pointers;
+}
+
+// Whether the capture can read this device's allocator. A closed device has none (Device::close resets it), and a mesh
+// with no chips on this host reports itself initialized but throws when its allocator is read. This needs the device
+// object itself to still exist.
+bool has_readable_allocator(const tt::tt_metal::IDevice& device) {
+    if (!device.is_initialized()) {
+        return false;
+    }
+    const auto* mesh_device = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(&device);
+    return mesh_device == nullptr || !mesh_device->is_remote_only();
+}
+
 }  // namespace
 
 namespace ttnn::graph {
@@ -221,6 +243,12 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
     auto device_id = device->id();
     if (captured_device_info.contains(device_id)) {
         return;  // Already captured
+    }
+    // A program can be freed during the capture after its device closed (by Python's garbage collector, say), and its
+    // circular-buffer deallocation reaches here with that device. Such a device isn't recorded, so nodes can name a
+    // device_id with no entry in the report's devices. A device whose object was already destroyed can't be detected.
+    if (!has_readable_allocator(*device)) {
+        return;
     }
 
     // Capture device info now - the device may not be available when report is generated
@@ -262,13 +290,29 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
 
     captured_device_info[device_id] = std::move(info);
 
-    // Store device pointer for buffer page capture (MeshDevice extends IDevice)
+    // Keep a weak handle to a mesh device for reading buffer pages: it can be closed and destroyed before the capture
+    // ends.
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
         dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
     if (mesh_device != nullptr) {
-        captured_mesh_devices.push_back(mesh_device);
+        captured_mesh_devices.push_back(mesh_device->weak_from_this());
     }
+}
+
+std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> GraphProcessor::readable_captured_mesh_devices()
+    const {
+    // A device can be closed or destroyed before the capture ends, as when the report fixture's capture wraps a test
+    // that opens and closes its own device. Reading it then throws, in the middle of a deallocation if that is what is
+    // being tracked.
+    std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> devices;
+    for (const auto& weak_device : captured_mesh_devices) {
+        auto device = weak_device.lock();
+        if (device != nullptr && has_readable_allocator(*device)) {
+            devices.push_back(std::move(device));
+        }
+    }
+    return devices;
 }
 
 void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
@@ -309,8 +353,10 @@ void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
     // (e.g. fold at ps=448 then max_pool2d at ps=128).  Each allocation is
     // recorded with its graph counter so the importer can pick the right version.
     uint64_t addr = buffer->address();
-    if (capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        auto all_pages = ttnn::reports::get_buffer_pages(captured_mesh_devices);
+    const auto readable_devices = capture_detailed_buffer_tracing_ ? readable_captured_mesh_devices()
+                                                                   : decltype(readable_captured_mesh_devices()){};
+    if (!readable_devices.empty()) {
+        auto all_pages = ttnn::reports::get_buffer_pages(raw_pointers(readable_devices));
         std::vector<ttnn::reports::BufferPageInfo> pages_for_addr;
         for (const auto& page : all_pages) {
             if (page.address == addr) {
@@ -599,37 +645,31 @@ bool has_non_tensix_kernels(const tt::tt_metal::Program& program, tt::tt_metal::
 // Rather than widen that boundary for a reporting feature, capture re-derives the answer and is
 // explicit about the cases it cannot.
 //
-// ProgramImpl intersects kernel-group core ranges, which are private; circular buffers are the
-// public proxy for the same compute cores. Dispatch has already enforced that every core of the
-// program belongs to one sub-device by the time capture runs, so a single Tensix match settles the
-// whole program -- including any eth cores it also uses.
+// experimental::GetKernelCores gives the Tensix cores the program runs kernels on, the cores
+// dispatch places it by. Dispatch has already enforced that every core of the program belongs to one
+// sub-device by the time capture runs, so a single Tensix match settles the whole program --
+// including any eth cores it also uses.
 //
 // Two cases resolve to nothing, and both report it rather than guessing:
-//   * A program with no circular buffers on any sub-device's Tensix cores -- an eth-only program,
-//     most likely a CCL op.
-//   * A program whose circular buffers straddle sub-devices, which contradicts the dispatch
-//     invariant and so means the proxy has diverged from kernel groups.
+//   * A program with no kernels on any sub-device's Tensix cores -- an eth-only program, most
+//     likely a CCL op.
+//   * A program whose kernels straddle sub-devices, which contradicts the dispatch invariant.
 //
 // The caller records the execution either way; only the placement is dropped.
 ProgramPlacement resolve_program_placement(
     const tt::tt_metal::Program& program,
     const std::vector<tt::tt_metal::CoreRangeSet>& tensix_cores_by_sub_device,
     tt::tt_metal::distributed::MeshDevice& mesh_device) {
-    // circular_buffers() returns by value, so it is built once rather than per sub-device.
-    const auto circular_buffers = program.circular_buffers();
+    const auto kernel_cores = tt::tt_metal::experimental::GetKernelCores(program);
     std::optional<tt::tt_metal::SubDeviceId> match;
     for (uint32_t index = 0; index < tensix_cores_by_sub_device.size(); ++index) {
-        const auto& sub_device_cores = tensix_cores_by_sub_device[index];
-        for (const auto& circular_buffer : circular_buffers) {
-            if (sub_device_cores.intersection(circular_buffer->core_ranges()).empty()) {
-                continue;
-            }
-            if (match.has_value()) {
-                return {std::nullopt, "its circular buffers straddle more than one sub-device"};
-            }
-            match = tt::tt_metal::SubDeviceId{static_cast<uint8_t>(index)};
-            break;
+        if (tensix_cores_by_sub_device[index].intersection(kernel_cores).empty()) {
+            continue;
         }
+        if (match.has_value()) {
+            return {std::nullopt, "its kernels straddle more than one sub-device"};
+        }
+        match = tt::tt_metal::SubDeviceId{static_cast<uint8_t>(index)};
     }
     if (match.has_value()) {
         return {match, {}};
@@ -637,7 +677,7 @@ ProgramPlacement resolve_program_placement(
     return {
         std::nullopt,
         has_non_tensix_kernels(program, mesh_device) ? "it runs only on non-Tensix cores"
-                                                     : "it allocates no circular buffers to match against"};
+                                                     : "it runs no kernels on a sub-device's Tensix cores"};
 }
 }  // namespace
 
@@ -704,8 +744,8 @@ void track_mesh_workload_execution(
     for (const auto& [coordinate_range, program] : workload.get_programs()) {
         // The default manager makes the whole grid one sub-device, so the answer is 0 with no
         // program inspection at all. This is both the common case and the one ProgramImpl itself
-        // short-circuits, which keeps the proxy in resolve_program_placement off the path that
-        // almost every capture takes.
+        // short-circuits, which keeps the kernel-core lookup in resolve_program_placement off the
+        // path that almost every capture takes.
         ProgramPlacement placement = default_manager
                                          ? ProgramPlacement{tt::tt_metal::SubDeviceId{0}, {}}
                                          : resolve_program_placement(program, tensix_cores_by_sub_device, *mesh_device);
@@ -888,8 +928,11 @@ node_id GraphProcessor::track_function_end_impl() {
     // Snapshot live buffer state after each top-level operation completes.
     // Only collected when detailed buffer tracing is enabled (report/visualization path)
     // to avoid the overhead of iterating all allocated buffers on every operation.
-    if (stacking_level == 1 && capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        per_op_buffers_[function_start_id] = ttnn::reports::get_buffers(captured_mesh_devices);
+    if (stacking_level == 1 && capture_detailed_buffer_tracing_) {
+        const auto readable_devices = readable_captured_mesh_devices();
+        if (!readable_devices.empty()) {
+            per_op_buffers_[function_start_id] = ttnn::reports::get_buffers(raw_pointers(readable_devices));
+        }
     }
 
     return counter;
@@ -1269,8 +1312,10 @@ nlohmann::json GraphProcessor::get_report() const {
     }
 
     // Buffer pages (when detailed buffer report is enabled)
-    if (capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        auto buffer_pages = ttnn::reports::get_buffer_pages(captured_mesh_devices);
+    const auto readable_devices = capture_detailed_buffer_tracing_ ? readable_captured_mesh_devices()
+                                                                   : decltype(readable_captured_mesh_devices()){};
+    if (!readable_devices.empty()) {
+        auto buffer_pages = ttnn::reports::get_buffer_pages(raw_pointers(readable_devices));
         nlohmann::json buffer_pages_json = nlohmann::json::array();
         for (const auto& page : buffer_pages) {
             buffer_pages_json.push_back(

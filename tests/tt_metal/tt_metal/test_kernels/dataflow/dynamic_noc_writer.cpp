@@ -76,8 +76,8 @@ void kernel_main() {
     }
 
     // Test gen_fast
-    constexpr auto s_args = TensorAccessorArgs<3>();
-    const auto s0 = TensorAccessor(s_args, l1_read_addr);
+    const auto s0 =
+        TensorAccessor(tensor_accessor::make_interleaved_dspec</*is_dram=*/false>(), l1_read_addr, page_size);
 
     for (uint32_t i = 0; i < iteration; i ++) {
         uint32_t noc = (i % 2) == 0 ? noc_index : 1-noc_index;

@@ -29,7 +29,7 @@ SOL_KEEP_REFERENCE_DENSE_ENV = "MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE"
 SOL_LENGTH_TENSOR_ENV = "MINIMAX_H3_SOL_LENGTH_TENSOR"
 
 # The sparse op holds at most this many K pieces per shard.
-MAX_K_PIECES_PER_SHARD = 64
+MAX_K_PIECES_PER_SHARD = 128
 
 
 @dataclass(frozen=True)
