@@ -18,8 +18,8 @@ tile 0, up at tile 1). The kernel unpacks both to Dest, runs the swiglu
 inner loop over all 4 faces, and writes the result to Dest tile 2 which is
 packed back out to ``buffer_Res``.
 
-The kernel uses hardware ``SFPNONLINEAR`` EXP/RECIP estimators plus a BF16
-quantized alpha constant (1.702 → 1.703125), so we accept the PCC-based
+The golden is the heavyweight ``Swiglu``. It takes the hardware
+``SFPNONLINEAR`` EXP/RECIP estimators as exact, so we accept the PCC-based
 tolerance used by other sigmoid-family SFPU kernels rather than an exact
 match.
 """
@@ -29,6 +29,12 @@ from enum import Enum
 import pytest
 import torch
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuSpec,
+    Swiglu,
+    get_golden,
+)
 from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
@@ -45,7 +51,11 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -58,41 +68,23 @@ from helpers.test_variant_parameters import (
 )
 from helpers.utils import passed_test
 
-# GPT-OSS swiglu hyperparameters (matching ckernel_sfpu_swiglu.h
-# SwiGLUConfigGPTOSS).
-_SWIGLU_ALPHA = 1.702
-_SWIGLU_CLAMP_LIMIT = 7.0
-
 
 def _swiglu_golden(
     gate: torch.Tensor,
     up: torch.Tensor,
-    output_format: DataFormat,
+    formats: InputOutputFormat,
+    dest_format: DataFormat,
+    unpack_to_dest: bool,
 ) -> torch.Tensor:
-    """
-    Numpy/torch reference implementation of GPT-OSS swiglu. Matches the math
-    in ckernel_sfpu_swiglu.h:
-
-        gate_c = min(gate, +L)
-        up_c   = clip(up, -L, +L)
-        out    = (up_c + 1) * gate_c * sigmoid(alpha * gate_c)
-
-    where L = 7.0 and alpha = 1.702.
-
-    Computation is done in float32 then cast to the output format.
-    """
-    torch_out_dtype = format_dict[output_format]
-    gate_f = gate.to(torch.float32)
-    up_f = up.to(torch.float32)
-
-    gate_c = torch.minimum(gate_f, torch.tensor(_SWIGLU_CLAMP_LIMIT))
-    up_c = torch.clamp(up_f, -_SWIGLU_CLAMP_LIMIT, _SWIGLU_CLAMP_LIMIT)
-
-    # Numerically stable sigmoid via torch.sigmoid (equivalent to 1/(1+e^-x)).
-    sig = torch.sigmoid(_SWIGLU_ALPHA * gate_c)
-
-    result = (up_c + 1.0) * gate_c * sig
-    return result.to(torch_out_dtype)
+    """The swiglu result tile, as the heavyweight golden models the kernel."""
+    return get_golden(SfpuSpec(Swiglu(), unpack_to_dest=unpack_to_dest), QUASAR).run(
+        [gate, up],
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        num_faces=4,
+    )
 
 
 # Deterministic boundary / corner-case (gate, up) pairs that exercise every
@@ -296,12 +288,14 @@ def test_sfpu_swiglu_quasar(format_variant, distribution):
     # Rebuild the combined input tensor with our crafted (gate, up) values.
     combined_input = torch.cat([gate, up]).to(format_dict[formats.input_format])
 
-    # Compute the golden on CPU: element-wise swiglu of (gate, up).
-    golden_tile = _swiglu_golden(gate, up, formats.output_format)
-    # Golden is a single tile's worth of elements.
-    golden_tensor = golden_tile.flatten().to(format_dict[formats.output_format])
-
     unpack_to_dest = format_variant.unpack_to_dest
+
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+    golden_tensor = None
+    if should_compute_direct_golden():
+        golden_tensor = _swiglu_golden(
+            gate, up, formats, format_variant.sfpu_src, unpack_to_dest
+        )
 
     configuration = TestConfig(
         "sources/quasar/sfpu_swiglu_quasar_test.cpp",
@@ -430,13 +424,16 @@ def test_sfpu_swiglu_nan_inf_quasar():
     up_f = up.to(format_dict[formats.input_format])
     combined_input = torch.cat([gate_f, up_f]).to(format_dict[formats.input_format])
 
-    # Golden: torch swiglu propagates NaN naturally.
-    golden_tile = _swiglu_golden(gate_f, up_f, formats.output_format)
-    golden_tensor = golden_tile.flatten().to(format_dict[formats.output_format])
-
     unpack_to_dest = formats.input_format.is_32_bit() == (
         dest_acc == DestAccumulation.Yes
     )
+
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+    golden_tensor = None
+    if should_compute_direct_golden():
+        golden_tensor = _swiglu_golden(
+            gate_f, up_f, formats, DataFormat.Float32, unpack_to_dest
+        )
 
     configuration = TestConfig(
         "sources/quasar/sfpu_swiglu_quasar_test.cpp",
