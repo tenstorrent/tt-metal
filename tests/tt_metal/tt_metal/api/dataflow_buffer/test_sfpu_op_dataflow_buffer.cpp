@@ -1556,8 +1556,6 @@ protected:
     void TearDown() override { devices_.clear(); }
 };
 
-}  // namespace
-
 TEST_P(SfpuOpTag, Run) {
     try {
         run_sfpu_op_dfb_case(*devices_.front(), GetParam().run);
@@ -1570,5 +1568,7 @@ TEST_P(SfpuOpTag, Run) {
 INSTANTIATE_TEST_SUITE_P(SfpuOpTags, SfpuOpTag, ::testing::ValuesIn(sfpu_op_tag_cases()), [](const auto& info) {
     return info.param.name;
 });
+
+}  // namespace
 
 }  // namespace tt::tt_metal
