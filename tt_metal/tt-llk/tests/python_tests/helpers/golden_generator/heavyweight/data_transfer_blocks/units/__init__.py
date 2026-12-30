@@ -9,11 +9,13 @@ architecture is assembled from units rather than subclassed (:mod:`..arch`).
 behaviour of a single unit and nothing else uses it, so it sits next to that
 unit. Modules that more than one unit needs live at the package root.
 
-There is no SFPU unit: nothing in this golden models the SFPU.
+Only Quasar has an :class:`.Sfpu`, and it models the instructions the ported
+SFPU ops use, not the whole instruction set.
 """
 
 from .fpu import Fpu
 from .pack import Pack
+from .sfpu import Sfpu
 from .unpack import Unpack
 
-__all__ = ["Fpu", "Pack", "Unpack"]
+__all__ = ["Fpu", "Pack", "Sfpu", "Unpack"]

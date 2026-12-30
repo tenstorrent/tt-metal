@@ -22,6 +22,8 @@ from helpers.llk_params import (
     Transpose,
 )
 
+from .pipelines.sfpu import SfpuOp
+
 if TYPE_CHECKING:
     from .arch import ArchProfile
     from .golden import Golden
@@ -39,6 +41,7 @@ class Op(Enum):
     Matmul = auto()
     EltwiseBinaryReuseDest = auto()
     Reduce = auto()
+    Sfpu = auto()
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,20 @@ class ReduceSpec:
         )
 
 
+@dataclass(frozen=True)
+class SfpuSpec:
+    """``Op.Sfpu``. `op` runs on each tile in Dest, between the copy into Dest
+    and the pack. `unpack_to_dest` is the harness's flag: True unpacks straight
+    to Dest, and False goes through SrcA, as the kernel's A2D datacopy does."""
+
+    op: SfpuOp
+    unpack_to_dest: bool = True
+    OP: ClassVar[Op] = Op.Sfpu
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.op, arch=arch, unpack_to_dest=self.unpack_to_dest)
+
+
 #: One spec per operation, naming its arguments with their types.
 OP_SPECS = (
     DataCopySpec,
@@ -154,10 +171,16 @@ OP_SPECS = (
     MatmulSpec,
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
+    SfpuSpec,
 )
 
 OpSpec = Union[
-    DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec, ReduceSpec
+    DataCopySpec,
+    EltwiseBinarySpec,
+    MatmulSpec,
+    EltwiseBinaryReuseDestSpec,
+    ReduceSpec,
+    SfpuSpec,
 ]
 
 
@@ -170,4 +193,5 @@ __all__ = [
     "Op",
     "OpSpec",
     "ReduceSpec",
+    "SfpuSpec",
 ]

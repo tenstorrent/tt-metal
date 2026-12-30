@@ -39,6 +39,15 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
     to_dest_storage,
     truncate_mantissa,
 )
+from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import (
+    AbsMod1,
+    CastMod1,
+    EnccMod1,
+    GtMod1,
+    Mod0,
+    RoundingMode,
+    StochRndMod1,
+)
 from helpers.llk_params import (
     DestAccumulation,
     MathFidelity,
@@ -46,6 +55,7 @@ from helpers.llk_params import (
     PackerReluType,
     StochasticRounding,
     Transpose,
+    format_dict,
 )
 from helpers.tilize_untilize import untilize_block
 
@@ -1249,3 +1259,202 @@ def test_only_quasar_schedules_phases_by_format(blocks):
             MathFidelity.HiFi4, DataFormat.Float16_b, DataFormat.Float16_b
         )
     ) == list(range(4))
+
+
+# ----------------------------------------------------------------------
+# SFPU
+# ----------------------------------------------------------------------
+
+
+def _vector_unit(passes=1):
+    """A reset Vector Unit on an empty Dst."""
+    dst = QUASAR.sfpu_dst()
+    return dst, QUASAR.sfpu_vector_unit(dst, passes)
+
+
+def _lane0(vu, vd=0):
+    return vu.lreg[vd][0, 0].item()
+
+
+@pytest.mark.parametrize(
+    "dest_format, values",
+    [
+        (DataFormat.Float32, [1.0, -2.5, 3.0e-38, float("inf")]),
+        (DataFormat.Float16_b, [1.0, -2.5, 0.0078125, -0.0]),
+        (DataFormat.Int32, [0, -1, 2**31 - 1, -(2**31)]),
+        (DataFormat.Int16, [0, -1, 32767, -32767]),
+        (DataFormat.UInt16, [0, 1, 65535, 40000]),
+        (DataFormat.Int8, [0, -1, 127, -127]),
+        (DataFormat.UInt8, [0, 1, 255, 128]),
+    ],
+)
+def test_dst_reads_back_the_values_written(dest_format, values):
+    dst = QUASAR.sfpu_dst()
+    tile = torch.tensor(values * 4, dtype=format_dict[dest_format])
+    dst.write_values(tile, dest_format)
+    assert torch.equal(dst.read_values(dest_format, 16), tile)
+
+
+def test_dst_refuses_a_read_in_a_format_no_store_left():
+    dst = QUASAR.sfpu_dst()
+    dst.write_values(torch.ones(16), DataFormat.Float32)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Dest holds"
+    ):  # allow-pytest.raises: host-only test
+        dst.read_values(DataFormat.Int32, 16)
+
+
+def test_sfpload_reads_four_rows_of_alternate_columns():
+    """Lane L reads row L // 8 and column 2 * (L % 8), plus one at address 2."""
+    dst, vu = _vector_unit(passes=2)
+    dst.write_values(torch.arange(64, dtype=torch.int32), DataFormat.Int32)
+    vu.sfpload(0, Mod0.INT32, torch.tensor([0, 2]))
+    lanes = torch.arange(32)
+    even = (lanes // 8) * 16 + (lanes % 8) * 2
+    assert vu.lreg[0][0].tolist() == even.tolist()
+    assert vu.lreg[0][1].tolist() == (even + 1).tolist()
+
+
+def test_sfpload_in_mode_srcb_takes_the_format_dest_holds():
+    dst, vu = _vector_unit()
+    dst.write_values(torch.full((16,), 1.5, dtype=torch.bfloat16), DataFormat.Float16_b)
+    vu.sfpload(0, Mod0.SRCB, torch.tensor([0]))
+    assert _lane0(vu) == 1.5
+
+
+def test_sfpload_refuses_a_mode_that_reads_another_format():
+    dst, vu = _vector_unit()
+    dst.write_values(torch.ones(16), DataFormat.Float32)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not modelled"
+    ):  # allow-pytest.raises: host-only test
+        vu.sfpload(0, Mod0.INT32, torch.tensor([0]))
+
+
+def test_sfpstore_of_bf16_truncates():
+    """1 + 2**-7 + 2**-8 + 2**-20 is above the tie, so rounding would go up. The
+    store keeps the top 16 bits, 1 + 2**-7."""
+    dst, vu = _vector_unit()
+    vu.lreg[0] = 1.0 + 2**-7 + 2**-8 + 2**-20
+    vu.sfpstore(0, Mod0.BF16, torch.tensor([0]))
+    assert dst.read_values(DataFormat.Float16_b, 16)[0].item() == 1.0 + 2**-7
+
+
+def test_sfpstore_of_fp32_flushes_a_denormal_to_a_signed_zero():
+    dst, vu = _vector_unit()
+    vu.lreg[0] = -(2.0**-130)
+    vu.sfpstore(0, Mod0.FP32, torch.tensor([0]))
+    stored = dst.read_values(DataFormat.Float32, 16)[0]
+    assert stored.item() == 0.0 and bool(torch.signbit(stored))
+
+
+@pytest.mark.parametrize(
+    "mode, dest_format, value, expected",
+    [
+        (Mod0.UINT16, DataFormat.UInt16, 70000, 70000 - 65536),
+        (Mod0.INT16, DataFormat.Int16, -40000, -(40000 - 32768)),
+        (Mod0.UINT8, DataFormat.UInt8, 300, 300 - 256),
+        (Mod0.INT8, DataFormat.Int8, -130, -2),
+    ],
+)
+def test_sfpstore_of_a_narrow_integer_wraps_rather_than_saturating(
+    mode, dest_format, value, expected
+):
+    """A signed store keeps the sign and the low bits of the magnitude, and
+    Dest then holds the store's format."""
+    dst, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.sfpstore(0, mode, torch.tensor([0]))
+    assert dst.read_values(dest_format, 16)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "value, mode, expected",
+    [
+        (0.5, StochRndMod1.FP32_TO_UINT16, 0),
+        (3.5, StochRndMod1.FP32_TO_UINT16, 4),
+        (2.503, StochRndMod1.FP32_TO_UINT16, 3),
+        (65535.5, StochRndMod1.FP32_TO_UINT16, 65535),
+        (float("inf"), StochRndMod1.FP32_TO_UINT16, 65535),
+        (float("nan"), StochRndMod1.FP32_TO_UINT16, 0),
+        (-200.0, StochRndMod1.FP32_TO_INT8, -127),
+        (-2.5, StochRndMod1.FP32_TO_INT16, -2),
+        (-7.0, StochRndMod1.FP32_TO_UINT8, 7),
+    ],
+)
+def test_sfpstochrnd_float_to_int_rounds_to_nearest_even_and_saturates(
+    value, mode, expected
+):
+    """Int8 stops at -127, as the register is sign-magnitude. An unsigned
+    result drops the sign, which is why the kernel takes a ReLU first."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.sfpstochrnd(RoundingMode.NEAREST, 0, 9, 0, 1, mode)
+    assert _lane0(vu, 1) == expected
+
+
+def test_sfpstochrnd_to_fp16b_rounds_ties_to_even():
+    """257 and 259 are bf16 ties, which go to 256 and 260."""
+    _, vu = _vector_unit(passes=2)
+    vu.lreg[0][0] = 257.0
+    vu.lreg[0][1] = 259.0
+    vu.sfpstochrnd(RoundingMode.NEAREST, 0, 9, 0, 0, StochRndMod1.FP32_TO_FP16B)
+    assert vu.lreg[0][:, 0].tolist() == [256.0, 260.0]
+
+
+@pytest.mark.parametrize(
+    "value, mode, expected",
+    [
+        (2**24 + 1, CastMod1.SM32_TO_FP32_RNE, 2.0**24),
+        (2**24 + 3, CastMod1.SM32_TO_FP32_RNE, 2.0**24 + 4),
+        (-5, CastMod1.SM32_TO_FP32_RNE, -5.0),
+        (-5, CastMod1.SM32_TO_INT32, -5),
+        (-(2**31), CastMod1.INT32_TO_SM32, -(2**31 - 1)),
+        (32767.5, CastMod1.FP32_TO_SM32_RNE, 32768),
+        (-1.0e10, CastMod1.FP32_TO_SM32_RNE, -(2**31 - 1)),
+        (float("nan"), CastMod1.FP32_TO_SM32_RNE, 2**31 - 1),
+    ],
+)
+def test_sfpcast_converts_as_quasar_does(value, mode, expected):
+    _, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.sfpcast(0, 1, mode)
+    assert _lane0(vu, 1) == expected
+
+
+def test_sfpabs_saturates_the_most_negative_integer():
+    _, vu = _vector_unit()
+    vu.lreg[0] = -(2**31)
+    vu.sfpabs(0, 1, AbsMod1.INT)
+    vu.sfpabs(0, 2, AbsMod1.FLOAT)
+    assert _lane0(vu, 1) == 2**31 - 1
+    assert _lane0(vu, 2) == 2**31
+
+
+def test_lanes_follow_their_flags_once_enabled():
+    """The kernel's v_if(value < 0) { value = 0 }: SFPGT sets the flags, the
+    SFPMOV writes only flagged lanes, and SFPENCC sets every flag again."""
+    _, vu = _vector_unit()
+    vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    vu.lreg[0] = torch.where(torch.arange(32) % 2 == 0, -3.0, 4.0)
+    vu.sfpgt(0, 9, GtMod1.SET_CC)
+    vu.sfpmov(9, 0, 0)
+    vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    assert vu.lreg[0][0, :4].tolist() == [0, 4, 0, 4]
+    assert bool(vu.lane_enabled().all())
+
+
+def test_sfpu_rounding_with_the_prng_is_refused():
+    _, vu = _vector_unit()
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="PRNG"
+    ):  # allow-pytest.raises: host-only test
+        vu.sfpstochrnd(RoundingMode.STOCH, 0, 9, 0, 0, StochRndMod1.FP32_TO_INT8)
+
+
+@pytest.mark.parametrize("blocks", [WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_only_quasar_models_the_sfpu(blocks):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SFPU is not modelled"
+    ):  # allow-pytest.raises: host-only test
+        blocks.sfpu_dst()
