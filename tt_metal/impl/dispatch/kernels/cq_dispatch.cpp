@@ -581,8 +581,23 @@ void process_write_linear(uint32_t num_mcast_dests) {
         uint32_t available_data = dispatch_cb_reader.wait_for_available_data_and_release_old_pages(data_ptr);
         uint32_t xfer_size = length > available_data ? available_data : length;
 #endif
-        uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE);
-        auto write_block = [&](uint32_t num_dests) {
+        if (per_die) {
+            const uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE);
+            cq_mcast_for_each_die(
+                cq_mcast_noc_addr(dst_noc, 0), num_mcast_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                    cq_noc_async_write_with_state<CQ_NOC_sNdl, CQ_NOC_WAIT, CQ_NOC_send>(0, die_dst, 0, die_dests);
+                    cq_noc_async_write_with_state_any_len<
+                        /*write_last_packet=*/true,
+                        /*update_counters=*/false,
+                        CQ_NOC_WAIT,
+                        NCRISC_WR_CMD_BUF,
+                        /*flush_last_transfer=*/false,
+                        CQ_NOC_SEND,
+                        /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, die_dests, noc_index);
+                    noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
+                    noc_increment_nonposted_writes_acked(noc_index, die_dests * num_noc_packets_written);
+                });
+        } else {
             // This handler owns MID: wwrite_init_state programmed it from the same dst_addr, so reprogramming it
             // per burst is what keeps a destination that crosses 4GB from writing into the previous window.
             cq_noc_async_write_with_state_any_len<
@@ -592,19 +607,11 @@ void process_write_linear(uint32_t num_mcast_dests) {
                 NCRISC_WR_CMD_BUF,
                 /*flush_last_transfer=*/false,
                 CQ_NOC_SEND,
-                /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, num_dests, noc_index);
+                /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, num_mcast_dests, noc_index);
             // Increment counters based on the number of packets that were written
+            uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE);
             noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
-            noc_increment_nonposted_writes_acked(noc_index, num_dests * num_noc_packets_written);
-        };
-        if (per_die) {
-            cq_mcast_for_each_die(
-                cq_mcast_noc_addr(dst_noc, 0), num_mcast_dests, [&](uint64_t die_dst, uint32_t die_dests) {
-                    cq_noc_async_write_with_state<CQ_NOC_sNdl, CQ_NOC_WAIT, CQ_NOC_send>(0, die_dst, 0, die_dests);
-                    write_block(die_dests);
-                });
-        } else {
-            write_block(num_mcast_dests);
+            noc_increment_nonposted_writes_acked(noc_index, num_mcast_dests * num_noc_packets_written);
         }
         length -= xfer_size;
         data_ptr += xfer_size;
@@ -729,16 +736,6 @@ __attribute__((noinline)) void process_write_paged() {
     cmd_ptr = data_ptr;
 }
 
-// A packed multicast write splits per die like every dispatcher multicast; a unicast write goes out as is.
-template <bool mcast, typename WriteFn>
-FORCE_INLINE void write_packed_per_die(uint64_t dst, uint32_t num_dests, WriteFn write) {
-    if constexpr (mcast) {
-        cq_mcast_for_each_die(dst, num_dests, write);
-    } else {
-        write(dst, num_dests);
-    }
-}
-
 // Packed write command
 // Layout looks like:
 //   - CQDispatchCmd struct
@@ -817,13 +814,21 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
             dispatch_cb_reader.get_cb_page_and_release_pages(data_ptr, [&](bool will_wrap) {
                 orphan_size = dispatch_cb_reader.available_bytes(data_ptr);
                 if (orphan_size != 0) {
-                    write_packed_per_die<mcast>(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                    if constexpr (mcast && cq_multi_die) {
+                        cq_mcast_for_each_die(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                            wait_for_barrier();
+                            cq_noc_async_write_with_state<CQ_NOC_SNdL>(
+                                static_cast<uint32_t>(data_ptr), die_dst, orphan_size, die_dests);
+                            writes++;
+                            mcasts += die_dests;
+                        });
+                    } else {
                         wait_for_barrier();
                         cq_noc_async_write_with_state<CQ_NOC_SNdL>(
-                            static_cast<uint32_t>(data_ptr), die_dst, orphan_size, die_dests);
+                            static_cast<uint32_t>(data_ptr), dst, orphan_size, num_dests);
                         writes++;
-                        mcasts += die_dests;
-                    });
+                        mcasts += num_dests;
+                    }
                     if (!will_wrap) {
                         data_ptr += orphan_size;
                     }
@@ -840,23 +845,28 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
             // overhead in the common case.
             if (orphan_size != 0) {
                 uint32_t remainder_xfer_size = xfer_size - orphan_size;
-                write_packed_per_die<mcast>(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
-                    wait_for_barrier();
-#if defined(NOC_DIE_ROW_PITCH)
+                if constexpr (mcast && cq_multi_die) {
                     // The orphan writes left the coordinates at the last die's, so each die's piece sets its own.
-                    cq_noc_async_write_with_state<CQ_NOC_SNDL>(
-                        static_cast<uint32_t>(data_ptr), die_dst + orphan_size, remainder_xfer_size, die_dests);
-#else
+                    cq_mcast_for_each_die(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                        wait_for_barrier();
+                        cq_noc_async_write_with_state<CQ_NOC_SNDL>(
+                            static_cast<uint32_t>(data_ptr), die_dst + orphan_size, remainder_xfer_size, die_dests);
+                        writes++;
+                        mcasts += die_dests;
+                    });
+                    // Reset values expected below
+                    cq_noc_async_write_with_state<CQ_NOC_snDL, CQ_NOC_WAIT, CQ_NOC_send>(0, dst, xfer_size, num_dests);
+                } else {
                     // Creating full NOC addr not needed as we are not programming the noc coords
                     uint32_t remainder_dst_addr = dst_addr + orphan_size;
+                    wait_for_barrier();
                     cq_noc_async_write_with_state<CQ_NOC_SnDL>(
-                        static_cast<uint32_t>(data_ptr), remainder_dst_addr, remainder_xfer_size, die_dests);
-#endif
+                        static_cast<uint32_t>(data_ptr), remainder_dst_addr, remainder_xfer_size, num_dests);
+                    // Reset values expected below
+                    cq_noc_async_write_with_state<CQ_NOC_snDL, CQ_NOC_WAIT, CQ_NOC_send>(0, dst, xfer_size, num_dests);
                     writes++;
-                    mcasts += die_dests;
-                });
-                // Reset values expected below
-                cq_noc_async_write_with_state<CQ_NOC_snDL, CQ_NOC_WAIT, CQ_NOC_send>(0, dst, xfer_size, num_dests);
+                    mcasts += num_dests;
+                }
 
                 count--;
                 data_ptr += stride - orphan_size;
@@ -865,12 +875,20 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
             }
         }
 
-        write_packed_per_die<mcast>(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+        if constexpr (mcast && cq_multi_die) {
+            cq_mcast_for_each_die(dst, num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+                wait_for_barrier();
+                cq_noc_async_write_with_state<CQ_NOC_SNdl>(
+                    static_cast<uint32_t>(data_ptr), die_dst, xfer_size, die_dests);
+                writes++;
+                mcasts += die_dests;
+            });
+        } else {
             wait_for_barrier();
-            cq_noc_async_write_with_state<CQ_NOC_SNdl>(static_cast<uint32_t>(data_ptr), die_dst, xfer_size, die_dests);
+            cq_noc_async_write_with_state<CQ_NOC_SNdl>(static_cast<uint32_t>(data_ptr), dst, xfer_size, num_dests);
             writes++;
-            mcasts += die_dests;
-        });
+            mcasts += num_dests;
+        }
 
         count--;
         data_ptr += stride;

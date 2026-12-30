@@ -209,6 +209,13 @@ FORCE_INLINE bool cq_mcast_spans_dies(uint64_t dst) {
 }
 #endif
 
+// True on a package of several dies, where a multicast rectangle can span dies.
+#if defined(NOC_DIE_ROW_PITCH)
+constexpr bool cq_multi_die = true;
+#else
+constexpr bool cq_multi_die = false;
+#endif
+
 // Calls write(die_dst, die_num_dests) once per die when the multicast rectangle in dst spans the dies of a
 // multi-die package, with the rectangle clipped to that die and its share of num_dests. Otherwise calls it once
 // with the caller's values, which is all a single-die build compiles.
