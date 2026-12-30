@@ -128,6 +128,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h"
 #undef DST_ACCUM_MODE
 
+namespace ckernel::sfpu
+{
+template <bool SCALE_EN, bool fp32_dest>
+inline void sdpa_exp_unclamped_under_test(const std::uint32_t exp_base_scale_factor)
+{
+    if constexpr (!fp32_dest)
+    {
+        calculate_sdpa_exp_unclamped<SCALE_EN, false>(exp_base_scale_factor);
+    }
+    else
+    {
+        static_assert(!SCALE_EN, "the FP32 Dest run is unscaled: it only exposes the store rounding");
+        for (int d = 0; d < 8; d++) // 8 SFPU slots per face, as in calculate_sdpa_exp_unclamped
+        {
+            const sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::dst_reg[0]       = _sfpu_exp_21f_bf16_lower_clamp_only_<true>(val);
+            sfpi::dst_reg++;
+        }
+    }
+}
+} // namespace ckernel::sfpu
+
 using namespace ckernel;
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -178,7 +200,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_UNARY_CALL(
                         DST_SYNC,
                         is_fp32_dest_acc_en,
-                        calculate_sdpa_exp_unclamped,
+                        sdpa_exp_unclamped_under_test,
                         (SFPU_SCALE_EN, is_fp32_dest_acc_en),
                         0 /* dst_index */,
                         VectorMode::RC,
