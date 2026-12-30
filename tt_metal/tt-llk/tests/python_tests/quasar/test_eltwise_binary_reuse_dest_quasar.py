@@ -16,8 +16,10 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    Op,
+    Dest,
+    EltwiseBinaryReuseDestSpec,
     Reg,
+    ReuseDestLayout,
     Step,
     get_golden,
 )
@@ -76,6 +78,16 @@ REUSE_DEST_FORMATS = input_output_formats(
 #: the emulator rather than a card and never re-taken by CI. Treat a failure
 #: here as a question for silicon, and widen the set only after a hardware run.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
+
+#: The (op, reuse type) pairs whose one-step LoFi gate was also measured on a 32-bit
+#: Dest, by test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar. Any other pair
+#: on a 32-bit Dest keeps the tolerance until a hardware run measures it.
+ULP_GATED_32BIT_DEST_OPS = frozenset(
+    {
+        (MathOperation.Elwadd, EltwiseBinaryReuseDestType.DEST_TO_SRCA),
+        (MathOperation.Elwsub, EltwiseBinaryReuseDestType.DEST_TO_SRCA),
+    }
+)
 
 # 32x32 is the pre-existing shape and the no-regression guard.
 BASELINE_TILE_DIMENSIONS = (32, 32)
@@ -162,7 +174,7 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     )
 
 
-def _dest_to_srca_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None):
+def _dest_to_srca_unnarrowed(cfg, source=Dest(), into=Reg.SRC_A, src_format=None):
     """A golden Dest-to-SrcA step that keeps every Dest bit, where the move keeps what a source register holds."""
 
     def run(regs):
@@ -289,7 +301,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
-            Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
+            EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
         )
         # Packed once and shared, as the eltwise and matmul tests do. The
         # golden reads these images and the StimuliConfig writes the same bytes
@@ -314,8 +326,9 @@ def test_eltwise_binary_reuse_dest_quasar(
                 )
             ),
             dest_acc=dest_acc,
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
@@ -408,11 +421,17 @@ def test_eltwise_binary_reuse_dest_quasar(
 
     # LoFi runs bit exact here, and the 5% tolerance it replaces would pass a
     # device that zeroed every datum below 0.05. HiFi keeps the tolerance,
-    # since its fidelity phases drift tens of steps.
+    # since its fidelity phases drift tens of steps. A 32-bit Dest feeds the
+    # reused operand back as Tf32, so there the gate covers only the pairs
+    # measured that way (see ULP_GATED_32BIT_DEST_OPS).
     max_ulp = (
         1
         if math_fidelity == MathFidelity.LoFi
         and formats.input_format in ULP_GATED_INPUT_FORMATS
+        and (
+            dest_acc == DestAccumulation.No
+            or (mathop, reuse_dest_type) in ULP_GATED_32BIT_DEST_OPS
+        )
         else None
     )
     if unnarrowed_tensor is not None:
@@ -513,12 +532,27 @@ REUSE_DEST_WIDE_DEST_FORMATS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
 
+#: Elwmul at the fidelities whose phase schedule the 32-bit Dest changes. Add and sub run no
+#: fidelity phases, so they take LoFi; they cover the plain 32-bit Dest add/sub, which the
+#: 16-bit sweeps above cannot reach for Float32 -> Float32.
+REUSE_DEST_WIDE_DEST_MUL_FIDELITIES = [
+    MathFidelity.HiFi2,
+    MathFidelity.HiFi3,
+    MathFidelity.HiFi4,
+]
+
+
+def wide_dest_math_fidelities(formats, mathop) -> list:
+    if mathop == MathOperation.Elwmul:
+        return REUSE_DEST_WIDE_DEST_MUL_FIDELITIES
+    return get_valid_math_fidelities(formats, mathop)
+
 
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_WIDE_DEST_FORMATS,
-    mathop=[MathOperation.Elwmul],
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    mathop=REUSE_DEST_MATH_OPS,
+    math_fidelity=wide_dest_math_fidelities,
     reuse_dest_type=[
         EltwiseBinaryReuseDestType.DEST_TO_SRCA,
         EltwiseBinaryReuseDestType.DEST_TO_SRCB,

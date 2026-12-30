@@ -2,8 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import ttnn
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
+from models.experimental.swin_s.common import SWIN_S_MATH_FIDELITY
 
 
 class Conv:
@@ -56,7 +59,7 @@ class Conv:
 
         compute_config = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_fidelity=SWIN_S_MATH_FIDELITY,
             fp32_dest_acc_en=False,
             packer_l1_acc=False,
             math_approx_mode=True,
@@ -104,6 +107,148 @@ class Conv:
         del _out_height, _out_width
 
         return output_tensor
+
+
+def matmul_compute_config():
+    """Compute config of the model's matmuls, at SWIN_S_MATH_FIDELITY."""
+    return ttnn.WormholeComputeKernelConfig(math_fidelity=SWIN_S_MATH_FIDELITY)
+
+
+def largest_divisor_at_most(n, limit):
+    """Largest divisor of ``n`` that is at most ``limit``."""
+    for d in range(min(n, limit), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def fits_in_l1(device, shard_bytes):
+    """Whether a core's shard takes at most a quarter of its L1, leaving room for the op's other buffers."""
+    return shard_bytes <= ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank // 4
+
+
+def activation_memory_config(device, tokens, channels):
+    """Memory config of the model's interleaved activations: L1 when the largest one fits, DRAM otherwise.
+
+    The largest activation is the first stage's MLP hidden layer: ``tokens`` rows of 4 * ``channels`` bfloat16
+    values, with the tokens counted over the padded windows. (The qkv output is 3 * ``channels`` wide with each
+    49-token window padded to 64 rows, so it stays below that.) Interleaved, it spreads over every core's L1.
+    """
+    grid = device.compute_with_storage_grid_size()
+    largest_activation_bytes = tokens * 4 * channels * 2
+    if fits_in_l1(device, largest_activation_bytes // (grid.x * grid.y)):
+        return ttnn.L1_MEMORY_CONFIG
+    return ttnn.DRAM_MEMORY_CONFIG
+
+
+def model_memory_config(device, resolution=(224, 224), patch_size=4, window_size=7, embed_dim=96):
+    """The memory config TtSwinTransformer gives the activations of every stage at resolution: the first stage's
+    activation_memory_config, with its tokens counted over the padded windows. The defaults are Swin-S's."""
+    rows = math.ceil(resolution[0] / patch_size / window_size) * window_size
+    cols = math.ceil(resolution[1] / patch_size / window_size) * window_size
+    return activation_memory_config(device, rows * cols, embed_dim)
+
+
+def input_memory_config(device, shape):
+    """Memory config of the NCHW row-major input image.
+
+    The N * C * H rows are height-sharded over the largest number of cores that divides them, or the image goes to
+    DRAM when a core's shard does not fit in L1.
+    """
+    n, c, h, w = shape
+    grid = device.compute_with_storage_grid_size()
+    rows = n * c * h
+    num_cores = largest_divisor_at_most(rows, grid.x * grid.y)
+    if not fits_in_l1(device, rows // num_cores * w * 2):
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.create_sharded_memory_config(
+        (rows // num_cores, w),
+        core_grid=ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+# Output tiles a matmul subblock may hold: the destination registers' bfloat16 capacity without fp32 accumulation.
+MAX_SUBBLOCK_TILES = 8
+
+
+def linear(
+    device,
+    input_tensor,
+    weight,
+    bias=None,
+    *,
+    activation=None,
+    height_sharded=False,
+    memory_config=ttnn.L1_MEMORY_CONFIG,
+):
+    """``ttnn.linear`` on the device's compute grid, with the result interleaved in ``memory_config``.
+
+    With ``height_sharded`` the rows are split in whole tiles over the largest number of cores that divides them,
+    and the matmul runs with a 1D program config, as long as a core's input and output rows fit in its L1.
+    Otherwise ttnn picks the program config for the whole grid. ``activation`` is None or
+    "gelu".
+    """
+    assert activation in (None, "gelu"), f"unsupported activation {activation}"
+    grid = device.compute_with_storage_grid_size()
+    compute_kernel_config = matmul_compute_config()
+
+    channels = input_tensor.shape[-1]
+    rows = input_tensor.volume() // channels
+    # Tile layout pads the second-to-last dim to whole tiles, so only then are the logical rows the stored ones.
+    if height_sharded and input_tensor.shape[-2] % ttnn.TILE_SIZE == 0:
+        m_tiles = rows // ttnn.TILE_SIZE
+        k_tiles = channels // ttnn.TILE_SIZE
+        n_tiles = weight.shape[-1] // ttnn.TILE_SIZE
+        num_cores = largest_divisor_at_most(m_tiles, grid.x * grid.y)
+        per_core_m = m_tiles // num_cores
+        if fits_in_l1(device, per_core_m * (k_tiles + n_tiles) * ttnn.tile_size(ttnn.bfloat16)):
+            cores = ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True)
+            input_tensor = ttnn.to_memory_config(
+                input_tensor,
+                memory_config=ttnn.create_sharded_memory_config(
+                    (per_core_m * ttnn.TILE_SIZE, channels),
+                    core_grid=cores,
+                    strategy=ttnn.ShardStrategy.HEIGHT,
+                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                    use_height_and_width_as_shard_shape=True,
+                ),
+                dtype=ttnn.bfloat16,
+            )
+            program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=(grid.x, grid.y),
+                in0_block_w=1,
+                out_subblock_h=1,
+                out_subblock_w=largest_divisor_at_most(n_tiles, MAX_SUBBLOCK_TILES),
+                per_core_M=per_core_m,
+                per_core_N=n_tiles,
+                fuse_batch=True,
+                fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU) if activation == "gelu" else None,
+                mcast_in0=False,
+            )
+            output_tensor = ttnn.linear(
+                input_tensor,
+                weight,
+                bias=bias,
+                memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=compute_kernel_config,
+                program_config=program_config,
+            )
+            return ttnn.to_memory_config(output_tensor, memory_config)
+
+    return ttnn.linear(
+        input_tensor,
+        weight,
+        bias=bias,
+        activation=activation,
+        memory_config=memory_config,
+        dtype=ttnn.bfloat16,
+        compute_kernel_config=compute_kernel_config,
+        core_grid=ttnn.CoreGrid(y=grid.y, x=grid.x),
+    )
 
 
 def preprocess_linear_weight(weight, *, dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=None):

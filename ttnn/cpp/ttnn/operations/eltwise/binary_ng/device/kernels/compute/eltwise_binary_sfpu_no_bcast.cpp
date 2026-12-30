@@ -26,6 +26,8 @@
 #include "api/compute/nextafter.h"
 #include "api/compute/logaddexp.h"
 #include "api/compute/logaddexp2.h"
+#include "api/compute/hypot.h"
+#include "api/compute/ldexp.h"
 #include "api/compute/binary_comp.h"
 #include "api/compute/isclose.h"
 #include "api/compute/situ_glu.h"
@@ -112,8 +114,6 @@ void kernel_main() {
         "binary_ng: SFPU SrcA startup operand disagrees with the preprocessing restore reference");
 #if HAS_ACTIVATIONS(RHS)
     constexpr auto cb_post_rhs_id = dfb::rhs;
-#else
-    constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
 #endif
 
     DataflowBuffer cb_pre_lhs(cb_pre_lhs_id);

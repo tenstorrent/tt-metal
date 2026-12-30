@@ -217,11 +217,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
     // resolve_plan checked the L1 budget. The mask, gate, intermediates and split-unit CBs are only
     // created when the config uses them (depth 0 otherwise).
     const SDPAForwardCbTiles cb_depths = cb_tiles(shape, chunks, split_units);
-    for (const SDPAForwardCb& cb : cb_plan(cb_depths)) {
-        if (cb.tiles > 0U) {
-            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
-        }
-    }
+    ttml::metal::push_cbs(desc, all_cores, cb_plan(cb_depths));
     // What the merge kernel asks of those depths. It folds one partial row at a time, but keeps the whole
     // item's rescale factors live: merge_partial pushes one alpha per row into c_19 and waits for r + 1
     // without popping, so c_19 must hold rows tiles or its cb_reserve_back never returns. The partials

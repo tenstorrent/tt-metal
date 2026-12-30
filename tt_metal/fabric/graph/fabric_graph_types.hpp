@@ -69,6 +69,7 @@ struct LogicalChannel {
     bool injection = false;
     bool host_rdma = false;             // injection sender fed by the host_rdma service, VC0's last sender
     std::optional<PortDirection> from;  // forwarding sender: where its traffic came in
+    bool on_no_route = false;           // forwarding sender: wired, but no route takes this turn (mark_ring_entries)
 };
 
 enum class Transport : uint8_t {
@@ -85,6 +86,8 @@ struct LogicalEdge {
     bool first_level_ack = false;
 };
 
+// A directed ring (ring_lowering.hpp): the routers sending around it, in order; each member's peer is on the next
+// member's chip, so ring traffic reaches a member through the port linked to the member before it.
 struct Ring {
     std::string id;
     uint32_t vc = 0;

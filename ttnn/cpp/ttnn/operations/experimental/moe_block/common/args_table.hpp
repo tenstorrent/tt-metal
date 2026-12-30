@@ -121,10 +121,9 @@ void set_named_compile_time_arg(tt::tt_metal::KernelDescriptor& kernel, const st
 void fill_args_table_named_args(tt::tt_metal::KernelDescriptor& kernel);
 // The kernel's common args sit in its block from word `at` on (moe_block_args::common reads them there).
 void set_args_table_common_in_block(tt::tt_metal::KernelDescriptor& kernel, uint32_t at);
-// A data-movement kernel hands the compute kernel on its core `words` words of its block, from word `at`, as one page
-// of CB `cb` (after its own load()).
-void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t at, uint32_t words);
-// A compute kernel reads its args from the page in CB `cb` (its common args from word `common_at` on).
+// The loader publishes its block after address fixups, then skips the compute argument prefix.
+void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t words);
+// Compute reads the start of that page. Its common args begin at word common_at.
 void set_args_table_compute_reads_page(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t common_at);
 
 // The bytes of a block of `words` args and `fixups` fixups, as runtime_args_to_dram lays it out.

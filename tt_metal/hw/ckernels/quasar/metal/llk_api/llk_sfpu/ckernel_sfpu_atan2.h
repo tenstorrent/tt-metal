@@ -9,6 +9,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_trisc_common.h"
 #include "sfpi.h"
@@ -135,6 +137,25 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
 
     return r;
 }
+
+/** @brief atan2 math policy (inputs: y, x), shared by Dest and SrcS. */
+template <bool APPROXIMATION_MODE, bool IS_FP32>
+struct Atan2Math {
+    using value_type = sfpi::vFloat;
+
+    // LUT-only reciprocal, or the Newton-Raphson constant for the precise FP32 path.
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE || !IS_FP32>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat y, sfpi::vFloat x) {
+        return _sfpu_atan2_<APPROXIMATION_MODE, IS_FP32>(y, x);
+    }
+};
+
+/** @brief Math of op::Atan2 on Dest and SrcS; a 32-bit layout takes the 7-term polynomial. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Atan2<APPROXIMATION_MODE>, LAYOUT> {
+    using type = Atan2Math<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /**
  * @brief Apply atan2 over two Dest operand tiles into a result tile.

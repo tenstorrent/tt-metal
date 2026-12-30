@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/program_utils.hpp"
 #include "metal/common/sdpa_item_math.hpp"
 #include "metal/common/sdpa_work_split.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
@@ -112,15 +113,9 @@ struct SDPAForwardCbTiles {
 // with_partials: the CBs of split units (sender / merger) are present.
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks, bool with_partials);
 
-// One circular buffer as the program creates it. cb_plan is the one place that says which CBs are bf16
-// and which fp32: the factory creates the CBs from it and l1_bytes sums it, so the fit check cannot drift
-// from the program.
-struct SDPAForwardCb {
-    tt::CBIndex index;
-    tt::DataFormat format;
-    uint32_t tiles;
-};
-std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& tiles);
+// cb_plan is the one place that says which CBs are bf16 and which fp32: the factory pushes the CBs from it and
+// l1_bytes sums it (program_utils.hpp's push_cbs and l1_bytes), so the fit check cannot drift from the program.
+std::array<ttml::metal::CbPlanEntry, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& tiles);
 uint64_t l1_bytes(const SDPAForwardCbTiles& tiles);
 
 // Work item = one Q chunk of one head stack, see kernels/sdpa_fw_work_list.hpp. Each core gets a list

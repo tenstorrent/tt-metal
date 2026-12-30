@@ -128,12 +128,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src, // unpB_src : in0 (SrcB)
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            in1_face_r_dim,      // unpA_face_r_dim : in1 = FACE_R_DIM (16)
-            in0_face_r_dim,      // unpB_face_r_dim : in0 = M
-            num_faces_A,         // unpA_num_faces  : in1 = 4
-            num_faces_B,         // unpB_num_faces  : in0 = 2
-            TILE_SIZE_UNPACK_A,  // unpA_tile_size  : in1 [32,32]
-            TILE_SIZE_UNPACK_B); // unpB_tile_size  : in0 [M,32]
+            ckernel::make_tensor_shape_from_legacy(in1_face_r_dim, num_faces_A), // unpA: in1, 16-row faces x4
+            ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces_B), // unpB: in0, M-row faces x2
+            TILE_SIZE_UNPACK_A,                                                  // unpA_tile_size: in1 [32,32]
+            TILE_SIZE_UNPACK_B);                                                 // unpB_tile_size: in0 [M,32]
 
         // init: unpB_face_r_dim = in0 row count (M), unpA_dst_format selects the profiling
         // heuristic (post1) in the MOP config.
@@ -327,7 +325,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // pack the ct_dim result tiles densely (two half-tile faces per output).
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_face_r_dim, TILE_C_DIM, num_faces, true);
+            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces), true /* partial_face */);
 
         _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
             formats.pack_src, in0_face_r_dim, TILE_C_DIM, num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);

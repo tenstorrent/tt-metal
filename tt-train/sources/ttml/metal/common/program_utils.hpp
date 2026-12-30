@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <map>
@@ -276,6 +277,49 @@ inline void for_each_core(uint32_t num_cores, uint32_t num_cores_y, Fn&& fn) {
             fn(core, i);
         } else {
             fn(core);
+        }
+    }
+}
+
+// Calls fn(core) for each core a kernel holds runtime args on, from the kernel's GetRuntimeArgs table. The table
+// spans the bounding box of the kernel's cores, and a core in it without work has no args. On a cache hit these are
+// the cores create_descriptor() planned, so override_runtime_arguments() finds them without running the planner again.
+template <typename KernelRuntimeArgs, typename Fn>
+inline void for_each_core_with_runtime_args(const KernelRuntimeArgs& runtime_args, Fn&& fn) {
+    for (size_t x = 0; x < runtime_args.size(); ++x) {
+        for (size_t y = 0; y < runtime_args[x].size(); ++y) {
+            if (runtime_args[x][y].size() > 0U) {
+                fn(tt::tt_metal::CoreCoord{x, y});
+            }
+        }
+    }
+}
+
+// One circular buffer of a program's CB plan; 0 tiles = not created. A factory that sizes its CBs from one plan,
+// creating them with push_cbs and checking the L1 fit with l1_bytes, cannot have the fit drift from the program.
+struct CbPlanEntry {
+    tt::CBIndex index;
+    tt::DataFormat format;
+    uint32_t tiles;
+};
+
+template <size_t N>
+inline uint64_t l1_bytes(const std::array<CbPlanEntry, N>& plan) {
+    uint64_t bytes = 0U;
+    for (const CbPlanEntry& cb : plan) {
+        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
+    }
+    return bytes;
+}
+
+template <size_t N>
+inline void push_cbs(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::CoreRangeSet& cores,
+    const std::array<CbPlanEntry, N>& plan) {
+    for (const CbPlanEntry& cb : plan) {
+        if (cb.tiles > 0U) {
+            desc.cbs.push_back(make_cb_descriptor(cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
         }
     }
 }

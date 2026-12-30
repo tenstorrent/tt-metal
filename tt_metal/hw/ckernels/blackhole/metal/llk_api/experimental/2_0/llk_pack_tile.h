@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include "llk_pack_tile_api.h"  // legacy CB-id API + unified llk_pack_init_impl / llk_pack_impl
-#include "llk_pack_rows_api.h"  // legacy CB-id row pack + raw _llk_pack_rows_ / get_pack_dest_max_tiles
 #include "data_format_derive.h"
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"
@@ -61,7 +60,9 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false>
-inline void llk_pack_init(const std::uint32_t num_tiles = 1) {
+inline void llk_pack_init(
+    const std::uint32_t num_tiles = 1,
+    [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     constexpr bool is_input_8bit_format = IS_8BIT_FORMAT(static_cast<std::uint32_t>(IN_DESC.format));
     llk_pack_init_impl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
@@ -86,22 +87,6 @@ inline void llk_pack(std::uint32_t tile_index, std::uint32_t base_ptr) {  // Des
     llk_pack_impl<is_fp32_dest_acc_en, pack_mode>(tile_index, base_ptr);
 }
 
-// Id-free row pack: packs the configured number of rows (set via the CB-id llk_pack_rows_init, which is
-// format-free) from DST[dst_index] to the absolute L1 address base_ptr in row-major order. The DESC NTTP
-// disambiguates this overload from the CB-id llk_pack_rows (same runtime arg count) and carries the output
-// L1 format/geometry -- but the row-pack HW path needs NO format register (formats were programmed at
-// hw_startup/pack_init), so DESC is not read here. Mirrors the CB-id llk_pack_rows minus the CB->address
-// resolution (base_ptr is supplied absolute, e.g. cb_write_address) and the CB-array format debug assert
-// (not reproducible id-free), keeping the retained DST-capacity bound check.
-template <ckernel::experimental::LLKMemDescriptor DESC>
-inline void llk_pack_rows(std::uint32_t dst_index, std::uint32_t base_ptr) {
-    SAN_HOOK(unsupported());
-    LLK_ASSERT(
-        (dst_index < get_pack_dest_max_tiles<DST_SYNC_MODE>()),
-        "Dst tile exceeds packer destination capacity for the configured W-stride.");
-    _llk_pack_rows_(dst_index, base_ptr);
-}
-
 // Id-free packer data-format reconfigure: reprogram the packer's src/dst format registers + tile geometry
 // from an output LLKMemDescriptor, mirroring the CB-id llk_pack_reconfig_data_format(new_output). Unlike
 // llk_pack_init (which does NOT touch the format registers -- only addrmod/mop/strides), this programs the
@@ -122,4 +107,10 @@ inline void llk_pack_reconfig_data_format() {
         DESC.shape.total_col_dim(),
         DESC.shape.total_num_faces(),
         false /* partial_face */);
+}
+
+// Tilize pack uninit: back to the default (non-tilize) pack config for OUT_DESC.
+template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_pack_tilize_uninit() {
+    llk_pack_init<OUT_DESC, is_fp32_dest_acc_en, PackMode::Default>();
 }
