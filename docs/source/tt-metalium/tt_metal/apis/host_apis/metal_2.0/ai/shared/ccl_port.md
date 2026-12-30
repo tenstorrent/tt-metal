@@ -1,10 +1,10 @@
-# Porting CCL Ops to Metal 2.0 — Fabric Connections, Fabric Muxes, GlobalSemaphores and MeshSockets
+# Porting CCL Ops to Metal 2.0 — Fabric Connections, Fabric Muxes, GlobalSemaphores and Sockets
 
-> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric (directly or through a fabric mux), synchronize through a `GlobalSemaphore`, or stream data through a `MeshSocket`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
+> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric (directly or through a fabric mux), synchronize through a `GlobalSemaphore`, or stream data through a `MeshSocket`, an `H2DSocket` or a `D2HSocket`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
 
 ## Read this first
 
-**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper, builds a fabric mux (`FabricMuxConfig`, `FabricMuxV2Config`), or passes a `GlobalSemaphore`'s `address()` or a `MeshSocket`'s config address to a kernel.
+**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper, builds a fabric mux (`FabricMuxConfig`, `FabricMuxV2Config`), or passes a `GlobalSemaphore`'s `address()` or the config address of a `MeshSocket`, an `H2DSocket` or a `D2HSocket` to a kernel.
 
 **What's covered, in one table.** Each unsupported row is an [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) entry, so the audit gates on it before a port starts.
 
