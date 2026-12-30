@@ -194,6 +194,38 @@ FORCE_INLINE uint64_t cq_mcast_noc_addr(uint32_t packed_rect, uint64_t offset) {
 #endif
 }
 
+#if defined(NOC_DIE_ROW_PITCH)
+#if defined(NOC_ATT_ENABLED)
+#error "The dispatch kernels split multicasts per die on XY multicast addresses, which ATT does not use"
+#endif
+#include "internal/tt-2xx/quasar/noc_die_split.h"
+
+// True when the multicast rectangle in dst covers worker rows of more than one die.
+FORCE_INLINE bool cq_mcast_spans_dies(uint64_t dst) {
+    auto die_of = [](uint32_t y) {
+        return y < NOC_DIE_FIRST_WORKER_ROW ? 0u : (y - NOC_DIE_FIRST_WORKER_ROW) / NOC_DIE_ROW_PITCH;
+    };
+    return die_of(NOC_MCAST_ADDR_START_Y(dst)) != die_of(NOC_MCAST_ADDR_END_Y(dst));
+}
+#endif
+
+// Calls write(die_dst, die_num_dests) once per die when the multicast rectangle in dst spans the dies of a
+// multi-die package, with the rectangle clipped to that die and its share of num_dests. Otherwise calls it once
+// with the caller's values, which is all a single-die build compiles.
+template <typename WriteFn>
+FORCE_INLINE void cq_mcast_for_each_die(uint64_t dst, uint32_t num_dests, WriteFn write) {
+#if defined(NOC_DIE_ROW_PITCH)
+    // The command-queue init_state always sets SRC_INCLUDE on Quasar.
+    if (noc_multicast_split_per_die(
+            noc_index, dst, num_dests, /*src_include=*/true, [&](uint64_t die_dst, uint32_t die_dests, bool) {
+                write(die_dst, die_dests);
+            })) {
+        return;
+    }
+#endif
+    write(dst, num_dests);
+}
+
 #if defined(NOC_ATT_ENABLED)
 // Stateful CQ reads whose source is a bank id. The address backend turns the bank id
 // into the operand's base (under ATT a DRAM bank maps straight to its selector, with no
@@ -382,6 +414,23 @@ FORCE_INLINE void cq_noc_async_write_init_state(
 
     noc_write_init_state<cmd_buf, cmd_flags>(noc, vc);
     cq_noc_async_write_with_state<flags, CQ_NOC_wait, CQ_NOC_send, cmd_buf>(src_addr, dst_addr, size, ndests);
+}
+
+// Sends the multicast that cq_noc_async_write_init_state set up for the worker rectangle packed_rect, without
+// waiting for the command buffer. Returns the number of writes issued, which is one per die the rectangle spans.
+FORCE_INLINE uint32_t cq_noc_async_write_mcast_issue(uint32_t packed_rect, uint32_t num_dests) {
+#if defined(NOC_DIE_ROW_PITCH)
+    uint32_t writes = 0;
+    // Each die's write reprograms the coordinates and destination count, so it waits for the command buffer.
+    cq_mcast_for_each_die(cq_mcast_noc_addr(packed_rect, 0), num_dests, [&](uint64_t die_dst, uint32_t die_dests) {
+        cq_noc_async_write_with_state<CQ_NOC_sNdl, CQ_NOC_WAIT>(0, die_dst, 0, die_dests);
+        writes++;
+    });
+    return writes;
+#else
+    cq_noc_async_write_with_state<CQ_NOC_sndl, CQ_NOC_wait>(0, 0, 0, num_dests);
+    return 1;
+#endif
 }
 
 // Same as cq_noc_async_write_init_state, but for a destination routed through the PCIe core. The with_state

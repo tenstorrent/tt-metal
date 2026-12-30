@@ -586,8 +586,8 @@ FORCE_INLINE void init_go_signal_mcast_noc_write(
 }
 
 FORCE_INLINE void issue_go_signal_mcast_noc_write() {
-    cq_noc_async_write_with_state<CQ_NOC_sndl, CQ_NOC_wait>(0, 0, 0, num_worker_cores_to_mcast);
-    noc_increment_nonposted_writes_issued(noc_index, 1);
+    uint32_t writes = cq_noc_async_write_mcast_issue(worker_mcast_grid, num_worker_cores_to_mcast);
+    noc_increment_nonposted_writes_issued(noc_index, writes);
 }
 
 #ifdef FDS_SIGNALLING
