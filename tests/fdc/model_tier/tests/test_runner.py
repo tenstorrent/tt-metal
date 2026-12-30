@@ -154,7 +154,7 @@ def test_warn_steered_indexer_share_miss_and_missing_picks():
     r, _, m = _classify(load_doc=_load_doc(_rows({(0, 0): 40960}), idx_miss), pcc_min=None, indexer="crafted")
     assert (r.status, r.reason) == (Status.WARN, "load miss: idx_hot_share 0.9277 < 0.99")
     assert m["load_check"]["idx_hot_share"] == 0.9277
-    r, _, _ = _classify(pcc_min=None, indexer="injected")
+    r, _, _ = _classify(pcc_min=None, indexer="crafted")
     assert (r.status, r.reason) == (Status.WARN, "load miss: no indexer picks in load.json")
 
 
@@ -275,22 +275,22 @@ def test_select_mode_adds_collect_steps():
 
 
 def test_select_only_mixed_modes_is_custom():
-    keys, mode = select(CFG, "smoke", {"glm-5.3-l6:smoke", "kimi-k3.1-l1:soak"}, set())
+    keys, mode = select(CFG, "smoke", {"glm-5.3-l6-l7:smoke", "kimi-k3.1-l1:soak"}, set())
     assert mode == "custom"
-    assert keys == ["glm-5.3-l6:collect", "kimi-k3.1-l1:collect", "glm-5.3-l6:smoke", "kimi-k3.1-l1:soak"]
+    assert keys == ["glm-5.3-l6-l7:collect", "kimi-k3.1-l1:collect", "glm-5.3-l6-l7:smoke", "kimi-k3.1-l1:soak"]
 
 
 def test_select_skip_and_co():
-    keys, _ = select(CFG, "smoke", set(), {"glm-5.3-l7:smoke"})
-    assert "glm-5.3-l7:collect" not in keys and len(keys) == 6
-    keys, mode = select(CFG, "smoke", {"glm-5.3-l6:soak"}, set(), co=True)
-    assert (keys, mode) == (["glm-5.3-l6:collect"], "collect")
+    keys, _ = select(CFG, "smoke", set(), {"glm-5.3-l6-l7:smoke"})
+    assert "glm-5.3-l6-l7:collect" not in keys and len(keys) == 4
+    keys, mode = select(CFG, "smoke", {"glm-5.3-l6-l7:soak"}, set(), co=True)
+    assert (keys, mode) == (["glm-5.3-l6-l7:collect"], "collect")
 
 
 @pytest.mark.parametrize(
     "only, skip, message",
     [
-        ({"glm-5.3-l6:smok"}, set(), "unknown step keys: glm-5.3-l6:smok"),
+        ({"glm-5.3-l6-l7:smok"}, set(), "unknown step keys: glm-5.3-l6-l7:smok"),
         (set(), {f"{t}:smoke" for t in TESTS}, "no steps selected"),
     ],
 )
@@ -382,6 +382,8 @@ class FakeShell:
         load_doc=HOT_OK_IDX,
         binding=BINDING,
         opens=("xy", "x", "y", "2d"),
+        map_doc=CHIP_MAP,
+        step_map=CHIP_MAP,
     ):
         self.missing, self.reset_rc, self.step_log, self.raise_on, self.load_doc = (
             missing,
@@ -390,7 +392,7 @@ class FakeShell:
             raise_on,
             load_doc,
         )
-        self.binding, self.opens = binding, opens
+        self.binding, self.opens, self.map_doc, self.step_map = binding, opens, map_doc, step_map
         self.calls = []
 
     def __call__(self, cmd, log, env, cwd, timeout):
@@ -418,13 +420,22 @@ class FakeShell:
                 "".join(f"{'PASSED' if k in self.opens else 'FAILED'} {FABRIC_TEST}[{n}]\n" for k, n in FABRIC_ORDER)
             )
             return 0 if len(self.opens) == len(FABRIC_ORDER) else 1
+        out = Path(env["FDC_OUT"])
+        if env.get("FDC_MODE") == "map":
+            log.write_text("map\n")
+            if self.map_doc is not None:
+                (out / "chip_map.json").write_text(json.dumps(self.map_doc))
+            return 0
         if self.raise_on and self.raise_on in cmd:
             raise KeyboardInterrupt("SIGTERM")
         log.write_text(_log(self.step_log))
-        out = Path(env["FDC_OUT"])
         (out / "load.json").write_text(json.dumps(self.load_doc))
-        (out / "chip_map.json").write_text(json.dumps(CHIP_MAP))
+        (out / "chip_map.json").write_text(json.dumps(self.step_map))
         return 0
+
+
+def _is_step(call) -> bool:
+    return call["cmd"].startswith("pytest '") and call["env"].get("FDC_MODE") != "map"
 
 
 def _4x4_load(half="bottom"):
@@ -441,7 +452,7 @@ def test_4x4_step_runs_on_the_generated_half(tmp_path):
     shell = FakeShell(load_doc=_load_doc(_rows({(0, 0): 40960}, rows=4)))
     rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, ld=_4x4_load())
     step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
-    (env,) = [c["env"] for c in shell.calls if c["cmd"].startswith("pytest '")]
+    (env,) = [c["env"] for c in shell.calls if _is_step(c)]
     assert env["TT_VISIBLE_DEVICES"] == "19,18,17,16,23,22,21,20,27,26,25,24,31,30,29,28"
     assert env["TT_MESH_GRAPH_DESC_PATH"].endswith("single_4x4_sp1_mgd.textproto") and env["FDC_STAGE"] == "4x4"
     assert st["load"]["half"] == "bottom" and (tmp_path / "binding_4x4.yaml").is_file()
@@ -472,7 +483,7 @@ def _run(tmp_path, shell, mode="smoke", only=(), ld=None, co=False, fabric="prob
 
 
 def _step_env(shell) -> dict:
-    (env,) = [c["env"] for c in shell.calls if c["cmd"].startswith("pytest '")]
+    (env,) = [c["env"] for c in shell.calls if _is_step(c)]
     return env
 
 
@@ -497,7 +508,7 @@ def test_no_fabric_opens_fails_8x4_steps_without_running_them(tmp_path):
     rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"})
     step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
     assert rc == 1 and step["reason"].startswith("no fabric opens at 8x4")
-    assert not [c for c in shell.calls if c["cmd"].startswith("pytest '")]
+    assert not [c for c in shell.calls if _is_step(c)]
 
 
 def test_named_fabric_skips_the_probe(tmp_path):
@@ -519,18 +530,63 @@ def test_collect_only_opens_no_fabric(tmp_path):
     assert not [c for c in shell.calls if FABRIC_TEST in c["cmd"]]
 
 
+def test_step0_maps_the_chips_once_before_the_steps(tmp_path):
+    shell = FakeShell()
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke", "glm-5.3-l6-l7:smoke"})
+    maps = [i for i, c in enumerate(shell.calls) if c["env"].get("FDC_MODE") == "map"]
+    steps = [i for i, c in enumerate(shell.calls) if _is_step(c)]
+    assert len(maps) == 1 and maps[0] < steps[0] and len(steps) == 2
+    env = shell.calls[maps[0]]["env"]
+    assert env["FDC_FABRIC"] == "xy" and env["FDC_OUT"] == str(tmp_path / "chip_map")
+    assert "blackhole-glm-5.3-l6-l7" in shell.calls[maps[0]]["cmd"]
+    assert st["chip_map"]["status"] == "ok" and st["chip_map"]["map"] == CHIP_MAP and rc == 0
+
+
+def test_physical_target_resolves_from_the_step0_map(tmp_path):
+    want = [e["mesh"] for e in CHIP_MAP if (e["tray"], e["asic"]) == (1, 1)]
+    hot = _rows({tuple(want[0]): 40960})
+    shell = FakeShell(load_doc=_load_doc(hot, _rows({tuple(want[0]): 2048})))
+    ld = Load("hot-chip", "8x4", 2.0, 1234, hot_asic=(1, 1), hot_from="physical")
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l3:smoke"}, ld=ld)
+    assert st["load"]["hot_mesh"] == want and st["load"]["hot_asic"] == [1, 1]
+    assert json.loads((tmp_path / "kimi-k3.1-l3_collect" / "load_plan.json").read_text())["hot_mesh"] == want
+    assert _step_env(shell)["FDC_HOT_ASIC"] == "1,1" and rc == 0
+
+
+def test_physical_target_without_a_chip_map_fails_the_steps(tmp_path):
+    shell = FakeShell(map_doc=None)
+    ld = Load("hot-ubb", "8x4", 2.0, 1234, hot_tray=2, hot_from="physical")
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, ld=ld)
+    step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
+    assert rc == 1 and step["reason"] == "physical hot target not resolved: no chip_map.json"
+    assert st["chip_map"]["status"] == "failed" and not [c for c in shell.calls if _is_step(c)]
+
+
+def test_mesh_target_runs_without_a_chip_map(tmp_path):
+    rc, st = _run(tmp_path, FakeShell(map_doc=CHIP_MAP[:31]), only={"kimi-k3.1-l1:smoke"})
+    assert st["chip_map"]["reason"] == "chip map has 31 chips, the stage 32" and rc == 0
+
+
+def test_a_step_chip_map_unlike_step0_fails_the_step(tmp_path):
+    moved = [dict(e) for e in CHIP_MAP]
+    moved[0]["mesh"], moved[1]["mesh"] = moved[1]["mesh"], moved[0]["mesh"]
+    rc, st = _run(tmp_path, FakeShell(step_map=moved), only={"kimi-k3.1-l1:smoke"})
+    step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
+    assert rc == 1 and step["reason"].startswith("chip map differs from step 0: 2 mesh coords moved")
+
+
 def test_smoke_run_all_pass(tmp_path):
     shell = FakeShell()
     rc, st = _run(tmp_path, shell)
     steps = {s["key"]: s for s in st["steps"]}
     assert rc == 0 and st["tool"] == "fdc_model_runner" and st["mode"] == "smoke" and st["current"] is None
     assert st["load"]["hot_mesh"] == [[0, 0]] and len(st["chips"]) == 32
-    assert [steps[f"{t}:smoke"]["status"] for t in TESTS] == ["PASS"] * 4
-    assert [steps[f"{t}:collect"]["status"] for t in TESTS] == ["PASS"] * 4
+    assert [steps[f"{t}:smoke"]["status"] for t in TESTS] == ["PASS"] * 3
+    assert [steps[f"{t}:collect"]["status"] for t in TESTS] == ["PASS"] * 3
     assert {steps[f"{t}:soak"]["reason"] for t in TESTS} == {"by user"}
     assert steps["kimi-k3.1-l1:smoke"]["metrics"]["pcc"] == 0.9991
-    assert "pcc" not in steps["glm-5.3-l6:smoke"]["metrics"]
-    assert steps["glm-5.3-l6:smoke"]["fallbacks"] == []
+    assert "pcc" not in steps["glm-5.3-l6-l7:smoke"]["metrics"]
+    assert steps["glm-5.3-l6-l7:smoke"]["fallbacks"] == []
     assert json.loads((tmp_path / "kimi-k3.1-l1_collect" / "load_plan.json").read_text())["hot_mesh"] == [[0, 0]]
     assert not list(tmp_path.glob(".status.*"))
 
@@ -538,9 +594,11 @@ def test_smoke_run_all_pass(tmp_path):
 def test_step_env_and_command(tmp_path, monkeypatch):
     monkeypatch.setenv("TT_VISIBLE_DEVICES", "5")
     shell = FakeShell()
-    _run(tmp_path, shell, only={"glm-5.3-l6:smoke"})
-    (call,) = [c for c in shell.calls if c["cmd"].startswith("pytest '")]
-    assert call["cmd"] == "pytest 'tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]'"
+    _run(tmp_path, shell, only={"glm-5.3-l6-l7:smoke"})
+    (call,) = [c for c in shell.calls if _is_step(c)]
+    assert (
+        call["cmd"] == "pytest 'tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6-l7]'"
+    )
     env = call["env"]
     assert "TT_VISIBLE_DEVICES" not in env and env["TT_METAL_OPERATION_TIMEOUT_SECONDS"] == "300"
     assert "tt-triage.py" in env["TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE"]
@@ -556,7 +614,7 @@ def test_step_env_and_command(tmp_path, monkeypatch):
         "FDC_PREFIX_TOKENS": "527360",
         "FDC_KV_CACHE_ROWS": "532480",
         "FDC_INDEXER": "crafted",
-        "FDC_OUT": str(tmp_path / "glm-5.3-l6_smoke"),
+        "FDC_OUT": str(tmp_path / "glm-5.3-l6-l7_smoke"),
     }
     assert {k: env[k] for k in want} == want and "FDC_PROGRESS_S" not in env
     assert call["timeout"] == 1200
@@ -566,18 +624,24 @@ def test_subtorus_step_env(tmp_path):
     shell = FakeShell()
     ld = Load("average", "4x4-subtorus", 2.0, 1234)
     _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, ld=ld)
-    (call,) = [c for c in shell.calls if c["cmd"].startswith("pytest '")]
+    (call,) = [c for c in shell.calls if _is_step(c)]
     assert call["env"]["TT_VISIBLE_DEVICES"] == ",".join(map(str, SUBTORUS_DEVICES))
     assert call["env"]["TT_MESH_GRAPH_DESC_PATH"] == str(REPO / SUBTORUS_MGD)
 
 
 def test_collect_failure_skips_only_that_test(tmp_path):
-    rc, st = _run(tmp_path, FakeShell(missing=("glm-5.3-l7",)))
+    rc, st = _run(tmp_path, FakeShell(missing=("glm-5.3-l6-l7",)))
     steps = {s["key"]: s for s in st["steps"]}
     assert rc == 1
-    assert (steps["glm-5.3-l7:collect"]["status"], steps["glm-5.3-l7:collect"]["reason"]) == ("FAIL", "collect failure")
-    assert (steps["glm-5.3-l7:smoke"]["status"], steps["glm-5.3-l7:smoke"]["reason"]) == ("SKIP", "collect failed")
-    assert [steps[f"{t}:smoke"]["status"] for t in TESTS if t != "glm-5.3-l7"] == ["PASS"] * 3
+    assert (steps["glm-5.3-l6-l7:collect"]["status"], steps["glm-5.3-l6-l7:collect"]["reason"]) == (
+        "FAIL",
+        "collect failure",
+    )
+    assert (steps["glm-5.3-l6-l7:smoke"]["status"], steps["glm-5.3-l6-l7:smoke"]["reason"]) == (
+        "SKIP",
+        "collect failed",
+    )
+    assert [steps[f"{t}:smoke"]["status"] for t in TESTS if t != "glm-5.3-l6-l7"] == ["PASS"] * 2
 
 
 def test_co_opens_no_device(tmp_path):
@@ -589,10 +653,10 @@ def test_co_opens_no_device(tmp_path):
 
 
 def test_reset_failure_fails_the_step_and_the_run_goes_on(tmp_path):
-    rc, st = _run(tmp_path, FakeShell(reset_rc=1), only={"glm-5.3-l6:smoke", "kimi-k3.1-l1:smoke"})
+    rc, st = _run(tmp_path, FakeShell(reset_rc=1), only={"glm-5.3-l6-l7:smoke", "kimi-k3.1-l1:smoke"})
     steps = {s["key"]: s for s in st["steps"]}
     assert rc == 1
-    for k in ("glm-5.3-l6:smoke", "kimi-k3.1-l1:smoke"):
+    for k in ("glm-5.3-l6-l7:smoke", "kimi-k3.1-l1:smoke"):
         assert (steps[k]["status"], steps[k]["reason"]) == ("FAIL", "reset failed 3x: tt-smi -glx_reset_auto")
         assert steps[k]["log"].endswith("reset.retry3.log")
 
@@ -606,9 +670,9 @@ def test_warn_alone_exits_0(tmp_path):
 
 def test_interrupt_marks_the_step_and_saves(tmp_path):
     with pytest.raises(KeyboardInterrupt):  # allow-pytest.raises: --noconftest, no expect_error fixture
-        _run(tmp_path, FakeShell(raise_on="glm-5.3-l7"))
+        _run(tmp_path, FakeShell(raise_on="glm-5.3-l6-l7"))
     steps = {s["key"]: s for s in _status(tmp_path)["steps"]}
-    assert (steps["glm-5.3-l7:smoke"]["status"], steps["glm-5.3-l7:smoke"]["reason"]) == ("FAIL", "interrupted")
+    assert (steps["glm-5.3-l6-l7:smoke"]["status"], steps["glm-5.3-l6-l7:smoke"]["reason"]) == ("FAIL", "interrupted")
     assert steps["kimi-k3.1-l1:smoke"]["status"] == "PENDING" and _status(tmp_path)["current"] is None
 
 
@@ -617,7 +681,7 @@ def test_interrupt_marks_the_step_and_saves(tmp_path):
 
 def test_list(capsys):
     assert main(["--list"]) == 0
-    assert len(re.findall(r"^\S+:(collect|smoke|soak)$", capsys.readouterr().out, re.M)) == 12
+    assert len(re.findall(r"^\S+:(collect|smoke|soak)$", capsys.readouterr().out, re.M)) == 9
 
 
 @pytest.mark.parametrize(

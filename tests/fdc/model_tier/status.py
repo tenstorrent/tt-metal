@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tests.didt.runner.checks import Status
 
-HEADER_KEYS = ("tool", "host", "run", "mode", "commit", "run_dir", "config", "chips", "load", "fabric")
+HEADER_KEYS = ("tool", "host", "run", "mode", "commit", "run_dir", "config", "chips", "load", "fabric", "chip_map")
 
 
 @dataclass

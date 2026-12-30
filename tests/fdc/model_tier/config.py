@@ -23,12 +23,12 @@ THRESHOLD_FIELDS = ("pcc_min", "hot_share_min", "avg_max_over_mean")
 TEST_FIELDS = ("id", "indexer")
 HALVES = ("top", "bottom")
 
-# The indexer control each layer allows: GLM-5.3-L7 is a shared layer (no own indexer, takes injected picks);
-# Kimi-K3.1 refuses injected indices; Kimi-K3.1-L1 has no indexer.
-INDEXER = {"glm-5.3-l6": "crafted", "glm-5.3-l7": "injected", "kimi-k3.1-l1": "none", "kimi-k3.1-l3": "crafted"}
+# The indexer control each test allows: the GLM-5.3 stage's layer 6 indexer is steered by crafted rows and layer 7
+# reuses its picks; Kimi-K3.1-L1 has no indexer.
+INDEXER = {"glm-5.3-l6-l7": "crafted", "kimi-k3.1-l1": "none", "kimi-k3.1-l3": "crafted"}
 # sparse_kv_full_layers_from of the model (glm_5_3_config.py, kimi_k3_1_config.py): a full indexer layer dispatches
 # only from a chunk start at or past it. Shared layers dispatch from any start. The test asserts the model's value.
-DISPATCH_FROM = {"glm-5.3-l6": 165 * 1024, "kimi-k3.1-l3": 256000}
+DISPATCH_FROM = {"glm-5.3-l6-l7": 165 * 1024, "kimi-k3.1-l3": 256000}
 # top-k 2,048 picks all on one 8x4 chip need >= 2,048 prefix rows there: 2,048 x 32 chips.
 MIN_PREFIX = 2048 * 32
 # Cache rows: a multiple of chips x KV stripe on 8x4 (5,120) and 4x4 (2,560), of 8,192 and of the dispatch plan

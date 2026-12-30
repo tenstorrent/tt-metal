@@ -60,8 +60,7 @@ MODELS = {
 }
 
 TESTS = {
-    "glm-5.3-l6": "glm-5.3",
-    "glm-5.3-l7": "glm-5.3",
+    "glm-5.3-l6-l7": "glm-5.3",
     "kimi-k3.1-l1": "kimi-k3.1",
     "kimi-k3.1-l3": "kimi-k3.1",
 }

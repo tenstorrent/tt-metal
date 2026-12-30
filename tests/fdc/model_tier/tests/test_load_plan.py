@@ -140,7 +140,7 @@ def test_bias_vector():
 
 
 def test_plan_average():
-    p = plan("glm-5.3-l6", "8x4", "average", 2.0)
+    p = plan("glm-5.3-l6-l7", "8x4", "average", 2.0)
     assert p["bias"] == {"hot": 0.0, "cold": 0.0, "hot_experts": []}
     assert "hot_mesh" not in p and "requested" not in p
     assert p["moe_rows_per_chunk"] == 40960 and p["experts_per_chip"] == 8
@@ -156,15 +156,15 @@ def test_plan_hot_chip_mesh_with_steered_indexer():
 
 def test_plan_hot_asic_resolves_from_chip_map():
     # the 8x4 graph descriptor pins tray 1 ASIC 1 to mesh (0,0)
-    p = plan("glm-5.3-l6", "8x4", "hot-chip", 2.0, hot_asic=(1, 1), chip_map=CHIP_MAP_8X4)
+    p = plan("glm-5.3-l6-l7", "8x4", "hot-chip", 2.0, hot_asic=(1, 1), chip_map=CHIP_MAP_8X4)
     assert p["hot_from"] == "physical" and p["hot_mesh"] == [[0, 0]]
-    p = plan("glm-5.3-l6", "8x4", "hot-chip", 2.0, hot_asic=(3, 7), chip_map=CHIP_MAP_8X4)
+    p = plan("glm-5.3-l6-l7", "8x4", "hot-chip", 2.0, hot_asic=(3, 7), chip_map=CHIP_MAP_8X4)
     assert p["hot_mesh"] == [[2, 2]] and p["bias"]["hot_experts"] == [[80, 87]]
 
 
 def test_plan_hot_tray_is_a_ubb_on_8x4():
     for tray, u in [(1, 0), (2, 1), (3, 2), (4, 3)]:
-        p = plan("glm-5.3-l7", "8x4", "hot-ubb", 2.0, hot_tray=tray, chip_map=CHIP_MAP_8X4)
+        p = plan("glm-5.3-l6-l7", "8x4", "hot-ubb", 2.0, hot_tray=tray, chip_map=CHIP_MAP_8X4)
         assert p["hot_mesh"] == [list(m) for m in sorted(ubb_chips(u, S8X4))]
 
 
@@ -174,11 +174,11 @@ def test_plan_hot_tray_on_subtorus():
         for r in range(4)
         for c in range(4)
     ]
-    p = plan("glm-5.3-l6", "4x4-subtorus", "hot-ubb", 2.0, hot_tray=3, chip_map=sub_map)
+    p = plan("glm-5.3-l6-l7", "4x4-subtorus", "hot-ubb", 2.0, hot_tray=3, chip_map=sub_map)
     assert p["hot_mesh"] == [[2, 0], [2, 1], [3, 0], [3, 1]]
     message = "tray 1 asic 5 is not on the 4x4-subtorus chips"
     with pytest.raises(LoadPlanError, match=message):  # allow-pytest.raises: --noconftest, no expect_error fixture
-        plan("glm-5.3-l6", "4x4-subtorus", "hot-chip", 2.0, hot_asic=(1, 5), chip_map=sub_map)
+        plan("glm-5.3-l6-l7", "4x4-subtorus", "hot-chip", 2.0, hot_asic=(1, 5), chip_map=sub_map)
 
 
 @pytest.mark.parametrize(
@@ -202,6 +202,6 @@ def test_plan_hot_tray_on_subtorus():
     ],
 )
 def test_plan_refuses(kwargs, message):
-    args = {"test": "glm-5.3-l6", "stage_name": "8x4", "hot_bias": 2.0, **kwargs}
+    args = {"test": "glm-5.3-l6-l7", "stage_name": "8x4", "hot_bias": 2.0, **kwargs}
     with pytest.raises(LoadPlanError, match=message):  # allow-pytest.raises: --noconftest, no expect_error fixture
         plan(**args)

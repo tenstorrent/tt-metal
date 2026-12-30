@@ -16,14 +16,14 @@
 
 ## 1. Goal and scope
 
-Goal: run one model layer on one BH galaxy under a controlled MoE and indexer load, and name the chip when it hangs,
-goes non-deterministic or loses accuracy.
+Goal: run one model layer or one pipeline stage of layers on one BH galaxy under a controlled MoE and indexer load,
+and name the chip when it hangs, goes non-deterministic or loses accuracy.
 
 | In scope | Out of scope |
 |---|---|
-| 4 single-layer tests: GLM-5.3-L6, GLM-5.3-L7, Kimi-K3.1-L1, Kimi-K3.1-L3 | Tier 0 hardware gates and matmul ND: now in the exabox health check |
+| 3 tests: GLM-5.3-L6-L7 (one pipeline stage, layers 6 and 7), Kimi-K3.1-L1, Kimi-K3.1-L3 (single layers) | Tier 0 hardware gates and matmul ND: now in the exabox health check |
 | 3 modes per test: collect, smoke (default 300 s), soak (default 3600 s) | Quad (SC4) and multi-galaxy runs |
-| 3 load patterns: average (default), hot-chip, hot-ubb | Multi-layer and full-model soaks |
+| 3 load patterns: average (default), hot-chip, hot-ubb | Stages beyond GLM-5.3 layers 6-7; full-model soaks |
 | Stages 8x4 (default), 4x4 tray half, 4x4 sub-torus [RING, RING] (Q6) | - |
 | Random-init weights, seeded | Checkpoints, TTNN weight caches, Weka |
 
@@ -35,18 +35,20 @@ goes non-deterministic or loses accuracy.
 
 | Test key | Attention + FFN | E / top-k | Experts per chip 8x4 / 4x4 | MoE control | Indexer control | Reuse (under `models/demos/deepseek_v3_d_p/`) |
 |---|---|---|---|---|---|---|
-| `glm-5.3-l6` | DSA, own indexer + MoE | 256 / 8 | 8 / 16 | router score bias | crafted hidden-state inputs + 527,360 prefix | `tests/test_prefill_block.py:691` `test_glm_prefill_block`; layer pick `:572-579`; random path `:724-726` |
-| `glm-5.3-l7` | DSA, shared indexer + MoE | 256 / 8 | 8 / 16 | router score bias | injected picks + 527,360 prefix | `tt/tt_prefill_transformer.py:600-616`; `tt/tt_prefill_runtime.py:2448,2538` (`prefill_chunk(indexer_indices=)`) |
+| `glm-5.3-l6-l7` | layer 6: DSA, own indexer + MoE; layer 7: DSA, shared indexer (reuses layer 6's top-k) + MoE | 256 / 8 | 8 / 16 | router score bias, both gates | crafted hidden-state inputs into layer 6 + 527,360 prefix | `tt/tt_prefill_transformer.py` `TtPrefillTransformer` (`first_layer_idx` 6, 2 layers, not first rank, not last rank); `tests/glm_synthetic_weights.py` `glm_random_layer_state_dict`, `glm_random_moe_weights` |
 | `kimi-k3.1-l1` | KDA linear + LatentMoE | 896 / 16 | 28 / 56 | router score bias | none | `tests/kimi_k3/synthetic.py:117-161` (`synthetic_moe_weights`, `use_synthetic_moe`), `:221` (`build_stack`) |
 | `kimi-k3.1-l3` | Gated DSA + LatentMoE | 896 / 16 | 28 / 56 | router score bias | crafted inputs + 527,360 prefix | as Kimi-K3.1-L1; layer 3 alone as in `tests/kimi_k3/test_kimi_k3_1_dsa_block.py` (docstring) |
 
-- No test on main runs attention + MoE block, single layer, random init, for all 4 layers. The new pytest file builds
-  each layer from the pieces above.
+- No test on main runs attention + MoE block on random init for these layers. The new pytest file builds each case
+  from the pieces above.
 - `test_glm_prefill_block` builds `TtPrefillBlock(..., moe_impl="ttmoe")` (`models/demos/deepseek_v3_d_p/tests/test_prefill_block.py:364`). The
   GLM-5.3 adapter runs the MoE block (`models/demos/deepseek_v3_d_p/tt/runners/adapters/glm_5_3.py:61`). The new test uses the MoE block.
   `test_glm_prefill_block` also loads real weights when a checkpoint is on the host (`:708-711`); the new test forces random.
-- GLM-5.3-L7 has no single-layer test on main: a stack starting on a shared layer asserts it gets seed indices
-  (`models/demos/deepseek_v3_d_p/tt/tt_prefill_transformer.py:602-605`).
+- GLM-5.3 layer 7 is a shared indexer layer: a stack starting on it asserts it gets seed indices
+  (`models/demos/deepseek_v3_d_p/tt/tt_prefill_transformer.py:602-605`). The test builds layers 6 and 7 as one stage,
+  as production builds a stage: layer 7 reuses layer 6's top-k inside the stage.
+- GLM-5.3 stage weights: both layers hold one draw of routed + shared experts (`glm_random_layer_state_dict` with
+  `experts=`); each layer has its own gate and attention. The hot bias goes on both gates.
 - Kimi-K3.1 CI ids `k31-l1-moe-1044480`, `k31-l3-dsa-1044480` (`tests/pipeline_reorg/blaze_models_prefill_tests.yaml:303,305`)
   are component cases of `models/demos/deepseek_v3_d_p/tests/long_context_accuracy/test_long_context_accuracy.py`: MoE block only, or DSA only, real
   weights, FP64 golden (`models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/cases.py:3-5,58-116`). Reused for the 4x4 launch pattern,
@@ -112,9 +114,10 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 - 8x4: U0 rows 0-3 cols 0-1, U1 rows 4-7 cols 0-1, U2 rows 0-3 cols 2-3, U3 rows 4-7 cols 2-3. 4x4: U0 cols 0-1, U1 cols 2-3.
 - Physical tray is never assumed. U0 is tray 1 on 8x4 only (graph descriptor pins mesh (0,0) to tray 1 ASIC 1).
   Trays 2 and 3 swap per galaxy. The runner logs mesh coord -> dev bdf tray asic asic_id per chip.
-- Physical pick (Q7): `--hot-asic T,A` = the chip at tray T, ASIC A; `--hot-tray T` = the chips of tray T. The test
-  maps it to mesh coords from its own chip map after the mesh opens, before the first MoE head build, and logs
-  `load.hot_from` (`mesh` or `physical`) with the resolved mesh coords. In-process mesh coord -> BDF read: unverified.
+- Physical pick (Q7): `--hot-asic T,A` = the chip at tray T, ASIC A; `--hot-tray T` = the chips of tray T. The runner
+  maps it to mesh coords from the step 0 chip map (section 6) before any test runs, and logs `load.hot_from` (`mesh` or
+  `physical`) with the resolved mesh coords. Each test also computes its plan from its own chip map, which must equal
+  step 0's. In-process mesh coord -> BDF read: unverified.
 - Sub-torus: `TT_VISIBLE_DEVICES` 2,3,6,7,...,30,31 holds part of several trays, so there is no whole UBB.
   `--hot-ubb` is refused there (exit 2); `--hot-tray T` = the sub-torus chips of tray T (count from the chip map).
 
@@ -154,17 +157,17 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 
 | Test | average | hot-chip (r,c) | hot-ubb U |
 |---|---|---|---|
-| GLM-5.3-L6 | natural/random init inputs | crafted hidden states: keys +u on (r,c)'s KV, -u elsewhere | crafted: all picks from KV on the 8 chips of U (to verify) |
-| GLM-5.3-L7 | injected picks spread evenly | injected: all 2,048 picks from KV on (r,c) | injected: all picks from KV on the 8 chips of U |
+| GLM-5.3-L6-L7 | natural/random init inputs | crafted hidden states into layer 6: keys +u on (r,c)'s KV, -u elsewhere | crafted: all picks from KV on the 8 chips of U (to verify) |
 | Kimi-K3.1-L1 | none | none | none |
-| Kimi-K3.1-L3 | natural/random init inputs | crafted, as GLM-5.3-L6 | crafted, as GLM-5.3-L6 (to verify) |
+| Kimi-K3.1-L3 | natural/random init inputs | crafted, as GLM-5.3-L6-L7 | crafted, as GLM-5.3-L6-L7 (to verify) |
 
 - Hot-ubb steers both MoE and indexer. "To verify": hot-ubb steering of crafted inputs is not in the CPU POC.
+- GLM-5.3-L6-L7: layer 7 reuses layer 6's top-k, so the crafted rows into layer 6 steer both layers.
 - KV placement differs from expert placement: the chip at SP position `s`, TP position `t` holds KV stripe
   `s*TP + t` of each chunk (`models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/layout.py:6-8 @ 75c1b4524a1`).
   Every stage (`sp_axis` 0): mesh `(r,c)` -> stripe `r*4 + c`.
-- Injected picks: `models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/patterns.py:21,53` (`water_fill`, `make_selection`); device tensor
-  `models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/tt_glue.py:22-81` @ `75c1b4524a1`. Kimi-K3.1 raises on seeded indices (`models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py:785-786`).
+- Seeded indices are not used: Kimi-K3.1 raises on them (`models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py:785-786`);
+  GLM-5.3 layer 7 reuses layer 6's top-k.
 - Crafted inputs: `models/demos/deepseek_v3_d_p/scripts/indexer_steer_poc/steer.py:172` (`Steer`), `:249` (`hot_signs`) @ `75c1b4524a1`. CPU only,
   hot-chip only: 100% of picks on the hot chip, 8x4 and 4x4. Hot-ubb steering is not in the POC.
 
@@ -172,7 +175,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 
 | Test key | Indexer picks drive KV dispatch from chunk start | Source | `tests.<key>.prefix_tokens` |
 |---|---|---|---|
-| `glm-5.3-l6`, `glm-5.3-l7` | 168,960 (`165 x 1024`) | `models/demos/deepseek_v3_d_p/reference/glm_5_3_config.py:143` | 527,360 = 103 x 5,120 = 206 x 2,560 |
+| `glm-5.3-l6-l7` | layer 6: 168,960 (`165 x 1024`); layer 7 (shared): any start | `models/demos/deepseek_v3_d_p/reference/glm_5_3_config.py:143` | 527,360 = 103 x 5,120 = 206 x 2,560 |
 | `kimi-k3.1-l3` | 256,000 | `models/demos/deepseek_v3_d_p/reference/kimi_k3_1_config.py:61` | 527,360 = 103 x 5,120 = 206 x 2,560 |
 | `kimi-k3.1-l1` | no indexer | - | absent |
 
@@ -180,7 +183,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
   Pattern: `models/demos/deepseek_v3_d_p/tests/test_mla.py:414` (random `kv_prior`) and preload `:473-487`.
 - Decided (Q3): one prefix for all indexer tests, about half the 1,048,576 context (`glm_5_3_config.py:61`,
   `kimi_k3_config.py:107`). Production cutoffs, no `sparse_kv_full_layers_from` override: every indexer layer
-  dispatches (GLM-5.3-L6 from 168,960, GLM-5.3-L7 always, Kimi-K3.1-L3 from 256,000).
+  dispatches (GLM-5.3 layer 6 from 168,960, layer 7 from any start, Kimi-K3.1-L3 from 256,000).
 - Hot patterns also write the prefix's index-K rows with the +u / -u marker by owning chip (unverified on device).
 - Containment needs >= 2,048 keys on the hot chip: 8x4 prefix >= 65,536, 4x4 >= 32,768. The dispatch cutoffs bind first.
 - Cache capacity `kv_cache_rows` = MLA `max_seq_len` = 532,480 = 13 x 40,960, all stages.
@@ -229,7 +232,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
   counts: stop and flag.
 - Mesh (0,0) is pinned to tray 1 ASIC 1 on 8x4 only (graph descriptor). On 4x4 the physical chip at mesh (0,0) is
   read from the run. In-process device ids are 0-15 over the narrowed set (tray half and sub-torus).
-- 4x4 halves per-expert load on a hot chip: GLM-5.3-L6 busiest hot expert 5,120 of 5,120 (8x4) vs 1,336 of 2,560.
+- 4x4 halves per-expert load on a hot chip: GLM-5.3 busiest hot expert 5,120 of 5,120 (8x4) vs 1,336 of 2,560.
 
 ## 5. Pass criteria
 
@@ -248,20 +251,32 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
   is bit-exact vs forward run 0 on the same machine, as gwdt `with_determinism`. No pcc line = no PCC check.
 - No CPU reference with a prefix (Q9): the indexer tests check correctness as bit-exact output over consecutive
   device iterations only.
-- Traced (Q4): one eager warm-up forward builds every resource, then trace capture; iteration 0 is the first
-  replay. The warm-up is not an iteration.
+- Traced (Q4), as production (`tt_prefill_runtime.py`):
+  - A `SubDeviceTraceController` (`models/demos/deepseek_v3_d_p/utils/sub_device_trace.py`) is set on the model before
+    the eager passes.
+  - Two eager forwards (warm-up, then one that compiles the KV dispatch planner's replay program), then capture
+    through the controller.
+  - Sparse-MLA overlap at the model default (`auto`). The capture splits into segments at each sub-device manager
+    load and clear; the test prints `FDC note trace_segments=<n>`.
+  - The forward gets device metadata only: `ChunkMetadata` slot, start, end; `actual_start` / `actual_end` None.
+  - Replays: `controller.replay(sync=False)` back to back, the last one synced.
+  - Iteration 0 is the first replay. The eager passes are not iterations.
+  - Not as production: no per-layer acks; no next-chunk metadata rewrite (the chunk stays fixed, so iteration 0 stays
+    the reference); Kimi-K3.1 runs one layer; two eager passes before capture.
 - Clocks: `duration_s` counts from the start of iteration 0 (setup, prefix load, warm-up and capture excluded);
   `timeout_s` counts from pytest launch (reset excluded).
 - `determinism_reps` = minimum number of iterations after iteration 0, run even if `duration_s` has elapsed.
-- Average-load indexer (GLM-5.3-L6, Kimi-K3.1-L3: natural/random init inputs; GLM-5.3-L7: injected picks spread
-  evenly): per-chip pick max/min is printed and stored as info only (`idx_max_over_min`). No threshold; never changes the verdict.
+- Average-load indexer (GLM-5.3-L6-L7, Kimi-K3.1-L3: natural/random init inputs): per-chip pick max/min is printed
+  and stored as info only (`idx_max_over_min`). No threshold; never changes the verdict.
 - Achieved MoE load: `block.last_head.counts`, per-expert counts per device (`models/demos/deepseek_v3_d_p/tt/moe_block/moe_block.py:341`;
   `ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/moe_head.hpp:49-57`); per-chip sum as
   `models/demos/deepseek_v3_d_p/tests/kimi_k3/test_k31_prefill_packed.py:629-634`. The planner rewrites `counts` every call
   (`ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/README.md:22,61` @ `d5fc245c609`). Readers on main run eager;
-  milestone 5 checks the read after a replay against the warm-up's counts.
+  milestone 5 checks the read after a replay against the warm-up's counts. GLM-5.3-L6-L7: the counts are the MoE
+  block's last call, layer 7.
 - Achieved indexer load: the device's own top-k indices mapped to KV owner chips (`models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/patterns.py` `per_chip_counts`
-  @ `75c1b4524a1`). For GLM-5.3-L6 / Kimi-K3.1-L3 the read-back path for the device indices is unverified.
+  @ `75c1b4524a1`). GLM-5.3-L6-L7: layer 6's top-k (`last_indexer_indices`). For GLM-5.3-L6-L7 / Kimi-K3.1-L3 the
+  read-back path for the device indices is unverified.
 - Determinism compared on device, one scalar per chip read back, as `models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py:379`
   (DeterminismMarker) and `models/demos/deepseek_v3_d_p/tests/test_mla.py:301` (`--mla-determinism-reps`).
 - `avg_max_over_mean` 1.5 covers the CPU worst case 1.48 with outlier-heavy inputs (`models/demos/deepseek_v3_d_p/scripts/routing_bias_experiment/README.md:144-154 @ aa62611c170`).
@@ -291,9 +306,9 @@ fdc_model_runner.py            CLI, chip snapshot, run dir, collect gate, reset,
  |                             step `metrics` (C3)
  |-- verdict.py                section 5 rules applied to the step's log, triage CSV, chip_map.json, load.json
  |-- steer.py                  crafted indexer inputs; copied from indexer_steer_poc @ 75c1b4524a1 (not on main)
- |-- inject.py                 injected picks + KV layout; copied from indexer_inject_poc @ 75c1b4524a1 (not on main)
- |-- test_fdc_model_layers.py  4 cases x stage; reads FDC_* env; writes chip map, iteration, PCC (kimi-k3.1-l1),
- |                             determinism, per-chip count lines and load.json into FDC_OUT
+ |-- test_fdc_model_layers.py  3 cases x stage; reads FDC_* env; writes chip map, iteration, PCC (kimi-k3.1-l1),
+ |                             determinism, per-chip count lines and load.json into FDC_OUT; FDC_MODE=map: chip
+ |                             map only
  |-- tests/                    unit tests, --noconftest, no ttnn
  '-- imports from tests/didt/runner/ (stdlib only):
        chips.py    snapshot(), by_dev()         sysfs dev bdf tray asic asic_id kmd
@@ -318,7 +333,7 @@ python tests/fdc/model_tier/fdc_model_runner.py \
   first 4x4 step; `--half` without `--stage 4x4` -> exit 2.
 - The collect step of every test with a selected step always runs, also under `--skip <test>:collect`: no device
   step starts on an id that does not collect.
-- `--mode` selects that mode's 4 steps (default `smoke`); `--skip` leaves keys out. `--co` = `--mode collect`: chip
+- `--mode` selects that mode's 3 steps (default `smoke`); `--skip` leaves keys out. `--co` = `--mode collect`: chip
   snapshot (exit 2 on failure), no device opened. `--out` = run-dir parent (default `generated/fdc_model/`).
 - `--only`: comma-separated exact step keys; overrides `--mode`; keys of different modes may be mixed. Top-level
   `status.json` `mode` = the `--mode` value, or `custom` when `--only` spans more than one mode. Unknown keys in
@@ -326,9 +341,20 @@ python tests/fdc/model_tier/fdc_model_runner.py \
 - Flag ranges: 8x4 `--hot-chip R,C` R 0-7, C 0-3, `--hot-ubb` 0-3; 4x4 R 0-3, C 0-3, U 0-1; sub-torus no `--hot-ubb`.
   `--hot-asic` TRAY 1-4, ASIC 1-8; `--hot-tray` 1-4. Out of range, a mesh and a physical flag together, a physical
   target not on the stage's chips, or a target flag not matching `--load` -> exit 2. A physical target is checked
-  against this host's chip snapshot (sub-torus: the visible 16); the test resolves it to mesh coords from its own
-  chip map and writes them to `load.json` `requested.hot_mesh`.
-- No args: collect gate, then 4 smoke steps, average load, 8x4.
+  against this host's chip snapshot (sub-torus: the visible 16); step 0 resolves it to mesh coords (below); the test
+  also writes them to `load.json` `requested.hot_mesh`.
+- No args: collect gate, then step 0, then 3 smoke steps, average load, 8x4.
+- Step 0, before the first device step (not with `--co`):
+  - Fabric probe (8x4, section 4).
+  - Chip map: reset; on 4x4 bind the tray half; run the first selected device test with `FDC_MODE=map`. The test
+    opens the mesh, writes `chip_map.json` to `<run dir>/chip_map/` and returns.
+  - `status.json` `chip_map`: `{status ok|failed, reason, log, map}`.
+  - A physical target (`--hot-asic`, `--hot-tray`) resolves to mesh coords from that map: `load.hot_mesh` is set and
+    each test's `load_plan.json` holds the full plan. A mesh target needs no map.
+  - Map failed and the target is physical: every device step FAILs `physical hot target not resolved: <reason>`
+    without running.
+  - After every device step its own `chip_map.json` must equal step 0's (same bdf, tray, asic per mesh coord), else
+    the step FAILs `chip map differs from step 0: ...` (added to `details` when the step already FAILed or HUNG).
 - Runner -> pytest: exact node id from `config.json` `tests.<key>.id`, no `-k`/`-m`; env `FDC_MODE FDC_DURATION_S
   FDC_DETERMINISM_REPS FDC_PROGRESS_S FDC_LOAD FDC_HOT_CHIP FDC_HOT_UBB FDC_HOT_BIAS FDC_SEED FDC_STAGE
   FDC_PREFIX_TOKENS FDC_KV_CACHE_ROWS FDC_INDEXER FDC_HOT_ASIC FDC_HOT_TRAY FDC_OUT` (`FDC_OUT` = step dir).
@@ -347,6 +373,7 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
 | `FDC iteration n=<i> elapsed_s=<s>` | after each iteration; elapsed from the start of iteration 0. Iteration 0 = the first replay; every later iteration = `replays` replays back to back, `replays` set so the read-back is at most 10% of an iteration (`FDC replays per_iteration=` line) |
 | `FDC pcc value=<pcc>` | `kimi-k3.1-l1` only (no prefix): the MoE block's output in the eager warm-up vs the host MoE reference (`tests/moe_block/block_cases.py` `_k3_reference`, same biased router) on 64 strided rows. That reference's own floor is 0.965 (`MODELS["kimi_k3_1"]`) |
 | `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;... elements=<e>;... max_abs=<d>;...` | every iteration after 0: its last replay's output vs iteration 0's, raw bits per chip; per differing chip, the count of differing elements and the max abs difference (logged only, the gate stays bit-exact) |
+| `FDC note trace_segments=<n>` | after capture: segments of the trace (split at sub-device manager load and clear) |
 | `FDC done iterations=<n> duration_s=<s>` | last line of a run that reached `duration_s` |
 | `FDC progress n=<i> elapsed_s=<s>` | soak, every `progress_s`; info |
 | `FDC_OUT/load.json` | `{"requested": load_plan.plan(), "achieved": [{"iteration", "moe_rows": [[r,c,n]], "idx_picks": [[r,c,n]]}]}`: iteration 0, plus the last in soak |
@@ -355,7 +382,8 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
 - Verdict order: non-empty triage CSV -> HANG; metal's `Timeout detected` line without one -> FAIL `timeout, no
   triage data`; runner wall timeout -> FAIL `timeout after <timeout_s> s`; pytest not 1 passed -> FAIL (its reason);
   no done line, `duration_s` short, PCC, any `differ`, determinism count != iterations - 1 (smoke: also <
-  `determinism_reps`), missing/short `load.json` -> FAIL; load miss -> WARN; else PASS.
+  `determinism_reps`), missing/short `load.json` -> FAIL; load miss -> WARN; else PASS. Then the step's chip map vs
+  step 0's: differs -> FAIL (section 6, step 0).
 - Steered test without `idx_picks` on a hot pattern: WARN `no indexer picks in load.json`.
 - A `differ` line names mesh coords; `devices[]` joins them to host chips on BDF through `chip_map.json`.
 
@@ -376,8 +404,7 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
   "thresholds": {"pcc_min": 0.965, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
   "kv_cache_rows": 532480,
   "tests": {
-    "glm-5.3-l6":   {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]", "indexer": "crafted",  "prefix_tokens": 527360},
-    "glm-5.3-l7":   {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l7]", "indexer": "injected", "prefix_tokens": 527360},
+    "glm-5.3-l6-l7": {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6-l7]", "indexer": "crafted", "prefix_tokens": 527360},
     "kimi-k3.1-l1": {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1]", "indexer": "none"},
     "kimi-k3.1-l3": {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l3]", "indexer": "crafted",  "prefix_tokens": 527360}
   }
@@ -397,7 +424,7 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
 | `.../model_tier/load_plan.py` | add | placement, UBB map, physical pick, bias, hot sets, expected shares; torch + stdlib |
 | `.../model_tier/status.py` | add | fork of `tests/didt/runner/status.py` (78 lines) + `load`, `metrics` (Q1) |
 | `.../model_tier/verdict.py` | add | section 5 verdicts from the test's log lines, triage CSV, `load.json` |
-| `.../model_tier/steer.py`, `inject.py` | add | copies of the POC code the tests need (not on main) |
+| `.../model_tier/steer.py` | add | copy of the POC code the tests need (not on main) |
 | `.../model_tier/test_fdc_model_layers.py` | add | random init, bias override, indexer control, prefix, trace, checks |
 | `.../model_tier/tests/test_load_plan.py` | add | pins table 3.4, UBB formula, physical pick, bias values |
 | `.../model_tier/tests/test_config.py`, `test_runner.py` | add | config errors, step order, verdicts from saved logs |
@@ -421,7 +448,8 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
 - One run dir per invocation: `generated/fdc_model/LOG_YYYY_MM_DD_HH_MM_<host>_<commit>/`, UTC. The runner names it
   in UTC explicitly: a deliberate difference from `tests/didt/didt_runner.py:59-66`, which uses the galaxy's local
   clock. `_2` suffix on collision as there.
-- Top: `status.json`, `collect_gate.log`. Per device step `<test>_<mode>/` (`:` -> `_`): `pytest.log`, `load.json`
+- Top: `status.json`, `collect_gate.log`. Step 0 chip map: `chip_map/` with `pytest.log`, `chip_map.json`.
+  Per device step `<test>_<mode>/` (`:` -> `_`): `pytest.log`, `load.json`
   (requested vs achieved per chip), `chip_map.json`, `reset.log`, `crash_triage.csv` on HANG. Collect steps: `<test>_collect/` with `pytest.log`
   (collect output) and `load_plan.json` (plan only, no achieved).
 
@@ -441,8 +469,9 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
 ```
 
 - `load`: `pattern`, `hot_from` (`mesh` or `physical`), `hot_chip` or `hot_ubb`, `hot_asic` or `hot_tray` (physical only),
-  resolved `hot_mesh` (list of mesh coords; mesh targets only, a physical target's is in the step's `load.json`),
+  resolved `hot_mesh` (list of mesh coords; a physical target's from the step 0 chip map),
   `stage`, `half` (4x4 tray half only), `sp_axis`, `placement`.
+- `chip_map` (step 0): `{status ok|failed, reason, log, map}`; `map` = `[{"mesh", "device_id", "bdf", "tray", "asic"}]`.
 - `metrics.load_check`: hot `{result, moe_hot_share, idx_hot_share (steered only), limit}`; average
   `{result, max_over_mean, limit, idx_max_over_min (indexer tests, info only)}`. `result` is `ok` or `miss`.
 - `devices[]`: `dev bdf tray asic asic_id kmd` joined from `chips[]`, `hung` always, `mesh [r,c]`; missing = omitted.
@@ -462,20 +491,20 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 3. **[done] Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
    verdicts. Done: unit tests from saved log fixtures for every verdict row in section 5, including the timeout and
    empty-triage FAIL cases.
-4. **[done] Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
+4. **[done] Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 3 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
    snapshot taken, no device opened; `collect_gate.log` and `<test>_collect/load_plan.json` written.
-5. **[done] Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer), GLM-5.3-L6,
-   Kimi-K3.1-L3, GLM-5.3-L7 (no prefix yet: milestone 7). Done: per-chip counts put >= 0.99 of rows on mesh (0,0); counts
+5. **[done] Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer),
+   GLM-5.3-L6-L7, Kimi-K3.1-L3. Done: per-chip counts put >= 0.99 of rows on mesh (0,0); counts
    read after a replay equal the warm-up's (Q4); placement (3.2) confirmed from per-chip counts on an off-origin hot
    chip, e.g. mesh (1,0), and on one 4x4 hot-chip run (Q10); PCC (`kimi-k3.1-l1`) and determinism logged; no hang.
-6. **Smoke, average and hot-ubb; physical pick.** Done: 4 tests x 2 patterns; `load.json` written; achieved load
+6. **Smoke, average and hot-ubb; physical pick.** Done: 3 tests x 2 patterns; `load.json` written; achieved load
    within thresholds; `--hot-asic 1,1` resolves to mesh (0,0) on 8x4 (pinned by the graph descriptor).
-7. **Indexer control.** GLM-5.3-L7 injected picks; GLM-5.3-L6 and Kimi-K3.1-L3 crafted inputs (`steer.py`, copied
+7. **Indexer control.** GLM-5.3-L6-L7 (layer 6; layer 7 reuses its top-k inside the stage) and Kimi-K3.1-L3 crafted inputs (`steer.py`, copied
    from `models/demos/deepseek_v3_d_p/scripts/indexer_steer_poc/steer.py` @ `75c1b4524a1`); prefix 527,360, cache
    532,480 rows (C7). Done: `is_sparse_kv_dispatch_supported` true for 532,480 rows on 8x4 and 4x4, logged;
    `idx_hot_share` >= `hot_share_min` from the device's indices, hot-chip then hot-ubb; smoke still inside
    `modes.smoke.timeout_s`.
-8. **Soak.** One sbatch per test. Done: 4 soak steps PASS or WARN on one healthy galaxy; progress lines every
+8. **Soak.** One sbatch per test. Done: 3 soak steps PASS or WARN on one healthy galaxy; progress lines every
    `progress_s`; every iteration bit-exact.
 9. **4x4.** `--half top`, then `bottom`, then `--stage 4x4-subtorus` (Q6). Done: chip map 16 chips, BDF join correct,
    mesh (0,0) identity logged; sub-torus placement (`sp_axis` 0, row-major) confirmed from per-chip counts.
@@ -499,7 +528,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 | Soak over the partition time limit | one sbatch per soak test, worst case 4,800 s each |
 | Imported model test helpers move or change upstream | collect gate fails first; no device time lost |
 | Sub-torus `sp_axis` 0 and its tray coverage unverified on device | milestone 9 per-chip counts; `--hot-ubb` refused there |
-| Physical pick needs mesh coord -> BDF in process (unverified) | milestone 6 `--hot-asic 1,1` -> mesh (0,0) check |
+| Physical pick needs mesh coord -> BDF in process (unverified) | milestone 6 `--hot-asic 1,1` -> mesh (0,0) check; step 0 chip map resolves it before any test; a step whose chip map differs from step 0's FAILs |
 
 ## 10. Decisions (Q1-Q11)
 
@@ -527,8 +556,8 @@ No open questions. Unverified items are marked `(unverified)` / `(to verify)` an
 | C2 | bias via a test adapter overriding `moe_block_nonrouted_weights` | with a state dict the adapter method is not called; bias from `state_dict["gate_weights"]["e_score_correction_bias"]` (`models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:463-470,509,531-535`) | override the state-dict entry before the first MoE head build |
 | C3 | status.json top `load`, step `metrics`, written by `tests/didt/runner/status.py` | `status.write` emits only `HEADER_KEYS` + `current` + `steps`; `_step` has fixed keys (`tests/didt/runner/status.py:15,53-67`) | fork status.py (Q1) |
 | C4 | CI ids `k31-l1-moe-1044480`, `k31-l3-dsa-1044480` as single-layer reuse | component cases: MoE-only and DSA-only, real weights, FP64 golden (`models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/cases.py:3-5,58-116`) | reuse the 4x4 launch only |
-| C5 | 8x4 opens TorusXY (production) | wrap cabling varies per galaxy: bh-glx-110-c09u02 failed the K3 MoE block and hung GLM's `matmul_reduce_scatter_prefill` on TorusXY; a01u20 and a01u08 open TorusXY and pass GLM-5.3-L6, GLM-5.3-L7 and Kimi-K3.1-L3 smoke on it | a fabric probe picks the 8x4 fabric per galaxy: TorusXY, then TorusX, TorusY, FABRIC_2D |
+| C5 | 8x4 opens TorusXY (production) | wrap cabling varies per galaxy: bh-glx-110-c09u02 failed the K3 MoE block and hung GLM's `matmul_reduce_scatter_prefill` on TorusXY; a01u20 and a01u08 open TorusXY and pass GLM-5.3 layer 6, layer 7 and Kimi-K3.1-L3 smoke on it | a fabric probe picks the 8x4 fabric per galaxy: TorusXY, then TorusX, TorusY, FABRIC_2D |
 | C7 | synthesized, seeded random prefix | a steered indexer needs +u/-u index keys in the device's own cache format (Hadamard basis, RoPE layout) | random preload where nothing is steered (Kimi KVPE stays zero: scaled FP8 needs scales); steered prefixes are written by eager forwards of crafted rows, then the last chunk is traced |
 | C8 | 4x4 tray half `sp_axis` 1 (`moe_block_config.hpp:97-99`, MGD name `sp1`) | every prefill stage runs SP on axis 0 (`runner_utils.py:149-151`, the 4x4 MGD comment, Kimi `k31_stage.STAGE_LAYOUTS`) | `sp_axis` 0 on every stage |
-| C9 | the layer returns its top-k | GLM's block does (`return_indexer_indices`); Kimi's attention drops it (`tt/kimi_k3/attention.py:176-180`) | the test wraps that one ttMLA's `forward` to keep the top-k; Kimi's steered rows enter through a stand-in for the first rank's embedding (AttnRes reads the live stream at a rank's first layer) |
-| C6 | one trace of the layer forward | Kimi KDA uploads host ints unless `metadata` is given; sparse-MLA overlap swaps sub-device managers inside the forward (`tt/mla/mla.py` `_select_and_gather_overlapped`) | pass device `metadata` (slot, start, end); `TT_SPARSE_MLA_OVERLAP_PROFILE=off` (serial sparse MLA) |
+| C9 | the layer returns its top-k | GLM's block does (`return_indexer_indices`); Kimi's attention drops it (`tt/kimi_k3/attention.py:176-180`) | GLM-5.3-L6-L7: layer 6's top-k from `TtPrefillTransformer.last_indexer_indices`; Kimi-K3.1: the test wraps that one ttMLA's `forward` to keep the top-k; Kimi's steered rows enter through a stand-in for the first rank's embedding (AttnRes reads the live stream at a rank's first layer) |
+| C6 | one trace of the layer forward | Kimi KDA uploads host ints unless `metadata` is given; sparse-MLA overlap swaps sub-device managers inside the forward (`tt/mla/mla.py` `_select_and_gather_overlapped`) | pass device `metadata` (slot, start, end); capture through `SubDeviceTraceController`, set before the eager passes as `tt_prefill_runtime.py` does; overlap at the model default (`auto`); the capture splits into segments at each sub-device manager load and clear |

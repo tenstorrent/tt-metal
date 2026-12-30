@@ -1,7 +1,7 @@
 # Galaxy Field Diagnostic Coverage: model tier rule book
 
-FDC model tier: one Blackhole galaxy, one command, 4 single-layer model tests, each as collect, smoke or soak,
-under one load pattern: average (default), hot-chip or hot-ubb.
+FDC model tier: one Blackhole galaxy, one command, 3 model tests (a GLM-5.3 two-layer stage, two Kimi-K3.1 single
+layers), each as collect, smoke or soak, under one load pattern: average (default), hot-chip or hot-ubb.
 
 | item | value |
 |---|---|
@@ -18,21 +18,23 @@ Never a bare layer number: always the model name with it.
 
 | test key | test | stresses | E / top-k | indexer control |
 |---|---|---|---|---|
-| `glm-5.3-l6` | GLM-5.3-L6 | DSA with own indexer + MoE | 256 / 8 | crafted hidden-state inputs, prefix 527,360 |
-| `glm-5.3-l7` | GLM-5.3-L7 | DSA with shared indexer + MoE | 256 / 8 | injected indexer picks, prefix 527,360 |
+| `glm-5.3-l6-l7` | GLM-5.3-L6-L7 | one pipeline stage: layer 6 DSA with own indexer + MoE, layer 7 DSA with shared indexer (reuses layer 6's top-k) + MoE | 256 / 8 | crafted hidden-state inputs into layer 6, prefix 527,360 |
 | `kimi-k3.1-l1` | Kimi-K3.1-L1 | KDA linear attention + LatentMoE | 896 / 16 | none (no indexer, no prefix) |
 | `kimi-k3.1-l3` | Kimi-K3.1-L3 | gated DSA + LatentMoE | 896 / 16 | crafted inputs, prefix 527,360 |
 
-- MoE load for all 4: router score bias. The test overrides `state_dict["gate_weights"]["e_score_correction_bias"]`
-  before the first MoE head build. Never from a weight cache entry.
+- MoE load for all 3: router score bias. The test overrides `state_dict["gate_weights"]["e_score_correction_bias"]`
+  before the first MoE head build (GLM-5.3-L6-L7: both gates). Never from a weight cache entry.
+- GLM-5.3-L6-L7 is built as production builds a stage: `TtPrefillTransformer`, first layer 6, 2 layers, not first
+  rank, not last rank. Both layers hold one draw of routed + shared experts; each has its own gate and attention.
+  MoE counts = layer 7 (the MoE block's last call); indexer picks = layer 6's top-k.
 - Indexer picks drive KV dispatch only from a chunk start at or past the model's cutoff: GLM-5.3 168,960
   (= 165 x 1024), Kimi-K3.1 256,000. So the chunk starts at `tests.<key>.prefix_tokens` 527,360 (about half the 1M
   context) over a synthesized, seeded random KV and index-K prefix; cache `kv_cache_rows` 532,480. The prefix is not
-  prefilled. Production cutoffs: every indexer layer dispatches (GLM-5.3-L7 always).
+  prefilled. Production cutoffs: every indexer layer dispatches (GLM-5.3 layer 7, a shared layer, from any start).
 
 ## Modes
 
-Step key = `<test>:<mode>`, e.g. `kimi-k3.1-l3:soak`. 12 steps in all.
+Step key = `<test>:<mode>`, e.g. `kimi-k3.1-l3:soak`. 9 steps in all.
 
 | mode | what runs | default length (config.json) | device? |
 |---|---|---|---|
@@ -40,10 +42,21 @@ Step key = `<test>:<mode>`, e.g. `kimi-k3.1-l3:soak`. 12 steps in all.
 | `smoke` | traced; PCC vs CPU reference on iteration 0 (`kimi-k3.1-l1` only); every iteration bit-exact vs iteration 0; load check on iteration 0 | `modes.smoke.duration_s` 300 s | yes |
 | `soak` | traced; iterations until duration; PCC on iteration 0 (`kimi-k3.1-l1` only); every iteration bit-exact vs iteration 0; load check on iteration 0 and last | `modes.soak.duration_s` 3600 s | yes |
 
-- The 4 steps of a mode run one after the other. A full soak run is >= 4 h.
+- The 3 steps of a mode run one after the other. A full soak run is >= 3 h.
 - Every device step: collect gate first (all selected ids must collect), then reset (`config.json` `reset`,
   `tt-smi -glx_reset_auto`) before each step.
-- Traced: one eager warm-up forward, trace capture, then iteration 0 = the first replay.
+- Step 0, once, before the first device step: fabric probe (section 05), then chip map. The chip map: reset; on 4x4
+  bind the tray half; the first selected device test runs with `FDC_MODE=map`, opens the mesh, writes
+  `<run dir>/chip_map/chip_map.json` and returns. `status.json` `chip_map` = {`status` ok|failed, `reason`, `log`, `map`}.
+- After every device step, its own `chip_map.json` must equal step 0's (same bdf, tray, asic per mesh coord), else
+  the step FAILs `chip map differs from step 0: ...`.
+- Traced, as production: a `SubDeviceTraceController` is set on the model before the eager passes; two eager
+  forwards, capture through the controller, then iteration 0 = the first replay. Sparse-MLA overlap on (model
+  default `auto`): the capture splits into segments at sub-device manager load and clear (`FDC note
+  trace_segments=N`). The forward reads slot, start and end from device metadata only. Replays run back to back,
+  the last one synced.
+- Not as production: no per-layer acks; no next-chunk metadata rewrite (the chunk stays fixed, so iteration 0 stays
+  the reference); Kimi-K3.1 runs one layer; two eager passes before capture.
 - No CPU reference with a prefix: indexer tests check bit-exact output over consecutive iterations only.
 - Clocks: `duration_s` counts from the start of iteration 0 (setup, prefix load, warm-up and capture excluded);
   `timeout_s` counts from pytest launch (reset excluded).
@@ -95,7 +108,7 @@ python $FDC/fdc_model_runner.py --list                               # steps and
 ```
 
 - Takes the chip snapshot (exit 2 if it fails); opens no device.
-- Pass: exit 0, 4 `<test>:collect` steps PASS, load plan printed (bias vector, placement, hot experts, expected
+- Pass: exit 0, 3 `<test>:collect` steps PASS, load plan printed (bias vector, placement, hot experts, expected
   per-chip share, prefix), `<test>_collect/load_plan.json` and `collect_gate.log` written.
 
 ## 02 Smoke
@@ -103,8 +116,8 @@ python $FDC/fdc_model_runner.py --list                               # steps and
 A few minutes per test (`modes.smoke.duration_s`, default 300 s). Default when no `--mode` is given.
 
 ```bash
-python $FDC/fdc_model_runner.py 2>&1 | tee $LOG                      # 4 smoke steps, average load, 8x4
-python $FDC/fdc_model_runner.py --mode smoke --only glm-5.3-l6:smoke 2>&1 | tee $LOG
+python $FDC/fdc_model_runner.py 2>&1 | tee $LOG                      # 3 smoke steps, average load, 8x4
+python $FDC/fdc_model_runner.py --mode smoke --only glm-5.3-l6-l7:smoke 2>&1 | tee $LOG
 ```
 
 ## 03 Soak
@@ -113,7 +126,7 @@ python $FDC/fdc_model_runner.py --mode smoke --only glm-5.3-l6:smoke 2>&1 | tee 
 
 ```bash
 python $FDC/fdc_model_runner.py --mode soak --only kimi-k3.1-l3:soak 2>&1 | tee $LOG   # one test, 60 min
-python $FDC/fdc_model_runner.py --mode soak 2>&1 | tee $LOG          # all 4 soak steps, >= 4 h, reservation only
+python $FDC/fdc_model_runner.py --mode soak 2>&1 | tee $LOG          # all 3 soak steps, >= 3 h, reservation only
 ```
 
 - `--only`: comma-separated exact step keys; overrides `--mode`; keys of different modes may be mixed
@@ -124,26 +137,29 @@ python $FDC/fdc_model_runner.py --mode soak 2>&1 | tee $LOG          # all 4 soa
 
 One pattern per run; it applies to every selected step.
 
-| pattern | flags | MoE | indexer (GLM-5.3-L6, GLM-5.3-L7, Kimi-K3.1-L3) |
+| pattern | flags | MoE | indexer (GLM-5.3-L6-L7, Kimi-K3.1-L3) |
 |---|---|---|---|
-| average (default) | `--load average` | zero bias, seeded random router weight | GLM-5.3-L6, Kimi-K3.1-L3: natural/random init inputs; GLM-5.3-L7: injected picks spread evenly |
+| average (default) | `--load average` | zero bias, seeded random router weight | natural/random init inputs |
 | hot-chip | `--load hot-chip --hot-chip R,C` or `--hot-asic TRAY,ASIC` | bias `load.hot_bias` (2.0) on that chip's experts, 0 elsewhere | all picks from KV on that chip |
 | hot-ubb | `--load hot-ubb --hot-ubb U` or `--hot-tray TRAY` | bias `load.hot_bias` (2.0) on all experts of the UBB's 8 chips, 0 elsewhere | all picks from KV on the UBB's 8 chips |
 
-- Crafted steering (GLM-5.3-L6, Kimi-K3.1-L3): hot-chip proven on CPU only; hot-ubb not yet proven on CPU.
+- Crafted steering (GLM-5.3-L6-L7 layer 6, Kimi-K3.1-L3): hot-chip proven on CPU only; hot-ubb not yet proven on CPU.
+  GLM-5.3 layer 7 reuses layer 6's top-k, so the same picks drive both layers.
 - KV ownership is not expert placement: the chip at SP position `s`, TP position `t` holds KV stripe `s*TP + t` of
   each chunk. Every stage runs `sp_axis` 0: mesh `(r,c)` -> stripe `r*4 + c`.
 
 ```bash
 python $FDC/fdc_model_runner.py --mode smoke --load hot-chip --hot-chip 0,0 2>&1 | tee $LOG
-python $FDC/fdc_model_runner.py --mode soak --only glm-5.3-l6:soak --load hot-ubb --hot-ubb 2 2>&1 | tee $LOG
+python $FDC/fdc_model_runner.py --mode soak --only glm-5.3-l6-l7:soak --load hot-ubb --hot-ubb 2 2>&1 | tee $LOG
 python $FDC/fdc_model_runner.py --mode smoke --load hot-chip --hot-asic 3,5 2>&1 | tee $LOG   # tray 3, ASIC 5
 ```
 
 - `R,C` = mesh coordinate (row, col) of the stage mesh. Default `load.hot_chip` = `0,0`.
 - `U` = UBB index by mesh block. Default `load.hot_ubb` = 0.
-- `TRAY,ASIC` / `TRAY` = physical position. The test maps it to mesh coords from its own chip map after the mesh
-  opens and logs `load.hot_from` `physical` with the resolved mesh coords. Use it for a suspect chip.
+- `TRAY,ASIC` / `TRAY` = physical position. The runner maps it to mesh coords from the step 0 chip map before any
+  test runs and logs `load.hot_from` `physical` with the resolved `load.hot_mesh`. Use it for a suspect chip. Chip
+  map failed -> every device step FAILs `physical hot target not resolved: <reason>` without running. A mesh target
+  runs without the map.
 - Ranges: 8x4 R 0-7, C 0-3, U 0-3; 4x4 R 0-3, C 0-3, U 0-1; sub-torus no `--hot-ubb` (use `--hot-tray`). TRAY 1-4,
   ASIC 1-8. Out of range, mesh and physical flags together, a physical target not on the stage's chips, or a flag not
   matching `--load` -> exit 2.
@@ -235,10 +251,10 @@ bash $GS watch <jobid>
 | mode | `--time` | why |
 |---|---|---|
 | collect | `00:30:00` | no device |
-| smoke | `02:00:00` | 4 x `modes.smoke.timeout_s` (1200 s) + resets + collect gate |
+| smoke | `02:00:00` | 3 x `modes.smoke.timeout_s` (1200 s) + resets + step 0 + collect gate |
 | soak, one test (`--only <test>:soak`) | `02:00:00` | 1 x `modes.soak.timeout_s` (4800 s) + reset (up to 3 x 600 s) + collect gate |
 
-- Soak: one sbatch per test (`--only <test>:soak`); 4 soaks in one job (>= 4 h) hit the partition time limit.
+- Soak: one sbatch per test (`--only <test>:soak`); 3 soaks in one job (>= 3 h) hit the partition time limit.
 - Own sbatch without the script: `srun --propagate=NONE` and `sg slurmusers -c '...'`, as in
   `tests/didt/didt_runner.py` header.
 - Never cancel `ci-provisioner` jobs (fleet health check, ~10 min, may reboot the node). Wait or pick another node.
@@ -269,7 +285,7 @@ python $FDC/fdc_model_runner.py --config /data/<user>/fdc-soak-2h.json --mode so
 | default load / hot chip / hot UBB | `load.pattern`, `load.hot_chip`, `load.hot_ubb` | average, [0,0], 0 |
 | hot bias, seed | `load.hot_bias`, `load.seed` | 2.0, 1234 |
 | default stage / half | `stage`, `half` | 8x4, top |
-| prefix (chunk start) | `tests.<key>.prefix_tokens` | 527360 for glm-5.3-l6, glm-5.3-l7, kimi-k3.1-l3; kimi-k3.1-l1 absent |
+| prefix (chunk start) | `tests.<key>.prefix_tokens` | 527360 for glm-5.3-l6-l7, kimi-k3.1-l3; kimi-k3.1-l1 absent |
 | KV cache rows | `kv_cache_rows` | 532480 |
 | run-dir parent | `--out DIR` (CLI only) | `generated/fdc_model/` |
 
@@ -281,7 +297,8 @@ python $FDC/fdc_model_runner.py --config /data/<user>/fdc-soak-2h.json --mode so
 - Run dir: `generated/fdc_model/LOG_YYYY_MM_DD_HH_MM_<host>_<commit>/`, one per invocation. Named in UTC (a
   deliberate difference from `tests/didt/didt_runner.py`, which uses the galaxy's local clock). `status.json`
   `start`/`end` are epoch seconds. Times printed in the terminal are CET.
-- Top: `status.json` (rewritten atomically after every change: the only result) and `collect_gate.log`.
+- Top: `status.json` (rewritten atomically after every change: the only result) and `collect_gate.log`. Step 0 chip
+  map dir `chip_map/`: `pytest.log`, `chip_map.json`.
 - Per device step dir `<test>_<mode>/` (`:` -> `_`): `pytest.log`, `load.json` (requested vs achieved per chip),
   `crash_triage.csv` on HANG. Collect step dir `<test>_collect/`: `pytest.log`, `load_plan.json` (plan only).
 
@@ -289,7 +306,7 @@ python $FDC/fdc_model_runner.py --config /data/<user>/fdc-soak-2h.json --mode so
 |---|---|
 | PASS | ran to duration, no hang, PCC >= `pcc_min` on iteration 0 (`kimi-k3.1-l1`), every iteration bit-exact vs iteration 0, load within target |
 | WARN | clean (no hang, PCC ok where checked, bit-exact) but load missed target (hot share < `hot_share_min`, or average max/mean > `avg_max_over_mean`). Nothing else is WARN |
-| FAIL | PCC < `pcc_min` (`kimi-k3.1-l1`), any non-bit-exact output, exception, collect failure, `timeout_s` hit before `duration_s`, or dispatch timeout with an empty/missing triage CSV (reason `timeout, no triage data`) |
+| FAIL | PCC < `pcc_min` (`kimi-k3.1-l1`), any non-bit-exact output, exception, collect failure, `timeout_s` hit before `duration_s`, dispatch timeout with an empty/missing triage CSV (reason `timeout, no triage data`), chip map differs from step 0, or physical hot target not resolved |
 | HANG | dispatch timeout (`hang_secs`) with a non-empty tt-triage CSV only |
 | SKIP / PENDING / RUN | not run / not started / running |
 
@@ -310,6 +327,7 @@ python $FDC/fdc_model_runner.py --config /data/<user>/fdc-soak-2h.json --mode so
   the verdict.
 - Top block `load` {`pattern`, `hot_from`, `hot_chip` or `hot_ubb`, `hot_asic` or `hot_tray` (physical only), `hot_mesh`,
   `stage`, `half` (4x4 tray half only), `sp_axis`, `placement`}.
+- Top block `chip_map` {`status` ok|failed, `reason`, `log`, `map`}: step 0's map, mesh coord -> `bdf tray asic`.
 - `devices[]` entry: `dev bdf tray asic asic_id kmd hung mesh`; missing fields are omitted.
 - Naming a chip: never a bare number. `dev` is run-local. Always `dev bdf tray asic asic_id kmd` + mesh `[r,c]`,
   from `devices[]` or `chips[]` joined on `dev` (skill `galaxy-chip-id`). Missing fields stay missing.
@@ -330,6 +348,7 @@ HANG or hardware failure: also a DIIM ticket (skill `file-diim-gwdt`).
 | PCC FAIL or non-bit-exact on hot load | rerun that step once on average load; paste both |
 | achieved load < target (WARN) on 2 runs of the same step and load | both `load.json` |
 | `chips[]` count != 32 (exit 2, no device work), or step chip-map lines != 32 (8x4) / 16 (4x4, sub-torus) | `chips[]` |
+| step FAIL `chip map differs from step 0` | step 0's and the step's `chip_map.json` |
 | stray process blocks the galaxy (`Waiting for lock 'CHIP_IN_USE_0_PCIe' ... held by PID <n>`) | kill only while holding a reservation on the node and only if it blocks; else ask |
 | host reboots during a run | step running at the time, SLURM node state and reason |
 

@@ -7,13 +7,15 @@
 Settings come from config.json next to this file; the plan and pass criteria are in PLAN.md. Run from the repo root
 with python_env active, on the galaxy itself (never on a login node):
 
-  python tests/fdc/model_tier/fdc_model_runner.py                  collect gate, then 4 smoke steps, average, 8x4
+  python tests/fdc/model_tier/fdc_model_runner.py                  collect gate, then 3 smoke steps, average, 8x4
   python tests/fdc/model_tier/fdc_model_runner.py --mode soak --load hot-chip --hot-chip 1,0
   python tests/fdc/model_tier/fdc_model_runner.py --only kimi-k3.1-l1:smoke --stage 4x4-subtorus
   python tests/fdc/model_tier/fdc_model_runner.py --co             collect gate only, no device opened
 
 The collect step of every test with a selected step always runs: no device step starts on an id that does not
-collect.
+collect. Step 0, before the first device step: the fabric probe, then the chip map of the stage's process (the first
+selected test opens the mesh and writes it). A physical hot target resolves to mesh coords from that map, and every
+step's own chip map must equal it.
 
 Exit codes: 0 every selected step PASS or WARN; 1 any step FAIL or HANG; 2 config/usage error or chip snapshot
 failed.
@@ -68,6 +70,7 @@ FABRIC_ORDER = (
     ("2d", "FABRIC_2D"),
 )
 FABRIC_TIMEOUT_S = 900
+CHIP_MAP_TIMEOUT_S = 900
 TRAY_HALF_MGD = "models/demos/common/prefill/runners/topology_configuration/single_4x4_sp1_mgd.textproto"
 
 
@@ -87,7 +90,7 @@ class Load:
     hot_asic: tuple | None = None
     hot_tray: int | None = None
     hot_from: str | None = None
-    # Mesh targets only: a physical target's mesh coords come from the chip map of the process that opened the mesh.
+    # A physical target's mesh coords come from the step 0 chip map: the map of the process that opens the mesh.
     hot_mesh: list | None = None
 
     def header(self) -> dict:
@@ -231,6 +234,30 @@ def fabric_results(log_text: str) -> dict[str, bool]:
     }
 
 
+def chip_map_problem(cmap, chips: int) -> str | None:
+    """Why a chip map cannot name the stage's chips, else None."""
+    if not isinstance(cmap, list):
+        return "no chip_map.json"
+    if len(cmap) != chips:
+        return f"chip map has {len(cmap)} chips, the stage {chips}"
+    if any(ch.get("tray") is None or ch.get("asic") is None for ch in cmap):
+        return "chip map without host identity"
+    return None
+
+
+def chip_map_moved(cmap, ref: list) -> str | None:
+    """Why a step's chip map is not step 0's, else None: a mesh coord must name the same chip in every process."""
+    if not isinstance(cmap, list):
+        return "no chip_map.json"
+    chip = lambda ch: (ch.get("bdf"), ch.get("tray"), ch.get("asic"))  # noqa: E731
+    got, want = {tuple(c["mesh"]): chip(c) for c in cmap}, {tuple(c["mesh"]): chip(c) for c in ref}
+    moved = sorted(m for m in got.keys() | want.keys() if got.get(m) != want.get(m))
+    if not moved:
+        return None
+    r, c = moved[0]
+    return f"{len(moved)} mesh coords moved; ({r},{c}) was {want.get(moved[0])}, now {got.get(moved[0])}"
+
+
 def _read_json(path: Path):
     try:
         return json.loads(path.read_text())
@@ -294,6 +321,7 @@ class Runner:
         self.current: str | None = None
         self.half_devices: tuple[int, ...] | None = None
         self.fabric: str | None = None
+        self.chip_map: list | None = None
 
     def save(self) -> None:
         write(self.run_dir / "status.json", self.header, list(self.states.values()), self.current)
@@ -310,11 +338,11 @@ class Runner:
 
     def _write_plan(self, test: str, d: Path) -> None:
         ld = self.load
-        if ld.hot_from == "physical":
+        if ld.hot_from == "physical" and ld.hot_mesh is None:
             doc = {
                 "test": test,
                 **ld.header(),
-                "note": "physical target: hot mesh coords come from the step's chip map",
+                "note": "physical target: hot mesh coords come from the step 0 chip map",
             }
         else:
             doc = plan(
@@ -324,6 +352,9 @@ class Runner:
                 ld.hot_bias,
                 hot_chip=ld.hot_chip,
                 hot_ubb=ld.hot_ubb,
+                hot_asic=ld.hot_asic,
+                hot_tray=ld.hot_tray,
+                chip_map=self.chip_map,
                 steered_indexer=self.cfg.test(test)["indexer"] != "none",
             )
         (d / "load_plan.json").write_text(json.dumps(doc, indent=1))
@@ -378,6 +409,46 @@ class Runner:
         self.fabric = next((key for key, ok in opens.items() if ok), None)
         self.header["fabric"] = {"probe": "ran", "opens": opens, "chosen": self.fabric, "log": str(log)}
         self.note(f"fabric probe: {opens}; 8x4 runs on {self.fabric or 'nothing'}")
+
+    def map_chips(self, test: str) -> None:
+        """Step 0's chip map: `test` opens the stage's mesh as its steps will, writes the map and returns. A physical
+        hot target becomes mesh coords here, before any test runs."""
+        d = self.run_dir / "chip_map"
+        d.mkdir(exist_ok=True)
+        log = d / "pytest.log"
+        probe = self.header.get("fabric", {})
+        if self.load.stage == "8x4" and probe.get("probe") == "ran" and not self.fabric:
+            why = "no fabric opens at 8x4"
+        elif failed_log := self.reset(d):
+            why, log = "reset failed", Path(failed_log)
+        elif self.load.stage == "4x4" and (why := self.bind_half(d)):
+            log = d / "binding.log"
+        else:
+            env = base_env() | stage_env(self.load.stage, self.half_devices) | self.load.env()
+            env |= {"FDC_MODE": "map", "FDC_OUT": str(d)}
+            if self.fabric and self.load.stage == "8x4":
+                env["FDC_FABRIC"] = self.fabric
+            self.shell(f"pytest {shlex.quote(self.cfg.test(test)['id'])}", log, env, REPO, CHIP_MAP_TIMEOUT_S)
+            cmap = _read_json(d / "chip_map.json")
+            why = chip_map_problem(cmap, STAGES[self.load.stage].chips)
+        if why:
+            self.header["chip_map"] = {"status": "failed", "reason": why, "log": str(log)}
+            self.note(f"chip map: {why}")
+            return
+        self.chip_map = cmap
+        self.header["chip_map"] = {"status": "ok", "log": str(log), "map": cmap}
+        ld = self.load
+        if ld.hot_from == "physical":
+            try:
+                ld.hot_mesh = resolve_hot(
+                    ld.pattern, STAGES[ld.stage], hot_asic=ld.hot_asic, hot_tray=ld.hot_tray, chip_map=cmap
+                )[1]
+            except LoadPlanError as e:
+                self.header["chip_map"]["reason"] = str(e)
+                self.note(f"chip map: {e}")
+                return
+            self.header["load"] = ld.header()
+        self.note(f"chip map: {len(cmap)} chips" + (f"; hot mesh {ld.hot_mesh}" if ld.hot_from == "physical" else ""))
 
     def bind_half(self, d: Path) -> str | None:
         """The tray half's devices from a binding generated now (after a reset: the generator opens the galaxy);
@@ -463,6 +534,11 @@ class Runner:
         if self.load.stage == "4x4" and (why := self.bind_half(d)):
             a.status, a.reason, a.log = Status.FAIL, why, str(d / "binding.log")
             return
+        if self.load.hot_from == "physical" and self.load.hot_mesh is None:
+            cm = self.header.get("chip_map", {})
+            a.status, a.log = Status.FAIL, cm.get("log", "")
+            a.reason = f"physical hot target not resolved: {cm.get('reason', 'no step 0 chip map')}"
+            return
         log, csv = d / "pytest.log", d / "crash_triage.csv"
         a.log = str(log)
         hang = SimpleNamespace(hang_secs=self.cfg.data["hang_secs"])
@@ -491,6 +567,11 @@ class Runner:
             devices,
             metrics,
         )
+        if self.chip_map and (moved := chip_map_moved(_read_json(d / "chip_map.json"), self.chip_map)):
+            if a.status in (Status.FAIL, Status.HANG):
+                a.details.append(f"chip map differs from step 0: {moved}")
+            else:
+                a.status, a.reason = Status.FAIL, f"chip map differs from step 0: {moved}"
 
 
 def run(
@@ -509,11 +590,19 @@ def run(
     for k in step_keys(cfg):
         r.states[k] = StepState(k, Attempt(Status.PENDING) if k in keys else Attempt(Status.SKIP, "by user"))
     r.save()
-    failed = r.collect([k.split(":")[0] for k in keys if k.endswith(":collect")])
+    collected = [k.split(":")[0] for k in keys if k.endswith(":collect")]
+    failed = r.collect(collected)
+    device_tests = [k.split(":")[0] for k in keys if not k.endswith(":collect") and k.split(":")[0] not in failed]
     if fabric != "probe":
         r.fabric, r.header["fabric"] = fabric, {"probe": "not run", "chosen": fabric}
-    elif any(not k.endswith(":collect") and k.split(":")[0] not in failed for k in keys):
+    elif device_tests:
         r.probe_fabric()
+    if device_tests:
+        r.map_chips(device_tests[0])
+        if r.load.hot_from == "physical" and r.load.hot_mesh is not None:
+            for t in collected:
+                if t not in failed:
+                    r._write_plan(t, run_dir / f"{t}_collect")
     r.save()
     try:
         for k in keys:

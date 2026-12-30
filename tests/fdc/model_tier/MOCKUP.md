@@ -5,11 +5,13 @@
 > - Printed times are CET; run-dir names are UTC (CET minus 1 h); status.json `start`/`end` are epoch seconds.
 > - Section totals run from the runner's first line to the last step end (collect gate included).
 > - `bit-exact N/N`: N = iterations - 1 (iteration 0 is the reference).
-> - Traced: an eager warm-up forward and trace capture run before iteration 0 (the first replay).
+> - Traced: two eager forwards, then trace capture through `SubDeviceTraceController` (split into segments at
+>   sub-device manager load and clear), run before iteration 0 (the first replay).
+> - Step 0 (fabric probe, then chip map) runs once, before the first device step.
 > - PCC vs CPU only for Kimi-K3.1-L1; the prefix tests have no CPU reference (`PCC -`).
 > - Chip identities (BDF, asic_id) are made up but follow the real format and the measured UBB map of one galaxy.
 
-Galaxy Field Diagnostic Coverage, model tier: 4 model-layer tests x 3 modes (collect, smoke, soak) on one BH galaxy.
+Galaxy Field Diagnostic Coverage, model tier: 3 model tests x 3 modes (collect, smoke, soak) on one BH galaxy.
 Script dir: `tests/fdc/model_tier/`. Below, `R` stands for
 `python tests/fdc/model_tier/fdc_model_runner.py`, run from the repo root with
 `python_env` active, inside tmux (or in an sbatch job).
@@ -37,12 +39,9 @@ config  tests/fdc/model_tier/config.json  sha256 e3eff9c0cf44  ok
 T = tests/fdc/model_tier/test_fdc_model_layers.py
 
 step key              mode     duration  timeout  node id
-glm-5.3-l6:collect    collect  -           300 s  T::<node id TBD: glm-5.3-l6>
-glm-5.3-l6:smoke      smoke      300 s    1200 s  T::<node id TBD: glm-5.3-l6>
-glm-5.3-l6:soak       soak      3600 s    4800 s  T::<node id TBD: glm-5.3-l6>
-glm-5.3-l7:collect    collect  -           300 s  T::<node id TBD: glm-5.3-l7>
-glm-5.3-l7:smoke      smoke      300 s    1200 s  T::<node id TBD: glm-5.3-l7>
-glm-5.3-l7:soak       soak      3600 s    4800 s  T::<node id TBD: glm-5.3-l7>
+glm-5.3-l6-l7:collect collect  -           300 s  T::<node id TBD: glm-5.3-l6-l7>
+glm-5.3-l6-l7:smoke   smoke      300 s    1200 s  T::<node id TBD: glm-5.3-l6-l7>
+glm-5.3-l6-l7:soak    soak      3600 s    4800 s  T::<node id TBD: glm-5.3-l6-l7>
 kimi-k3.1-l1:collect  collect  -           300 s  T::<node id TBD: kimi-k3.1-l1>
 kimi-k3.1-l1:smoke    smoke      300 s    1200 s  T::<node id TBD: kimi-k3.1-l1>
 kimi-k3.1-l1:soak     soak      3600 s    4800 s  T::<node id TBD: kimi-k3.1-l1>
@@ -50,10 +49,10 @@ kimi-k3.1-l3:collect  collect  -           300 s  T::<node id TBD: kimi-k3.1-l3>
 kimi-k3.1-l3:smoke    smoke      300 s    1200 s  T::<node id TBD: kimi-k3.1-l3>
 kimi-k3.1-l3:soak     soak      3600 s    4800 s  T::<node id TBD: kimi-k3.1-l3>
 
-12 steps. Default: --mode smoke (4 steps), --load average, --stage 8x4.
+9 steps. Default: --mode smoke (3 steps), --load average, --stage 8x4.
 smoke: determinism_reps 3. soak: progress_s 600. hang_secs 300.
 Thresholds: pcc_min 0.99, hot_share_min 0.99, avg_max_over_mean 1.5.
-prefix_tokens: glm-5.3-l6 527360, glm-5.3-l7 527360, kimi-k3.1-l3 527360, kimi-k3.1-l1 none. kv_cache_rows 532480.
+prefix_tokens: glm-5.3-l6-l7 527360, kimi-k3.1-l3 527360, kimi-k3.1-l1 none. kv_cache_rows 532480.
 ```
 
 ## 2. collect-only (`--mode collect`)
@@ -64,7 +63,7 @@ Chip snapshot from sysfs; no device opened. Seconds to about a minute.
 $ R --mode collect
 fdc_model_runner  host bh-glx-999-z01u01  commit d5fc245c609  2026-12-22 08:50:02 CET
 config   tests/fdc/model_tier/config.json  sha256 e3eff9c0cf44
-         version 1, 4 tests, 3 modes, thresholds ok                                    ok
+         version 1, 3 tests, 3 modes, thresholds ok                                    ok
 mode     collect   load average (seed 1234)   stage 8x4 (32 chips, chunk 5120)
 run dir  generated/fdc_model/LOG_2026_12_22_07_50_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs, asic_id 32/32, kmd = (tray-1)*8 + (asic-1) 32/32
@@ -74,35 +73,32 @@ chips    32/32 from sysfs, asic_id 32/32, kmd = (tray-1)*8 + (asic-1) 32/32
          dev 24-31  bdf 0000:c1:00.0-0000:c8:00.0  tray 3  asic 1-8  kmd 16-23
 
 08:50:03 collect gate (pytest --collect-only -q '<id>')   log collect_gate.log
-08:50:14   glm-5.3-l6     collected 1   ok
-08:50:22   glm-5.3-l7     collected 1   ok
-08:50:31   kimi-k3.1-l1   collected 1   ok
-08:50:39   kimi-k3.1-l3   collected 1   ok
-08:50:39 collect gate 4/4
+08:50:14   glm-5.3-l6-l7  collected 1   ok
+08:50:23   kimi-k3.1-l1   collected 1   ok
+08:50:31   kimi-k3.1-l3   collected 1   ok
+08:50:31 collect gate 3/3
 
-08:50:39 load plan (CPU, no device): average = zero bias, seeded random router weight (seed 1234);
+08:50:31 load plan (CPU, no device): average = zero bias, seeded random router weight (seed 1234);
          expected max/mean: seed-dependent, CPU estimate (replay of the router)
          bias: state_dict["gate_weights"]["e_score_correction_bias"] overridden before the first MoE head build
          placement: e//epc -> mesh (n//4, n%4), sp_axis 0 (row-major)
   test           E    top-k  experts/chip  rows/chunk  mean rows/chip  expected max/mean  indexer
-  GLM-5.3-L6     256  8      8             40,960      1,280           1.07               natural/random init
-  GLM-5.3-L7     256  8      8             40,960      1,280           1.07               injected, even
+  GLM-5.3-L6-L7  256  8      8             40,960      1,280           1.07               natural/random init (L6; L7 reuses L6's top-k)
   Kimi-K3.1-L1   896  16     28            81,920      2,560           1.06               none
   Kimi-K3.1-L3   896  16     28            81,920      2,560           1.06               natural/random init
   prefix (synthesized seeded random KV + index-K prefix, no prefill; chunk starts at prefix_tokens; cache 532,480 rows):
-  GLM-5.3-L6     prefix_tokens 527,360 >= GLM-5.3 cutoff 168,960 (165 x 1024): indexer dispatch path on
-  GLM-5.3-L7     prefix_tokens 527,360; shared layer: dispatch path always on
+  GLM-5.3-L6-L7  prefix_tokens 527,360 >= GLM-5.3 cutoff 168,960 (165 x 1024): layer 6 dispatch path on;
+                 layer 7 (shared layer) dispatches from any start
   Kimi-K3.1-L1   no prefix (no indexer)
   Kimi-K3.1-L3   prefix_tokens 527,360 >= Kimi-K3.1 cutoff 256,000: indexer dispatch path on
-08:50:41 all expected max/mean <= avg_max_over_mean 1.5
-08:50:41 wrote <test>_collect/load_plan.json x4
+08:50:33 all expected max/mean <= avg_max_over_mean 1.5
+08:50:33 wrote <test>_collect/load_plan.json x3
 
-step                  status  time
-glm-5.3-l6:collect    PASS    11 s
-glm-5.3-l7:collect    PASS     8 s
-kimi-k3.1-l1:collect  PASS     9 s
-kimi-k3.1-l3:collect  PASS     8 s
-4 PASS, 0 FAIL   39 s
+step                   status  time
+glm-5.3-l6-l7:collect  PASS    11 s
+kimi-k3.1-l1:collect   PASS     9 s
+kimi-k3.1-l3:collect   PASS     8 s
+3 PASS, 0 FAIL   31 s
 exit 0
 ```
 
@@ -116,33 +112,32 @@ mode     smoke (duration 300 s, timeout 1200 s, determinism_reps 3)
 load     average (seed 1234)   stage 8x4 (32 chips, chunk 5120)
 run dir  generated/fdc_model/LOG_2026_12_22_08_00_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs, asic_id 32/32
-09:00:38 collect gate 4/4
+09:00:38 collect gate 3/3
 
-09:00:38 [1/4] glm-5.3-l6:smoke
-09:00:38   reset   tt-smi -glx_reset_auto                                     ok  64 s
-09:01:42   pytest  log glm-5.3-l6_smoke/pytest.log
-09:01:42   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360 (no prefix prefill)
-09:02:40   chip map 32/32 mesh chips = stage size, joined on bdf               ok
-09:02:40   warm-up (eager) + trace capture                                    ok
-09:02:52   iter 0 start = first replay (duration_s clock starts)
-09:02:52   iter 0  PCC -  (prefix: no CPU reference; bit-exact only)
-09:02:57   reps 1-3 bit-exact vs iter 0                                       ok
-09:02:57   load    iter 0 max/mean 1.07 (plan 1.07) <= 1.5                    ok
-                   indexer max/min 1.02 (info only, no threshold)
-09:07:42   loop    302 s since iter 0 start, 118 iterations, 117/117 bit-exact vs iter 0
-09:07:46   PASS    7m08s
-09:07:46 [2/4] glm-5.3-l7:smoke
-09:07:46   reset   ok  63 s
-09:08:49   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360
-09:10:04   iter 0  PCC -   reps 1-3 bit-exact   load max/mean 1.08 (plan 1.07)   ok
-09:14:56   loop    301 s since iter 0 start (09:09:55), 122 iterations, 121/121 bit-exact
-09:15:00   PASS    7m14s
-09:15:00 [3/4] kimi-k3.1-l1:smoke
+09:00:38 step 0  fabric probe  reset ok 63 s; 8x4 opens xy, x, y, 2d; 8x4 runs on xy          ok
+09:02:58 step 0  chip map      reset ok 64 s; glm-5.3-l6-l7 with FDC_MODE=map; 32/32 chips, bdf/tray/asic 32/32   ok
+                               log chip_map/pytest.log; map chip_map/chip_map.json
+
+09:05:02 [1/3] glm-5.3-l6-l7:smoke
+09:05:02   reset   tt-smi -glx_reset_auto                                     ok  64 s
+09:06:06   pytest  log glm-5.3-l6-l7_smoke/pytest.log
+09:06:06   stage   GLM-5.3 layers 6-7, TtPrefillTransformer (first layer 6, 2 layers, not first/last rank)
+09:06:06   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360 (no prefix prefill)
+09:09:35   2 eager passes + trace capture (SubDeviceTraceController, trace_segments 9)   ok
+09:09:51   iter 0 start = first replay (duration_s clock starts)
+09:09:51   iter 0  PCC -  (prefix: no CPU reference; bit-exact only)
+09:10:02   reps 1-3 bit-exact vs iter 0                                       ok
+09:10:02   load    iter 0 max/mean 1.07 (plan 1.07) <= 1.5 (MoE counts: layer 7)   ok
+                   indexer max/min 1.02 (info only, no threshold; layer 6's top-k)
+09:14:53   loop    302 s since iter 0 start, 64 iterations, 63/63 bit-exact vs iter 0
+09:15:00   chip map 32/32 = step 0's (same bdf, tray, asic per mesh coord)      ok
+09:15:00   PASS    9m58s
+09:15:00 [2/3] kimi-k3.1-l1:smoke
 09:15:00   reset   ok  65 s
 09:17:38   iter 0  PCC 0.9991   reps 1-3 bit-exact   load max/mean 1.06 (plan 1.06)   ok
 09:22:32   loop    302 s since iter 0 start (09:17:30), 97 iterations, 96/96 bit-exact
 09:22:36   PASS    7m36s
-09:22:36 [4/4] kimi-k3.1-l3:smoke
+09:22:36 [3/3] kimi-k3.1-l3:smoke
 09:22:36   reset   ok  64 s
 09:23:40   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360 (no prefix prefill)
 09:25:40   iter 0  PCC -   reps 1-3 bit-exact   load max/mean 1.05 (plan 1.06)   ok
@@ -150,11 +145,10 @@ chips    32/32 from sysfs, asic_id 32/32
 09:30:27   PASS    7m51s
 
 step                  status  iter  PCC     bit-exact  load (max/mean)  time
-glm-5.3-l6:smoke      PASS     118  -       117/117    1.07             7m08s
-glm-5.3-l7:smoke      PASS     122  -       121/121    1.08             7m14s
+glm-5.3-l6-l7:smoke   PASS      64  -       63/63      1.07             9m58s
 kimi-k3.1-l1:smoke    PASS      97  0.9991  96/96      1.06             7m36s
 kimi-k3.1-l3:smoke    PASS      75  -       74/74      1.05             7m51s
-4 PASS, 0 WARN, 0 FAIL, 0 HANG   30m23s   status.json written
+3 PASS, 0 WARN, 0 FAIL, 0 HANG   30m23s   status.json written
 exit 0
 ```
 
@@ -171,33 +165,29 @@ load     hot-chip mesh (0,0), bias 2.0 on its experts, 0 elsewhere
          placement: e//epc -> mesh (n//4, n%4), sp_axis 0
 run dir  generated/fdc_model/LOG_2026_12_22_09_30_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs
-10:30:41 collect gate 4/4
+10:30:41 collect gate 3/3
 
-10:30:41 [1/4] glm-5.3-l6:smoke
-10:30:41   reset   tt-smi -glx_reset_auto   ok  66 s
-10:31:52   chip map 32/32; mesh (0,0) = dev 0 bdf 0000:01:00.0 tray 1 asic 1 asic_id 0xf2a74de452e6b438 kmd 0   matches
-10:31:52   KV prefix  synthesized, seeded random, 527,360 positions; hot chip's index-K rows marked
-10:32:50   iter 0 start (duration_s clock starts)
-10:32:58   iter 0  PCC -   reps 1-3 bit-exact                                    ok
-10:32:58   load    MoE: experts 0-7, 40,960 / 40,960 rows on mesh (0,0), share 1.000 (each expert 5120 = capacity)
-                   indexer (crafted inputs): share 0.970 < hot_share_min 0.99       MISS
-10:37:53   loop    303 s since iter 0 start, 88 iterations, 87/87 bit-exact (slower: one chip computes every expert row)
-10:37:57   WARN    load: indexer hot share 0.970 < 0.99   7m16s
-10:37:57 [2/4] glm-5.3-l7:smoke
-10:37:57   reset   ok  65 s
-10:39:02   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360
-10:40:14   iter 0  PCC -   reps 1-3 bit-exact
-10:40:14   load    MoE experts 0-7 share 1.000; indexer (injected picks) share 1.000  ok
-10:45:08   loop    302 s since iter 0 start (10:40:06), 91 iterations, 90/90 bit-exact
-10:45:12   PASS    7m15s
-10:45:12 [3/4] kimi-k3.1-l1:smoke
+10:30:41 step 0  fabric probe   reset ok 65 s; 8x4 runs on xy                                ok
+10:33:02 step 0  chip map 32/32; mesh (0,0) = dev 0 bdf 0000:01:00.0 tray 1 asic 1 asic_id 0xf2a74de452e6b438 kmd 0   matches
+
+10:35:05 [1/3] glm-5.3-l6-l7:smoke
+10:35:05   reset   tt-smi -glx_reset_auto   ok  66 s
+10:36:11   KV prefix  synthesized, seeded random, 527,360 positions; hot chip's index-K rows marked
+10:39:52   iter 0 start (duration_s clock starts)
+10:40:00   iter 0  PCC -   reps 1-3 bit-exact                                    ok
+10:40:00   load    MoE (layer 7): experts 0-7, 40,960 / 40,960 rows on mesh (0,0), share 1.000 (each expert 5120 = capacity)
+                   indexer (layer 6 top-k, crafted inputs): share 0.970 < hot_share_min 0.99       MISS
+10:44:55   loop    303 s since iter 0 start, 49 iterations, 48/48 bit-exact (slower: one chip computes every expert row)
+10:45:12   chip map 32/32 = step 0's                                              ok
+10:45:12   WARN    load: indexer hot share 0.970 < 0.99   10m07s
+10:45:12 [2/3] kimi-k3.1-l1:smoke
 10:45:12   reset   ok  67 s
 10:47:58   iter 0  PCC 0.9990   reps 1-3 bit-exact
 10:47:58   load    MoE experts 0-27, 81,920 / 81,920 rows on mesh (0,0), share 1.000
                    (busiest expert 3,012 / 5,120); no indexer                        ok
 10:52:54   loop    304 s since iter 0 start (10:47:50), 64 iterations, 63/63 bit-exact
 10:52:58   PASS    7m46s
-10:52:58 [4/4] kimi-k3.1-l3:smoke
+10:52:58 [3/3] kimi-k3.1-l3:smoke
 10:52:58   reset   ok  66 s
 10:54:04   KV prefix  synthesized, seeded random, 527,360 positions; chunk start 527,360
 10:56:30   iter 0  PCC -   reps 1-3 bit-exact
@@ -206,12 +196,11 @@ chips    32/32 from sysfs
 11:01:19   PASS    8m21s
 
 step                  status  iter  PCC     bit-exact  MoE share  idx share  time
-glm-5.3-l6:smoke      WARN      88  -       87/87      1.000      0.970      7m16s
-glm-5.3-l7:smoke      PASS      91  -       90/90      1.000      1.000      7m15s
+glm-5.3-l6-l7:smoke   WARN      49  -       48/48      1.000      0.970      10m07s
 kimi-k3.1-l1:smoke    PASS      64  0.9990  63/63      1.000      -          7m46s
 kimi-k3.1-l3:smoke    PASS      52  -       51/51      1.000      0.996      8m21s
 hot chip: mesh (0,0) dev 0 bdf 0000:01:00.0 tray 1 asic 1 asic_id 0xf2a74de452e6b438 kmd 0
-3 PASS, 1 WARN, 0 FAIL, 0 HANG   31m15s
+2 PASS, 1 WARN, 0 FAIL, 0 HANG   31m15s
 exit 0
 ```
 
@@ -231,22 +220,24 @@ load     hot-ubb U2 = mesh rows 0-3, cols 2-3 (block chips n 2,3,6,7,10,11,14,15
          placement: e//epc -> mesh (n//4, n%4), sp_axis 0
          hot experts: GLM-5.3 16-31, 48-63, 80-95, 112-127 (64 of 256);
                       Kimi-K3.1 56-111, 168-223, 280-335, 392-447 (224 of 896)
-         indexer: all picks from KV on U2's 8 chips (GLM-5.3-L7 injected; GLM-5.3-L6, Kimi-K3.1-L3 crafted,
-                  hot-ubb steering not yet proven on CPU)
+         indexer: all picks from KV on U2's 8 chips (GLM-5.3-L6-L7 layer 6 and Kimi-K3.1-L3 crafted, layer 7
+                  reuses layer 6's top-k; hot-ubb steering not yet proven on CPU)
 run dir  generated/fdc_model/LOG_2026_12_22_10_20_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs
-11:20:39 collect gate 4/4
+11:20:39 collect gate 3/3
 
-11:20:39 [1/4] glm-5.3-l6:smoke
-11:20:39   reset   tt-smi -glx_reset_auto   ok  65 s
-11:21:50   chip map 32/32; U2 = tray 3, asic 1-8, kmd 16-23 (8/8 chips agree)   tray read from the galaxy, not assumed
-11:22:47   iter 0 start (duration_s clock starts)
-11:22:55   iter 0  PCC -   reps 1-3 bit-exact                       ok
-11:22:55   load    MoE: 40,960 / 40,960 rows on U2, share 1.000; per chip max/mean 1.02
-                   indexer (crafted inputs): share 0.994 >= 0.99                       ok
+11:20:39 step 0  fabric probe   reset ok 64 s; 8x4 runs on xy                                ok
+11:22:58 step 0  chip map 32/32; U2 = tray 3, asic 1-8, kmd 16-23 (8/8 chips agree)   tray read from the galaxy, not assumed
+
+11:25:03 [1/3] glm-5.3-l6-l7:smoke
+11:25:03   reset   tt-smi -glx_reset_auto   ok  65 s
+11:29:50   iter 0 start (duration_s clock starts)
+11:29:58   iter 0  PCC -   reps 1-3 bit-exact                       ok
+11:29:58   load    MoE (layer 7): 40,960 / 40,960 rows on U2, share 1.000; per chip max/mean 1.02
+                   indexer (layer 6 top-k, crafted inputs): share 0.994 >= 0.99         ok
 ```
 
-Per-chip share inside U2, GLM-5.3-L6, iteration 0 (written to `glm-5.3-l6_smoke/load.json`):
+Per-chip share inside U2, GLM-5.3-L6-L7 (MoE counts: layer 7), iteration 0 (written to `glm-5.3-l6-l7_smoke/load.json`):
 
 ```
 mesh   dev  bdf           tray  asic  asic_id             kmd  experts   rows   share
@@ -265,39 +256,36 @@ other 24 chips                                                               0  
 - Experts follow the random-init placement rule for `sp_axis` 0: mesh (r,c) holds block chip n = 4r + c, experts
   8n..8n+7 (milestone 5 confirms it on device).
 - Indexer picks count by KV owner (8x4: mesh (r,c) holds KV stripe r*4 + c of each chunk), not by expert placement: 0.994
-  of GLM-5.3-L6 picks came from KV on U2's 8 chips.
+  of GLM-5.3 layer 6's picks came from KV on U2's 8 chips.
 
 ```
-11:27:49   loop    302 s since iter 0 start, 109 iterations, 108/108 bit-exact
-11:27:53   PASS    7m14s
-...        glm-5.3-l7:smoke    PASS   U2 share 1.000, per chip max/mean 1.03; indexer (injected) share 1.000
+11:34:52   loop    302 s since iter 0 start, 62 iterations, 61/61 bit-exact
+11:35:12   PASS    10m09s
 ...        kimi-k3.1-l1:smoke  PASS   U2 share 1.000, 81,920 rows, ~10,240 per chip, max/mean 1.02; no indexer
 ...        kimi-k3.1-l3:smoke  PASS   U2 share 1.000, per chip max/mean 1.04; indexer (crafted) share 0.992
 
 step                  status  iter  PCC     bit-exact  MoE U2 share  idx U2 share  max/mean in U2  time
-glm-5.3-l6:smoke      PASS     109  -       108/108    1.000         0.994         1.02            7m14s
-glm-5.3-l7:smoke      PASS     112  -       111/111    1.000         1.000         1.03            7m19s
+glm-5.3-l6-l7:smoke   PASS      62  -       61/61      1.000         0.994         1.02            10m09s
 kimi-k3.1-l1:smoke    PASS      88  0.9991  87/87      1.000         -             1.02            7m47s
 kimi-k3.1-l3:smoke    PASS      69  -       68/68      1.000         0.992         1.04            8m12s
 hot UBB: U2 = tray 3 (dev 24-31, bdf 0000:c1:00.0-0000:c8:00.0, kmd 16-23)
-4 PASS, 0 WARN, 0 FAIL, 0 HANG   31m08s
+3 PASS, 0 WARN, 0 FAIL, 0 HANG   31m08s
 exit 0
 ```
 
 ## 6. soak, average, 60 min
 
-A full soak is 4 x 3600 s (worst case 4 x 4800 s), so each test gets its own sbatch job (galaxy-sbatch, every job
-with `--exclude=bh-glx-110-a01u02`), one run dir each. The 4 jobs ran back to back on the same galaxy:
+A full soak is 3 x 3600 s (worst case 3 x 4800 s), so each test gets its own sbatch job (galaxy-sbatch, every job
+with `--exclude=bh-glx-110-a01u02`), one run dir each. The 3 jobs ran on the same galaxy:
 
 ```
 job  command                          run dir (generated/fdc_model/...)                        result
-1    R --only glm-5.3-l6:soak         LOG_2026_12_22_12_00_bh-glx-999-z01u01_d5fc245c609       PASS  exit 0
-2    R --only glm-5.3-l7:soak         LOG_2026_12_22_13_03_bh-glx-999-z01u01_d5fc245c609       PASS  exit 0
-3    R --only kimi-k3.1-l1:soak       LOG_2026_12_22_14_06_bh-glx-999-z01u01_d5fc245c609       HANG  exit 1
-4    R --only kimi-k3.1-l3:soak       LOG_2026_12_22_14_58_bh-glx-999-z01u01_d5fc245c609       PASS  exit 0
+1    R --only glm-5.3-l6-l7:soak      LOG_2026_12_22_12_00_bh-glx-999-z01u01_d5fc245c609       PASS  exit 0
+2    R --only kimi-k3.1-l1:soak       LOG_2026_12_22_14_06_bh-glx-999-z01u01_d5fc245c609       HANG  exit 1
+3    R --only kimi-k3.1-l3:soak       LOG_2026_12_22_15_03_bh-glx-999-z01u01_d5fc245c609       PASS  exit 0
 ```
 
-Job 3 output:
+Job 2 output:
 
 ```
 $ R --only kimi-k3.1-l1:soak
@@ -307,29 +295,30 @@ load     average (seed 1234)   stage 8x4 (32 chips, chunk 5120)
 run dir  generated/fdc_model/LOG_2026_12_22_14_06_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs
 15:06:12 collect gate 1/1
+15:06:12 step 0  fabric probe, chip map 32/32   ok
 
-15:06:12 [1/1] kimi-k3.1-l1:soak
-15:06:12   reset   tt-smi -glx_reset_auto   ok  66 s
-15:08:10   warm-up (eager) + trace capture   ok
-15:08:22   iter 0 start = first replay (duration_s clock starts)
-15:08:30   iter 0  PCC 0.9991   load max/mean 1.06   ok
-15:18:22   10 min   iterations  193   bit-exact 192/192 vs iter 0
-15:28:22   20 min   iterations  387   bit-exact 386/386
-15:38:22   30 min   iterations  580   bit-exact 579/579
-15:48:22   40 min   iterations  774   bit-exact 773/773
-15:50:30   iter 813 started; no dispatch progress
-15:55:30   dispatch timeout 300 s (hang_secs) -> tt-triage
-15:57:00   triage  kimi-k3.1-l1_soak/crash_triage.csv  (non-empty: 1 chip stuck)
-15:57:00   hung    dev 19  bdf 0000:84:00.0  tray 4  asic 4  asic_id 0xd23f0824128b2f33  kmd 27  mesh (4,3)
-15:57:05   kill -9 pytest
-15:57:05   HANG    dispatch timeout at iteration 813   50m53s
+15:10:30 [1/1] kimi-k3.1-l1:soak
+15:10:30   reset   tt-smi -glx_reset_auto   ok  66 s
+15:12:28   2 eager passes + trace capture   ok
+15:12:40   iter 0 start = first replay (duration_s clock starts)
+15:12:48   iter 0  PCC 0.9991   load max/mean 1.06   ok
+15:22:40   10 min   iterations  193   bit-exact 192/192 vs iter 0
+15:32:40   20 min   iterations  387   bit-exact 386/386
+15:42:40   30 min   iterations  580   bit-exact 579/579
+15:52:40   40 min   iterations  774   bit-exact 773/773
+15:54:48   iter 813 started; no dispatch progress
+15:59:48   dispatch timeout 300 s (hang_secs) -> tt-triage
+16:01:18   triage  kimi-k3.1-l1_soak/crash_triage.csv  (non-empty: 1 chip stuck)
+16:01:18   hung    dev 19  bdf 0000:84:00.0  tray 4  asic 4  asic_id 0xd23f0824128b2f33  kmd 27  mesh (4,3)
+16:01:23   kill -9 pytest
+16:01:23   HANG    dispatch timeout at iteration 813   50m53s
            load    last finished iter (812) max/mean 1.06   ok
 
 step                  status  iter  PCC     bit-exact  load (0 / last)  time
 kimi-k3.1-l1:soak     HANG     813  0.9991  812/812    1.06 / 1.06      50m53s
 HANG kimi-k3.1-l1:soak: dev 19 bdf 0000:84:00.0 tray 4 asic 4 asic_id 0xd23f0824128b2f33 kmd 27 mesh (4,3)
      triage generated/fdc_model/LOG_2026_12_22_14_06_bh-glx-999-z01u01_d5fc245c609/kimi-k3.1-l1_soak/crash_triage.csv
-0 PASS, 0 WARN, 0 FAIL, 1 HANG   51m03s
+0 PASS, 0 WARN, 0 FAIL, 1 HANG   55m21s
 exit 1
 ```
 
@@ -338,16 +327,16 @@ A PASS soak job (job 1, abbreviated):
 
 ```
 13:02:47   iter 0 start
-13:02:55   iter 0  PCC -  (GLM-5.3-L6, prefix)   load max/mean 1.07   ok
-13:12:47   10 min   iterations  241   bit-exact 240/240
+13:02:55   iter 0  PCC -  (GLM-5.3-L6-L7, prefix)   load max/mean 1.07   ok
+13:12:47   10 min   iterations  128   bit-exact 127/127
   ...
-14:02:47   60 min   iterations 1445   bit-exact 1444/1444
-14:02:58   load    last iter (1444) max/mean 1.07   ok
+14:02:47   60 min   iterations  766   bit-exact 765/765
+14:02:58   load    last iter (765) max/mean 1.07   ok
 14:03:01   PASS    62m21s
 exit 0
 ```
 
-The HANG step in job 3's `status.json` (`metrics.iterations` = 813 finished iterations 0-812, so 812 bit-exact
+The HANG step in job 2's `status.json` (`metrics.iterations` = 813 finished iterations 0-812, so 812 bit-exact
 comparisons; iteration 0 is the reference; the load check ran on iteration 0 and the last finished one):
 
 ```json
@@ -357,8 +346,8 @@ comparisons; iteration 0 is the reference; the load check ran on iteration 0 and
   "reason": "dispatch timeout 300 s at iteration 813; triage CSV non-empty",
   "details": ["dev 19 bdf 0000:84:00.0 tray 4 asic 4 asic_id 0xd23f0824128b2f33 kmd 27 mesh (4,3): hung"],
   "log": "kimi-k3.1-l1_soak/pytest.log",
-  "start": 1797948372.0,
-  "end": 1797951425.0,
+  "start": 1797948630.0,
+  "end": 1797951683.0,
   "devices": [
     {"dev": 19, "bdf": "0000:84:00.0", "tray": 4, "asic": 4, "asic_id": "0xd23f0824128b2f33", "kmd": 27,
      "mesh": [4, 3], "hung": true}
@@ -390,18 +379,17 @@ load     hot-ubb U1 = 4x4 mesh cols 2-3 (block chips n 2,3,6,7,10,11,14,15), bia
                       Kimi-K3.1 112-223, 336-447, 560-671, 784-895 (448 of 896)
 run dir  generated/fdc_model/LOG_2026_12_22_16_20_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs
-17:20:37 collect gate 4/4
-17:21:45 chip map 16/16 = stage size; U1 = tray 3, asic 1-8, kmd 16-23 (8/8 chips agree; joined on bdf, not on the
-         test's device ids)
+17:20:37 collect gate 3/3
+17:21:45 step 0  chip map 16/16 = stage size; U1 = tray 3, asic 1-8, kmd 16-23 (8/8 chips agree; joined on bdf, not
+         on the test's device ids); every step's chip map = step 0's
 
 step                  status  iter  PCC     bit-exact  U1 rows / chunk  MoE U1 share  idx U1 share  max/mean in U1  time
-glm-5.3-l6:smoke      PASS     164  -       163/163    20,480           1.000         0.993         1.04            6m48s
-glm-5.3-l7:smoke      PASS     170  -       169/169    20,480           1.000         1.000         1.05            6m45s
+glm-5.3-l6-l7:smoke   PASS      88  -       87/87      20,480           1.000         0.993         1.04            9m10s
 kimi-k3.1-l1:smoke    PASS     131  0.9991  130/130    40,960           1.000         -             1.03            7m02s
 kimi-k3.1-l3:smoke    PASS     102  -       101/101    40,960           1.000         0.991         1.06            7m20s
-synthesized KV prefix, indexer dispatch path on: glm-5.3-l6 / glm-5.3-l7 / kimi-k3.1-l3 chunk start 527,360
+synthesized KV prefix, indexer dispatch path on: glm-5.3-l6-l7 (layer 6) / kimi-k3.1-l3 chunk start 527,360
 (= 206 chunks of 2560); cache 532,480 rows
-4 PASS, 0 WARN, 0 FAIL, 0 HANG   28m28s
+3 PASS, 0 WARN, 0 FAIL, 0 HANG   28m28s
 exit 0
 ```
 
@@ -416,31 +404,34 @@ fdc_model_runner  host bh-glx-999-z01u01  commit d5fc245c609  2026-12-22 18:00:0
 mode     smoke   stage 4x4-subtorus: 16 chips, chunk 2560, [RING, RING] mesh
          TT_VISIBLE_DEVICES "2,3,6,7,10,11,14,15,18,19,22,23,26,27,30,31" (SUBTORUS_4X4_ENV)
          TT_MESH_GRAPH_DESC_PATH .../single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto
-load     hot-chip, physical: tray 3 asic 7 -> resolved in the test from its chip map
+load     hot-chip, physical: tray 3 asic 7 -> resolved from the step 0 chip map, before any test runs
          placement: e//epc -> mesh (n//4, n%4), sp_axis 0 (row-major, set by the test)
-18:01:12 chip map 16/16 = stage size; tray 3 asic 7 = dev 30 bdf 0000:c7:00.0 = mesh (1,2)   resolved
+18:01:12 step 0  chip map 16/16 = stage size; tray 3 asic 7 = dev 30 bdf 0000:c7:00.0 = mesh (1,2)   resolved
          hot experts: GLM-5.3 96-111 (n = 6); Kimi-K3.1 336-391
 ...
-4 PASS, 0 WARN, 0 FAIL, 0 HANG
+3 PASS, 0 WARN, 0 FAIL, 0 HANG
 ```
 
-- `status.json` `load`: `"hot_from": "physical", "hot_asic": [3, 7], "hot_mesh": [[1, 2]]`.
+- `status.json` `load`: `"hot_from": "physical", "hot_asic": [3, 7], "hot_mesh": [[1, 2]]`; every
+  `<test>_collect/load_plan.json` holds the full plan for mesh (1,2).
+- Step 0 chip map failed -> every device step FAILs `physical hot target not resolved: <reason>` without running.
+- A step whose own chip map differs from step 0's FAILs `chip map differs from step 0: ...`.
 - `--hot-ubb` is refused on the sub-torus (no whole UBB in it); use `--hot-tray`.
 
 ## 8. Run dir tree
 
-Hot-chip smoke run (section 4) and soak job 3 (section 6):
+Hot-chip smoke run (section 4) and soak job 2 (section 6):
 
 ```
 generated/fdc_model/LOG_2026_12_22_09_30_bh-glx-999-z01u01_d5fc245c609/
 ├── status.json                 atomic rewrite after every change
 ├── collect_gate.log            pytest --collect-only of every selected id
-├── glm-5.3-l6_smoke/
+├── chip_map/                   step 0
+│   ├── pytest.log
+│   └── chip_map.json           mesh coord -> bdf tray asic; every step's map must equal it
+├── glm-5.3-l6-l7_smoke/
 │   ├── pytest.log
 │   └── load.json               requested vs achieved per chip
-├── glm-5.3-l7_smoke/
-│   ├── pytest.log
-│   └── load.json
 ├── kimi-k3.1-l1_smoke/
 │   ├── pytest.log
 │   └── load.json
@@ -451,6 +442,9 @@ generated/fdc_model/LOG_2026_12_22_09_30_bh-glx-999-z01u01_d5fc245c609/
 generated/fdc_model/LOG_2026_12_22_14_06_bh-glx-999-z01u01_d5fc245c609/
 ├── status.json
 ├── collect_gate.log
+├── chip_map/
+│   ├── pytest.log
+│   └── chip_map.json
 └── kimi-k3.1-l1_soak/
     ├── pytest.log
     ├── load.json               iteration 0 and last finished iteration
@@ -462,7 +456,7 @@ output) and `load_plan.json` (plan only, no `achieved`). Device steps write `<te
 
 ## 9. status.json: hot-chip smoke run (section 4)
 
-`chips[]` has 32 entries; 3 are shown here to keep the block short. Key order follows `tests/didt/runner/status.py`;
+`chips[]` and `chip_map.map` have 32 entries; 3 and 1 are shown here to keep the block short. Key order follows `tests/didt/runner/status.py`;
 `load` is the model-tier block. `half` is written only for `--stage 4x4`. Indexer tests carry no `pcc` (no CPU
 reference with a prefix): the field is left out.
 
@@ -485,24 +479,23 @@ reference with a prefix): the field is left out.
   ],
   "load": {"pattern": "hot-chip", "hot_from": "mesh", "hot_chip": [0, 0], "hot_mesh": [[0, 0]], "stage": "8x4", "sp_axis": 0,
            "placement": "e//epc -> mesh (n//4, n%4), sp_axis 0"},
+  "chip_map": {"status": "ok", "log": "chip_map/pytest.log",
+               "map": [{"mesh": [0, 0], "device_id": 0, "bdf": "0000:01:00.0", "tray": 1, "asic": 1}]},
   "current": null,
   "steps": [
     {
-      "key": "glm-5.3-l6:smoke",
+      "key": "glm-5.3-l6-l7:smoke",
       "status": "WARN",
       "reason": "load: indexer hot share 0.970 < hot_share_min 0.99",
       "details": ["hot chip mesh (0,0) dev 0 bdf 0000:01:00.0 tray 1 asic 1 asic_id 0xf2a74de452e6b438 kmd 0: indexer share 0.970, MoE share 1.000"],
-      "log": "glm-5.3-l6_smoke/pytest.log",
-      "start": 1797931841.0,
-      "end": 1797932277.0,
+      "log": "glm-5.3-l6-l7_smoke/pytest.log",
+      "start": 1797932105.0,
+      "end": 1797932712.0,
       "devices": [],
       "fallbacks": [],
-      "metrics": {"iterations": 88, "duration_s": 302.8, "deterministic": true,
+      "metrics": {"iterations": 49, "duration_s": 303.4, "deterministic": true,
                   "load_check": {"result": "miss", "moe_hot_share": 1.0, "idx_hot_share": 0.97, "limit": 0.99}}
     },
-    {"key": "glm-5.3-l7:smoke", "status": "PASS", "reason": "", "details": [], "log": "glm-5.3-l7_smoke/pytest.log",
-     "start": 1797932277.0, "end": 1797932712.0, "devices": [], "fallbacks": [],
-     "metrics": {"iterations": 91, "duration_s": 301.9, "deterministic": true, "load_check": {"result": "ok", "moe_hot_share": 1.0, "idx_hot_share": 1.0, "limit": 0.99}}},
     {"key": "kimi-k3.1-l1:smoke", "status": "PASS", "reason": "", "details": [], "log": "kimi-k3.1-l1_smoke/pytest.log",
      "start": 1797932712.0, "end": 1797933178.0, "devices": [], "fallbacks": [],
      "metrics": {"iterations": 64, "duration_s": 303.6, "pcc": 0.999, "deterministic": true, "load_check": {"result": "ok", "moe_hot_share": 1.0, "limit": 0.99}}},
@@ -515,13 +508,13 @@ reference with a prefix): the field is left out.
 
 Kimi-K3.1-L1 has no indexer, so `idx_hot_share` is left out, not written as 0.
 
-## 10. load.json: `glm-5.3-l6:smoke`, hot-chip run
+## 10. load.json: `glm-5.3-l6-l7:smoke`, hot-chip run
 
 Per-chip rows list only chips with a requested or achieved share; the other chips are summed in `rest`.
 
 ```json
 {
-  "step": "glm-5.3-l6:smoke",
+  "step": "glm-5.3-l6-l7:smoke",
   "pattern": "hot-chip",
   "stage": "8x4",
   "mesh_shape": [8, 4],
@@ -564,21 +557,20 @@ Shares sum to 1.000.
 
 ## 11. Results table (terminal summary / results page)
 
-One galaxy, stage 8x4, runs of sections 2-6 (soak = 4 jobs). `-` = not run.
+One galaxy, stage 8x4, runs of sections 2-6 (soak = 3 jobs). `-` = not run.
 
 ```
 bh-glx-999-z01u01  commit d5fc245c609  2026-12-22 (CET)
-             |  collect                    |  smoke                       |  soak
-test         |  average  hot-chip  hot-ubb |  average  hot-chip   hot-ubb |  average          hot-chip  hot-ubb
--------------+-----------------------------+------------------------------+--------------------------------------
-GLM-5.3-L6   |  PASS     -         -       |  PASS     WARN .970  PASS    |  PASS             -         -
-GLM-5.3-L7   |  PASS     -         -       |  PASS     PASS       PASS    |  PASS             -         -
-Kimi-K3.1-L1 |  PASS     -         -       |  PASS     PASS       PASS    |  HANG dev19 T4A4  -         -
-Kimi-K3.1-L3 |  PASS     -         -       |  PASS     PASS       PASS    |  PASS             -         -
+              |  collect                    |  smoke                       |  soak
+test          |  average  hot-chip  hot-ubb |  average  hot-chip   hot-ubb |  average          hot-chip  hot-ubb
+--------------+-----------------------------+------------------------------+--------------------------------------
+GLM-5.3-L6-L7 |  PASS     -         -       |  PASS     WARN .970  PASS    |  PASS             -         -
+Kimi-K3.1-L1  |  PASS     -         -       |  PASS     PASS       PASS    |  HANG dev19 T4A4  -         -
+Kimi-K3.1-L3  |  PASS     -         -       |  PASS     PASS       PASS    |  PASS             -         -
 
 hot-chip = mesh (0,0) dev 0 bdf 0000:01:00.0 tray 1 asic 1 asic_id 0xf2a74de452e6b438 kmd 0
 hot-ubb  = U2, tray 3 on this galaxy (dev 24-31, bdf 0000:c1:00.0-0000:c8:00.0, kmd 16-23)
-WARN .970        GLM-5.3-L6 smoke hot-chip: indexer hot share 0.970 < 0.99
+WARN .970        GLM-5.3-L6-L7 smoke hot-chip: indexer hot share 0.970 < 0.99
 HANG dev19 T4A4  Kimi-K3.1-L1 soak average: dev 19 bdf 0000:84:00.0 tray 4 asic 4 asic_id 0xd23f0824128b2f33 kmd 27 mesh (4,3)
 ```
 
@@ -596,7 +588,7 @@ The results page (a new page) shows the same cells; a HANG/FAIL/WARN cell links 
 | hot-chip mesh (0,0) experts | GLM-5.3 0-7, Kimi-K3.1 0-27 | GLM-5.3 0-15, Kimi-K3.1 0-55 |
 | placement (random init) | `sp_axis` 0: e//epc -> mesh (n//4, n%4), row-major | same: tray half and sub-torus `sp_axis` 0, row-major |
 | hot-ubb experts | U2: GLM-5.3 16-31, 48-63, 80-95, 112-127; Kimi-K3.1 56-111, 168-223, 280-335, 392-447 | U1: GLM-5.3 32-63, 96-127, 160-191, 224-255; Kimi-K3.1 112-223, 336-447, 560-671, 784-895 |
-| chunk start = `prefix_tokens` (synthesized KV prefix) GLM-5.3-L6, GLM-5.3-L7, Kimi-K3.1-L3 | 527,360 = 103 chunks | 527,360 = 206 chunks |
+| chunk start = `prefix_tokens` (synthesized KV prefix) GLM-5.3-L6-L7, Kimi-K3.1-L3 | 527,360 = 103 chunks | 527,360 = 206 chunks |
 | KV cache rows (`kv_cache_rows`) | 532,480 | 532,480 |
 | indexer dispatch cutoff GLM-5.3 / Kimi-K3.1 | 168,960 / 256,000 | same |
 | durations (config defaults) | smoke 300 s, soak 3600 s | same |
