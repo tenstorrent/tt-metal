@@ -74,6 +74,7 @@ void kernel_main() {
 #if THREAD_TRIDS
     // Writer thread t tags its writes 1 + READER_THREADS + t, after the readers' IDs, so no barrier waits on another
     // thread's transfers.
+    static_assert(READER_THREADS + WRITER_THREADS <= USER_TXN_ID_MAX);
     constexpr NocOptions opts = NocOptions::TXN_ID;
     const NocOptVals trid{.trid = 1 + READER_THREADS + get_my_thread_id()};
 #else
