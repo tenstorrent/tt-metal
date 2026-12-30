@@ -141,8 +141,10 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
     monkeypatch.setattr(WanPipelineI2V, "_transformer_spec", own_subfolder)
     # The image encoder runs out of DRAM on a Wormhole 2x4 when it encodes all frames at once, as at
     # the stack tip; chunked like the Blackhole 2x2's, it fits.
-    chunk = int(os.environ.get("WAN_SCRATCH_ENCODER_CHUNK", "4"))
-    monkeypatch.setitem(pipeline_wan_i2v._ENCODER_T_CHUNK_BY_MESH, tuple(mesh_device.shape), chunk)
+    # Unset, the pipeline keeps its shipped chunk sizes.
+    if os.environ.get("WAN_SCRATCH_ENCODER_CHUNK"):
+        chunk = int(os.environ["WAN_SCRATCH_ENCODER_CHUNK"])
+        monkeypatch.setitem(pipeline_wan_i2v._ENCODER_T_CHUNK_BY_MESH, tuple(mesh_device.shape), chunk)
 
     width0, height0, frames0 = CASES[0]
     cases = CASES[: int(os.environ.get("WAN_SCRATCH_NUM_CASES", len(CASES)))]
