@@ -305,6 +305,37 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
+GLM-5.4 exports the complete 106-position trunk with scaled FP8 and optional shared MTP. DFlash is unsupported. Use one 8×4 stage (SC1, six slots) or four 8×4 stages (SC4, 36 slots)
+split into 26, 28, 28 and 24 passes. Enable live publication or set
+`PREFILL_MIGRATION_EXPORT_TO_FILE=1` for file export. With both off this
+model skips table construction. G2 publishes its saved windows for decode. G1 owns
+the first pass MLA and index rows. Eight 4×4 stages (`sc4_rr`, plan `glm54_pp8`) also export
+the trunk: each of stages 2–5 publishes the first pass's MLA and index rows and the saved
+windows of its own seven loop layers, so it keeps no second copy. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
+The inherited GLM-5.3 golden reference lacks pass-2 state. Use prompt lengths divisible
+by 32 to check every MLA and index block.
+
+Both endpoints must use the same pass positions. Configs `00` (MLA) and `01` (index)
+use positions 0–53 and 82–105, with index rows only for full indexers. Config `02`
+uses positions 54–81 for the second pass over layers 26–53. Each snapshot exposes
+128 one-token rows in ring order (`position % 128`). A decoder that places these
+windows after the coda uses incompatible IDs even when the table dimensions match.
+
+For shared MTP, set `PREFILL_MTP_LEVELS=1` and match `PREFILL_MTP_DECODE_LEVELS`
+to decode. As in GLM-5.3, prefill computes one predictor on the last stage. GLM-5.4
+revisits 28 layers, so the predictor at physical layer 78 occupies position 106.
+Config `01` adds just that index row. Config `00` aliases subsequent levels to
+the same MLA addresses. The migration driver includes these rows by default.
+
+`glm54_mtp_kv_share.json`, the launcher's manifest, has seven decode levels, so its
+table has 113 positions. MLA rows 106–112 share the single prefill source, and only
+106 publishes an MTP index. Include all 113 positions in the KV Manager layer
+count and use matching IDs on decode.
+
+A loopback byte check covers the state published for decode. The table does not list
+G2's private copy of the pass-1 MLA prefix, so SC4 prefill cannot continue on a slot that
+was filled from it. `sc4_rr` and SC1 can: they have no such copy.
+
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
 skipped as described below.

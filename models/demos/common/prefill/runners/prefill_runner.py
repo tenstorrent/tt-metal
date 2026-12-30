@@ -2262,6 +2262,9 @@ def main() -> None:
     )
 
     layer_split = _pipeline_split(num_stages)
+    exports_kv = migration_publish_enabled() or migration_file_export_enabled()
+    if exports_kv and PASS_SCHEDULE is not None and VISIT_PLAN is None:
+        ADAPTER.validate_migration_placement(layer_split, layout, GLOBAL_MESH_SHAPE)
     first_layer_idx, num_my_layers = layer_split[stage]
     is_first_rank = stage == 0
     is_last_rank = stage == num_stages - 1
@@ -2639,9 +2642,7 @@ def _serve_request(
     if not builds_kv_chunk_table(
         PASS_SCHEDULE,
         migration_requested=migration_publish_enabled() or migration_file_export_enabled(),
-        model_name=ADAPTER.name,
     ):
-        # A looped model: G2's copy of pass 1's KV (bank A) can never be published as a layer's KV.
         logger.info(f"[migration] rank {rank}: looped model, no KV chunk table")
         migration_endpoint = None
     else:

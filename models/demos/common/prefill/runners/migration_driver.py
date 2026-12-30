@@ -185,7 +185,7 @@ class MigrationDriver:
         # DFlash context caches occupy semantic rows after the target's layers.
         # The published table, shared with decode, is authoritative for that extent;
         # NUM_LAYERS alone omits every draft cache even when its configs are exported.
-        num_layers = self.num_layers
+        num_layers = self.num_layers + producer.MTP_DECODE_LEVELS
         if kv_table is not None:
             for config_id in range(kv_table.num_configs()):
                 if kv_table.config_name(config_id).startswith("dflash_"):
@@ -340,6 +340,13 @@ def _cache_plan(table, migrated_layers) -> list:
                 f"UNKNOWN axis -- {n_rows} row(s) for {num_layers} layers, no cache_layer_rows() hook, and "
                 f"a prefix cache looks like a compacted one from here"
             )
+
+        # The adapter maps the trunk. All decode levels read MLA, only computed levels own index rows.
+        if rows is not None and producer.MTP_LEVELS and (cfg_id == 0 or is_index):
+            levels = producer.MTP_LEVELS if is_index else producer.MTP_DECODE_LEVELS
+            if n_rows < num_layers + levels:
+                raise ValueError(f"Config {cfg_id} lacks the requested MTP rows")
+            rows.update({layer: layer for layer in range(num_layers, num_layers + levels)})
 
         head_dim = head_dim_hook(cfg_id) if head_dim_hook is not None else None
         if head_dim is None and cfg_id == 0 and hasattr(mc, "KV_LORA_RANK") and hasattr(mc, "QK_ROPE_HEAD_DIM"):
