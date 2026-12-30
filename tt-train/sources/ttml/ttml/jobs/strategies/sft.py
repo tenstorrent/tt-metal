@@ -539,7 +539,8 @@ class SFTStrategy:
             vocab_size=vocab_size,
             max_sequence_length=config.model.max_sequence_length,
         )
-        if not (examples.validation is not None and len(examples.validation) > 0) and config.run.eval_interval:
+        has_validation = examples.validation is not None and len(examples.validation) > 0
+        if not has_validation and config.run.eval_interval:
             logger.warning(
                 "training_config.eval_every is %d, but the data has no validation examples: the run won't validate",
                 config.run.eval_interval,
@@ -560,7 +561,7 @@ class SFTStrategy:
                 resume_path = checkpoints.find_resume(total_steps)
             elif resume_path is not None:
                 checkpoints.warn_if_finished(resume_path, total_steps)
-            checkpoints.check_ranking(config.run, bool(examples.validation), total_steps, resume_path=resume_path)
+            checkpoints.check_ranking(config.run, has_validation, total_steps, resume_path=resume_path)
         return PreparedRun(
             strategy=self,
             config=config,

@@ -593,3 +593,56 @@ def test_selection_metrics_and_rotate_checkpoints_edge_cases(tmp_path, expect_er
         keep=p1,
     )
     assert sorted(p.name for p in older_dir.iterdir()) == ["ckpt-step-1", "ckpt-step-2"]
+
+
+def test_prepare_accepts_1d_ndarray_validation_split_with_checkpoints(tmp_path):
+    """SFTStrategy.prepare() does not call bool() on a 1-D numpy.ndarray validation split."""
+    from jobs_test_helpers import restore_registries, snapshot_registries
+    from ttml.jobs import EmptyOptions, read_config, register_model_provider
+    from ttml.jobs.strategies import get_strategy
+
+    rows = [{"input_ids": [1, 2, 3, 4], "labels": [2, 3, 4, 1]}] * 2
+    val_arr = np.empty(2, dtype=object)
+    val_arr[0], val_arr[1] = rows[0], rows[1]
+    ds = SimpleNamespace(train_examples=lambda: rows, validation_examples=lambda: val_arr)
+
+    saved = snapshot_registries()
+    try:
+        register_model_provider(
+            "arr_val_stub",
+            type(
+                "M",
+                (),
+                {
+                    "Options": EmptyOptions,
+                    "exports_hf": False,
+                    "base_model": None,
+                    "tokenizer": None,
+                    "__init__": lambda s, *a: None,
+                },
+            ),
+        )
+        cfg = read_config(
+            {
+                "training_config": {
+                    "model_source": None,
+                    "batch_size": 2,
+                    "validation_batch_size": 2,
+                    "max_steps": 2,
+                    "eval_every": 1,
+                    "checkpoint_dir": str(tmp_path / "arr_ckpt"),
+                    "optimizer": {"type": "AdamW", "lr": 1e-3},
+                    "sft_config": {
+                        "model": {"provider": "arr_val_stub"},
+                        "data": {"provider": "in_memory"},
+                        "checkpoint": {"format": "tt", "keep_best": 1},
+                    },
+                },
+                "transformer_config": {"max_sequence_length": 32},
+            },
+            has_dataset=True,
+        )
+        prepared = get_strategy("sft").prepare(cfg, dataset=ds)
+        assert prepared.checkpoints is not None and len(prepared.state.validation) == 2
+    finally:
+        restore_registries(saved)
