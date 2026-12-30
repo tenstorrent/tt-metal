@@ -117,7 +117,7 @@ class Flux1Pipeline(PipelineAPIMixin):
         params = {
             "l1_small_size": 32768,
             "trace_region_size": 50_000_000,
-            **fabric_params(mesh_shape, ttnn.Topology.Linear),
+            **fabric_params(mesh_shape, cls.get_pipeline_config(mesh_shape)["topology"]),
         }
         return with_device_overrides(params, overrides)
 

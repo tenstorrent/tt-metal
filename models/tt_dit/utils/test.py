@@ -5,7 +5,6 @@
 import pytest
 
 import ttnn
-from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM
 
 
 def create_fabric_router_config(max_packet_payload_size_bytes=8192):
@@ -39,10 +38,6 @@ ring_params_req_exact_devices = {**ring_params, "require_exact_physical_num_devi
 ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_num_devices": True}
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
 REQ_EXACT = {"require_exact_physical_num_devices": True}
-FIXTURE_ONLY_KEYS = ("require_exact_physical_num_devices", TRACE_MODEL_KEY_PARAM)
-
-BH_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole-only mesh configuration")
-WH_ONLY = pytest.mark.skipif(ttnn.device.is_blackhole(), reason="Wormhole-only mesh configuration")
 
 
 def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), marks=()):
@@ -52,8 +47,8 @@ def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), 
         skip = pytest.mark.skip(reason=str(error))
         return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
     device = device or {}
-    fixture_only = {key: value for key, value in device.items() if key in FIXTURE_ONLY_KEYS}
-    overrides = {key: value for key, value in device.items() if key not in FIXTURE_ONLY_KEYS}
+    fixture_only = {key: value for key, value in device.items() if key in REQ_EXACT}
+    overrides = {key: value for key, value in device.items() if key not in REQ_EXACT}
     device_params = {**pipeline.get_device_params(mesh_shape, **overrides), **fixture_only}
     device_params = {key: value for key, value in device_params.items() if value is not None}
     return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
