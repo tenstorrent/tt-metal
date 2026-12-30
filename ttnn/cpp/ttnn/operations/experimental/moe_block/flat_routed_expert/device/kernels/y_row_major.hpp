@@ -322,7 +322,8 @@ private:
             // While distributing a tile's rows, read the next page under its
             // own transaction ID. The extra page fits after the trailers in
             // the existing hand-off region (kWriterWordsRows in combine_host).
-            constexpr uint32_t kTableReadTrid = 9;
+            constexpr uint32_t kTableReadTrid = 5;  // (not one of the y writes' or the split's: 7, first_trid ..)
+            static_assert(kTableReadTrid < first_trid);
             constexpr uint32_t next_slot = kWordsTrailerStageBytes + in_flight * 32 * fmt::kTrailerBytes;
             static_assert(next_slot + kTablePageBytes <= 192 * 64);
             uint32_t table_buf[2] = {table_l1, state.words + next_slot};

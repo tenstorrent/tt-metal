@@ -780,27 +780,7 @@ FlatRoutedExpertPlan make_plan(
         std::stable_partition(
             p.down_cores.begin(), p.down_cores.end(), [&](const Core& c) { return !rd.contains({c.x, c.y}); });
     }
-    // NOC0 hops from bank b's anchor to a core: the direction its read responses travel (every bank to every core of
-    // the grid, computed on the reference chip's owner and exchanged: the same on every rank)
     const uint32_t nbanks = opt.size();
-    const auto hop_grid = mesh_device.compute_with_storage_grid_size();
-    const uint32_t grid_cores = static_cast<uint32_t>(hop_grid.x * hop_grid.y);
-    const auto bank_hop_table = reference_answers(
-        mesh_device,
-        nbanks * grid_cores,
-        [&mesh_device, &opt, hop_grid, nbanks](const tt::tt_metal::distributed::MeshCoordinate& coord) {
-            std::vector<uint32_t> out;
-            out.reserve(nbanks * hop_grid.x * hop_grid.y);
-            for (uint32_t b = 0; b < nbanks; ++b) {
-                for (uint32_t y = 0; y < hop_grid.y; ++y) {
-                    for (uint32_t x = 0; x < hop_grid.x; ++x) {
-                        out.push_back(tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                            &mesh_device, coord, opt.at(b), Core(x, y), tt::tt_metal::NOC::NOC_0));
-                    }
-                }
-            }
-            return out;
-        });
     // integer caps summing to `total`, even over the banks (the first total % banks one more)
     auto even_caps = [&](uint32_t total) {
         std::vector<uint32_t> c(nbanks, total / nbanks);
@@ -1084,12 +1064,14 @@ FlatRoutedExpertPlan make_plan(
         return tiles;
     };
     const uint32_t out_bytes = al(2 * out_tiles * kBfp8TileBytes);
+    const uint32_t split_bytes = partial_bytes + reduce_bytes;  // (the K split's buffers, 0 without it)
     // where the ring does not fit beside two h buffers (I 6144 at H 6144), a smaller one, down to one
     // expert (the next expert's blocks then land as the current's last sub-block frees them)
     for (float experts : kDownRingExpertsFallback) {
         if (experts >= p.down_weight_ring_experts ||
             al(down_ring_tiles(p.down_weight_ring_experts) * p.weight_tile_bytes) +
-                    al(2 * p.down_h_buffer_tiles * p.h_tile_bytes) + al(pcd * kBf16TileBytes) + kDownOutMarginBytes <=
+                    al(2 * p.down_h_buffer_tiles * p.h_tile_bytes) + split_bytes + al(pcd * kBf16TileBytes) +
+                    kDownOutMarginBytes <=
                 budget) {
             continue;
         }
@@ -1102,8 +1084,8 @@ FlatRoutedExpertPlan make_plan(
                                      p.global_experts,
                                      p.experts_per_chip,
                                      tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
-    const uint32_t three_h_bytes =
-        p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + kDownOutMarginBytes;
+    const uint32_t three_h_bytes = p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + split_bytes +
+                                   out_bytes + kDownOutMarginBytes;
     p.down_h_buffers = hbuf_max >= 3 && three_h_bytes <= budget ? 3 : 2;
     p.down_partial_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
     p.down_reduce_offset = p.down_partial_offset + partial_bytes;
@@ -1161,7 +1143,8 @@ FlatRoutedExpertPlan make_plan(
     p.gate_up_weight_region_bytes =
         up_blocks * p.column_groups_per_weight_slot * p.weight_block_tiles * p.weight_tile_bytes;
     // The down cores' bank patterns (the layout: FlatRoutedExpertPlan::down_bank_pattern). Each core reads from the
-    // bank(s) nearest it on NoC 1, where down_weight_reader.cpp reads (NoC 0's bank ports are the gate/up weights'), rather than rotating over all banks, aiming at an even column load a bank (a target of
+    // bank(s) nearest it on NoC 1, where the short loads are read (down_weight_blocks.hpp; NoC 0's bank ports are the
+    // gate/up weights'), rather than rotating over all banks, aiming at an even column load a bank (a target of
     // columns x entries a bank). Over the (hops, bank, core) pairs, nearest first:
     //   1. a whole core (all its entries) to a bank, at most ND / banks cores a bank, while the bank is under target;
     //   2. the cores left: their next entries to the bank while it is under target;
@@ -1183,18 +1166,18 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t whole = ND / banks;
         std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
         const std::vector<uint32_t> hops_noc1 =  // [bank][down core]
-                reference_answers(mesh_device, banks * ND, [&](const tt::tt_metal::distributed::MeshCoordinate& coord) {
-                    const auto anchors =
-                        mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::NOC_1, coord);
-                    std::vector<uint32_t> out;
-                    for (uint32_t b = 0; b < banks; ++b) {
-                        for (uint32_t d = 0; d < ND; ++d) {
-                            out.push_back(tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                                &mesh_device, coord, anchors.at(b), p.down_cores[d], tt::tt_metal::NOC::NOC_1));
-                        }
+            reference_answers(mesh_device, banks * ND, [&](const tt::tt_metal::distributed::MeshCoordinate& coord) {
+                const auto anchors =
+                    mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::NOC_1, coord);
+                std::vector<uint32_t> out;
+                for (uint32_t b = 0; b < banks; ++b) {
+                    for (uint32_t d = 0; d < ND; ++d) {
+                        out.push_back(tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                            &mesh_device, coord, anchors.at(b), p.down_cores[d], tt::tt_metal::NOC::NOC_1));
                     }
-                    return out;
-                });
+                }
+                return out;
+            });
         std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
         for (uint32_t b = 0; b < banks; ++b) {
             for (uint32_t d = 0; d < ND; ++d) {

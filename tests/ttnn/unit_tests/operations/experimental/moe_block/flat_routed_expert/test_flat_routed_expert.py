@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttnn.experimental.moe_block.flat_routed_expert on one Blackhole chip (a 10-row grid):
 
-* test_flat_routed_expert_pcc: GLM-5.3-Flash, and K3 with its down projection K split, at the Galaxy per-chip load
+* test_flat_routed_expert_pcc: GLM-5.3 and its Flash, and K3 with its down projection K split, at the Galaxy per-chip load
   against a torch reference of the bfp4-quantized weights, two calls (the second with a moved arena: the cache hit must
   patch every address).
 """
@@ -68,13 +68,22 @@ def _op(device, model, chunk, weights, layout=None):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 @pytest.mark.parametrize(
-    "model, chunk, k_split", [("glm53_flash", 5120, 1), ("k3", 2560, 2), ("k3", 10240, 2)], ids=lambda v: str(v)
+    "model, chunk, requested_split, k_split",
+    [
+        ("glm53_flash", 5120, 0, 1),
+        ("glm53", 10240, 0, 1),  # (loads of ten row tiles: the down weights read on NoC 0)
+        ("k3", 2560, 0, 2),
+        ("k3", 10240, 0, 2),
+        ("k3", 2560, 4, 4),
+    ],
+    ids=lambda v: str(v),
 )
-def test_flat_routed_expert_pcc(device, model, chunk, k_split):
+def test_flat_routed_expert_pcc(device, model, chunk, requested_split, k_split):
     _skip_unless_supported(device)
     md, E = cases.MODELS[model], cases.per_chip(model, "8x4", chunk)["epc"]
     wsets = cases.weight_sets(md["H"], md["I"])
-    op = _op(device, model, chunk, [[wsets[e % cases.N_W] for e in range(E)]], dict(down_projection_k_split=0))
+    layout = dict(down_projection_k_split=requested_split)
+    op = _op(device, model, chunk, [[wsets[e % cases.N_W] for e in range(E)]], layout)
     assert op.lay["down_projection_k_split"] == k_split, op.lay["down_projection_k_split_summary"]
     q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
     wq = [tuple(q(w) for w in ws) for ws in wsets]

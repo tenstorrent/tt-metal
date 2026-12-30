@@ -52,7 +52,7 @@ struct TeamReduceScatter {
     static constexpr uint32_t relay_id = flat_options::reduce_relay_sem;
     static constexpr uint32_t relay_trid = 6, relay_cb = 16;
     static_assert(ks == 1 || rsd == 2);
-    static_assert(ks == 1 || reduced(0) * rows * tile <= NOC_MAX_BURST_SIZE);
+    static_assert(ks == 1 || rows * tile <= NOC_MAX_BURST_SIZE);  // (a relayed column: one packet)
     uint32_t relay = 0, entry = 0, sub = 0;
     bool relaying = false, slots_published = false;
     bool done() const { return sent >= num_v && cons >= num_v; }
@@ -101,14 +101,19 @@ struct TeamReduceScatter {
             for (uint32_t i = 0; i < ks; ++i) {
                 const uint32_t t = (i + member) % ks, n = reduced(t);
                 const uint32_t slot = red_addr + ((sent % rsd) * landing(ks * rows * n) + member * rows * n) * tile;
-                noc_async_write_one_packet_with_trid(
-                    src + place(t) * rows * tile,
-                    mate(t, slot),
-                    (n == 1 ? active : n * rows) * tile,  // (one column: only the rows holding tokens)
-                    trid,
-                    write_cmd_buf,
-                    noc_index,
-                    NOC_UNICAST_WRITE_VC);
+                const uint32_t from = src + place(t) * rows * tile;
+                const uint64_t to = mate(t, slot);
+                const uint32_t bytes = (n == 1 ? active : n * rows) * tile;  // (one column: only the rows with tokens)
+                for (uint32_t o = 0; o < bytes; o += NOC_MAX_BURST_SIZE) {
+                    noc_async_write_one_packet_with_trid(
+                        from + o,
+                        to + o,
+                        bytes - o < NOC_MAX_BURST_SIZE ? bytes - o : NOC_MAX_BURST_SIZE,
+                        trid,
+                        write_cmd_buf,
+                        noc_index,
+                        NOC_UNICAST_WRITE_VC);
+                }
             }
             pending = true;
         }
