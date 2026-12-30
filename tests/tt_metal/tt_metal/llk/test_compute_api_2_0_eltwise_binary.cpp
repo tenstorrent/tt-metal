@@ -219,7 +219,7 @@ INSTANTIATE_TEST_SUITE_P(
 // sub COL, 4 mul COL, 5 mul ROW, 8 mul SCALAR (binary: A op B[r][0] / B[0][c] / B[0][0]); 6 unary ROW, 7 unary COL
 // (A[0][c] / A[r][0]; in1 is bound but gets no tiles; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P,
 // unary ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and
-// pack_tile (on Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one.
+// pack_tile. Blackhole2_0 runs every case but the MX one.
 constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {

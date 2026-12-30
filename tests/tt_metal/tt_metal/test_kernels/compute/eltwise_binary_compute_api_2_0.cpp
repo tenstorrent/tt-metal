@@ -11,9 +11,8 @@
 // then Dest + B with Dest as SrcA; 10: the same with Dest as SrcB), mode: 0 = one run, 6 = client switch (copy of A for
 // 3 sections, binary 5, copy 3), 7 = two DFB sets (A op B -> out0 then B op A -> out1, num_tiles / 2 each), 8,
 // Blackhole = one run with reconfig_data_format_srca(A) and _srcb(B) between the init and the tiles, tile: 1 = the tile
-// forms (add / sub / mul_tiles, any_tiles_bcast and pack_tile per tile, and on Blackhole the one-operand bcast_init)
-// instead of the block forms. The copies of mode 6 and ops 9 / 10 take the path of A's format (compute_api_2_0_copy.h):
-// straight to Dest for Float32.
+// forms (add / sub / mul_tiles, any_tiles_bcast and pack_tile per tile) instead of the block forms. The copies of mode
+// 6 and ops 9 / 10 take the path of A's format (compute_api_2_0_copy.h): straight to Dest for Float32.
 
 #include <cstdint>
 
@@ -56,13 +55,7 @@ void binary_init(A a, [[maybe_unused]] B b) {
         ex::unary_bcast_init<BCAST>(a);
     } else if constexpr (OP >= 9) {
         // Dest reuse: inited per tile, after the copy that seeds Dest.
-    }
-#ifndef ARCH_QUASAR  // the one-operand bcast_init is Blackhole-only: Quasar needs operand B at init
-    else if constexpr (TILE && OP >= 3) {
-        ex::bcast_init<BIN, BCAST>(a);
-    }
-#endif
-    else if constexpr (OP == 0) {
+    } else if constexpr (OP == 0) {
         ex::add_init(a, b);
     } else if constexpr (OP == 1) {
         ex::sub_init(a, b);

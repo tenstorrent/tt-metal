@@ -112,9 +112,6 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
 // it. BroadcastType::NONE (plain binary) belongs to experimental::add/sub/mul_tiles in eltwise_binary.h.
 // =====================================================================================================
 
-// Blackhole also has a bcast_init form that takes operand A alone. It is Blackhole-only, so it lives in its wrapper
-// folder: experimental/2_0/llk_operand_arch.h.
-
 // clang-format off
 /**
  * Binary broadcast: C = A [tBcastOp] broadcast(B) for one tile pair, writing DST[idst]. B is broadcast
