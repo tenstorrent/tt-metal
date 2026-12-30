@@ -21,6 +21,7 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_pack_common.h"
+#include "tensor_shape_coverage_pack.h"
 
 using namespace ckernel;
 using namespace ckernel::packer;
@@ -114,13 +115,15 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @tparam dense: True to pack two tiles into one 32x32 dest region using all interfaces; requires num_faces == 2 and even block_ct_dim.
  * @tparam unpack_to_dest: True when the unpacker writes Dest directly. Multi-tile blocks then close every row with
  *                         Last, and 3-tile blocks of a wider row with a 32-bit output take the DMANOP-paced replay.
- * @param face_r_dim: Number of rows per face.
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; face_r_dim is the rows per face and total_num_faces() the faces per tile.
  * @param pace_rows: Plan::pace_rows(pack_dst_format): rows go through the DMANOP-paced replay path.
  */
 template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim, bool narrow_row = false, bool dense = false, bool unpack_to_dest = false>
-inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool pace_rows = false)
+inline void _llk_pack_untilize_mop_config_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const bool pace_rows = false)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_mop_config_", tensor_shape);
+    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+    const std::uint32_t num_faces  = tensor_shape.total_num_faces();
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
@@ -295,8 +298,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  *                         Last, and 3-tile blocks of a wider row with a 32-bit output take the DMANOP-paced replay.
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
- * @param face_r_dim: Number of rows per face.
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>. num_faces == 4 requires face_r_dim == FACE_R_DIM:
+ * @param tensor_shape: Tile geometry; face_r_dim is the rows per face and total_num_faces() the faces per tile,
+ *        valid values = <1, 2, 4>. 4 faces require face_r_dim == FACE_R_DIM:
  *        the second face pair is reached with a fixed 2 * FACE_R_DIM step in the dest Y counter.
  * @note On the math thread, @ref _llk_math_eltwise_unary_datacopy_ (A2D) populates the dest register this packer reads.
  * @note Pair with @ref _llk_pack_untilize_uninit_ after the matching @ref _llk_pack_untilize_ execute calls.
@@ -309,8 +312,11 @@ template <
     bool dense                   = false,
     bool unpack_to_dest          = false>
 inline void _llk_pack_untilize_init_(
-    const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
+    const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_init_", tensor_shape);
+    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+    const std::uint32_t num_faces  = tensor_shape.total_num_faces();
     static_assert(block_ct_dim <= (dense ? 16 : 8), "block_ct_dim must be <= 8 when not dense, <= 16 when dense");
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
@@ -340,7 +346,7 @@ inline void _llk_pack_untilize_init_(
         _llk_pack_untilize_configure_addrmod_<Plan::use_single_mop, false>();
     }
 
-    _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, narrow_row, dense, unpack_to_dest>(face_r_dim, num_faces, pace_rows);
+    _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, narrow_row, dense, unpack_to_dest>(tensor_shape, pace_rows);
 
     // Set CH0 Zstride = 64 * y_stride, .z_src = {.incr = 1} steps to the next tile in Dest
     const std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
@@ -405,7 +411,7 @@ inline void _llk_pack_untilize_init_(
  * @tparam unpack_to_dest: True when the unpacker writes Dest directly. Multi-tile blocks then close every row with
  *                         Last, and 3-tile blocks of a wider row with a 32-bit output take the DMANOP-paced replay.
  * @param address: L1 destination base address for the block.
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param tensor_shape: Tile geometry; total_num_faces() is the faces per tile, valid values = <1, 2, 4>
  * @param tile_dst_rt_offset: Runtime row-tile offset into the destination register.
  * @note Call @ref _llk_pack_untilize_init_ with matching template/runtime args before this function, and
  *       @ref _llk_pack_untilize_uninit_ once all untilize-pack calls are complete.
@@ -417,8 +423,11 @@ template <
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense                       = false,
     bool unpack_to_dest              = false>
-inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t num_faces = 4, const std::uint32_t tile_dst_rt_offset = 0)
+inline void _llk_pack_untilize_(
+    const std::uint32_t address, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t tile_dst_rt_offset = 0)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_", tensor_shape);
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     static_assert(block_ct_dim <= (dense ? 16 : 8), "block_ct_dim must be <= 8 when not dense, <= 16 when dense");
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
