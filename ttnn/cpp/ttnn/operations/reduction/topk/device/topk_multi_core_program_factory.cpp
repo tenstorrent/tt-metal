@@ -79,6 +79,12 @@ static inline TopKCoreDistribution cores_utilized(
         .selected_y = static_cast<std::uint16_t>(config.selected_y)};
 }
 
+// Rows padded up to topk_multicore_width sort stably, so a real +/-inf always beats the pad slots it ties with.
+static bool multicore_runs_stable(const TopkParams& args, const Tensor& input) {
+    const std::uint32_t width = input.padded_shape()[args.dim];
+    return args.stable || topk_multicore_width(width, input.tensor_spec().tile().get_width()) != width;
+}
+
 // The final core's aggregation buffers are L1 tensors sharded on it: the local cores write their local TopK
 // results into them through ShardView, and the final core reads them through DFBs borrowed from them. (A DFB's
 // address on a local core is not its address on the final core, so the local cores cannot write into a DFB of the
@@ -93,17 +99,18 @@ TopKDeviceOperation::TopKMultiCoreProgramFactory::create_gather_tensors(
     const bool uint16_indices = index_tensor.dtype() == DataType::UINT16;
     const tt::DataFormat index_cb_data_format = uint16_indices ? tt::DataFormat::UInt16 : tt::DataFormat::UInt32;
     const bool has_fp32_values = input_cb_data_format == tt::DataFormat::Float32;
-    const bool fused_stable_keys = args.stable && !has_fp32_values && uint16_indices;
+    const bool fused_stable_keys = multicore_runs_stable(args, input_tensor) && !has_fp32_values && uint16_indices;
 
     const auto first_core_range = args.sub_core_grids.ranges().at(0);
     const auto first_core_range_set = CoreRangeSet(first_core_range);
     const auto input_shape = input_tensor.padded_shape();
     const std::uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const std::uint32_t tile_width = input_tensor.tensor_spec().tile().get_width();
+    const std::uint32_t multicore_width = topk_multicore_width(input_shape[args.dim], tile_width);
     const auto distribution = cores_utilized(
-        input_shape[args.dim],
+        multicore_width,
         64,
-        input_shape[args.dim] / 2,
+        multicore_width / 2,
         args.k,
         first_core_range,
         input_tensor.device()->l1_size_per_core(),
@@ -183,7 +190,8 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     // compression). Eligibility is keyed on the INDEX dtype, not on "multicore", so it fails safe
     // if the width gate ever changes: bf16-family values (16-bit key half) and u16 indices only;
     // fp32 inputs / 32-bit indices keep the comparator-stable network.
-    const bool fused_stable_keys = args.stable && !has_fp32_values && index_cb_data_format == tt::DataFormat::UInt16;
+    const bool stable = multicore_runs_stable(args, tensor_args.input);
+    const bool fused_stable_keys = stable && !has_fp32_values && index_cb_data_format == tt::DataFormat::UInt16;
     // Packed keys move as raw 32-bit words. Float32 is the proven raw transport here: the packer's
     // fp32->fp32 path is a documented identity (no rounding, denormals and NaN patterns preserved —
     // Round_10b_mant stays 0) and it is exactly the configuration the fp32-input topk already ships
@@ -213,12 +221,14 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     const std::uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const std::uint32_t tile_width = input_tensor.tensor_spec().tile().get_width();
     const std::uint32_t Ht = (input_shape[0] * input_shape[1] * input_shape[2]) / tile_height;
+    // The local cores split the row padded to a power-of-two width; the reader fills the tiles past its end.
+    const std::uint32_t multicore_width = topk_multicore_width(input_shape[args.dim], tile_width);
 
     // Determine optimal core configuration based on input dimensions, K value, and memory constraints
     const auto [num_cores, local_topk_input_size, rem, final_topk_input_size, selected_x, selected_y] = cores_utilized(
-        input_shape[args.dim],      // Total width dimension
+        multicore_width,            // Total width dimension, padded
         64,                         // Minimum elements per core (LLK requirement)
-        input_shape[args.dim] / 2,  // Maximum elements per core (load balancing)
+        multicore_width / 2,        // Maximum elements per core (load balancing)
         args.k,                     // TopK value
         first_core_range,           // Available core grid
         device.l1_size_per_core(),  // L1 memory per core
@@ -288,6 +298,8 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
 
     const SemaphoreSpecName SENDER_SEM{"sender"};
     const SemaphoreSpecName RECEIVER_SEM{"receiver"};
+
+    const ScratchpadSpecName PAD_TILE_SCRATCHPAD{"pad_tile"};
 
     const TensorParamName INPUT_TENSOR{"input"};
     const TensorParamName INPUT_INDICES_TENSOR{"input_indices"};
@@ -502,8 +514,16 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         .runtime_arg_schema = {.runtime_arg_names = {"start_ht", "start_wt", "is32_bit_data"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    for (const auto& [name, value] : topk_width_padding_defines(tensor_args.input, args.largest)) {
+    for (const auto& [name, value] : topk_width_padding_defines(
+             tensor_args.input, args.largest, (multicore_width - input_shape[args.dim]) / tile_width)) {
         reader_local.compiler_options.defines.emplace(name, value);
+        if (name == "TOPK_PAD_TILES") {
+            // The reader fills one pad tile here and copies each pad tile from it.
+            spec.scratchpads.push_back(
+                ScratchpadSpec{.unique_id = PAD_TILE_SCRATCHPAD, .size_per_node = input_tile_size});
+            reader_local.scratchpad_bindings.push_back(KernelSpec::ScratchpadBinding{
+                .scratchpad_spec_name = PAD_TILE_SCRATCHPAD, .accessor_name = "pad_tile"});
+        }
     }
 
     // Dataflow kernels only: in fused mode the index DFBs are not bound on the cores these run on
@@ -650,7 +670,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
             {"logWt", static_cast<std::uint32_t>(std::log2(Wt))},           // log2(width) for merge iterations
             {"largest", static_cast<std::uint32_t>(args.largest)},          // Sort direction (largest=1)
             {"sorted", static_cast<std::uint32_t>(args.sorted)},            // Output sorting requirement
-            {"stable_sort", static_cast<std::uint32_t>(args.stable)},       // Ties keep the lowest index
+            {"stable_sort", static_cast<std::uint32_t>(stable)},            // Ties keep the lowest index
             {"fused_keys", static_cast<std::uint32_t>(fused_stable_keys)},  // Fused packed [bf16|u16] keys
         };
     };

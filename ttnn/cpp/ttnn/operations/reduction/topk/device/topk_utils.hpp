@@ -21,13 +21,18 @@ uint32_t largest_power_of_two(uint32_t x);
 // Structural multi-core eligibility (shape/K requirements only, no grid or L1
 // feasibility): width gate (>= multi_core_min_width, or the Ht-aware relaxation
 // for inputs with <= multi_core_low_ht_max_tile_rows tile rows), reduced width
-// below the 16-bit bitonic index limit, power-of-two width, and K <=
-// multi_core_max_k. This is the single source of truth shared by
-// select_program_factory, validate_on_program_cache_miss, and the composite
-// router in topk.cpp (the router passes a pinned num_tile_rows to disable the
-// Ht-aware relaxation — the composite measured faster on that cell); the
-// cost/grid check (verify_multi_core_cost) comes on top.
-bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k);
+// within the 16-bit bitonic index limit, power-of-two width (or, when
+// can_pad_width, any width with the Ht-aware relaxation, padded up to
+// topk_multicore_width), and K <= multi_core_max_k. This is the single source
+// of truth shared by select_program_factory, validate_on_program_cache_miss,
+// and the composite router in topk.cpp (the router passes a pinned
+// num_tile_rows to disable the Ht-aware relaxation — the composite measured
+// faster on that cell); the cost/grid check (verify_multi_core_cost) comes on top.
+bool topk_multicore_structurally_eligible(
+    uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k, bool can_pad_width);
+
+// Width the multi-core factory sorts: the reduced width padded to a power-of-two number of tiles.
+uint32_t topk_multicore_width(uint32_t reduced_width, uint32_t tile_width);
 
 struct TopKCoreConfig {
     uint16_t num_cores = 0;
@@ -79,6 +84,8 @@ bool topk_reader_fills_width_padding(const ttnn::Tensor& input);
 // Whole pad tiles the single-core reader appends so a row spans the two tiles the sort needs (0 or 1).
 uint32_t topk_reader_pad_tiles(const ttnn::Tensor& input);
 
-// Reader defines that fill the padding of each row's last tile and append pad tiles, or none when not needed.
-std::vector<std::pair<std::string, std::string>> topk_width_padding_defines(const ttnn::Tensor& input, bool largest);
+// Reader defines that fill the padding of each row's last tile and append pad_tiles pad tiles, or none when not
+// needed.
+std::vector<std::pair<std::string, std::string>> topk_width_padding_defines(
+    const ttnn::Tensor& input, bool largest, uint32_t pad_tiles);
 }  // namespace ttnn::prim

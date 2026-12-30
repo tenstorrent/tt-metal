@@ -28,23 +28,30 @@ namespace ttnn::prim {
  */
 uint32_t largest_power_of_two(uint32_t x) { return x == 0 ? 0 : (1U << (31 - __builtin_clz(x))); }
 
-bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k) {
+bool topk_multicore_structurally_eligible(
+    uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k, bool can_pad_width) {
     // Requirement #1: enough width for parallel execution to pay off. The single-core
     // factory parallelizes across tile ROWS, so when the input has at most
     // multi_core_low_ht_max_tile_rows tile rows most of the grid idles and the
     // column-split multi-core path wins from multi_core_low_ht_min_width up
     // (measured ~4x on 32x2048 k=32); wide-and-tall inputs keep the row-parallel
     // single-core path below multi_core_min_width.
-    const bool width_gate = (reduced_width >= constants::multi_core_min_width) ||
-                            (num_tile_rows <= constants::multi_core_low_ht_max_tile_rows &&
-                             reduced_width >= constants::multi_core_low_ht_min_width);
+    const bool low_ht_gate = num_tile_rows <= constants::multi_core_low_ht_max_tile_rows &&
+                             reduced_width >= constants::multi_core_low_ht_min_width;
+    const bool width_gate = (reduced_width >= constants::multi_core_min_width) || low_ht_gate;
     // Requirement #2: the multi-core bitonic sort network addresses elements with
     // 16-bit indices (the OUTPUT index tensor may still be 16- or 32-bit), and the
-    // network requires a power-of-two width.
+    // network requires a power-of-two width. Other widths are padded up to one (up to
+    // 2x the work), which only pays off with the few tile rows of the Ht-aware gate.
     const bool is_pow2 = reduced_width != 0 && (reduced_width & (reduced_width - 1)) == 0;
+    const bool pow2_or_padded = is_pow2 || (can_pad_width && low_ht_gate);
     // Requirement #3: K limit of the local-topk/gather/final-topk pipeline.
-    return width_gate && (reduced_width < constants::multi_core_max_width_exclusive) && is_pow2 &&
+    return width_gate && (reduced_width <= constants::multi_core_max_width) && pow2_or_padded &&
            (k <= constants::multi_core_max_k);
+}
+
+uint32_t topk_multicore_width(uint32_t reduced_width, uint32_t tile_width) {
+    return std::bit_ceil(reduced_width / tile_width) * tile_width;
 }
 
 /**
@@ -362,9 +369,9 @@ uint32_t topk_reader_pad_tiles(const ttnn::Tensor& input) {
     return (constants::min_dim_per_core - padded_width) / tt::constants::TILE_WIDTH;
 }
 
-std::vector<std::pair<std::string, std::string>> topk_width_padding_defines(const ttnn::Tensor& input, bool largest) {
+std::vector<std::pair<std::string, std::string>> topk_width_padding_defines(
+    const ttnn::Tensor& input, bool largest, uint32_t pad_tiles) {
     const uint32_t last_tile_width = input.logical_shape()[-1] % tt::constants::TILE_WIDTH;
-    const uint32_t pad_tiles = topk_reader_pad_tiles(input);
     if ((last_tile_width == 0 && pad_tiles == 0) || !topk_reader_fills_width_padding(input)) {
         return {};
     }

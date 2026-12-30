@@ -263,7 +263,8 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
         .runtime_arg_schema = {.runtime_arg_names = {"id", "work_per_core"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    for (const auto& [name, value] : topk_width_padding_defines(tensor_args.input, args.largest)) {
+    for (const auto& [name, value] :
+         topk_width_padding_defines(tensor_args.input, args.largest, topk_reader_pad_tiles(tensor_args.input))) {
         reader.compiler_options.defines.emplace(name, value);
     }
 

@@ -843,6 +843,31 @@ TEST(TopkCoreConfigModel, SelectsFittedMakespanMinimum) {
     }
 }
 
+// Host-side lock on which widths run multi-core: power-of-two widths up to 65536 as before, and other widths
+// padded up to a power of two when the reader can pad and the input has at most 2 tile rows.
+TEST(TopkCoreConfigModel, PaddedWidthEligibility) {
+    using ttnn::prim::topk_multicore_structurally_eligible;
+    using ttnn::prim::topk_multicore_width;
+
+    EXPECT_TRUE(topk_multicore_structurally_eligible(8192, 3, 32, false));
+    EXPECT_TRUE(topk_multicore_structurally_eligible(4096, 2, 32, false));
+    EXPECT_FALSE(topk_multicore_structurally_eligible(4096, 3, 32, false));
+    EXPECT_TRUE(topk_multicore_structurally_eligible(65536, 3, 32, false));  // indices 0..65535 fit 16 bits
+
+    EXPECT_TRUE(topk_multicore_structurally_eligible(37984, 1, 32, true));
+    EXPECT_TRUE(topk_multicore_structurally_eligible(1056, 2, 64, true));
+    EXPECT_FALSE(topk_multicore_structurally_eligible(37984, 1, 32, false));  // the reader cannot pad
+    EXPECT_FALSE(topk_multicore_structurally_eligible(37984, 3, 32, true));   // more than 2 tile rows
+    EXPECT_FALSE(topk_multicore_structurally_eligible(992, 1, 32, true));     // below multi_core_low_ht_min_width
+    EXPECT_FALSE(topk_multicore_structurally_eligible(65568, 1, 32, true));   // indices need 32 bits
+    EXPECT_FALSE(topk_multicore_structurally_eligible(37984, 1, 65, true));   // k above multi_core_max_k
+
+    EXPECT_EQ(topk_multicore_width(37984, 32), 65536u);
+    EXPECT_EQ(topk_multicore_width(1056, 32), 2048u);
+    EXPECT_EQ(topk_multicore_width(25312, 32), 32768u);
+    EXPECT_EQ(topk_multicore_width(65536, 32), 65536u);
+}
+
 // ---------------------------------------------------------------------------
 // prod: prod_all (dim=None), prod_nc (dim 0), dim=-1 via permute + prod_nc
 // ---------------------------------------------------------------------------

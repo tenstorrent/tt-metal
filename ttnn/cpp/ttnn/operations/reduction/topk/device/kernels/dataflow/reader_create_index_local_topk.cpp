@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp"
-#ifdef TOPK_PAD_LAST_TILE_W
+#if defined(TOPK_PAD_LAST_TILE_W) || defined(TOPK_PAD_TILES)
 #include "topk_fill_width_padding.hpp"
+#endif
+#ifdef TOPK_PAD_TILES
+#include "api/scratchpad.h"
 #endif
 
 #include "api/dataflow/dataflow_api.h"
@@ -43,15 +46,32 @@ void kernel_main() {
     const uint32_t tile_bytes_in1 = dfb_in1.get_entry_size();
 #endif  // not GENERATE_INDICES
 
+#ifdef TOPK_PAD_TILES
+    // Tiles past the end of the row (the host padded the multi-core width up to a power of two) are copies of one
+    // pad tile, filled once: filling each of them in place takes ~15 us of scalar stores.
+    Scratchpad<topk_pad_t> pad_tile(scratch::pad_tile);
+    if (start_wt + Wt_local > Wt) {
+        topk_fill_pad_tile(reinterpret_cast<uint32_t>(&pad_tile.local_mem()[0]));
+    }
+#endif
+
     for (uint32_t i = start_ht; i < Ht; ++i) {
         for (uint32_t j = start_wt; j < start_wt + Wt_local; ++j) {
             // Stream input value tile from DRAM to local circular buffer
             dfb_in0.reserve_back(onetile);
-            noc.async_read(s, dfb_in0, tile_bytes_in0, {.page_id = (i * Wt) + j}, {.offset_bytes = 0});
-            noc.async_read_barrier();
+            if (j < Wt) {
+                noc.async_read(s, dfb_in0, tile_bytes_in0, {.page_id = (i * Wt) + j}, {.offset_bytes = 0});
+                noc.async_read_barrier();
 #ifdef TOPK_PAD_LAST_TILE_W
-            if (j == Wt - 1) {
-                topk_fill_width_padding(dfb_in0.get_write_ptr());
+                if (j == Wt - 1) {
+                    topk_fill_width_padding(dfb_in0.get_write_ptr());
+                }
+#endif
+            }
+#ifdef TOPK_PAD_TILES
+            else {
+                noc.async_read(pad_tile, dfb_in0, tile_bytes_in0, {.offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read_barrier();
             }
 #endif
             dfb_in0.push_back(onetile);

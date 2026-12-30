@@ -56,6 +56,15 @@ tt::DataFormat index_cb_data_format_for(
 // Shared by select_program_factory and validate_on_program_cache_miss so the two cannot disagree on which
 // factory runs.
 bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != tt::ARCH::QUASAR; }
+
+// The multi-core reader pads a row up to topk_multicore_width with pad tiles and positional indices, so it needs
+// the reader's pad-tile support and no caller-supplied indices. A sub_core_grids of several ranges keeps such rows
+// on the single-core factory, as before. Shared by the same two sites as above.
+bool multicore_can_pad_width(
+    const TopKDeviceOperation::operation_attributes_t& args, const TopKDeviceOperation::tensor_args_t& tensor_args) {
+    return topk_reader_fills_width_padding(tensor_args.input) && !tensor_args.indices.has_value() &&
+           args.sub_core_grids.ranges().size() == 1;
+}
 }  // namespace
 
 /**
@@ -81,7 +90,8 @@ bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != t
  *    across tile rows, so low-tile-row shapes column-split instead)
  *    - Ensures sufficient work to justify parallel execution overhead
  *
- * 2. DIMENSION SIZE: Reduced dimension must be < 65535 and a power of two
+ * 2. DIMENSION SIZE: Reduced dimension must be <= 65536 and a power of two, or
+ *    padded up to one (multicore_can_pad_width) under the low-tile-row gate
  *    - Required by the multi-core bitonic sort network (16-bit element indices)
  *    - Both 16-bit (UInt16) and 32-bit (UInt32/INT32) index outputs are supported
  *
@@ -120,7 +130,8 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
     const uint32_t reduced_width = input_shape[args.dim];
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
-    bool multicore_supported = topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k);
+    bool multicore_supported = topk_multicore_structurally_eligible(
+        reduced_width, num_tile_rows, args.k, multicore_can_pad_width(args, tensor_args));
     multicore_supported &= multicore_factory_supported_on_arch(input_tensor.device()->arch());
 
     // The multi-core path takes the first (and only supported) core range below; a
@@ -151,10 +162,12 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
         // Perform comprehensive multi-core feasibility analysis
         // This checks: memory constraints, core availability, work divisibility,
         // and ensures optimal core grid arrangement is possible
+        const uint32_t multicore_width =
+            topk_multicore_width(reduced_width, input_tensor.tensor_spec().tile().get_width());
         multicore_supported &= verify_multi_core_cost(
-            reduced_width,                            // Total width to process
+            multicore_width,                          // Total width to process, padded
             ttnn::prim::constants::min_dim_per_core,  // Minimum split size
-            reduced_width / 2,                        // Maximum split size
+            multicore_width / 2,                      // Maximum split size
             args.k,                                   // Number of top elements
             core_range,                               // Available core grid
             device->l1_size_per_core(),               // L1 memory per core
@@ -361,7 +374,8 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
     if (multicore_factory_supported_on_arch(input_tensor.device()->arch()) &&
-        topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k)) {
+        topk_multicore_structurally_eligible(
+            reduced_width, num_tile_rows, args.k, multicore_can_pad_width(args, tensor_args))) {
         auto* device = input_tensor.device();
 
         // Set up data formats for memory cost calculations
@@ -380,10 +394,12 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
         const auto core_range = args.sub_core_grids.ranges().at(0);
 
         // Check if multi-core execution is feasible with current memory and core constraints
+        const uint32_t multicore_width =
+            topk_multicore_width(reduced_width, input_tensor.tensor_spec().tile().get_width());
         can_run = verify_multi_core_cost(
-            reduced_width,                            // Dimension size
+            multicore_width,                          // Dimension size, padded
             ttnn::prim::constants::min_dim_per_core,  // Min split size
-            reduced_width / 2,                        // Max split size
+            multicore_width / 2,                      // Max split size
             args.k,                                   // Top-K value
             core_range,                               // Available cores
             device->allocator()->get_statistics(tt::tt_metal::BufferType::L1).largest_free_block_bytes,  // L1 memory

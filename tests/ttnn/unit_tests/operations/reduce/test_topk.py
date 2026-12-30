@@ -599,12 +599,14 @@ def test_topk_w65536_uint16_indices_are_exact(placement, with_indices_tensor, de
 @pytest.mark.parametrize("largest", (True, False))
 @pytest.mark.parametrize("k", (32, 64))
 @pytest.mark.parametrize("pattern", ("tie_saturation", "cascade_displacement"))
-def test_topk_stable_w65536_uint16_ties(pattern, k, largest, device):
-    """stable=True at W=65536: the indices fit 16 bits (largest 65535), so this width runs the
+@pytest.mark.parametrize("factory", ("multi_core", "single_core"))
+def test_topk_stable_w65536_uint16_ties(factory, pattern, k, largest, device):
+    """stable=True at W=65536: the indices fit 16 bits (largest 65535), so single-core runs the
     comparator-stable UINT16 path rather than the rank-stamped 32-bit engine (W_NEEDS_UINT32 and
-    above). Tie-heavy rows -- bulk +-0.5 with the k cut inside the dominant tie group, plus extreme
-    spikes that include the last column, index 65535 -- must break ties by ascending original index
-    exactly as torch-stable does, all the way to the maximum 16-bit index."""
+    above), and multi-core runs fused keys. Tie-heavy rows -- bulk +-0.5 with the k cut inside the
+    dominant tie group, plus extreme spikes that include the last column, index 65535 -- must break
+    ties by ascending original index exactly as torch-stable does, all the way to the maximum 16-bit
+    index."""
     torch.manual_seed(11)
     W = UINT16_MAX + 1
     shape = [1, 1, 32, W]
@@ -622,8 +624,17 @@ def test_topk_stable_w65536_uint16_ties(pattern, k, largest, device):
     input[..., extreme_cols[3::4]] = -1.0
     golden_values, order = _stable_topk_golden(input, k, largest)
 
+    # Multi-core needs at least 3 rows of cores, so a one-row grid keeps the single-core factory.
+    grid = device.compute_with_storage_grid_size()
+    sub_core_grids = (
+        ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, 0))])
+        if factory == "single_core"
+        else None
+    )
     ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
-    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=-1, largest=largest, sorted=True, stable=True)
+    ttnn_values, ttnn_indices = ttnn.topk(
+        ttnn_input, k, dim=-1, largest=largest, sorted=True, stable=True, sub_core_grids=sub_core_grids
+    )
 
     assert ttnn_indices.dtype == ttnn.uint16
     assert_equal(golden_values, ttnn.to_torch(ttnn_values))
@@ -773,6 +784,65 @@ def test_topk_low_tile_row_multicore(H, W, k, largest, device):
     assert torch.equal(gathered, got_v), "low-Ht multicore topk indices do not point at returned values"
 
 
+def _full_grid(device):
+    # Passing the full grid declines the Blackhole topk_large_indices route, so the stock op runs.
+    grid = device.compute_with_storage_grid_size()
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+
+
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {
+            "largest": (True, False),
+            "k": (1, 32, 64),
+            "H, W": (
+                (32, 1056),  # 33 tiles, padded to 64
+                (32, 3008),
+                (64, 16032),  # 2 tile rows
+                (32, 25281),  # not tile-aligned
+                (32, 37984),  # Qwen3 sampler chunk
+                (32, 64128),  # Llama-3 sampler chunk
+                (32, 65504),  # one pad tile
+                (32, 65536),  # widest multi-core row
+            ),
+        },
+        keep=lambda largest, k, W, **_: largest and k == 32 and W in (3008, 64128),
+    )
+)
+def test_topk_multicore_padded_width(largest, k, H, W, device):
+    """Widths that are not a power of 2 run multi-core, padded to the next power of 2 inside the op."""
+    torch.manual_seed(0)
+    t = torch.randn((1, 1, H, W), dtype=torch.bfloat16)
+    x = ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    v, i = ttnn.topk(x, k, dim=-1, largest=largest, sorted=True, sub_core_grids=_full_grid(device))
+
+    got_v = ttnn.to_torch(v)
+    got_i = ttnn.to_torch(i, dtype=torch.int64)
+    assert_equal(torch.topk(t, k, dim=-1, largest=largest, sorted=True).values, got_v)
+    assert torch.all(got_i < W), "an index points at a pad slot"
+    assert_equal(torch.gather(t, -1, got_i), got_v)
+    assert all(row.unique().numel() == k for row in got_i.reshape(-1, k)), "duplicate indices"
+
+
+@pytest.mark.parametrize("dtype", (ttnn.bfloat16, ttnn.float32))
+@pytest.mark.parametrize("W", (3008, 37984))
+@pytest.mark.parametrize("largest", (True, False))
+def test_topk_multicore_padded_width_ties_with_padding(largest, W, dtype, device):
+    """Rows with fewer than k finite values: the real -inf (+inf for smallest) columns tie with the
+    pad slots and must win, lowest index first."""
+    k = 32
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    t = torch.full((1, 1, 32, W), -math.inf if largest else math.inf, dtype=torch_dtype)
+    t[..., torch.randperm(W)[:10]] = torch.randn(10, dtype=torch_dtype)
+    x = ttnn.from_torch(t, dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    v, i = ttnn.topk(x, k, dim=-1, largest=largest, sorted=True, sub_core_grids=_full_grid(device))
+
+    ref = torch.sort(t, dim=-1, descending=largest, stable=True)
+    assert_equal(ref.values[..., :k], ttnn.to_torch(v))
+    assert_equal(ref.indices[..., :k], ttnn.to_torch(i, dtype=torch.int64))
+
+
 @pytest.mark.parametrize(
     "H, W, k",
     (
@@ -818,7 +888,7 @@ def test_topk_w4096_low_ht_default_routes_to_composite(H, W, k, device):
             "index_dtype": (ttnn.int32, ttnn.uint32),
             "N, C, H, W, dim, k": (
                 (1, 1, 32, 64, 3, 32),  # small dim -> single-core path
-                (1, 1, 32, 4224, 3, 32),  # larger dim, non-pow2 -> genuinely single-core
+                (1, 1, 32, 4224, 3, 32),  # non-pow2 dim, 1 tile row -> padded multi-core path
                 (1, 1, 32, 4096, 3, 32),  # pow2 low-tile-row dim -> multi-core path (Ht-aware gate)
                 (1, 1, 32, 8192, 3, 50),  # power-of-2 dim, k<=64 -> multi-core path (32-bit indices)
             ),
@@ -904,7 +974,7 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 # private topk_route_finish device op, also exercised by EVERY routed call;
 # a slice pair only when k is not a multiple of 16), bypassing the
 # single-core cliff (the device op's own multi-core path is gated at
-# k <= 64 + pow2 width + width < 65536).
+# k <= 64 + a width gate + width <= 65536).
 #
 # Tie semantics on the routed path: the returned index SET is a correct top-k
 # set with deterministic-but-unspecified tie order, so these tests assert

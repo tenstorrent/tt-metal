@@ -202,8 +202,8 @@ std::vector<Tensor> post_topk_transform_tensor(
 // Large-k routing onto ttnn::experimental::topk_large_indices (Blackhole)
 // ---------------------------------------------------------------------------
 //
-// The device op's multi-core bitonic path is gated at k <= 64 (plus pow2 width
-// and width < 65536), so every larger k runs the single-core factory: k=512 at
+// The device op's multi-core bitonic path is gated at k <= 64 (plus a width
+// gate and width <= 65536), so every larger k runs the single-core factory: k=512 at
 // W=65536 measures ~158 ms on one core. topk_large_indices is a Blackhole-only
 // multi-core top-k that has NONE of those gates (arbitrary width up to 2^30,
 // k up to 2048; internally it splits rows across the grid when rows exceed it
@@ -348,8 +348,14 @@ bool should_route_to_topk_large_indices(
         // reasons (sub_core_grids, preallocated outputs, non-bf16, smallest,
         // stable), the device op's own Ht-aware eligibility still upgrades
         // low-tile-row cells from single-core to multi-core.
-        const bool multicore_ineligible_ignoring_low_ht_arm = !ttnn::prim::topk_multicore_structurally_eligible(
-            padded_width, ttnn::prim::constants::multi_core_low_ht_max_tile_rows + 1, k);
+        // multi_core_max_width itself stays routed, as it was before the multi-core gate included it.
+        const bool multicore_ineligible_ignoring_low_ht_arm =
+            padded_width >= ttnn::prim::constants::multi_core_max_width ||
+            !ttnn::prim::topk_multicore_structurally_eligible(
+                padded_width,
+                ttnn::prim::constants::multi_core_low_ht_max_tile_rows + 1,
+                k,
+                /*can_pad_width=*/false);
         const bool wide_arm =
             multicore_ineligible_ignoring_low_ht_arm && padded_width >= small_k_route_min_padded_width;
         if (!wide_arm) {

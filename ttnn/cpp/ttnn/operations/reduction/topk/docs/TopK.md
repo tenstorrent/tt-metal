@@ -36,7 +36,7 @@ The operation returns both:
 - Combined batch dimensions (W × H × D) must be a multiple of 32
 - Sharded memory configuration is not yet supported
 - Multi-core implementation only supports K ≤ 64 (`multi_core_max_k`); index outputs may be uint16 or uint32/int32
-- Multi-core implementation requires a power-of-two width in [8192, 65535) (`multi_core_min_width`), **or**, for inputs with at most 2 tile rows (`multi_core_low_ht_max_tile_rows`), a power-of-two width in [1024, 65535) (`multi_core_low_ht_min_width`) — low-tile-row shapes leave the row-parallel single-core factory mostly idle, so they column-split instead (thresholds named in `topk_constants.hpp`, shared predicate `topk_multicore_structurally_eligible()` in `topk_utils.cpp`)
+- Multi-core implementation requires a power-of-two width in [8192, 65536] (`multi_core_min_width`, `multi_core_max_width`), **or**, for inputs with at most 2 tile rows (`multi_core_low_ht_max_tile_rows`), a width in [1024, 65536] (`multi_core_low_ht_min_width`) — low-tile-row shapes leave the row-parallel single-core factory mostly idle, so they column-split instead. On that low-tile-row arm a width that is not a power of two is padded up to one inside the op (bf16/fp32, positional indices) and sorted stably (thresholds named in `topk_constants.hpp`, shared predicate `topk_multicore_structurally_eligible()` in `topk_utils.cpp`)
 
 ## Tensor Transformations
 
@@ -107,7 +107,7 @@ The TTNN TopK operation provides two execution strategies, each optimized for di
 | Strategy              | Description                                                                                     | Strengths                                                                            | Weaknesses                                                                                   | Typical Use Case                                |
 | --------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | **Single Core**       | Each row is processed entirely on a single core using Bitonic Sort.                            | Simple, works for any tensor size, supports both uint16 and uint32 indices.         | Limited parallelism; all work for a row happens on one core.                                 | Default strategy for most cases.                |
-| **Multi Core**        | Work is split across multiple cores: local TopK on each core, then a final gather and TopK. The split is chosen by a fitted makespan model (see below), not by maximizing core count. | Parallel local sort; exploits L1-to-L1 NoC communication; faster for large data. | Only supports K ≤ 64, power-of-two width < 65535 that is ≥ 8192 (or ≥ 1024 with ≤ 2 tile rows), higher memory complexity. | Very wide tensors, or low-tile-row tensors ≥ 1024 wide, with small K. |
+| **Multi Core**        | Work is split across multiple cores: local TopK on each core, then a final gather and TopK. The split is chosen by a fitted makespan model (see below), not by maximizing core count. | Parallel local sort; exploits L1-to-L1 NoC communication; faster for large data. | Only supports K ≤ 64, power-of-two width ≤ 65536 that is ≥ 8192 (or any width ≥ 1024 with ≤ 2 tile rows, padded up to a power of two), higher memory complexity. | Very wide tensors, or low-tile-row tensors ≥ 1024 wide, with small K. |
 
 ### Key Points:
 
@@ -122,8 +122,8 @@ The TTNN TopK operation provides two execution strategies, each optimized for di
   * Uses **internal core-to-core (L1-to-L1) communication** over the on-chip **Network-on-Chip (NoC)** for the gather phase.
   * However, its applicability is limited by:
     * **K ≤ 64** (one or two tiles)
-    * **Power-of-two width < 65535, ≥ 8192** — or **≥ 1024 when the input has at most 2 tile rows** (the Ht-aware gate)
-    * Element addressing inside the bitonic network is 16-bit (width < 65535); the index *output* may be uint16 or uint32/int32
+    * **Power-of-two width ≤ 65536, ≥ 8192** — or **≥ 1024 when the input has at most 2 tile rows** (the Ht-aware gate), where other widths are padded up to a power of two inside the op
+    * Element addressing inside the bitonic network is 16-bit (width ≤ 65536); the index *output* may be uint16 or uint32/int32
     * Sufficient **L1 memory** per core for local processing and gather phase
 
 ## Strategy Selection Logic
@@ -151,9 +151,14 @@ router in `topk.cpp`:
    - Multi-core algorithm has optimized paths for small K values
    - Larger K values may not benefit from parallel execution
 
-3. **Width Structure**: Input dimension < 65535 and a power of two
+3. **Width Structure**: Input dimension ≤ 65536 and a power of two, or padded up to one
    - The bitonic network addresses elements with 16-bit indices and requires a
      power-of-two width; the index *output* may still be uint16 or uint32/int32
+   - Under the low-tile-row arm of check 1, other widths are padded up to a power of two
+     (`topk_multicore_width()`): the local reader fills the tiles past the end of the row
+     with -inf (+inf for smallest) and those rows sort stably, so a real ±inf beats the
+     padding. This needs bf16/fp32 input, positional indices (no `indices_tensor`) and a
+     single-range `sub_core_grids`
 
 4. **Memory and Core Feasibility**: Pass `verify_multi_core_cost()` checks
    - Work must be divisible across available cores without remainder
