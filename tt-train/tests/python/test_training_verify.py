@@ -921,7 +921,9 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
 
         def setup(self, config):
             self.run_index += 1
-            read_config(config)  # ensure _reuse_checks builds a real valid job config
+            read_config(
+                config, has_dataset=self.dataset is not None
+            )  # ensure _reuse_checks builds a real valid job config
             seen_configs.append(config)
             train_rows = self.dataset.train_examples()
             assert train_rows and len(train_rows[0]["input_ids"]) == 32
@@ -967,7 +969,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     # When --preset selects a full fine-tune with precision, optimizer, and loss, _reuse_checks forwards all of them.
     from ttml.jobs import register_loss
 
-    def _verify_test_loss(opts, ctx):
+    def _verify_test_loss(opts):
         return lambda logits, batch: logits
 
     _verify_test_loss.Options = _ScaleLossOpts

@@ -401,10 +401,10 @@ def verify_model(
     def presets_apply() -> str:
         if not covering:
             raise _NotApplicable(f"no preset covers {model_name}")
-        from .config import check_optimizer, read_config
-        from .strategies.sft import check as check_sft
+        from .config import read_config
 
         for p in covering:
+            p_mesh = plan_mesh(read_device({"training_config": {}, "device_config": _thaw(p.device_config)}))
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
             model_block: dict[str, Any] = {}
             if p.model_provider is None and provider_name != "hf":
@@ -426,7 +426,7 @@ def verify_model(
                 job = {
                     "training_config": {
                         "model_source": source,
-                        "batch_size": 1,
+                        "batch_size": p_mesh.dp_size,
                         "max_steps": 1,
                         "optimizer": optimizer,
                         "sft_config": sft,
@@ -434,11 +434,7 @@ def verify_model(
                     "transformer_config": {"max_sequence_length": p.limits.max_sequence_length},
                 }
                 settings = read_config(apply_preset(p, job))
-                check_optimizer(settings.optimizer)
-                check_sft(settings)
-                check_model_options(settings.model)
             if p.allowed_lora_targets is not None:
-                p_mesh = plan_mesh(settings.device)
                 p_lora = (
                     replace(settings.model.lora, target_modules=list(p.allowed_lora_targets))
                     if settings.model.lora is not None
