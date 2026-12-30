@@ -1924,6 +1924,7 @@ def test_eltwise_unary_sfpu_isinf_isnan(
 
 # calculate_comp answers these with integer interval tests on the raw bits, so the
 # patterns at each interval end (+-0, denormals, +-inf, NaN payloads) are fed exactly.
+# logical_not is x == 0 by another kernel, so -0 has to read as zero there too.
 _COMPARE_ZERO_OPS = [
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
@@ -1931,6 +1932,7 @@ _COMPARE_ZERO_OPS = [
     MathOperation.GreaterThanZero,
     MathOperation.LessThanEqualZero,
     MathOperation.GreaterThanEqualZero,
+    MathOperation.LogicalNot,
 ]
 
 # fmt: off
@@ -2145,6 +2147,7 @@ _COMPARE_ZERO_INT32_GOLDEN = {
     MathOperation.GreaterThanZero: lambda x: x > 0,
     MathOperation.LessThanEqualZero: lambda x: x <= 0,
     MathOperation.GreaterThanEqualZero: lambda x: x >= 0,
+    MathOperation.LogicalNot: lambda x: x == 0,
 }
 
 
@@ -2211,13 +2214,59 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
     )
 
 
+# The unsigned formats logical_not_tile takes, on both ends of each range. UInt32 runs the
+# Int32 path, where a word with bit 31 set must still read as non-zero.
+_LOGICAL_NOT_UNSIGNED_VALUES = {
+    DataFormat.UInt32: [0, 1, 5, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1],
+    DataFormat.UInt16: [0, 1, 5, 2**15 - 1, 2**15, 2**16 - 2, 2**16 - 1],
+}
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "data_format", list(_LOGICAL_NOT_UNSIGNED_VALUES), ids=lambda f: f"format:{f.name}"
+)
+def test_eltwise_unary_sfpu_logical_not_unsigned(data_format: DataFormat):
+    """logical_not on UInt32 (32-bit Dest) and UInt16 (16-bit Dest, as ttnn runs it), exactly.
+    The values repeat over every lane, so neighbouring rows differ."""
+    formats = InputOutputFormat(data_format, data_format)
+    dest_acc = dest_acc_for(data_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = torch.tensor(_LOGICAL_NOT_UNSIGNED_VALUES[data_format], dtype=torch.int64)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+    golden = (src_A == 0).to(torch.int64)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.LogicalNot,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i]):#x} got {int(res_tensor[i]):#x} want {int(golden[i])}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
 # Ops whose behaviour turns on a comparison against a fixed scalar. A random float sweep
 # reaches such a scalar with probability ~0, so the tie -- the one input where a `>` / `>=`
 # slip is visible -- never gets driven. The 0/1 ops are here because their output would
 # otherwise be constant; the clamps are here for the tie itself. Thresholds come from
 # op_threshold().
 _THRESHOLD_OPS = [
-    MathOperation.LogicalNotUnary,
+    MathOperation.LogicalNot,
     MathOperation.UnaryEq,
     MathOperation.UnaryNe,
     MathOperation.ReluMin,
@@ -2294,6 +2343,7 @@ _UNARY_VECTOR_MODES = {
     MathOperation.Gelu: [VectorMode.RC],
     MathOperation.GeluTanh: [VectorMode.RC],
     MathOperation.Log: [VectorMode.RC],
+    MathOperation.LogicalNot: [VectorMode.RC],
     MathOperation.Lrelu: [VectorMode.RC],
     MathOperation.Prelu: [VectorMode.RC],
     MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
@@ -2355,6 +2405,10 @@ def test_eltwise_unary_sfpu_vector_mode(
         mathop,
         fast_mode,
         input_dimensions,
+        # A uniform draw almost never lands on the threshold, which would leave a 0/1 op's output constant.
+        spec_A=(
+            _threshold_op_stimuli_spec(mathop) if mathop in _THRESHOLD_OPS else None
+        ),
         iterations=iterations,
         vector_mode=vector_mode,
     )
