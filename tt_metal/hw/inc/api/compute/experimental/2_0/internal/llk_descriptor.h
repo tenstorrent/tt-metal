@@ -76,6 +76,15 @@ constexpr bool is_32x32(TensorShape s) {
 }
 
 /**
+ * (internal) True iff `f` is a 32-bit data format: Float32, Int32, or UInt32 on an architecture that has it
+ * (is_uint32_format is false where the DataFormat enum has no UInt32). One definition for every architecture; what
+ * follows from it (which unpack path such a format takes) differs per architecture, see each llk_formats.h.
+ */
+constexpr bool is_32bit_format(DataFormat f) {
+    return f == DataFormat::Float32 || f == DataFormat::Int32 || is_uint32_format(f);
+}
+
+/**
  * (internal) True iff the tile has fewer than 32 rows (partial tile height). For block-float formats a
  * partial-height tile does not flow correctly through the BH compute datapath; use with is_block_float_format
  * to reject that combination at compile time.

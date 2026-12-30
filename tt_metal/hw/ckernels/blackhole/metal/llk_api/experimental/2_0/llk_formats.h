@@ -58,15 +58,6 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
 }
 
 /**
- * (internal) True iff `f` is a 32-bit register format (Float32/UInt32/Int32). These do not fit the Src registers
- * and must be unpacked straight to Dest (the A2D path), so bcast / transpose use this to select that path at
- * compile time (folds to a constant). Shared so the same 3-way format compare is not spelled out per site.
- */
-constexpr bool is_32bit_format(DataFormat f) {
-    return f == DataFormat::Float32 || f == DataFormat::UInt32 || f == DataFormat::Int32;
-}
-
-/**
  * (internal) True iff the operand's REGISTER format (after fp32-dest-acc rebias) is 32-bit and must take
  * the unpack-to-dest A2D path. Shared by unary bcast and transpose so the same infer+is_32bit check is
  * not spelled twice.
