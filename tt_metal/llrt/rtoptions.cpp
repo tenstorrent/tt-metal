@@ -287,10 +287,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS,  // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                           // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,                // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                           // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
