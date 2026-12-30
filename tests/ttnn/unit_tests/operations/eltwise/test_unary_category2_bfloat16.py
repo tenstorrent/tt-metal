@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp, assert_with_pcc
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     assert_ftz_band,
@@ -40,7 +41,7 @@ Accuracy criteria
                               test_hardswish)
   silu, swish    : ULP ≤ 2  (near-zero and negative-sigmoid FTZ bands
                               verified explicitly; see test_silu_swish_ops)
-  softsign       : ULP ≤ 2  (near-bf16_max FTZ band verified explicitly;
+  softsign       : ULP ≤ 2  ([not on BH] near-bf16_max FTZ band verified explicitly;
                               see test_softsign)
   log_sigmoid    : ULP ≤ 2 for x <= 0; PCC ≥ 0.999 for 0 < x <= 170; see
                               test_log_sigmoid for a known kernel bug above 170
@@ -236,6 +237,11 @@ def test_softsign(device):
 
     tt_result = ttnn.softsign(tt_in)
     result = ttnn.to_torch(tt_result)
+
+    if is_blackhole():
+        # Blackhole scales the denominator by 2^-64, so |x| > ~8.5e37 gives ±1 rather than 0.
+        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
+        return
 
     ftz_threshold = 1.0 / SMALLEST_NORMAL_BF16 - 1.0
     abs_input = input_tensor.abs().float()

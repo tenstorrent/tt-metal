@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from mpmath import mp, mpf, tanh as mp_tanh
 from tests.ttnn.utils_for_testing import (
     assert_allclose,
@@ -66,7 +67,7 @@ Accuracy criteria (FTZ = flush-to-zero, SNB = smallest normal bfloat16)
 | silu, swish  | |x| < 2*SNB            | exactly 0                | x/2 underflow FTZ                          |
 |              | -88.5 <= x <= -87.5    | exactly 0                | device sigmoid FTZ before torch's          |
 |              | elsewhere              | ULP ≤ 3                  | fp32 sigmoid exp/reciprocal error          |
-| softsign     | |x| > 1/SNB - 1        | exactly 0                | reciprocal(1 + |x|) FTZ                    |
+| softsign     | |x| > 1/SNB - 1        | exactly 0 [not BH]       | reciprocal(1 + |x|) FTZ                    |
 |              | |x| == 1/SNB - 1       | 0 or golden ±1           | arch-dependent rounding                    |
 |              | elsewhere              | ULP ≤ 2                  |                                            |
 | log_sigmoid  | x <= -4                | device returns x         | identity branch                            |
@@ -338,6 +339,11 @@ def test_softsign(device):
 
     tt_result = ttnn.softsign(tt_in)
     result = ttnn.to_torch(tt_result)
+
+    if is_blackhole():
+        # Blackhole scales the denominator by 2^-64, so |x| > ~8.5e37 gives ±1 rather than 0.
+        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
+        return
 
     ftz_threshold = 1.0 / SMALLEST_NORMAL_BF16 - 1.0
     abs_input = input_tensor.abs().float()
