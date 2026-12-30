@@ -27,6 +27,7 @@ from ...layers.audio_ops import (
     _all_gather_t,
     _partition_t,
     _set_tpad_tail,
+    _set_tpad_tail_runtime,
     channel_factor,
     partition_channel,
 )
@@ -271,6 +272,10 @@ class Vocoder(Module):
         self.parallel_config = parallel_config
         self.ccl_manager = ccl_manager
         self._tpad_mask_cache: dict = {}
+        # With `runtime_tail`, the tail fixes take `_set_tpad_tail_runtime`, whose programs don't follow the
+        # pad size, and keep their masks in `_runtime_mask_cache` for one call (`release_runtime_masks`).
+        self.runtime_tail = False
+        self._runtime_mask_cache: dict = {}
         self._t_pad = 0  # set per-input by _host_to_device
         # Traced decode: _forward_device is @traced_function, keyed per input shape via
         # tracer_trace_key. prep_run=False (capture never allocs), so lazy device state (snake α/β,
@@ -382,6 +387,12 @@ class Vocoder(Module):
         super().deallocate_weights()
         # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
         release_device_cache(self._tpad_mask_cache)
+        self.release_runtime_masks()
+
+    def release_runtime_masks(self) -> None:
+        """Free the masks the runtime tail fixes built for the last call."""
+        release_device_cache(self._runtime_mask_cache)
+        self._runtime_mask_cache = {}
 
     def forward(self, mel_spec: torch.Tensor) -> torch.Tensor:
         """``mel_spec``: ``(B, 2, T_frames, mel_bins)`` stereo or
@@ -494,6 +505,16 @@ class Vocoder(Module):
             if t_pad == 0:
                 return xd
             assert (t_pad * cumrate) % pack == 0, f"pad image {t_pad * cumrate} rows not a multiple of pack {pack}"
+            if self.runtime_tail:
+                return _set_tpad_tail_runtime(
+                    xd,
+                    t_pad * cumrate // pack,
+                    mode=mode,
+                    mesh_device=self.mesh_device,
+                    parallel_config=self.parallel_config,
+                    cache=self._runtime_mask_cache,
+                    ccl_manager=self.ccl_manager,
+                )
             return _set_tpad_tail(
                 xd,
                 t_pad * cumrate // pack,

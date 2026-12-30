@@ -806,6 +806,52 @@ def _set_tpad_tail_local(x_BTC, tpad_image, *, mode, mesh_device, parallel_confi
     return x_BTC
 
 
+def _set_tpad_tail_runtime(x_BTC, tpad_image, *, mode, mesh_device, parallel_config, cache, ccl_manager):
+    """``_set_tpad_tail`` with programs that depend on the local row count only, not on ``tpad_image``.
+
+    The other two forms slice the pad suffix or a row at offsets that follow ``tpad_image``, so every pad
+    size builds its own programs. Here the body and pad rows come from multiplying by the validity mask,
+    and replicate mode takes the last real row with ``runtime_rows`` slices, whose offsets are runtime
+    args, around the same 32-row gather as the multi-shard form. The values are the same as theirs: the
+    mask multiplies by exactly 1.0 or 0.0 and the fill adds the copied row to zeros.
+
+    Needs one batch row per device (``runtime_rows`` row-major slices take no leading dim above 1) and at
+    least one tile of rows per shard. The masks go into ``cache``, which the caller frees per call.
+    """
+    if tpad_image <= 0 or parallel_config is None or getattr(parallel_config, "factor", 0) <= 1:
+        return x_BTC
+    if mode not in ("zeros", "replicate"):
+        raise ValueError(f"unknown mode {mode!r}")
+    B, local_T, C = x_BTC.shape
+    tile = ttnn.TILE_SIZE
+    assert B == 1, f"the runtime tail needs one batch row per device, got {B}"
+    assert local_T >= tile, f"the runtime tail needs >= {tile} rows per shard, got {local_T}"
+    global_T = local_T * parallel_config.factor
+    assert tpad_image < global_T, f"pad image ({tpad_image}) leaves no real rows (global T {global_T})"
+    M, inv = _tpad_mask(mesh_device, parallel_config, x_BTC.get_dtype(), global_T, tpad_image, cache)
+    xm = ttnn.multiply(x_BTC, M)
+    if mode == "zeros":
+        return xm
+    last_global = global_T - tpad_image - 1
+    idx, holder = last_global % local_T, last_global // local_T
+    start = min(idx, local_T - tile)
+    window = ttnn.slice(x_BTC, [0, start, 0], [1, start + tile, C], runtime_rows=True)
+    window_t = ttnn.to_layout(window, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(window)
+    # `_all_gather_t` hands back the CCL manager's persistent buffer -- convert, never deallocate it.
+    gathered = ttnn.to_layout(_all_gather_t(ccl_manager, window_t, parallel_config), ttnn.ROW_MAJOR_LAYOUT)
+    ttnn.deallocate(window_t)
+    row = holder * tile + (idx - start)
+    last = ttnn.slice(gathered, [0, row, 0], [1, row + 1, C], runtime_rows=True)
+    ttnn.deallocate(gathered)
+    fill = ttnn.multiply(last, inv)
+    ttnn.deallocate(last)
+    out = ttnn.add(xm, fill)
+    ttnn.deallocate(xm)
+    ttnn.deallocate(fill)
+    return out
+
+
 def _zero_pad_t(x_BTC: ttnn.Tensor, pad_left: int, pad_right: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
     """Zero-pad along the T axis."""
     if pad_left == 0 and pad_right == 0:
