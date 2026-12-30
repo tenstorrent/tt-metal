@@ -102,7 +102,9 @@ Per generation batch the data flows as follows:
    `importance_sampling: "decoupled-tis"` (see [Importance sampling](#importance-sampling)).
    Every batch passes `validate_rollout_batch` first: row counts, shape, dtype,
    and finite, non-positive log-probs on every real token.
-2. Group-relative advantages are computed on the host from the batch's rewards.
+2. Group-relative advantages are computed on the host from the batch's rewards,
+   unless the rollout batch source supplies precomputed `ScoredRolloutBatch.advantages`
+   (validated for shape and finiteness and used directly instead).
 3. For each micro-batch, the trainer lays out `prompt + completion` right-padded
    for next-token prediction (`layout_microbatch`), moves the matching rows of
    `logprobs` into the same columns with the sign flipped (`place_old_nlog_probs`),
@@ -309,7 +311,7 @@ config's `max_completion_length`, `temperature` and `num_generations`, plus its
 | `prompts` | `List[List[int]]` | `B` prompts, already expanded: each input prompt repeated `num_generations` times, in order. |
 | `completions` | `List[List[int]]` | `B` completions, ending with the stop token when one is sampled. |
 | `logprobs` | `np.ndarray` `[B, max_completion_length]` float32 | `+log pi_old` of completion token `j` at column `j`; columns past `len(completion)` are ignored. |
-| `loss_mask` | `np.ndarray` `[B, max_completion_length]` float32, or `None` | 1.0 on a sampled token, 0.0 on a tool-response token. `None` trains on all completion tokens. |
+| `loss_mask` | `np.ndarray` `[B, max_completion_length]` float32, or `None` | `1.0` on a sampled policy token, `0.0` on a non-sampled / tool-response / environment token (excluded from GRPO loss, gradient, and clipping stats). `None` trains on all completion tokens. |
 
 ### Required methods
 

@@ -256,3 +256,33 @@ def test_loss_mask_validation_pad_errors_and_precomputed_advantages(expect_error
     )
     with expect_error(ValueError, "must be finite"):
         trainer._resolve_advantages(scored_nan)
+
+    # RolloutQueue._encode / _decode round-trips both loss_mask and precomputed advantages.
+    from ttml.trainers.grpo_trainer.remote_rollout import rollout_queue
+
+    rb_masked = grpo_trainer.RolloutBatch(
+        weight_version=2,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=rollout_batch_source.pad_loss_mask(completions, [[1.0, 0.0, 1.0], [1.0, 1.0]], width=4),
+    )
+    scored_with_adv = rollout_batch_source.ScoredRolloutBatch(
+        rollout=rb_masked,
+        rewards=rewards,
+        reward_components={"r": rewards},
+        generation_time_s=0.25,
+        reward_time_s=0.05,
+        advantages=np.array([-0.75, 0.75], dtype=np.float32),
+    )
+    decoded_with_adv = rollout_queue._decode(
+        rollout_queue._encode(scored_with_adv, num_generations=1), num_generations=1
+    )
+    assert decoded_with_adv.advantages is not None
+    assert decoded_with_adv.advantages.dtype == np.float32
+    assert np.allclose(decoded_with_adv.advantages, [-0.75, 0.75])
+    assert decoded_with_adv.rollout.loss_mask is not None
+    assert np.array_equal(decoded_with_adv.rollout.loss_mask, rb_masked.loss_mask)
+
+    decoded_no_adv = rollout_queue._decode(rollout_queue._encode(scored_none, num_generations=1), num_generations=1)
+    assert decoded_no_adv.advantages is None

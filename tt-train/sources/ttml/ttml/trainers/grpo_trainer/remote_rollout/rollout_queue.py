@@ -101,17 +101,18 @@ class RolloutQueue:
 
 def _encode(scored: ScoredRolloutBatch, num_generations: int) -> bytes:
     r = scored.rollout
-    return json.dumps(
-        {
-            **encode_rollout(r),
-            "logprobs_width": r.logprobs.shape[1],
-            "prompts": r.prompts[::num_generations],
-            "rewards": scored.rewards.tolist(),
-            "reward_components": {k: v.tolist() for k, v in scored.reward_components.items()},
-            "generation_time_s": scored.generation_time_s,
-            "reward_time_s": scored.reward_time_s,
-        }
-    ).encode("utf-8")
+    payload: dict[str, Any] = {
+        **encode_rollout(r),
+        "logprobs_width": r.logprobs.shape[1],
+        "prompts": r.prompts[::num_generations],
+        "rewards": scored.rewards.tolist(),
+        "reward_components": {k: v.tolist() for k, v in scored.reward_components.items()},
+        "generation_time_s": scored.generation_time_s,
+        "reward_time_s": scored.reward_time_s,
+    }
+    if scored.advantages is not None:
+        payload["advantages"] = np.asarray(scored.advantages, dtype=np.float32).tolist()
+    return json.dumps(payload).encode("utf-8")
 
 
 def _decode(body: bytes, num_generations: int) -> ScoredRolloutBatch:
@@ -128,4 +129,5 @@ def _decode(body: bytes, num_generations: int) -> ScoredRolloutBatch:
         reward_components={k: np.asarray(v, dtype=np.float32) for k, v in d["reward_components"].items()},
         generation_time_s=d["generation_time_s"],
         reward_time_s=d["reward_time_s"],
+        advantages=np.asarray(d["advantages"], dtype=np.float32) if d.get("advantages") is not None else None,
     )
