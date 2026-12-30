@@ -323,6 +323,7 @@
 
 <p>NOTE: Face geometry (face_r_dim, num_faces) is derived from the output circular buffer metadata configured on the host via CircularBufferConfig::set_unpack_face_geometry / CBFormatDescriptor::face_geometry. Callers that need non-default face geometry must configure it on the output CB at program creation time.</p>
 <p>By default this init configures BH DEST remap. Pass <code class="docutils literal notranslate"><span class="pre">configure_remap</span> <span class="pre">=</span> <span class="pre">false</span></code> only when the caller has already configured BH DEST remap and no intervening operation requires a different DEST remap state.</p>
+<p>NOTE: On Blackhole this init programs the packer strides that <code class="docutils literal notranslate"><a class="reference internal" href="#namespaceckernel_1accb6892092a279cfb96fec0336879c37"><span class="std std-ref"><span class="pre">pack_untilize_dest</span></span></a></code> walks: the DEST tile stride and the L1 row stride. <code class="docutils literal notranslate"><a class="reference internal" href="pack_tile.html#namespaceckernel_1a54b5efb97c79a4bd32f8de0b0582931a"><span class="std std-ref"><span class="pre">pack_reconfig_data_format</span></span></a></code> rewrites both, so call it before this init, never between this init and <code class="docutils literal notranslate"><a class="reference internal" href="#namespaceckernel_1accb6892092a279cfb96fec0336879c37"><span class="std std-ref"><span class="pre">pack_untilize_dest</span></span></a></code>.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
@@ -357,6 +358,7 @@
 
 <p>NOTE: Face geometry (face_r_dim, num_faces) is derived from the output circular buffer metadata configured on the host via CircularBufferConfig::set_unpack_face_geometry / CBFormatDescriptor::face_geometry.</p>
 <p>This default init configures BH DEST remap. Use <code class="docutils literal notranslate"><span class="pre">pack_untilize_init_skip_remap</span></code> only when the caller has already configured BH DEST remap and no intervening operation requires a different DEST remap state.</p>
+<p>NOTE: This function calls <code class="docutils literal notranslate"><a class="reference internal" href="#namespaceckernel_1ae1c9971e817b60d873a95b928cf319e0"><span class="std std-ref"><span class="pre">pack_untilize_dest_init</span></span></a></code>, so the same ordering holds: on Blackhole call <code class="docutils literal notranslate"><a class="reference internal" href="pack_tile.html#namespaceckernel_1a54b5efb97c79a4bd32f8de0b0582931a"><span class="std std-ref"><span class="pre">pack_reconfig_data_format</span></span></a></code> before this init, never between this init and <code class="docutils literal notranslate"><a class="reference internal" href="#namespaceckernel_1a085dd14369b1e9ec0fe7374d9efca2ee"><span class="std std-ref"><span class="pre">pack_untilize_block</span></span></a></code>.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">

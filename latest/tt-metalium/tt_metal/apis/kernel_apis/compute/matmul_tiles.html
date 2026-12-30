@@ -347,6 +347,24 @@
 </dd>
 </dl>
 
+<dl class="cpp function">
+<dt class="sig sig-object cpp" id="_CPPv4N7ckernel9mm_uninitENSt8uint32_tENSt8uint32_tE">
+<span class="target" id="namespaceckernel_1a22ce808ed3dac04e512d2c27b034e45c"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">ckernel</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">mm_uninit</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">std</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">in0_cb_id</span></span>, <span class="n"><span class="pre">std</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">in1_cb_id</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N7ckernel9mm_uninitENSt8uint32_tENSt8uint32_tE" title="Permalink to this definition"></a><br>
+</dt>
+<dd>
+<p>(Quasar) Undo the automatic MxFp4 -&gt; MxFp4_2x_B src-format selection applied by matmul_init.</p>
+<p>Base Quasar (8-row): matmul_init overrides an MxFp4 operand’s unpacker OUT_DATA_FORMAT to the 2x-packed MxFp4_2x_B, diverging from the op-agnostic unpack_dst_format[] table. That override PERSISTS: the non-matmul unpack inits do not reprogram OUT_DATA_FORMAT, and reconfig_data_format is silently skipped for a same-format operand. There is one exception, in a kernel that unpacks to a 32-bit DEST. In such a kernel, each init that unpacks an operand into SrcB sets unpacker 1 to that operand’s format, and so do copy_init, pack_untilize_init and transpose_init of an operand that takes the SrcA route. Unpacker 0 still needs mm_uninit. The ALU src formats need no undo: every FPU math init programs its own. So a kernel that feeds the SAME MxFp4 buffer to matmul and then to a non-matmul op (datacopy/SFPU/eltwise) MUST call mm_uninit(in0, in1) after the matmuls and before the next op, or that op will keep unpacking the buffer as MxFp4_2x_B and produce garbage. 4-row variant: it has no MxFp4_2x formats, so matmul_init keeps an MxFp4 operand on the table format (Float16_b), there is nothing to undo, and mm_uninit compiles to an empty body. Calling it there is harmless, so the call can stay in kernels that build for both variants. A no-op on non-MxFp4 operands and on non-Quasar architectures.</p>
+<p>Known limit: the 4-row MxFp4 matmul has only been compiled; it has not run on the emulator or on hardware. A transposed MxFp4 operand is rejected by an LLK_ASSERT on both variants.</p>
+<p></p>
+<div class="tt-api-param-list colwidths-auto docutils container">
+<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in0_cb_id  </span><span class="tt-api-param-desc">First input CB used in the matmul (same as matmul_init)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in1_cb_id  </span><span class="tt-api-param-desc">Second input CB used in the matmul  </span></p>
+</div>
+
+</dd>
+</dl>
+
 <p>See also <a class="reference internal" href="compute_kernel_hw_startup.html"><span class="doc">compute_kernel_hw_startup</span></a>, which must be called once with <code class="docutils literal notranslate"><span class="pre">SrcOrder::Reverse</span></code> before <code class="docutils literal notranslate"><span class="pre">matmul_init</span></code>.</p>
 </section>
 

@@ -302,7 +302,7 @@
 </h2>
 <p><strong>Optional:</strong> Needed only for specific workflows.</p>
 <p><strong>Description:</strong></p>
-<p><code class="docutils literal notranslate"><span class="pre">TT_METAL_HOME</span></code> is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime.</p>
+<p><code class="docutils literal notranslate"><span class="pre">TT_METAL_HOME</span></code> is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime, but the runtime still reads it when it is set, for example for the default profiler output directory and for the fabric physical grouping descriptor lookup.</p>
 <p><strong>Usage:</strong></p>
 <div class="highlight-bash notranslate">
 <div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TT_METAL_HOME</span><span class="o">=</span>/path/to/your/tt-metal
@@ -338,8 +338,9 @@
 <p>The library uses the following fallback order to locate runtime artifacts:</p>
 <ol class="arabic simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">TT_METAL_RUNTIME_ROOT</span></code> environment variable (if set)</p></li>
-<li><p>Installation directory (for prebuilt packages)</p></li>
-<li><p>Repository root (for development builds)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">RunTimeOptions::set_root_dir()</span></code> (C++ API). The <code class="docutils literal notranslate"><span class="pre">RunTimeOptions</span></code> constructor reads this path, so call it before the first <code class="docutils literal notranslate"><span class="pre">RunTimeOptions</span></code> is created; only the first call takes effect</p></li>
+<li><p>Package installation directory (default for prebuilt packages)</p></li>
+<li><p>Current working directory, only if it contains a <code class="docutils literal notranslate"><span class="pre">tt_metal/</span></code> directory (i.e. running from the repository root)</p></li>
 </ol>
 <p><strong>Example scenarios:</strong></p>
 <ul>

@@ -455,37 +455,79 @@
 <span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">clone</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compute_kernel_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.ComputeKernelConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sub_core_grids</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.CoreRangeSet</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.clone" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Clones the input tensor, creating a copy with the specified memory configuration and converting its data type to dtype. This operation does not alter the tensor’s layout.</p>
+<p>Clones the input tensor into a newly allocated tensor, optionally converting its data type and moving it to another memory configuration. The layout does not change.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><strong>input</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor to be cloned.</span></p>
+<p><span class="tt-api-param-name"><strong>input</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor, allocated on device. A TILE input must use 32x32 tiles.</span></p>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>dtype</strong> (<em>ttnn.DataType</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the target data type of the cloned tensor. Defaults to <cite>None</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the memory configuration for the clone, options include DRAM_MEMORY_CONFIG or L1_MEMORY_CONFIG. Defaults to <cite>None</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong> (<em>ttnn.ComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the configuration for the compute kernel. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dtype</strong> (<em>ttnn.DataType</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the data type of the output tensor. Defaults to <cite>None</cite>, which keeps the input’s data type.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the memory configuration of the output tensor. Defaults to <cite>None</cite>, which uses the input tensor’s memory configuration.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong> (<em>ttnn.ComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the configuration for the compute kernel that converts the data type. Defaults to <cite>None</cite>.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>sub_core_grids</strong> (<em>ttnn.CoreRangeSet</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">cores to run on for interleaved tensors. Defaults to <cite>None</cite>, which uses all cores.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the cloned output tensor.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">a copy of the input, never a view. It has the input’s logical and padded shape and layout, with the data type given by <code class="docutils literal notranslate"><span class="pre">dtype</span></code> and the memory configuration given by <code class="docutils literal notranslate"><span class="pre">memory_config</span></code>.</span></p>
 </dd>
 </dl>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>A clone that keeps the data type copies every value exactly, including <code class="docutils literal notranslate"><span class="pre">NaN</span></code>, infinity and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>.
+<code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> and <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> cannot store <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>; it is already <code class="docutils literal notranslate"><span class="pre">0.0</span></code> in the input.</p>
+<p>Converting the data type needs a TILE input. A <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code>, <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code>
+input can give a <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code>, <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> output. An <code class="docutils literal notranslate"><span class="pre">INT32</span></code> input can
+give a <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> output, a <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> input an <code class="docutils literal notranslate"><span class="pre">INT32</span></code> output, and a <code class="docutils literal notranslate"><span class="pre">UINT8</span></code> input an <code class="docutils literal notranslate"><span class="pre">INT32</span></code> or
+<code class="docutils literal notranslate"><span class="pre">UINT32</span></code> output. Any other dtype change, such as between an integer and a float dtype or to or from
+<code class="docutils literal notranslate"><span class="pre">UINT16</span></code>, is rejected; use <code class="docutils literal notranslate"><span class="pre">ttnn.typecast</span></code> for it. A conversion can change values:</p>
 <ul class="simple">
-<li><p>ROW_MAJOR_LAYOUT: Returns the tensor unpadded in the last two dimensions.</p></li>
-<li><p>TILE_LAYOUT: Pads the tensor to ensure its width and height are multiples of 32.</p></li>
-<li><p>If the input’s current layout matches the specified layout, padding adjustments are applied to the last two dimensions as necessary.</p></li>
+<li><p>A conversion between float dtypes turns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> into infinity and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> into <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, as measured on
+Wormhole (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/51557">https://github.com/tenstorrent/tt-metal/issues/51557</a>).</p></li>
+<li><p>A conversion to <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> rounds each group of 16 values to a shared exponent, the
+exponent of the group’s largest value, so small values next to a large one can become <code class="docutils literal notranslate"><span class="pre">0.0</span></code>: <code class="docutils literal notranslate"><span class="pre">1.0</span></code>
+does next to <code class="docutils literal notranslate"><span class="pre">2**20</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">INT32</span></code> and <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> conversions keep the 32 bits of each value, so a value outside the output’s
+range wraps modulo <code class="docutils literal notranslate"><span class="pre">2**32</span></code>: <code class="docutils literal notranslate"><span class="pre">INT32</span></code> <code class="docutils literal notranslate"><span class="pre">-1</span></code> becomes <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> <code class="docutils literal notranslate"><span class="pre">4294967295</span></code>, and <code class="docutils literal notranslate"><span class="pre">UINT32</span></code>
+<code class="docutils literal notranslate"><span class="pre">2147483648</span></code> becomes <code class="docutils literal notranslate"><span class="pre">INT32</span></code> <code class="docutils literal notranslate"><span class="pre">-2147483648</span></code>.</p></li>
 </ul>
 </div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED, in DRAM or L1. The input and output must both be sharded, with the same memory layout and the same shard spec, including the core grid; only the buffer type can differ. The grid of a DRAM-sharded tensor names DRAM banks and that of an L1-sharded tensor names worker cores, so a clone between DRAM and L1 needs a grid that is valid as both, such as a few cores in the first row</p></li>
+<li><p>A sharded input with an interleaved output, or the reverse, is not supported</p></li>
+<li><p>ND-sharded inputs are not supported</p></li>
+</ul>
+</dd>
+</dl>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
 <div class="highlight-python notranslate">

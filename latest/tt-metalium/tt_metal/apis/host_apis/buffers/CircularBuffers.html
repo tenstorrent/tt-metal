@@ -240,6 +240,7 @@
 <li class="toctree-l3 current"><a class="reference internal" href="buffers.html">Buffers</a><ul class="current">
 <li class="toctree-l4 current"><a class="current reference internal" href="#">CircularBuffers</a></li>
 <li class="toctree-l4"><a class="reference internal" href="CreateSemaphore.html">CreateSemaphore</a></li>
+<li class="toctree-l4"><a class="reference internal" href="CreateGlobalSemaphore.html">CreateGlobalSemaphore</a></li>
 <li class="toctree-l4"><a class="reference internal" href="AssignGlobalBufferToProgram.html">AssignGlobalBufferToProgram</a></li>
 </ul>
 </li>
@@ -351,7 +352,7 @@
 <span class="target" id="namespacett_1_1tt__metal_1a39e124f62d4c172a44abc0c22fa3ee04"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">tt</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">tt_metal</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">UpdateCircularBufferTotalSize</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">Program</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">program</span></span>, <span class="n"><span class="pre">CBHandle</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">cb_handle</span></span>, <span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">total_size</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N2tt8tt_metal29UpdateCircularBufferTotalSizeER7Program8CBHandle8uint32_t" title="Permalink to this definition"></a><br>
 </dt>
 <dd>
-<p>Update the total size of the circular buffer at the given circular buffer handle. Updating a program-local circular buffer requires all circular buffers in the program to be reallocated. If it is required to update the address and total size of a dynamic circular buffer, use <code class="docutils literal notranslate"><span class="pre">UpdateDynamicCircularBufferAddressAndTotalSize</span></code>.</p>
+<p>Update the total size of the circular buffer at the given circular buffer handle. Updating a program-local circular buffer requires all circular buffers in the program to be reallocated. If it is required to update the address and total size of a dynamic circular buffer, use <code class="docutils literal notranslate"><a class="reference internal" href="#namespacett_1_1tt__metal_1a0b8fa4ffee064b5553ecc46bbe64ff0f"><span class="std std-ref"><span class="pre">UpdateDynamicCircularBufferAddressAndTotalSize</span></span></a></code>.</p>
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
@@ -387,7 +388,7 @@
 <span class="target" id="namespacett_1_1tt__metal_1aac851bed71135fa02e28caf0c0ae58b0"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">tt</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">tt_metal</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">UpdateDynamicCircularBufferAddress</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">Program</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">program</span></span>, <span class="n"><span class="pre">CBHandle</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">cb_handle</span></span>, <span class="k"><span class="pre">const</span></span><span class="w"> </span><span class="n"><span class="pre">Buffer</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">buffer</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N2tt8tt_metal34UpdateDynamicCircularBufferAddressER7Program8CBHandleRK6Buffer" title="Permalink to this definition"></a><br>
 </dt>
 <dd>
-<p>Update the address of a dynamic circular buffer. Dynamic circular buffers share the same address space as L1 buffers. If it is required to update the address and total size of a dynamic circular buffer, use <code class="docutils literal notranslate"><span class="pre">UpdateDynamicCircularBufferAddressAndTotalSize</span></code>.</p>
+<p>Update the address of a dynamic circular buffer. Dynamic circular buffers share the same address space as L1 buffers. If it is required to update the address and total size of a dynamic circular buffer, use <code class="docutils literal notranslate"><a class="reference internal" href="#namespacett_1_1tt__metal_1a0b8fa4ffee064b5553ecc46bbe64ff0f"><span class="std std-ref"><span class="pre">UpdateDynamicCircularBufferAddressAndTotalSize</span></span></a></code>.</p>
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
@@ -404,6 +405,23 @@
 <span class="target" id="namespacett_1_1tt__metal_1a18b762ff9a31ee4299eb12122a7556b6"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">tt</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">tt_metal</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">UpdateDynamicCircularBufferAddress</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">Program</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">program</span></span>, <span class="n"><span class="pre">CBHandle</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">cb_handle</span></span>, <span class="k"><span class="pre">const</span></span><span class="w"> </span><span class="n"><span class="pre">Buffer</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">buffer</span></span>, <span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">address_offset</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N2tt8tt_metal34UpdateDynamicCircularBufferAddressER7Program8CBHandleRK6Buffer8uint32_t" title="Permalink to this definition"></a><br>
 </dt>
 <dd></dd>
+</dl>
+
+<dl class="cpp function">
+<dt class="sig sig-object cpp" id="_CPPv4N2tt8tt_metal46UpdateDynamicCircularBufferAddressAndTotalSizeER7Program8CBHandleRK6Buffer8uint32_t">
+<span class="target" id="namespacett_1_1tt__metal_1a0b8fa4ffee064b5553ecc46bbe64ff0f"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">tt</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">tt_metal</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">UpdateDynamicCircularBufferAddressAndTotalSize</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">Program</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">program</span></span>, <span class="n"><span class="pre">CBHandle</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">cb_handle</span></span>, <span class="k"><span class="pre">const</span></span><span class="w"> </span><span class="n"><span class="pre">Buffer</span></span><span class="w"> </span><span class="p"><span class="pre">&amp;</span></span><span class="n sig-param"><span class="pre">buffer</span></span>, <span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">total_size</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4N2tt8tt_metal46UpdateDynamicCircularBufferAddressAndTotalSizeER7Program8CBHandleRK6Buffer8uint32_t" title="Permalink to this definition"></a><br>
+</dt>
+<dd>
+<p>Update the address and total size of a dynamic circular buffer. Dynamic circular buffers share the same address space as L1 buffers.</p>
+<p>Return value: void</p>
+<p></p>
+<div class="tt-api-param-list colwidths-auto docutils container">
+<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing the circular buffer  </span></p>
+</div>
+
+| cb_handle | ID of the circular buffer, returned by <code class="docutils literal notranslate"><span class="pre">CreateCircularBuffers</span></code> | CBHandle (uintptr_t) | | Yes | | | buffer | Dynamically allocated L1 buffer that shares address space of circular buffer <code class="docutils literal notranslate"><span class="pre">cb_handle</span></code> | const Buffer &amp; | L1 buffer | Yes | | total_size | New size of the circular buffer in bytes | uint32_t | | Yes | 
+</dd>
 </dl>
 
 </section>

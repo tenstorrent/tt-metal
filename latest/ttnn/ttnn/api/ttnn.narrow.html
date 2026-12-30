@@ -377,47 +377,72 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.narrow">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">narrow</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.narrow" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">narrow</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">start</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">length</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.narrow" title="Permalink to this definition"></a>
 </dt>
 <dd>
 <p>Returns a narrowed view of the input tensor along dimension <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>, starting at index <code class="xref py py-attr docutils literal notranslate"><span class="pre">start</span></code>
-with the given <code class="xref py py-attr docutils literal notranslate"><span class="pre">length</span></code>. Equivalent to <cite>torch.narrow</cite>.</p>
+with the given <code class="xref py py-attr docutils literal notranslate"><span class="pre">length</span></code>. Like <cite>torch.narrow</cite>, with the restrictions below.</p>
 <p>This is a zero-cost operation: the returned tensor shares the same data buffer as the input tensor.
-No data is copied or moved.</p>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<ul class="simple">
-<li><p>Input tensor must be stored on the device.</p></li>
-<li><p>Currently supports only DRAM INTERLEAVED or L1 sharded tensors.</p></li>
-<li><p>For DRAM INTERLEAVED tensors, narrow can only be performed on the first non-trivial dimension,
-with <code class="docutils literal notranslate"><span class="pre">start</span></code> pointing to the first DRAM bank.</p></li>
-<li><p>Rank-1 TILE tensors are not supported, since their padded shape has rank 2.</p></li>
-<li><p>For ROW_MAJOR DRAM INTERLEAVED tensors, narrow is not supported on the last dimension.</p></li>
-<li><p>For L1 sharded tensors, narrow is supported only when the narrowed region consists of complete
-full shards, or spans multiple shards with the same page offset. ND-sharded tensors are not supported.</p></li>
-<li><p>For ROW_MAJOR L1 sharded tensors, narrow on the last dimension must select full shards, since each
-page holds a full shard row.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">start</span></code> and <code class="docutils literal notranslate"><span class="pre">length</span></code> are bounds-checked against the logical shape, not the tile-padded shape, so
-the window must lie within the logical size of <code class="docutils literal notranslate"><span class="pre">dim</span></code> (same as <cite>torch.narrow</cite>).</p></li>
-<li><p>For TILE_LAYOUT, <code class="docutils literal notranslate"><span class="pre">start</span></code> and <code class="docutils literal notranslate"><span class="pre">length</span></code> on the height or width dimension must be multiples of 32.</p></li>
-<li><p>Negative values for <code class="docutils literal notranslate"><span class="pre">dim</span></code> and <code class="docutils literal notranslate"><span class="pre">start</span></code> are supported.</p></li>
-</ul>
-</div>
+No data is copied or moved, so writes through either tensor are visible in the other.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>*</em>)</span><span class="tt-api-param-desc">Input tensor. Must be on device.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>*</em>)</span><span class="tt-api-param-desc">Dimension along which to narrow. Supports negative indexing.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>start</strong> (<em>*</em>)</span><span class="tt-api-param-desc">Starting index (inclusive). Supports negative indexing.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>length</strong> (<em>*</em>)</span><span class="tt-api-param-desc">Length of the narrowed dimension. Must be &gt; 0.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor, on device. A TILE input must use 32x32 tiles. A rank-1 TILE input is not supported, since its padded shape has rank 2. A multi-device tensor is narrowed the same way on every device: <code class="docutils literal notranslate"><span class="pre">dim</span></code>, <code class="docutils literal notranslate"><span class="pre">start</span></code> and <code class="docutils literal notranslate"><span class="pre">length</span></code> refer to the shape of the tensor on each device.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the dimension to narrow, in <code class="docutils literal notranslate"><span class="pre">[-r,</span> <span class="pre">r)</span></code> for an input of rank <code class="docutils literal notranslate"><span class="pre">r</span></code>. Negative values count from the last dimension.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>start</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the starting index (inclusive), in <code class="docutils literal notranslate"><span class="pre">[-shape[dim],</span> <span class="pre">shape[dim])</span></code>. Negative values count from the end of <code class="docutils literal notranslate"><span class="pre">dim</span></code>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>length</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the length of the narrowed dimension. Must be greater than 0, with <code class="docutils literal notranslate"><span class="pre">start</span> <span class="pre">+</span> <span class="pre">length</span> <span class="pre">&lt;=</span> <span class="pre">shape[dim]</span></code> after a negative <code class="docutils literal notranslate"><span class="pre">start</span></code> is converted to <code class="docutils literal notranslate"><span class="pre">start</span> <span class="pre">+</span> <span class="pre">shape[dim]</span></code>.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-even">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">A view of the input tensor with <code class="docutils literal notranslate"><span class="pre">shape[dim]</span> <span class="pre">==</span> <span class="pre">length</span></code>.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">a view of the input tensor with <code class="docutils literal notranslate"><span class="pre">shape[dim]</span> <span class="pre">==</span> <span class="pre">length</span></code>, and the input’s dtype, layout, buffer type and memory layout. For a sharded input, the shard grid keeps only the cores whose shards hold the window, and when the window lies inside a shard along <code class="docutils literal notranslate"><span class="pre">dim</span></code>, the shard shape shrinks to the window too. If the window covers all of <code class="docutils literal notranslate"><span class="pre">dim</span></code>, the input tensor itself is returned.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">start</span></code> and <code class="docutils literal notranslate"><span class="pre">length</span></code> are checked against the logical shape, not the tile-padded shape, so the window
+must lie within the logical size of <code class="docutils literal notranslate"><span class="pre">dim</span></code>.</p>
+<p>For a TILE input narrowed on one of its last two dims, <code class="docutils literal notranslate"><span class="pre">start</span></code> and <code class="docutils literal notranslate"><span class="pre">length</span></code> must be multiples of 32.</p>
+<p>A DRAM interleaved input can be narrowed on a dimension only when every dimension before it, in the
+tile-padded shape, has size 1. <code class="docutils literal notranslate"><span class="pre">start</span></code> must also fall on a page held by the first DRAM bank, that is,
+the page index of <code class="docutils literal notranslate"><span class="pre">start</span></code> must be a multiple of the number of DRAM banks. The last dim cannot be
+narrowed: for TILE the second-to-last dim is padded to at least 32, and for ROW_MAJOR each page holds a
+full row. A TILE input can be narrowed on its second-to-last dim only when all leading dims are 1.</p>
+<p>An L1 sharded input can be narrowed only when the window consists of complete shards, or fits inside a
+shard along <code class="docutils literal notranslate"><span class="pre">dim</span></code> and spans shards at the same page offset. Narrowing the last dim inside a shard is
+supported only for TILE layout, with shards that are one tile (32 rows) tall; a ROW_MAJOR input can be
+narrowed on its last dim only in complete shards, since each page holds a full shard row.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM; L1 interleaved inputs are not supported</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; DRAM-sharded inputs are not supported</p></li>
+<li><p>ND-sharded inputs are not supported</p></li>
+</ul>
 </dd>
 </dl>
 <div class="admonition-example admonition">
