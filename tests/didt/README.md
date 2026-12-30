@@ -121,6 +121,9 @@ fallback keeps that load: a chip alone often does not reproduce what it did in t
 | `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the ND chips (first attempt, or ND in `throttle`); the other chips run at the firmware's clock and voltage |
 | `vf_sweep` margin | the same again at the failing clocks, VDD +0/+25/+50 mV, forced on the chips whose sweep failed |
 
+Every attempt over more than two chips takes its reference outputs from the cross-device majority. Outside a sweep, an
+outvoted reference counts as one ND output of its chip.
+
 `vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
 --vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices; reference outputs at the
 lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged; only

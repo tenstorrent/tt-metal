@@ -59,6 +59,15 @@ def test_one_flipped_bit_is_found(mesh_device, monkeypatch, expect_error, bit, i
     assert test.nd_core_hits == {test.device_ids[BAD_OUTPUT]: {(1, 1): 1}}
 
 
+@pytest.mark.parametrize("mesh_device", [pytest.param((8, 4), id="galaxy")], indirect=True)
+def test_a_bad_reference_counts_once(mesh_device, monkeypatch, expect_error):
+    made = _corrupting(monkeypatch, 1)  # activation 0's reference run
+    with expect_error(AssertionError, ""):
+        ff1.test_ff1_matmul(mesh_device, False, ttnn.MathFidelity.LoFi, 40, 1)
+    (test,) = made
+    assert test.nd_core_hits == {test.device_ids[BAD_OUTPUT]: {(1, 1): 1}}
+
+
 def _sweep(monkeypatch, mesh_device):
     """Two clocks, 5 iterations each: not a multiple of the queue, so a batch must stop at the end of a point."""
     defaults = {"freqs": [800, 1000], "sweep_iterations": 5, "vdd_offsets": [0], "devices": [BAD_OUTPUT]}
