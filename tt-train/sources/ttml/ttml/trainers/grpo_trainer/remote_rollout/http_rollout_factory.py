@@ -259,7 +259,11 @@ def build_http_rollout_client(
         )
 
     os.makedirs(os.path.dirname(os.path.abspath(ws.weight_table_path)), exist_ok=True)
-    template_weights = weights_ref_hf_dict(model, merge_lora=False)
+    from ttml.modules.lora import LoraModel
+
+    template_weights = (
+        weights_ref_hf_dict(model, merge_lora=False) if isinstance(model, LoraModel) else weights_ref_hf_dict(model)
+    )
     try:
         sender = DisaggregatedWeightSender(
             mesh_device=mesh_device,
