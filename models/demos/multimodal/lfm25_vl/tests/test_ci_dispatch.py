@@ -26,6 +26,7 @@ def test_ci_dispatch(hf_model_name, is_ci_env, model_location_generator):
 
     tests = [
         "models/demos/multimodal/lfm25_vl/tests/test_load_checkpoints.py",
+        "models/demos/multimodal/lfm25_vl/tests/test_siglip2_patchify.py",
         "models/demos/multimodal/lfm25_vl/tests/test_short_conv.py",
         "models/demos/multimodal/lfm25_vl/tests/test_mlp.py",
         "models/demos/multimodal/lfm25_vl/tests/test_projector.py",
