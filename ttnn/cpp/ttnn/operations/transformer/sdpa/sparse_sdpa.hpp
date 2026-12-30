@@ -88,7 +88,7 @@ ttnn::Tensor sparse_sdpa_two_source(
     const ttnn::Tensor& history,
     const ttnn::Tensor& indices,
     uint32_t v_dim,
-    SparseKVFormat kv_format,
+    SparseKVFormat kv_format = SparseKVFormat::BF16,
     std::optional<float> scale = std::nullopt,
     uint32_t k_chunk_size = 128,
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,

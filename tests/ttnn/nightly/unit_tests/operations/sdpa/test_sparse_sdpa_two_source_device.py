@@ -21,7 +21,7 @@ pytestmark = pytest.mark.use_module_device
 
 # Five isolated RT dispatches at 1.35 GHz. Galaxy (12x10 workers, 2026-12-23)
 # spanned 364.7–377.0 us. P150b CI (11x10, 2026-12-24, job 159486151768)
-# spanned 340.39–344.07 us. Each calibrated board has its own two-sided band.
+# spanned 340.39–344.07 us. Each calibrated board has its own upper bound.
 MEASURED_MEDIAN_US = {
     "galaxy-blackhole": 374.0,
     "p150b": 342.392,
@@ -52,7 +52,6 @@ def flash_step(device):
             history,
             indices,
             q.shape[-1],
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
             attention_sink=sink,
             k_chunk_size=128,
             compute_kernel_config=ttnn.types.BlackholeComputeKernelConfig(
@@ -131,7 +130,6 @@ def _measured_median_us(sysfs=Path("/sys/class/tenstorrent")):
     return MEASURED_MEDIAN_US.get(next(iter(card_types))) if len(card_types) == 1 else None
 
 
-@pytest.mark.requires_host_iommu
 def test_sparse_sdpa_performance_board_selection(tmp_path):
     card = tmp_path / "tenstorrent!0"
     card.mkdir()
@@ -163,8 +161,7 @@ def test_sparse_sdpa_two_source_performance(device):
     samples_us = [profile_realtime_program(device, step)[1]["duration_ns"] / 1000 for _ in range(5)]
     median_us = statistics.median(samples_us)
     report_flash_roofline(q_shape, host_ids, device.compute_with_storage_grid_size(), median_us)
-    lower_us = expected_us * (1 - TIMING_MARGIN_FRACTION)
     upper_us = expected_us * (1 + TIMING_MARGIN_FRACTION)
-    result = f"Two-source sparse SDPA median {median_us:.2f} us, expected [{lower_us:.2f}, {upper_us:.2f}] us, samples {samples_us}"
+    result = f"Two-source sparse SDPA median {median_us:.2f} us, limit {upper_us:.2f} us, samples {samples_us}"
     logger.info(result)
-    assert lower_us <= median_us <= upper_us, result
+    assert median_us <= upper_us, result

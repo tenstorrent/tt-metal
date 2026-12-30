@@ -77,12 +77,13 @@ def test_sparse_sdpa_two_source_exact(device):
         assert_equal(expected, ttnn.to_torch(output), name="two-source sparse SDPA vs joined KV", bitwise=True)
 
     # Keep all sources alive. A and B reuse the split with a new history length.
-    # C has B's total length but moves 32 rows from history to the window.
+    # C has B's total length but moves one row from history to the window, so the
+    # window ends off a DRAM bank rotation and history restarts at bank zero.
     split = 2 * 5248
     a, expected_a = split_inputs(random(1, 1, split + 1280, 512), split)
     kv = random(1, 1, split + 2560, 512)
     b, expected_b = split_inputs(kv, split)
-    c, expected_c = split_inputs(kv, split + 32)
+    c, expected_c = split_inputs(kv, split + 1)
     updated = -kv
     expected_updated = reference(updated, b[2])
     device.clear_program_cache()

@@ -523,6 +523,9 @@ void bind_sdpa(nb::module_& mod) {
         Sparse SDPA on BF16 window and history rows without materializing their concatenation.
         Uses the same scale, sink, compute options and output layout as sparse_sdpa.
         The two sources must be unpadded, interleaved ROW_MAJOR tensors in DRAM on Q's device.
+        Not supported here: an empty window or history, sharded sources, scaled FP8 rows, and the
+        cache_batch_idx and block_cyclic_* options of sparse_sdpa.
+        W is compiled into the program, so each distinct window length builds a new one. T is not.
 
         Args:
             q (ttnn.Tensor): [1, H, S, K_DIM] ROW_MAJOR BF16 query.
@@ -533,7 +536,7 @@ void bind_sdpa(nb::module_& mod) {
             v_dim (int): leading columns of each selected row used as V.
 
         Keyword Args:
-            kv_format (SparseKVFormat): must be BF16.
+            kv_format (SparseKVFormat, optional): only BF16 (default) is supported.
             scale (float, optional): defaults to K_DIM ** -0.5.
             k_chunk_size (int): keys per chunk, default 128.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): compute settings.
@@ -552,7 +555,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("indices").noconvert(),
         nb::arg("v_dim"),
         nb::kw_only(),
-        nb::arg("kv_format"),
+        nb::arg("kv_format") = ttnn::transformer::SparseKVFormat::BF16,
         nb::arg("scale") = nb::none(),
         nb::arg("k_chunk_size") = 128,
         nb::arg("compute_kernel_config") = nb::none(),
