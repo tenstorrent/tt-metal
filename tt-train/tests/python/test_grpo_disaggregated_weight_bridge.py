@@ -735,40 +735,69 @@ def test_disaggregated_weight_receiver_ping_pong_slots_and_commit(monkeypatch, t
         receiver.close()
 
 
-def test_disaggregated_weight_bridge_supports_multi_device_and_sharded_meshes(fresh_device_mesh, tmp_path):
+def test_disaggregated_weight_bridge_multi_device_sharded_live_weights_and_host_tensors(
+    fresh_device_mesh, tmp_path, expect_error
+):
     with fresh_device_mesh((1, 2), ("dp", "tp"), what="disaggregated_bridge 1x2"):
         mesh_1x2 = _device()
-        rep_t, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
-        sharded_host = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
-        sharded_t = ttnn.from_torch(
-            sharded_host,
+        torch.manual_seed(601)
+        full_w1 = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        full_w2 = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        t_sharded = ttnn.from_torch(
+            full_w1,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_1x2,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_1x2, mesh_shape=(1, 2), dims=(None, -1)),
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_1x2, dim=3),
         )
-        manifest = weight_table.extract_weight_manifest({"rep": rep_t, "tp": sharded_t}, allow_sharded=True)
-        assert manifest[1]["shard_dims"] == [None, 3]
-        assert manifest[1]["global_shape"] == [1, 1, 64, 128]
+        t_rm = ttnn.from_torch(
+            torch.randn((1, 1, 16, 64), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_1x2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
         sender = bridge.DisaggregatedWeightSender(
             mesh_device=mesh_1x2,
-            manifest=manifest,
+            template_weights={"w_sharded": t_sharded, "w_rm": t_rm},
             transfer_url="http://127.0.0.1:1",
             pb_path=str(tmp_path / "train_1x2.pb"),
             allow_sharded=True,
+            allow_row_major=True,
         )
         receiver = bridge.DisaggregatedWeightReceiver(
             submeshes=[mesh_1x2],
-            manifest=manifest,
+            live_weights=[{"w_sharded": t_sharded, "w_rm": t_rm}],
             pb_path=str(tmp_path / "rollout_1x2.pb"),
             allow_sharded=True,
+            allow_row_major=True,
         )
         try:
-            assert sender.summary.num_chunks == receiver.summary.num_chunks
-            assert sender.summary.total_bytes == receiver.summary.total_bytes
-        finally:
-            sender.close()
+            assert receiver.direct_dram is True
+            sender.verify_receiver_layout(receiver.layout_digest)
+
+            # Pack host torch.Tensor into sharded pad and verify both chips get their exact half.
+            rm_host = torch.randn((1, 1, 16, 64), dtype=torch.bfloat16)
+            sender.pack_weights({"w_sharded": full_w2, "w_rm": rm_host})
+            c0, c1 = ttnn.get_device_tensors(sender.send_pads["w_sharded"])
+            assert torch.equal(ttnn.to_torch(c0), full_w2[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(c1), full_w2[:, :, :, 64:])
+
+            # Pre-validation rejects bad host tensor BEFORE modifying any pad.
+            bad_rm = torch.randn((1, 1, 16, 32), dtype=torch.bfloat16)
+            with expect_error(ValueError, "host shape"):
+                sender.pack_weights({"w_sharded": full_w1, "w_rm": bad_rm})
+            c0_after, c1_after = ttnn.get_device_tensors(sender.send_pads["w_sharded"])
+            assert torch.equal(ttnn.to_torch(c0_after), full_w2[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(c1_after), full_w2[:, :, :, 64:])
+
+            # Closing a live_weights receiver must NOT deallocate the caller's live tensors.
             receiver.close()
-            ttnn.deallocate(rep_t)
-            ttnn.deallocate(sharded_t)
+            live_c0, live_c1 = ttnn.get_device_tensors(t_sharded)
+            assert torch.equal(ttnn.to_torch(live_c0), full_w1[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(live_c1), full_w1[:, :, :, 64:])
+        finally:
+            receiver.close()
+            sender.close()

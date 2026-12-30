@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .http_client import http_json
 
-VALID_PROTOCOLS = ("auto", "sglang", "openai", "dynamo")
+VALID_PROTOCOLS = ("auto", "sglang", "openai")
 
 _GENERATION_ENDPOINT_SUFFIXES = (
     "/v1/chat/completions",
@@ -43,12 +43,10 @@ def service_root_url(url: str) -> str:
 
 
 def resolve_protocol(worker_url: str, protocol: str = "auto") -> str:
-    """Resolve ``protocol`` to ``"sglang"`` or ``"openai"`` (``"dynamo"`` aliases ``"openai"``)."""
+    """Resolve ``protocol`` to ``"sglang"`` or ``"openai"``."""
     kind = str(protocol).lower().strip()
     if kind not in VALID_PROTOCOLS:
         raise ValueError(f"Unsupported protocol={protocol!r}; expected one of {VALID_PROTOCOLS}")
-    if kind == "dynamo":
-        return "openai"
     if kind != "auto":
         return kind
     trimmed = worker_url.rstrip("/")

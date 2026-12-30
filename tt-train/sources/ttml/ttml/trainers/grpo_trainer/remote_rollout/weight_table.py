@@ -65,17 +65,30 @@ def _relative_bank_chunks_for_padded_shape(
     *,
     num_banks: int,
     tier_sizes: Sequence[int],
+    layout: str = "TILE",
 ) -> Dict[int, List[Tuple[int, int]]]:
     """Return base-address-independent ``{tier_bytes: [(bank, relative_offset), ...]}`` for ``padded``."""
-    if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
-        raise ValueError(f"unexpected tile padded_shape={list(padded)}")
-    num_tiles = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
+    if layout == "TILE":
+        if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
+            raise ValueError(f"unexpected tile padded_shape={list(padded)}")
+        num_pages = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
+        page_bytes = BF16_TILE_BYTES
+    elif layout == "ROW_MAJOR":
+        if not padded:
+            raise ValueError(f"unexpected row-major padded_shape={list(padded)}")
+        page_bytes = int(padded[-1]) * 2
+        if page_bytes % DRAM_ALIGNMENT_BYTES != 0:
+            raise ValueError(f"ROW_MAJOR row bytes {page_bytes} not {DRAM_ALIGNMENT_BYTES}B-aligned")
+        num_pages = math.prod(padded[:-1]) if len(padded) > 1 else 1
+    else:
+        raise ValueError(f"unsupported tensor layout {layout!r}")
+
     by_tier: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
     for bank in range(num_banks):
-        if bank >= num_tiles:
+        if bank >= num_pages:
             break
-        tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
-        remaining = tiles_on_bank * BF16_TILE_BYTES
+        pages_on_bank = (num_pages - bank + num_banks - 1) // num_banks
+        remaining = pages_on_bank * page_bytes
         rel_offset = 0
         for tb in tier_sizes:
             while remaining >= tb:
@@ -88,47 +101,68 @@ def _relative_bank_chunks_for_padded_shape(
 
 
 def compute_weight_table_layout_digest(
-    tensor_specs: Sequence[Tuple[str, Sequence[int], Sequence[int]]],
+    tensor_specs: Sequence[Tuple[Any, ...]],
     *,
     num_dram_banks: int,
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     dtype: str = "BFLOAT16",
     layout: str = "TILE",
+    allow_row_major: bool = False,
 ) -> str:
     """Compute a canonical SHA-256 layout digest independent of local DRAM base addresses.
 
     Covers ordered tensor keys, logical and padded shapes, dtype/layout, DRAM bank
     count, chunk tier sizes, and the exact per-tier ``(tensor_idx, bank, rel_offset)``
-    chunk order so sender and receiver tables can reject any layout mismatch before
-    transferring bytes.
+    (plus optional shard group index) chunk order so sender and receiver tables can
+    reject any layout mismatch before transferring bytes.
+
+    Each element of ``tensor_specs`` is either ``(key, logical_shape, padded_shape)``
+    or ``(key, logical_shape, padded_shape, tensor_layout, shard_group_idx)``.
     """
-    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
+    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes, include_row_major_tiers=allow_row_major)
     per_tier_chunks: Dict[int, List[List[int]]] = {tb: [] for tb in tier_sizes}
     normalized_specs: List[Dict[str, Any]] = []
-    for tensor_idx, (key, logical_shape, padded_shape) in enumerate(tensor_specs):
+    has_shard_groups = False
+    for tensor_idx, spec in enumerate(tensor_specs):
+        if len(spec) == 3:
+            key, logical_shape, padded_shape = spec
+            t_layout = str(layout)
+            sg_idx: Optional[int] = None
+        elif len(spec) == 5:
+            key, logical_shape, padded_shape, t_layout, sg_idx = spec
+            t_layout = str(t_layout)
+            if sg_idx is not None:
+                has_shard_groups = True
+        else:
+            raise ValueError(f"tensor_specs[{tensor_idx}] must have 3 or 5 elements, got {len(spec)}")
         logical_list = [int(d) for d in logical_shape]
         padded_list = [int(d) for d in padded_shape]
-        normalized_specs.append(
-            {
-                "key": str(key),
-                "shape": logical_list,
-                "padded_shape": padded_list,
-                "dtype": str(dtype),
-                "layout": str(layout),
-            }
-        )
+        entry_dict: Dict[str, Any] = {
+            "key": str(key),
+            "shape": logical_list,
+            "padded_shape": padded_list,
+            "dtype": str(dtype),
+            "layout": t_layout,
+        }
+        if sg_idx is not None:
+            entry_dict["shard_group"] = int(sg_idx)
+        normalized_specs.append(entry_dict)
         rel_by_tier = _relative_bank_chunks_for_padded_shape(
             padded_list,
             num_banks=int(num_dram_banks),
             tier_sizes=tier_sizes,
+            layout=t_layout,
         )
         for tb in tier_sizes:
             for bank, rel_offset in rel_by_tier[tb]:
-                per_tier_chunks[tb].append([tensor_idx, bank, rel_offset])
+                if sg_idx is not None:
+                    per_tier_chunks[tb].append([tensor_idx, int(sg_idx), bank, rel_offset])
+                else:
+                    per_tier_chunks[tb].append([tensor_idx, bank, rel_offset])
 
     active_tiers = [tb for tb in tier_sizes if per_tier_chunks[tb]]
-    canonical = {
-        "v": 1,
+    canonical: Dict[str, Any] = {
+        "v": 2 if (has_shard_groups or allow_row_major) else 1,
         "dtype": str(dtype),
         "layout": str(layout),
         "num_dram_banks": int(num_dram_banks),
@@ -223,9 +257,70 @@ def validate_weight_tensor(
             )
 
 
+def _per_axis_placements(placements: Sequence[Any], mesh_shape: Sequence[int], what: str) -> List[Any]:
+    """Uncollapse 1-D mesh placements onto ``mesh_shape`` (matching ``ttml.fsdp._per_axis_placements``).
+
+    A 1-D ``ttnn.ShardTensorToMesh(mesh, dim)`` on a 2-D mesh such as ``(1, 8)``
+    yields a length-1 placements sequence ``[PlacementShard(dim)]``. Expanding it
+    across axes with ``size > 1`` ensures axis 0 is marked replicated and axis 1
+    is marked sharded rather than collapsing all 8 shards into one group.
+    """
+    if not placements:
+        return [ttnn.PlacementReplicate()] * len(mesh_shape)
+    if len(placements) == len(mesh_shape):
+        return list(placements)
+    if len(placements) == 1:
+        return [placements[0] if int(size) > 1 else ttnn.PlacementReplicate() for size in mesh_shape]
+    raise ValueError(
+        f"{what}: tensor has {len(placements)} placements for a {len(mesh_shape)}-axis mesh "
+        f"(mesh_shape={tuple(int(x) for x in mesh_shape)}, placements={list(placements)})"
+    )
+
+
+def _normalize_shard_dims_for_mesh(
+    shard_dims: Sequence[Optional[int]],
+    mesh_shape: Sequence[int],
+    what: str,
+) -> List[Optional[int]]:
+    """Expand/validate ``shard_dims`` to one entry per mesh axis."""
+    if len(shard_dims) == len(mesh_shape):
+        return [None if d is None else int(d) for d in shard_dims]
+    if len(shard_dims) == 1:
+        d0 = None if shard_dims[0] is None else int(shard_dims[0])
+        return [d0 if int(size) > 1 else None for size in mesh_shape]
+    raise ValueError(
+        f"{what}: shard_dims={list(shard_dims)} has length {len(shard_dims)} "
+        f"which does not match mesh_shape={tuple(int(x) for x in mesh_shape)}"
+    )
+
+
+def _mesh_mapper_for_shard_dims(dev: Any, shard_dims: Sequence[Optional[int]]) -> Any:
+    """Create a mesh mapper supporting arbitrary 1-D/2-D/N-D mesh shapes via ``MeshMapperConfig``."""
+    mesh_shape = tuple(int(x) for x in dev.shape)
+    norm_dims = _normalize_shard_dims_for_mesh(shard_dims, mesh_shape, "mesh_mapper")
+    if all(d is None for d in norm_dims):
+        return ttnn.ReplicateTensorToMesh(dev)
+    non_singleton_sharded = [d for d, sz in zip(norm_dims, mesh_shape) if d is not None and sz > 1]
+    if len(non_singleton_sharded) > 1 and len(set(non_singleton_sharded)) < len(non_singleton_sharded):
+        # 1-D ShardTensorToMesh over a multi-axis non-singleton mesh (e.g. 2x2):
+        # shard along the single tensor dim across the flattened mesh.
+        return ttnn.ShardTensorToMesh(dev, dim=non_singleton_sharded[0])
+    placements = [
+        ttnn.PlacementShard(d) if (d is not None and sz > 1) else ttnn.PlacementReplicate()
+        for d, sz in zip(norm_dims, mesh_shape)
+    ]
+    return ttnn.create_mesh_mapper(dev, ttnn.MeshMapperConfig(placements))
+
+
 def _tensor_shard_dims(tensor: "ttnn.Tensor") -> Optional[List[Optional[int]]]:
     """Return per-mesh-axis shard dimensions (``None`` for replicated axes), or ``None`` if fully replicated."""
-    placements = tensor.tensor_topology().placements()
+    raw_placements = tensor.tensor_topology().placements()
+    dev = tensor.device()
+    if dev is not None and hasattr(dev, "shape"):
+        mesh_shape = tuple(int(x) for x in dev.shape)
+        placements = _per_axis_placements(raw_placements, mesh_shape, "extract_weight_manifest")
+    else:
+        placements = list(raw_placements)
     rank = len(tensor.shape)
     dims: List[Optional[int]] = [
         (int(p.dim) if int(p.dim) >= 0 else rank + int(p.dim)) if isinstance(p, ttnn.PlacementShard) else None
@@ -376,13 +471,17 @@ def allocate_weight_pads(
             for dev in dev_list:
                 if has_sharding and hasattr(dev, "shape") and int(dev.get_num_devices()) > 1:
                     mesh_shape = tuple(int(x) for x in dev.shape)
-                    gshape = (
-                        global_shape
-                        if global_shape is not None
-                        else _global_shape_from_local(shape, mesh_shape, shard_dims)
-                    )
+                    norm_shard_dims = _normalize_shard_dims_for_mesh(shard_dims, mesh_shape, f"manifest entry {key!r}")
+                    expected_gshape = _global_shape_from_local(shape, mesh_shape, norm_shard_dims)
+                    if global_shape is not None and list(global_shape) != expected_gshape:
+                        raise ValueError(
+                            f"manifest entry {key!r}: global_shape={list(global_shape)} does not match "
+                            f"local shape={list(shape)} sharded with shard_dims={norm_shard_dims} "
+                            f"on mesh_shape={mesh_shape} (expected global_shape={expected_gshape})"
+                        )
+                    gshape = expected_gshape
                     torch_dtype = torch.float32 if dtype == ttnn.DataType.FLOAT32 else torch.bfloat16
-                    mapper = ttnn.ShardTensor2dMesh(dev, mesh_shape=mesh_shape, dims=tuple(shard_dims))
+                    mapper = _mesh_mapper_for_shard_dims(dev, norm_shard_dims)
                     tensors.append(
                         ttnn.from_torch(
                             torch.zeros(gshape, dtype=torch_dtype),
@@ -394,6 +493,11 @@ def allocate_weight_pads(
                         )
                     )
                 else:
+                    if has_sharding and global_shape is not None and list(global_shape) != list(shape):
+                        raise ValueError(
+                            f"manifest entry {key!r}: sharded manifest global_shape={list(global_shape)} "
+                            f"!= local shape={list(shape)} on single-device mesh"
+                        )
                     tensors.append(
                         ttnn.allocate_tensor_on_device(
                             ttnn.Shape(shape),
@@ -522,11 +626,12 @@ def _shard_groups_for_pad_value(
     offset = 0
     for mt, dev in zip(mesh_tensors, dev_list):
         dims = tuple(int(d) for d in dev.shape)
-        placements = mt.tensor_topology().placements() if allow_sharded else ()
-        sharded_axes = [
-            allow_sharded and ax < len(placements) and isinstance(placements[ax], ttnn.PlacementShard)
-            for ax in range(len(dims))
-        ]
+        if allow_sharded:
+            raw_placements = mt.tensor_topology().placements()
+            placements = _per_axis_placements(raw_placements, dims, "build_weight_chunk_table")
+        else:
+            placements = [ttnn.PlacementReplicate()] * len(dims)
+        sharded_axes = [allow_sharded and isinstance(placements[ax], ttnn.PlacementShard) for ax in range(len(dims))]
         for flat_i, coord in enumerate(itertools.product(*(range(d) for d in dims))):
             key = tuple(coord[ax] if sharded_axes[ax] else 0 for ax in range(len(dims)))
             grouped.setdefault(key, []).append(offset + flat_i)
@@ -608,6 +713,7 @@ def build_weight_chunk_table(
 
     tier_sizes = _resolve_chunk_tiers(max_chunk_bytes, include_row_major_tiers=allow_row_major)
     expected_shapes: Dict[Tuple[str, int], Tuple[Tuple[int, ...], Tuple[int, ...]]] = {}
+    digest_specs: List[Tuple[Any, ...]] = []
     group_key_to_id: Dict[Tuple[int, ...], int] = {}
     ordered_group_keys: List[Tuple[int, ...]] = []
 
@@ -667,6 +773,27 @@ def build_weight_chunk_table(
                             "(replicated DRAM pads must align across chips in one group)"
                         )
                 tensor_tiers = _tensor_bank_chunks(chip_tensors[rep_ci], num_banks=num_banks, tier_sizes=tier_sizes)
+                if slot_idx == 0:
+                    rep_ct = chip_tensors[rep_ci]
+                    t_layout_str = "ROW_MAJOR" if rep_ct.layout == ttnn.ROW_MAJOR_LAYOUT else "TILE"
+                    if allow_sharded or allow_row_major:
+                        digest_specs.append(
+                            (
+                                key,
+                                tuple(int(d) for d in rep_ct.shape),
+                                tuple(int(d) for d in rep_ct.padded_shape),
+                                t_layout_str,
+                                gid,
+                            )
+                        )
+                    else:
+                        digest_specs.append(
+                            (
+                                key,
+                                tuple(int(d) for d in rep_ct.shape),
+                                tuple(int(d) for d in rep_ct.padded_shape),
+                            )
+                        )
                 for tb in tier_sizes:
                     slot_tiers[tb].extend((bank, offset, gid) for bank, offset in tensor_tiers[tb])
         per_slot_tiers.append(slot_tiers)
@@ -724,9 +851,10 @@ def build_weight_chunk_table(
             raise
 
     layout_digest = compute_weight_table_layout_digest(
-        [(key, expected_shapes[key][0], expected_shapes[key][1]) for key in keys],
+        digest_specs,
         num_dram_banks=num_banks,
         max_chunk_bytes=max_chunk_bytes,
+        allow_row_major=allow_row_major,
     )
 
     summary = WeightTableSummary(

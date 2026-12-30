@@ -1456,7 +1456,6 @@ def run_request_loop(
     recv_handoff: bool = False,
     recv_dflash_partial: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
-    weight_control: Optional[object] = None,
 ) -> dict:
     """Serve forwards until the shutdown sentinel. Returns each slot's served extent (largest actual_end)."""
     inbound = inbound or D2DBoundary()
@@ -1584,27 +1583,23 @@ def run_request_loop(
             _lease_grant_receive(inbound)  # nothing was sent, so only the next receive is granted
             continue
         try:
-            chunk_guard = (
-                weight_control.chunk_execution_guard() if weight_control is not None else contextlib.nullcontext()
+            t = _compute_and_send(
+                runtime,
+                kv_caches,
+                rank,
+                c,
+                inp,
+                meta,
+                outbound,
+                sockets,
+                d2h_service=d2h_service,
+                mtp_tokens=mtp_tokens,
+                indices=indices,
+                send_indices=send_indices,
+                mtp_id_segments=mtp_id_segments,
+                loop_handoff=loop_handoff,
+                dflash_partial=dflash_partial,
             )
-            with chunk_guard:
-                t = _compute_and_send(
-                    runtime,
-                    kv_caches,
-                    rank,
-                    c,
-                    inp,
-                    meta,
-                    outbound,
-                    sockets,
-                    d2h_service=d2h_service,
-                    mtp_tokens=mtp_tokens,
-                    indices=indices,
-                    send_indices=send_indices,
-                    mtp_id_segments=mtp_id_segments,
-                    loop_handoff=loop_handoff,
-                    dflash_partial=dflash_partial,
-                )
         except BaseException:
             # The next rank waits in _d2d_recv for this forward; the shutdown sentinel releases it. The
             # input may already be freed here, so this frees nothing. _compute_and_send may have granted the
@@ -2309,38 +2304,22 @@ def _serve_request(
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
 
-    weight_control_handle = None
-    weight_control_hook = os.environ.get("PREFILL_WEIGHT_CONTROL_HOOK", "").strip()
-    if os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip() and weight_control_hook:
-        import importlib
-
-        module_name, _, qualname = weight_control_hook.partition(":")
-        if not module_name or not qualname:
-            raise RuntimeError(
-                f"PREFILL_WEIGHT_CONTROL_HOOK must be 'module:function', got {weight_control_hook!r}"
-            )
-        hook = importlib.import_module(module_name)
-        for part in qualname.split("."):
-            hook = getattr(hook, part)
-        weight_control_handle = hook(runtime, kv_caches, mesh_device)
-
     logger.info(f"[pp rank {rank}] setup complete, entering request loop")
 
-    hang_detector = None
+    hang_detector = arm_hang_detector(
+        mesh_device,
+        rank,
+        h2d=h2d_service,
+        d2d_in=inbound.activation,
+        d2d_out=outbound.activation,
+        d2h=d2h_service,
+        acks_per_chunk=ack_layout.rank_record_count,
+        # What _capture_trace will do before the first real chunk.
+        sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
+        warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
+        layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
+    )
     try:
-        hang_detector = arm_hang_detector(
-            mesh_device,
-            rank,
-            h2d=h2d_service,
-            d2d_in=inbound.activation,
-            d2d_out=outbound.activation,
-            d2h=d2h_service,
-            acks_per_chunk=ack_layout.rank_record_count,
-            # What _capture_trace will do before the first real chunk.
-            sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
-            warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
-            layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
-        )
         extents = run_request_loop(
             runtime,
             kv_caches,
@@ -2361,11 +2340,8 @@ def _serve_request(
             recv_handoff=recv_handoff,
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
-            weight_control=weight_control_handle.runtime if weight_control_handle is not None else None,
         )
     finally:
-        if weight_control_handle is not None:
-            weight_control_handle.close()
         if hang_detector is not None:
             hang_detector.stop()
         import gc
