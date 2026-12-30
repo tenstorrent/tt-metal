@@ -60,8 +60,20 @@ inline Range chunk_entry(uint32_t idx) {
 // This core's sub-block of piece pc (block-relative rows / cols, valid extents).
 struct CoreBlock {
     uint32_t row0, vm, col0, vn;
+    // s1fix remainder fold (host plan fold): this grid column's remainder column (block-relative), at window / slot
+    // column vn, and this core's rows of it (core-relative)
+    uint32_t rem_col = 0;
+    uint32_t rem_r0 = 0, rem_nr = 0;
+    bool has_rem = false;
 };
 
+// s1fix remainder fold (ported from one-bucket all's block_of<true>, rem_first / rem_skip off): the piece's nc columns
+// over n_col grid columns are q = nc / n_col MAIN columns per grid column (vn = q on every core) and e = nc % n_col
+// REMAINDER columns; remainder column j goes to the grid columns of group j (split(n_col, e, j)), grid column i_c at
+// position pos in its group computes the remainder tiles of its own rows split(vm, group size, pos). The remainder
+// column sits at window / slot column vn (< CN), so the window, the slot and the transport keep their shapes.
+// No rotation (the host clears bal with the fold).
+template <bool fold = false>
 inline CoreBlock core_block(
     uint32_t t0,
     uint32_t np,
@@ -74,10 +86,38 @@ inline CoreBlock core_block(
     const Range cr = chunk_entry(t0 + 2 * np + pc.cm);
     const Range cc = chunk_entry(t0 + 2 * np + chunks_m + pc.cn);
     const Range sr = split(cr.n, n_row, i_r);
+    if constexpr (fold) {
+        const uint32_t q = cc.n / n_col, e = cc.n % n_col;
+        CoreBlock b{cr.off + sr.off, sr.n, cc.off + i_c * q, q};
+        if (e != 0) {
+            uint32_t j = 0;
+            Range g = split(n_col, e, 0);
+            while (i_c >= g.off + g.n) {
+                ++j;
+                g = split(n_col, e, j);
+            }
+            const Range rr = split(sr.n, g.n, i_c - g.off);
+            b.has_rem = true;
+            b.rem_col = cc.off + n_col * q + j;
+            b.rem_r0 = rr.off;
+            b.rem_nr = rr.n;
+        }
+        return b;
+    }
     // balanced_blocks: the column remainder starts at core column pc.rot (a permutation of the balanced parts)
     const uint32_t v = i_c + n_col - pc.rot;
     const Range sc = split(cc.n, n_col, v >= n_col ? v - n_col : v);
     return CoreBlock{cr.off + sr.off, sr.n, cc.off + sc.off, sc.n};
+}
+
+// fold: valid prefix of the slot (row stride CN): main tiles and the remainder tiles at column vn
+inline uint32_t fold_span(const CoreBlock& b, uint32_t CN) {
+    uint32_t s = (b.vm - 1) * CN + b.vn;
+    if (b.rem_nr != 0) {
+        const uint32_t r = (b.rem_r0 + b.rem_nr - 1) * CN + b.vn + 1;
+        s = r > s ? r : s;
+    }
+    return s;
 }
 
 // Whether K-block b of the shared operand is one of its nkb_res resident blocks. Prefix (spread false): the first

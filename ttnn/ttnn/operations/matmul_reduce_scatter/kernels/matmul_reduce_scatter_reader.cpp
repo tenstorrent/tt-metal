@@ -72,6 +72,9 @@ void kernel_main() {
     // width; compute reads it with in1_k_stride vn
     constexpr bool narrow = get_named_compile_time_arg_val("narrow") != 0;
     static_assert(!narrow || !sd_m2, "narrow windows: the scatter -1 W stream");
+    // s1fix remainder fold: the W window's column vn carries this grid column's remainder column (mrs::core_block)
+    constexpr bool fold = get_named_compile_time_arg_val("fold") != 0;
+    static_assert(!fold || (!narrow && !sd_m2), "fold: scatter -1, full-width W windows");
     // first_pass_merge (host plan merge): pieces 0 and 1 are computed in one K-interleaved pass, so their windows go
     // out in pass order: window w < 2 nkb is piece w % 2's K-block w / 2 (then piece 2's K-block 0, ... as before)
     constexpr bool merge = get_named_compile_time_arg_val("merge") != 0;
@@ -155,7 +158,7 @@ void kernel_main() {
     [[maybe_unused]] auto issue = [&](uint32_t w) {
         const uint32_t p = piece_of(w), b = kblock_of(w);
         const mrs::Piece pc = mrs::read_piece(T0, p);
-        const mrs::CoreBlock blk = mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
+        const mrs::CoreBlock blk = mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
         const uint32_t dst = slot_of(w);
         noc_async_read_set_trid(trid_of(w));
 #ifndef MRS_ABLATE_DRAM         // perf ablation: stub the DRAM reads, keep the multicast
@@ -179,6 +182,14 @@ void kernel_main() {
                         dst + (kk * rs + j) * t_stream,
                         t_stream);
                 }
+                if constexpr (fold) {
+                    if (blk.has_rem) {  // the remainder column, at window column vn
+                        noc_async_read(
+                            stream_acc.get_noc_addr((b * kb + kk) * Nt + pc.o * blk_cols + blk.rem_col),
+                            dst + (kk * rs + blk.vn) * t_stream,
+                            t_stream);
+                    }
+                }
             }
         }
 #endif
@@ -187,7 +198,7 @@ void kernel_main() {
     [[maybe_unused]] auto bytes_of = [&](uint32_t w) {
         if constexpr (narrow) {
             const mrs::Piece pc = mrs::read_piece(T0, piece_of(w));
-            return kb * mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c).vn * t_stream;
+            return kb * mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c).vn * t_stream;
         } else {
             return win_bytes;
         }
@@ -285,6 +296,7 @@ void kernel_main() {
     // flags, polling the arrival credits meanwhile. Same protocol, same semaphores: readiness +1 on the channel's
     // sender, wait for the flag >= VALID, clear it. The send stays the helper's (CallerManaged, as the single sender).
     constexpr uint32_t ms = MRS_MS;
+    static_assert(!fold, "fold: one stream sender per line");
     static_assert(ms >= 2 && ms <= 3, "2 or 3 stream senders per line");
     static_assert(feed_ahead == 0, "multi-sender feed: look-ahead by free slot only");
     constexpr uint32_t ct0 = get_named_compile_time_arg_val("stream_ct_offset");
@@ -378,7 +390,7 @@ void kernel_main() {
     auto inner_of = [&](uint32_t w) {
         if constexpr (narrow) {
             const mrs::Piece pc = mrs::read_piece(T0, piece_of(w));
-            return mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c).vn;
+            return mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c).vn;
         } else {
             return inner;
         }
@@ -388,7 +400,7 @@ void kernel_main() {
     auto issue_mine = [&](uint32_t w) {
         const uint32_t p = piece_of(w), b = kblock_of(w);
         const mrs::Piece pc = mrs::read_piece(T0, p);
-        const mrs::CoreBlock blk = mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
+        const mrs::CoreBlock blk = mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
         const uint32_t dst = slot_of(w);
         noc_async_read_set_trid(trid_of(w));
 #ifndef MRS_ABLATE_DRAM  // perf ablation: stub the DRAM reads, keep the multicast

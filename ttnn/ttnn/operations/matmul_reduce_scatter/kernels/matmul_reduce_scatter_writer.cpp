@@ -96,6 +96,9 @@ void kernel_main() {
     constexpr uint32_t out_tile_bytes = get_named_compile_time_arg_val("tile_bytes");  // the output: bf16
     // balanced_blocks (valid-width compute): the finished slot holds the valid vm x vn tiles compactly (row stride vn)
     constexpr bool compact = get_named_compile_time_arg_val("compact") != 0;
+    // s1fix remainder fold: slot tiles (r, vn) of this core's remainder rows are the remainder column's tiles
+    constexpr bool fold = get_named_compile_time_arg_val("fold") != 0;
+    static_assert(!fold || (!compact && !sd_m2), "fold: scatter -1, slots at row stride CN");
     constexpr auto shared_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<shared_args.next_compile_time_args_offset()>();
     // output hi of a split (no split: the output's own args, never addressed)
@@ -169,7 +172,7 @@ void kernel_main() {
             }
             const mrs::Piece pc = mrs::read_piece(T0, hand_p);
             const uint32_t slot = finished_base + (hand_p % d_fin) * P * out_tile_bytes;
-            const mrs::CoreBlock blk = mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
+            const mrs::CoreBlock blk = mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
             if (pc.act == mrs::ACT_STORE) {
                 MaybeDeviceZoneScope("wr_store");
                 // the core block's columns [col0, col0 + vn) cut at the split: the first n_lo to output lo
@@ -182,6 +185,15 @@ void kernel_main() {
 #ifndef MRS_ABLATE_STORE  // perf ablation: no output writes (the write barrier stays)
                     for (uint32_t j = 0; j < n_lo; ++j) {
                         noc_async_write(src + j * out_tile_bytes, out_acc.get_noc_addr(page_lo + j), out_tile_bytes);
+                    }
+                    if constexpr (fold) {
+                        static_assert(!fold || hi_cols == 0, "fold: no split output");
+                        if (i - blk.rem_r0 < blk.rem_nr) {
+                            noc_async_write(
+                                src + blk.vn * out_tile_bytes,
+                                out_acc.get_noc_addr(row * split_cols + blk.rem_col),
+                                out_tile_bytes);
+                        }
                     }
                     if constexpr (hi_cols > 0) {
                         const uint32_t page_hi = row * hi_cols + blk.col0 - split_cols;  // + j, j >= n_lo
@@ -205,7 +217,8 @@ void kernel_main() {
             }
             MRS_ACC_START(acc_push);
             // valid tiles of the slot (row stride CN, or vn when compact)
-            const uint32_t span = compact ? blk.vm * blk.vn : (blk.vm - 1) * CN + blk.vn;
+            const uint32_t span =
+                fold ? mrs::fold_span(blk, CN) : (compact ? blk.vm * blk.vn : (blk.vm - 1) * CN + blk.vn);
             const uint64_t dst = stage_noc[d] + ((k * push_n[d] + push_i[d]) % push_r[d]) * entry_bytes;
 #ifdef MRS_ABLATE_GATHER  // perf ablation: one tile per push, same pushes, barriers and signals
             const uint32_t bytes = out_tile_bytes;
@@ -273,7 +286,7 @@ void kernel_main() {
     auto issue_k = [&](uint32_t w, uint32_t dst, uint32_t trid, uint32_t k0, uint32_t k1) {
         const uint32_t p = w / nkb, b = w % nkb;
         const mrs::Piece pc = mrs::read_piece(T0, p);
-        const mrs::CoreBlock blk = mrs::core_block(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
+        const mrs::CoreBlock blk = mrs::core_block<fold>(T0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
         noc_async_read_set_trid(trid);
         if constexpr (rd_split) {
             noc_async_read_set_trid(trid, other_noc);

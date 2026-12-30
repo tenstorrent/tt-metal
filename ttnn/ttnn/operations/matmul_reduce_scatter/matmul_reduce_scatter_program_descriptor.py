@@ -64,6 +64,39 @@ D_STREAM_MAX = 3  # a 3rd window when it fits at the solved (C, kb, res_kt): the
 # slots that matter least on such long pieces (DRAM landing d_land 2 -> 1, finished slots d_fin 2 -> 1), gives both
 # feeds P4F_DEPTH windows with a look-ahead of P4F_DEPTH - 1, and re-solves res_kt for the rest.
 P4F_POLICY = 1
+# s1fix (ported from one-bucket all): re-read traffic policy (plan key "reread") and the packed4_feed K-block rule
+# (plan key "kb_rule"); the measurements are in one-bucket all's REREAD_POLICY / KB_RULE comments.
+REREAD_POLICY = 1
+BAL_CUT_ANY = int(__import__('os').environ.get('MRS_BAL_CUT_ANY', '0'))  # s1fix experiment
+KB_RULE = 1
+HANDOFF_MIN_CYC = 1536
+# s1fix: K-block-outer column subblocks (plan key "col_sb", default 1): on the K-block-outer path (P > DEST_RES_MAX_P,
+# half sync, no split) h x 1 column subblocks, h the largest divisor of CM <= 4. Measured on
+# kimi_k3_dense_ffn_down_packed4_ring (one process per variant): 2x2 1281.0 us -> 4x1 1241.0 us.
+COL_SB = 1
+# s1fix: the K-block rule may give up the resident K-prefix (plan key "kb_res0", default 1): kb 12 / res_kt 0
+# 1199.4 us vs kb 8 / res_kt 32 1216.3 us vs kb 6 / res_kt 48 1241.6 us (4x1 subblocks, same case).
+KB_RES0 = 1
+# s1fix: remainder fold (plan key "fold", ported from one-bucket all; default 0 until measured): scatter -1, K-block-
+# outer valid-width path with h x 1 column subblocks; clears the rotation (bal), narrow windows and extra stream senders
+FOLD = 0
+# s1fix fold rule (plan key "fold_rule", default 1): on scatter -1, the plan with the fold and the halves stacked
+# along y is taken where its busiest core's tiles PER PIECE drop by >= FOLD_GAIN against the plan without it. Per
+# piece, not per call: the cores run each piece's K loop in lockstep on the shared / streamed windows, so the rotated
+# remainder (bal) never lowers a piece's busiest core. Measured (kimi_k3_dense_ffn_down_packed4_ring, one process per
+# variant): no fold 1198.8 us (48 tiles per piece) -> fold, stacked, kb 8: 1142.9 / 1141.1 us (41 tiles), kb 11
+# 1136.9 / 1136.9, kb 12 1175.4 / 1176.2; fold side by side (45 tiles) 1187.4 us.
+FOLD_RULE = 1
+# s1fix line owner order (env MRS_LINE_ORDER for measurement): "dir" = every block of one direction first (all_s1),
+# "arrival" = the A handoff kernel's arrival order (_line_owner_order)
+LINE_ORDER = __import__("os").environ.get("MRS_LINE_ORDER", "dir")
+FOLD_GAIN = 0.95
+# s1fix full-packet rule (env MRS_FULLPKT, default on): on a Linear scatter -1 call whose core block P is not a whole
+# number of max-payload packets, take one chunk on the widest rectangle (2 x ncol core columns) whose block is, if its
+# busiest core does at most FULLPKT_GAIN x the plan's tiles. The line's end chips are bound by their L port cores'
+# packets (3 of 4 shards leave through one neighbour): full packets cut the packet count ~25 % (kimi_k3_dspark_fc
+# P 6 -> 14 (2 x 7): 151.9 -> 137.8 us; main 148.4).
+FULLPKT_GAIN = float(os.environ.get("MRS_FULLPKT_GAIN", "1.3"))
 P4F_DEPTH = 3
 D_SHARED = 2  # shared-operand K-suffix windows in flight
 D_FIN = 2  # finished slots (compute packs piece i+1 while a port gathers piece i)
@@ -163,11 +196,18 @@ NARROW = 1
 REGION_OUTER = 1
 RO_REGIONS = 2
 PLAN_KEYS = (
+    "fold",
+    "fold_rule",
+    "reread",
+    "kb_rule",
+    "col_sb",
+    "kb_res0",
     "ro",
     "bal",
     "vw",
     "narrow",
     "chunks",
+    "ncol",
     "landing",
     "res_kt",
     "strip",
@@ -424,7 +464,15 @@ def make_geometry(Mt, Nt, G, sd, chunks_m, chunks_n, rect, stack="x", bal=0, ro=
 
     ro (region_outer, scatter -1 only): the halves cut along the block's columns whatever its aspect, chunks_m row
     regions walked region-outer, one resident region per core (geo res_regions = 1)."""
-    stack = "y" if sd == -2 and stack == "y" else "x"
+    stack = "y" if stack == "y" else "x"  # s1fix: y on scatter -1 too (ystack_halves, from all)
+    if sd == -1 and stack == "y":
+        # only halves cut along the block's rows: halves cut along its columns read the same A rows, and the shared-
+        # operand line that spans both halves runs along a grid row, which stacked halves do not share
+        # (glm53_dense_ffn_down_packed2 stacked: pcc 0.50)
+        blk_rows, blk_cols = Mt, Nt // G
+        hv = [h for h in block_halves(blk_rows, blk_cols) if not h.empty]
+        if len(hv) == 2 and hv[0].r0 == hv[1].r0:
+            stack = "x"
     return _make_geometry(Mt, Nt, G, sd, chunks_m, chunks_n, rect, stack, bal, ro if sd == -1 else 0)
 
 
@@ -460,7 +508,7 @@ def _make_geometry(Mt, Nt, G, sd, chunks_m, chunks_n, rect, stack, bal=0, ro=0):
         # region_outer: the halves side by side along the block's columns (both halves read the same A rows)
         a = (blk_cols + 1) // 2
         halves = [Half(0, blk_rows, 0, a), Half(0, blk_rows, a, blk_cols - a)]
-    if bal >= 2 and sd == -1 and stack == "x" and (blk_cols >= blk_rows or ro):
+    if bal >= 2 and sd == -1 and stack == "x" and (blk_cols >= blk_rows or ro or BAL_CUT_ANY):
         # balanced_blocks: halves proportional to the halves' core columns (side by side along x); region_outer: the
         # rotation runs over every region's pieces too (G x chunks_m pieces of the full half width per call)
         rw = rect[2]
@@ -741,6 +789,7 @@ class Plan:
     fs_d: int = 2
     ff: int = 1  # fill_granularity: sub-windows per resident fill window
     ff_ahead: int = 0  # fill_granularity: next fill sub-window's reads issued before this one's multicast
+    fold: int = 0  # s1fix remainder fold
     merge: int = 0  # first_pass_merge: pieces 0 and 1 in one K-interleaved pass (FPM)
 
     @property
@@ -887,6 +936,41 @@ def solve_plan(
     )
 
 
+def _dram_bytes(sol, G, Kt, sd, t_a, t_w):
+    """Modelled DRAM bytes per chip of one solved blocking (the re-read traffic policy's ranking): the shared operand's
+    resident K-prefix once plus its K-suffix once per piece that covers a row (sd -1: A, re-read chunks_n x G times per
+    row), the streamed operand once per piece that covers a column (W, chunks_m x G times), and with DRAM landing every
+    arrival written by the router and read back by its core (2 x the land slots of a core x P x the used cores)."""
+    geo, res = sol["geo"], sol["res_kt"]
+    live = [h for h in geo["halves"] if not h.empty]
+    t_sh, t_st = (t_a, t_w) if sd == -1 else (t_w, t_a)
+    cm, cn = geo["chunks_m"], geo["chunks_n"]
+    rows, cols = (lambda h: h.nr, lambda h: h.nc) if sd == -1 else (lambda h: h.nc, lambda h: h.nr)
+    per_shared, per_stream = (cn, cm) if sd == -1 else (cm, cn)
+    shared = sum(rows(h) * (res + (Kt - res) * G * per_shared) for h in live) * t_sh
+    stream = sum(cols(h) * Kt * G * per_stream for h in live) * t_st
+    cores = sum(h.n_row * h.n_col for h in live)
+    land = 2 * sol["n_land_slots"] * geo["P"] * cores * BF16_TILE_BYTES if sol["land_dram"] else 0
+    return shared + stream + land
+
+
+def _fold_rows_fit(geo, sb_h):
+    """fold: every core's remainder rows fit one sb_h x 1 subblock (max over halves / chunks of ceil(vm / group))."""
+    for h in geo["halves"]:
+        if h.empty:
+            continue
+        for _, nr in h.rows:
+            for _, nc in h.cols:
+                e = nc % h.n_col
+                if e == 0:
+                    continue
+                vm = -(-nr // h.n_row)
+                g = h.n_col // e
+                if -(-vm // g) > sb_h:
+                    return False
+    return True
+
+
 def half_sync_ok(CM, CN, fidelity):
     """Whether the half-sync output subblock (<= 4 fp32 tiles) keeps the raw K-block loop FPU-bound: the loop unpacks
     sb_h + sb_w tiles per K step for sb_h * sb_w tile-matmuls, so a thin subblock at a cheap fidelity turns it
@@ -967,11 +1051,33 @@ def ring_schedule(p, G, d, order):
     return out
 
 
+def _line_owner_order(G, p):
+    """s1fix (from Dragica's A handoff kernel, LINE_ORDER "arrival", Refinement 3 OVERLAP): chip p's other owners by
+    estimated arrival (hops travelled + rank in the upstream sender's farthest-first stream; 0 = no arrival, an end
+    chip), ties to the owner whose outgoing link carries less, then farthest first. Within a direction it stays
+    farthest first, so every receiver's arrival ordinals follow its sender's order."""
+    others = [b for b in range(G) if b != p]
+
+    def arrival(b):
+        if b > p:
+            return 0 if p == 0 else p + (G - 1 - b)
+        return 0 if p == G - 1 else (G - 1 - p) + b
+
+    def out_load(b):
+        return G - 1 - p if b > p else p
+
+    return sorted(others, key=lambda b: (arrival(b), out_load(b), -abs(b - p)))
+
+
 def line_schedule(p, G, order):
     east = [dict(o=o, arr=[EAST] if p > 0 else [], act=EAST) for o in range(G - 1, p, -1)]
     west = [dict(o=o, arr=[WEST] if p < G - 1 else [], act=WEST) for o in range(0, p)]
     owner = [dict(o=p, arr=([EAST] if p > 0 else []) + ([WEST] if p < G - 1 else []), act=ACT_STORE)]
-    blocks = (east + west if p <= G - 1 - p else west + east) + owner
+    if LINE_ORDER == "arrival":
+        by_o = {b["o"]: b for b in east + west}
+        blocks = [by_o[b] for b in _line_owner_order(G, p)] + owner
+    else:
+        blocks = (east + west if p <= G - 1 - p else west + east) + owner
     return [dict(b, cm=cm, cn=cn) for b in blocks for cm, cn in order]
 
 
@@ -1025,7 +1131,101 @@ def send_units(sched_p, ring, d):
 # ====================================================================================================================
 
 
-def make_plan(
+def piece_busiest(plan):
+    """The busiest core's valid tiles in one piece (max over the pieces' chunks): the fold's vm * q + its remainder
+    rows, else vm * the widest valid column count (a rotated remainder still lands on some core of every piece)."""
+    out = 0
+    for h in plan.geo["halves"]:
+        if h.empty:
+            continue
+        for _, nr in h.rows:
+            for _, nc in h.cols:
+                q, e = divmod(nc, h.n_col)
+                for i_r in range(h.n_row):
+                    vm = split(nr, h.n_row, i_r)[1]
+                    for i_c in range(h.n_col):
+                        if plan.fold and plan.sd == -1:
+                            t = vm * q
+                            if e:
+                                j = 0
+                                while True:
+                                    g0, gn = split(h.n_col, e, j)
+                                    if i_c < g0 + gn:
+                                        break
+                                    j += 1
+                                t += split(vm, gn, i_c - g0)[1]
+                        else:
+                            t = vm * -(-nc // h.n_col)
+                        out = max(out, t)
+    return out
+
+
+def make_plan(mesh_device, a_shape, w_shape, a_dtype, w_dtype, *, overrides, **kw):
+    """s1fix: the plan, or the folded / stacked plan where the fold rule takes it (FOLD_RULE)."""
+    plan = _make_plan_s1(mesh_device, a_shape, w_shape, a_dtype, w_dtype, overrides=overrides, **kw)
+    if (
+        int(overrides.get("fold_rule", FOLD_RULE))
+        and overrides.get("fold") is None
+        and overrides.get("sd2_stack") is None
+        and kw.get("scatter_dim") == -1
+        and not plan.fold
+    ):
+        try:
+            alt = _make_plan_s1(
+                mesh_device, a_shape, w_shape, a_dtype, w_dtype, overrides={**overrides, "fold": 1, "sd2_stack": "y"}, **kw
+            )
+        except (RuntimeError, ValueError):
+            alt = None
+        # the stacked fold only (glm53_dense_ffn_down_packed2, side by side: 18 vs 20 tiles per piece, but 204.0 vs
+        # 187.4 us without the fold)
+        if alt is not None and alt.fold and alt.geo["stack"] == "y" and piece_busiest(alt) <= FOLD_GAIN * piece_busiest(plan):
+            plan = alt
+    return _full_packets(plan, mesh_device, a_shape, w_shape, a_dtype, w_dtype, overrides, kw)
+
+
+def call_busiest(plan):
+    """Tiles of the busiest core over the whole call (every piece)."""
+    return geo_busiest(plan.geo, plan.G, plan.sd, getattr(plan, "bal", 0) or 0)
+
+
+def _full_packets(plan, mesh_device, a_shape, w_shape, a_dtype, w_dtype, overrides, kw):
+    if os.environ.get("MRS_FULLPKT_DEBUG") == "1":
+        print("FULLPKT enter ring", plan.ring, "sd", kw.get("scatter_dim"), "fold", plan.fold, "ov", overrides, flush=True)
+    if (
+        os.environ.get("MRS_FULLPKT", "1") == "0"
+        or plan.ring
+        or kw.get("scatter_dim") != -1
+        or plan.fold
+        or overrides.get("chunks") is not None
+        or overrides.get("ncol") is not None
+    ):
+        return plan
+    pk = max(1, ttnn.get_tt_fabric_max_payload_size_bytes() // BF16_TILE_BYTES)
+    dbg = os.environ.get("MRS_FULLPKT_DEBUG") == "1"
+    if dbg:
+        print("FULLPKT P", plan.geo["P"], "pk", pk, "rect", plan.rect, "busiest", call_busiest(plan), flush=True)
+    if plan.geo["P"] % pk == 0:
+        return plan
+    for ncol in range(plan.rect[2] // 2, 1, -1):
+        try:
+            alt = _make_plan_s1(
+                mesh_device, a_shape, w_shape, a_dtype, w_dtype, overrides={**overrides, "chunks": 1, "ncol": ncol}, **kw
+            )
+        except (RuntimeError, ValueError) as ex:
+            if dbg:
+                print("FULLPKT ncol", ncol, "error", ex, flush=True)
+            continue
+        if dbg:
+            print("FULLPKT ncol", ncol, "P", alt.geo["P"], "land_dram", alt.land_dram, "busiest", call_busiest(alt), flush=True)
+        if alt.land_dram or alt.geo["P"] % pk != 0:
+            continue
+        if call_busiest(alt) <= FULLPKT_GAIN * call_busiest(plan):
+            return alt
+        return plan
+    return plan
+
+
+def _make_plan_s1(
     mesh_device,
     a_shape,
     w_shape,
@@ -1048,6 +1248,8 @@ def make_plan(
     grid = mesh_device.compute_with_storage_grid_size()
     strip = overrides.get("strip") or "col"
     rect, cells = matmul_rect(grid.x, grid.y, strip)
+    if overrides.get("ncol") is not None:  # s1fix: core columns per half (the matmul rectangle narrowed to 2 x ncol)
+        rect = (rect[0], rect[1], min(rect[2], 2 * int(overrides["ncol"])), rect[3])
     L = num_links
     if len(cells) < 2 * L:
         raise ValueError(f"matmul_reduce_scatter: the transport strip has {len(cells)} cells, {2 * L} needed")
@@ -1060,6 +1262,9 @@ def make_plan(
     saved_bal = overrides.get("bal")
     bal = int(saved_bal) if saved_bal is not None else BAL
     bal = bal if scatter_dim == -1 else 0
+    fold_req = int(overrides.get("fold", FOLD)) and scatter_dim == -1
+    if fold_req:
+        bal, saved_bal = 0, 0  # the fold replaces the rotated remainder
     ro = 0  # region_outer: row regions of the region-outer geometry (0: the plain geometry), decided below
     solve = lambda lag: solve_plan(
         Mt,
@@ -1140,6 +1345,35 @@ def make_plan(
             sol = sol_ro
         else:
             ro = 0
+    kb_explicit = overrides.get("kb")  # the caller's (before the re-read policy pins its solve's kb)
+    # s1fix: re-read traffic policy (from all): partial residency re-reads the shared K-suffix per piece; re-solve with
+    # fewer chunks and either landing at the solve's kb, keep the fewest modelled DRAM bytes (ties: the default)
+    if int(overrides.get("reread", REREAD_POLICY)) and scatter_dim == -1 and 0 < sol["res_kt"] < Kt and ro == 0:
+        geo0 = sol["geo"]
+        c0 = max(geo0["chunks_m"], geo0["chunks_n"])
+        if geo0["chunks_m"] == 1 or geo0["chunks_n"] == 1:
+            fixed = {k: overrides[k] for k in ("chunks", "kb", "landing") if overrides.get(k) is not None}
+            best = (_dram_bytes(sol, G, Kt, scatter_dim, t_a, t_w), {})
+            # s1fix: never trade an L1 landing for a DRAM one (kimi_k3_dense_ffn_down: L1 res_kt 176 320.4 us -> DRAM
+            # res_kt 264 346.0 us; the byte model has no landing-latency term)
+            lands = ("dram", "l1") if sol["land_dram"] else ("l1",)
+            for C in range(c0, 0, -1):
+                for land in lands:
+                    trial = {**dict(chunks=C, kb=sol["kb"], landing=land), **fixed}
+                    base_overrides, overrides = overrides, {**overrides, **trial}
+                    try:
+                        s_ = solve(0)
+                    except RuntimeError:
+                        s_ = None
+                    overrides = base_overrides
+                    if s_ is None:
+                        continue
+                    b = _dram_bytes(s_, G, Kt, scatter_dim, t_a, t_w)
+                    if b < best[0] * 0.99:
+                        best = (b, trial)
+            if best[1]:
+                overrides = {**overrides, **best[1]}
+                sol = solve(0)
     if int(overrides.get("p4f", P4F_POLICY)) and scatter_dim == -1 and 0 < sol["res_kt"] < Kt:
         pol = dict(
             res_spread=1,
@@ -1164,6 +1398,33 @@ def make_plan(
                 sol = sol_x
             else:
                 overrides = {**dict(pol, d_stream=P4F_DEPTH, st_ahead=P4F_DEPTH - 1), **base_overrides}
+    # s1fix: packed4_feed K-block rule (from all): grow kb toward HANDOFF_MIN_CYC FPU cycles per subblock per K-block
+    # where the solve keeps the chunking, the landing, the shared window depth and some resident K-prefix
+    if (
+        int(overrides.get("kb_rule", KB_RULE))
+        and kb_explicit is None
+        and int(overrides.get("p4f", P4F_POLICY))
+        and scatter_dim == -1
+        and 0 < sol["res_kt"] < Kt
+    ):
+        kb_solve = sol["kb"]
+        g0 = sol["geo"]
+        half = half_ok and half_sync_ok(g0["CM"], g0["CN"], fidelity)
+        sh, sw = subblock(g0["CM"], g0["CN"], 4 if half else 8)
+        kb_h = math.ceil(HANDOFF_MIN_CYC / (sh * sw * _cycles_per_tile(fidelity)))
+        ups = [d for d in range(1, min(Kt, KB_MAX) + 1) if Kt % d == 0 and kb_solve < d <= kb_h]
+        keep = lambda x: (x["geo"]["chunks_m"], x["geo"]["chunks_n"], x["land_dram"], x["d_shared"])
+        for kb_up in ups[::-1]:
+            base_overrides, overrides = overrides, {**overrides, "kb": kb_up}
+            try:
+                s_up = solve(0)
+            except RuntimeError:
+                s_up = None
+            if __import__("os").environ.get("MRS_DBG"): print("KBRULE", kb_up, kb_h, keep(sol), s_up and (keep(s_up), s_up["res_kt"]), flush=True)
+            if s_up is not None and keep(s_up) == keep(sol) and (s_up["res_kt"] > 0 or int(overrides.get("kb_res0", KB_RES0))):
+                sol = s_up
+                break
+            overrides = base_overrides
     # finish_lag: the largest lag <= FINISH_LAG whose extra fp32 cb_partial slots leave the plan (C, kb, res_kt,
     # landing) unchanged. Carve-outs, measured (perf_experiments/finish_lag_overlap, integration): a deferred finish
     # and its send run at the next K-block boundary, so at C = 1 (no downstream slack: glm53_o_proj +4.8 us,
@@ -1232,6 +1493,16 @@ def make_plan(
         ratio, h0, w0, rh, rw = split_subblocks(geo["CM"], geo["CN"], 4)
         if rw and (split == "auto" or ratio * 32 / _cycles_per_tile(fidelity) <= HALF_SYNC_MAX_UNPACK):
             half_sync, sb_h, sb_w, rem_h, rem_w = True, h0, w0, rh, rw
+    if (
+        int(overrides.get("col_sb", COL_SB))
+        and not dest_res
+        and half_ok
+        and split in ("", "0")
+        and geo["P"] > DEST_RES_MAX_P
+    ):
+        h_c = max(h for h in range(1, min(4, geo["CM"]) + 1) if geo["CM"] % h == 0)
+        if h_c > 1:
+            half_sync, sb_h, sb_w, rem_h, rem_w = True, h_c, 1, 1, 0
     row_mop = half_sync or bool(dest_res)
     if overrides.get("row_mop") is not None:
         row_mop = bool(int(overrides["row_mop"]))
@@ -1259,6 +1530,8 @@ def make_plan(
     # stream senders per line (stream_multi_sender): every line of every live half needs >= ms cores
     st_line = min((hh.w if geo.get("stream_rows", False) else hh.h) for hh in geo["halves"] if not hh.empty)
     ms = int(overrides["ms"]) if overrides.get("ms") is not None else MS_SENDERS
+    if fold_req:
+        ms = 1
     if overrides.get("ms") is None and ms > 1:
         # carve-outs, measured (perf_experiments/stream_multi_sender, same lease vs base_s1, fastest / slowest chip):
         # stacked scatter -2 halves (the stream runs along grid rows; a 2nd sender mid-row multicasts east around the
@@ -1286,6 +1559,7 @@ def make_plan(
     # vw: the DEST-resident path, and the K-block-outer path where its subblocks are uniform (rem_w 0: the valid block
     # is the first ceil(vn / sb_w) subblock columns)
     vw = (int(overrides["vw"]) if overrides.get("vw") is not None else VW) if (dest_res or rem_w == 0) else 0
+    fold = int(bool(fold_req and vw and not dest_res and rem_w == 0 and sb_w == 1 and _fold_rows_fit(geo, 4)))
     if bal and not vw:
         bal = 0
     rot = rotations(geo, G, order) if bal else {}
@@ -1370,8 +1644,9 @@ def make_plan(
         bal=bal,
         vw=vw,
         narrow=(int(overrides["narrow"]) if overrides.get("narrow") is not None else NARROW)
-        if vw and scatter_dim == -1
+        if vw and scatter_dim == -1 and not fold
         else 0,
+        fold=fold,
         compact=int(bool(vw and dest_res)),
         # fill_split_sd1: scatter_dim -1 only, never with the K-suffix look-ahead (dedicated NoC mode, sh_ahead)
         fs=(
@@ -1872,6 +2147,7 @@ def create_mesh_program_descriptor(
                     n_row=half.n_row,
                     n_col=half.n_col,
                     L=L,
+                    fold=int(plan.fold),
                 )
                 named = lambda extra: [(k, int(v)) for k, v in {**common_geo, **extra}.items()]
                 # fill_split_sd1 fs 2: the half's cores in two NoC-mode groups (stream senders dedicated, the rest
@@ -2237,6 +2513,7 @@ def create_mesh_program_descriptor(
                             ("pk_look", pk_look),
                             ("pk_seminc", int(os.environ.get("MRS_PP_SEMINC", "1") != "0")),
                             ("compact", int(plan.compact)),
+                            ("fold", int(plan.fold)),
                         ],
                         runtime_args=g_rt,
                         defines=port_defines,
@@ -2292,9 +2569,16 @@ def pack_packets(plan, P, CN):
         bits |= 1 | (4 if 2 * hi <= pk else 0)
     else:  # no two spans fit: triples, if the three smallest spans split feasibly
         hh = min(lo - 1, pk - lo)
-        if hh >= 1 and 2 * lo - hh <= pk:
+        # s1fix: no triples on a line: the line ends carry 3 of 4 shards through L ports, so the triple search costs
+        # the port more than the packets it saves (kimi_k3_dspark_fc -6 us, kimi_k3_o_proj -8 us, kda_o_proj -4 us)
+        if hh >= 1 and 2 * lo - hh <= pk and plan.ring:
             bits |= 2
-    bits &= int(os.environ.get("MRS_PP_PACK", "7"))  # measurement-only mask
+    if not plan.ring and not bits & 4:
+        # s1fix: on a line only packing without a search (every pair fits): the line ends carry 3 of 4 shards through
+        # L ports, and the partner search costs the port more than the packets it saves (kimi_k3_dspark_fc). Stream
+        # (bit 3, MRS_PP_STREAM=1): the spans cut into full PK-tile packets instead (patch12).
+        bits = 8 if os.environ.get("MRS_PP_STREAM", "0") == "1" else 0
+    bits &= int(os.environ.get("MRS_PP_PACK", "15"))  # measurement-only mask
     if not bits & 1:
         bits &= ~4
     look = 4 if bits & 1 else 2
