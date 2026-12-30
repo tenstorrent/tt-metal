@@ -194,7 +194,26 @@ CPMAddPackage(
 # fmt : https://github.com/fmtlib/fmt
 ############################################################################################################################
 
-CPMAddPackage(NAME fmt GITHUB_REPOSITORY fmtlib/fmt GIT_TAG 11.1.4 OPTIONS "CMAKE_MESSAGE_LOG_LEVEL NOTICE")
+CPMAddPackage(
+    NAME fmt
+    GITHUB_REPOSITORY fmtlib/fmt
+    GIT_TAG 11.1.4
+    OPTIONS
+        "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
+        "BUILD_SHARED_LIBS OFF"
+)
+# UMD and spdlog link fmt::fmt-header-only by name. Point that target at the compiled library, so that fmt's formatting
+# code is generated once instead of in every translation unit.
+if(fmt_ADDED)
+    set_property(
+        TARGET
+            fmt-header-only
+        PROPERTY
+            INTERFACE_COMPILE_DEFINITIONS
+                ""
+    )
+    target_link_libraries(fmt-header-only INTERFACE fmt)
+endif()
 
 ############################################################################################################################
 # nanobind : https://github.com/wjakob/nanobind
