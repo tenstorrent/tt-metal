@@ -907,7 +907,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     import ttml
 
     from ttml.jobs import read_config
-    from ttml.jobs.verify import _AbortStep
+    from ttml.jobs.verify import Check, _AbortStep
 
     events: list[str] = []
     seen_configs: list[dict] = []
@@ -1062,6 +1062,58 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     assert step_only["its presets apply to a job"].ok is True, step_only["its presets apply to a job"]
     reuse_step = step_only["back-to-back TrainingJob runs release the device cleanly"]
     assert reuse_step.ok is True and "loss 0.7500" in reuse_step.detail and seen_errors == [_AbortStep]
+
+    # Exercise _reuse_checks's fallback (can_apply_preset == False) when the preset's model_id != local hf_dir
+    # and it has no hf_config: precision, optimizer, and loss still forward cleanly and pass read_config.
+    register_trainable_model({"id": "hub-only/model"})
+    register_preset(
+        {
+            "preset": {"name": "tiny/hub-only-full", "model": "hub-only/model", "method": "full"},
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {"general": {"max_sequence_length": 64}},
+            "components": {
+                "model": {"reduce_dtype": "float32"},
+                "optimizer": {"type": "SGD", "master_dtype": "float32", "options": {"momentum": 0.9}},
+                "loss": {"type": "verify_test_loss", "options": {"scale": 2.0}},
+            },
+        }
+    )
+    seen_configs.clear()
+    monkeypatch.setattr("ttml.jobs.job.TrainingJob", FakeJob)
+    fallback_checks = _by_name(
+        verify_model(
+            hf_dir, model_name="hub-only/model", preset="tiny/hub-only-full", max_sequence_length=32, check_reuse=True
+        )
+    )
+    assert fallback_checks["back-to-back TrainingJob runs release the device cleanly"].ok is True
+    assert seen_configs[0]["training_config"]["precision"] == {"reduce_dtype": "float32", "master_dtype": "float32"}
+    assert seen_configs[0]["training_config"]["optimizer"] == {"type": "SGD", "momentum": 0.9, "lr": 1e-4}
+    assert seen_configs[0]["training_config"]["sft_config"]["loss"] == {
+        "type": "verify_test_loss",
+        "options": {"scale": 2.0},
+    }
+
+    # Combined --device --check-reuse releases metal env between _device_checks and _reuse_checks.
+    events.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "ttml.jobs.verify._device_checks",
+            lambda *_a, **_kw: (events.append("device_checks"), [Check("stub device", True, "ok")])[1],
+        )
+        combined = _by_name(verify_model(hf_dir, max_sequence_length=32, on_device=True, check_reuse=True))
+    assert combined["stub device"].ok is True
+    assert combined["back-to-back TrainingJob runs release the device cleanly"].ok is True
+    assert events[:3] == ["device_checks", "release", "setup:1:hf"]
+
+
+def test_hf_plan_load_refuses_bad_argument_types(hf_dir, expect_error):
+    from ttml.formats.hf import HfCheckpoint, plan_load
+
+    with expect_error(TypeError, "checkpoint must be an HfCheckpoint"):
+        plan_load(str(hf_dir), object())  # type: ignore[arg-type]
+    with HfCheckpoint(str(hf_dir)) as ckpt:
+        with expect_error(TypeError, "spec must be an HfSpec"):
+            plan_load(ckpt, object())  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

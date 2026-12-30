@@ -462,6 +462,10 @@ def verify_model(
         checks += _device_checks(
             hf_dir, source_dir, base_settings, mesh, resolved_lora_targets, logits_tolerance, selected_preset
         )
+        if check_reuse:
+            import ttml
+
+            ttml.core.distributed.release_metal_env()
     if check_reuse:
         checks += _reuse_checks(
             hf_dir,
