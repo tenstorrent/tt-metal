@@ -175,9 +175,10 @@ def _run_dram(mesh, shape, groups, grid, num_out_blocks, pad_rows):
     bias = U.torch_rand((c,))
 
     tt_x = U.to_tt(x, mesh)  # DRAM interleaved bf16 TILE
-    [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
-        [weight, bias], c, groups, mesh, core_grid=core_grid, return_mask=True
-    )
+    with pytest.warns(FutureWarning, match="ttnn.dram_group_norm_params_from_torch"):
+        [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
+            [weight, bias], c, groups, mesh, core_grid=core_grid, return_mask=True
+        )
     out = ttnn.group_norm(
         tt_x,
         num_groups=groups,
