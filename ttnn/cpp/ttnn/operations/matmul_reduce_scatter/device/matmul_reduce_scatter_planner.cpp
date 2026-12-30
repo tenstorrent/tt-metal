@@ -1432,7 +1432,12 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
             const Geo& g0 = sol.geo;
             const Geo& g1 = sol_ro->geo;
             const bool path_ok = (dr_req != 0 && g1.P <= DEST_RES_MAX_P) || uniform_kblock(g1, fidelity, half_ok, ov);
-            ok = sol.res_kt == Kt && path_ok && geo_busiest(g1, G, sd, bal) < geo_busiest(g0, G, sd, bal) &&
+            // The two regions stream every W window twice. That pays off where it makes the core block DEST-resident; a
+            // plain plan that already is gets no such gain (measured, deepseek_v3_o_proj and kimi_k31_o_proj:
+            // 239 and 185 us with the regions, 155 and 119 us without).
+            const bool plain_resident = dr_req != 0 && g0.P <= DEST_RES_MAX_P;
+            ok = !plain_resident && sol.res_kt == Kt && path_ok &&
+                 geo_busiest(g1, G, sd, bal) < geo_busiest(g0, G, sd, bal) &&
                  bal_estimate(g1, G, sd, bal, Kt, fidelity, L, max_pkt) <
                      bal_estimate(g0, G, sd, bal, Kt, fidelity, L, max_pkt);
         }
