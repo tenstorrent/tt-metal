@@ -25,8 +25,8 @@
  * id-free stand-in for the CB-id API's unpack_src_format[operandB_id]); it is [[maybe_unused]] for the others.
  *************************************************************************/
 
-// DESC_B and the L1 bases are for Quasar, which programs both operands' buffer descriptors at init; Blackhole
-// ignores them (B takes A's shape, as before).
+// The L1 bases are for Quasar's buffer descriptors; Blackhole ignores them, and B takes A's shape, as before. Of
+// DESC_B Blackhole reads only the format, and only when operand A is Float32 (llk_unpack_AB_float32_format_srca).
 template <
     ckernel::experimental::LLKMemDescriptor DESC_A,
     BroadcastType BType = BroadcastType::NONE,

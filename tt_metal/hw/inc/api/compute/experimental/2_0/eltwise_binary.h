@@ -85,7 +85,7 @@ ALWI void binary_tile(
 // clang-format off
 /**
  * Paired init for add_tiles / add_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
@@ -102,7 +102,7 @@ ALWI void add_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
 // clang-format off
 /**
  * Paired init for sub_tiles / sub_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
@@ -119,7 +119,7 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
 // clang-format off
 /**
  * Paired init for mul_tiles / mul_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|

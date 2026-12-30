@@ -153,15 +153,15 @@ ALWI void any_tiles_bcast(
 
 // clang-format off
 /**
- * Paired init for any_tiles_bcast with both operands (the portable form). Blackhole needs only operand A at init (B is
- * ignored); Quasar programs both operands' buffer descriptors. Re-init when another op ran in between (Quasar rule).
+ * Paired init for any_tiles_bcast with both operands (the portable form). Re-init when another op ran in between (Quasar rule).
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name      | Description                              | Type              | Valid Range | Required |
  * |------------|-----------|------------------------------------------|-------------------|-------------|----------|
  * | Template   | tBcastOp  | The binary op (ELWADD / ELWSUB / ELWMUL) | EltwiseBinaryType | N/A         | True     |
  * | Template   | tBcastDim | The broadcast dim (ROW / COL / SCALAR)   | BroadcastType     | not NONE    | True     |
  * | Function   | a         | Operand A (drives geometry)              | LLKOperand        | N/A         | True     |
- * | Function   | b         | Operand B (unused on Blackhole)          | LLKOperand        | N/A         | True     |
+ * | Function   | b         | Operand B (Blackhole: its format only)   | LLKOperand        | N/A         | True     |
  */
 // clang-format on
 template <
