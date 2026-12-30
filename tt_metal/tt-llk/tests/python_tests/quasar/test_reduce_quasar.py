@@ -121,7 +121,7 @@ def reduce_pool_types(formats, reduce_dim):
 def reduce_tile_dimensions(formats, *, is_perf=False):
     functional_tile_sizes = [
         td
-        for td in SUPPORTED_TILE_SIZES
+        for td in SUPPORTED_TILE_SIZES + TINY_NX16_TILE_SIZES
         if not is_mx_unsupported_tile_dims(
             formats.input_format, formats.output_format, td
         )
@@ -320,7 +320,10 @@ def test_reduce_quasar(
                 dtype=tiles.dtype,
             )
             if reduce_dim == ReduceDimension.Column:
-                dense[:, :, 0, :] = tiles[:, : tile_shape.num_faces_c_dim, 0, :]
+                # A 32x16 output keeps only the result in face 0; face 1 packs as zero.
+                dense[:, : tile_shape.num_faces_c_dim, 0, :] = tiles[
+                    :, : tile_shape.num_faces_c_dim, 0, :
+                ]
             elif reduce_dim == ReduceDimension.Row:
                 dense[:, :, : tile_shape.face_r_dim, 0] = tiles[
                     :, :: tile_shape.num_faces_c_dim, :, 0
@@ -422,7 +425,7 @@ def test_reduce_quasar(
 @pytest.mark.quasar
 @parametrize(
     formats=input_output_formats([DataFormat.Float16_b]),
-    tile_dimensions=[(32, 32), (16, 32)],
+    tile_dimensions=[(32, 32), (16, 32), (32, 16)],
     reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
     pool_type=POOL_TYPES,
     unpack_num_tiles=[1, 2, 4],
@@ -684,8 +687,11 @@ def test_reduce_mxfp4_2x_gapool_quasar(
     tile_dimensions=TINY_NX16_TILE_SIZES,
     reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
     pool_type=POOL_TYPES,
+    dense_tiles=[False, True],
 )
-def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
+def test_reduce_quasar_nx16(
+    formats, tile_dimensions, reduce_dim, pool_type, dense_tiles
+):
     """Functional-only regression for the Nx16 Dest tile stride: a 2x2 grid of
     one-face tiles, so tiles after the first land in later 8-row Dest slots."""
     test_reduce_quasar(
@@ -700,5 +706,36 @@ def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
         run_types=[PerfRunType.L1_TO_L1],
         loop_factor=1,
         distinct_tile_magnitudes=True,
-        dense_tiles=False,
+        dense_tiles=dense_tiles,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    tile_dimensions=[(32, 32), (16, 16), (1, 16)],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    pool_type=POOL_TYPES,
+    block=[1, 2, 4, 8, 16],
+    dense_tiles=[False, True],
+)
+def test_reduce_quasar_scalar_block(
+    formats, tile_dimensions, dest_acc, pool_type, block, dense_tiles
+):
+    """Scalar reduce of 16 tiles into one, with `block` tiles per math call."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        dest_acc,
+        ReduceDimension.Scalar,
+        pool_type,
+        MathFidelity.LoFi,
+        True,
+        DEST_SYNC().dest_sync,
+        [PerfRunType.L1_TO_L1],
+        1,
+        input_dimensions=[tile_dimensions[0] * 16, tile_dimensions[1]],
+        unpack_num_tiles=block,
+        distinct_tile_magnitudes=True,
+        dense_tiles=dense_tiles,
     )

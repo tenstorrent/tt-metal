@@ -46,16 +46,14 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_constants import (
     MX_SUPPORTED_TILE_SIZES,
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-PACK_UNTILIZE_TILE_SIZES = [
-    (32, 32),
-    (1, 32),
-    (2, 32),
-]
+PACK_UNTILIZE_TILE_SIZES = SUPPORTED_TILE_SIZES + TINY_NX16_TILE_SIZES
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
 INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
@@ -160,6 +158,9 @@ def generate_pack_untilize_combinations(
                     else PACK_UNTILIZE_TILE_SIZES
                 )
                 for tile_dims in tile_sizes:
+                    # Shapes other than 32x32 pack with PACR_STRIDE, which the LLK rejects for MX.
+                    if out_fmt.is_mx_format() and tile_dims != (32, 32):
+                        continue
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dims):
                         continue
                     if (

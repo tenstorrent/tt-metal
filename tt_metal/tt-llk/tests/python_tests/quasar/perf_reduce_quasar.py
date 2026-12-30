@@ -274,3 +274,34 @@ def test_perf_reduce_mxfp4_2x_gapool_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@pytest.mark.nightly
+@parametrize(
+    pool_type=[ReducePool.Sum, ReducePool.Max],
+    block=[1, 4, 16],
+    run_types=PERF_RUN_TYPES_QUASAR,
+)
+def test_perf_reduce_scalar_block_quasar(perf_report, pool_type, block, run_types):
+    """Scalar reduce of 16 tiles into one, with `block` tiles per math call."""
+    run_reduce_quasar(
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        (32, 32),
+        reduce_dest_acc_modes(
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+        )[0],
+        ReduceDimension.Scalar,
+        pool_type,
+        MathFidelity.LoFi,
+        True,
+        quasar_dest_sync_modes(is_perf=True)[0],
+        run_types=run_types,
+        loop_factor=PERF_LOOP_FACTOR_QUASAR,
+        is_perf=True,
+        perf_report=perf_report,
+        input_dimensions=perf_input_dimensions((32, 32), 16),
+        unpack_num_tiles=block,
+        dense_tiles=False,
+    )

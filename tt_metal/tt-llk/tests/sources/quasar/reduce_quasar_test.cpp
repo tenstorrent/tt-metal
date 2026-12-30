@@ -111,6 +111,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         _llk_math_pack_sync_init_<dest_sync>();
     }
+    // One math call covers a whole unpack block when the block folds into one scalar.
+    const std::uint32_t tiles_per_call = (REDUCE_DIM == ReduceDim::REDUCE_SCALAR && IS_REDUCE_TO_ONE) ? params.INPUT_NUM_TILES_IN_BLOCK : 1;
+
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -122,7 +125,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
 
         _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, DENSE_TILES>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A, tiles_per_call);
         PROFILER_SYNC();
     }
     {
@@ -153,7 +156,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_math_wait_for_dest_available_();
                     }
-                    for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
+                    for (std::uint32_t block_tile = 0; block_tile < block_tiles; block_tile += tiles_per_call)
                     {
                         const std::uint32_t dst_tile_idx = IS_REDUCE_TO_ONE ? 0 : block_tile;
                         _llk_math_reduce_<POOL_TYPE, REDUCE_DIM>(dst_tile_idx, tensor_shape_A);
@@ -192,12 +195,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    const ckernel::TensorShape tensor_shape_dense =
-        REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL
-            ? (tensor_shape_A.num_faces_c_dim == 2 ? ckernel::TensorShape {1, FACE_C_DIM, 1, 2} : ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, 1, 1})
-        : REDUCE_DIM == ckernel::ReduceDim::REDUCE_ROW ? ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, tensor_shape_A.num_faces_r_dim, 1}
-                                                       : ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, 1, 1};
-    const ckernel::TensorShape tensor_shape_out = DENSE_TILES ? tensor_shape_dense : tensor_shape_A;
+    const ckernel::TensorShape tensor_shape_out = DENSE_TILES ? ckernel::reduce_dense_output_tensor_shape(REDUCE_DIM, tensor_shape_A) : tensor_shape_A;
     constexpr std::uint32_t max_tiles_dest      = is_fp32_dest_acc_en ? 4 : 8;
     const std::uint32_t output_tile_cnt         = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
 

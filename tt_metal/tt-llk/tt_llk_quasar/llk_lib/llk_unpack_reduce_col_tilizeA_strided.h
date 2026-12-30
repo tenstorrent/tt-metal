@@ -71,30 +71,27 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_mop_config_(
 }
 
 /**
- * @brief Configures MOP for binary unpack of tiny tiles (Nx32 with N <= 8), where one operand (-> SRCA) is tilized,
+ * @brief Configures MOP for binary unpack of tiny tiles (Nx16 or Nx32 with N <= 8), where one operand (-> SRCA) is tilized,
  * compatible with math reduce column operations.
  *
  * @tparam POOL_TYPE: Type of reduce pool op, values = <MAX/SUM/AVG>
  * @param buf_desc_id_0: Buffer descriptor ID for the operand that will be tilized into srcA
  * @param buf_desc_id_1: Buffer descriptor ID for scaler operand that will be unpacked into srcB
+ * @param num_faces: Faces in the tile, all side by side in one face row.
  */
 template <PoolType POOL_TYPE>
-inline void _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1)
+inline void _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_(
+    const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const std::uint32_t num_faces)
 {
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    constexpr std::uint32_t MOP_INNER_LOOP = 1;
-    constexpr std::uint32_t replay_buf_len = 4;
+    constexpr std::uint32_t replay_buf_len = 2; // one face
 
     constexpr std::uint32_t clr_mode = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     load_replay_buf<0, replay_buf_len>(
         [buf_desc_id_0]
         {
-            // Face 0; Src_Reg_Y_Cntr_Incr = 0 resets the counter, so each face starts at row 0 of its own SrcA bank
-            TTI_UNPACR_NOP(p_unpacr::UNP_A, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);
-            TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0 /*inc by 1*/, 1 /*set to inc*/, 1 /*Row_Mask_Reg_Sel*/, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
-
-            // Face 1
+            // Src_Reg_Y_Cntr_Incr = 0 resets the counter, so each face starts at row 0 of its own SrcA bank
             TTI_UNPACR_NOP(p_unpacr::UNP_A, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);
             TT_UNPACR0_STRIDE(0 /*Src_Reg_Y_Cntr_Incr*/, 0 /*inc by 1*/, 1 /*set to inc*/, 1 /*Row_Mask_Reg_Sel*/, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
         });
@@ -102,7 +99,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_(const 
     std::uint32_t unpack_srcB_face = TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
     std::uint32_t unpack_srcA      = TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0);
 
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_srcA);
+    ckernel_template temp(MOP_OUTER_LOOP, num_faces /*MOP_INNER_LOOP*/, unpack_srcA);
     temp.set_start_op(unpack_srcB_face);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -153,18 +150,17 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
     }
     else
     {
-        // One strided unpack has to cover a whole face, and both faces of the tile must sit side by side in L1.
+        // One strided unpack has to cover a whole face, and the faces of the tile must sit side by side in L1.
         LLK_ASSERT(
-            tensor_shape.face_r_dim <= ckernel::unpack::UNPACR_STRIDE_MAX_ROWS && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM &&
-                tensor_shape.total_num_faces() == tensor_shape.num_faces_c_dim,
-            "Tiny tile unpack reduce col tilizeA strided only supports Nx32 tiles with N <= 8");
+            tensor_shape.face_r_dim <= ckernel::unpack::UNPACR_STRIDE_MAX_ROWS && tensor_shape.num_faces_r_dim == 1,
+            "Tiny tile unpack reduce col tilizeA strided only supports Nx16 and Nx32 tiles with N <= 8");
 
         // A strided unpack writes UNPACR_STRIDE_MAX_ROWS rows; leave the rows past the end of the face untouched so
         // that they keep the pool identity the MOP cleared SrcA to instead of data of the next tile row.
         const std::uint32_t row_mask = (0xFF << tensor_shape.face_r_dim) & 0xFF;
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 1);
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, row_mask);
-        _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_<POOL_TYPE>(buf_desc_id_0, buf_desc_id_1);
+        _llk_unpack_reduce_col_tilizeA_strided_tiny_tiles_mop_config_<POOL_TYPE>(buf_desc_id_0, buf_desc_id_1, tensor_shape.num_faces_c_dim);
     }
 }
 

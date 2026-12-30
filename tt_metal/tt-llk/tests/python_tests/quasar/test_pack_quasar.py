@@ -62,6 +62,7 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import (
     MX_SUPPORTED_TILE_SIZES,
     SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
@@ -449,6 +450,27 @@ def test_pack_quasar(
         test_passed = True
 
     assert test_passed, "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+)
+def test_pack_nx16_quasar(formats, dest_acc, dest_sync, tile_dimensions):
+    """Functional-only: an 8x8 grid of one-face Nx16 tiles, so tiles after the first land in later 8-row Dest slots."""
+    test_pack_quasar(
+        formats=formats,
+        dest_acc=dest_acc,
+        dest_sync=dest_sync,
+        input_dimensions=[8 * tile_dimensions[0], 8 * tile_dimensions[1]],
+        relu_type=PackerReluType.NoRelu,
+        tile_dimensions=tile_dimensions,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+    )
 
 
 def generate_pack_block_combinations():

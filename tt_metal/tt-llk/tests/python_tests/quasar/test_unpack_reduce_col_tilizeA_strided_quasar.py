@@ -54,11 +54,17 @@ from helpers.test_variant_parameters import (
     TILIZEA_REDUCE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_SIZES = SUPPORTED_TILE_SIZES
+UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_SIZES = (
+    SUPPORTED_TILE_SIZES + TINY_NX16_TILE_SIZES
+)
 # Tolerance against the Tf32 fidelity-phase model. tt-perfsim matches the model bit for bit, and a
 # kernel left at LoFi fails it on every Float32 Sum/Average row with a 32-bit dest.
 FIDELITY_PHASE_ATOL = 1e-3

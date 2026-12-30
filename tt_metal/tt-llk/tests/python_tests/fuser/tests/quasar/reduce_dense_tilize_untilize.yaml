@@ -1,4 +1,5 @@
-# Column reduce with dense_tiles enabled, between tilize unpack and pack untilize, for every tile shape.
+# Column, row and scalar reduce with dense_tiles enabled, each followed by pack untilize, for every tile shape.
+# The column reduce also tilizes on unpack. A scalar reduce always gives a 1x16 tile.
 
 operands:
   - name: "input_A"
@@ -12,6 +13,14 @@ operands:
     stimuli: 1.0
   - name: "reduce_out"
     tile_dims: all
+    dims: [256, 256]
+    format: "Float16_b"
+  - name: "row_out"
+    tile_dims: all
+    dims: [256, 256]
+    format: "Float16_b"
+  - name: "scalar_out"
+    tile_dims: [1, 16]
     dims: [256, 256]
     format: "Float16_b"
 
@@ -29,5 +38,35 @@ operations:
         math_fidelity: "LoFi"
     pack:
       - output: "reduce_out"
+        block_tiles: [2, 4]
+        packer: "PackUntilize"
+  - math:
+      - type: "Fpu"
+        block_tiles: [2, 4]
+        in0: "input_A"
+        in1: "input_B"
+        operation: "Reduce"
+        reduce_dim: "REDUCE_ROW"
+        reduce_pool: ["SUM", "MAX"]
+        dense_tiles: true
+        unpacker: "ReduceUnpacker"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "row_out"
+        block_tiles: [2, 4]
+        packer: "PackUntilize"
+  - math:
+      - type: "Fpu"
+        block_tiles: [2, 4]
+        in0: "input_A"
+        in1: "input_B"
+        operation: "Reduce"
+        reduce_dim: "REDUCE_SCALAR"
+        reduce_pool: ["SUM", "MAX"]
+        dense_tiles: true
+        unpacker: "ReduceUnpacker"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "scalar_out"
         block_tiles: [2, 4]
         packer: "PackUntilize"

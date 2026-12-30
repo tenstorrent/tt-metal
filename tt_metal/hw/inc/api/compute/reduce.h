@@ -48,9 +48,13 @@ namespace ckernel {
  *   - `REDUCE_SCALAR`: the scalar result is at face-0 `[0, 0]`; every other datum in the tile is zero.
  *   - `REDUCE_ROW`:    each row's reduced value is at column 0 of that row; every other datum in the tile is zero.
  *   - `REDUCE_COL`:    each column's reduced value is at row 0 of that column; every other datum in the tile is zero.
- * Exception: on Quasar with `dense_tiles`, a `REDUCE_ROW` max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
- * NOTE: On Quasar with `dense_tiles`, pack reads Dest according to `ocb`, so `ocb` must use the dense output tile shape.
- * That is 1x32 for `REDUCE_COL` (16x16 for one face column inputs), 32x16 for `REDUCE_ROW` (16x16 under 32 rows) and 16x16 for `REDUCE_SCALAR`.
+ * Exception: on Quasar, a `dense_tiles` `REDUCE_ROW` max on 32 wide tiles under 8 rows leaves -inf, not zero, in the unused rows.
+ * NOTE: On Quasar with `dense_tiles`, `ocb` must use the output tile shape, since pack reads Dest according to it:
+ *   - `REDUCE_SCALAR`: 1x16.
+ *   - `REDUCE_ROW`:    same as an Nx16 input; 16x16 for 32 wide inputs (32x16 for 32x32).
+ *   - `REDUCE_COL`:    same as an Nx16 input; 1x32 for 32 wide inputs.
+ * NOTE: On Quasar, `REDUCE_SCALAR` into a 1x16 tile, or a 16 wide tile of up to 8 rows, zeroes the DST row 128 rows past the start
+ * of the result tile. Do not keep live data there.
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
  *

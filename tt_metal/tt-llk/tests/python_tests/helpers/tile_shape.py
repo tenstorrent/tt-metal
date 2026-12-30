@@ -123,16 +123,17 @@ def reduce_dense_output_tile_dims(
     """Tile dims of the tiny output tile of a reduce written with dense tiles (Quasar DENSE_TILES).
 
     input                COL    ROW    SCALAR
-    1x32 .. 16x32        1x32   16x16  16x16
-    32x32                1x32   32x16  16x16
-    16x16                16x16  16x16  16x16
-    32x16                16x16  32x16  16x16
+    Nx16                 Nx16   Nx16   1x16
+    1x32 .. 16x32        1x32   16x16  1x16
+    32x32                1x32   32x16  1x16
     """
     from .llk_params import ReduceDimension
 
     rows, cols = tile_dims
+    if reduce_dim == ReduceDimension.Scalar:
+        return (1, 16)
+    if cols <= 16:
+        return (rows, cols)
     if reduce_dim == ReduceDimension.Column:
-        return (1, 32) if cols > 16 else (16, 16)
-    if reduce_dim == ReduceDimension.Row:
-        return (32, 16) if rows > 16 else (16, 16)
-    return (16, 16)
+        return (1, 32)
+    return (32, 16) if rows > 16 else (16, 16)

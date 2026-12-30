@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Callable, Iterable, Iterator, Mapping
 
-from helpers.chip_architecture import get_chip_architecture
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.llk_params import ReduceDimension
 from helpers.logger import logger
+from helpers.tile_constants import TINY_NX16_TILE_SIZES
 from helpers.tile_shape import reduce_dense_output_tile_dims
 
 from .arch_common import _get_parser
@@ -50,6 +51,13 @@ def _sfpu_operations(node: dict) -> list[str]:
         "TernarySfpu": parser.TERNARY_SFPU_OPS,
     }
     return sorted(op.name for op in supported_ops[node["type"]])
+
+
+def _operand_tile_dims(node: dict) -> tuple[tuple[int, int], ...]:
+    shapes = set(SUPPORTED_TILE_SIZES)
+    if get_chip_architecture() == ChipArchitecture.QUASAR:
+        shapes.update(TINY_NX16_TILE_SIZES)
+    return tuple(sorted(shapes))
 
 
 def _operand_formats(_node: dict) -> list[str]:
@@ -94,9 +102,7 @@ SWEEP_PARAMETERS: dict[str, dict[str, SweepParameter]] = {
     },
     "operand": {
         "format": SweepParameter(all_values=_operand_formats),
-        "tile_dims": SweepParameter(
-            value_type=tuple, all_values=tuple(sorted(SUPPORTED_TILE_SIZES))
-        ),
+        "tile_dims": SweepParameter(value_type=tuple, all_values=_operand_tile_dims),
     },
 }
 

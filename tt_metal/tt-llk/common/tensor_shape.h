@@ -194,6 +194,34 @@ constexpr TensorShape tensor_shape_from_tile_dims(const std::uint32_t tile_r_dim
 }
 
 /**
+ * @brief Get the output tile shape of a Quasar reduce with DENSE_TILES.
+ *
+ * REDUCE_SCALAR: 1x16. REDUCE_ROW and REDUCE_COL of an Nx16 tile: the input shape. For Nx32 tiles REDUCE_COL gives 1x32 and
+ * REDUCE_ROW gives one 16x16 face per input face row.
+ *
+ * @tparam ReduceDimT: ckernel::ReduceDim from the arch's llk_defs.h, a template so that this header stays arch independent.
+ * @param reduce_dim: Reduction dimension.
+ * @param tensor_shape: Shape of the reduced (input) tile.
+ */
+template <typename ReduceDimT>
+constexpr TensorShape reduce_dense_output_tensor_shape(const ReduceDimT reduce_dim, const TensorShape tensor_shape)
+{
+    if (reduce_dim == ReduceDimT::REDUCE_SCALAR)
+    {
+        return TensorShape {1, MAX_FACE_C_DIM, 1, 1};
+    }
+    if (tensor_shape.num_faces_c_dim == 1)
+    {
+        return tensor_shape;
+    }
+    if (reduce_dim == ReduceDimT::REDUCE_COL)
+    {
+        return TensorShape {1, MAX_FACE_C_DIM, 1, MAX_NUM_FACES_C_DIM};
+    }
+    return TensorShape {MAX_FACE_R_DIM, MAX_FACE_C_DIM, tensor_shape.num_faces_r_dim, 1};
+}
+
+/**
  * @brief Returns whether Input 0 (SrcB) and Input 1 (SrcA) form a supported matmul TensorShape pair.
  *
  * @param src_b_shape: Input 0/SrcB tile shape.

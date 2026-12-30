@@ -124,6 +124,12 @@ _matmul_checks = [
     MATMUL_OPERAND_DIMS,
     forced_unpackers("MatmulUnpacker"),
     MATMUL_INNER_TILE_DIMS,
+    reject(
+        lambda s, a, b: a is not None
+        and a.tile_shape.total_col_dim() == 16
+        and a.tile_shape.total_row_dim() < 16,
+        "Quasar matmul in0 tiles shorter than 16 rows must be 32 wide",
+    ),
 ]
 
 _experimental_unpacker_checks = [
@@ -160,6 +166,11 @@ UNPACKER_MAP = {
             NO_TRANSPOSE,
             _block_divides_width,
             NO_UNPACK_TO_DEST,
+            reject(
+                lambda s, a, b: a.tile_shape.total_num_faces() == 1
+                and a.tile_shape.face_r_dim < 16,
+                "Quasar unpack tilize of one-face tiles needs 16-row faces",
+            ),
         ],
     ),
     "UnpackerAB": (

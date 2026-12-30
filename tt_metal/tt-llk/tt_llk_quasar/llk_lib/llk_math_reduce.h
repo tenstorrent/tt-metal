@@ -265,7 +265,7 @@ inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, c
 {
     // For face_r_dim < 8, dest will be sparse with faces placed every 8 rows.
     // For face_r_dim >= 8, dest in a dense manner faces placed every tensor_shape.face_r_dim rows
-    // DENSE_TILES always places the result faces every 8 rows, as the 1-row output tile is packed.
+    // DENSE_TILES always places the result faces every 8 rows: only Nx32 inputs have a second one, and their output is 1x32.
     const std::uint16_t dest_face_incr =
         static_cast<std::uint16_t>((DENSE_TILES || tensor_shape.face_r_dim < (FACE_R_DIM >> 1)) ? MAX_FPU_ROWS : tensor_shape.face_r_dim);
 
@@ -366,6 +366,10 @@ inline void _llk_math_reduce_scalar_addrmod_(const MathFidelitySchedule fidelity
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_2);
 }
 
+// Scalar reduce scratch row for 8-row result tiles, which cannot hold it: past the 16 result tiles of a full Dest.
+// Row 0 of the result cannot be the scratch: it holds the running result when several calls accumulate into one tile.
+constexpr std::uint8_t REDUCE_SCALAR_FAR_SCRATCH_ROW = 2 * MAX_TILES_IN_HALF_DEST * MAX_FPU_ROWS;
+
 /**
  * @brief Sets up mop config for reduce scalar operations.
  *
@@ -379,12 +383,15 @@ inline void _llk_math_reduce_scalar_addrmod_(const MathFidelitySchedule fidelity
  *
  * @tparam POOL_TYPE: Type of reduce pool op, values = <MAX/SUM/AVG>
  * @tparam EN_32BIT_DEST: Use the active destination addressing mode when clearing the scratch row.
+ * @tparam SCRATCH_DST_ADDR: Scratch row relative to the result tile: the first pool goes there and the row is zeroed afterwards.
  * @param fidelity: Phase schedule for the original source operands.
  * @param final_fidelity: Phase schedule for the final pool, whose SrcA is copied back from dest.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param num_tiles: Input tiles each run of the MOP folds into the result; only the last one is followed by the finishing steps.
  */
-template <PoolType POOL_TYPE, bool EN_32BIT_DEST>
-inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidelity, const MathFidelitySchedule final_fidelity, const TensorShape& tensor_shape)
+template <PoolType POOL_TYPE, bool EN_32BIT_DEST, std::uint8_t SCRATCH_DST_ADDR>
+inline void _llk_math_reduce_scalar_mop_config_(
+    const MathFidelitySchedule fidelity, const MathFidelitySchedule final_fidelity, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     constexpr std::uint32_t MOP_OUTER_LOOP    = 1;
     constexpr std::uint32_t MOP_INNER_LOOP    = 1;
@@ -402,31 +409,27 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
         0,
         [tensor_shape, NUM_FIDELITY_PHASES, FINAL_FIDELITY_PHASES]
         {
-            // Set up a dest addr to output temp results into, has to be less than 16 (to not write into next tile)
-            // but also has to be greater than 0 (where results are expected)
-            constexpr std::uint32_t scratch_dst_addr = 8;
-
-            // Pool all faces together (default 4 faces), this will generate 1x16 row of result at dst index scratch_dst_addr
+            // Pool all faces together (default 4 faces), this will generate 1x16 row of result at dst index SCRATCH_DST_ADDR
             // No src/dest counters are incremented
             for (std::uint32_t face = 0; face < static_cast<std::uint32_t>(tensor_shape.total_num_faces() - 1); face++)
             {
                 for (std::uint32_t fid_phase_idx = 0; fid_phase_idx < NUM_FIDELITY_PHASES; fid_phase_idx++)
                 {
-                    tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, scratch_dst_addr>();
+                    tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
                 }
-                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, scratch_dst_addr>();
+                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
             }
 
             for (std::uint32_t fid_phase_idx = 0; fid_phase_idx < NUM_FIDELITY_PHASES; fid_phase_idx++)
             {
-                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, scratch_dst_addr>();
+                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
             }
-            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, scratch_dst_addr>();
+            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
 
             // Only SrcB transpose can be done from Math
             // Rows [16:31] of SrcB are transposed, then written back into rows [32:47] of SrcB
             // Following will move 1x16 pool result to SrcB to be transposed into 16 rows
-            TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, scratch_dst_addr);
+            TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, SCRATCH_DST_ADDR);
 
 #pragma GCC unroll 4
             for (const auto row : fpu_row_offsets<FACE_R_DIM>())
@@ -435,7 +438,7 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
             }
 
             // zero out scratch in dest
-            TTI_ZEROACC(p_zeroacc::CLR_SPECIFIC, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, scratch_dst_addr);
+            TTI_ZEROACC(p_zeroacc::CLR_SPECIFIC, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, SCRATCH_DST_ADDR);
 
             for (std::uint32_t fid_phase_idx = 0; fid_phase_idx < FINAL_FIDELITY_PHASES; fid_phase_idx++)
             {
@@ -446,10 +449,39 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
             tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0>();
         });
 
+    const std::uint32_t last_tile_and_finish =
+        TT_OP_REPLAY(0 /*start_idx*/, replay_buf_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    if (num_tiles == 1)
+    {
+        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, last_tile_and_finish);
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
+    // Every tile but the last only pools into the scratch row and releases its SrcA faces and scaler.
+    const std::uint32_t pool_tile_len = tensor_shape.total_num_faces() * (NUM_FIDELITY_PHASES + 1) + 1;
+    load_replay_buf(
+        replay_buf_len,
+        pool_tile_len,
+        false,
+        0,
+        0,
+        [tensor_shape, NUM_FIDELITY_PHASES]
+        {
+            for (std::uint32_t face = 0; face < static_cast<std::uint32_t>(tensor_shape.total_num_faces()); face++)
+            {
+                for (std::uint32_t fid_phase_idx = 0; fid_phase_idx < NUM_FIDELITY_PHASES; fid_phase_idx++)
+                {
+                    tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
+                }
+                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, SCRATCH_DST_ADDR>();
+            }
+            TTI_SETRWC(p_setrwc::CLR_B, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F);
+        });
+
     ckernel_template temp(
-        MOP_OUTER_LOOP,
-        MOP_INNER_LOOP,
-        TT_OP_REPLAY(0 /*start_idx*/, replay_buf_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        num_tiles, MOP_INNER_LOOP, TT_OP_REPLAY(replay_buf_len, pool_tile_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_last_outer_loop_instr(last_tile_and_finish);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -460,11 +492,13 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam REDUCE_DIMENSION: Sets the reduce dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam EN_32BIT_DEST: Set to true when destination registers use 32-bit addressing.
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam DENSE_TILES: Write the result in the compact Dest layout of the tiny output tile,
- *         whatever the shape of the reduced tile. Pack with that output shape.
+ * @tparam DENSE_TILES: Write the result in the compact Dest layout of the tiny output tile.
+ *         Pack with the @ref reduce_dense_output_tensor_shape shape.
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param num_tiles: REDUCE_SCALAR only. Input tiles each @ref _llk_math_reduce_ call folds into its result, faster than one call
+ *        per tile. The unpacker must deliver that many tiles, each with its scaler, for every call.
  * @note On the unpack thread, pair with @ref _llk_unpack_reduce_init_ (T0); on the pack thread, pair with @ref _llk_pack_reduce_mask_config_ (T2).
  * @note @ref _llk_math_reduce_ runs the configured reduction with matching template args.
  * @note Pass the source register formats: for SUM/AVG, init lowers the fidelity to the highest one they can use and skips phases they
@@ -472,10 +506,13 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @note PoolType::MIN and PoolType::PROD are rejected here. Nothing reduces without this init, so
  *       that closes the whole FPU path to them.
  * @note Int8 scalar SUM/AVG is not supported because the partials saturate in SrcB. Use the SFPU reduce instead.
- * @note With DENSE_TILES, a REDUCE_ROW max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
+ * @note With DENSE_TILES, a REDUCE_ROW max on Nx32 tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
+ * @note A REDUCE_SCALAR whose output tile takes one 8-row Dest slot (DENSE_TILES, or a one-face input of up to 8 rows)
+ *       uses one Dest row 128 rows above the result as scratch and leaves it zero. Do not keep live data there.
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE, bool DENSE_TILES = false>
-inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape)
+inline void _llk_math_reduce_init_(
+    const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape, const std::uint32_t num_tiles = 1)
 {
     constexpr MathFidelity FIDELITY = POOL_TYPE == PoolType::MAX ? MathFidelity::LoFi : MATH_FIDELITY_TYPE;
     // There is no min-pool instruction - the FPU has GMPOOL (max) and GAPOOL (average/sum) - so MIN
@@ -494,7 +531,10 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     LLK_ASSERT(
         src_a_format != DataFormat::Int8 || REDUCE_DIMENSION != ReduceDim::REDUCE_SCALAR || POOL_TYPE == PoolType::MAX,
         "Int8 scalar SUM is not supported, partials do not fit back into source registers");
+    LLK_ASSERT(num_tiles == 1 || REDUCE_DIMENSION == ReduceDim::REDUCE_SCALAR, "Only scalar reduce takes several tiles per call");
     [[maybe_unused]] const auto fidelity = math_fidelity_schedule<FIDELITY>(src_a_format, src_b_format);
+    // With DENSE_TILES the Dest tiles are the output tiles.
+    const TensorShape dest_tile_shape = DENSE_TILES ? reduce_dense_output_tensor_shape(REDUCE_DIMENSION, tensor_shape) : tensor_shape;
 
     if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX)
     {
@@ -515,13 +555,18 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     {
         const auto final_fidelity = math_fidelity_schedule<FIDELITY>(dest_src_format<EN_32BIT_DEST>(src_a_format), src_b_format);
         _llk_math_reduce_scalar_addrmod_(fidelity, final_fidelity);
-        _llk_math_reduce_scalar_mop_config_<POOL_TYPE, EN_32BIT_DEST>(fidelity, final_fidelity, tensor_shape);
+        // A larger result tile keeps the scratch row to itself at row 8.
+        if (padded_tile_rows(dest_tile_shape) > MAX_FPU_ROWS)
+        {
+            _llk_math_reduce_scalar_mop_config_<POOL_TYPE, EN_32BIT_DEST, MAX_FPU_ROWS>(fidelity, final_fidelity, tensor_shape, num_tiles);
+        }
+        else
+        {
+            _llk_math_reduce_scalar_mop_config_<POOL_TYPE, EN_32BIT_DEST, REDUCE_SCALAR_FAR_SCRATCH_ROW>(fidelity, final_fidelity, tensor_shape, num_tiles);
+        }
     }
 
-    // Each face takes at least MAX_FPU_ROWS (8) Dest rows: face_r_dim >= 8 is dense, face_r_dim < 8 is sparse with one face per 8-row slot.
-    // DENSE_TILES: tiles are the output tiles, 16 rows per face row for REDUCE_ROW and 16 rows otherwise.
-    _set_tile_shape_idx_gpr_(
-        DENSE_TILES ? FACE_R_DIM * (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW ? tensor_shape.num_faces_r_dim : 1) : padded_tile_rows(tensor_shape));
+    _set_tile_shape_idx_gpr_(padded_tile_rows(dest_tile_shape));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
