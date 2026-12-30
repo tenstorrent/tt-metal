@@ -831,7 +831,7 @@ class WanPipeline(PipelineAPIMixin):
     ) -> ttnn.Tensor:
         """DBCache variant of `_step`: head -> (body | cached residual) -> tail per CFG branch."""
         ts = self.transformer_states[transformer_idx]
-        runner = ts.cache_runners[padded_sequence_length]
+        runner = self._last_cache_runners[transformer_idx]
 
         timestep, guidance_scale_tt = self._timestep_and_guidance(
             t=t, ts=ts, mask=mask, latents_batch_size=latents_batch_size, traced=traced
@@ -867,7 +867,11 @@ class WanPipeline(PipelineAPIMixin):
         )
 
     def _cache_runners(
-        self, cache_config: WanDBCacheConfig | DBCacheConfig | None, padded_sequence_length: int
+        self,
+        cache_config: WanDBCacheConfig | DBCacheConfig | None,
+        padded_sequence_length: int,
+        *,
+        persistent: bool = True,
     ) -> list[ExpertCacheRunner] | None:
         """Get (or build) the per-expert cache runners of a padded length for ``cache_config`` and
         reset their contexts.
@@ -875,7 +879,8 @@ class WanPipeline(PipelineAPIMixin):
         Returns ``None`` when caching is disabled. Runners are kept on the `TransformerState`s, one
         per padded length, and all of an expert's are rebuilt (releasing their traces) when the
         block split (Fn/Bn) or the TaylorSeer order changes; other knobs are host-side and take
-        effect immediately.
+        effect immediately. With ``persistent=False``, for an unconfigured size, the runners are
+        built for this call only and not kept; the call releases their buffers when it ends.
         """
         if cache_config is None:
             self._last_cache_runners = []
@@ -892,6 +897,11 @@ class WanPipeline(PipelineAPIMixin):
         runners = []
         for idx, ts in enumerate(self.transformer_states):
             expert_cfg = cache_config.for_expert(idx)
+            if not persistent:
+                runner = ExpertCacheRunner(ts.model, config=expert_cfg, name=("high_noise", "low_noise")[idx])
+                runner.reset()
+                runners.append(runner)
+                continue
             if any(
                 r.config.Fn_compute_blocks != expert_cfg.Fn_compute_blocks
                 or r.config.Bn_compute_blocks != expert_cfg.Bn_compute_blocks
@@ -1027,12 +1037,12 @@ class WanPipeline(PipelineAPIMixin):
             padded_sequence_length = self._padded_sequence_lengths[width, height]
 
         # DBCache: resolve the per-request config (None disables caching for this call) and
-        # start fresh cache contexts for both experts.
-        # The runners keep buffers per padded length and copy into them every step, so a new size
-        # runs without caching.
+        # start fresh cache contexts for both experts. The runners keep buffers per padded length,
+        # so a new size gets runners of its own that release their buffers when the call ends.
         cache_runners = self._cache_runners(
-            None if new_size else self._cache_config if cache_config is _UNSET else cache_config,
+            self._cache_config if cache_config is _UNSET else cache_config,
             padded_sequence_length,
+            persistent=not new_size,
         )
 
         negative_prompts = (
@@ -1236,6 +1246,9 @@ class WanPipeline(PipelineAPIMixin):
                 on_event(DenoiseStep(step=i + 1, total=num_inference_steps, sigma=self._solver.sigmas[i]))
 
         self._current_timestep = None
+        if new_size and cache_runners is not None:
+            for runner in cache_runners:
+                runner.release_buffers()
 
         sp_axis = ts.model.parallel_config.sequence_parallel.mesh_axis
         if self._max_tokens is None:
