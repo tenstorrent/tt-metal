@@ -335,10 +335,11 @@ def test_extract_resource_usage_per_core():
         assert usage.peak_l1 >= 0, "peak_l1 should be non-negative"
         assert usage.peak_total >= 0, "peak_total should be non-negative"
 
-        # Verify relationship: total should be sum of CB and L1
-        assert (
-            usage.peak_total == usage.peak_cb + usage.peak_l1
-        ), f"peak_total ({usage.peak_total}) should equal peak_cb ({usage.peak_cb}) + peak_l1 ({usage.peak_l1})"
+        # One op, so every kind peaks together: the total is the sum of the program-scope kinds and L1
+        assert usage.peak_total == usage.peak_cb + usage.peak_dataflow_buffer + usage.peak_scratchpad + usage.peak_l1, (
+            f"peak_total ({usage.peak_total}) should equal peak_cb ({usage.peak_cb}) + peak_dataflow_buffer "
+            f"({usage.peak_dataflow_buffer}) + peak_scratchpad ({usage.peak_scratchpad}) + peak_l1 ({usage.peak_l1})"
+        )
 
         # Should have some memory usage for this operation
         assert usage.peak_total > 0, "Expected non-zero memory usage for add operation"
