@@ -15,21 +15,30 @@ from types import ModuleType
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
-from models.demos.common.prefill.media.stub_keys import stub_key_tokens
+from models.demos.common.prefill.media.stub_keys import stub_key_tokens, stub_token_grid
 
 
 class StubEmbeddingReader:
     """``media_format`` is the model's stored-value module (``Header``, ``stored_nbytes``, ``embeddings``); ``kind``
-    is the media kind every value's header names.
+    is the media kind every value's header names. With ``token_grid`` each header also records the image's grid
+    (stub_token_grid), for a format whose Header takes one.
 
     Values are kept, least recently used dropped first beyond ``max_bytes``, so a repeated fetch costs a lookup rather
     than a fresh randn of the whole value. A view points into the cached buffer and stays valid until that key is
     evicted or ``close``.
     """
 
-    def __init__(self, media_format: ModuleType, hidden: int, max_bytes: int = 1 << 30, kind: str = "image"):
+    def __init__(
+        self,
+        media_format: ModuleType,
+        hidden: int,
+        max_bytes: int = 1 << 30,
+        kind: str = "image",
+        token_grid: bool = False,
+    ):
         self.media_format = media_format
         self.kind = kind
+        self.token_grid = token_grid
         self.hidden = hidden
         self.max_bytes = max_bytes
         self._values: OrderedDict[bytes, memoryview] = OrderedDict()
@@ -81,9 +90,9 @@ class StubEmbeddingReader:
         if cached is not None:
             self._values.move_to_end(media_key)
             return cached
-        fmt = self.media_format
-        buf = memoryview(bytearray(fmt.stored_nbytes(self._tokens(media_key), self.hidden)))
-        fmt.Header(self.kind).write(buf)
+        fmt, n = self.media_format, self._tokens(media_key)
+        buf = memoryview(bytearray(fmt.stored_nbytes(n, self.hidden)))
+        (fmt.Header(self.kind, stub_token_grid(n)) if self.token_grid else fmt.Header(self.kind)).write(buf)
         rows = fmt.embeddings(buf, self.hidden)
         gen = torch.Generator().manual_seed(int.from_bytes(hashlib.sha256(media_key).digest()[:7], "little"))
         rows[:] = (torch.randn(rows.shape, generator=gen) * 0.02).to(torch.bfloat16).view(torch.int16).numpy()

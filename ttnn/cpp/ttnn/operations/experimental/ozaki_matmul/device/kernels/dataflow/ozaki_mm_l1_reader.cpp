@@ -6,94 +6,67 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ozaki_k_padding.hpp"
 
 void kernel_main() {
-    // Per-core workload and buffer addresses.
-    const uint32_t input_addr = get_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(2);
-    const uint32_t residual_addr = get_arg_val<uint32_t>(3);
-    const uint32_t input_row_start = get_arg_val<uint32_t>(4);
-    const uint32_t num_row_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t col_start = get_arg_val<uint32_t>(6);
-    const uint32_t num_col_tiles = get_arg_val<uint32_t>(7);
+    // Per-core workload.
+    const uint32_t input_row_start = get_arg(args::input_row_start);
+    const uint32_t num_row_tiles = get_arg(args::num_row_tiles);
+    const uint32_t col_start = get_arg(args::col_start);
+    const uint32_t num_col_tiles = get_arg(args::num_col_tiles);
 #if USE_KSPLIT
-    const uint32_t col_group_idx = get_arg_val<uint32_t>(8);
-    const uint32_t num_col_groups = get_arg_val<uint32_t>(9);
+    const uint32_t col_group_idx = get_arg(args::col_group_idx);
+    const uint32_t num_col_groups = get_arg(args::num_col_groups);
+    const auto peer_xy = get_arg(args::peer_xy);
 #endif
 #if HAS_RESID
-    const uint32_t output_row_start = get_arg_val<uint32_t>(10);
+    const uint32_t output_row_start = get_arg(args::output_row_start);
 #endif
-    const uint32_t weight_batch_tile_base = get_arg_val<uint32_t>(11);
+    const uint32_t weight_batch_tile_base = get_arg(args::weight_batch_tile_base);
 #if HAS_BIAS
-    const uint32_t bias_batch_tile_base = get_arg_val<uint32_t>(12);
+    const uint32_t bias_batch_tile_base = get_arg(args::bias_batch_tile_base);
 #endif
 
     // Shape and slicing parameters.
-    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(0);
-    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(1);
-    constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
-    constexpr uint32_t num_slices_b = get_compile_time_arg_val(3);
-    constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(4);
-    constexpr uint32_t max_col_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t m_block_tiles = get_compile_time_arg_val(6);
-    constexpr uint32_t a_read_rows = get_compile_time_arg_val(7);
-    constexpr uint32_t k_tail = get_compile_time_arg_val(8);
+    constexpr uint32_t k_tiles_total = get_arg(args::k_tiles_total);
+    constexpr uint32_t n_tiles_total = get_arg(args::n_tiles_total);
+    constexpr uint32_t num_slices_a = get_arg(args::num_slices_a);
+    constexpr uint32_t num_slices_b = get_arg(args::num_slices_b);
+    constexpr uint32_t k_tiles_to_slice = get_arg(args::k_tiles_to_slice);
+    constexpr uint32_t max_col_tiles = get_arg(args::max_col_tiles);
+    constexpr uint32_t m_block_tiles = get_arg(args::m_block_tiles);
+    constexpr uint32_t a_read_rows = get_arg(args::a_read_rows);
+    constexpr uint32_t k_tail = get_arg(args::k_tail);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<9>();
-    constexpr auto weight_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
-    const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
-    const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
-
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto weight_accessor = TensorAccessor(tensor::weight);
 #if HAS_BIAS
-    constexpr auto bias_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
-    const auto bias_accessor = TensorAccessor(bias_accessor_args, bias_addr);
-    constexpr uint32_t next_arg_offset = bias_accessor_args.next_compile_time_args_offset();
-#else
-    (void)bias_addr;
-    constexpr uint32_t next_arg_offset = weight_accessor_args.next_compile_time_args_offset();
-#endif
-
-#if HAS_RESID
-    constexpr auto residual_accessor_args = TensorAccessorArgs<next_arg_offset>();
-    const auto residual_accessor = TensorAccessor(residual_accessor_args, residual_addr);
-#else
-    (void)residual_addr;
-#endif
-
-    // Circular buffer IDs matching OzakiMatmulL1ResidentProgramFactory.
-    constexpr uint32_t cb_input_a = 0;
-    constexpr uint32_t cb_weight_slices = 1;
-#if USE_KSPLIT
-    constexpr uint32_t cb_a_slices_all = 2;
-#endif
-#if HAS_BIAS
-    constexpr uint32_t cb_bias_raw = 3;
+    const auto bias_accessor = TensorAccessor(tensor::bias);
 #endif
 #if HAS_RESID
-    constexpr uint32_t cb_residual = 10;
+    const auto residual_accessor = TensorAccessor(tensor::residual);
 #endif
-
-    const uint32_t fp32_tile_bytes = get_local_cb_interface(cb_input_a).fifo_page_size;
-    const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
 
     Noc noc;
-    DataflowBuffer input_a_cb(cb_input_a);
-    DataflowBuffer weight_slices_cb(cb_weight_slices);
+    DataflowBuffer input_a_cb(dfb::input_a);
+    DataflowBuffer weight_slices_cb(dfb::weight_slices);
+    const uint32_t fp32_tile_bytes = input_a_cb.get_entry_size();
+    const uint32_t bf16_tile_bytes = weight_slices_cb.get_entry_size();
 #if USE_KSPLIT
-    DataflowBuffer a_slices_all_cb(cb_a_slices_all);
-    // Semaphore 0 (`free_sem`): incremented on peer cores when our `cb_a_slices_all` slot is ready to receive.
-    // Semaphore 1 (`data_sem`): incremented locally by each peer writer after it writes its K-slice segment.
-    const uint32_t free_sem_addr = get_semaphore(0);
-    volatile tt_l1_ptr uint32_t* data_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    DataflowBuffer a_slices_all_cb(dfb::a_slices_all);
+    // `free_sem`: incremented on peer cores when our `a_slices_all` slot is ready to receive.
+    // `data_sem`: incremented locally by each peer writer after it writes its K-slice segment.
+    Semaphore free_sem(sem::free_sem);
+    Semaphore data_sem(sem::data_sem);
 #endif
 #if HAS_BIAS
-    DataflowBuffer bias_raw_cb(cb_bias_raw);
+    DataflowBuffer bias_raw_cb(dfb::bias_raw);
 #endif
 #if HAS_RESID
-    DataflowBuffer residual_cb(cb_residual);
+    DataflowBuffer residual_cb(dfb::residual);
 #endif
 
     // Prologue: load all B weight slices for columns [col_start, col_start + num_col_tiles) into L1 once.
@@ -181,11 +154,11 @@ void kernel_main() {
         // Phase-1 slicing and peer-to-peer all-gather.
         a_slices_all_cb.reserve_back(num_slices_a * m_block_tiles * k_tiles_total);
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
-            const uint32_t peer_x = get_arg_val<uint32_t>(13 + 2 * peer_idx);
-            const uint32_t peer_y = get_arg_val<uint32_t>(14 + 2 * peer_idx);
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, free_sem_addr), 1);
+            const uint32_t peer_x = peer_xy[2 * peer_idx];
+            const uint32_t peer_y = peer_xy[2 * peer_idx + 1];
+            free_sem.up(noc, peer_x, peer_y, 1);
         }
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
 #endif
 
 #if HAS_RESID
@@ -208,7 +181,7 @@ void kernel_main() {
 #endif
 
 #if USE_KSPLIT
-        noc_semaphore_wait_min(data_sem, num_col_groups * (block_idx + 1));
+        data_sem.wait_min(num_col_groups * (block_idx + 1));
         a_slices_all_cb.push_back(num_slices_a * m_block_tiles * k_tiles_total);
 #else
         (void)block_idx;

@@ -6,10 +6,12 @@
 
 #include <iterator>
 #include <optional>
+#include <variant>
 
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 
 #include "impl/metal2_host_api/helpers.hpp"
+#include "impl/metal2_host_api/socket_bindings.hpp"
 
 namespace tt::tt_metal {
 
@@ -86,8 +88,15 @@ ProgramResources RegisterResources(
     for (const auto& parameter : spec.global_semaphore_parameters) {
         program_impl.register_global_semaphore_parameter(parameter.unique_id.get(), mesh_device);
     }
-    for (const auto& parameter : spec.advanced_options.mesh_socket_parameters) {
-        program_impl.register_mesh_socket_parameter(parameter.unique_id.get(), mesh_device, devices);
+    for (const SocketParameter& parameter : SocketParameters(spec)) {
+        TT_FATAL(
+            std::holds_alternative<experimental::MeshSocketParamName>(parameter.name) ||
+                devices.shape().mesh_size() == 1,
+            "HostDeviceSocketParameter '{}' is in a Program that runs on {} devices, but a host-device socket has one "
+            "endpoint core, on one device. Build the Program for the device of the socket.",
+            SocketParamString(parameter.name),
+            devices.shape().mesh_size());
+        program_impl.register_socket_parameter(parameter, mesh_device, devices);
     }
     resources.dfbs = RegisterDataflowBuffers(spec, collected, risc_masks, mesh_device.arch(), program_impl);
 
@@ -122,7 +131,8 @@ KernelResourceBindings ResolveKernelResourceBindings(
             resources.dfbs.relay_pipe_id,
             collected.dfb_by_name,
             resources.dfbs.id,
-            resources.dfbs.patterns),
+            resources.dfbs.patterns,
+            resources.dfbs.trisc_roles),
         .semaphores = MakeSemaphoreBindingHandles(
             kernel_spec, collected.semaphore_binders, resources.semaphores.id, resources.semaphores.scope),
         .prefetcher_pipes = {}};

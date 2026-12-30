@@ -174,9 +174,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
-        // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
-        // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
-        // the INIT zone before the measured TILE_LOOP.
+        // SFPU uses ADDR_MOD_6/7 and does not overwrite the datacopy MOP's
+        // ADDR_MOD_0/1 or bank-0 programming, so both initializers are
+        // independent. L1_TO_L1 and MATH_ISOLATE also re-run them per tile
+        // (see TILE_LOOP); with unpack_to_dest only the SFPU init re-runs.
         _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
 
         if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
@@ -208,8 +209,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_math_wait_for_dest_available_();
                     }
+                    // Per-tile re-inits as in the WH/BH kernel. Neither waits on Dest, so L1_TO_L1 and MATH_ISOLATE
+                    // both run them and differ only in sync. Production ternary_sfpu_no_bcast_ttt.cpp also pays, per tile,
+                    // the llk_unpack_A_init in each copy_init, two more per-operand datacopy inits and three srcA
+                    // reconfigs; none of these are timed here.
                     if constexpr (!unpack_to_dest)
                     {
+                        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
                         for (std::uint32_t i = 0; i < OPERAND_TILES_PER_RESULT; ++i)
                         {
                             _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
@@ -220,6 +226,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                         _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                     }
+
+                    // With unpack_to_dest there is no datacopy, so this is the only per-tile re-init.
+                    _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
 
                     // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
                     // true_val=base+1, false_val=base+2, result written to base+SFPU_WHERE_OUT_TILE. Faces

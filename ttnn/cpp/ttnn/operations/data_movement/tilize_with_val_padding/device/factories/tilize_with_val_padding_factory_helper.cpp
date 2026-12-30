@@ -67,4 +67,14 @@ uint32_t get_packed_value(const Tensor& tensor, const PadValue& pad_value) {
         pad_value);
 }
 
+tt::DataFormat get_dfb_data_format(DataType dtype, tt::ARCH arch) {
+    const tt::DataFormat format = datatype_to_dataformat_converter(dtype);
+    // Quasar rejects UInt16 as a DFB format. The tilize kernels only move the 16-bit values, so Int16 holds them bit
+    // for bit, as in get_untilize_with_unpadding_dfb_data_format.
+    if (arch == tt::ARCH::QUASAR && format == tt::DataFormat::UInt16) {
+        return tt::DataFormat::Int16;
+    }
+    return format;
+}
+
 }  // namespace ttnn::prim::detail

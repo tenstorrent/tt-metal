@@ -5,14 +5,18 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_sigmoid_appx.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -85,35 +89,85 @@ inline void _calculate_sigmoid_group_() {
     _for_each_pair_<N>([&](int j) {
         TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + j, p_sfpu::LCONST_1, p_sfpu::LREG4 + j, 0 /*instr_mod1*/);
     });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG4 + j, p_sfpu::LREG0 + j, p_sfpnonlinear::RECIP_MODE);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPSTORE(p_sfpu::LREG0 + j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPNONLINEAR(p_sfpu::LREG4 + j, p_sfpu::LREG0 + j, p_sfpnonlinear::RECIP_MODE); });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPSTORE(p_sfpu::LREG0 + j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS); });
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 #else
     _for_each_pair_<N>([&](int j) {
         TT_SFPLOAD(p_sfpu::LREG0 + 2 * j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
     });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPMOV(p_sfpu::LREG0 + 2 * j, p_sfpu::LREG1 + 2 * j, 1 /*instr_mod1*/);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::EXP_MODE);
-    });
+    _for_each_pair_<N>([&](int j) { TT_SFPMOV(p_sfpu::LREG0 + 2 * j, p_sfpu::LREG1 + 2 * j, 1 /*instr_mod1*/); });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::EXP_MODE); });
     _for_each_pair_<N>([&](int j) {
         TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + 2 * j, p_sfpu::LCONST_1, p_sfpu::LREG1 + 2 * j, 0 /*instr_mod1*/);
     });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::RECIP_MODE);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPSTORE(p_sfpu::LREG0 + 2 * j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::RECIP_MODE); });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPSTORE(p_sfpu::LREG0 + 2 * j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS); });
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 #endif
 }
+
+/** @brief Sigmoid math policy, 1 / (1 + exp(-x)) on SFPNONLINEAR's EXP and RECIP modes; shared by Dest and SrcS. */
+struct SigmoidMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_recip(sfpi::approx_exp(-in) + 1.0f); }
+};
+
+/** @brief Math of op::Sigmoid on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sigmoid, LAYOUT> {
+    using type = SigmoidMath;
+};
+
+/**
+ * @brief Sigmoid of ROWS Dest rows in place, issued stage by stage; the stores advance Dest (ADDR_MOD_6).
+ *
+ * Same per-row sequence as @ref SigmoidMath::apply. Rows are independent, so each stage runs for every row before
+ * the next stage starts: a row's SFPNONLINEAR / SFPADD result is not read by the instruction that follows it.
+ */
+template <int ROWS, sfpi::DataLayout LAYOUT, typename... ROW>
+sfpi_inline void _sigmoid_rows_(ROW... v) {
+    static_assert(ROWS >= 1 && ROWS <= 4, "one LREG per row plus its exp input");
+    if constexpr (sizeof...(ROW) < ROWS) {
+        // Load the next row; the rows are function arguments, since an array of SFPU registers is not always
+        // kept out of memory.
+        const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>> in{};
+        _sigmoid_rows_<ROWS, LAYOUT>(v..., in.load(sizeof...(ROW)));
+    } else {
+        const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>> out{};
+        ((v = -v), ...);
+        ((v = sfpi::approx_exp(v)), ...);
+        ((v = v + 1.0f), ...);
+        ((v = sfpi::approx_recip(v)), ...);
+        (out.store(0, v), ...);  // each store steps Dest to the next row
+    }
+}
+
+/** @brief Dest sigmoid op type: @ref SigmoidMath four rows at a time (@ref _sigmoid_rows_), then the leftover rows. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        constexpr int GROUP = 4;
+#pragma GCC unroll 2
+        for (int d = 0; d < ITERATIONS / GROUP; d++) {
+            _sigmoid_rows_<GROUP, LAYOUT>();
+        }
+        if constexpr (ITERATIONS % GROUP != 0) {
+            _sigmoid_rows_<ITERATIONS % GROUP, LAYOUT>();
+        }
+    }
+};
 
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {

@@ -25,6 +25,11 @@ class VisionModelArgs(ModelArgs):
     # (set below) shard exactly at TP=8, so only the base check needs relaxing.
     SUPPORTS_KV_REPLICATION = True
 
+    def _set_params_from_dict(self, config):
+        if not config.get("intermediate_size") and config.get("moe_intermediate_size"):
+            config = {**config, "intermediate_size": config["moe_intermediate_size"]}
+        super()._set_params_from_dict(config)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -137,12 +142,11 @@ class VisionModelArgs(ModelArgs):
         return layer_prefix + module_map[module_name]
 
     def reference_vision_model(self, depth=None):
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration as AutoModelForCausalLM
+        from transformers import AutoConfig, AutoModelForImageTextToText
 
-        print("Loading Qwen3.5 model: ", AutoModelForCausalLM)
-        config = AutoModelForCausalLM.config_class.from_pretrained(self.CKPT_DIR)
+        config = AutoConfig.from_pretrained(self.CKPT_DIR)
         config.vision_config.depth = depth if depth is not None else config.vision_config.depth
-        model = AutoModelForCausalLM.from_pretrained(self.CKPT_DIR, config=config)
+        model = AutoModelForImageTextToText.from_pretrained(self.CKPT_DIR, config=config)
         return model.model.visual
 
     def reference_vision_block(self, layer_num=0):

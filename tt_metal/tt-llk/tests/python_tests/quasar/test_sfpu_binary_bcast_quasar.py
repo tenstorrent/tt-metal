@@ -32,6 +32,8 @@ from helpers.param_config import (
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -113,6 +115,12 @@ def _format_variants():
         )
         if variant.unpack_to_dest and not variant.unpacks_fp32_into_16bit_dest
     ]
+
+
+def _variant(formats, dest_acc, unpack_to_dest):
+    return select_quasar_sfpu_variant(
+        _format_variants(), formats, dest_acc, unpack_to_dest
+    )
 
 
 def _dest_tiles(kernel: str, data_format: DataFormat, seed: int) -> list:
@@ -258,30 +266,32 @@ def _run_sfpu_bcast(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_format_variants(),
+    **quasar_sfpu_variant_axes(_format_variants()),
     kernel=["col_full", "col_rows_0_15", "col_band"],
     binop=["add", "sub", "mul"],
 )
-def test_sfpu_binary_bcast_col_quasar(format_variant, kernel, binop):
+def test_sfpu_binary_bcast_col_quasar(formats, dest_acc, unpack_to_dest, kernel, binop):
     """ADD / SUB / MUL against column 0 of a second Dest tile, over the whole tile, over rows
     0..15 only, and over one 4-row band. The two partial forms are checked over all 32 rows,
     so the rows outside their range must come back as staged."""
-    _run_sfpu_bcast(kernel, format_variant, binop=binop)
+    _run_sfpu_bcast(kernel, _variant(formats, dest_acc, unpack_to_dest), binop=binop)
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_format_variants()[:1],
+    **quasar_sfpu_variant_axes(_format_variants()[:1]),
     bands=[(0, 0), (0, 3), (3, 0), (2, 1)],
 )
-def test_sfpu_binary_bcast_col_band_indices_quasar(format_variant, bands):
+def test_sfpu_binary_bcast_col_band_indices_quasar(
+    formats, dest_acc, unpack_to_dest, bands
+):
     """sfpu_*_bcast_col_band addresses the data band and the column band independently: band b
     of the data tile takes column 0 of the column tile's band b', for every combination the
     Compute API range check allows."""
     data_band, bcast_band = bands
     _run_sfpu_bcast(
         "col_band",
-        format_variant,
+        _variant(formats, dest_acc, unpack_to_dest),
         binop="sub",
         data_band=data_band,
         bcast_band=bcast_band,
@@ -290,29 +300,33 @@ def test_sfpu_binary_bcast_col_band_indices_quasar(format_variant, bands):
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_format_variants(),
+    **quasar_sfpu_variant_axes(_format_variants()),
     kernel=[
         "normalize_col",
         "residual_normalize_col",
         "normalize_scalar",
     ],
 )
-def test_sfpu_normalize_bcast_quasar(format_variant, kernel):
+def test_sfpu_normalize_bcast_quasar(formats, dest_acc, unpack_to_dest, kernel):
     """(data - mean) * inv_std with column-vector statistics, with a residual folded in, and
     with scalar statistics taken from element [0, 0]."""
-    _run_sfpu_bcast(kernel, format_variant)
+    _run_sfpu_bcast(kernel, _variant(formats, dest_acc, unpack_to_dest))
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_format_variants(),
+    **quasar_sfpu_variant_axes(_format_variants()),
     checked_tile=[0, 1],
 )
-def test_sfpu_normalize_bcast_col_two_tiles_quasar(format_variant, checked_tile):
+def test_sfpu_normalize_bcast_col_two_tiles_quasar(
+    formats, dest_acc, unpack_to_dest, checked_tile
+):
     """Two data tiles normalised in place against one pair of statistics broadcasts; each
     variant packs back one of them."""
     _run_sfpu_bcast(
-        "normalize_col_two_tiles", format_variant, checked_tile=checked_tile
+        "normalize_col_two_tiles",
+        _variant(formats, dest_acc, unpack_to_dest),
+        checked_tile=checked_tile,
     )
 
 
@@ -337,11 +351,15 @@ def _poison_unread_lanes(tile: torch.Tensor, kernel: str) -> torch.Tensor:
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_format_variants(),
+    **quasar_sfpu_variant_axes(_format_variants()),
     kernel=["col_full", "normalize_col", "normalize_scalar"],
 )
-def test_sfpu_bcast_col_nonfinite_ignored_lanes_quasar(format_variant, kernel):
+def test_sfpu_bcast_col_nonfinite_ignored_lanes_quasar(
+    formats, dest_acc, unpack_to_dest, kernel
+):
     """A nonfinite value in a lane the broadcast discards must leave the output finite: the
     fold clears those lanes bitwise, where a multiply by a 0/1 mask would make Inf * 0 a NaN
     and the rotate-and-OR would then spread it across the row."""
-    _run_sfpu_bcast(kernel, format_variant, poison_stats=True)
+    _run_sfpu_bcast(
+        kernel, _variant(formats, dest_acc, unpack_to_dest), poison_stats=True
+    )

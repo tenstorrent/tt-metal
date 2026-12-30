@@ -248,15 +248,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // interm0 entry size follows interm0_data_format, not the output dtype.
     const auto interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    // Whether the cross-block reload of Float32 partials unpacks straight to DEST (see the unpack_modes
-    // setup of the compute kernel below).
-    //
-    // Not on Quasar: there unpack-to-dest is a mode of the whole compute kernel (UnpackToDestEn), not
-    // of one buffer. In that mode DEST is not cleared after each pack, and matmul_block adds into DEST,
-    // so each result would add onto the previous one. On Quasar the partials are reloaded through SrcA
-    // instead.
+    // Quasar cannot reposition the reload alias's read pointer, so fused bias still uses SrcA (#67010).
     const bool reload_partials_to_dest =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !is_quasar;
+        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !(is_quasar && use_bias);
 
     // The fused bias add reads the partials buffer as an FPU operand (SrcA), so UnpackToDest cannot be
     // set on it directly when bias is present. When the reload also unpacks to DEST
@@ -878,7 +872,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
         // UnpackToDest, it is routed through SrcA and rounded to TF32 (10 mantissa bits), so the fp32
         // partial loses precision on every block boundary. The flag goes on the reload alias when the
         // fused bias forces a separate SrcA view of the partials buffer (see bias_reload_alias), else on
-        // the partials buffer itself. Quasar does not set the flag (see reload_partials_to_dest).
+        // the partials buffer itself. Quasar skips the flag only for fused bias.
         if (fp32_dest_acc_en) {
             const DFBSpecName& marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {

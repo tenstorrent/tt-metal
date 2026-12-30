@@ -9,6 +9,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -127,6 +129,79 @@ sfpi_inline sfpi::vFloat calculate_log_body(
 
     return result;
 }
+
+namespace detail {
+
+// The base scale as calculate_log_body takes it; the rows read it from vConstFloatPrgm3.
+struct LogSetup {
+    std::uint32_t log_base_scale_factor;
+};
+
+// setup() of LogMath: it takes the base scale only with HAS_BASE_SCALING.
+template <bool HAS_BASE_SCALING>
+struct LogSetupOf {
+    sfpi_inline static LogSetup setup() { return {0}; }
+};
+template <>
+struct LogSetupOf<true> {
+    sfpi_inline static LogSetup setup(const std::uint32_t log_base_scale_factor) {
+        // Prgm3 holds the base scale, 1 / ln(base) as fp32 bits, that calculate_log_body multiplies by.
+        sfpi::vConstFloatPrgm3 = sfpi::as<sfpi::vFloat>(sfpi::vUInt(log_base_scale_factor));
+        return {log_base_scale_factor};
+    }
+};
+
+}  // namespace detail
+
+// Log math (natural, with base, log2). With HAS_BASE_SCALING, setup() programs vConstFloatPrgm3 (LREG11): it holds the
+// base scale instead of -1.0 until _init_sfpu_config_reg_ runs again.
+template <bool FAST_APPROX, bool HAS_BASE_SCALING, bool IS_FP32, bool IS_BASE_TWO = false>
+struct LogMath : detail::LogSetupOf<HAS_BASE_SCALING> {
+    using value_type = sfpi::vFloat;
+    using Setup = detail::LogSetup;
+
+    static void init_op() {
+        const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
+        const float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
+        // e represents k << 23 rather than k, so pre-fold the 2^(-23) factor into
+        // the constant used for the final exponent contribution.
+        sfpi::vConstFloatPrgm0 = LOG_TWO * TWO_TO_M23;
+
+        if constexpr (IS_FP32) {
+            // Stored separately because the tuned fp32 m^3 and m^4 coefficients are
+            // no longer the shared exact 1/3 and -1/4 values used in the bf16 path.
+            sfpi::vConstFloatPrgm1 = -0x1.00001ap-2f;
+            sfpi::vConstFloatPrgm2 = 0x1.555572p-2f;
+        } else {
+            // Horner coefficients used by bf16 polynomial
+            sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
+            sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        sfpi::vFloat result =
+            calculate_log_body<FAST_APPROX, HAS_BASE_SCALING, IS_FP32, IS_BASE_TWO>(in, setup.log_base_scale_factor);
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+// Math of op::Log, op::LogWithBase and op::Log2: the fp32 polynomial on the F32 layout, else the bfloat16 one.
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::Log<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, false /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32>;
+};
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::LogWithBase<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32>;
+};
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::Log2<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32, true /*IS_BASE_TWO*/>;
+};
 
 template <
     bool APPROXIMATION_MODE,

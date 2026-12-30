@@ -15,6 +15,7 @@ import ttnn
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import KimiK3VisionModel
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    CI_MARK,
     LOUDBOX_SHAPE,
     ON_SIMULATOR,
     REAL_MARK,
@@ -32,6 +33,7 @@ TESTS_DIR = Path(__file__).parent
 
 
 def pytest_configure(config):
+    config.addinivalue_line("markers", f"{CI_MARK}: run by CI, with real weights (`CI` in common.py)")
     config.addinivalue_line("markers", f"{SIMULATOR_MARK}: sized for ttsim (`SIMULATOR` in common.py)")
     config.addinivalue_line("markers", f"{SYNTHETIC_MARK}: runs with random weights (`SYNTHETIC` in common.py)")
     config.addinivalue_line("markers", f"{REAL_MARK}: runs with the checkpoint's weights (`REAL` in common.py)")

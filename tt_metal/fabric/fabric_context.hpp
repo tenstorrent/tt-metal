@@ -74,6 +74,7 @@ public:
     bool is_wrap_around_mesh(MeshId mesh_id) const;
     tt::tt_fabric::Topology get_fabric_topology() const { return topology_; }
     bool is_2D_routing_enabled() const { return is_2D_routing_enabled_; }
+    bool is_all_to_all_routing_enabled() const { return is_all_to_all_routing_enabled_; }
     bool is_bubble_flow_control_enabled() const { return bubble_flow_control_enabled_; }
     // Whether the ring along this direction's axis of the node's mesh needs protected (bubble) flow control: a torus
     // or ring axis, or, on an express mesh, an axis whose express chords close a protected ring. Says nothing about a
@@ -189,6 +190,7 @@ private:
     FabricRouterConfig router_config_{};
 
     bool is_2D_routing_enabled_ = false;
+    bool is_all_to_all_routing_enabled_ = false;
     bool bubble_flow_control_enabled_ = false;
     bool is_ubb_galaxy_ = false;
 

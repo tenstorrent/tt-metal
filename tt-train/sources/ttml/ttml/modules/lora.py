@@ -4,7 +4,7 @@
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,7 +13,13 @@ import numpy as np
 import ttnn
 import ttml
 
-from ttml.common.utils import NON_SEQ_ITERABLES, validate_positive_int
+from ttml.common.utils import (
+    NON_SEQ_ITERABLES,
+    is_positive_finite,
+    validate_lora_dropout_and_rslora,
+    validate_names,
+    validate_positive_int,
+)
 from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
@@ -22,6 +28,7 @@ from .linear import (
     RowParallelLinear,
     gather_features,
     replicate_for_tp,
+    row_segments,
     shard_features,
     sum_tp_partials,
 )
@@ -110,6 +117,46 @@ class LoraConfig:
     verbose: bool = False
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
 
+    def __post_init__(self) -> None:
+        self._validate()
+
+    def _validate(self) -> None:
+        self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
+        if not is_positive_finite(self.alpha):
+            raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
+        self.alpha = float(self.alpha)
+        self.lora_dropout = validate_lora_dropout_and_rslora(self.lora_dropout, self.use_rslora, prefix="LoraConfig.")
+        for flag_name in ("is_bias_trainable", "verbose"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"LoraConfig.{flag_name} must be bool, got {type(getattr(self, flag_name)).__name__}")
+        self.target_modules = list(
+            validate_names(
+                self.target_modules, source="LoraConfig.target_modules", item_desc="regex strings", reject_non_seq=True
+            )
+        )
+        self.trainable_modules = list(
+            validate_names(
+                self.trainable_modules,
+                source="LoraConfig.trainable_modules",
+                item_desc="module name substrings",
+                reject_non_seq=True,
+            )
+        )
+        if not isinstance(self.target_blocks, Mapping):
+            raise TypeError(f"LoraConfig.target_blocks must be a mapping, got {type(self.target_blocks).__name__}")
+        validated_blocks: dict[str, LoraBlocks] = {}
+        for pattern, layer_blocks in self.target_blocks.items():
+            if not isinstance(pattern, str):
+                raise TypeError(f"LoraConfig.target_blocks keys must be str, got {type(pattern).__name__}")
+            if not pattern:
+                raise ValueError("LoraConfig.target_blocks keys must be non-empty strings")
+            if not isinstance(layer_blocks, LoraBlocks):
+                raise TypeError(
+                    f"LoraConfig.target_blocks[{pattern!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}"
+                )
+            validated_blocks[pattern] = layer_blocks
+        self.target_blocks = validated_blocks
+
 
 def _create_lora_A(in_features: int, rank: int, mapper=None):
     """Initialize LoRA A (down-projection) with kaiming uniform, shape (1, 1, rank, in_features)."""
@@ -170,6 +217,20 @@ def _validate_lora_blocks(blocks: LoraBlocks, out_features: int) -> None:
         raise TypeError(f"blocks must be a LoraBlocks or None, got {type(blocks).__name__}")
     if sum(blocks.rows) != out_features:
         raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {out_features}")
+
+
+def _check_blocks_are_the_segments(blocks: LoraBlocks, weight: Parameter, tp: int = 1) -> None:
+    """``blocks`` must be the row segments the layer's weight declares, if it declares any: other rows would give
+    each projection's adapter another projection's rows. Split over ``tp`` > 1 devices the layer must declare them,
+    since they say how its rows sit per device."""
+    declared = row_segments(weight)
+    segments = tuple(size for _, size in declared) if declared is not None else None
+    if (tp > 1 or segments is not None) and segments != blocks.rows:
+        split = f": split over {tp} devices, that is how its rows sit per device" if tp > 1 else ""
+        raise ValueError(
+            f"LoraBlocks rows {blocks.rows} need the layer to declare the same fused_segments (it declares "
+            f"{segments}){split}"
+        )
 
 
 def _block_diagonal(lora_B, constants: tuple | None):
@@ -237,6 +298,7 @@ class LoraLinear(AbstractModuleBase):
         self._block_constants = None
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
+            _check_blocks_are_the_segments(blocks, self.weight)
             slots = sum(blocks.adapted)
             self._block_constants = _block_constants(blocks, config.rank, shared)
 
@@ -247,6 +309,7 @@ class LoraLinear(AbstractModuleBase):
 
         self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
+        self.lora_A.checkpoint_layout = lora_a_layout(self.weight)
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
         # A base layer copied across a mesh axis whose devices each see part of the data has partial gradients there
         # (ttml.parallel.mark_partial); the adapters see the same part, so theirs are partial too.
@@ -309,13 +372,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
             tp = ttml.mesh().axis_size(self.axis_name)
-            declared = lora_b_layout(self.weight).get("fused")
-            segments = tuple(int(s) for s in declared[1]) if declared is not None else None
-            if (tp > 1 or segments is not None) and segments != blocks.rows:
-                raise ValueError(
-                    f"LoraBlocks rows {blocks.rows} on a column-parallel layer split over {tp} devices need the layer "
-                    f"to declare the same fused_segments (it declares {segments}): that is how its rows sit per device"
-                )
+            _check_blocks_are_the_segments(blocks, self.weight, tp)
             if any(rows % tp for rows in blocks.rows):
                 raise ValueError(f"LoraBlocks rows {blocks.rows} do not split evenly over {tp} devices")
             slots = sum(blocks.adapted)
@@ -455,19 +512,12 @@ class LoraModel(AbstractModuleBase):
                 f"use_rslora={config.use_rslora}, is_bias_trainable={config.is_bias_trainable}"
             )
 
-        # Validate config patterns and target_blocks before freezing any base parameter.
-        if isinstance(config.target_modules, NON_SEQ_ITERABLES) or not isinstance(config.target_modules, Iterable):
-            raise TypeError(
-                f"target_modules must be an iterable of regex strings, got {type(config.target_modules).__name__}"
-            )
-        if not isinstance(config.target_blocks, Mapping):
-            raise TypeError(f"target_blocks must be a mapping, got {type(config.target_blocks).__name__}")
+        # Re-validate config (it is mutable) and compile patterns before freezing any base parameter.
+        if not isinstance(config, LoraConfig):
+            raise TypeError(f"config must be a LoraConfig, got {type(config).__name__}")
+        config._validate()
         patterns = [re.compile(p) for p in config.target_modules]
-        blocks = []
-        for p, layer_blocks in config.target_blocks.items():
-            if not isinstance(layer_blocks, LoraBlocks):
-                raise TypeError(f"target_blocks[{p!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}")
-            blocks.append((re.compile(p), layer_blocks))
+        blocks = [(re.compile(p), layer_blocks) for p, layer_blocks in config.target_blocks.items()]
 
         if verbose:
             print("[LoRA] Freezing weights")

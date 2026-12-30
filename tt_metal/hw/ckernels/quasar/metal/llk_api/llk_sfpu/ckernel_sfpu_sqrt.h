@@ -7,11 +7,25 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Square root math policy, through SFPNONLINEAR's SQRT mode; shared by Dest and SrcS. */
+struct SqrtMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_sqrt(in); }
+};
+
+/** @brief Math of op::Sqrt on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sqrt, LAYOUT> {
+    using type = SqrtMath;
+};
 
 // Calculates SQRT for number of rows of output SFPU ops (Quasar = 2 rows)
 template <bool APPROXIMATION_MODE>

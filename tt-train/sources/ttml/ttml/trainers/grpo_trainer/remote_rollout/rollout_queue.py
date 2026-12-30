@@ -122,6 +122,7 @@ def _decode(body: bytes, num_generations: int) -> ScoredRolloutBatch:
             prompts=repeat_interleave(d["prompts"], num_generations),
             completions=d["completions"],
             logprobs=pad_logprobs(d["completions"], d["logprobs"], d["logprobs_width"]),
+            loss_mask=pad_logprobs(d["completions"], d["loss_mask"], d["logprobs_width"]) if "loss_mask" in d else None,
         ),
         rewards=np.asarray(d["rewards"], dtype=np.float32),
         reward_components={k: np.asarray(v, dtype=np.float32) for k, v in d["reward_components"].items()},
