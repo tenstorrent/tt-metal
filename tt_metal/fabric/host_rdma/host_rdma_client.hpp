@@ -161,8 +161,7 @@ public:
     size_t try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences);
     // Whether the writes behind `fence` have landed on this chip, its destination. Touches nothing posting changes.
     bool landed(const LinkFence& fence) const;
-    // Counts transfers from 0 again, and catches up with what other clients have posted. Only after
-    // HostRdmaService::clear_transfers.
+    // Counts transfers from 0 again. Only after HostRdmaService::clear_transfers.
     void restart_transfers();
 
     // Whether the service has taken every posted request.
@@ -188,7 +187,6 @@ private:
         uint32_t room() const { return service_abi::QUEUE_DEPTH - (produced - consumed); }
     };
     Channel& channel(uint32_t entry);
-    void read_positions(uint32_t entry, Channel& ch) const;
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
     DomainCompletions domain_completions(const WriteRequest& request) const;
     // Where a write is counted: by its flow, or in a transfer by its link.

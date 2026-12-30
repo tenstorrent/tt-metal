@@ -481,28 +481,6 @@ protected:
             writes += transfer.size();
         }
         client.drain();
-
-        // The owner's client goes on after what the other posted.
-        for (const auto& chip : chips_) {
-            service(chip).clear_transfers();
-        }
-        const Chip& dst = chips_.at(1);
-        reset_destination(dst, words);
-        const auto data = pattern(words, seed++);
-        write_l1(src, l1_base_ + kSrcOffset, data);
-        const WriteRequest request{
-            .src = {src.core, l1_base_ + kSrcOffset},
-            .dst = dst.node,
-            .dst_at = {dst.core, l1_base_ + kDataOffset},
-            .size = static_cast<uint32_t>(words * sizeof(uint32_t))};
-        for (uint32_t link = 0; link < sabi::TRANSFER_LINKS; ++link) {
-            wait_for_fences(owner.write_transfer(std::span<const WriteRequest>(&request, 1)));
-            if (HasFatalFailure()) {
-                return;
-            }
-            writes++;
-        }
-        EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, words), data) << "after the owner took over";
         log_info(tt::LogTest, "host_rdma attached client: {} writes", writes);
         EXPECT_GT(writes, 0u);
     }
@@ -1280,7 +1258,6 @@ TEST_F(HostRdmaClientLinks, TransferRefusesFlowsOtherDomainsAndChipsWithoutARow)
     }
 }
 
-// A second client is refused until the counters are cleared. The first, going on later, posts behind the second's.
 TEST_F(HostRdmaClientLinks, ClientsTakeOverOnlyAfterAClear) {
     const std::vector<WriteRequest> one{write(near, 1024)};
     client->write_transfer(one);
@@ -1293,20 +1270,9 @@ TEST_F(HostRdmaClientLinks, ClientsTakeOverOnlyAfterAClear) {
     EXPECT_EQ(memory->posted(3), 1u) << "a refused transfer posts nothing";
 
     memory->set_transfers_begun(0);
-    client->restart_transfers();
     for (uint32_t i = 0; i < 2; ++i) {
         EXPECT_EQ(second.write_transfer(one).front().target, i + 1);
     }
-    EXPECT_ANY_THROW(client->write_transfer(one));
-    memory->take(3, 2);
-
-    memory->set_transfers_begun(0);
-    client->restart_transfers();
-    const std::vector<WriteRequest> larger{write(near, 2048)};
-    EXPECT_EQ(client->write_transfer(larger).front().target, 1u);
-    ASSERT_EQ(memory->posted(3), 4u);
-    EXPECT_EQ(posted(3).back().source.size, 2048u);
-    EXPECT_FALSE(client->drained());
 }
 
 TEST(HostRdmaClient, LinkRowsAreUniqueAcrossMeshes) {

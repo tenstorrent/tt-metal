@@ -112,25 +112,16 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
             sizeof(active));
         TT_FATAL(
             ((active >> entry) & 1u) != 0, "host_rdma channel {} of the service on {} is not open", entry, info_.node);
-        read_positions(entry, it->second);
+        // `consumed` first: with at most QUEUE_DEPTH outstanding, the posted byte then gives the whole count.
+        read_consumed(entry, it->second);
+        uint8_t posted = 0;
+        l1_->read(posted_addr(entry), &posted, sizeof(posted));
+        it->second.produced = it->second.consumed + static_cast<uint8_t>(posted - it->second.consumed);
     }
     return it->second;
 }
 
-void HostRdmaClient::read_positions(uint32_t entry, Channel& ch) const {
-    // `consumed` first: with at most QUEUE_DEPTH outstanding, the posted byte then gives the whole count.
-    read_consumed(entry, ch);
-    uint8_t posted = 0;
-    l1_->read(posted_addr(entry), &posted, sizeof(posted));
-    ch.produced = ch.consumed + static_cast<uint8_t>(posted - ch.consumed);
-}
-
-void HostRdmaClient::restart_transfers() {
-    transfer_writes_.clear();
-    for (auto& [entry, ch] : channels_) {
-        read_positions(entry, ch);
-    }
-}
+void HostRdmaClient::restart_transfers() { transfer_writes_.clear(); }
 
 DomainCompletions HostRdmaClient::domain_completions(const WriteRequest& request) const {
     const DomainId domain = request.dst_domain.value_or(info_.domain);

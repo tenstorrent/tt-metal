@@ -80,12 +80,12 @@ public:
     bool landed(const LinkFence& fence) const { return client_->landed(fence); }
     // Zeroes this chip's link counters. Clients count from 0, so old counts would report new transfers landed too
     // early. Clear every chip of the domain
-    // - before another client posts transfers through a service,
+    // - before a new client takes over from the last one, which must never post again,
     // - after a service has restarted, which zeroes only its own chip's counters,
     // - after write_transfer has timed out.
-    // Every client that goes on must then restart_transfers(); the services' own do so here. No transfer may be on its
-    // way. If a client died with its fences, attach another, drain(), and post a write on a flow over each link to each
-    // chip: once these are counted, all before them have landed.
+    // A client that keeps posting must then restart_transfers(); the services' own do so here. No transfer may be on
+    // its way. If a client died with its fences, attach another, drain(), and post a write on a flow over each link to
+    // each chip: once these are counted, all before them have landed.
     void clear_transfers();
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
