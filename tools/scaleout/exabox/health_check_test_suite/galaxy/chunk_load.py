@@ -462,19 +462,19 @@ try:
     if "heavy" in parts:
         try:
             # (op, FLOPs per op, description) per --heavy op; op.state["mm"] None = fell back. hv: the first, HVS: all
-            HVS = [
-                heavy_op(
-                    argparse.Namespace(**{**vars(a), "heavy": h}), ttnn, torch, m, None, None, cq1=CQ1, cq_why=cq_why
-                )
-                for h in HEAVY_OPS
-            ]
+            for h in HEAVY_OPS:
+                beat(f"open {h}")
+                na = argparse.Namespace(**{**vars(a), "heavy": h})
+                HVS.append(heavy_op(na, ttnn, torch, m, None, None, cq1=CQ1, cq_why=cq_why))
             hv = (HVS[0][0], sum(x[1] for x in HVS), " then ".join(x[2] for x in HVS), [x[0] for x in HVS])
         except Exception as e:  # noqa: BLE001
+            HVS = []
             parts.remove("heavy")
             row(event="part_off", part="heavy", error=f"{type(e).__name__}: {str(e)[:300]}")
     NMAIN = len(HEAVY_OPS)  # --heavy's ops; the --heavy-x ops that pass their trial follow them in HEAVY_OPS and hv[3]
     if "heavy" in parts and a.heavy_x:
         for h in a.heavy_x.split(","):
+            beat(f"open {h}")
             if h in HEAVY_OPS:
                 continue
             x = o = d = z = s0 = None
@@ -778,9 +778,9 @@ try:
 
     # launch 0: compiles every kernel; each part's outputs become its on-device reference. A part that raises here
     # (an op this ttnn lacks) is turned off; its partial work is drained first.
-    beat("launch 0")
     t0 = time.time()
     for p in list(parts):
+        beat(f"launch 0 {p}")
         try:
             ref[p] = FN[p]()
             ttnn.synchronize_device(m)
@@ -807,6 +807,7 @@ try:
             hs = []
             try:
                 for h in HEAVY_OPS:  # one by one: a failure part way still frees the ops built so far
+                    beat(f"done 0 cols {n} {h}")
                     hs.append(
                         heavy_op(
                             argparse.Namespace(**{**vars(a), "heavy": h, "heavy_cols": n}),
@@ -854,6 +855,7 @@ try:
     v0 = time.time()
     res0 = {str(i): dict(c, launches=1, mismatched=0, nonfinite=0, bad_parts=[]) for i, c in enumerate(chipinfo)}
     for p, rl in [(p, ref[p]) for p in parts] + [("heavy", v[2]) for n, v in sorted(HVAR.items()) if n != ROT[0]]:
+        beat(f"done 0 ref {p}")
         for j, t in enumerate(rl):
             # heavy: a 16k x 16k output per chip is too big for the host; its first 64 rows (every column) are read
             sl = ttnn.slice(t, [0, 0, 0, 0], [1, 1, 64, t.shape[3]]) if p == "heavy" else None

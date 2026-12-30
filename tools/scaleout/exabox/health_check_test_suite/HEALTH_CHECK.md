@@ -514,7 +514,7 @@ Before each step every live chip gets the idle request (ARC 0x54, as `galaxy/qui
 process leaves its chips at full clock) and AICLK must fall to 800 MHz within 5 min: each quiet is a `busbar_quiet_clock`
 PASS with its settle time, or a WARN naming the chips still over it by BDF and tray. After it the chips are recounted (a loss FAILs and ends the
 stage), PCIe links, wrong output and the SEL re-read; a reboot or new SEL power line is a FAIL. A load past its length
-is a hang: SEL and kernel log captured, the chip named, its process group stopped.
+is a hang, unless its beat file (`--beat`) is under 5 min old: SEL and kernel log captured, the chip named, its process group stopped.
 
 ## Links stage
 

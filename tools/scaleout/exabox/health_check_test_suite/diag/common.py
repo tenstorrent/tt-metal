@@ -66,9 +66,11 @@ def run_group(
     cwd: Path,
     grace_s: float,
     tick: Callable[[], None] = lambda: None,
+    moving: Callable[[], bool] = lambda: False,
 ) -> tuple[str, subprocess.Popen | None]:
     """Run one command in its own process group from cwd to its log, calling tick each second: "ok", "fail",
-    "stopped" (its group got SIGTERM, then SIGKILL after grace_s) or "hang" (left running for the caller)."""
+    "stopped" (its group got SIGTERM, then SIGKILL after grace_s) or "hang" (past timeout_s and not moving; left running
+    for the caller)."""
     with open(log_path, "w") as f:
         try:
             p = subprocess.Popen(
@@ -83,7 +85,7 @@ def run_group(
             if stop.is_set():
                 kill_process_group(p, grace_s)
                 return "stopped", p
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline and not moving():
                 return "hang", p
             tick()
             stop.wait(1)
