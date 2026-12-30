@@ -52,7 +52,7 @@ public:
         assert_dest_index_valid<sync>(input);
         SAN_HOOK(unsupported());
 
-        eltwise_unary<shape, padding, EltwiseOptions().unroll_vectors(0).create()>(
+        eltwise_unary<shape, padding>(
             output, input, [](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
                 const sfpi::vInt x = in.mode<sfpi::DataLayout::I32>();
                 out.mode<sfpi::DataLayout::I32>() = ~x;
