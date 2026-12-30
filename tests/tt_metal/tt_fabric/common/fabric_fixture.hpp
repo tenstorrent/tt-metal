@@ -65,8 +65,8 @@ class ControlPlaneFixture : public ::testing::Test {
            }
            // reserve max available planes
            uint8_t num_routing_planes = std::numeric_limits<uint8_t>::max();
-           tt::tt_metal::MetalContext::instance().get_cluster().configure_ethernet_cores_for_fabric_routers(
-               tt::tt_fabric::FabricConfig::FABRIC_2D, num_routing_planes);
+           tt::tt_metal::MetalContext::instance().get_cluster().reserve_ethernet_cores_for_fabric_routers(
+               num_routing_planes, tt::FabricPurpose::WorkloadAndDispatch);
        }
 
        void TearDown() override {
@@ -76,8 +76,7 @@ class ControlPlaneFixture : public ::testing::Test {
            // that sets a different config (TORUS_Y / MGD_DEFAULT / per-mesh heterogeneous) abort with
            // "Tried to override previous value of fabric config".
            tt::tt_metal::MetalContext::instance().set_fabric_config(tt::tt_fabric::FabricConfig::DISABLED);
-           tt::tt_metal::MetalContext::instance().get_cluster().configure_ethernet_cores_for_fabric_routers(
-               tt::tt_fabric::FabricConfig::DISABLED);
+           tt::tt_metal::MetalContext::instance().get_cluster().release_ethernet_cores_for_fabric_routers();
        }
 };
 

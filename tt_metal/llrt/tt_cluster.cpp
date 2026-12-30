@@ -1472,22 +1472,6 @@ std::unordered_set<ChipId> Cluster::get_ethernet_connected_device_ids(ChipId chi
     return device_ids;
 }
 
-void Cluster::configure_ethernet_cores_for_fabric_routers(
-    tt_fabric::FabricConfig fabric_config, std::optional<uint8_t> num_routing_planes, bool dispatch_only) {
-    if (fabric_config != tt_fabric::FabricConfig::DISABLED) {
-        TT_FATAL(num_routing_planes.has_value(), "num_routing_planes should be set for reserving cores for fabric");
-        TT_FATAL(num_routing_planes.value() > 0, "Expected non-zero num_routing_planes for reserving cores for fabric");
-        this->reserve_ethernet_cores_for_fabric_routers(num_routing_planes.value(), dispatch_only);
-    } else {
-        if (num_routing_planes.has_value()) {
-            log_warning(
-                tt::LogMetal,
-                "Got num_routing_planes while releasing fabric cores, ignoring it and releasing all reserved cores");
-        }
-        this->release_ethernet_cores_for_fabric_routers();
-    }
-}
-
 void Cluster::configure_ethernet_cores_for_remote_transfers(
     ChipId mmio_chip_id, const std::set<tt_fabric::chan_id_t>& eth_chans) {
     if (this->arch_ != tt::ARCH::WORMHOLE_B0 || this->target_type_ != tt::TargetDevice::Silicon || eth_chans.empty()) {
@@ -1508,7 +1492,8 @@ void Cluster::configure_ethernet_cores_for_remote_transfers(
     this->driver_->configure_active_ethernet_cores_for_mmio_device(mmio_chip_id, eth_cores);
 }
 
-void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes, bool dispatch_only) {
+void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes, FabricPurpose purpose) {
+    TT_FATAL(num_routing_planes > 0, "Expected non-zero num_routing_planes for reserving cores for fabric");
     if (num_routing_planes == std::numeric_limits<uint8_t>::max()) {
         // default behavior, reserve whatever cores are available
         for (const auto& [chip_id, eth_cores] : this->device_eth_routing_info_) {
@@ -1535,7 +1520,8 @@ void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_plan
                 continue;
             }
             // Dispatch only needs fabric routers in the same tunnel
-            if (dispatch_only && is_mmio_device(chip_id) && is_mmio_device(connected_chip_id)) {
+            if (purpose == FabricPurpose::DispatchOnly && is_mmio_device(chip_id) &&
+                is_mmio_device(connected_chip_id)) {
                 continue;
             }
 

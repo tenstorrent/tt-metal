@@ -495,6 +495,29 @@ TEST(MetalEnv, DispatchFabricLeavesMmioLinksUntilOneIsRequested) {
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
 }
 
+// Programs with their own ethernet kernels use the links that dispatch leaves free.
+TEST(MetalEnv, DispatchFabricFreeLinksOnT3k) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 8)});
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    (void)env.get_system_mesh();
+    impl.enable_fabric_for_dispatch();
+
+    const auto& cluster = impl.get_cluster();
+    const auto is_mmio = [&](ChipId chip) { return cluster.get_cluster_desc()->is_chip_mmio_capable(chip); };
+    size_t mmio_pairs = 0;
+    size_t remote_pairs = 0;
+    for (const ChipId chip : cluster.all_chip_ids()) {
+        for (const auto& [other, links] : cluster.get_ethernet_cores_grouped_by_connected_chips(chip)) {
+            const bool both_mmio = is_mmio(chip) && is_mmio(other);
+            ++(both_mmio ? mmio_pairs : remote_pairs);
+            EXPECT_EQ(cluster.get_ethernet_sockets(chip, other).size(), links.size() - (both_mmio ? 0 : 1))
+                << "chips " << chip << " and " << other;
+        }
+    }
+    EXPECT_GT(mmio_pairs, 0u);
+    EXPECT_GT(remote_pairs, 0u);
+}
+
 // --- Context leaks on failed mesh device creation (#57286) ---
 
 namespace {

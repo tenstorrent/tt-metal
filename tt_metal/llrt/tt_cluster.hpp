@@ -57,6 +57,14 @@ enum class EthRouterMode : uint32_t {
     FABRIC_ROUTER = 1,
 };
 
+// Who sends on the fabric, declared by whoever turns it on.
+enum class FabricPurpose : uint8_t {
+    // Metal's own dispatch traffic to remote chips; the user left fabric off.
+    DispatchOnly,
+    // The user's traffic, which dispatch to remote chips shares.
+    WorkloadAndDispatch,
+};
+
 class Cluster {
 public:
     // TODO: #21245: Remove these workaround APIs and instead refactor UMD component out of Cluster
@@ -341,13 +349,13 @@ public:
         return this->tunnels_from_mmio_device.at(mmio_chip_id);
     }
 
-    // Configures ethernet cores for fabric routers depending on whether fabric is enabled. dispatch_only leaves the
-    // links between two MMIO chips unreserved; it has no effect when num_routing_planes is the uint8_t max (all
-    // planes).
-    void configure_ethernet_cores_for_fabric_routers(
-        tt_fabric::FabricConfig fabric_config,
-        std::optional<uint8_t> num_routing_planes = std::nullopt,
-        bool dispatch_only = false);
+    // Reserves num_routing_planes ethernet links for fabric routers between each pair of connected chips, or every link
+    // of a pair that has fewer. DispatchOnly leaves the links between two MMIO chips free. The uint8_t max reserves
+    // every idle link, whatever the purpose. Fatals on 0.
+    void reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes, FabricPurpose purpose);
+
+    // Releases all reserved ethernet cores for fabric routers
+    void release_ethernet_cores_for_fabric_routers();
 
     // Wormhole silicon only. Restricts the ethernet cores UMD uses for host transfers to the remote (non-MMIO) chips
     // behind this MMIO chip to the given channels. UMD does not lock its core list against in-flight remote transfers,
@@ -496,13 +504,6 @@ private:
     // Flag to tell whether we are on a TG type of system.
     // If any device has to board type of GALAXY, we are on a TG cluster.
     tt::tt_metal::ClusterType cluster_type_ = tt::tt_metal::ClusterType::INVALID;
-
-    // Reserves specified number of ethernet cores for fabric routers between each pair of connected chips, or every
-    // link of a pair that has fewer. dispatch_only skips pairs of MMIO chips.
-    void reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes, bool dispatch_only);
-
-    // Releases all reserved ethernet cores for fabric routers
-    void release_ethernet_cores_for_fabric_routers();
 
     // Tunnels setup in cluster
     std::map<ChipId, std::vector<std::vector<ChipId>>> tunnels_from_mmio_device;
