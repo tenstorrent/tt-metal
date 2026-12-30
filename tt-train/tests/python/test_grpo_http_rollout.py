@@ -564,6 +564,12 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
                 if mode["val"] == "commit_fail":
                     raw = b"commit failed"
                     self.send_response(500)
+                elif mode["val"] == "commit_error_json":
+                    raw = json.dumps({"status": "error", "detail": "slot mismatch"}).encode("utf-8")
+                    self.send_response(200)
+                elif mode["val"] == "commit_ok_false":
+                    raw = json.dumps({"ok": False, "detail": "stale version"}).encode("utf-8")
+                    self.send_response(200)
                 else:
                     raw = json.dumps({"status": "ok"}).encode("utf-8")
                     self.send_response(200)
@@ -593,11 +599,11 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
 
     srv, thread, base_url = _serve_http(_Handler)
     try:
-        # No weight_sender configured -> fails BEFORE calling /pause_generation.
+        # No weight_sync configured -> fails BEFORE calling /pause_generation.
         no_sender_client = http_rollout_client.HttpRolloutClient(
             worker_url=base_url, weight_sender=None, num_generations=1, max_completion_length=4
         )
-        with expect_error(RuntimeError, "no weight_sender"):
+        with expect_error(RuntimeError, "no weight_sync"):
             no_sender_client.send_weights({}, version=0)
         assert events == []
 
@@ -638,13 +644,20 @@ def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_pat
             client.send_weights(hf_dict, version=0)
         assert events == ["/pause_generation", "/migrate", "/resume_generation"]
 
-        # 4. Once /commit_weights is attempted, failures must NOT call /resume_generation.
-        events.clear()
-        mode["val"] = "commit_fail"
-        with expect_error(RuntimeError, "commit failed"):
-            client.send_weights(hf_dict, version=0)
-        assert events == ["/pause_generation", "/migrate", "/commit_weights"]
-        assert client._pushed_once is False
+        # 4. Once /commit_weights is attempted, HTTP 500 or HTTP 200 error payloads must NOT
+        #    call /flush_cache or /resume_generation and must not record version as committed.
+        for commit_mode, expected_msg in (
+            ("commit_fail", "commit failed"),
+            ("commit_error_json", "commit_weights reported failure"),
+            ("commit_ok_false", "commit_weights reported failure"),
+        ):
+            events.clear()
+            mode["val"] = commit_mode
+            with expect_error(RuntimeError, expected_msg):
+                client.send_weights(hf_dict, version=0)
+            assert events == ["/pause_generation", "/migrate", "/commit_weights"]
+            assert client._pushed_once is False
+            assert client.sync_history == []
 
         # 5. Post-commit /flush_cache 500 or error JSON must NOT call /resume_generation (avoid stale KV cache!).
         events.clear()
@@ -718,3 +731,112 @@ def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
             },
             protocol="openai",
         )
+
+    # /v1/chat/completions URLs are rejected explicitly instead of constructing 404 paths.
+    for proto in ("auto", "openai", "sglang"):
+        with expect_error(ValueError, "/v1/chat/completions"):
+            http_rollout_codec.resolve_protocol("http://127.0.0.1:8000/v1/chat/completions", protocol=proto)
+        with expect_error(ValueError, "/v1/chat/completions"):
+            http_rollout_codec.build_generate_request(
+                "http://127.0.0.1:8000/v1/chat/completions", [1, 2], {"max_new_tokens": 4}, protocol=proto
+            )
+
+    # Stock OpenAI /v1/completions responses without weight_version explain the vendor-extension requirement.
+    with expect_error(RuntimeError, "RL vendor extensions"):
+        http_rollout_codec.parse_generate_response(
+            {
+                "choices": [
+                    {
+                        "token_ids": [10, 11],
+                        "logprobs": {"token_logprobs": [-0.1, -0.2]},
+                    }
+                ],
+            },
+            protocol="openai",
+        )
+
+
+def test_http_rollout_client_pluggable_weight_sync(expect_error):
+    """HttpRolloutClient delegates send_weights/shutdown to an injected WeightSyncClient."""
+
+    class _CustomWeightSync:
+        def __init__(self) -> None:
+            self.calls: List[Tuple[int, List[str]]] = []
+            self.closed = False
+
+        def send_weights(self, hf_dict: Any, *, version: int) -> int:
+            self.calls.append((version, sorted(hf_dict.keys())))
+            return version + 10
+
+        def close(self) -> None:
+            self.closed = True
+
+    sync_impl = _CustomWeightSync()
+    assert isinstance(sync_impl, http_rollout_client.WeightSyncClient)
+
+    active_wire_version = {"v": 10}
+
+    class _OpenAiHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            _ = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            resp = {
+                "choices": [
+                    {
+                        "token_ids": [5, 6],
+                        "logprobs": {"token_logprobs": [-0.2, -0.3]},
+                    }
+                ],
+                "nvext": {"engine_data": {"rl": {"weight_version": active_wire_version["v"]}}},
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base_url = _serve_http(_OpenAiHandler)
+    try:
+        client = http_rollout_client.HttpRolloutClient(
+            worker_url=f"{base_url}/v1/completions",
+            weight_sync=sync_impl,
+            num_generations=1,
+            max_completion_length=4,
+            model_name="test-model",
+        )
+        assert client.weight_sender is None
+        assert client.send_weights({"w": 1}, version=0) == 10
+        assert sync_impl.calls == [(0, ["w"])]
+        assert client._version_offset == 10
+        assert client._last_wire_version == 10
+
+        completions, lps, ver, mask = client.remote_generate([[1, 2, 3]])
+        assert completions == [[5, 6]]
+        assert lps == [[-0.2, -0.3]]
+        assert ver == 0
+        assert mask is None
+
+        active_wire_version["v"] = 11
+        assert client.send_weights({"w": 2}, version=1) == 11
+        _, _, ver2, _ = client.remote_generate([[1, 2, 3]])
+        assert ver2 == 1
+
+        client.shutdown()
+        assert sync_impl.closed is True
+
+        # Passing both weight_sync and weight_sender is rejected.
+        with expect_error(ValueError, "not both"):
+            http_rollout_client.HttpRolloutClient(
+                worker_url=f"{base_url}/v1/completions",
+                weight_sync=sync_impl,
+                weight_sender=object(),  # type: ignore[arg-type]
+                num_generations=1,
+                max_completion_length=4,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
