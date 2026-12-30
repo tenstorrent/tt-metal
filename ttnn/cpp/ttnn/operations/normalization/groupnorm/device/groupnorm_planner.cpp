@@ -666,7 +666,8 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
         f.stream = false;
         footprint = footprint_bytes(f, fmt);
         ops_path = true;
-    } else if (s.simple && fp_ops > l1_budget) {
+    } else if (s.simple && s.sh % s.tr == 0 && fp_ops > l1_budget) {
+        // The streamed chunks span the borrowed shard buffers exactly, so the shard height must be whole tile rows.
         // The largest chunk height that divides the shard's tile rows and leaves room for the static CBs.
         Footprint f = common;
         f.K_alloc = 0;
