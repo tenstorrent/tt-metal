@@ -27,6 +27,7 @@ from ....layers.module import Module, ModuleList, Parameter
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager, CCLOp
+from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
@@ -317,6 +318,7 @@ class WanTransformer3DModel(Module):
         self.model_type = model_type
         self.cached_rope_features = {}
         self.output_dtype = output_dtype
+        self._ones_columns: dict[int, ttnn.Tensor] = {}
 
         assert model_type in ["t2v", "i2v"], "model_type must be either t2v or i2v"
         if model_type == "i2v":
@@ -829,8 +831,9 @@ class WanTransformer3DModel(Module):
             trans_mat,
         )
         # Block outputs may live in CCL ping-pong buffers; take a private copy so the value
-        # survives the middle blocks (needed for the Bn residual in `cache_body`).
-        spatial_1BND = ttnn.clone(spatial_1BND)
+        # survives the middle blocks (needed for the Bn residual in `cache_body`). With a row
+        # capacity, `identity` copies it, since unary programs don't key on the row count.
+        spatial_1BND = ttnn.clone(spatial_1BND) if self.row_capacity is None else ttnn.identity(spatial_1BND)
 
         fn_residual_1BND = ttnn.subtract(spatial_1BND, spatial_0_1BND)
         ttnn.deallocate(spatial_0_1BND)
@@ -838,14 +841,58 @@ class WanTransformer3DModel(Module):
             fn_residual_1BND = ttnn.multiply(fn_residual_1BND, valid_11N1)
 
         diff_1BND = ttnn.abs(ttnn.subtract(fn_residual_1BND, prev_fn_residual_1BND))
+        abs_1BND = ttnn.abs(fn_residual_1BND)
+        if self.row_capacity is not None:
+            # `ttnn.sum` builds a program per row count, so the sums are row sums from a matmul,
+            # added up on the host.
+            sums = (self.abs_row_sums(diff_1BND, absolute=True), self.abs_row_sums(abs_1BND, absolute=True))
+            ttnn.deallocate(diff_1BND)
+            ttnn.deallocate(abs_1BND)
+            return spatial_1BND, fn_residual_1BND, sums, temb_11BD, timestep_proj_1BTD
         diff_sum_1B11 = ttnn.sum(diff_1BND, dim=[2, 3], keepdim=True)
         ttnn.deallocate(diff_1BND)
-        abs_1BND = ttnn.abs(fn_residual_1BND)
         cur_sum_1B11 = ttnn.sum(abs_1BND, dim=[2, 3], keepdim=True)
         ttnn.deallocate(abs_1BND)
         sums_1B12 = ttnn.concat([diff_sum_1B11, cur_sum_1B11], dim=3)
 
         return spatial_1BND, fn_residual_1BND, sums_1B12, temb_11BD, timestep_proj_1BTD
+
+    def abs_row_sums(self, x_1BND: ttnn.Tensor, *, absolute: bool = False) -> ttnn.Tensor:
+        """Per-row sums of ``|x|`` as a ``[1, B, N, 32]`` fp32 tensor whose first column holds them
+        and the others zeros, so the sum of all its entries is ``sum(|x|)``. A matmul with a ones
+        column, whose config doesn't depend on the row count, so one program serves every length.
+        ``absolute`` says ``x`` is already non-negative."""
+        if not absolute:
+            x_1BND = ttnn.abs(x_1BND)
+        d_local = x_1BND.padded_shape[-1]
+        ones = self._ones_columns.get(d_local)
+        if ones is None:
+            column = torch.zeros([d_local, ttnn.TILE_SIZE])
+            column[:, 0] = 1
+            ones = ttnn.from_torch(
+                column,
+                device=self.mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            self._ones_columns[d_local] = ones
+        core_grid = get_matmul_core_grid(self.mesh_device)
+        config = get_matmul_config(
+            x_1BND.padded_shape[-2],
+            d_local,
+            ttnn.TILE_SIZE,
+            core_grid,
+            row_independent=True,
+            mesh_shape=tuple(self.mesh_device.shape),
+        )
+        return ttnn.experimental.minimal_matmul(
+            input_tensor=x_1BND,
+            weight_tensor=ones,
+            config=config,
+            compute_kernel_config=self.hifi4_compute_kernel_config,
+            dtype=ttnn.float32,
+        )
 
     def cache_body(
         self,
