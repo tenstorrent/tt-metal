@@ -533,6 +533,7 @@ _PROCESSED_FACES = {
     VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
     VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.None_: (0,),
 }
 
 
@@ -2211,9 +2212,7 @@ INT_SWEEP = dict(
     mathop=[
         MathOperation.SfpuElwadd,
         MathOperation.SfpuElwsub,
-        MathOperation.SfpuElwRightShift,
-        MathOperation.SfpuElwLeftShift,
-        MathOperation.SfpuElwLogicalRightShift,
+        # The shifts run in SHIFT_SWEEP, in every format ttnn uses.
         MathOperation.SfpuElwLt,
         MathOperation.SfpuElwGt,
         MathOperation.SfpuElwLe,
@@ -2679,23 +2678,96 @@ def _shift_reference(mathop, value, shift):
     raise ValueError(f"Unsupported shift op: {mathop}")
 
 
-def _build_shift_edge_case_src(mathop):
-    """Build a deterministic [64, 32] Int32 operand: tile 0 holds values, tile 1 holds
-    per-element shift amounts (tilize pairs them by index). Walks the full cartesian product of
-    interesting (value, shift) pairs, INT32_MIN included."""
-    pairs = list(itertools.product(_SHIFT_EDGE_VALUES, _SHIFT_EDGE_AMOUNTS))
-    return _build_paired_tile_override(pairs, torch.int32)
-
-
-@parametrize(
-    formats=input_output_formats(
+# The values and amounts of the unsigned shift edge cases: the same kinds of value as
+# _SHIFT_EDGE_VALUES, and SHIFT_EDGE_AMOUNTS in the format's own width, so a negative amount
+# arrives as a large unsigned one. UInt32 reads it back as negative; UInt16 zero-extends it.
+_SHIFT_EDGE_UNSIGNED = {
+    DataFormat.UInt32: (
         [
-            DataFormat.Int32,
-        ]
+            0,
+            1,
+            2,
+            7,
+            255,
+            0x0000FFFF,
+            0x00010000,
+            0x40000000,
+            0x55555555,
+            0x7FFFFFFF,
+            0x80000000,
+            0xAAAAAAAA,
+            0xC0000000,
+            0xFFFFFFFE,
+            0xFFFFFFFF,
+        ],
+        [a & 0xFFFFFFFF for a in SHIFT_EDGE_AMOUNTS] + [0x80000000, 0x7FFFFFFF],
+    ),
+    DataFormat.UInt16: (
+        [0, 1, 2, 7, 255, 256, 0x5555, 0x7FFF, 0x8000, 0xAAAA, 0xFFFE, 0xFFFF],
+        [a & 0xFFFF for a in SHIFT_EDGE_AMOUNTS] + [0x8000, 0x7FFF],
+    ),
+}
+
+
+def _build_shift_edge_case_src(mathop, input_format=DataFormat.Int32):
+    """Build a deterministic [64, 32] operand: tile 0 holds values, tile 1 holds
+    per-element shift amounts (tilize pairs them by index). Walks the full cartesian product of
+    interesting (value, shift) pairs of *input_format*, INT32_MIN included for Int32."""
+    if input_format == DataFormat.Int32:
+        values, amounts = _SHIFT_EDGE_VALUES, _SHIFT_EDGE_AMOUNTS
+    else:
+        values, amounts = _SHIFT_EDGE_UNSIGNED[input_format]
+    pairs = list(itertools.product(values, amounts))
+    return _build_paired_tile_override(pairs, format_dict[input_format])
+
+
+# The formats ttnn runs the binary shifts in, each with the Dest it runs them with: 32-bit for
+# Int32 and UInt32, 16-bit for UInt16.
+SHIFT_SWEEP = dict(
+    formats=input_output_formats(
+        [DataFormat.Int32, DataFormat.UInt32, DataFormat.UInt16], same=True
     ),
     mathop=_SHIFT_EDGE_OPS,
-    dest_acc=[DestAccumulation.Yes],
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        else [DestAccumulation.No]
+    ),
 )
+
+
+def _shift_operand_specs(input_format):
+    """Values over the whole range of *input_format*, amounts on both sides of [0, 32)."""
+    if input_format == DataFormat.Int32:
+        values = (-(2**31) + 1, 2**31 - 1)
+        amounts = (-8, 40)
+    elif input_format == DataFormat.UInt32:
+        values, amounts = (0, 2**32 - 1), (0, 40)
+    else:
+        values, amounts = (0, 2**16 - 1), (0, 40)
+    return tuple(
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high)
+        for low, high in (values, amounts)
+    )
+
+
+@parametrize(**SHIFT_SWEEP)
+def test_eltwise_binary_sfpu_shift(formats, dest_acc, mathop, **run_kwargs):
+    # Random values against amounts in and out of range. Int32 is staged in two's complement,
+    # the encoding its tiles carry in Dst (see test_eltwise_binary_sfpu_int_shift_edge_cases).
+    spec_A, spec_B = _shift_operand_specs(formats.input_format)
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=spec_A,
+        spec_B=spec_B,
+        twos_complement=formats.input_format == DataFormat.Int32,
+        **run_kwargs,
+    )
+
+
+@parametrize(**SHIFT_SWEEP)
 def test_eltwise_binary_sfpu_int_shift_edge_cases(
     formats,
     dest_acc,
@@ -2710,8 +2782,25 @@ def test_eltwise_binary_sfpu_int_shift_edge_cases(
         formats,
         dest_acc,
         mathop,
-        src_A_override=_build_shift_edge_case_src(mathop),
-        twos_complement=True,
+        src_A_override=_build_shift_edge_case_src(mathop, formats.input_format),
+        twos_complement=formats.input_format == DataFormat.Int32,
+    )
+
+
+@parametrize(
+    **SHIFT_SWEEP,
+    vector_mode=[VectorMode.R, VectorMode.C, VectorMode.None_],
+)
+def test_eltwise_binary_sfpu_shift_vector_mode(formats, dest_acc, mathop, vector_mode):
+    # The faces each vector mode selects get the shifted edge values; the others keep the
+    # datacopied input.
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        src_A_override=_build_shift_edge_case_src(mathop, formats.input_format),
+        twos_complement=formats.input_format == DataFormat.Int32,
+        vector_mode=vector_mode,
     )
 
 

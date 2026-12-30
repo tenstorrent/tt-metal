@@ -4721,6 +4721,8 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
 
     def __init__(self):
         super().__init__()
+        # The format of the call in progress, set by __call__.
+        self.data_format = None
         self.ops.update(
             {op: _bw_golden(function) for op, function in _BW_FUNCTIONS.items()}
         )
@@ -4835,6 +4837,9 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
 
         if num_iterations < 1:
             raise ValueError(f"num_iterations must be at least 1, got {num_iterations}")
+
+        # The shift ops read it: the lane width and the right shift's rule depend on the format.
+        self.data_format = data_format
 
         if (dest_acc is None) != (output_format is None):
             raise ValueError(
@@ -5204,29 +5209,56 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # required for the base here.
         return (t1.to(torch.float32) ** t2.to(torch.float32)).to(t1.dtype)
 
+    def _shift_operands(self, t1, t2):
+        """(value, amount) of a shift lane, and the lane format's width mask.
+
+        The kernels shift 32-bit lanes and read the amount as a signed int32 (UInt16 zero-extends
+        it), so an unsigned amount of 2**31 or more is a negative one. UInt16 stores back the low
+        16 bits.
+        """
+        mask = 0xFFFF if self.data_format == DataFormat.UInt16 else 0xFFFFFFFF
+        amount = int(t2) & 0xFFFFFFFF
+        if amount >= 2**31:
+            amount -= 2**32
+        return int(t1) & 0xFFFFFFFF, amount, mask
+
+    def _shift_result(self, t1, bits):
+        """*bits*, a lane's unsigned result, in *t1*'s representation (Int32 signed)."""
+        if (
+            t1.dtype == torch.int32
+            and self.data_format != DataFormat.UInt16
+            and bits >= 2**31
+        ):
+            return bits - 2**32
+        return bits
+
     def _right_shift(self, t1, t2):
         # The kernel defines shift amounts outside [0, 31] as producing 0 (see
         # ckernel_sfpu_shift.h). torch.bitwise_right_shift is an *arithmetic* shift,
         # so for a negative value an out-of-range shift would sign-extend to -1 rather
         # than 0; guard here so the golden matches the hardware contract.
+        # UInt32 shifts logically and shifts an out-of-range amount by 31 instead, as
+        # binary_right_shift_tile documents.
+        if self.data_format == DataFormat.UInt32:
+            value, amount, _ = self._shift_operands(t1, t2)
+            return value >> (amount if 0 <= amount < 32 else 31)
         if int(t2) < 0 or int(t2) >= 32:
             return 0
         return torch.bitwise_right_shift(t1, t2).item()
 
     def _left_shift(self, t1, t2):
         # Shift amounts outside [0, 31] produce 0 to match the kernel contract.
-        if int(t2) < 0 or int(t2) >= 32:
+        value, amount, mask = self._shift_operands(t1, t2)
+        if amount < 0 or amount >= 32:
             return 0
-        return torch.bitwise_left_shift(t1, t2).item()
+        return self._shift_result(t1, (value << amount) & mask)
 
     def _logical_right_shift(self, t1, t2):
         # Shift amounts outside [0, 31] produce 0 to match the kernel contract.
-        if int(t2) < 0 or int(t2) >= 32:
+        value, amount, mask = self._shift_operands(t1, t2)
+        if amount < 0 or amount >= 32:
             return 0
-        # Perform logical right shift by treating t1 as unsigned 32-bit
-        t1_uint = t1.to(torch.int64) & 0xFFFFFFFF
-        result = (t1_uint >> t2).to(torch.int32)
-        return result
+        return self._shift_result(t1, (value >> amount) & mask)
 
     # The comparison family splits. Both halves route through SFPSWAP and its total order, but
     # the six comparison kernels wrap the swap in an explicit NaN rejection and so implement

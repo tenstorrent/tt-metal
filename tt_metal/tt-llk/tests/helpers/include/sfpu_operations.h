@@ -2405,47 +2405,63 @@ void call_binary_sfpu_operation(
                 vector_mode);
         }
     }
-    else if constexpr (BINOP == BinaryOp::RSHFT)
+    else if constexpr (BINOP == BinaryOp::RSHFT || BINOP == BinaryOp::LSHFT || BINOP == BinaryOp::LOGICAL_RSHFT)
     {
-        // INT32, not INT32_2S_COMP, to match binary_shift.h: native Int32 tiles hold 2's complement
-        // in Dst, so the shift operates on the bits directly. INT32_2S_COMP would ask for a
-        // sign-magnitude conversion that no Blackhole caller wants and that the load/store mode
-        // does not perform there anyway. Drive these ops with twos_complement=True.
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_right_shift,
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
-    }
-    else if constexpr (BINOP == BinaryOp::LSHFT)
-    {
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_left_shift,
-            // See the RSHFT branch above for why this is INT32 rather than INT32_2S_COMP.
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
-    }
-    else if constexpr (BINOP == BinaryOp::LOGICAL_RSHFT)
-    {
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_logical_right_shift,
-            // See the RSHFT branch above for why this is INT32 rather than INT32_2S_COMP.
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
+        // The kernel and load/store mode binary_shift.h picks for the format. INT32, not INT32_2S_COMP: native Int32
+        // tiles hold 2's complement in Dst, so the shift operates on the bits directly. INT32_2S_COMP would ask for a
+        // sign-magnitude conversion that no Blackhole caller wants and that the load/store mode does not perform
+        // there anyway. Drive Int32 with twos_complement=True.
+        constexpr DataFormat shift_format = static_cast<DataFormat>(MATH_FORMAT);
+        constexpr ckernel::InstrModLoadStore shift_ld_st =
+            shift_format == DataFormat::UInt16 ? ckernel::InstrModLoadStore::UINT16 : ckernel::InstrModLoadStore::INT32;
+        if constexpr (BINOP == BinaryOp::RSHFT && shift_format == DataFormat::UInt32)
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_clamped_logical_right_shift,
+                (APPROXIMATION_MODE, PER_FACE_ITERATIONS, shift_ld_st, false),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
+        else if constexpr (BINOP == BinaryOp::RSHFT)
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_binary_right_shift,
+                (APPROXIMATION_MODE, PER_FACE_ITERATIONS, shift_ld_st, false),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
+        else if constexpr (BINOP == BinaryOp::LSHFT)
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_binary_left_shift,
+                (APPROXIMATION_MODE, PER_FACE_ITERATIONS, shift_ld_st, false),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
+        else
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_logical_right_shift,
+                (APPROXIMATION_MODE, PER_FACE_ITERATIONS, shift_ld_st, false),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
     }
     else if constexpr (BINOP == BinaryOp::ADD_TOP_ROW)
     {
