@@ -61,6 +61,7 @@ def test_wan_timing(*, mesh_device: ttnn.MeshDevice) -> None:
     pipe = WanPipelineI2V(device=mesh_device, config=config)
     print(f"WAN_TIMING loaded and warmed up in {time.perf_counter() - t0:.1f} s, {extra}", flush=True)
     image = demo_image()
+    getattr(ttnn, "_host_time_reset", lambda: None)()  # scratch_host_time_wrapper: count requests only
 
     def run(w: int, h: int, frames: int, *, traced: bool) -> float:
         kwargs = {"num_frames": frames} if (w, h, frames) != CONFIGURED else {}
@@ -69,9 +70,6 @@ def test_wan_timing(*, mesh_device: ttnn.MeshDevice) -> None:
             prompts=[DEMO_PROMPT],
             image_prompt=[ImagePrompt(image=image.resize((w, h)), frame_pos=0)],
             num_inference_steps=steps,
-            guidance_scale=3.5,
-            guidance_scale_2=3.5,
-            boundary_ratio=0.9,
             seed=0,
             traced=traced,
             width=w,
