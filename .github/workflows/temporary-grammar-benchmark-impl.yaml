@@ -1,0 +1,233 @@
+name: "[internal] vLLM Model tests impl"
+
+on:
+  workflow_call:
+    inputs:
+      docker-image:
+        required: true
+        type: string
+      wheel-artifact-name:
+        required: true
+        type: string
+      build-artifact-name:
+        required: true
+        type: string
+      enabled-skus:
+        required: true
+        type: string
+      vllm-tt-plugin-ref:
+        description: "tenstorrent/vllm-tt-plugin branch or sha"
+        required: false
+        default: main
+        type: string
+      model:
+        description: "Model to test (or 'all' for all models)"
+        required: false
+        type: string
+        default: "all"
+      mlperf-read-only:
+        description: "Mount /mnt/MLPerf as read-only (set to false to allow tt_cache write-through during first-use)"
+        required: false
+        type: boolean
+        default: true
+      tier:
+        description: "Filter tests to this tier on manual runs ('all' = no filter; scheduled runs pass 'all'). The per-entry tier mirrors the model's e2e/unit tier."
+        required: false
+        type: string
+        default: "all"
+    outputs:
+      matrix:
+        description: "Filtered matrix of legs that ran (consumed by ai_summary/run for INFRA_FAILURE reconciliation)."
+        value: ${{ jobs.load-test-matrix.outputs.matrix }}
+
+jobs:
+  load-test-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.apply-filters.outputs.matrix }}
+    env:
+      TESTS_YAML_PATH: ./.github/scripts/grammar-benchmark/models.yaml
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: |
+            .github
+            tests/pipeline_reorg
+          sparse-checkout-cone-mode: true
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      # Matrix script from upstream main, not this branch (#57555, #57579);
+      # keep after the checkout above, whose clean would delete this.
+      - name: Checkout CI actions from main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 20
+        with:
+          repository: tenstorrent/tt-metal  # github.repository would be the fork
+          ref: main
+          path: ci-main
+          sparse-checkout: |
+            .github/actions
+            .github/scripts
+          sparse-checkout-cone-mode: true
+
+      - name: Build unified test matrix based on enabled SKUs
+        id: build-matrix
+        # vLLM entries have no `cmd` — the impl builds the command from structured
+        # fields — so opt into the allow-missing-cmd relaxation. Other pipelines keep
+        # the strict "every leg has a non-empty cmd" contract.
+        uses: ./ci-main/.github/actions/prepare-test-matrix
+        with:
+          tests-yaml: ${{ env.TESTS_YAML_PATH }}
+          enabled-skus: "${{ inputs.enabled-skus }}"
+          sku-config: ./.github/sku_config.yaml
+          allow-missing-cmd: "true"
+      - name: Apply tier and model filters
+        id: apply-filters
+        env:
+          TEST_MATRIX: ${{ steps.build-matrix.outputs.matrix }}
+          MODEL_FILTER: ${{ inputs.model }}
+        run: |
+          FILTERED="$TEST_MATRIX"
+          # Filter by tier (manual-run convenience; 'all' = no filter). Every entry
+          # runs at the same cadence, so scheduled runs pass tier=all.
+          if [ "${{ inputs.tier }}" != "all" ]; then
+            FILTERED=$(echo "$FILTERED" | jq -c --argjson tier ${{ inputs.tier }} '[.[] | select(.tier == $tier)]')
+          fi
+          # Filter by model (substring match, case-insensitive; comma-separated OR-list).
+          # A family-level dropdown entry like "google/gemma-4" picks up every
+          # google/gemma-4-*-it variant; explicit hub IDs match themselves.
+          if [ "$MODEL_FILTER" != "all" ]; then
+            FILTERED=$(echo "$FILTERED" | jq -c --arg m "$MODEL_FILTER" '
+              ($m | ascii_downcase | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $toks
+              | [ .[] | select((.model | ascii_downcase) as $mm | any($toks[]; . as $t | $mm | contains($t))) ]')
+          fi
+          if [ "$FILTERED" = "[]" ]; then
+            echo "::warning::No tests found for tier=${{ inputs.tier }}, model=${{ inputs.model }}. Pipeline will be skipped."
+            exit 1
+          else
+            echo "matrix<<EOF" >> $GITHUB_OUTPUT
+            echo "$FILTERED" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          fi
+
+  vllm-tests:
+    needs: load-test-matrix
+    if: ${{ needs.load-test-matrix.outputs.matrix != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        test-group: ${{ fromJson(needs.load-test-matrix.outputs.matrix) }}
+    name: ${{ matrix.test-group.name }}
+    runs-on: ${{ matrix.test-group.runs_on }}
+    # Whole-job guard (per-step timeouts still apply below). Sourced from the SKU's
+    # `timeout` in tests/pipeline_reorg/vllm_model_tests.yaml, budget-checked per tier.
+    timeout-minutes: ${{ matrix.test-group.timeout }}
+    # Per-phase log paths kept job-level so they resolve in both the ${{ env }}
+    # expression context (run-with-log log-file inputs) and the container step
+    # shells ($FILE_*). container.env is shell-only, not visible to expressions.
+    container:
+      image: ${{ inputs.docker-image }}
+      env:
+        TT_METAL_HOME: /work
+        PLUGIN_DIR: /work/vllm-tt-plugin
+        PYTHONPATH: /work:/work/vllm-tt-plugin/src
+        LD_LIBRARY_PATH: /work/build/lib
+        LOGURU_LEVEL: INFO
+        HF_HUB_OFFLINE: 1
+        HF_HUB_CACHE: /mnt/MLPerf/huggingface/hub
+        TT_CACHE_HOME: /mnt/MLPerf/huggingface/tt_cache
+      volumes:
+        - ${{ github.workspace }}/docker-job:/work # Subdir to workaround https://github.com/actions/runner/issues/691
+        - /dev/hugepages-1G:/dev/hugepages-1G
+        # ``mlperf-read-only`` workflow input toggles ro/rw. Default ro for safety;
+        # uncheck the box at dispatch time when a model needs tt_cache first-use
+        # write-through. The yyz4-mnt-models cache mode (bh_quietbox_2) uses a
+        # different network mount (/mnt/models, not the shared /mnt/MLPerf); the
+        # weights-cache-mode field comes from .github/sku_config.yaml via
+        # prepare_test_matrix.py. The same ro/rw toggle applies to either source.
+        - ${{ (matrix.test-group['weights-cache-mode'] == 'yyz4-mnt-models' && format('/mnt/models/huggingface:/mnt/MLPerf/huggingface{0}', inputs.mlperf-read-only && ':ro' || ':rw')) || format('/mnt/MLPerf:/mnt/MLPerf{0}', inputs.mlperf-read-only && ':ro' || ':rw') }}
+      # Since vLLM 0.27, each DP engine requires 160 MiB free in /dev/shm for its
+      # message queue (10 x 16 MiB). Docker's default /dev/shm is 64 MiB.
+      # DP=8 needs up to 8 x 160 MiB = 1.25 GiB, so 2g leaves room to spare.
+      # The size is only a limit: RAM is used as data is written, not reserved upfront.
+      # Affected jobs: Llama-3.1-8B-Instruct DP=4 and Gemma3-27B DP=4 [wh_galaxy_perf],
+      # Llama-3.1-8B-Instruct with sampling-tests (P150x8, DP=8) [bh_loudbox].
+      options: "--device /dev/tenstorrent --shm-size=2g"
+    defaults:
+      run:
+        shell: bash
+        working-directory: /work # https://github.com/actions/runner/issues/878
+    steps:
+      - name: 🧬 Checkout Repository
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          path: docker-job
+      - name: ⬇️ Setup Metal
+        uses: ./docker-job/.github/actions/setup-job
+        timeout-minutes: 10
+        with:
+          build-artifact-name: ${{ inputs.build-artifact-name }}
+          wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
+
+      - name: Ensure BH Eth links online
+        if: ${{ contains(matrix.test-group.mesh-device, 'P150') }}
+        uses: tenstorrent/tt-metal/.github/actions/ensure-bh-links-online@main
+        timeout-minutes: 10
+
+      - name: ⬇️ Checkout vLLM TT plugin
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
+        timeout-minutes: 20
+        with:
+          repository: tenstorrent/vllm-tt-plugin
+          path: docker-job/vllm-tt-plugin
+          ref: ${{ inputs.vllm-tt-plugin-ref }}
+          fetch-depth: 1
+
+      - name: Install plugin and model dependencies
+        uses: ./docker-job/.github/actions/run-with-log
+        with:
+          log-file: output/vllm_install.log
+          run: |
+            pushd vllm-tt-plugin
+            source docs/install-vllm-tt.sh
+            popd
+            case "${{ matrix.test-group.model }}" in
+              google/gemma-4-*) uv pip install -r models/demos/gemma4/requirements.txt ;;
+            esac
+
+      - name: Benchmark host and device grammar
+        timeout-minutes: 215
+        env:
+          MODEL_PROFILE: ${{ toJson(matrix.test-group) }}
+        run: python3 -u .github/scripts/grammar-benchmark/run.py
+
+      - name: Publish comparisons
+        if: always()
+        run: |
+          shopt -s nullglob
+          for report in output/comparison-*.md; do
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Set artifact prefix
+        if: ${{ !cancelled() }}
+        id: set-artifact-prefix
+        run: |
+          # Replace spaces with underscores
+          SAFE_NAME=$(echo "${{ matrix.test-group.name }}" | tr ' ' '_')
+          echo "prefix=vllm_output_${SAFE_NAME}_" >> $GITHUB_OUTPUT
+
+      - uses: tenstorrent/tt-metal/.github/actions/upload-artifact-with-job-uuid@main
+        timeout-minutes: 10
+        if: ${{ !cancelled() }}
+        with:
+          path: docker-job/output/
+          prefix: ${{ steps.set-artifact-prefix.outputs.prefix }}
+
+      - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
+        if: always()

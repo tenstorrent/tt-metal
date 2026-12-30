@@ -1,0 +1,74 @@
+- name: gemma-4-12B-it grammar
+  model: google/gemma-4-12B-it
+  server-timeout: 20
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 768000000}'
+  server-default-top-k: 32
+  additional-server-args: --max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold
+    4096 --no-async-scheduling --no-enable-prefix-caching
+  extra-env: VLLM_LOGGING_LEVEL=DEBUG
+  skus:
+    bh_quietbox_2:
+      timeout: 255
+      tier: 3
+  owner_id: U08TJ70UFRT
+  team: models
+  budget_type: vllm
+- name: Qwen3.8-27B grammar
+  model: Qwen/Qwen3.8-27B
+  server-timeout: 25
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D_RING", "fabric_max_packet_payload_size_bytes": 8192, "l1_small_size": 24576, "sample_on_device_mode":
+    "all", "trace_mode": "decode_only", "trace_region_size": 134217728}'
+  additional-server-args: --hf-overrides '{"architectures":["TTQwen38ForCausalLM"]}' --revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+    --max_num_seqs 16 --block_size 32 --max_model_len 262144 --max_num_batched_tokens 262144 --no-enable-prefix-caching --no-enable-chunked-prefill
+    --async-scheduling
+  default-chat-template-kwargs: '{"enable_thinking": false}'
+  extra-env: EXTRA_MODELS_DIR=/work/models/demos TT_MESH_GRAPH_DESC_PATH=/work/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1 QWEN_BATCHED_DECODE_ROPE=1
+    QWEN_COMPACT_DECODE_ATTENTION=1 QWEN_VLLM_KV_POOL_TOKENS=1050592 QWEN_BATCHED_PREFILL=1 QWEN_PREFILL_RESIDUAL_LAYOUT=sharded_replicated_norm
+    QWEN_PREFILL_BATCHED_HEAD=1 QWEN_PREFILL_SKIP_INTERMEDIATE_HEAD=1 QWEN_PREFILL_STARTUP_WARMUP=1 QWEN_VLLM_HOST_COMPATIBILITY=1 VLLM_LOGGING_LEVEL=DEBUG
+  skus:
+    bh_quietbox_2:
+      timeout: 255
+      tier: 3
+  owner_id: U09LTAPEU2U
+  team: models
+  budget_type: vllm
+- name: GLM-5.3-Flash grammar
+  model: zai-org/GLM-5.3-Flash
+  server-timeout: 45
+  mesh-device: TG
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "fabric_reliability_mode": "RELAXED_INIT", "trace_region_size": 3221225472, "l1_small_size":
+    32768, "worker_l1_size": 1280896, "sample_on_device_mode": "all", "seeded_sampling_policy": "host", "prefill_chunk_alignment": 8192,
+    "decode_interleave_enabled": false}'
+  additional-server-args: --max-model-len 131072 --max_num_seqs 16 --block_size 64 --max-num-batched-tokens 8208 --no-enable-prefix-caching
+  extra-env: TT_METAL_RUNTIME_ROOT=/work TT_MODEL_CLASS_OVERRIDES=Glm5NextForConditionalGeneration=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,TTGlm5NextForConditionalGeneration=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,Glm5NextForCausalLM=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,TTGlm5NextForCausalLM=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM
+  skus:
+    bh_galaxy:
+      timeout: 255
+      tier: 3
+  owner_id: U088413NP0Q
+  team: models
+  budget_type: vllm
+- name: granite-4.2-30b grammar
+  model: ibm-granite/granite-4.2-30b
+  mesh-device: P300x2
+  arch: arch-blackhole
+  skus:
+    bh_quietbox_2:
+      timeout: 255
+      tier: 3
+  budget_type: vllm
+  team: models
+  server-timeout: 35
+  tt-config: '{"fabric_config": "FABRIC_1D_RING", "sample_on_device_mode": "all", "trace_region_size": 134217728}'
+  extra-env: EXTRA_MODELS_DIR=/work/models/demos TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_MESH_GRAPH_DESC_PATH=/work/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    VLLM_LOGGING_LEVEL=DEBUG
+  additional-server-args: '--revision 9e668ce1c538387ef24d3644e9b0606647762636 --hf-overrides ''{"architectures": ["TTGraniteForCausalLM"]}''
+    --max_num_seqs 16 --block_size 32 --max_model_len 131072 --max-num-batched-tokens 1024 --enable-chunked-prefill --enable-prompt-tokens-details
+    --async-scheduling --enable-auto-tool-choice --tool-call-parser qwen3_xml --no-enable-prefix-caching'
+  server-default-top-k: 32
