@@ -10,7 +10,7 @@ bank A during attention, except shared_last. The boundary sender switches groups
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
 Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
-warm and long synthetic cases and GLM-5.3 captures at 64k and 512k. Ring writes are
+warm and long synthetic cases and real-prompt captures at 64k and 512k. Ring writes are
 profiled separately on device for information only.
 """
 
@@ -21,10 +21,10 @@ import pytest
 
 import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
+from models.demos.deepseek_v3_d_p.tests.glm54.real_data import LOOP_1M_LAYERS, REAL_DATA_LAYERS, GLM54RealData
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     BOUNDARY_ROLES,
-    CAPTURE_MODEL,
     FIRST_ROLES,
     LOOP_GROUPS,
     PRIOR_KV,
@@ -41,10 +41,8 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CI_RUN,
     REAL_DATA_CASES,
-    REAL_DATA_LAYERS,
     REAL_GATED,
     SCENARIO_CACHE_TOKENS,
-    real_data_for,
 )
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.timing import free
@@ -54,7 +52,6 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ROLES}
 # Local medians of three timing batches on a 14 kW Blackhole Galaxy (8x4).
 # Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
-# L58 shared_presend untraced at 512k uses five batches including one slow batch at 1.867 ms.
 # Synthetic rows use warm and long instead.
 _TARGETS_MS = {
     "Galaxy": {
@@ -65,13 +62,13 @@ _TARGETS_MS = {
         CASE["full"]: (1.621, 1.142, 1.580, 1.119),
     },
 }
-# L42 at 512k has historically varied by 10.7% for untraced shared_last.
+# L42 untraced shared_last at 512k is report only: its batches differ by almost the whole margin.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (1.711, 1.170, 1.918, 1.343), "L42-max": (1.813, 1.228, 2.532, 1.990)},
-    CASE["shared_presend"]: {"L58-median": (1.545, 1.071, 1.757, 1.262), "L42-max": (1.651, 1.162, 2.374, 1.901)},
-    CASE["shared_last"]: {"L58-median": (1.412, 1.022, 1.438, 1.061), "L42-max": (1.410, 1.028, None, 1.139)},
-    CASE["boundary"]: {"L58-median": (1.574, 1.097, 1.790, 1.310), "L42-max": (1.704, 1.188, 2.317, 1.817)},
-    CASE["full"]: {"L58-median": (1.577, 1.104, 1.776, 1.275), "L42-max": (1.700, 1.181, 2.419, 1.926)},
+    CASE["first_full"]: {"L34-median": (1.723, 1.183, 2.018, 1.446), "L42-max": (1.776, 1.188, 2.256, 1.701)},
+    CASE["shared_presend"]: {"L34-median": (1.595, 1.093, 1.848, 1.355), "L42-max": (1.600, 1.087, 2.083, 1.616)},
+    CASE["shared_last"]: {"L34-median": (1.435, 1.034, 1.450, 1.052), "L42-max": (1.413, 1.026, None, 1.087)},
+    CASE["boundary"]: {"L34-median": (1.577, 1.081, 1.880, 1.401), "L42-max": (1.590, 1.086, 2.034, 1.550)},
+    CASE["full"]: {"L34-median": (1.610, 1.104, 1.871, 1.368), "L42-max": (1.636, 1.111, 2.124, 1.648)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
@@ -183,7 +180,7 @@ def _measure_and_report(
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, make_two_bank_case, layer, data):
     """Time the first leader, a same-group sender and the terminal layer on captured inputs."""
-    real_data = real_data_for(CAPTURE_MODEL, layer)
+    real_data = GLM54RealData(REAL_DATA_LAYERS[layer])
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank real-data perf, {layer} {data}")
@@ -216,7 +213,7 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_two_bank_case, layer, data):
     """Time a cross-group sender and the group leader that consumes its pre-send."""
-    real_data = real_data_for(CAPTURE_MODEL, layer)
+    real_data = GLM54RealData(REAL_DATA_LAYERS[layer])
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank full MLA perf, {layer} {data}")
@@ -240,11 +237,11 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
-@pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
+@pytest.mark.parametrize("layer", LOOP_1M_LAYERS.values(), ids=LOOP_1M_LAYERS)
 def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_params, make_two_bank_case, layer):
-    """Use GLM-5.3 top-k from the final 1M chunk (L14 median or L62 max).
+    """Use the captured top-k of the final 1M chunk.
 
-    The prompt capture ends at 517k, so inputs, weights and cache contents are synthetic.
+    The captured layer inputs end at 517k, so inputs, weights and cache contents are synthetic.
     """
     require_high_power(f"GLM-5.4 two-bank 1M real top-k perf, L{layer}")
     require_realtime_profiler("the window update device times")
@@ -258,5 +255,5 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
         device_params,
         case,
         scenario=f"real_topk_L{layer}_1M",
-        weights=dict.fromkeys(ROLES, "random, staged real GLM-5.3 top-k"),
+        weights=dict.fromkeys(ROLES, "random, staged real top-k"),
     )

@@ -159,6 +159,7 @@
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_region_recovers_after_exception \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
+          models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_golden_positions_follow_the_execution_order \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
           models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3/test_golden_producer.py \
@@ -1020,7 +1021,7 @@
 # stack reference; its determinism and trace replay are the stage placement's), the perf-only leg's output check, the
 # four-stage placement chained in process, and the G1 -> G2 loop handoff over D2D, with the device-time gate of its KV
 # read (read_padded_kv_cache, real-time profiler: this pool runs with host IOMMU, the op leg's bh_galaxy pool does not).
-# Plus the synthetic gates' beta range on GLM-5.3 activations, which reads the GLM-5.3 golden trace on Weka (read only;
+# Plus the released gates on GLM-5.4 activations, which reads the GLM-5.4 golden trace on Weka (read only;
 # under CI it fails without it), and the tier-1 weights run through the CPU reference stack (~2 min CPU, ~23 GB host
 # RAM; here because the LB op job has no time left). Its other host tests run in the LB leg of ops_unit_tests.yaml, and
 # the SC4 perf leg is the GLM-5.4 entry of the disaggregated prefill section.
@@ -1062,7 +1063,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_media_stages[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache_perf.py::test_read_padded_kv_cache_handoff_performance[blackhole-fabric2d-8x4]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_released_gates_match_glm54_trace" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_tier1_weights_run_the_reference_stack" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_time_at_the_sc4_request[blackhole-8x4]" \
@@ -1123,16 +1124,43 @@
   budget_type: demo
   sp_config: sc1
 
+# GLM-5.3's chunked prefill accuracy job on GLM-5.4: the released MXFP8 weights vs the vLLM golden trace on the same prompt,
+# with the same bars, plus loop pass 2's own KV window. The cold cache case runs by hand only.
+- name: "(GLM-5.4-744B) chunked prefill accuracy code_debug 55k@5k + padded 15k@5k, no-trace and traced"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    export LOGURU_LEVEL=INFO
+    export GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
+    export TT_GLM54_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/GLM-5.4-Cache-prefill
+    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/golden_traces/vllm-glm54-indexer-kcache-55k
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export DS_PREFILL_REUSE_MODEL=1
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_glm_prefill_transformer_chunked models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_glm_prefill_transformer_chunked_padded -k "glm54 and torus-xy-8x4 and L78 and (warm_cache or mid15k)" -xvs --tb=short
+    '
+  test_type: glm_chunked_accuracy_suite
+  test_tags: [glm_5_4, transformer, glm_chunked_accuracy, glm_chunked_padded]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 90
+      tier: 2
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
 # GLM-5.4 loop pass 2 on a 14 kW Galaxy. Time MLA for both full roles and shared layers
-# with and without a pre-send. GLM-5.3 supplies weights and captures (L58 median, L42 max)
-# at 64K-512K and staged 1M top-k (L14, L62) for dispatch. Decoder block timing stays local.
+# with and without a pre-send, on GLM-5.4's weights and a Galaxy capture of its own loop inputs at 64K-512K
+# and top-k at 1M (tests/glm54/real_data.py). Decoder block timing stays local.
 - name: "(GLM-5.4-744B) two-bank MLA perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
     export LOGURU_LEVEL=ERROR
-    export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
-    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
+    export GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache_perf.py::test_transfer_sliding_window_kv_cache_performance models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?

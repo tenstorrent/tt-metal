@@ -66,7 +66,9 @@ class GLM54Adapter(GLM53Adapter):
             self.env_var = "GLM54_HF_MODEL"
             # A release accuracy run supplies its own trace via PREFILL_TRACE_DIR.
             self.prefill_trace_default = ""
-            self.test_prefill_trace_default = None
+            self.test_prefill_trace_default = (
+                "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/golden_traces/vllm-glm54-indexer-kcache-55k"
+            )
             self.ttnn_cache_env = "TT_GLM54_PREFILL_TTNN_CACHE"
             model = "GLM-5.4-BF16" if config.get("quantization_config") is None else "GLM-5.4"
             self.hf_repo_id = f"zai-org/{model}"
@@ -125,6 +127,13 @@ class GLM54Adapter(GLM53Adapter):
     @property
     def config_builder(self):
         return self._release_hf_config if self._release_path else glm_5_4_hf_config
+
+    @property
+    def transformer_cls(self):
+        """The model class the chunked-prefill test harness builds; the runner builds it through TtGlm54Runtime."""
+        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+        return TtGlm54Transformer
 
     def pipeline_schedule(self):
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule

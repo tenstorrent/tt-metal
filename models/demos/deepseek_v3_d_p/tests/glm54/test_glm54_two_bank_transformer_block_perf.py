@@ -3,36 +3,34 @@
 
 """Time one GLM-5.4 pass-2 TransformerBlock on a 5,120-token chunk.
 
-Full TransformerBlocks use GLM-5.3 weights, captured inputs and pass-1 top-k.
+Full TransformerBlocks use pretrained weights, captured inputs and pass-1 top-k.
 The shared and boundary roles use the same synthetic block for a given capture.
 Boundary attention consumes the other group's indices and sends bank A to the measured
 leader. Its attention output can still change MoE routing, so compare MLA timings to
 isolate dispatch costs.
 
-Run locally on a high-power 8x4 Galaxy with the GLM-5.3 checkpoint, prefill
-weight cache and prompt captures mounted. For example, from the repo root
+Run locally on a high-power 8x4 Galaxy with GLM54_HF_MODEL, its prefill weight cache
+(TT_GLM54_PREFILL_TTNN_CACHE) and the prompt captures mounted. For example, from the repo root
 
     MESH_DEVICE=TG python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_transformer_block_perf.py -s
 
-All five roles have timing targets at 64k and 512k for L58 (median) and L42 (max).
+All five roles have timing targets at 64k and 512k for L34 (median) and L42 (max).
 Use the median of three batches per mode at those depths to limit the effect of host jitter.
 Other depths run once.
 """
 
 import functools
-import os
 from pathlib import Path
 
 import pytest
 
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
-from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+from models.demos.deepseek_v3_d_p.tests.glm54.real_data import REAL_DATA_LAYERS, GLM54RealData
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     BOUNDARY_ROLES,
-    CAPTURE_MODEL,
     FIRST_ROLES,
     KV_FORMAT,
     ROLES,
@@ -50,9 +48,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     CHUNK_TOKENS,
     CI_RUN,
     REAL_DATA_CASES,
-    REAL_DATA_LAYERS,
     REAL_GATED,
-    real_data_for,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
@@ -67,15 +63,12 @@ NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in ROLES}
 # Local medians of three timing batches on a 14 kW Blackhole Galaxy (8x4).
 # Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
-# L58 traced at 512k has two repeatable timings for each leader. Center on the observed
-# three-batch median ranges (first_full 2.671–2.802 ms, full 2.597–2.740 ms).
-# L42 first_full untraced uses the median of five batches, including one slow batch at 4.697 ms.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (3.286, 2.530, 3.428, 2.737), "L42-max": (3.177, 2.393, 4.344, 3.587)},
-    CASE["shared_presend"]: {"L58-median": (3.209, 2.552, 4.378, 3.686), "L42-max": (3.374, 2.639, 4.365, 3.675)},
-    CASE["shared_last"]: {"L58-median": (3.095, 2.488, 4.048, 3.463), "L42-max": (3.129, 2.535, 3.513, 2.922)},
-    CASE["boundary"]: {"L58-median": (3.091, 2.421, 4.475, 3.765), "L42-max": (3.363, 2.680, 4.341, 3.635)},
-    CASE["full"]: {"L58-median": (3.159, 2.454, 3.351, 2.669), "L42-max": (3.053, 2.333, 4.190, 3.518)},
+    CASE["first_full"]: {"L34-median": (2.877, 2.274, 3.381, 2.740), "L42-max": (2.953, 2.309, 3.491, 2.845)},
+    CASE["shared_presend"]: {"L34-median": (3.267, 2.727, 3.664, 3.105), "L42-max": (3.013, 2.430, 3.898, 3.359)},
+    CASE["shared_last"]: {"L34-median": (3.131, 2.669, 3.275, 2.808), "L42-max": (2.842, 2.374, 3.285, 2.824)},
+    CASE["boundary"]: {"L34-median": (3.325, 2.782, 3.718, 3.175), "L42-max": (3.023, 2.469, 3.809, 3.263)},
+    CASE["full"]: {"L34-median": (2.756, 2.189, 3.270, 2.671), "L42-max": (2.797, 2.225, 3.327, 2.779)},
 }
 PERF_TARGETS_MS = {
     (case, "Galaxy", f"real_{layer}_{data}", mode): ms
@@ -89,8 +82,7 @@ _RANDOM_EXPERTS: dict = {}  # Reuse ~19 GB of expert weights per process.
 
 
 def weight_cache_path() -> Path:
-    root = Path(os.environ.get(GLM54Adapter.ttnn_cache_env) or GLM54Adapter.ttnn_cache_default)
-    return root / f"{GLM54Adapter.weight_cache_model}_bh_32dev" / "8x4"
+    return GLM54Adapter().weight_cache_path((8, 4), SP_AXIS)
 
 
 def _random_experts():
@@ -118,8 +110,7 @@ def _transformer_block(case, layer, kind):
     return TtPrefillBlock(
         mesh_device=case.mesh,
         config=case.p2,
-        # The pretrained router and shared experts must match the GLM-5.3 expert cache.
-        model_cfg=GLM53Config if kind == "pretrained" else GLM54Config,
+        model_cfg=GLM54Config,
         state_dict=state_dict,
         layer_idx=layer,
         seq_len=CHUNK_TOKENS,
@@ -186,12 +177,13 @@ def _report_transformer_block_roles(device_params, case, *, roles, layer, data, 
 
 
 def _setup(request, layer, data):
-    real_data = real_data_for(CAPTURE_MODEL, layer)
+    real_data = GLM54RealData(REAL_DATA_LAYERS[layer])
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
-    if not weight_cache_path().exists():
-        reason = f"GLM-5.3 TTNN cache {weight_cache_path()} not found"
-        pytest.fail(reason) if CI_RUN else pytest.skip(reason)
+    try:
+        weight_cache_path()
+    except FileNotFoundError as error:
+        pytest.fail(str(error)) if CI_RUN else pytest.skip(str(error))
     require_high_power(f"GLM-5.4 two-bank TransformerBlock perf, {layer} {data}")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
