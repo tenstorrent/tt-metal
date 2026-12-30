@@ -23,6 +23,8 @@
 #               on hang with full triage + watcher log dump.
 #   --run-all   Run all tests instead of stopping on first failure (-x).
 #               Useful for eval scoring where you need full pass/fail counts.
+#   --no-py-zones  With --profile: no host zone per Python call (tracy -p).
+#   --no-precompile  Accepted and ignored: this runner has no precompile pass.
 #   --profile   Run under the Tracy device profiler (python -m tracy -r). Emits
 #               a per-op CSV (generated/profiler/reports/<ts>/ops_perf_results*.csv)
 #               and prints its path as "SAFE_PYTEST: PROFILER CSV: <path>" next to
@@ -71,6 +73,7 @@ fi
 DEV_MODE=false
 FAIL_FAST=true
 PROFILE_MODE=false
+TRACY_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dev)
@@ -83,6 +86,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --profile)
             PROFILE_MODE=true
+            shift
+            ;;
+        --no-py-zones)
+            TRACY_ARGS=(-p)
+            shift
+            ;;
+        --no-precompile)
+            # Nothing to turn off: this runner has no precompile pass.
             shift
             ;;
         *)
@@ -249,7 +260,7 @@ fi
 #   as a child and post-processes results into ops_perf_results*.csv on pass or
 #   fail. Its exit-code masking is handled at the result check below.
 if [[ "$PROFILE_MODE" == true ]]; then
-    PYTEST_CMD=(python -m tracy -r -m pytest "${TEST_PATH}")
+    PYTEST_CMD=(python -m tracy "${TRACY_ARGS[@]}" -r -m pytest "${TEST_PATH}")
 else
     PYTEST_CMD=(pytest "${TEST_PATH}")
 fi

@@ -107,6 +107,7 @@ void DataCollector::RecordData(
     data_collector_t type,
     uint32_t transaction_size,
     std::optional<HalProcessorIdentifier> processor) {
+    std::lock_guard<std::mutex> lock(dispatch_data_mutex_);
     auto& dispatch_data = program_id_to_dispatch_data[program_id];
     if (dispatch_data.empty()) {
         // If no existing data for this program, initialize starting values.
@@ -128,10 +129,14 @@ void DataCollector::RecordKernelGroup(
         auto kernel = program.get_kernel(kernel_id);
         kernel_data.push_back({kernel->get_watcher_kernel_id(), kernel->get_kernel_processor_class()});
     }
+    std::lock_guard<std::mutex> lock(dispatch_data_mutex_);
     program_id_to_kernel_groups[program_id][core_type].push_back({std::move(kernel_data), kernel_group.core_ranges});
 }
 
-void DataCollector::RecordProgramRun(uint64_t program_id) { program_id_to_call_count[program_id]++; }
+void DataCollector::RecordProgramRun(uint64_t program_id) {
+    std::lock_guard<std::mutex> lock(dispatch_data_mutex_);
+    program_id_to_call_count[program_id]++;
+}
 
 void DataCollector::RecordProgramMetadata(ProgramImpl& program) {
     // The real-time profiler currently narrows the runtime ID to 16 bits, so we do the same here.
@@ -152,6 +157,14 @@ void DataCollector::RecordProgramMetadata(ProgramImpl& program) {
         }
     }
     runtime_id_to_kernel_sources_[runtime_id].store(&it->second, std::memory_order_release);
+
+    auto [core_count_it, core_count_inserted] = program_id_to_core_count_.try_emplace(program_id, 0);
+    if (core_count_inserted) {
+        for (const auto& cores : program.logical_cores()) {
+            core_count_it->second += cores.size();
+        }
+    }
+    runtime_id_to_core_count_[runtime_id].store(core_count_it->second, std::memory_order_release);
 }
 
 void DataCollector::RecordProgramSubDevice(
@@ -235,6 +248,7 @@ bool DataCollector::IsRealtimeProfilerActive() const {
 }
 
 void DataCollector::DumpData() {
+    std::lock_guard<std::mutex> lock(dispatch_data_mutex_);
     if (program_id_to_dispatch_data.empty() && program_id_to_kernel_groups.empty() &&
         program_id_to_call_count.empty()) {
         return;
