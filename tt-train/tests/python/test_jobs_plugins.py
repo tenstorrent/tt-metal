@@ -246,8 +246,8 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
         "from ttml.jobs import read_config, register_strategy\n"
         "calls = 0\n"
         "calls += 1\n"
-        "read_config({'training_config': {'max_steps': 1, 'optimizer': {'type': 'AdamW', 'lr': 1e-3}, "
-        "'sft_config': {'data': {'provider': 'x'}, 'model': {'provider': 'custom'}}}})\n"
+        "read_config({'training_config': {'model_source': 'org/m', 'max_steps': 1, "
+        "'optimizer': {'type': 'AdamW', 'lr': 1e-3}, 'sft_config': {'data': {'provider': 'x'}}}}, has_dataset=True)\n"
         "register_strategy(SimpleNamespace(\n"
         "    name='reentrant_strat', config_key='reentrant_config',\n"
         "    read_config=lambda c: SimpleNamespace(strategy='reentrant_strat'),\n"
@@ -480,8 +480,8 @@ class ScaledLossOptions(Block):
     scale: float = 1.0
 
 
-def scaled_cross_entropy(options, context):
-    calls.append(("loss", options.model_dump(), type(context.model).__name__))
+def scaled_cross_entropy(options):
+    calls.append(("loss", options.model_dump()))
 
     def loss(logits, batch):
         calls.append(("loss_call",))
@@ -539,7 +539,7 @@ def test_a_bring_ups_plugin_provides_the_model_the_data_the_loss_and_the_optimiz
     assert [call for call in calls if call[0] != "loss_call"] == [
         ("model", "tiny", {"root": str(store)}),
         ("data", {"train": 8, "validation": 3}),
-        ("loss", {"scale": 2.0}, "LoraModel"),
+        ("loss", {"scale": 2.0}),
         ("optimizer", {"type": "BringupAdamW", "lr": 1e-3}),
     ]
     assert calls.count(("loss_call",)) == 2 + 2 * 2 and record.of("end") == [()]
