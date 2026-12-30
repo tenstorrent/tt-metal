@@ -869,6 +869,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     const FabricEriscDatamoverConfig& config,
     eth_chan_directions direction,
     std::vector<bool>&& sender_channel_injection_flags,
+    bool deadlock_avoidance,
     bool build_in_worker_connection_mode,
     bool has_tensix_extension,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc,
@@ -1000,6 +1001,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         sender_channel_connection_liveness_check_disable_array.begin(),
         sender_channel_connection_liveness_check_disable_array.end(),
         false);
+    deadlock_avoidance_ = deadlock_avoidance;
     if (graph_inputs != nullptr) {
         inter_domain_ = graph_inputs->inter_domain;
         on_domain_edge_ = graph_inputs->on_domain_edge;
@@ -1327,8 +1329,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     const bool vc0_trim_fast_path_usable = !express_routing_enabled && vc0_trim_fast_path_info_.has_value();
     const bool vc0_is_terminal_or_source_only_after_trim =
         vc0_trim_fast_path_usable && vc0_trim_fast_path_info_->terminal_or_source_only;
-    const bool base_enable_deadlock_avoidance =
-        !this->is_inter_mesh && fabric_context.need_deadlock_avoidance_support(control_plane, this->local_fabric_node_id, this->direction_);
+    // As the caller asked FabricContext::router_needs_deadlock_avoidance; trimming may turn it off below.
+    const bool base_enable_deadlock_avoidance = deadlock_avoidance_;
     const bool vc1_forwards = actual_sender_channels_vc1 > 0;
     const bool final_enable_deadlock_avoidance = deadlock_avoidance_after_trim(
         base_enable_deadlock_avoidance, vc0_is_terminal_or_source_only_after_trim, vc1_forwards);
@@ -1650,7 +1652,12 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["NUM_ACTIVE_ERISCS"] = static_cast<uint32_t>(this->get_configured_risc_count());
     named_args["FORCE_ALL_PATHS_TO_USE_SAME_NOC"] = config.requires_forced_assignment_to_noc1();
     named_args["IS_INTERMESH_ROUTER_ON_EDGE"] = is_intermesh_router_on_edge;
-    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] = is_intramesh_router_on_edge || on_domain_edge_;
+    // Exits (a packet to deliver here bound for another mesh leaves toward it) run on routers whose packets may leave
+    // the mesh at this chip. With pass-through that includes an intermesh router: a packet landing from one mesh may
+    // have its exit to the next on this same chip, which a landed route otherwise delivers here.
+    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] =
+        is_intramesh_router_on_edge || on_domain_edge_ ||
+        (is_intermesh_router_on_edge && builder_context.requires_intermesh_vc_mesh_pass_through());
 
     // --- 2D action-map args (every 2D router; the kernel reads them under FABRIC_2D) ---
     // No longer keyed on express_routing_enabled: every 2D mesh runs the action-map decode, so every 2D
@@ -2109,6 +2116,7 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
     const FabricNodeId& peer_fabric_node_id,
     const FabricEriscDatamoverConfig& config,
     std::vector<bool>&& sender_channel_injection_flags,
+    bool deadlock_avoidance,
     bool build_in_worker_connection_mode,
     eth_chan_directions direction,
     bool has_tensix_extension,
@@ -2205,6 +2213,7 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
         config,
         direction,
         std::move(sender_channel_injection_flags),
+        deadlock_avoidance,
         build_in_worker_connection_mode,
         has_tensix_extension,
         actual_sender_channels_per_vc,

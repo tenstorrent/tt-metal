@@ -34,7 +34,7 @@ void WriteToDeviceSharded(
     Buffer& buffer,
     ttsl::Span<const uint8_t> host_buffer,
     const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src) {
+    tt::umd::SystemMemoryBuffer* pinned_src) {
     TT_FATAL(
         host_buffer.size() <= buffer.size(),
         "Bounds-Error -- Attempting to write {} bytes to a {} byte buffer",
@@ -136,7 +136,7 @@ DeviceAddr CalculateAddressDeviceInterleavedContiguous(const Buffer& buffer, uin
 }
 
 void WriteToDeviceInterleavedContiguous(
-    const Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SysmemBuffer* pinned_src) {
+    const Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SystemMemoryBuffer* pinned_src) {
     if (GraphTracker::instance().hook_write_to_device(&buffer)) {
         return;
     }
@@ -207,7 +207,7 @@ void WriteToDevice(
     Buffer& buffer,
     ttsl::Span<const uint8_t> host_buffer,
     const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src) {
+    tt::umd::SystemMemoryBuffer* pinned_src) {
     ZoneScoped;
     if (buffer.buffer_layout() == TensorMemoryLayout::INTERLEAVED) {
         if (logical_core_filter != nullptr) {
@@ -333,7 +333,7 @@ void WriteToBufferImpl(
     Buffer& buffer,
     ttsl::Span<const uint8_t> host_buffer,
     const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src = nullptr) {
+    tt::umd::SystemMemoryBuffer* pinned_src = nullptr) {
     switch (buffer.buffer_type()) {
         case BufferType::DRAM:  // fallthrough
         case BufferType::L1:    // fallthrough
@@ -356,7 +356,7 @@ void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer) {
     WriteToBufferImpl(buffer, host_buffer, /*logical_core_filter=*/nullptr);
 }
 
-void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SysmemBuffer& pinned_src) {
+void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SystemMemoryBuffer& pinned_src) {
     if constexpr (emule::kEmuleAsanBuild) {
         emule::check_buffer_allocated(buffer, "WriteToBuffer (pinned)");
     }
@@ -430,7 +430,7 @@ bool WriteToDeviceDRAMChannel(
     int dram_channel,
     uint32_t address,
     std::span<const uint8_t> host_buffer,
-    tt::umd::SysmemBuffer* pinned_src) {
+    tt::umd::SystemMemoryBuffer* pinned_src) {
     TT_FATAL(
         address >= device.allocator()->get_base_allocator_addr(HalMemType::DRAM),
         "Cannot write to reserved DRAM region, addresses [0, {}) are reserved!",

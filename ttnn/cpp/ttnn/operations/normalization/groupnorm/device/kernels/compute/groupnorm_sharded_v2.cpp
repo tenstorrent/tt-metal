@@ -88,12 +88,12 @@ void kernel_main() {
     constexpr uint32_t mask_tiles_per_group = block_w;
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
-    constexpr uint32_t block_w_minus_two = block_w - 2;
     constexpr uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
     // group_row_offset is the signed difference encoded in uint32_t by the host. Modular
     // addition reconstructs the original group size for both positive and negative offsets.
     constexpr uint32_t full_group_size = (block_w_minus_one * tile_width) + group_row_offset;
     constexpr uint32_t group_start_stride = full_group_size % tile_width;
+    constexpr uint32_t full_tiles_per_group = full_group_size / tile_width;
 
     // dst regs
     constexpr uint32_t dst0 = 0;
@@ -344,6 +344,9 @@ void kernel_main() {
     index_b_offset = 0;
     for (uint32_t b = 0; b < batch; ++b) {
         index_g_offset = 0;
+        row_offset = num_cols_per_group;
+        copy_or_add = true;
+        group_reset_index = 0;
         uint32_t group_start_offset = 0;
         for (uint32_t g = 0; g < group; ++g) {
             const uint32_t valid_block_w = (group_start_offset + full_group_size + tile_width - 1) / tile_width;
@@ -790,12 +793,12 @@ void kernel_main() {
                     row_offset += num_cols_per_group;
                 }
             } else {
-                if (row_offset > tile_width) {
-                    index_g_offset += block_w_minus_one;
+                if (row_offset >= tile_width) {
+                    index_g_offset += full_tiles_per_group + 1;
                     row_offset = row_offset - tile_w_minux_group_size;
                 } else {
                     row_offset += num_cols_per_group;
-                    index_g_offset += block_w_minus_two;
+                    index_g_offset += full_tiles_per_group;
                 }
             }
 

@@ -8,11 +8,21 @@ from __future__ import annotations
 
 import ml_dtypes
 import numpy as np
+import pytest
+import torch
 
 import ttnn
 import ttml
+from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE
+TORCH_DTYPE = {ttnn.float32: torch.float32, ttnn.bfloat16: torch.bfloat16}
+
+
+@pytest.fixture(scope="module")
+def device():
+    """The autograd context's device; a test module imports this fixture to use it."""
+    return ttml.autograd.AutoContext.get_instance().get_device()
 
 
 def to_device(array, dtype="bf16", requires_grad=False):
@@ -21,6 +31,28 @@ def to_device(array, dtype="bf16", requires_grad=False):
     tensor = ttml.autograd.Tensor.from_numpy(array.astype(np.float32), layout=ttnn.Layout.TILE, new_type=new_type)
     tensor.set_requires_grad(requires_grad)
     return tensor
+
+
+def from_torch(t, device, dtype, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """The torch tensor ``t`` on ``device`` in ``dtype`` (None stays None)."""
+    if t is None:
+        return None
+    return ttnn.from_torch(
+        t.to(TORCH_DTYPE[dtype]), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+
+
+def check_close(name, expected, actual, pcc_min, rms_max):
+    """``actual`` reaches PCC >= ``pcc_min`` and a relative RMS error <= ``rms_max`` against ``expected``."""
+    passed, message = assert_numeric_metrics(
+        expected,
+        actual,
+        pcc_threshold=pcc_min,
+        frobenius_threshold=rms_max,
+        check_allclose=False,
+        assert_on_fail=False,
+    )
+    assert passed, f"{name}: {message}"
 
 
 def value(tensor):

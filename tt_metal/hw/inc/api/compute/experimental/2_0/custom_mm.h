@@ -95,7 +95,7 @@ ALWI void custom_mm_block_init(
     static_assert(
         custom_mm_legal_in1_shape<transpose>(S1),
         "custom_mm_block: in1 tile shape must be [32, 32], or [32, 16] ([16, 32] with transpose)");
-    constexpr auto in1_register_format = infer_unpack_dst_format(F1, fp32_dest_acc_en);
+    constexpr auto in1_register_format = infer_unpack_src_format(F1, fp32_dest_acc_en);
 
     UNPACK(({
         const auto in0_id = get_operand_id(in0_cb_id);
@@ -179,7 +179,7 @@ ALWI void custom_mm_block_init_short(
     static_assert(
         custom_mm_legal_in1_shape<transpose>(S1),
         "custom_mm_block: in1 tile shape must be [32, 32], or [32, 16] ([16, 32] with transpose)");
-    constexpr auto in1_register_format = infer_unpack_dst_format(F1, DST_ACCUM_MODE);
+    constexpr auto in1_register_format = infer_unpack_src_format(F1, DST_ACCUM_MODE);
     UNPACK(({
         const auto in0_id = get_operand_id(in0_cb_id);
         _llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
@@ -215,7 +215,7 @@ ALWI void custom_mm_block_init_short(
     static_assert(
         custom_mm_legal_in1_shape<transpose>(S1),
         "custom_mm_block: in1 tile shape must be [32, 32], or [32, 16] ([16, 32] with transpose)");
-    constexpr auto in1_register_format = infer_unpack_dst_format(F1, fp32_dest_acc_en);
+    constexpr auto in1_register_format = infer_unpack_src_format(F1, fp32_dest_acc_en);
     UNPACK(({
         const auto in0_id = get_operand_id(in0_cb_id);
         _llk_unpack_AB_custom_mm_init_<transpose, clear_src>(

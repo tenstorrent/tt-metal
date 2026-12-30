@@ -11,9 +11,15 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -31,6 +37,7 @@
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tt_metal/impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 
 using namespace tt;
@@ -875,4 +882,188 @@ TEST(RuntimeArgCountCacheHit, CPU_EmptyCommonArgsSurviveCountFinalization) {
     const uint32_t common_before = GetCommonRuntimeArgs(populated, 0)[0];
     EXPECT_THROW(apply_descriptor_runtime_args(populated, cleared), std::runtime_error);
     EXPECT_EQ(GetCommonRuntimeArgs(populated, 0)[0], common_before);
+}
+
+// ============================================================================
+// Kernels built from the same named args share one namespace map (process_named_args builds each distinct map once).
+// The shared map must be the one each kernel would build, so the generated header and the kernel hash are unchanged.
+// ============================================================================
+
+namespace {
+
+ProgramDescriptor blaze_shared_namespaces_program(uint32_t base, uint32_t ct_value) {
+    KernelDescriptor kernel = blaze_cache_hit_kernel(CoreCoord{0, 0}, CoreCoord{1, 0}, base);
+    kernel.named_compile_time_args = {{"legacy.param", 7}};
+    kernel.blaze_named_args.named_compile_time_args = {{"my_kernel.param", ct_value}, {"top_level", 3}};
+    return ProgramDescriptor{.kernels = {kernel}};
+}
+
+void blaze_expect_runtime_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
+    ASSERT_EQ(namespaces.size(), 1u);
+    const auto& entries = namespaces.at("my_kernel");
+    // Common slots follow the one positional common arg, per-core slots the one positional per-core arg.
+    const std::vector<std::tuple<std::string, uint32_t, uint32_t, RuntimeArgDispatch>> expected = {
+        {"marker", 1, 1, RuntimeArgDispatch::COMMON},
+        {"data", 2, 2, RuntimeArgDispatch::COMMON},
+        {"core_idx", 1, 1, RuntimeArgDispatch::PER_CORE},
+        {"weights", 2, 2, RuntimeArgDispatch::PER_CORE},
+    };
+    ASSERT_EQ(entries.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(std::tie(entries[i].field, entries[i].index, entries[i].length, entries[i].dispatch), expected[i])
+            << "entry " << i;
+    }
+}
+
+std::string blaze_construction_error(
+    const std::shared_ptr<distributed::MeshDevice>& device, const ProgramDescriptor& desc) {
+    try {
+        Program program{*device, desc};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+}  // namespace
+
+TEST(NamedArgsSharedNamespaces, CPU_SameNamedArgsShareTheMapEachWouldBuild) {
+    MockMesh mock;
+    Program first{*mock.device, blaze_shared_namespaces_program(0, 5)};
+    // Other runtime values, same names: the same maps.
+    Program same{*mock.device, blaze_shared_namespaces_program(1000, 5)};
+    // One compile-time value differs: its own CT map, the same RT map.
+    Program other{*mock.device, blaze_shared_namespaces_program(0, 6)};
+    const auto first_kernel = first.impl().get_kernel(0);
+    const auto same_kernel = same.impl().get_kernel(0);
+    const auto other_kernel = other.impl().get_kernel(0);
+
+    EXPECT_EQ(&first_kernel->named_ct_arg_namespaces(), &same_kernel->named_ct_arg_namespaces());
+    EXPECT_EQ(&first_kernel->named_runtime_arg_namespaces(), &same_kernel->named_runtime_arg_namespaces());
+    EXPECT_NE(&first_kernel->named_ct_arg_namespaces(), &other_kernel->named_ct_arg_namespaces());
+    EXPECT_EQ(&first_kernel->named_runtime_arg_namespaces(), &other_kernel->named_runtime_arg_namespaces());
+
+    const NamedCTArgNamespaces expected_first = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 5}}}};
+    const NamedCTArgNamespaces expected_other = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 6}}}};
+    EXPECT_EQ(first_kernel->named_ct_arg_namespaces(), expected_first);
+    EXPECT_EQ(other_kernel->named_ct_arg_namespaces(), expected_other);
+    blaze_expect_runtime_namespaces(first_kernel->named_runtime_arg_namespaces());
+
+    EXPECT_EQ(first_kernel->compute_hash(), same_kernel->compute_hash());
+    EXPECT_NE(first_kernel->compute_hash(), other_kernel->compute_hash());
+    // Runtime values still land per program.
+    blaze_expect_cache_hit_values(first, CoreCoord{0, 0}, CoreCoord{1, 0}, 0);
+    blaze_expect_cache_hit_values(same, CoreCoord{0, 0}, CoreCoord{1, 0}, 1000);
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_RuntimeSlotsFollowThePositionalCounts) {
+    // Same names, one more positional common arg: the named common slots move, so the RT map is not shared.
+    MockMesh mock;
+    ProgramDescriptor shifted = blaze_shared_namespaces_program(0, 5);
+    shifted.kernels[0].common_runtime_args.push_back(99);
+    Program first{*mock.device, blaze_shared_namespaces_program(0, 5)};
+    Program moved{*mock.device, shifted};
+    const auto& moved_entries = moved.impl().get_kernel(0)->named_runtime_arg_namespaces().at("my_kernel");
+    EXPECT_NE(
+        &first.impl().get_kernel(0)->named_runtime_arg_namespaces(),
+        &moved.impl().get_kernel(0)->named_runtime_arg_namespaces());
+    ASSERT_EQ(moved_entries.size(), 4u);
+    EXPECT_EQ(moved_entries[0].index, 2u) << "marker follows two positional common args";
+    EXPECT_EQ(moved_entries[1].index, 3u) << "data follows marker";
+    EXPECT_EQ(moved_entries[2].index, 1u) << "per-core slots are unchanged";
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_InvalidNamedArgsFailEveryTime) {
+    // An input that fails validation is never recorded: it fails again, and a valid input like it does not mask it.
+    MockMesh mock;
+    ProgramDescriptor duplicate = blaze_shared_namespaces_program(0, 5);
+    duplicate.kernels[0].blaze_named_args.named_compile_time_args.push_back({"my_kernel.param", 5});
+    ProgramDescriptor bad_rt_name = blaze_shared_namespaces_program(0, 5);
+    bad_rt_name.kernels[0].blaze_named_args.named_common_runtime_args[0].name = "my_kernel.bad-name";
+    // Keeps the valid input's maps live across the invalid attempts.
+    Program valid{*mock.device, blaze_shared_namespaces_program(0, 5)};
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_NE(
+            blaze_construction_error(mock.device, duplicate).find("duplicate name 'my_kernel.param'"),
+            std::string::npos)
+            << "attempt " << attempt;
+        EXPECT_NE(
+            blaze_construction_error(mock.device, bad_rt_name).find("'bad-name' is not a valid"), std::string::npos)
+            << "attempt " << attempt;
+        EXPECT_EQ(blaze_construction_error(mock.device, blaze_shared_namespaces_program(0, 5)), "")
+            << "attempt " << attempt;
+    }
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_EachContextBuildsItsOwnMaps) {
+    // Two live contexts each build their own maps. A context created after one is torn down (it may reuse the
+    // context id) does not find the old context's maps either, even while a kernel from it still holds them.
+    std::shared_ptr<Kernel> torn_down_kernel;
+    {
+        MockMesh first;
+        MockMesh second;
+        Program in_first{*first.device, blaze_shared_namespaces_program(0, 5)};
+        Program in_second{*second.device, blaze_shared_namespaces_program(0, 5)};
+        ASSERT_NE(in_first.impl().get_context_id().get(), in_second.impl().get_context_id().get());
+        const auto first_kernel = in_first.impl().get_kernel(0);
+        const auto second_kernel = in_second.impl().get_kernel(0);
+        EXPECT_NE(&first_kernel->named_ct_arg_namespaces(), &second_kernel->named_ct_arg_namespaces());
+        EXPECT_NE(&first_kernel->named_runtime_arg_namespaces(), &second_kernel->named_runtime_arg_namespaces());
+        EXPECT_EQ(first_kernel->named_ct_arg_namespaces(), second_kernel->named_ct_arg_namespaces());
+        blaze_expect_runtime_namespaces(second_kernel->named_runtime_arg_namespaces());
+        torn_down_kernel = first_kernel;
+    }
+    MockMesh later;
+    Program in_later{*later.device, blaze_shared_namespaces_program(0, 5)};
+    const auto later_kernel = in_later.impl().get_kernel(0);
+    EXPECT_NE(&torn_down_kernel->named_ct_arg_namespaces(), &later_kernel->named_ct_arg_namespaces());
+    EXPECT_NE(&torn_down_kernel->named_runtime_arg_namespaces(), &later_kernel->named_runtime_arg_namespaces());
+    EXPECT_EQ(torn_down_kernel->named_ct_arg_namespaces(), later_kernel->named_ct_arg_namespaces());
+    blaze_expect_runtime_namespaces(later_kernel->named_runtime_arg_namespaces());
+}
+
+namespace {
+
+// Runs `lookup` on two threads over one fresh cache. Each build waits until the other thread has built too, so both
+// lookups miss and both build before either publishes.
+template <typename Lookup>
+auto blaze_concurrent_misses(Lookup lookup) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int built = 0;
+    experimental::blaze::NamedArgNamespaceCache cache([&] {
+        std::unique_lock lock(mutex);
+        ++built;
+        cv.notify_all();
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(30), [&] { return built == 2; }))
+            << "the other lookup did not build";
+    });
+    decltype(lookup(cache)) results[2];
+    std::thread other([&] { results[1] = lookup(cache); });
+    results[0] = lookup(cache);
+    other.join();
+    return std::pair(results[0], results[1]);
+}
+
+}  // namespace
+
+TEST(NamedArgsSharedNamespaces, CPU_ConcurrentMissesReturnTheFirstPublishedMap) {
+    const KernelDescriptor kernel = blaze_shared_namespaces_program(0, 5).kernels[0];
+
+    const auto [ct_first, ct_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.ct_arg_namespaces(kernel); });
+    ASSERT_NE(ct_first, nullptr);
+    EXPECT_EQ(ct_first.get(), ct_second.get()) << "the second to publish must return the first one's map";
+    const NamedCTArgNamespaces expected_ct = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 5}}}};
+    EXPECT_EQ(*ct_first, expected_ct);
+
+    const auto [rt_first, rt_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.runtime_arg_namespaces(kernel); });
+    ASSERT_NE(rt_first, nullptr);
+    EXPECT_EQ(rt_first.get(), rt_second.get()) << "the second to publish must return the first one's map";
+    blaze_expect_runtime_namespaces(*rt_first);
 }

@@ -45,6 +45,8 @@ struct ProgramSpec {
     // - Each KernelSpec::TensorBinding::tensor_parameter_name names a parameter in tensor_parameters.
     // - Each KernelAdvancedOptions::FabricConnectionBinding::fabric_connections_spec_name names a spec in
     //   ProgramAdvancedOptions::fabric_connections.
+    // - Each KernelAdvancedOptions::HostDeviceSocketBinding::host_device_socket_parameter_name names a parameter in
+    //   ProgramAdvancedOptions::host_device_socket_parameters.
     // - Each name in WorkUnitSpec::kernels names a spec in kernels.
     // - Each DataflowBufferSpec::borrowed_from, when set, names a parameter in tensor_parameters.
     // - Each DFB or scratchpad advanced_options.allocation_override, when set, names an arena
@@ -57,6 +59,7 @@ struct ProgramSpec {
     // - Each tensor parameter is bound by a kernel, or by a dataflow buffer's borrowed_from.
     // - Each SRAM arena parameter is used by a DFB or scratchpad allocation override.
     // - Each fabric connections spec is bound by at least one kernel.
+    // - Each host-device socket parameter is bound by a kernel.
     // - (Semaphores are exempt here)
     //
     // Data-movement core assignment:
@@ -90,6 +93,10 @@ struct ProgramSpec {
     // - On each device, each (direction, link) is used by at most one connection of the Program, unless
     //   ProgramAdvancedOptions::fabric_connection_options.disable_exclusive_fabric_link_check is set.
     // - The fabric tensix config is not UDM.
+    //
+    // Host-device sockets (for each parameter in ProgramAdvancedOptions::host_device_socket_parameters):
+    // - Exactly one kernel binds it, on one node.
+    // - The Program runs on one device.
     //
     // All subobjects uphold their own invariants.
 

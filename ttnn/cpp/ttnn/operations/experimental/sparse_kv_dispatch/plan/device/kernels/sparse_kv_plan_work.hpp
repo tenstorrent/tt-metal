@@ -301,7 +301,8 @@ inline void owner_prefixes(uint32_t* partials, uint32_t ranges, uint32_t* totals
 template <uint32_t num_devices>
 inline void owner_bases(const uint32_t* totals, uint32_t* run_bases, uint32_t worker) {
     for (uint32_t owner = worker; owner < num_devices; owner += kPlanWorkers) {
-        uint32_t run_base = 0;
+        // Shared by the rewritten SDPA indices and the dispatch landing table.
+        uint32_t run_base = get_named_compile_time_arg_val("compact_offset");
         for (uint32_t lower_owner = 0; lower_owner < owner; ++lower_owner) {
             run_base += totals[lower_owner];
         }

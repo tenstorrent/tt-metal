@@ -90,24 +90,19 @@ class TtGptOssMoE(LightweightModule):
             mesh_device, expert_dispatch_table, dispatch_axis=0
         )
         self.dispatch_module = TtDispatchModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
             experts_per_chip=experts_per_chip,
             num_routed_experts=num_routed_experts,
             num_experts_per_tok=num_experts_per_tok,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=emb_dim,
             cluster_axis=0,
             num_links=num_links,
             topology=topology,
             subdevice_id=None,
         )
         self.combine_module = TtCombineModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
-            num_dispatch_groups=num_dispatch_groups,
             experts_per_chip=experts_per_chip,
             num_experts_per_tok=num_experts_per_tok,
             seq_len_per_chip=seq_len_per_chip,
@@ -176,7 +171,7 @@ class TtGptOssMoE(LightweightModule):
         indices, scores = topk_indices, topk_weights
 
         with zone("routing_setup", FINE):
-            tt_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = self.routing_setup(
+            tt_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets, _ = self.routing_setup(
                 ttnn_top_k_experts_indices=indices,
                 num_routed_experts=self.num_routed_experts,
                 num_experts_per_tok=self.num_experts_per_tok,
@@ -198,7 +193,7 @@ class TtGptOssMoE(LightweightModule):
         # Dispatch -> per-expert buffers (NO shared expert)
         with zone("dispatch"):
             dispatched_buffer, metadata = self.dispatch_module(
-                x, scores, indices, tt_expert_offsets, self.tt_expert_dispatch_table
+                x, indices, tt_expert_offsets, self.tt_expert_dispatch_table
             )
             ttnn.deallocate(x)
             scores = ttnn.to_memory_config(scores, ttnn.DRAM_MEMORY_CONFIG)

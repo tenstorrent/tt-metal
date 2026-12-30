@@ -4,12 +4,17 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 
 using namespace sfpi;
@@ -79,7 +84,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vFloat z_f32 = pow * log2_result;
     const sfpi::vFloat low_threshold = sfpi::vConstFloatPrgm1;
     v_if(z_f32 < low_threshold) { z_f32 = low_threshold; }
-    v_endif;
+    v_endif
 
     // The paper relies on the following formula (c.f. Sections 1 and 5):
     // z = (bias + x * log2(a)) * N_m; where:
@@ -122,7 +127,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(sfpi::exexp(y, sfpi::ExponentMode::Biased) >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly
     // Check valid base range
@@ -139,9 +144,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
@@ -157,9 +162,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
             v_and(pow < 0.f);
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -225,7 +230,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         m = m * 0.5f;
         exp = exp + 1;
     }
-    v_endif;
+    v_endif
 
     // Transform to z = (m - 1) / (m + 1)
     sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
@@ -295,7 +300,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         s = sfpi::vConstFloatPrgm1;
         e = 0.0f;
     }
-    v_endif;
+    v_endif
 
     sfpi::vInt k_int;
     sfpi::vFloat k = _sfpu_round_to_nearest_int32_(s, k_int);
@@ -315,7 +320,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vInt out_exp = sfpi::exexp(y, sfpi::ExponentMode::Biased) + k_int;
     y = sfpi::setexp(y, out_exp);
     v_if(out_exp >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // |pow| removes a -0 exponent: convert<vSMag16> would round trip that back to something the
     // bit-exact compare below reports as non-integer (on BH, not on WH) and gives NaN instead of 1
@@ -340,9 +345,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         v_if(pow_rounded != abs_pow) {  // negative base and non-integer power => set to NaN
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
@@ -364,15 +369,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
             v_and(pow < 0.f);
             y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
         }
-        v_endif;
+        v_endif
         // Quasar: sfpi::is_nan spelled out. SFPI lowers its nearby() compare to a CC-only SFPIADD into
         // read-only LREG8, which leaves the lane mask unchanged on Quasar.
         v_if(sfpi::exexp(pow, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(pow) != 0) {
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -391,6 +396,27 @@ template <>
 sfpi_inline sfpi::vFloat _sfpu_binary_power_<true>(sfpi::vFloat base, sfpi::vFloat pow) {
     return _sfpu_binary_power_f32_(base, pow);
 }
+
+/** @brief Two-tile power math policy (inputs: base, exponent), shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct BinaryPowMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;
+        sfpi::vConstFloatPrgm1 = -127.0f;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat base, sfpi::vFloat pow) {
+        return _sfpu_binary_power_<IS_FP32>(base, pow);
+    }
+};
+
+/** @brief Math of op::BinaryPow on Dest and SrcS; a 32-bit layout takes the fp32 body. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryPow, LAYOUT> {
+    using type = BinaryPowMath<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
@@ -411,6 +437,42 @@ inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_i
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest power op type: its row loop is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { BinaryPowMath<IS_FP32>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+        constexpr std::uint32_t dst_tile_size_sfpi = 32;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+        const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+        const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+        using Math = BinaryPowMath<IS_FP32>;
+        const auto setup = math_setup<Math>();
+
+        // Not unrolled, unlike the shared Dest loop (unroll is perf-neutral on BH, only WH_B0 unrolls).
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 inline void sfpu_binary_pow_init() {
