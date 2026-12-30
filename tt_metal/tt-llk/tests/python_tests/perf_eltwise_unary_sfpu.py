@@ -347,8 +347,7 @@ _INT32_COMP_OPS = [
     MathOperation.Signbit,
 ]
 
-# uint16 (calculate_comp_uint16) and uint32 (calculate_eqz/nez_uint32) only support
-# equality against zero.
+# uint16 and uint32 only support equality against zero (CompareZero's Eq and Ne).
 _UINT_COMP_OPS = [
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,

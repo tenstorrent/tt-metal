@@ -1922,8 +1922,8 @@ def test_eltwise_unary_sfpu_isinf_isnan(
     )
 
 
-# calculate_comp answers these with integer interval tests on the raw bits, so the
-# patterns at each interval end (+-0, denormals, +-inf, NaN payloads) are fed exactly.
+# CompareZero answers these with interval tests on the raw bits, so the patterns at
+# each interval end (+-0, denormals, +-inf, NaN payloads) are fed exactly.
 _COMPARE_ZERO_OPS = [
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
