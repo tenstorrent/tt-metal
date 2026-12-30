@@ -54,6 +54,7 @@ class Op(otb.OpTestBase):
         self.determinism_check_enabled, self.determinism_check_interval = True, 1
         self.loop_count = ITERATIONS
         self.bad, self.calls = bad, 0
+        self.used = []  # the activation of each op call
 
     def generate_tt_activations_from_torch(self, t):
         return t
@@ -63,6 +64,7 @@ class Op(otb.OpTestBase):
 
     def run_device_operation(self):
         wrong, self.calls = self.bad.get(self.calls, ()), self.calls + 1
+        self.used.append(self.activations)
         shards = [torch.zeros(1, 1, 1, 2, dtype=torch.int32) for _ in self.device_ids]
         for d in wrong:
             shards[d][..., 1] = 1
@@ -73,6 +75,25 @@ class Op(otb.OpTestBase):
 
     def log_nd_core_summary(self, num_checks, nd_checks_per_device):
         self.checks, self.failures = num_checks, {d: n for d, n in nd_checks_per_device.items() if n}
+
+
+class CapturedOp(Op):
+    """An op whose core layout is known only from the last reference run, as conv2d's is."""
+
+    nd_core_capture = "conv2d"
+
+    def __init__(self, bad):
+        super().__init__(bad)
+        self.reference_layouts = []  # the layout each wrong reference is attributed with
+
+    def _run_reference(self, observe):
+        return self.run_device_operation(), "graph" if observe else None
+
+    def _layout_for(self, out, graph=None):
+        return {"kind": "none", "signature": "captured"}
+
+    def _log_nd_reference(self, output_id, act, *args):
+        self.reference_layouts.append((output_id, act, self.nd_reference_layouts.get(act)))
 
 
 @pytest.fixture(params=["synced", "queued"])
@@ -119,3 +140,23 @@ def test_without_a_majority_each_device_keeps_its_reference(run):
 def test_one_device_keeps_its_reference(run):
     op = run(Op({}, num_devices=1))
     assert op.failures == {} and op.checks == ITERATIONS
+
+
+def test_a_bad_first_reference_gets_the_captured_layout(run):
+    op = run(CapturedOp({0: [4]}))
+    assert op.failures == {4: 1}
+    assert op.reference_layouts == [(4, 0, {"kind": "none", "signature": "captured"})]
+
+
+@pytest.mark.parametrize("interval", [1, 4, 10])
+def test_checks_cycle_through_every_activation(run, interval):
+    op = Op({})
+    op.determinism_check_interval, op.loop_count = interval, interval * REFERENCE_RUNS * QUEUE
+    run(op)
+    assert len({id(a) for a in op.used[REFERENCE_RUNS::interval]}) == REFERENCE_RUNS
+
+
+def test_a_negative_queue_is_refused(monkeypatch, expect_error):
+    monkeypatch.setenv("DIDT_ND_QUEUE", "-1")
+    with expect_error(ValueError, "DIDT_ND_QUEUE"):
+        Op({})._nd_queue()

@@ -10,6 +10,12 @@ import ttnn
 
 from tests.didt import test_ff1_matmul as ff1
 from tt_py_test_utils_common.op_test_base import OpTestBase
+from tt_py_test_utils_common.utility_functions import is_ttsim, run_for_blackhole
+
+pytestmark = [
+    run_for_blackhole("tile_hash is Blackhole only"),
+    pytest.mark.skipif(is_ttsim(), reason="tile_hash is a hardware debug op; not run on the simulator"),
+]
 
 REFERENCE_RUNS = 10  # one per activation tensor
 BAD_ITERATION = 2

@@ -624,7 +624,10 @@ class OpTestBase:
 
     def _nd_queue(self):
         """DIDT_ND_QUEUE=N: ops queued between device syncs, their outputs checked by tile hash. 0 = the synced loop."""
-        return int(os.environ.get("DIDT_ND_QUEUE") or 0) if self.determinism_check_enabled else 0
+        queue = int(os.environ.get("DIDT_ND_QUEUE") or 0)
+        if queue < 0:
+            raise ValueError(f"DIDT_ND_QUEUE={queue}: must be 0 or more")
+        return queue if self.determinism_check_enabled else 0
 
     def _tile_hashes(self, out):
         """One uint32 per 32x32 tile of out, hashed on the device over the raw tile bytes; a torch tensor per device."""
@@ -642,13 +645,13 @@ class OpTestBase:
         determinism_check_interval-th one, then sync once and compare all the hashes. The outputs are gone by then, so
         a mismatch names tiles and cores, not a PCC. Returns the number of iterations run."""
         start = time.monotonic()
-        i = batch = 0
+        i = batch = checked_batches = 0
         step, base_vcore, at_clock = None, None, ""
         while i < self.loop_count or time.monotonic() - start < min_loop_seconds:
             if clock is not None and i % self.sweep_iterations == 0:
                 step, base_vcore = self._start_sweep_step(clock, i, self._sweep_steps, base_vcore, len(num_nd_outputs))
                 at_clock = f" (VF sweep AICLK {step['mhz']} MHz, VDD +{step['offset']} mV)"
-            act = batch % len(a_t)
+            act = checked_batches % len(a_t)  # as in the synced loop: only a check moves to the next activation
             if batch:
                 if self.activation.mem_config.buffer_type == ttnn.BufferType.L1:
                     self.deallocate_activations()
@@ -686,6 +689,7 @@ class OpTestBase:
                 step["checks"] += len(hashed)
             i += n
             batch += 1
+            checked_batches += bool(hashed)
             logger.debug(f"Iteration = {i - 1}, done!")
         return i
 
@@ -885,6 +889,7 @@ class OpTestBase:
                         "reference outputs (set outputs_identical_across_devices to opt in)"
                     )
                 references = reference_hash if queue else reference_out
+                wrong_references = []  # logged after the loop: a captured layout is known only then
                 for act in range(num_activation_tensors):
                     self.activations = self.convert_activations_to_memory_config(a_t[act])
                     # A captured layout is observed once, on the last reference run: the first conv2d call also
@@ -916,11 +921,11 @@ class OpTestBase:
                             )
                             if count:
                                 num_nd_outputs[output_id] += 1
-                                self._log_nd_reference(
-                                    output_id, act, references[act][output_id], own[output_id], queue, attribute
-                                )
+                                wrong_references.append((output_id, act, references[act][output_id], own[output_id]))
                     if self.activation.mem_config.buffer_type == ttnn.BufferType.L1:
                         self.deallocate_activations()
+                for output_id, act, ref, got in wrong_references:
+                    self._log_nd_reference(output_id, act, ref, got, queue, attribute)
 
             current_act_tensor = 0
             out = [None] * num_devices
