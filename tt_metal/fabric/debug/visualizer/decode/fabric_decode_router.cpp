@@ -142,6 +142,7 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
     decoded.data.analysis.directions = find_router_directions(router);
     for (const manifest::RouterVc& vc : router.vcs) {
         decoded.data.sender_channel_analyses.emplace_back(vc.senders.size());
+        decoded.data.receiver_channel_analyses.emplace_back(vc.receivers.size());
     }
     decoded.data.handshakes = analyze_handshakes(capture);
     decoded.data.code_profiling_timers = find_enabled_code_profiling_timers(router);
@@ -152,6 +153,19 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
     std::ranges::move(region_findings, std::back_inserter(decoded.findings));
     std::ranges::move(
         find_direction_findings(decoded.path, decoded.data.analysis.directions), std::back_inserter(decoded.findings));
+    if (std::optional<RouterSlots> slots = analyze_slot_states(capture, facts, decoded.findings)) {
+        for (uint32_t vc = 0; vc < slots->senders.size(); ++vc) {
+            for (uint32_t channel = 0; channel < slots->senders[vc].size(); ++channel) {
+                decoded.data.sender_channel_analyses.at(vc).at(channel).slots = std::move(slots->senders[vc][channel]);
+            }
+        }
+        for (uint32_t vc = 0; vc < slots->receivers.size(); ++vc) {
+            for (uint32_t channel = 0; channel < slots->receivers[vc].size(); ++channel) {
+                decoded.data.receiver_channel_analyses.at(vc).at(channel).slots =
+                    std::move(slots->receivers[vc][channel]);
+            }
+        }
+    }
     return decoded;
 }
 

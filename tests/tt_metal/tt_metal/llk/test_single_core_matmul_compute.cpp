@@ -35,7 +35,6 @@
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include "single_core_compute_runners.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -1475,62 +1474,6 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixTestSingleCoreSingleBlockSingleTileA
         tt::DataFormat::Fp8_e4m3,
         tt::DataFormat::Fp8_e4m3,
         /*fp32_dest_acc_en=*/true));
-}
-
-// ============================================================================
-// Id-free (2.0) matmul, validated against the make_matmul_golden host golden (float reference), not a legacy
-// kernel. Covers single-tile (C = A*B, 32x32x32) and a 2x2x2 block matmul. All Float16_b. Runs on Blackhole
-// (BH-only API). in0 (A) -> c_0 -> SrcB, in1 (B) -> c_1 -> SrcA (the run_matmul_* convention).
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulSingleTileIdFreeGolden) {
-    auto src0 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b), /*rand_max_float=*/2, /*seed=*/42, /*offset=*/-1.0f);
-    auto src1 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b), /*rand_max_float=*/2, /*seed=*/7, /*offset=*/-1.0f);
-
-    auto golden = unit_tests::compute::matmul::make_matmul_golden(
-        bf16_to_floats(src0), bf16_to_floats(src1), /*M=*/1, /*K=*/1, /*N=*/1);
-    auto result = unit_tests::llk::single_core::run_matmul_single(
-        *this->devices_.at(0), src0, src1, "tests/tt_metal/tt_metal/test_kernels/compute/matmul_idfree.cpp");
-    auto result_floats = bf16_to_floats(result);
-
-    EXPECT_TRUE(is_close_vectors<float>(
-        result_floats, golden, [](float a, float b) { return is_close(a, b, /*rtol=*/0.05f, /*atol=*/0.2f); }));
-    EXPECT_TRUE(check_pcc(result_floats, golden, /*min_pcc=*/0.99));
-}
-
-// Block matmul: one matmul_block call produces the whole rt_dim x ct_dim output block (A[rt x kt] * B[kt x ct]).
-// kt_dim == 1 here so the block is exercised on the output-grid axes (rt x ct) against a real host golden;
-// multi-tile K accumulation is driven by the compute kernel's own K loop (out of this op-level golden's scope).
-TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulBlockIdFreeGolden) {
-    // rt == ct required by run_matmul_block (reader_binary feeds c_0/c_1 the same count). 2x2 block, kt = 1.
-    constexpr std::uint32_t ct_dim = 2, rt_dim = 2, kt_dim = 1;
-    auto src0 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * (rt_dim * kt_dim),
-        /*rand_max_float=*/2,
-        /*seed=*/42,
-        /*offset=*/-1.0f);
-    auto src1 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * (kt_dim * ct_dim),
-        /*rand_max_float=*/2,
-        /*seed=*/7,
-        /*offset=*/-1.0f);
-
-    auto golden = unit_tests::compute::matmul::make_matmul_golden(
-        bf16_to_floats(src0), bf16_to_floats(src1), /*M=*/rt_dim, /*K=*/kt_dim, /*N=*/ct_dim);
-    auto result = unit_tests::llk::single_core::run_matmul_block(
-        *this->devices_.at(0),
-        src0,
-        src1,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        "tests/tt_metal/tt_metal/test_kernels/compute/matmul_block_2_0.cpp");
-    auto result_floats = bf16_to_floats(result);
-
-    EXPECT_TRUE(is_close_vectors<float>(
-        result_floats, golden, [](float a, float b) { return is_close(a, b, /*rtol=*/0.05f, /*atol=*/0.2f); }));
-    EXPECT_TRUE(check_pcc(result_floats, golden, /*min_pcc=*/0.99));
 }
 
 // Tiny tiles through the Compute API: the operand shapes come from the DFB tile metadata.

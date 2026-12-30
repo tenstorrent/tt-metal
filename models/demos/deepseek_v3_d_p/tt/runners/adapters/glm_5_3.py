@@ -86,13 +86,12 @@ class GLM53Adapter(MLAPrefillAdapter):
 
         import torch
 
-        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_tensors
+        from models.demos.deepseek_v3_d_p.utils.checkpoint import checkpoint_keys, load_tensors
         from models.demos.deepseek_v3_d_p.utils.test_utils import dequantize_state_dict
 
         ckpt = Path(os.environ.get(self.env_var) or os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default)
         p = f"model.layers.{layer_idx}.mlp."
-        with (ckpt / "model.safetensors.index.json").open(encoding="utf-8") as f:
-            names = [k for k in json.load(f)["weight_map"] if k.startswith((p + "gate.", p + "shared_experts."))]
+        names = [k for k in checkpoint_keys(ckpt) if k.startswith((p + "gate.", p + "shared_experts."))]
         assert names, f"MoE block: no {p}gate / shared_experts keys in {ckpt}"
         t = load_tensors(ckpt, {k: k for k in names})
         if hf_config is None or getattr(hf_config, "quantization_config", None) is None:

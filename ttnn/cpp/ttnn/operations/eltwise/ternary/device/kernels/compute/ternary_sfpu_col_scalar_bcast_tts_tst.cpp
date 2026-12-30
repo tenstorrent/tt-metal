@@ -9,8 +9,8 @@
 #include "api/compute/eltwise_unary/lerp.h"
 #include "api/compute/eltwise_unary/mac.h"
 #include "api/compute/eltwise_unary/fill.h"
-#include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
-#include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_sfpu.hpp"
+#include "api/compute/common.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 

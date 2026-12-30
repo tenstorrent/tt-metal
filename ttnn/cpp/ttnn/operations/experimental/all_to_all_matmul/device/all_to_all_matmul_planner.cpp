@@ -25,7 +25,6 @@
 
 #include "kernels/all_to_all_matmul_args.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
-#include "ttnn/global_semaphore.hpp"
 
 namespace ttnn::operations::experimental::all_to_all_matmul {
 
@@ -1079,37 +1078,6 @@ const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs) {
     return map.emplace(key, build_plan(topology, inputs)).first->second;
 }
 
-ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan) {
-    return ForwardSemaphoreCounts{
-        .arrival = plan.slots_per_core_max,
-        .ready = static_cast<uint32_t>(plan.n_ready),
-        // q-stem rope counter, then (row blocks) the "slots freed" counter, both on the port cores
-        .rope = (plan.Rt > 0 ? 1u : 0u) + (plan.row_blocks > 1 ? 1u : 0u),
-    };
-}
-
 tt::tt_metal::CoreRangeSet port_cores(const MeshTopology& topology) { return planner_rects(topology.port_cells); }
-
-MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresses, const Plan& plan) {
-    const ForwardSemaphoreCounts n = forward_semaphore_counts(plan);
-    TT_FATAL(
-        addresses.size() == static_cast<size_t>(n.arrival) + n.ready + n.rope,
-        "all_to_all_matmul: {} semaphore addresses for a plan of {} arrival + {} ready + {} rope",
-        addresses.size(),
-        n.arrival,
-        n.ready,
-        n.rope);
-    MeshSemaphoreAddrs out;
-    out.arrival_addrs.assign(addresses.begin(), addresses.begin() + n.arrival);
-    out.ready_addrs.assign(addresses.begin() + n.arrival, addresses.begin() + n.arrival + n.ready);
-    uint32_t k = n.arrival + n.ready;
-    if (plan.Rt > 0) {
-        out.rope_addr = addresses[k++];
-    }
-    if (plan.row_blocks > 1) {
-        out.freed_addr = addresses[k++];
-    }
-    return out;
-}
 
 }  // namespace ttnn::operations::experimental::all_to_all_matmul

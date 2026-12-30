@@ -51,9 +51,9 @@ def a2amm_ring_mesh():
 
 
 @pytest.fixture(autouse=True)
-def _free_cached_resources():
-    """Drop the resources the call helpers made for a test, so a shared mesh does not accumulate pinned L1 scratch."""
+def _free_cached_semaphores():
+    """Drop the ready_semaphore the call helpers made for a test, so every test starts from a fresh one."""
     yield
-    from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import _RESOURCES
+    from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import _SEMAPHORES
 
-    _RESOURCES.clear()
+    _SEMAPHORES.clear()

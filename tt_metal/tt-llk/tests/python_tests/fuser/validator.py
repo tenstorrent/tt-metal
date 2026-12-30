@@ -27,7 +27,7 @@ from fuser.l1_operation import L1Operation
 from fuser.pack_node import PackNode
 from fuser.pipeline_plan import dest_tile_capacity, plan_pipeline
 from fuser.sfpu_node import SfpuNode
-from helpers.chip_architecture import ChipArchitecture
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     AccToDest,
@@ -45,7 +45,11 @@ from helpers.llk_params import (
     UnpackToDest,
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
-from helpers.tile_shape import TileShape, construct_tile_shape
+from helpers.tile_shape import (
+    TileShape,
+    construct_tile_shape,
+    reduce_dense_output_tile_dims,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -156,6 +160,19 @@ def validate_checks(checks, *args):
     for check, message in checks:
         if check(*args):
             raise ValueError(message(*args) if callable(message) else message)
+
+
+DENSE_TILES_CHECKS = [
+    reject(
+        lambda s, a, b: s.dense_tiles
+        and get_chip_architecture() != ChipArchitecture.QUASAR,
+        "dense_tiles is supported only on Quasar",
+    ),
+    reject(
+        lambda s, a, b: s.dense_tiles and s.operation != "Reduce",
+        "dense_tiles is supported only for Reduce",
+    ),
+]
 
 
 def format_tile_dims(shapes) -> str:
@@ -674,6 +691,7 @@ class FpuMathSchemaBase(BlockSchema):
     transpose_faces: Transpose = Transpose.No
     math_fidelity: MathFidelity = MathFidelity.LoFi
     unpack_to_dest: UnpackToDest = UnpackToDest.No
+    dense_tiles: bool = False
     in0: Optional[str] = None
     in1: Optional[str] = None
     indexes: Optional[Union[str, IndexesSchema]] = None
@@ -727,6 +745,8 @@ class FpuMathSchemaBase(BlockSchema):
 
         factory, checks = type(self)._fpu_map[self.operation]
 
+        validate_checks(DENSE_TILES_CHECKS, self, src_a, src_b)
+
         if self.unpacker is not None:
             _, unpacker_checks = type(self)._unpacker_map[self.unpacker]
             validate_checks(unpacker_checks, self, src_a, src_b)
@@ -743,6 +763,7 @@ class FpuMathSchemaBase(BlockSchema):
             "math_fidelity": self.math_fidelity,
             "acc_to_dest": self.acc_to_dest,
             "unpack_to_dest": self.unpack_to_dest,
+            "dense_tiles": self.dense_tiles,
         }
         if self.unpacker is not None:
             unpacker_factory, _ = type(self)._unpacker_map[self.unpacker]
@@ -880,7 +901,12 @@ class OperationSchemaBase(BaseModel):
                         f"in0 tile shape {src_a_ts.tile_dims} != in1 tile shape "
                         f"{src_b_ts.tile_dims} for {m.operation}"
                     )
-                output_tile_shapes.append(src_a_ts)
+                out_tile_dims = src_a_ts.tile_dims
+                if m.operation == "Reduce" and m.dense_tiles:
+                    out_tile_dims = reduce_dense_output_tile_dims(
+                        out_tile_dims, m.reduce_dim
+                    )
+                output_tile_shapes.append(construct_tile_shape(out_tile_dims))
 
         if not output_tile_shapes:
             output_tile_shapes = [

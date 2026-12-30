@@ -11,6 +11,7 @@
 namespace tt::tt_fabric {
 
 class ControlPlane;
+class ExpressMeshRings;
 
 // Is this egress one of the Y resources dimension order protects?
 //
@@ -62,6 +63,8 @@ struct ChipRoutingFacts {
 };
 
 ProtectedRingQueries make_protected_ring_queries(const ControlPlane& control_plane, FabricNodeId local);
+// The same from a mesh's rings, for one of its chips. What `rings` views must outlive the queries.
+ProtectedRingQueries make_protected_ring_queries(const ExpressMeshRings& rings, ChipId chip);
 
 // Total effect of the producer path U->V->W, where V is the node the queries are bound to.
 //

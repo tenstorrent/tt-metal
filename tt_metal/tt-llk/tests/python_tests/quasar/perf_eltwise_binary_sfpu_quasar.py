@@ -5,14 +5,14 @@ import pytest
 import quasar.test_eltwise_binary_sfpu_quasar as _func
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
     ApproximationMode,
     MathOperation,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import parametrize, select_perf_tile_sizes
 
 _PERF_AXES = dict(
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -131,6 +131,41 @@ def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
     _func.test_eltwise_binary_sfpu_bf16_rne_quasar(
         mathop,
         unpack_to_dest,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+# These ids time calculate_sfpu_binary, the functor add_binary_tile and mul_binary_tile call, at the narrow tile's
+# Dest stride under VectorMode None (one SFPU face). add_binary_tile and mul_binary_tile take no tile shape, so on a
+# narrow tile they use the 32x32 stride and default to RC (four faces): the cost the 32x32 ids measure.
+_TILE_SIZE_PERF_SWEEP = {
+    **_func.TILE_SIZE_SWEEP,
+    "tile_dimensions": select_perf_tile_sizes(_func.TILE_SIZE_SWEEP["tile_dimensions"]),
+}
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_TILE_SIZE_PERF_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_tile_sizes_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    tile_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_tile_sizes_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        tile_dimensions,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

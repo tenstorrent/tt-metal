@@ -11,7 +11,7 @@ import compare_test_and_perf as cmp
 import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import MatmulGolden
-from helpers.llk_params import DestAccumulation, MathFidelity, Transpose
+from helpers.llk_params import DestAccumulation, DestSync, MathFidelity, Transpose
 from helpers.matmul_sweep import matmul_fits_l1, matmul_tile_count
 
 ROOT = Path(cmp.__file__).resolve().parent
@@ -104,6 +104,9 @@ def _blackhole_perf_rows():
 
 
 def test_every_portable_one_block_blackhole_perf_row_is_owned_on_quasar():
+    # Owned by the shared Quasar case lists. Quasar perf times a SyncFull row only next to its
+    # SyncHalf twin, so a Blackhole Full-only shape (e.g. 1x16 at a 16-bit Dest) is golden-checked
+    # on Quasar but not timed there.
     bh = {_bh_key(row) for row in _blackhole_perf_rows()}
     qsr = {
         _qsr_key(case)
@@ -195,3 +198,30 @@ def test_bfloat16_dest_golden_rounds_between_k_tiles():
 
     assert torch.equal(actual.reshape(32, 32), expected)
     assert not torch.equal(actual.reshape(32, 32), torch.matmul(masked_a, masked_b))
+
+
+def test_quasar_perf_matmul_has_no_sync_full_only_rows():
+    """Every SyncFull row perf_matmul_quasar times has a SyncHalf twin with the same other axes."""
+    functions = cmp.parametrized_functions(
+        _module("quasar/perf_matmul_quasar.py", "quasar")
+    )
+    assert functions
+    for name, marks in functions.items():
+        rows = cmp.axis_value_sets(marks).raw_rows
+
+        def key(row):
+            return tuple(
+                sorted(
+                    (axis, repr(value))
+                    for axis, value in row.items()
+                    if axis != "dest_sync"
+                )
+            )
+
+        half = {key(row) for row in rows if row["dest_sync"] == DestSync.Half}
+        full_only = [
+            row
+            for row in rows
+            if row["dest_sync"] == DestSync.Full and key(row) not in half
+        ]
+        assert not full_only, f"{name}: {len(full_only)} SyncFull-only rows"

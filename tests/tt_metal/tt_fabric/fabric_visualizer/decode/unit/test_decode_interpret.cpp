@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -434,6 +433,8 @@ TEST_F(DecodeInterpretTest, DecodedFileSerializesAndEmitsTypeScript) {
     EXPECT_NE(ts.find("export interface DecodedFile {"), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedFileHeader {"), std::string::npos);
     EXPECT_NE(ts.find("export interface ManifestFacts {"), std::string::npos);
+    EXPECT_NE(ts.find("export type FabricConfig = "), std::string::npos);
+    EXPECT_NE(ts.find("export type Topology = "), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedRankData {"), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedRouterData {"), std::string::npos);
     EXPECT_NE(ts.find("export interface ChipRoutingTable {"), std::string::npos);

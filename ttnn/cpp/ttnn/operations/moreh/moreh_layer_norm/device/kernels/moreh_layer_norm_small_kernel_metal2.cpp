@@ -217,6 +217,9 @@ void kernel_main() {
         constexpr bool kTile0Masked = (do_mask_h && (1 % origin_Ht == 0)) || (do_mask_w && (1 % origin_Wt == 0));
         if constexpr (!kTile0Masked) {
             ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_x, cb_scaler, cb_r, ckl::ReduceInputPolicy::NoWaitNoPop>(
+                dfb_x_obj,
+                dfb_scaler_obj,
+                dfb_r_obj,
                 ckl::ReduceInputBlockShape::single(),
                 ckl::ReduceInputMemoryLayout::contiguous(),
                 ckl::NoAccumulation{},
@@ -239,6 +242,9 @@ void kernel_main() {
                 ckl::PackTile<ckl::output(
                     cb_tmp, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, kDataFormatReconfig)>{dfb_ex_obj});
             ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_tmp, cb_scaler, cb_r>(
+                dfb_ex_obj,
+                dfb_scaler_obj,
+                dfb_r_obj,
                 ckl::ReduceInputBlockShape::single(),
                 ckl::ReduceInputMemoryLayout::contiguous(),
                 ckl::NoAccumulation{},
@@ -280,7 +286,8 @@ void kernel_main() {
         /*
          * cb_ex
          */
-        ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_xsum, cb_scaler, cb_ex>(ckl::ReduceInputBlockShape::single());
+        ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_xsum, cb_scaler, cb_ex>(
+            dfb_xsum_obj, dfb_scaler_obj, dfb_ex_obj, ckl::ReduceInputBlockShape::single());
         dfb_ex_obj.wait_front(onetile);
 
         if constexpr (mean_has_value) {
@@ -360,7 +367,8 @@ void kernel_main() {
          * E[(x-E[x])^2 = Var[x] - reduce single pre-accumulated tile
          * cb_var
          */
-        ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_xmm2sum, cb_scaler, cb_var>(ckl::ReduceInputBlockShape::single());
+        ckl::reduce<REDUCE_OP, REDUCE_DIM, cb_xmm2sum, cb_scaler, cb_var>(
+            dfb_xmm2sum_obj, dfb_scaler_obj, dfb_var_obj, ckl::ReduceInputBlockShape::single());
 
         /*
          * 1.0/(sqrt(E[(x-E[x])^2] + eps))
