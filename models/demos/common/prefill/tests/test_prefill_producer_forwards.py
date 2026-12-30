@@ -7,6 +7,7 @@ pushes and bytes) and packed (every forward meets the order contract)."""
 import math
 import random
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -264,6 +265,18 @@ def test_payload_lists_media(env, monkeypatch, forward_chunks):
         assert decode_media_refs(metadata, forward_chunks, 2) == refs
 
 
+def test_payload_sends_the_engines_rope_offset(env, monkeypatch):
+    """Each chunk's offset sums max(h, w) - h*w over the request's images ended before it, with the stub's grids."""
+    env()
+    monkeypatch.setattr(producer, "ROPE_OFFSET", True)
+    monkeypatch.setattr(producer, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(producer, "MEDIA", [(C - 576, 576), (C + 100, 10)])  # 24x24 ending where chunk 2 starts; 2x5
+    pool = list(range(3 * C))
+    pushes = [producer.ChunkPush(0, k, k * C, (k + 1) * C, 3 * C) for k in range(3)]
+    metadata = [producer._forward_payload([p], lambda slot_id: pool)[2] for p in pushes]
+    assert [struct.unpack_from("<4i", m)[3] for m in metadata] == [0, 24 - 576, 24 - 576 + 5 - 10]
+
+
 def test_payload_refuses_overlapping_media(env, monkeypatch, expect_error):
     env()
     monkeypatch.setattr(producer, "MEDIA_MAX_REFS", 2)
@@ -400,6 +413,31 @@ def test_packed_respects_max_requests(env, interleave):
     forwards, stats = run(cfg)
     assert stats.completed == 1
     assert [[p.slot_id for p in f] for f in forwards] == [[0]]
+
+
+def test_an_m_rope_model_with_media_sends_the_offset_word(monkeypatch):
+    for name in (
+        "FORWARD_CHUNKS",
+        "H2D_METADATA_SIZE_BYTES",
+        "MEDIA",
+        "MEDIA_MAX_REFS",
+        "ROPE_OFFSET",
+        "ADAPTER",
+        "PASS_SCHEDULE",
+        "NUM_LAYERS",
+        "NUM_ACK_LAYERS",
+        "MTP_LEVELS",
+        "MTP_DECODE_LEVELS",
+    ):
+        monkeypatch.setattr(producer, name, getattr(producer, name))  # restored after the reload below
+    adapter = SimpleNamespace(supports_rope_offset=True, pipeline_schedule=lambda: None)
+    adapter.model_config = SimpleNamespace(NUM_LAYERS=1)
+    monkeypatch.setattr(producer, "selected_adapter", lambda: adapter)
+    monkeypatch.setenv("PREFILL_MODEL", "glm_5_4")
+    monkeypatch.setenv("PREFILL_MEDIA_MAX_REFS", "4")
+    monkeypatch.delenv("PREFILL_FORWARD_TOKENS_BUDGET", raising=False)
+    producer._load_env_config()
+    assert producer.ROPE_OFFSET and producer.H2D_METADATA_SIZE_BYTES == metadata_size_bytes(1, 4, rope_offset=True)
 
 
 def test_import_config_defers_budget_check(monkeypatch, expect_error):

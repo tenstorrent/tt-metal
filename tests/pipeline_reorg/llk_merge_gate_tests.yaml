@@ -169,7 +169,7 @@
   dispatch_mode: sd
 
 - name: LLK SD blackhole (Quasar slice)
-  cmd: ./build/test/tt_metal/unit_tests_llk --gtest_filter='*LLKMeshDeviceFixtureSlowDispatchOnly*:LLKBlackholeSingleCardFixture.*:*MulReduceScalarTest*:LLKQuasarMeshDeviceSingleCardFixture.*-LLKBlackholeSingleCardFixture.TensixComputeUnpackTilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixComputePackUntilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixFp8e4m3ToFp8e4m3'
+  cmd: ./build/test/tt_metal/unit_tests_llk --gtest_filter='*LLKMeshDeviceFixtureSlowDispatchOnly*:LLKBlackholeSingleCardFixture.*:Blackhole2_0*:*MulReduceScalarTest*:LLKQuasarMeshDeviceSingleCardFixture.*-LLKBlackholeSingleCardFixture.TensixComputeUnpackTilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixComputePackUntilizeFp8e4m3:LLKBlackholeSingleCardFixture.TensixFp8e4m3ToFp8e4m3'
   # gtest has no EXPECTED_ERROR markers, so the TT_FATAL/TT_THROW its negative tests provoke stays in the log.
   ai_summary:
     authoritative_job_status: true

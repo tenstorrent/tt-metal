@@ -1325,6 +1325,20 @@ def _conv_input(spec, case):
     return data
 
 
+def _slice_last_part(which):
+    """Tensor-bound slice starts / ends [rank]: the last of num_devices equal parts of slice_dim, the part the op
+    returns for these bounds. A nonzero start, so a reader that ignores starts fails the golden."""
+
+    def bounds(spec, case):
+        shape = list(case["kwargs"]["input_tensor"]["shape"])
+        dim = int(_lit(case, "slice_dim"))
+        starts = [0] * len(shape)
+        starts[dim] = shape[dim] - shape[dim] // int(_lit(case, "num_devices"))
+        return torch.tensor(starts if which == "starts" else shape, dtype=torch.int32)
+
+    return bounds
+
+
 # (op name, argument key) -> value generator. Random data in an index tensor faults the device or makes
 # the result order-dependent, so these are the arguments whose values carry meaning.
 INDEX_VALUES = {
@@ -1362,6 +1376,8 @@ INDEX_VALUES = {
     ("ttnn.sampling", "temp"): _const(1.0, torch.bfloat16),
     ("ttnn.manual_seed", "seeds"): lambda spec, case: _arange_flat(spec, case) + 1,
     ("ttnn.manual_seed", "user_ids"): _arange_flat,
+    ("ttnn.slice", "starts"): _slice_last_part("starts"),
+    ("ttnn.slice", "ends"): _slice_last_part("ends"),
     ("ttnn.where", "0"): _binary_mask,
     ("ttnn.experimental.deepseek_prefill.update_padded_kv_cache", "slot_idx"): _const(0),
     ("ttnn.experimental.deepseek_prefill.update_padded_kv_cache", "kv_actual_global"): _const(1),
@@ -2042,8 +2058,9 @@ def _ref_concat(v):
 
 
 def _ref_slice(v):
-    x = v.t("0")
+    x = v.first("0", "input_tensor")
     starts, ends, steps = v.get(1, "starts"), v.get(2, "ends"), v.get(3, "steps")
+    starts, ends = (b.int().tolist() if isinstance(b, torch.Tensor) else b for b in (starts, ends))
     if not isinstance(starts, (list, tuple)) or not isinstance(ends, (list, tuple)) or len(starts) != x.dim():
         return None
     steps = steps if isinstance(steps, (list, tuple)) else [1] * x.dim()

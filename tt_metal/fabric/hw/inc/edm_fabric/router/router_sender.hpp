@@ -1345,12 +1345,12 @@ __attribute__((noinline)) void init_channel_streams() {
     });
 }
 
-template <size_t CH>
 FORCE_INLINE void reset_connection(
+    size_t ch,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
-    *reinterpret_cast<volatile uint32_t*>(connection_semaphores[CH]) = 0;
-    auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[CH]);
+    *reinterpret_cast<volatile uint32_t*>(connection_semaphores[ch]) = 0;
+    auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[ch]);
     for (size_t w = 0; w < sizeof(tt::tt_fabric::SenderChannelProducerCursor) / sizeof(uint32_t); ++w) {
         cursor[w] = 0;
     }
@@ -1361,12 +1361,13 @@ FORCE_INLINE void reset_connection(
 FORCE_INLINE void reset_connections(
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
     const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
-    for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
-        constexpr size_t CH = decltype(i)::value;
-        if constexpr (is_sender_channel_serviced[CH]) {
-            reset_connection<CH>(connection_semaphores, producer_cursors);
+    // One startup loop instead of a copy of the volatile stores for every channel.
+#pragma GCC unroll 1
+    for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ++ch) {
+        if ((SenderChannels::serviced >> ch) & 1u) {
+            reset_connection(ch, connection_semaphores, producer_cursors);
         }
-    });
+    }
 }
 
 // At init, before the Ethernet handshake: the channels' slot buffers, then their interfaces.

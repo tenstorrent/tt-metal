@@ -219,20 +219,13 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        static constexpr bool TILIZE = true;
-        const bool is_8bit_format    = _llk_pack_skip_bh_tilize_workaround_wrapper_(formats.unpack_A_src);
+        static constexpr bool TILIZE                = true;
+        const bool is_8bit_format                   = _llk_pack_skip_bh_tilize_workaround_wrapper_(formats.unpack_A_src);
+        constexpr ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, face_r_dim, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, tensor_shape);
         _llk_pack_init_with_src_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-            formats.pack_src,
-            formats.pack_dst,
-            face_r_dim,
-            TILE_C_DIM,
-            num_faces,
-            false /* partial_face */,
-            false /* narrow_tile */,
-            1 /* num_tiles */,
-            is_8bit_format /* skip_bh_tilize_workaround */);
+            formats.pack_src, formats.pack_dst, tensor_shape, false /* partial_face */, 1 /* num_tiles */, is_8bit_format /* skip_bh_tilize_workaround */);
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
         PROFILER_SYNC();
     }

@@ -3,11 +3,10 @@
 
 """Time one GLM-5.4 pass-2 MLA Block on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
-Each full MLA Block builds a joint list. Only the first starts the chunk.
-All shared roles reuse the list and incoming prefix. Only shared_presend
-overlaps attention with sending the next shared MLA Block its prefix.
-The boundary role prepares the next window without sending a prefix. The last role only saves.
-The shared_presend and boundary timings are informational until calibrated.
+Pass 2 skips the indexer and reuses the KV routes recorded in pass 1. Only first_full
+starts the chunk. Each leader (first_full or full) combines compact indices with the
+window. Every layer receives bank A from its predecessor and sends the next layer's
+bank A during attention, except shared_last. The boundary sender switches groups.
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
 Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
@@ -24,13 +23,16 @@ import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
+    BOUNDARY_ROLES,
     CAPTURE_MODEL,
+    FIRST_ROLES,
     LOOP_GROUPS,
     PRIOR_KV,
     PRIOR_SCENARIO,
     ROLES,
     SHARED_ROLES,
     TwoBankSparseSdpaPerfCase,
+    boundary_groups,
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES
@@ -49,23 +51,26 @@ from tt_py_test_utils_common.measure.timing import free
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
-CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
-# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
-# Each row lists (untraced, traced) in ms for 64k and 512k.
-# Synthetic rows use warm and long instead, taking the median of three runs.
+CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ROLES}
+# 14 kW Blackhole Galaxy (8x4) targets, tightened with Blaze nightly #3533.
+# Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
+# Synthetic rows use warm and long instead.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (5.817, 1.888, 5.808, 1.995),
-        CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
+        CASE["first_full"]: (1.722, 1.194, 1.716, 1.168),
+        CASE["shared_presend"]: (1.548, 1.079, 1.556, 1.069),
+        CASE["shared_last"]: (1.395, 0.995, 1.421, 1.044),
+        CASE["boundary"]: (1.572, 1.084, 1.546, 1.075),
+        CASE["full"]: (1.604, 1.104, 1.580, 1.099),
     },
 }
-# Capture targets average two local runs or use the midpoint of the local median and Blaze 51029154018.
-# At 512k, traced shared_last for both layers and traced L42 first_full use Blaze 51620258669 directly.
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.544)},
-    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
-    CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.880), "L42-max": (2.494, 1.614, 4.034, 3.142)},
+    CASE["first_full"]: {"L58-median": (1.711, 1.158, 1.880, 1.284), "L42-max": (1.777, 1.188, 2.520, 1.958)},
+    CASE["shared_presend"]: {"L58-median": (1.525, 1.050, 1.720, 1.194), "L42-max": (1.609, 1.085, 2.344, 1.832)},
+    CASE["shared_last"]: {"L58-median": (1.408, 1.014, 1.417, 1.042), "L42-max": (1.410, 0.997, None, 1.084)},
+    CASE["boundary"]: {"L58-median": (1.555, 1.061, 1.747, 1.232), "L42-max": (1.671, 1.125, 2.303, 1.784)},
+    CASE["full"]: {"L58-median": (1.577, 1.080, 1.727, 1.199), "L42-max": (1.645, 1.102, 2.359, 1.856)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
@@ -124,10 +129,7 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, make_two_b
     request.addfinalizer(clock.restore)
     print(f"two-bank perf host: {clock.status}")
 
-    if prior == GLM_1M_START:
-        return _measure_1m(make_two_bank_case, mesh_device, device_params)
-
-    case = make_two_bank_case(prior)
+    case = make_two_bank_case(prior, groups=LOOP_GROUPS)
     _measure_and_report(
         mesh_device,
         device_params,
@@ -148,16 +150,16 @@ def _measure_and_report(
 ):
     """Measure each attention role and report window update times."""
     storage = case.cache.storage
-    groups = {role: case.timed_group if role == "full" else 0 for role in roles}
-    distinct = {group: case.distinct_rows_chip0(group) for group in set(groups.values())}
+    distinct = case.distinct_rows_chip0(roles)
     print(
         f"{scenario}: cache slot {case.capacity} positions, {case.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
-        f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
+        f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by role: {distinct}"
     )
     measured = measure_roles(case, roles)
-    restore, writer, save = _window_program_us(mesh_device, case)
-    print(f"Window device us, {scenario}, restore {restore:.1f}, writer {writer:.1f}, save_restore {save:.1f}")
+    if "first_full" in roles:
+        restore, writer, save = _window_program_us(mesh_device, case)
+        print(f"Window device us, {scenario}, restore {restore:.1f}, writer {writer:.1f}, save_restore {save:.1f}")
     report_roles(
         measured,
         names=CASE,
@@ -167,7 +169,7 @@ def _measure_and_report(
         margins=MARGIN_OVERRIDES,
         metadata=case.timing_metadata(device_params),
         weights=weights,
-        distinct_rows={role: distinct[group] for role, group in groups.items()},
+        distinct_rows=distinct,
     )
 
 
@@ -179,7 +181,7 @@ def _measure_and_report(
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, make_two_bank_case, layer, data):
-    """Time the first full and all shared roles on captured inputs."""
+    """Time the first leader, a same-group sender and the terminal layer on captured inputs."""
     real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
@@ -196,6 +198,7 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
         device_params,
         case,
         scenario=f"real_{layer}_{data}",
+        roles=FIRST_ROLES,
         weights={
             "first_full": "pretrained",
             **dict.fromkeys(SHARED_ROLES, "random, reusing a pretrained full MLA Block's top-k"),
@@ -211,30 +214,23 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_two_bank_case, layer, data):
-    """Run the L58 group during setup, then time a full MLA Block that builds its own list without starting the chunk."""
+    """Time a cross-group sender and the group leader that consumes its pre-send."""
     real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank full MLA perf, {layer} {data}")
-    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank full MLA perf host: {clock.status}")
 
-    prior = REAL_DATA_CASES[data]
-    case = make_two_bank_case(
-        prior,
-        real_data=real_data_for(CAPTURE_MODEL, "L58-median"),
-        second_real_data=real_data,
-        groups=((1, 2), (real_data.layer, real_data.layer + 1)),
-    )
+    case = make_two_bank_case(REAL_DATA_CASES[data], **boundary_groups(real_data))
     _measure_and_report(
         mesh_device,
         device_params,
         case,
         scenario=f"real_{layer}_{data}",
-        weights={"full": "pretrained"},
-        roles=("full",),
+        weights={"boundary": "random with previous group top-k", "full": "pretrained"},
+        roles=BOUNDARY_ROLES,
     )
 
 
@@ -255,19 +251,11 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
     request.addfinalizer(clock.restore)
     print(f"two-bank 1M real top-k perf host: {clock.status}")
 
-    _measure_1m(make_two_bank_case, mesh_device, device_params, layer)
-
-
-def _measure_1m(make_two_bank_case, mesh_device, device_params, layer=None):
-    """Time L26, L27 with and without a pre-send to L28, and L30 in the next group."""
     case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=LOOP_GROUPS)
-    roles = (*ROLES, "full")
-    weights = "random" if layer is None else "random, staged real GLM-5.3 top-k"
     _measure_and_report(
         mesh_device,
         device_params,
         case,
-        scenario=PRIOR_SCENARIO[GLM_1M_START] if layer is None else f"real_topk_L{layer}_1M",
-        weights=dict.fromkeys(roles, weights),
-        roles=roles,
+        scenario=f"real_topk_L{layer}_1M",
+        weights=dict.fromkeys(ROLES, "random, staged real GLM-5.3 top-k"),
     )

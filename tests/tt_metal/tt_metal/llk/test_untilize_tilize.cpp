@@ -52,7 +52,6 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -1067,8 +1066,11 @@ static void run_quasar_tilize_untilize_test(
     std::array<std::uint32_t, 2> tile_shape_in_faces = {2, 2},
     std::uint32_t face_r_dim = tt::constants::FACE_HEIGHT,
     bool tilize_cross_tile_rows = false,
-    bool unpack_to_dest = false) {
+    bool unpack_to_dest = false,
+    bool narrow_row = false) {
     bool is_tilize = (mode == QuasarTestMode::TILIZE);
+    ASSERT_TRUE(!narrow_row || mode == QuasarTestMode::UNTILIZE_DST)
+        << "narrow_row is wired only into dst_untilize.cpp";
 
     auto& cq = mesh_device.mesh_command_queue(0);
     const NodeCoord node{0, 0};
@@ -1089,6 +1091,10 @@ static void run_quasar_tilize_untilize_test(
         input_single_tile_size = tt::datum_size(input_data_format) * num_faces * face_r_dim * face_c_dim;
         output_single_tile_size = tt::datum_size(output_data_format) * num_faces * face_r_dim * face_c_dim;
     }
+    if (narrow_row) {
+        // A narrow row keeps only the first face column of each tile, so an output DFB entry holds one face column.
+        output_single_tile_size /= tile_shape_in_faces[1];
+    }
     std::uint32_t src_dram_buffer_size = input_single_tile_size * num_tiles;
     std::uint32_t dst_dram_buffer_size = output_single_tile_size * num_tiles;
 
@@ -1105,7 +1111,9 @@ static void run_quasar_tilize_untilize_test(
 
     // tilize_across_tile_rows.cpp waits/reserves the whole block at once instead of streaming
     // per tile-row, so the DFBs must hold all tiles.
-    std::uint32_t dfb_num_entries = tilize_cross_tile_rows ? num_tiles : std::max(2u, num_tiles_c);
+    // A narrow row holds every tile row too, so each reserve starts at a new wr_entry_idx (r * num_tiles_c) and the
+    // pack's DFB-entry offset is exercised past entry 0.
+    std::uint32_t dfb_num_entries = (tilize_cross_tile_rows || narrow_row) ? num_tiles : std::max(2u, num_tiles_c);
 
     const DFBSpecName INPUT_DFB{"input_dfb"};
     const DFBSpecName OUTPUT_DFB{"output_dfb"};
@@ -1191,10 +1199,15 @@ static void run_quasar_tilize_untilize_test(
     if (unpack_to_dest) {
         compute_hw_config.unpack_modes = {{INPUT_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
     }
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (narrow_row) {
+        compute_defines.emplace("DST_UNTILIZE_NARROW_ROW", "1");
+    }
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = INPUT_DFB,
@@ -1331,6 +1344,20 @@ static void run_quasar_tilize_untilize_test(
         }
     }
 
+    if (narrow_row) {
+        // Keep the first face column of every tile in each untilized row.
+        const std::size_t num_rows = static_cast<std::size_t>(num_tiles_r) * tile_shape_in_faces[0] * face_r_dim;
+        const std::size_t tile_row_words = golden.size() / (num_rows * num_tiles_c);
+        const std::size_t face_row_words = tile_row_words / tile_shape_in_faces[1];
+        std::vector<std::uint32_t> golden_narrow;
+        golden_narrow.reserve(num_rows * num_tiles_c * face_row_words);
+        for (std::size_t segment = 0; segment < num_rows * num_tiles_c; segment++) {
+            const auto first = golden.begin() + static_cast<std::ptrdiff_t>(segment * tile_row_words);
+            golden_narrow.insert(golden_narrow.end(), first, first + static_cast<std::ptrdiff_t>(face_row_words));
+        }
+        golden = std::move(golden_narrow);
+    }
+
     ASSERT_EQ(golden.size(), result_vec.size());
     for (std::size_t i = 0; i < golden.size(); i++) {
         if (golden[i] != result_vec[i]) {
@@ -1391,6 +1418,33 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDst) {
                         input_data_format,
                         fp32_dest_acc_en ? tt::DataFormat::Float32 : input_data_format);
                 }
+            }
+        }
+    }
+}
+
+// Pack Untilize Dst narrow row: only the first face column of each tile, through pack_untilize_dest_init /
+// pack_untilize_dest with narrow_row and row_num_datums = FACE_C_DIM. The output DFB holds every tile row, so the pack
+// lands at a nonzero wr_entry_idx from the second tile row on, and {2, 10} also packs column blocks past block 0.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstNarrowRow) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            for (bool fp32_dest_acc_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE_DST,
+                    dst_full_sync_en,
+                    fp32_dest_acc_en,
+                    tt::DataFormat::Float16_b,
+                    fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/false,
+                    /*narrow_row=*/true);
             }
         }
     }
@@ -1889,20 +1943,27 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstToDest)
 // fast_untilize.h) forwards to the plain pack_untilize path -- this exercises that forwarding on real Quasar
 // single-card CI.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+    // {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the non-Blackhole fallback
+    // splits the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks
+    // (32-bit full sync), or one 16-tile block (16-bit full sync).
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+            }
+        }
     }
 }
 
@@ -1974,20 +2035,27 @@ TEST_F(LLKMeshDeviceFixture, TensixComputePackUntilizeDst) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+    // Wormhole: {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the fallback splits
+    // the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks (32-bit
+    // full sync), or one 16-tile block (16-bit full sync). Blackhole packs them on its native fast-untilize path.
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+            }
+        }
     }
 }
 
@@ -2147,106 +2215,5 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixCustomPackUntilizeExplicitGeometry) 
         }
     }
 }
-
-// ============================================================================
-// Id-free (2.0) tilize / pack_untilize / pack_untilize_dest, validated against the gold_standard_tilize /
-// gold_standard_untilize host goldens (exact, bitwise), not a legacy kernel. Single Float16_b tile (tilize: two tile
-// rows of one tile, so the kernel steps tilize_block's input tile index). Runs on Blackhole (BH-only API).
-// tilize: row-major c_0 -> tiled c_16; (pack_)untilize: tiled c_0 -> row-major c_16.
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixTilizeIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 2;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/tilize_2_0.cpp",
-        /*cb_depth_tiles=*/num_tiles);
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = num_tiles, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_tilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_2_0.cpp");
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeDestIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_dest_2_0.cpp");
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-// Id-free (2.0) pack_untilize with block_ct_dim = 4 (> 1). This executes pack_untilize_block4_2_0.cpp -- the
-// only 2.0 kernel exercising the block>1 window: it reads 4 tiled input tiles in ONE pack_untilize_block<4,4>
-// call at in.l1_address + c * tile_stride_words(...) and writes one row-major row 4 tiles wide at the
-// full_ct_dim * tile_stride_words(...) output stride. Validated against gold_standard_untilize for a 1x4 tile
-// block (exact). (The partial block-float per-tile stride is covered separately by the copy_block Bfp8 partial-
-// tile test in test_copy_block_matmul_partials.cpp.)
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeBlock4IdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 4;  // one 1x4 pack_untilize_block<4,4> window
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_block4_2_0.cpp",
-        /*cb_depth_tiles=*/num_tiles);
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 4, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-// NOTE: no distinguishing test for tilize_block's restored input_tile_index / output_tile_index params.
-// The restored parameters default to 0, in which case tile_index folds to `t` and the generated code is
-// byte-identical to before (covered by TensixTilizeIdFreeGolden above). Observing a NONZERO index cleanly
-// would require a block-configured, wide row-major tilize harness: column-tile b of an N-wide row-major
-// input sits at a b*TILE_WIDTH offset with an N*TILE_WIDTH per-row stride, which only tilizes correctly when
-// the unpack MOP is configured for block=N (as legacy's single llk_unpack_tilize_block(base, block, index)
-// call is). The id-free tilize_block uses a per-tile llk_unpack_tilize loop with block=1 init, so an
-// input_tile_index-addressed nonzero column tile reads the input as contiguous standalone tiles instead of a
-// wide block and cannot match gold_standard_tilize. The restored params are correct-for-parity but not
-// cleanly device-observable via this path (same resolution as the D0/D1/Copilot#2 unobservable fixes).
 
 }  // namespace tt::tt_metal
