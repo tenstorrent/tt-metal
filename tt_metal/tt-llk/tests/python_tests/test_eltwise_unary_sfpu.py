@@ -2415,7 +2415,7 @@ def test_eltwise_unary_sfpu_vector_mode(
 
 
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [MathOperation.LogicalNot, MathOperation.Lrelu, MathOperation.Prelu]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
@@ -2447,6 +2447,9 @@ def test_eltwise_unary_sfpu_out_of_place(
         ApproximationMode.No,
         mathop,
         input_dimensions=[64, 64],
+        spec_A=(
+            _threshold_op_stimuli_spec(mathop) if mathop in _THRESHOLD_OPS else None
+        ),
         iterations=iterations,
         vector_mode=vector_mode,
         input_offset=input_offset,
@@ -2455,6 +2458,71 @@ def test_eltwise_unary_sfpu_out_of_place(
     # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
     # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
     assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "data_format",
+    [DataFormat.Int32, *_LOGICAL_NOT_UNSIGNED_VALUES],
+    ids=lambda f: f"format:{f.name}",
+)
+@pytest.mark.parametrize("input_offset", [1, -1], ids=lambda o: f"input_offset:{o}")
+def test_eltwise_unary_sfpu_logical_not_int_out_of_place(
+    data_format: DataFormat, input_offset: int
+):
+    """logical_not out of place on each integer format's range ends, exactly: tile
+    _OUT_OF_PLACE_TILE gets the result for the tile input_offset away, the others keep their input.
+    """
+    values = (
+        _COMPARE_ZERO_INT32_VALUES
+        if data_format == DataFormat.Int32
+        else _LOGICAL_NOT_UNSIGNED_VALUES[data_format]
+    )
+    formats = InputOutputFormat(data_format, data_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    mask = 0xFFFFFFFF if data_format.is_32_bit() else 0xFFFF
+    # The tiles the op does not write come back as they went in, and Blackhole reads an
+    # all-ones result word as a readback timeout. The in-place tests cover that word.
+    values = torch.tensor(
+        [v for v in values if v & 0xFFFFFFFF != 0xFFFFFFFF], dtype=torch.int64
+    )
+    lane = torch.arange(num_elements)
+    # One lane further along per tile, so no two tiles hold the same words and a read of the
+    # wrong tile shows.
+    src_A = values[(lane + lane // MAX_TILE_ELEMENTS) % values.numel()]
+    written = lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+    result_of_input = (src_A.roll(-input_offset * MAX_TILE_ELEMENTS) == 0).to(
+        torch.int64
+    )
+    golden = torch.where(written, result_of_input, src_A)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc_for(data_format),
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.LogicalNot,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        iterations=8,
+        vector_mode=VectorMode.RC,
+        input_offset=input_offset,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64) & mask
+    golden &= mask
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] got {int(res_tensor[i]):#x} want {int(golden[i]):#x}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
 
 
 def eltwise_unary_sfpu(

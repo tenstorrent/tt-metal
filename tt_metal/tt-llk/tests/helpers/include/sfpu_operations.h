@@ -76,7 +76,6 @@
 #include "llk_sfpu/ckernel_sfpu_log1p.h"
 #include "llk_sfpu/ckernel_sfpu_logaddexp.h"
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
-#include "llk_sfpu/ckernel_sfpu_logical_not.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
@@ -139,6 +138,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/logical_not.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -723,6 +723,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
     {
         llk::sfpu::Prelu::init();
+    }
+    else if constexpr (OPERATION == SfpuType::logical_not_unary)
+    {
+        llk::sfpu::LogicalNot::init();
     }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
@@ -1458,22 +1462,34 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
     {
-        // logical_not(x) = (x == 0) ? 1 : 0. Select the layout from the runtime input format,
-        if (math_format == ckernel::to_underlying(DataFormat::UInt16))
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_logical_not, (APPROX_MODE, ckernel::InstrModLoadStore::UINT16, ITERATIONS), dst_index, vector_mode);
-        }
-        else if (math_format == ckernel::to_underlying(DataFormat::Int32) || math_format == ckernel::to_underlying(DataFormat::UInt32))
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_logical_not, (APPROX_MODE, ckernel::InstrModLoadStore::INT32, ITERATIONS), dst_index, vector_mode);
-        }
-        else
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_logical_not, (APPROX_MODE, ckernel::InstrModLoadStore::DEFAULT, ITERATIONS), dst_index, vector_mode);
-        }
+        // logical_not(x) = (x == 0) ? 1 : 0, in the format the runtime input format selects.
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        constexpr int PER_FACE_ITERATIONS   = 8;
+        constexpr bool WHOLE_TILE           = ITERATIONS == WHOLE_TILE_ITERATIONS;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? PER_FACE_ITERATIONS : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                constexpr TensorShape SHAPE = decltype(shape)::value;
+                const std::uint32_t input   = dst_index + SFPU_INPUT_OFFSET;
+                if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+                {
+                    llk::sfpu::LogicalNot::execute<DataFormat::UInt16, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::Int32))
+                {
+                    llk::sfpu::LogicalNot::execute<DataFormat::Int32, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
+                {
+                    llk::sfpu::LogicalNot::execute<DataFormat::UInt32, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+                else
+                {
+                    llk::sfpu::LogicalNot::execute<DataFormat::Float16_b, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+            });
     }
     else if constexpr (OPERATION == SfpuType::heaviside)
     {
