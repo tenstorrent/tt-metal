@@ -12,6 +12,7 @@ import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import ml_dtypes
 import numpy as np
@@ -1121,11 +1122,8 @@ def test_export_peft_from_checkpoint_wrapped_multi_level_root(tmp_path, monkeypa
         f"model/{deep_b}": make_fake_dcp_entry(f"model/{deep_b}", (1, 1, 64, RANK)),
     }
     if not trainable_only:
-        entries["model/Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/weight"] = (
-            make_fake_dcp_entry(
-                "model/Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/weight", (1, 1, 64, 64)
-            )
-        )
+        deep_w = "model/Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/weight"
+        entries[deep_w] = make_fake_dcp_entry(deep_w, (1, 1, 64, 64))
     deep_arrays = {deep_a: np.ones((RANK, 64), dtype=np.float32), deep_b: np.full((64, RANK), 0.5, dtype=np.float32)}
     _mock_offline_checkpoint(monkeypatch, SimpleNamespace(trainable_only=trainable_only, entries=entries), deep_arrays)
     deep_out = export_peft_from_checkpoint(
