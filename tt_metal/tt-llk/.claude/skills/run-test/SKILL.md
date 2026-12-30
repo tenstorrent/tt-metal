@@ -53,7 +53,7 @@ Examples:
 - `--test-id <id>` — one variant, as `<test_file>::<function>[<id>]` (single-quotes/brackets safe). The IDs are in the output of a `count` run
 - `--op <op>` — with `--perf`, keep only SFPU sweep variants for that `MathOperation` name (repeatable; applied to count, compile and consumer)
 - `--maxfail <N>` — stop after N failures (default 10, or no limit with `--perf`; 0 means no limit)
-- `--rerun` — skip compile, simulate only. Uses the ELFs of the last compile, which deletes all earlier ones, so select only variants that it built
+- `--rerun` — skip compile, simulate only. Uses the ELFs of the last compile, which deletes all earlier ones, and exits 4 if a selected variant has none
 - `--compile-only` — compile-producer only, no simulate
 - `--no-split` — combined compile+run in one pytest invocation (issue-solver tests)
 - `--timeout <secs>` — pytest timeout ceiling (default 600)
@@ -127,7 +127,7 @@ changing and on the last result. Work from the tt-llk root.
 | 1 | FAIL | Read the failing variants, then debug with `debug-kernel` |
 | 2 | COMPILE_FAIL | Read the first compiler error, then debug with `debug-kernel` |
 | 3 | ENV_ERROR | Missing environment, or the lock was not free in time. Fix the cause before a retry |
-| 4 | BAD_ARGS | Fix what the `ERROR:` line names: the invocation, a selection without variants, or a reused `--run-tag` |
+| 4 | BAD_ARGS | Fix what the `ERROR:` line names: the invocation, a selection without variants, a reused `--run-tag`, or `simulate` for variants that were not compiled |
 | 5 | HANG | Read the `RUN_LLK_TESTS_HANG` block. The script has already killed the run and, on silicon, reset the card. Rerun only after changing something: the same hang comes back |
 
 `count` prints no verdict; report both the ELF and the runtime totals.
@@ -165,6 +165,9 @@ Kernel threads past entry, not yet complete: Math (stuck @ 0x...)
 === END LLK TRIAGE ===
 --- end llk-triage ---
 ```
+
+The cores can already be in reset when triage connects (`in_reset=True`, no PC), as in
+hangs provoked on a Blackhole card. Then only the mailboxes tell which thread did not finish.
 
 Standalone use (e.g., to inspect a wedged device manually):
 

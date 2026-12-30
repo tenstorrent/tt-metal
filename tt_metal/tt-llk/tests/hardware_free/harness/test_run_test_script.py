@@ -17,10 +17,15 @@ SCRIPT = Path(__file__).resolve().parents[3] / ".claude" / "scripts" / "run_test
 # Logs its arguments, then acts by phase: PRODUCER_RC / CONSUMER_RC / CONSUMER_SLEEP.
 FAKE_PYTEST = """#!/bin/bash
 echo "pytest $*" >>"$FAKE_LOG"
+trap 'echo "nanobind: leaked 1 instances!"' EXIT  # as real runs end
+if [[ "$*" == *"--co "* ]]; then echo "${COLLECTED:-7 tests collected in 0.10s}"; exit; fi
 if [[ "$*" == *--compile-producer* ]]; then exit "${PRODUCER_RC:-0}"; fi
 echo "consumer started"
 sleep "${CONSUMER_SLEEP:-0}"
 echo "consumer finished" >>"$FAKE_LOG"
+if [[ -n "${NOT_COMPILED:-}" && "$*" =~ --junitxml=([^ ]+) ]]; then
+  echo '<skipped type="pytest.skip" message="no ELFs: the compile session">' >"${BASH_REMATCH[1]}"
+fi
 exit "${CONSUMER_RC:-0}"
 """
 
@@ -141,6 +146,27 @@ def test_exit_codes(run, command, env, code, verdict):
     result = run(command, **env)
     assert result.returncode == code, result.stderr
     assert f"=== RUN_LLK_TESTS_VERDICT === {verdict} " in result.stderr
+
+
+@pytest.mark.parametrize("exit_code, reported", [(0, 4), (1, 1)])
+def test_variants_without_elfs_do_not_pass(run, exit_code, reported):
+    result = run("simulate", NOT_COMPILED=1, CONSUMER_RC=exit_code)
+    assert result.returncode == reported
+    assert "ERROR: 1 selected variant(s) did not run" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "line, count",
+    [
+        ("7 tests collected in 0.10s", "7"),
+        ("1 test collected in 0.10s", "1"),
+        ("5/7 tests collected (2 deselected) in 0.10s", "5"),
+    ],
+)
+def test_count_ignores_output_after_the_summary(run, line, count):
+    result = run("count", COLLECTED=line)
+    assert result.returncode == 0 and result.stdout == f"{count}\n"
+    assert f"elf={count} runtime={count}" in result.stderr
 
 
 def test_several_files_reach_both_phases(run):

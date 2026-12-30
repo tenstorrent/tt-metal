@@ -90,8 +90,8 @@
 #   1  One or more tests failed
 #   2  Compile step failed (from compile and run)
 #   3  Environment error (flock timeout, venv missing)
-#   4  Usage / validation error (missing required options), or no variants
-#      selected. With --perf also an invalid or already used --run-tag
+#   4  Usage / validation error (missing required options), no variants
+#      selected, or selected variants that were not compiled. With --perf also an invalid or already used --run-tag
 #   5  Hang detected by watchdog. Both modes watch the consumer's stdout
 #      cadence via a heartbeat file's mtime; if it goes quiet past the per-mode
 #      threshold (QSR=120s, silicon=300s) the watchdog kills the consumer tree.
@@ -460,6 +460,7 @@ _emit_verdict() {
     5) verdict="HANG" ;;
     *) verdict="EXIT_${exit_code}" ;;
   esac
+  echo >&2 # the output before may not end in a newline
   echo "=== RUN_LLK_TESTS_VERDICT === ${verdict} (exit ${exit_code}, phase=${phase}, test=$(_test_label), arch=${ARCH})" >&2
 }
 
@@ -567,6 +568,14 @@ _watchdog_silicon() {
 # Collection logs and a labeled ELF/runtime summary go to stderr so callers can
 # still capture the ELF count: ELF_COUNT=$(run_test.sh count ...)
 
+# The N of pytest's "N tests collected" or "N/M tests collected (.. deselected)".
+# It is not the last line: libraries can print warnings when Python exits.
+_collected_count() {
+  local count
+  count=$(printf '%s\n' "$1" | grep -oE '^[0-9]+(/[0-9]+)? tests? collected' | tail -1 | grep -oE '^[0-9]+')
+  echo "${count:-0}"
+}
+
 _do_count() {
   _validate
   _vlog "count: $(_test_label) (arch=${ARCH})"
@@ -608,12 +617,9 @@ _do_count() {
     return "$runtime_exit"
   fi
 
-  # Last non-blank line looks like "N tests collected" or "N test collected".
-  local producer_last producer_count runtime_last runtime_count
-  producer_last=$(printf '%s\n' "${producer_output}" | grep -v '^[[:space:]]*$' | tail -1)
-  producer_count=$(printf '%s' "${producer_last}" | grep -oE '^[0-9]+' || echo "0")
-  runtime_last=$(printf '%s\n' "${runtime_output}" | grep -v '^[[:space:]]*$' | tail -1)
-  runtime_count=$(printf '%s' "${runtime_last}" | grep -oE '^[0-9]+' || echo "0")
+  local producer_count runtime_count
+  producer_count=$(_collected_count "$producer_output")
+  runtime_count=$(_collected_count "$runtime_output")
   echo "=== RUN_LLK_TESTS_COUNT === elf=${producer_count} runtime=${runtime_count}" >&2
   echo "${producer_count}"
 }
@@ -708,27 +714,28 @@ _do_simulate() {
   fi
 
   # Remove temp scripts left by runs that died before their trap fired
-  find /tmp -maxdepth 1 \( -name 'llk_run_sim_*.sh' -o -name 'llk_run_sim_*.sh.tag-taken' \) -mmin +60 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 \( -name 'llk_run_sim_*.sh' -o -name 'llk_run_sim_*.sh.tag-taken' -o -name 'llk_run_sim_*.sh.junit.xml' \) -mmin +60 -delete 2>/dev/null || true
 
   # Write the pytest invocation to a temp file so that:
   #   1. flock can use "flock LOCK bash SCRIPT" without inline quoting nightmares
   #   2. TEST_ID values (single-quotes, brackets, commas) are literal, not shell-expanded
-  local sim_script hang_log heartbeat
+  local sim_script hang_log heartbeat junit
   local report_dir="${PERF_REPORT_DIR}" tag_taken
   sim_script=$(mktemp /tmp/llk_run_sim_XXXXXX.sh)
   tag_taken="${sim_script}.tag-taken"
+  junit="${sim_script}.junit.xml"
   hang_log=$(mktemp /tmp/llk_hang_XXXXXX.log)
   heartbeat=$(mktemp /tmp/llk_heartbeat_XXXXXX.log)
   : >"$hang_log"
   : >"$heartbeat"
   # Trap ensures temp files are removed even on SIGTERM / SIGINT
-  trap 'rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}"' EXIT INT TERM
+  trap 'rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}" "${junit}"' EXIT INT TERM
 
   # Build the pytest flags string.
   # Simulator mode adds --run-simulator; hardware mode targets silicon directly.
   # --no-split: run combined (no prior compile step needed, no --compile-consumer).
   # Default (split): requires a prior compile-producer run; passes --compile-consumer.
-  local pytest_flags="--timeout=${TIMEOUT} -rN"
+  local pytest_flags="--timeout=${TIMEOUT} -rN --junitxml=${junit}"
   if [[ "$MODE" == "simulator" ]]; then
     pytest_flags="${pytest_flags} --run-simulator"
   fi
@@ -865,6 +872,15 @@ _do_simulate() {
     sim_exit=1 # xdist reports a --maxfail stop as "interrupted"; 2 is COMPILE_FAIL here
   fi
 
+  # The harness skips a variant that was never compiled, so without this check a
+  # consumer that ran nothing would pass. Every compile run deletes the previous ELFs.
+  local not_compiled
+  not_compiled=$(grep -oF 'message="no ELFs: ' "$junit" 2>/dev/null | wc -l)
+  if [[ "$not_compiled" -gt 0 ]]; then
+    echo "ERROR: ${not_compiled} selected variant(s) did not run, because they have no ELFs. Compile them first, with the same options." >&2
+    [[ $sim_exit -eq 0 ]] && sim_exit=4
+  fi
+
   if [[ -n "$progress_pid" ]]; then
     kill "$progress_pid" 2>/dev/null || true
     wait "$progress_pid" 2>/dev/null || true
@@ -915,7 +931,7 @@ _do_simulate() {
 
   local tag_was_taken=false
   [[ -e "$tag_taken" ]] && tag_was_taken=true
-  rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}"
+  rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}" "${junit}"
   trap - EXIT INT TERM
   exec 9>&-
 
