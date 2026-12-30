@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -58,7 +59,7 @@ def _job_blocks(identity: Any, state: Path) -> tuple[Mapping[str, Any], Any]:
     if not isinstance(identity, Mapping):
         raise ValueError(f"{state} header has invalid {IDENTITY!r} identity (expected a mapping)")
     version = identity.get("schema_version")
-    if version != JOB_HEADER_SCHEMA_VERSION:
+    if type(version) is not int or version != JOB_HEADER_SCHEMA_VERSION:
         raise ValueError(
             f"{state} header.{IDENTITY} has unsupported schema_version {version!r} "
             f"(expected {JOB_HEADER_SCHEMA_VERSION})"
@@ -73,6 +74,19 @@ def _job_blocks(identity: Any, state: Path) -> tuple[Mapping[str, Any], Any]:
         raise ValueError(
             f"{state} was not saved by a compatible ttml.jobs run (header.{IDENTITY} is missing model metadata)"
         )
+    max_len = model["max_sequence_length"]
+    if type(max_len) is not int or max_len <= 0:
+        raise ValueError(
+            f"{state} header.{IDENTITY} has invalid model.max_sequence_length "
+            f"(expected positive int, got {max_len!r})"
+        )
+    for field in ("source", "revision", "model_type"):
+        val = model.get(field)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(
+                f"{state} header.{IDENTITY} has invalid model.{field} "
+                f"(expected str or None, got {type(val).__name__})"
+            )
     raw_options = model.get("options")
     if raw_options is not None and not isinstance(raw_options, Mapping):
         raise ValueError(
@@ -130,6 +144,27 @@ def _export_lora_checkpoint(
         raise ValueError(
             f"{state} header.{IDENTITY} has invalid lora metadata (expected a mapping with target_modules and alpha)"
         )
+    raw_targets = lora["target_modules"]
+    if (
+        isinstance(raw_targets, (str, bytes, Mapping))
+        or not isinstance(raw_targets, Sequence)
+        or not raw_targets
+        or any(not isinstance(t, str) or not t.strip() for t in raw_targets)
+    ):
+        raise ValueError(
+            f"{state} header.{IDENTITY} has invalid lora.target_modules "
+            f"(expected non-empty sequence of non-empty strings, got {raw_targets!r})"
+        )
+    raw_alpha = lora["alpha"]
+    if (
+        isinstance(raw_alpha, bool)
+        or not isinstance(raw_alpha, (int, float))
+        or not math.isfinite(raw_alpha)
+        or raw_alpha <= 0
+    ):
+        raise ValueError(
+            f"{state} header.{IDENTITY} has invalid lora.alpha (expected finite positive number, got {raw_alpha!r})"
+        )
     base_model = (
         _recorded_base_model(ckpt_root)
         or getattr(provider, "base_model", None)
@@ -148,8 +183,8 @@ def _export_lora_checkpoint(
         provider.hf_spec(None),
         out_dir,
         base_model,
-        lora["target_modules"],
-        lora["alpha"],
+        list(raw_targets),
+        float(raw_alpha),
         use_rslora=raw_rslora,
         lora_dropout=float(raw_dropout),
         revision=model.get("revision"),

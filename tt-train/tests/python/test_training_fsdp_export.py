@@ -289,8 +289,28 @@ def test_check_rank_zero_handles_initialized_context_and_mpi_env_edge_cases(tmp_
             "unsupported schema_version",
         ),
         (
+            {"job": {"schema_version": True, "model": {"provider": "hf", "max_sequence_length": 32}}},
+            "unsupported schema_version",
+        ),
+        (
+            {"job": {"schema_version": 1.0, "model": {"provider": "hf", "max_sequence_length": 32}}},
+            "unsupported schema_version",
+        ),
+        (
             {"job": {"schema_version": 1, "model": {"provider": 123, "max_sequence_length": 32}}},
             "missing model metadata",
+        ),
+        (
+            {"job": {"schema_version": 1, "model": {"provider": "hf", "max_sequence_length": True}}},
+            "invalid model.max_sequence_length",
+        ),
+        (
+            {"job": {"schema_version": 1, "model": {"provider": "hf", "max_sequence_length": 0}}},
+            "invalid model.max_sequence_length",
+        ),
+        (
+            {"job": {"schema_version": 1, "model": {"provider": "hf", "max_sequence_length": 32, "revision": 123}}},
+            "invalid model.revision",
         ),
         (
             {"job": {"schema_version": 1, "model": {"provider": "hf", "options": 123, "max_sequence_length": 32}}},
@@ -302,7 +322,12 @@ def test_check_rank_zero_handles_initialized_context_and_mpi_env_edge_cases(tmp_
         "non_mapping_job",
         "missing_schema_version",
         "wrong_schema_version",
+        "bool_schema_version",
+        "float_schema_version",
         "non_str_provider",
+        "bool_max_seq_len",
+        "zero_max_seq_len",
+        "non_str_revision",
         "bad_model_options",
     ],
 )
@@ -319,11 +344,26 @@ def test_export_training_checkpoint_rejects_bad_headers(tmp_path, monkeypatch, b
     "bad_lora, pat",
     [
         ({"r": 4}, "invalid lora metadata"),
+        ({"r": 4, "alpha": 0, "target_modules": ["q_proj"]}, "invalid lora.alpha"),
+        ({"r": 4, "alpha": -8.0, "target_modules": ["q_proj"]}, "invalid lora.alpha"),
+        ({"r": 4, "alpha": True, "target_modules": ["q_proj"]}, "invalid lora.alpha"),
+        ({"r": 4, "alpha": 8, "target_modules": "q_proj"}, "invalid lora.target_modules"),
+        ({"r": 4, "alpha": 8, "target_modules": [123]}, "invalid lora.target_modules"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "use_rslora": "false"}, "use_rslora"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": False}, "dropout"),
         ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": None}, "dropout"),
     ],
-    ids=["missing_keys", "str_use_rslora", "bool_dropout", "none_dropout"],
+    ids=[
+        "missing_keys",
+        "zero_alpha",
+        "neg_alpha",
+        "bool_alpha",
+        "str_targets",
+        "int_target",
+        "str_use_rslora",
+        "bool_dropout",
+        "none_dropout",
+    ],
 )
 def test_export_training_checkpoint_rejects_bad_lora_headers(tmp_path, monkeypatch, bad_lora, pat, expect_error):
     ckpt = tmp_path / "fake_ckpt"
