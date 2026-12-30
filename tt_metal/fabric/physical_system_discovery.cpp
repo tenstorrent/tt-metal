@@ -106,6 +106,8 @@ TrayID get_tray_id_for_chip(
         {"SIENAD8-2L2T", sienad8_canonical_bus_ids},
         {"X12DPG-QT6", {0xb1, 0xca, 0x31, 0x4b}},
         {"H13DSG-O-CPU", {0x21, 0x01, 0x41, 0x61, 0xa1, 0x81, 0xc1, 0xe1}},
+        // Gigabyte desktop: CPU x16 slot (0x01), then the chipset x1 slot (0x04).
+        {"B850 GAMING X WIFI6E", {0x01, 0x04}},
     };
 
     if (using_mock_cluster_desc) {
@@ -131,6 +133,10 @@ TrayID get_tray_id_for_chip(
                 }
             };
             for (const auto& entry : mobo_to_bus_ids) {
+                // Preserve existing mock tray IDs, which infer the layout without a motherboard name.
+                if (entry.first == "B850 GAMING X WIFI6E") {
+                    continue;
+                }
                 consider(entry.second);
             }
             consider(sienad8_bus_0x43_variant_bus_ids);
