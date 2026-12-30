@@ -78,11 +78,11 @@ void validate_stats_buffer(
 }
 
 // The checks the row-free program hash does not pin, so they run on every call, miss and hit: the mesh
-// of every operand the kernels bind by raw address, the input's dims 0 and 1, the live rows against the
-// capacity, the RoPE tables' rows and batching, the tile-row map's shape and length, the per-token affine
-// rows and the stats scratch pages the live rows touch.
+// of every operand the kernels bind by raw address, the live rows against the capacity, the RoPE
+// tables' rows and batching, the tile-row map's shape and length, the per-token affine rows and the
+// stats scratch pages the live rows touch.
 void validate_rows(
-    const DitFusedDistributedRmsnormParams& args,
+    const DitFusedDistributedRmsnormParams& /*args*/,
     const DitFusedDistributedRmsnormInputs& tensor_args,
     const DitFusedDistributedRmsnormSizing& sizing,
     uint32_t stats_min_pages) {
@@ -93,24 +93,6 @@ void validate_rows(
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE && input.is_allocated(),
         "dit_fused_distributed_rmsnorm: the input must be an allocated device tensor");
-    // The row-width key leaves dims 0 and 1 out. The output drops dim0, so a dim0 above 1 would make the
-    // writers write past it.
-    TT_FATAL(shape[0] == 1, "Input dim0 must be 1 (shape [1, batch, N, H]); got {}", shape[0]);
-    const uint32_t batch = shape[1];
-    if (batch > 1) {
-        TT_FATAL(!args.per_head_norm, "Batched input (dim1={}) does not support per_head_norm", batch);
-        // Per-token weight/bias ([.,N,H]) with batch>1 is untested: the per-token reader indexes
-        // weight/bias by the global folded row assuming a single batch's N rows. Reject up front
-        // (the per-batch [batch,1,H] adaLN path IS supported and has logical[-2]==1).
-        const auto per_token = [](const std::optional<Tensor>& t) {
-            return t.has_value() && t->logical_shape()[-2] > 1;
-        };
-        TT_FATAL(
-            !per_token(tensor_args.weight) && !per_token(tensor_args.bias),
-            "Batched input (dim1={}) does not support per-token ([.,N,H]) weight/bias yet "
-            "(the per-token reader indexes by the global folded row)",
-            batch);
-    }
     const auto on_input_mesh = [&input](const Tensor& operand) {
         return operand.storage_type() == StorageType::DEVICE && operand.is_allocated() &&
                operand.device() == input.device();
@@ -258,8 +240,21 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
     //     so batch is folded into the seq dim -> [1, num_heads, batch*N, head_dim]. This matches
     //     the writer's flat (b*rows_per_batch + r)*head_dim_tiles layout; the caller reshapes the
     //     seq dim back to (batch, N).
-    // The dim0 and batch checks are in validate_rows, since the row-width key leaves dims 0 and 1 out.
+    TT_FATAL(shape[0] == 1, "Input dim0 must be 1 (shape [1, batch, N, H]); got {}", shape[0]);
     const uint32_t batch = shape[1];
+    if (batch > 1) {
+        TT_FATAL(!args.per_head_norm, "Batched input (dim1={}) does not support per_head_norm", batch);
+        // Per-token weight/bias ([.,N,H]) with batch>1 is untested: the per-token reader indexes
+        // weight/bias by the global folded row assuming a single batch's N rows. Reject up front
+        // (the per-batch [batch,1,H] adaLN path IS supported and has logical[-2]==1).
+        const bool pt_w = weight.has_value() && weight->logical_shape()[-2] > 1;
+        const bool pt_b = bias.has_value() && bias->logical_shape()[-2] > 1;
+        TT_FATAL(
+            !pt_w && !pt_b,
+            "Batched input (dim1={}) does not support per-token ([.,N,H]) weight/bias yet "
+            "(the per-token reader indexes by the global folded row)",
+            batch);
+    }
     TT_FATAL(args.num_heads_per_device >= 1, "num_heads_per_device must be >= 1");
     TT_FATAL(
         shape[3] % args.num_heads_per_device == 0,
@@ -376,9 +371,7 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
     // per_head_norm skips the AG entirely; the kernel does NOT need a fabric
     // sem when this path is active, even for ring_size > 1.
     if (args.ring_size > 1 && !args.per_head_norm) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
     if (args.per_head_norm) {
         TT_FATAL(
@@ -405,6 +398,10 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
 void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto sizing = compute_sizing(args, tensor_args.input);
+    // Not in the program hash, so a hit may lack it.
+    TT_FATAL(
+        !sizing.use_mux || !args.global_semaphores.empty(),
+        "multi_device_global_semaphore must be non-empty when ring_size > 1");
     validate_rows(args, tensor_args, sizing, stats_pages_for_rows(sizing, args.ring_size, sizing.num_tile_rows));
 }
 
@@ -413,6 +410,9 @@ DitFusedDistributedRmsnormDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     const auto& logical = input.logical_shape();
+    // Runs before validate: the head split and compute_sizing divide by these.
+    TT_FATAL(args.num_heads_per_device >= 1, "num_heads_per_device must be >= 1");
+    TT_FATAL(input.padded_shape()[-1] > 0, "Input width must be greater than 0, got shape {}", input.padded_shape());
 
     std::vector<tt::tt_metal::TensorSpec> specs;
     specs.reserve(2);
@@ -484,7 +484,6 @@ DitFusedDistributedRmsnormDeviceOperation::create_output_tensors(
 // that selects a kernel path, and the row-free specs.
 ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    using ttnn::operations::common::hash_spec_row_width;
     using ttnn::operations::common::hash_spec_without_rows;
     const auto& input = tensor_args.input;
     const auto& weight = tensor_args.weight;
@@ -502,14 +501,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
     const auto map_hash = map.has_value() ? ttsl::hash::hash_objects_with_default_seed(
                                                 true, map->dtype(), map->layout(), map->memory_config())
                                           : ttsl::hash::hash_objects_with_default_seed(false);
-    // Without RoPE, per-token or per-batch affine, a row map or a head split, the kernels treat all rows the same, so
-    // the hash keeps only the row width of the input shape. One program then works for every split of the rows into
-    // the upper dims, such as a VAE's [1, h, w, C] at every h.
-    const bool rows_alike = !tensor_args.rope_cos.has_value() && !tensor_args.rope_sin.has_value() &&
-                            !tensor_args.transformation_mat.has_value() && !map.has_value() && !per_token_weight &&
-                            !per_token_bias && !per_batch_weight && !per_batch_bias && args.num_heads_per_device == 1;
-    const auto input_hash = rows_alike ? hash_spec_row_width(input) : hash_spec_without_rows(input);
-    // multi_device_global_semaphore is excluded: callers ping-pong it per launch, and
+    // global_semaphores is excluded: callers ping-pong it per launch, and
     // DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments re-applies it on every hit.
     return tt::tt_metal::operation::hash_operation<DitFusedDistributedRmsnormDeviceOperation>(
         args.epsilon,
@@ -533,7 +525,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
         per_token_bias,
         per_batch_weight,
         per_batch_bias,
-        input_hash,
+        hash_spec_without_rows(input),
         hash_spec_without_rows(weight),
         hash_spec_without_rows(bias),
         hash_spec_without_rows(tensor_args.rope_cos),

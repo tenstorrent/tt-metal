@@ -82,11 +82,15 @@ if [[ ! -x "$BASE/tt_metal/tt-llk/tests/run_llk_perf_placement.sh" ]]; then
 elif [[ ! -f "$BASE/tt_metal/tt-llk/tests/sfpi-version" ]]; then
   echo "::error::The baseline commit ${BASE_SHA} has no SFPI pin in the archive; nothing to compare with."
   exit 0
-elif ! cmp -s "$LLK/tests/sfpi-version" "$BASE/tt_metal/tt-llk/tests/sfpi-version"; then
-  echo "::warning::The baseline commit ${BASE_SHA} pins another SFPI; nothing to compare with."
+fi
+# A PR that bumps SFPI is the one stage 2 is most needed for, so each side builds with the SFPI it pins: the
+# base with its own, the head with the new one. Only an equal pin shares the toolchain already installed.
+if cmp -s "$LLK/tests/sfpi-version" "$BASE/tt_metal/tt-llk/tests/sfpi-version"; then
+  ln -s "$LLK/tests/sfpi" "$BASE/tt_metal/tt-llk/tests/sfpi"
+elif ! "$BASE/tt_metal/tt-llk/tests/install_sfpi.sh"; then
+  echo "::warning::Could not install the SFPI the baseline commit ${BASE_SHA} pins; nothing to compare with."
   exit 0
 fi
-ln -s "$LLK/tests/sfpi" "$BASE/tt_metal/tt-llk/tests/sfpi"
 # No test limit: stage 2 measures until the deadline, and the report lists what it did not measure on both sides.
 measure head "$LLK" $(( ($(date +%s) + DEADLINE) / 2 )) "$OUT/nodes.txt"
 grep -Fx -f "$OUT/measured.head" "$OUT/nodes.txt" > "$OUT/nodes.base" || true

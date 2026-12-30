@@ -16,9 +16,12 @@
 #include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
+#ifdef GN_DISTRIBUTED_AG
+#include "api/scratchpad.h"
+#endif
 
 void kernel_main() {
-    constexpr std::uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
+    const std::uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
     constexpr std::uint32_t num_batch_group = get_arg(args::num_batch_group);
     constexpr std::uint32_t num_batches = get_arg(args::num_batches);
     constexpr std::uint32_t num_groups = num_batch_group / num_batches;
@@ -26,45 +29,60 @@ void kernel_main() {
     constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
     const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
-    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    const std::uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr std::uint32_t tile_height = get_arg(args::tile_height);
     constexpr std::uint32_t tile_width = get_arg(args::tile_width);
 
-    constexpr std::uint32_t block_h = get_arg(args::block_h);
+    const std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
 
-    constexpr std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    const std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
-    constexpr std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+#ifdef GN_RUNTIME_SIZE_ARGS
+    const std::uint32_t pad_row_first_page = get_arg(args::pad_row_first_page);
+    const std::uint32_t pad_row_valid_rows = get_arg(args::pad_row_valid_rows);
+    const float pad_stats_scale = __builtin_bit_cast(float, get_arg(args::pad_stats_scale));
+    // The caller's own zero padding: padded / real elements of a group over the mesh, 1 for none.
+    const float mesh_pad_stats_scale = __builtin_bit_cast(float, get_arg(args::mesh_pad_stats_scale));
+    // The tile rows are split unevenly over the cores of the group. The first num_tall_cores hold
+    // base_rows + 1, the others base_rows. The sender is the first core of its group, so its own
+    // per-core args hold base_rows + 1 when any core does.
+    const std::uint32_t base_rows = get_arg(args::base_rows);
+    const std::uint32_t num_tall_cores = get_arg(args::num_tall_cores);
+#endif
 
-    // The GN_DISTRIBUTED_AG blocks in this file are not converted to Metal 2.0 named bindings: no
-    // Metal 2.0 factory defines GN_DISTRIBUTED_AG, and the op that does still binds the legacy copy
-    // of this kernel (welford_reader_mcast_sender_unary_gn.cpp). They keep the legacy positional
-    // argument layout and must be converted when that op moves to this file.
 #ifdef GN_DISTRIBUTED_AG
-    // Fabric all-gather (cross-device Chan merge over cluster_axis). ring_size == 1 never sets
-    // GN_DISTRIBUTED_AG, so the fused op's local path compiles this file's stock text verbatim.
-    constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
-    constexpr uint32_t stick_bytes = get_named_compile_time_arg_val("stick_bytes");
-    constexpr uint32_t num_chunks_per_device = get_named_compile_time_arg_val("num_chunks_per_device");
-    constexpr uint32_t fwd_arrival_sem_id = get_named_compile_time_arg_val("fwd_arrival_sem_id");
-    constexpr uint32_t go_sem_id = get_named_compile_time_arg_val("go_sem_id");
-    constexpr uint32_t packet_cb_id = get_named_compile_time_arg_val("packet_cb_id");
-    constexpr uint32_t stats_local_cb_id = get_named_compile_time_arg_val("stats_local_cb_id");
-    constexpr uint32_t stats_gathered_cb_id = get_named_compile_time_arg_val("stats_gathered_cb_id");
+    // Fabric all-gather (cross-device Chan merge over gather 0's axis), set by
+    // experimental/ccl/dit_fused_distributed_groupnorm when there are gathers.
+    constexpr uint32_t ring_size = get_arg(args::ring_size);
+    constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);
+    constexpr uint32_t num_chunks_per_device = get_arg(args::num_chunks_per_device);
     // Per-device element count per group, the per-subgroup COUNT_PER_VALUE for the cross-device
-    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core count.
-    constexpr uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
+    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core
+    // count. With GN_RUNTIME_SIZE_ARGS the cores' rows differ, so count the
+    // column's rows instead.
+#ifdef GN_RUNTIME_SIZE_ARGS
+    const uint32_t count_per_device =
+        num_channels_per_group * tile_height * (base_rows * num_mcast_cores + num_tall_cores);
+#else
+    const uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
+#endif
     // The gathered stats sticks are bf16 [mean, var] pairs; an fp32 stats CB would need a different
     // stick layout and stride. Fail the build rather than silently misread the gather.
-    static_assert(
-        get_named_compile_time_arg_val("stats_is_fp32") == 0,
-        "GN_DISTRIBUTED_AG requires bf16 stats CBs (stats_is_fp32 == 0)");
-    // Appended after src0's positional accessor block.
-    constexpr auto stats_dram_args = TensorAccessorArgs<decltype(src0_args)::next_compile_time_args_offset()>();
+    static_assert(get_arg(args::stats_is_fp32) == 0, "GN_DISTRIBUTED_AG requires bf16 stats DFBs (stats_is_fp32 == 0)");
+#ifdef GN_DISTRIBUTED_AG_2D
+    // Gather 1 runs over the other mesh axis and carries the stats already
+    // merged by gather 0. Its forwarder lands its sticks in pages
+    // [ring_size, ring_size + gather1_ring_size).
+#ifndef GN_RUNTIME_SIZE_ARGS
+#error "GN_DISTRIBUTED_AG_2D requires GN_RUNTIME_SIZE_ARGS"
+#endif
+    constexpr uint32_t gather1_ring_size = get_arg(args::gather1_ring_size);
+#endif
 #endif
 
     const uint32_t start_id = get_arg(args::start_id);
@@ -200,20 +218,27 @@ void kernel_main() {
 
 #ifdef GN_DISTRIBUTED_AG
     // ---- Fabric all-gather setup ----
-    const uint32_t fabric_base = noc_arg_base + 2u * num_mcast_cores;
-    const uint32_t stats_dram_addr = get_arg_val<uint32_t>(fabric_base + 0);
-    const uint32_t fwd_x = get_arg_val<uint32_t>(fabric_base + 1);
-    const uint32_t fwd_y = get_arg_val<uint32_t>(fabric_base + 2);
-    const uint32_t my_slot = get_arg_val<uint32_t>(fabric_base + 3);
-    const uint32_t my_forwarder_index = get_arg_val<uint32_t>(fabric_base + 4);
-    DataflowBuffer dfb_packet(packet_cb_id);
-    DataflowBuffer dfb_stats_local(stats_local_cb_id);
-    DataflowBuffer dfb_stats_gathered(stats_gathered_cb_id);
-    Semaphore<> fwd_arrival_sem(fwd_arrival_sem_id);
-    Semaphore<> go_sem(go_sem_id);
-    // The packet CB is created on the whole grid, so the forwarder's copy is at this same address.
-    const uint32_t fwd_packet_buf_addr = dfb_packet.get_write_ptr();
-    const auto stats_dram = TensorAccessor(stats_dram_args, stats_dram_addr);
+    const uint32_t fwd_x = get_arg(args::fwd_noc_x);
+    const uint32_t fwd_y = get_arg(args::fwd_noc_y);
+    const uint32_t my_slot = get_arg(args::my_slot);
+    const uint32_t my_forwarder_index = get_arg(args::my_forwarder_index);
+    Scratchpad<uint32_t> packet_buf(scratch::packet);
+    Scratchpad<uint32_t> stats_local(scratch::stats_local);
+    Scratchpad<uint32_t> stats_gathered(scratch::stats_gathered);
+    Semaphore<> fwd_arrival_sem(sem::arrival);
+    Semaphore<> go_sem(sem::go);
+    // The packet scratchpad is at the same address on every master and on the forwarder.
+    const uint32_t fwd_packet_buf_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(packet_buf.local_mem()));
+    const uint32_t stats_local_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stats_local.local_mem()));
+    const auto stats_dram = TensorAccessor(tensor::stats_dram);
+#ifdef GN_DISTRIBUTED_AG_2D
+    const uint32_t gather1_fwd_x = get_arg(args::gather1_fwd_noc_x);
+    const uint32_t gather1_fwd_y = get_arg(args::gather1_fwd_noc_y);
+    Semaphore<> gather1_fwd_arrival_sem(sem::gather1_arrival);
+    Semaphore<> gather1_go_sem(sem::gather1_go);
+#endif
 #endif
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
@@ -238,11 +263,11 @@ void kernel_main() {
     }
 #endif
 
-    constexpr std::uint32_t out_block_h_normal = block_h / num_out_blocks;
+    const std::uint32_t out_block_h_normal = block_h / num_out_blocks;
     std::uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     std::uint32_t out_block_h_last = out_block_h_normal;
-    if constexpr (block_h % num_out_blocks != 0) {
+    if (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = block_h % num_out_blocks;
@@ -282,12 +307,22 @@ void kernel_main() {
                         input_ring_end,
                         start_id + index_b_offset + mt_offset,
                         num_channels_tiles,
-                        out_block_h_actual);
+                        out_block_h_actual
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        ,
+                        pad_row_first_page,
+                        pad_row_valid_rows
+#endif
+                    );
                     mt_offset += out_block_h_actual * num_channels_tiles;
                 } else
 #endif
                 {
                     for (std::uint32_t mt = 0; mt < out_block_h_actual; ++mt) {
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        const bool pad_row = start_id + index_b_offset + mt_offset >= pad_row_first_page &&
+                                             pad_row_valid_rows < tile_height;
+#endif
                         for (std::uint32_t nt = 0; nt < per_core_N; ++nt) {
                             dfb_in0.reserve_back(1);
                             const std::uint32_t l1_write_addr = dfb_in0.get_write_ptr();
@@ -298,6 +333,15 @@ void kernel_main() {
                                 {.page_id = start_id + index_b_offset + mt_offset + nt},
                                 {});
                             noc.async_read_barrier();
+#ifdef GN_RUNTIME_SIZE_ARGS
+                            // Only bfloat16 and float32 tiles are zeroed. The
+                            // fused op uses bfloat16.
+                            if constexpr (src0_tile_bytes == 32 * 32 * 2 || src0_tile_bytes == 32 * 32 * 4) {
+                                if (pad_row) {
+                                    zero_tile_rows_from<src0_tile_bytes / (32 * 32)>(l1_write_addr, pad_row_valid_rows);
+                                }
+                            }
+#endif
                             dfb_in0.push_back(1);
                             if constexpr (welford_fp32_alias) {
                                 dfb_in0_welford.reserve_back(1);
@@ -322,16 +366,14 @@ void kernel_main() {
 
 #ifdef GN_DISTRIBUTED_AG
         // Per-device stats stick (bf16 [mean, var] per group), staged for the fabric AG.
-        dfb_stats_local.reserve_back(1);
-        volatile tt_l1_ptr uint16_t* stick_u16 =
-            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dfb_stats_local.get_write_ptr());
+        volatile tt_l1_ptr uint16_t* stick_u16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stats_local_addr);
 
         // Batched intra-device handshake: wait ONCE for every receiver to have published ALL of its
         // groups' partials (each receiver signals once, after its per-group loop). The mcast-back is
         // deferred to a single batched broadcast after the fabric exchange, so the per-group
         // signal/wait lock-step below (which would deadlock a single exchange) is batched here and
         // in the receiver. Sync granularity only: the arithmetic and the mcast'd bytes are identical.
-        if constexpr (num_mcast_cores > 1) {
+        if (num_mcast_cores > 1) {
             reduce_receiver_sem.wait(num_mcast_cores - 1);
             reduce_receiver_sem.set(0);
         }
@@ -345,6 +387,10 @@ void kernel_main() {
 #ifdef WELFORD_SFPU_LOCAL_COMBINE
             const auto local_result =
                 make_welford_stats(p_local_means[0], p_local_vars[0], num_channels_per_group * num_rows_per_group);
+#elif defined(GN_RUNTIME_SIZE_ARGS)
+            static_assert(!stats_is_fp32, "GN_RUNTIME_SIZE_ARGS supports bf16 stats only");
+            const auto local_result = combine_welford_stats<local_stride>(
+                p_local_means, p_local_vars, tile_width, num_channels_per_group * num_rows_per_group / tile_width);
 #else
             const auto local_result = combine_welford_stats<
                 tile_width,
@@ -358,7 +404,7 @@ void kernel_main() {
             p_global_means[0] = local_result.mean;
             p_global_vars[0] = local_result.variance;
 
-            if constexpr (num_mcast_cores > 1) {
+            if (num_mcast_cores > 1) {
 #ifndef GN_DISTRIBUTED_AG
                 // Wait until all other cores have signaled that their partial data is ready.
                 // (GN_DISTRIBUTED_AG hoists this to a single batched wait before the loop.)
@@ -388,23 +434,54 @@ void kernel_main() {
             // addresses).
             auto* p_global_means_read = reinterpret_cast<stats_read_t*>(global_means_ptr);
             auto* p_global_vars_read = reinterpret_cast<stats_read_t*>(global_vars_ptr);
+#ifdef GN_RUNTIME_SIZE_ARGS
+            // The group's cores are in the order of their tile rows; the first
+            // num_tall_cores hold one row more than the others.
+            auto global_result = combine_welford_stats_two_counts<global_stride>(
+                p_global_means_read,
+                p_global_vars_read,
+                num_mcast_cores,
+                num_tall_cores,
+                num_channels_per_group * (base_rows + 1) * tile_height,
+                num_channels_per_group * base_rows * tile_height);
+            // The device's statistics so far include the zeroed padding rows.
+            // Every device holds the same padded and logical extents, so the
+            // cross-device merge below can use these corrected statistics with
+            // equal weights.
+            if (pad_row_valid_rows < tile_height) {
+                global_result = unpad_welford_stats(global_result, pad_stats_scale);
+            }
+#ifndef GN_DISTRIBUTED_AG
+            // Without a cross-device merge, these are already the group's
+            // statistics over the mesh.
+            if (mesh_pad_stats_scale > 1.0f) {
+                global_result = unpad_welford_stats(global_result, mesh_pad_stats_scale);
+            }
+#endif
+#else
             auto global_result =
                 combine_welford_stats<num_mcast_cores, num_channels_per_group * num_rows_per_group, global_stride>(
                     p_global_means_read, p_global_vars_read);
+#endif
 
             // Write this to dfb_ex_global
             p_global_means[0] = global_result.mean;
             p_global_vars[0] = global_result.variance;
 
 #ifdef GN_DISTRIBUTED_AG
-            // Stage the DEVICE-GLOBAL stat (post intra-device combine) for the fabric AG — not the
-            // per-core local, so the cross-device Chan merge sees full per-device statistics.
-            stick_u16[m * 2 + 0] = global_result.mean;
-            stick_u16[m * 2 + 1] = global_result.variance;
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the NoC write to the forwarder reads this stick.
-            (void)ckernel::load_blocking(&stick_u16[m * 2]);
-            (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
+            {
+                // Stage the DEVICE-GLOBAL stat (post intra-device combine) for the fabric AG — not the
+                // per-core local, so the cross-device Chan merge sees full per-device statistics.
+                // Element m of stats_local is this group's [mean, var] pair; closing the lock writes it back from
+                // the cache (Quasar DM cores) before the NoC reads the stick.
+                const auto stick_lock = stats_local.scoped_lock(m, 1);
+                stick_u16[m * 2 + 0] = global_result.mean;
+                stick_u16[m * 2 + 1] = global_result.variance;
+                // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+                // back, which makes those stores land before the NoC write to the forwarder reads this stick.
+                (void)ckernel::load_blocking(&stick_u16[m * 2]);
+                (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
+            }
 #endif
 
 #ifndef GN_DISTRIBUTED_AG
@@ -413,7 +490,7 @@ void kernel_main() {
             (void)ckernel::load_blocking(p_global_means);
             (void)ckernel::load_blocking(p_global_vars);
 
-            if constexpr (num_mcast_cores > 1) {
+            if (num_mcast_cores > 1) {
                 // mcast to other cores
                 const uint32_t global_means_offset = global_means_ptr - global_base_ptr;
                 if (has_mid_receivers) {
@@ -495,31 +572,28 @@ void kernel_main() {
         }
 
 #ifdef GN_DISTRIBUTED_AG
-        // ---- Cross-device all-gather + Welford (Chan) merge over cluster_axis ----
+        // ---- Cross-device all-gather + Welford (Chan) merge over cluster_axes ----
         // dfb_ex_global holds this device's per-group DEVICE-GLOBAL (mean, var). Publish this
         // master's sub-stick, ring-gather every device's, and Chan-merge into the GLOBAL stat.
 
         // 1. Publish this master's sub-stick to the forwarder packet buffer + signal arrival.
-        dfb_stats_local.push_back(1);
-        dfb_stats_local.wait_front(1);
         UnicastEndpoint fwd_ep;
         noc.async_write(
-            CoreLocalMem<uint32_t>(dfb_stats_local.get_read_ptr()),
+            CoreLocalMem<uint32_t>(stats_local_addr),
             fwd_ep,
             stick_bytes,
             {},
             {.noc_x = fwd_x, .noc_y = fwd_y, .addr = fwd_packet_buf_addr + my_slot * stick_bytes});
         noc.async_write_barrier();
         fwd_arrival_sem.up(noc, fwd_x, fwd_y, 1);
-        dfb_stats_local.pop_front(1);
 
         // 2. Wait for the ring gather to land in DRAM (forwarder increments our go-sem).
         go_sem.wait_min(1);
         go_sem.set(0);
 
-        // 3. Read the ring_size sub-sticks (our slot) from DRAM into the gathered CB.
-        dfb_stats_gathered.reserve_back(ring_size);
-        const uint32_t gbase = dfb_stats_gathered.get_write_ptr();
+        // 3. Read the ring_size sub-sticks (our slot) from DRAM into the gathered scratchpad.
+        const uint32_t gbase =
+            static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stats_gathered.local_mem()));
         for (uint32_t d = 0; d < ring_size; d++) {
             const uint32_t page_idx = d * num_chunks_per_device + my_forwarder_index;
             noc.async_read(
@@ -530,16 +604,36 @@ void kernel_main() {
                 {});
         }
         noc.async_read_barrier();
-        dfb_stats_gathered.push_back(ring_size);
 
-        // 4. Chan-merge the ring_size per-device stats per group; overwrite dfb_ex_global.
-        dfb_stats_gathered.wait_front(ring_size);
+        // 4. Chan-merge the ring_size per-device stats per group; overwrite dfb_ex_global. The lock drops any
+        // stale cached copy of the sticks the NoC just wrote (Quasar DM cores).
+        const auto gathered_lock = stats_gathered.scoped_lock(0, ring_size * stick_bytes / sizeof(uint32_t));
         auto gathered_u16 = reinterpret_cast<volatile uint16_t*>(gbase);
         constexpr uint32_t stick_stride_u16 = stick_bytes / 2;  // uint16 elements per device stick
+#ifdef GN_DISTRIBUTED_AG_2D
+        // The merged stats also go into a new stick for gather 1, the second stats_local slot.
+        constexpr uint32_t gather1_stick_offset = stick_bytes / sizeof(uint32_t);  // in stats_local elements
+        volatile tt_l1_ptr uint16_t* gather1_stick_u16 =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stats_local_addr + stick_bytes);
+#endif
         auto out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
+#if defined(GN_RUNTIME_SIZE_ARGS) && !defined(GN_DISTRIBUTED_AG_2D)
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            WelfordStats<std::uint16_t> merged;
+            {
+                const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
+                    gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
+                merged = finish_merged_stats(merged_fp32, mesh_pad_stats_scale);
+            }
+#elif defined(GN_RUNTIME_SIZE_ARGS)
+            auto merged = combine_welford_stats<stick_stride_u16>(
+                gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
+#else
             auto merged = combine_welford_stats<ring_size, count_per_device, stick_stride_u16>(
                 gathered_u16 + m * 2, gathered_u16 + m * 2 + 1);
+#endif
             auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
@@ -548,13 +642,81 @@ void kernel_main() {
             // back, which makes those stores land before the multicast reads this L1.
             (void)ckernel::load_blocking(p_out_means);
             (void)ckernel::load_blocking(p_out_vars);
+#ifdef GN_DISTRIBUTED_AG_2D
+            {
+                // As for the first stick, closing the lock writes this pair back from the cache (Quasar DM
+                // cores) before the NoC reads the stick.
+                const auto gather1_stick_lock = stats_local.scoped_lock(gather1_stick_offset + m, 1);
+                gather1_stick_u16[m * 2 + 0] = merged.mean;
+                gather1_stick_u16[m * 2 + 1] = merged.variance;
+                // The same holds for the second gather's stick, which a NoC write to its forwarder reads.
+                (void)ckernel::load_blocking(&gather1_stick_u16[m * 2]);
+                (void)ckernel::load_blocking(&gather1_stick_u16[m * 2 + 1]);
+            }
+#endif
             out_ptr += 2 * single_tile_size_bytes;
         }
-        dfb_stats_gathered.pop_front(ring_size);
+
+#ifdef GN_DISTRIBUTED_AG_2D
+        // 5. Gather 1: repeat the exchange over the other mesh axis with the
+        //    stats merged by gather 0. Publish to gather 1's forwarder, wait
+        //    for its gather, read gather1_ring_size sticks from pages [ring_size,
+        //    ring_size + gather1_ring_size) and merge them into dfb_ex_global.
+        //    Each of those sticks covers ring_size devices.
+        noc.async_write(
+            CoreLocalMem<uint32_t>(stats_local_addr + stick_bytes),
+            fwd_ep,
+            stick_bytes,
+            {},
+            // Gather 1's forwarder is another core with its own copy of the
+            // same packet scratchpad.
+            {.noc_x = gather1_fwd_x, .noc_y = gather1_fwd_y, .addr = fwd_packet_buf_addr + my_slot * stick_bytes});
+        noc.async_write_barrier();
+        gather1_fwd_arrival_sem.up(noc, gather1_fwd_x, gather1_fwd_y, 1);
+
+        gather1_go_sem.wait_min(1);
+        gather1_go_sem.set(0);
+
+        // Gather 1's sticks follow gather 0's in the gathered scratchpad.
+        const uint32_t gather1_gbase = gbase + ring_size * stick_bytes;
+        for (uint32_t d = 0; d < gather1_ring_size; d++) {
+            const uint32_t page_idx = (ring_size + d) * num_chunks_per_device + my_forwarder_index;
+            noc.async_read(
+                stats_dram,
+                CoreLocalMem<uint32_t>(gather1_gbase + d * stick_bytes),
+                stick_bytes,
+                {.page_id = page_idx, .offset_bytes = my_slot * stick_bytes},
+                {});
+        }
+        noc.async_read_barrier();
+
+        const auto gather1_gathered_lock = stats_gathered.scoped_lock(
+            ring_size * stick_bytes / sizeof(uint32_t), gather1_ring_size * stick_bytes / sizeof(uint32_t));
+        auto gather1_gathered_u16 = reinterpret_cast<volatile uint16_t*>(gather1_gbase);
+        out_ptr = global_base_ptr;
+        for (uint32_t m = 0; m < num_groups; ++m) {
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
+                gather1_gathered_u16 + m * 2,
+                gather1_gathered_u16 + m * 2 + 1,
+                gather1_ring_size,
+                count_per_device * ring_size);
+            const auto merged = finish_merged_stats(merged_fp32, mesh_pad_stats_scale);
+            auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
+            auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
+            p_out_means[0] = merged.mean;
+            p_out_vars[0] = merged.variance;
+            // As after the first gather, these stores must land before the multicast reads this L1.
+            (void)ckernel::load_blocking(p_out_means);
+            (void)ckernel::load_blocking(p_out_vars);
+            out_ptr += 2 * single_tile_size_bytes;
+        }
+#endif
 
         // Batched mcast-back: broadcast the whole dfb_ex_global region (the GLOBAL stat for every
         // group) to the receiver cores in one shot, then release them with one semaphore multicast.
-        if constexpr (num_mcast_cores > 1) {
+        if (num_mcast_cores > 1) {
             constexpr uint32_t mcast_bytes = 2 * num_groups * single_tile_size_bytes;
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(global_base_ptr),

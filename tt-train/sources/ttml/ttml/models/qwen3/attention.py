@@ -50,8 +50,9 @@ class Qwen3Attention(AbstractModuleBase):
         self.q_norm = _QKNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = _QKNorm(self.head_dim, eps=config.rms_norm_eps)
 
-    def _projections(self, config, q_out: int, kv_out: int):
-        """The Q, fused K|V and O projections on one device; a subclass can lay them out across devices.
+    def _projections(self, config, q_out: int, kv_out: int, q_segments=None):
+        """The Q, fused K|V and O projections on one device; a subclass can lay them out across devices, or name
+        q_proj's rows with ``q_segments`` (its ``fused_segments``).
 
         The fused KV projection (Llama-style) is a single [hidden -> 2*kv_out] matmul that produces the [K | V] tensor
         grouped_heads_creation consumes directly: K features first, V features second (grouped_heads_creation /
@@ -59,16 +60,21 @@ class Qwen3Attention(AbstractModuleBase):
         by concatenating k_proj (K rows) and v_proj (V rows).
         """
 
-        def linear(in_features: int, out_features: int) -> LinearLayer:
+        def linear(in_features: int, out_features: int, fused_segments=None) -> LinearLayer:
             return LinearLayer(
                 in_features,
                 out_features,
                 config.attention_bias,
                 weight_init=ttml.init.normal(0.0, 0.02),
                 bias_init=ttml.init.zeros(),
+                fused_segments=fused_segments,
             )
 
-        return linear(self.hidden_size, q_out), linear(self.hidden_size, 2 * kv_out), linear(q_out, self.hidden_size)
+        return (
+            linear(self.hidden_size, q_out, q_segments),
+            linear(self.hidden_size, 2 * kv_out),
+            linear(q_out, self.hidden_size),
+        )
 
     def forward(
         self,

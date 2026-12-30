@@ -662,8 +662,17 @@ def _resolve_quasar_typecast_variant(
     input_format = formats.input_format
     output_format = formats.output_format
     requires_32bit_dest = input_format.is_32_bit() or output_format.is_32_bit()
+    # A UInt8 pair with a Float16_b or UInt16 endpoint also runs in a 32-bit Dest, like
+    # tt-metal's preserve_fp32_precision typecast.
+    allows_32bit_dest = requires_32bit_dest or (
+        DataFormat.UInt8 in (input_format, output_format)
+        and {input_format, output_format}
+        <= {DataFormat.UInt8, DataFormat.Float16_b, DataFormat.UInt16}
+    )
 
-    if requires_32bit_dest != (dest_acc == DestAccumulation.Yes):
+    if dest_acc == DestAccumulation.Yes and not allows_32bit_dest:
+        return None
+    if dest_acc == DestAccumulation.No and requires_32bit_dest:
         return None
 
     if (

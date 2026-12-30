@@ -6,7 +6,6 @@
 
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation_types.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm.hpp"
-#include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_pages.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_sharded.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
@@ -45,8 +44,7 @@ struct SliceDeviceOperation {
         SliceRmShardedProgramFactory,
         SliceRmStrideProgramFactory,
         SliceTileProgramFactory,
-        SliceTileTensorArgsProgramFactory,
-        SliceRmPagesProgramFactory>;
+        SliceTileTensorArgsProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

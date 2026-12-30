@@ -422,7 +422,7 @@ inline void restore_side(const overlay::AddrgenPosition& pos) {
 
 // Interleaved: the next pop is page `page_id`; the programming covers every later page.
 template <bool IsDram>
-TT_TA_SEEK_NOINLINE inline Seek plan_interleaved(uint32_t bank_base, uint32_t page_size, uint32_t page_id) {
+TT_TA_SEEK_NOINLINE inline Seek plan_interleaved(uint32_t bank_base, uint32_t page_stride, uint32_t page_id) {
     constexpr uint32_t num_banks = IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS;
     const noc_att::Window& window = interleaved_window<IsDram>();
     return Seek{
@@ -437,8 +437,8 @@ TT_TA_SEEK_NOINLINE inline Seek plan_interleaved(uint32_t bank_base, uint32_t pa
                         .current = page_id % num_banks,  // relative to base: bank = base + current
                         .bank_order = overlay::BANK_INNER,
                     },
-                .inner_stride = page_size,
-                .inner_start = bank_base + static_cast<uint64_t>(page_id / num_banks) * page_size,
+                .inner_stride = page_stride,
+                .inner_start = bank_base + static_cast<uint64_t>(page_id / num_banks) * page_stride,
                 .outer_start = window.compare,
             },
         .run_end = UINT32_MAX,
@@ -818,8 +818,6 @@ TT_TA_SEEK_NOINLINE inline bool serve_on_side_slow(
         const uint32_t prev_gap = s.last_hit ? s.stride : s.last_gap;  // the previous request's gap
         const uint32_t step = gap == prev_gap ? gap : 1;
         (void)pop_side<S>(i - s.next);
-        // The skip's pop result is unused: keep it from being in flight with the next one (AIHWE-6506).
-        overlay::rocc_nop();
         s.last_gap = gap;
         s.stride = step;
         s.last = i;
@@ -1055,7 +1053,7 @@ struct PagesRecipe {
         const Accessor& acc = *static_cast<const Accessor*>(acc_ptr);
         if constexpr (Accessor::DSpec::is_interleaved) {
             return plan_interleaved<Accessor::DSpec::is_dram>(
-                tensor_accessor::detail::TransferAccess::bank_base(acc), acc.get_aligned_page_size(), i);
+                tensor_accessor::detail::TransferAccess::bank_base(acc), acc.get_bank_page_stride(), i);
         } else {
             return plan_sharded(acc, i, noc);
         }

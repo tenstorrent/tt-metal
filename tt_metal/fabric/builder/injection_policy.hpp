@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>  // Topology
@@ -51,8 +52,7 @@ private:
 // leaf attachment, and both producers share one axis pair, so each producer's total effect is
 // derived from the protected-ring facts and only an acquisition becomes an injection channel.
 // Every fact arrives bound, so the policy is drivable from a host-side ring model without a
-// ControlPlane. VC-independent: the wiring primitive's one VC-sensitive case (a boundary
-// producer) is answered from the VC argument, so one policy serves every VC of the router.
+// ControlPlane. One policy serves every VC of the router.
 class ExpressInjectionPolicy : public InjectionPolicy {
 public:
     ExpressInjectionPolicy(
@@ -60,11 +60,16 @@ public:
         const PerDirectionCapabilities& capabilities,
         ZPortRole chip_z_role,
         RoutingDirection egress,
-        EdgeCapability egress_capability);
+        EdgeCapability egress_capability,
+        bool intermesh_vc_disabled);
 
     bool participates(uint32_t vc) const override;
     bool worker_is_injection(uint32_t vc) const override;
     bool producer_is_injection(uint32_t vc, eth_chan_directions producer) const override;
+
+    // What one producer does to protected-ring occupancy on `vc`; nullopt when nothing is wired into its slot
+    // there. producer_is_injection is this effect being an acquisition.
+    std::optional<ProtectedDomainEffect> producer_effect(uint32_t vc, eth_chan_directions producer) const;
 
 private:
     const ProtectedRingQueries& queries_;
@@ -72,6 +77,8 @@ private:
     ZPortRole chip_z_role_;
     RoutingDirection egress_;
     EdgeCapability egress_capability_;
+    // IntermeshVCConfig::intermesh_vc_disabled: a Z boundary producer then wires on VC0.
+    bool intermesh_vc_disabled_;
 };
 
 // One slot walk for every family: size from the mapping, worker from the policy, producers from

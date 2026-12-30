@@ -43,8 +43,9 @@ struct DitFusedDistributedGroupnormParams {
     // spatial extent the caller padded with zeros. 1 means no such padding. It
     // reaches the kernels as a runtime arg, so the program hash leaves it out.
     float padded_to_real_ratio = 1.0f;
+    // Caller's GlobalSemaphores; a program cache hit rebinds them from here.
     // [i] serves gathers[i].
-    std::vector<GlobalSemaphore> multi_device_global_semaphore;
+    std::vector<GlobalSemaphore> global_semaphores;
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
     auto attributes() const {

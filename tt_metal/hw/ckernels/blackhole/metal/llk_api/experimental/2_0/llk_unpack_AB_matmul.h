@@ -39,7 +39,9 @@ inline void llk_unpack_AB_matmul_init(
     const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
+    const std::uint32_t kt_dim = 1,
+    [[maybe_unused]] const std::uint32_t l1_base_in0 = 0,  // Quasar's buffer-descriptor bases; unused here
+    [[maybe_unused]] const std::uint32_t l1_base_in1 = 0) {
     SAN_HOOK(unsupported());
     // unpA(SrcA) <- IN1, unpB(SrcB) <- IN0.
     llk_unpack_AB_matmul_init_impl(
