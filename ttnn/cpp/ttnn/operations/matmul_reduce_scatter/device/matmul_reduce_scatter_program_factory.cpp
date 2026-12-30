@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -478,6 +480,32 @@ PieceKernelIndex piece_kernel_index(const planner::Plan& plan) {
     }
     return idx;
 }
+
+namespace {
+
+// The hit hook's kernel indices, kept per memoized plan (a plan is immutable, so its index never changes): a hit
+// looks them up instead of re-walking the NoC-mode groups. Holds the plan so the key cannot be reused.
+using PieceIndexEntry = std::pair<std::shared_ptr<const planner::Plan>, std::shared_ptr<const PieceKernelIndex>>;
+
+std::shared_ptr<const PieceKernelIndex> memoized_piece_kernel_index(const std::shared_ptr<const planner::Plan>& plan) {
+    constexpr size_t kMaxEntries = 64;
+    static ttsl::Indestructible<std::mutex> mutex;
+    static ttsl::Indestructible<std::vector<PieceIndexEntry>> memo;
+    const std::lock_guard lock(mutex.get());
+    auto& entries = memo.get();
+    for (const auto& [key, idx] : entries) {
+        if (key == plan) {
+            return idx;
+        }
+    }
+    if (entries.size() >= kMaxEntries) {
+        entries.erase(entries.begin());
+    }
+    entries.emplace_back(plan, std::make_shared<const PieceKernelIndex>(piece_kernel_index(*plan)));
+    return entries.back().second;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------------- piece path
 
@@ -1032,6 +1060,8 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
             continue;
         }
         std::sort(cells.begin(), cells.end());
+        // ports may share a cell; one runtime-arg entry per core, as the Python's g_rt[x][y] assignment
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
         KernelDescriptor ps;
         ps.kernel_source = mrs_kernel("matmul_reduce_scatter_port_sender.cpp");
         ps.core_ranges = mrs_cells(cells);
@@ -1099,7 +1129,8 @@ void PieceProgramFactory::override_runtime_arguments(
     // The key pins every per-core arg, the piece tables and the per-mesh addresses (mailbox, scratch, semaphores);
     // a hit writes the tensor addresses only.
     const auto plan = plan_of(attrs, t);
-    const PieceKernelIndex idx = piece_kernel_index(*plan);
+    const auto idx_ptr = memoized_piece_kernel_index(plan);
+    const PieceKernelIndex& idx = *idx_ptr;
     const Tensor& shared_t = plan->sd == -1 ? t.input_tensor : t.weight;
     const Tensor& stream_t = plan->sd == -1 ? t.weight : t.input_tensor;
     const auto stream_addr = static_cast<uint32_t>(stream_t.buffer()->address());
