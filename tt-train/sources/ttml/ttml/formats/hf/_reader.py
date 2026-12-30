@@ -375,6 +375,35 @@ def _validate_plan_overrides(
     return target_slices
 
 
+def plan_load(checkpoint: HfCheckpoint, spec: HfSpec) -> tuple[dict[str, str], dict[str, int], set[str]]:
+    """Resolve ``(canonical_to_source, target_slices, ignored)`` for *checkpoint* against *spec* without reading tensor
+    bytes: canonical HF tensor names mapped to checkpoint keys, ``slice_rows`` row limits, and intentionally ignored
+    checkpoint keys (``ignored_key_suffixes`` and an unconsumed tied head weight)."""
+    active_rules, _, pad_allowed, slice_names, source = _resolve_load_plan(checkpoint, spec, spec.ttml_names)
+    ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
+    target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
+
+    canonical_to_source: dict[str, str] = {}
+    for rule in active_rules:
+        for ref in rule.target.tensors:
+            if (src := source(ref.name)) is not None:
+                canonical_to_source[ref.name] = src
+    consumed = set(canonical_to_source.values())
+
+    ignored: set[str] = set()
+    suffixes = getattr(spec, "ignored_key_suffixes", ()) or ()
+    if suffixes:
+        ignored.update(n for n in checkpoint.names if n.endswith(suffixes))
+    tied = getattr(spec, "tied_embeddings", None)
+    if tied is not None:
+        embed_key, head_key = tied
+        embed_src = source(embed_key)
+        head_src = source(head_key)
+        if embed_src is not None and embed_src in consumed and head_src is not None and head_src not in consumed:
+            ignored.add(head_src)
+    return canonical_to_source, target_slices, ignored
+
+
 def _validate_checkpoint_sources(
     ckpt: HfCheckpoint,
     rules: Sequence[WeightRule],
@@ -414,7 +443,13 @@ def _resolve_load_plan(
     caller_aliases: Mapping[str, str] | None = None,
     caller_pad_allowed: Sequence[str] | None = None,
     caller_slice_rows: Sequence[str] | None = None,
-) -> tuple[tuple[WeightRule, ...], dict[str, str], tuple[str, ...], tuple[str, ...], Callable[[str], str | None],]:
+) -> tuple[
+    tuple[WeightRule, ...],
+    dict[str, str],
+    tuple[str, ...],
+    tuple[str, ...],
+    Callable[[str], str | None],
+]:
     """Run ``spec.prepare_load`` (when set), merge aliases and overrides, and build the checkpoint-key lookup."""
     plan_aliases: Mapping[str, str] = {}
     plan_pad: tuple[str, ...] = ()

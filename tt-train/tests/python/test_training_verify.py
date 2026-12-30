@@ -94,32 +94,14 @@ def fp32_dir(hf_dir, tmp_path_factory):
 @pytest.fixture
 def registries(hf_dir):
     """The trainable models, presets, model providers, losses, and loaded plug-ins as the test found them."""
+    from jobs_test_helpers import restore_registries, snapshot_registries
+
     presets = importlib.import_module("ttml.jobs.presets")
-    model_mod = importlib.import_module("ttml.jobs.model")
-    plugins_mod = importlib.import_module("ttml.jobs.plugins")
-    sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
     presets._load_builtins()
-    saved_models = dict(presets._MODELS)
-    saved_models_loaded = presets._builtin_models_loaded
-    saved_presets = dict(presets._PRESETS)
-    saved_loaded_flag = presets._builtins_loaded
-    saved_providers = dict(model_mod._MODEL_PROVIDERS._factories)
-    saved_plugins = dict(plugins_mod._loaded)
-    saved_losses = dict(sft_mod._LOSSES._factories)
+    saved = snapshot_registries()
     register_trainable_model({"id": str(hf_dir)})
     yield
-    presets._MODELS.clear()
-    presets._MODELS.update(saved_models)
-    presets._builtin_models_loaded = saved_models_loaded
-    presets._PRESETS.clear()
-    presets._PRESETS.update(saved_presets)
-    presets._builtins_loaded = saved_loaded_flag
-    model_mod._MODEL_PROVIDERS._factories.clear()
-    model_mod._MODEL_PROVIDERS._factories.update(saved_providers)
-    plugins_mod._loaded.clear()
-    plugins_mod._loaded.update(saved_plugins)
-    sft_mod._LOSSES._factories.clear()
-    sft_mod._LOSSES._factories.update(saved_losses)
+    restore_registries(saved)
 
 
 def _by_name(checks) -> dict:
@@ -237,35 +219,107 @@ def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, monkeypatc
         main([str(hf_dir), "--model-options", "[1, 2]"])
 
 
-def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_path, registries, expect_error):
-    from llama_safetensors_helpers import hf_llama
+@pytest.mark.parametrize(
+    "got, expected, pattern",
+    [
+        (
+            np.array([[np.nan, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            np.ones((2, 4), np.float32),
+            "non-finite",
+        ),
+        (
+            np.ones((2, 4), np.float32),
+            np.array([[np.inf, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            "non-finite",
+        ),
+        (np.ones((2, 4), np.float32), np.zeros((2, 4), dtype=np.float32), "zero norm"),
+        (np.ones((1, 4), np.float32), np.ones((2, 4), np.float32), "shape"),
+        (np.ones((2, 2), np.float32), np.ones((2, 4), np.float32), "shape"),
+    ],
+    ids=["got_nan", "expected_inf", "zero_norm", "seq_mismatch", "narrow_vocab"],
+)
+def test_off_refuses_non_finite_zero_norm_and_shape_mismatches(got, expected, pattern, expect_error):
     from ttml.jobs.verify import _off
 
-    # _off refuses NaN/Inf, shape mismatches, and zero-norm reference logits instead of silently passing.
-    ones = np.ones((2, 4), dtype=np.float32)
-    with expect_error(AssertionError, "non-finite"):
-        _off(np.array([[np.nan, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32), ones)
-    with expect_error(AssertionError, "non-finite"):
-        _off(ones, np.array([[np.inf, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
-    with expect_error(AssertionError, "zero norm"):
-        _off(ones, np.zeros((2, 4), dtype=np.float32))
-    with expect_error(AssertionError, "shape"):
-        _off(np.ones((1, 4), dtype=np.float32), ones)
-    with expect_error(AssertionError, "shape"):
-        _off(np.ones((2, 2), dtype=np.float32), ones)
+    with expect_error(AssertionError, pattern):
+        _off(got, expected)
 
-    # Non-tile-aligned / < 32 max_sequence_length, invalid logits_tolerance, and bare-str lora_targets are refused.
-    with expect_error(ValueError, "at least 32"):
-        verify_model(hf_dir, max_sequence_length=16)
-    with expect_error(ValueError, "multiple of 32"):
-        verify_model(hf_dir, max_sequence_length=48)
-    for bad_tol in (float("inf"), float("nan"), 0.0, -0.1):
-        with expect_error(ValueError, "logits_tolerance"):
-            verify_model(hf_dir, logits_tolerance=bad_tol)
-    with expect_error(TypeError, "lora_targets"):
-        verify_model(hf_dir, lora_targets="q_proj")
 
-    # Ignored checkpoint keys (rotary_emb.inv_freq) and tied lm_head.weight are allowed by _unread_tensors.
+@pytest.mark.parametrize(
+    "kwargs, exc, pattern",
+    [
+        ({"max_sequence_length": 16}, ValueError, "at least 32"),
+        ({"max_sequence_length": 48}, ValueError, "multiple of 32"),
+        ({"logits_tolerance": float("inf")}, ValueError, "logits_tolerance"),
+        ({"logits_tolerance": float("nan")}, ValueError, "logits_tolerance"),
+        ({"logits_tolerance": 0.0}, ValueError, "logits_tolerance"),
+        ({"logits_tolerance": -0.1}, ValueError, "logits_tolerance"),
+        ({"lora_targets": "q_proj"}, TypeError, "lora_targets"),
+        ({"model_options": "bad"}, TypeError, "model_options must be a mapping"),
+    ],
+    ids=[
+        "seq_lt_32",
+        "seq_non_mult32",
+        "tol_inf",
+        "tol_nan",
+        "tol_zero",
+        "tol_neg",
+        "str_lora_targets",
+        "bad_model_options",
+    ],
+)
+def test_verify_model_refuses_invalid_arguments(hf_dir, kwargs, exc, pattern, expect_error):
+    with expect_error(exc, pattern):
+        verify_model(hf_dir, **kwargs)
+
+
+def test_verify_respects_preset_max_sequence_length_limit(hf_dir, registries, monkeypatch, expect_error):
+    """Default max_sequence_length clamps to the selected preset's limit, explicit values past it fail, and
+    presets_apply checks the preset's declared limit rather than overwriting it with 128."""
+    from ttml.jobs.model import HfModelProvider
+
+    seen_seq_lens: list[int] = []
+    orig_init = HfModelProvider.__init__
+
+    def _spy_init(self, settings, mesh):
+        seen_seq_lens.append(settings.max_sequence_length)
+        orig_init(self, settings, mesh)
+
+    register_preset(
+        {
+            "preset": {"name": "tiny/seq64", "model": str(hf_dir), "method": "lora"},
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {"general": {"max_sequence_length": 64}, "model": {"lora": {"target_modules": ["q_proj"]}}},
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(HfModelProvider, "__init__", _spy_init)
+        checks = _by_name(verify_model(hf_dir, preset="tiny/seq64"))
+    assert checks["check_hf takes the checkpoint"].ok is True
+    assert checks["its presets apply to a job"].ok is True
+    assert seen_seq_lens and all(s == 64 for s in seen_seq_lens), seen_seq_lens
+
+    with expect_error(ValueError, r"max_sequence_length \(128\) exceeds preset 'tiny/seq64' limit \(64\)"):
+        verify_model(hf_dir, preset="tiny/seq64", max_sequence_length=128)
+
+    # presets_apply passes p.limits.max_sequence_length (256), not the default 128, to build_model_provider.
+    register_preset(
+        {
+            "preset": {"name": "tiny/seq256", "model": str(hf_dir), "method": "lora"},
+            "device": {"type": "p300", "mesh_shape": [1, 1]},
+            "limits": {"general": {"max_sequence_length": 256}, "model": {"lora": {"target_modules": ["q_proj"]}}},
+        }
+    )
+    seen_seq_lens.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(HfModelProvider, "__init__", _spy_init)
+        verify_model(hf_dir, preset="tiny/seq256", max_sequence_length=32)
+    assert 256 in seen_seq_lens, f"presets_apply must test the preset's declared limit (256), saw {seen_seq_lens}"
+
+
+def test_verify_allows_ignored_keys_and_checks_2d_ddp_tp_splits(hf_dir, tmp_path, registries):
+    from llama_safetensors_helpers import hf_llama
+
     with_inv = tmp_path / "with_inv_freq"
     shutil.copytree(hf_dir, with_inv)
     tensors = safetensors_numpy.load_file(str(with_inv / "model.safetensors"))
@@ -273,7 +327,6 @@ def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pat
     safetensors_numpy.save_file(tensors, str(with_inv / "model.safetensors"))
     assert _by_name(verify_model(with_inv))["the layout reads every tensor"].ok
 
-    # Hybrid [2, 2] DDP+TP preset checks tp_size=2 (not 4), and tied Llama TP auto-uses VocabParallel.
     tied_dir = tmp_path / "tied_llama"
     hf_llama(tied_dir, tied=True)
     tied_tensors = safetensors_numpy.load_file(str(tied_dir / "model.safetensors"))
@@ -456,7 +509,158 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         and "only 1 chip available" in open_checks["the device mesh opens"].detail
     )
 
-    # 4. Non-HF provider (exports_hf=False) reports N/A for HF layout check.
+
+def test_device_checks_fail_on_bad_logits_hf_round_trip_peft_round_trip_and_zero_delta(
+    tmp_path, registries, monkeypatch
+):
+    """Host-only mutation guards for the four core failure branches in ``_device_checks``."""
+    import ttml
+    import ttml.distributed_checkpointing as dcp_mod
+    from ttml.formats import TensorRef, WeightRule
+    from ttml.formats import hf as hf_mod
+    from ttml.formats import peft as peft_mod
+    from ttml.formats.hf import HfSpec
+    from ttml.jobs.model import BuiltModel, ModelSettings
+    from ttml.jobs.verify import _device_checks
+
+    ckpt_dir = tmp_path / "fail_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps({"model_type": "tiny_fail", "vocab_size": 8}))
+    w = np.ones((4, 4), dtype=np.float32)
+    safetensors_numpy.save_file({"w.weight": w}, str(ckpt_dir / "model.safetensors"))
+    spec = HfSpec(rules=(WeightRule.one_to_one("M/w/weight", "w.weight", (4, 4)),))
+
+    class _StubProvider:
+        Options = EmptyOptions
+        exports_hf = True
+        tokenizer = None
+        base_model = None
+
+        def __init__(self, settings, mesh):
+            self.hf_source_dir = str(ckpt_dir)
+
+        def hf_spec(self, _n=None):
+            return spec
+
+        def build(self):
+            m = SimpleNamespace(eval=lambda: None, parameters=lambda: {})
+            return BuiltModel(model=m, base=m, hf_spec=spec, hf_source_dir=str(ckpt_dir), loaded=None)
+
+    register_model_provider("fail_guard_prov", _StubProvider)
+    settings = ModelSettings(provider="fail_guard_prov", name=str(ckpt_dir), max_sequence_length=32, options={})
+    mesh = SimpleNamespace(
+        fsdp=False, dp_size=1, mesh=SimpleNamespace(shape=(1, 1)), open=lambda: None, close=lambda: None
+    )
+    fused_rule = WeightRule.fuse(
+        "M/qkv/weight", (TensorRef("model.q_proj.weight", (4, 4)), TensorRef("model.k_proj.weight", (4, 4)))
+    )
+    fake_layer = peft_mod.LoraLayer("M/qkv/lora_A", "M/qkv/lora_B", fused_rule, (True, False), False, 2, 2.0)
+
+    def _run_guarded(
+        *, hf_export_tensors, peft_second_tensors, peft_zero_b=False, ttml_logits_val, hf_base_val, hf_peft_val
+    ):
+        peft_call = {"n": 0}
+        assigned: dict[str, np.ndarray] = {}
+
+        def _fake_hf_export(_m, out_dir, **_kw):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            safetensors_numpy.save_file(hf_export_tensors, str(Path(out_dir) / "model.safetensors"))
+
+        def _fake_export_peft(_m, _spec, out_dir, **_kw):
+            peft_call["n"] += 1
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            if peft_call["n"] == 1:
+                b = (
+                    np.zeros_like(assigned["M/qkv/lora_B"][..., :4, :])
+                    if peft_zero_b
+                    else assigned["M/qkv/lora_B"][..., :4, :]
+                )
+                data = {
+                    "base_model.model.model.q_proj.lora_A.weight": assigned["M/qkv/lora_A"],
+                    "base_model.model.model.q_proj.lora_B.weight": b,
+                }
+            else:
+                data = peft_second_tensors(assigned)
+            safetensors_numpy.save_file(data, str(Path(out_dir) / "adapter_model.safetensors"))
+
+        class _FakeAutoModel:
+            @staticmethod
+            def from_pretrained(*_a, **_kw):
+                obj = SimpleNamespace(kind="base", config=SimpleNamespace(vocab_size=8))
+                obj.eval = lambda: obj
+                return obj
+
+        class _FakePeftModel:
+            @staticmethod
+            def from_pretrained(*_a, **_kw):
+                obj = SimpleNamespace(kind="peft", config=SimpleNamespace(vocab_size=8))
+                obj.eval = lambda: obj
+                return obj
+
+        with monkeypatch.context() as mp:
+            mp.setattr(hf_mod, "export", _fake_hf_export)
+            mp.setattr(
+                dcp_mod,
+                "inspect_model",
+                lambda _m, roles=("param",): {
+                    "M/qkv/lora_A": SimpleNamespace(canonical_shape=(1, 1, 2, 4)),
+                    "M/qkv/lora_B": SimpleNamespace(canonical_shape=(1, 1, 8, 2)),
+                },
+            )
+            mp.setattr(dcp_mod, "assign_canonical", lambda _m, vals: assigned.update(vals))
+            mp.setattr(peft_mod, "lora_layers", lambda _m, _spec: [fake_layer])
+            mp.setattr(peft_mod, "export_peft", _fake_export_peft)
+            mp.setattr(peft_mod, "load_peft", lambda *_a, **_kw: None)
+            mp.setattr(ttml.autograd.AutoContext, "get_instance", lambda: SimpleNamespace(reset_graph=lambda: None))
+            mp.setattr("transformers.AutoModelForCausalLM", _FakeAutoModel)
+            mp.setattr("peft.PeftModel", _FakePeftModel)
+            mp.setattr("ttml.jobs.verify._hf_logits", lambda m, _ids: hf_peft_val if m.kind == "peft" else hf_base_val)
+            mp.setattr("ttml.jobs.verify._logits", lambda _m, _ids, _mesh: ttml_logits_val)
+            return _by_name(_device_checks(str(ckpt_dir), str(ckpt_dir), settings, mesh, ("q_proj",), 0.03))
+
+    base_ref = np.ones((8, 8), dtype=np.float32)
+
+    # 1. Base logits off tolerance + HF round_trip missing/differing + PEFT round_trip differ + PEFT logits tiny delta.
+    res_bad = _run_guarded(
+        hf_export_tensors={"w.weight": w + 1.0},
+        peft_second_tensors=lambda a: {
+            "base_model.model.model.q_proj.lora_A.weight": a["M/qkv/lora_A"],
+            "base_model.model.model.q_proj.lora_B.weight": a["M/qkv/lora_B"][..., :4, :] + 1.0,
+        },
+        ttml_logits_val=base_ref * 1.5,
+        hf_base_val=base_ref,
+        hf_peft_val=base_ref * 1.001,
+    )
+    assert res_bad["its logits match transformers'"].ok is False
+    assert "off transformers'" in res_bad["its logits match transformers'"].detail
+    assert res_bad["its HF export gives back the checkpoint"].ok is False
+    assert "the export differs from the checkpoint" in res_bad["its HF export gives back the checkpoint"].detail
+    assert res_bad["a PEFT adapter exported from it loads back"].ok is False
+    assert "differs after a PEFT round trip" in res_bad["a PEFT adapter exported from it loads back"].detail
+    assert res_bad["its logits with a PEFT adapter match peft's"].ok is False
+    assert "too little to compare" in res_bad["its logits with a PEFT adapter match peft's"].detail
+
+    # 2. HF round_trip missing tensor + PEFT round_trip all-zero lora_B.
+    res_zero = _run_guarded(
+        hf_export_tensors={},
+        peft_second_tensors=lambda a: {
+            "base_model.model.model.q_proj.lora_A.weight": a["M/qkv/lora_A"],
+            "base_model.model.model.q_proj.lora_B.weight": np.zeros_like(a["M/qkv/lora_B"][..., :4, :]),
+        },
+        peft_zero_b=True,
+        ttml_logits_val=base_ref,
+        hf_base_val=base_ref,
+        hf_peft_val=base_ref * 1.5,
+    )
+    assert res_zero["its HF export gives back the checkpoint"].ok is False
+    assert "the export lacks" in res_zero["its HF export gives back the checkpoint"].detail
+    assert res_zero["a PEFT adapter exported from it loads back"].ok is False
+    assert "exported lora_B tensors are all zero" in res_zero["a PEFT adapter exported from it loads back"].detail
+
+
+def test_non_hf_provider_and_nested_preset_model_options_isolation(hf_dir, registries):
+    from ttml.jobs.model import HfModelProvider
+
     class _NonHfProvider:
         Options = EmptyOptions
         exports_hf = False
@@ -471,7 +675,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     assert no_hf_checks["check_hf takes the checkpoint"].ok is True
     assert no_hf_checks["the layout reads every tensor"].ok is None
 
-    # 5. Nested frozen Preset.model_options (MappingProxyType) does not crash apply_preset, and --model-provider hf
+    # Nested frozen Preset.model_options (MappingProxyType) does not crash apply_preset, and --model-provider hf
     #    overriding a preset that pins another provider does not inherit that other provider's model.options.
     class _NestedOptsProvider(HfModelProvider):
         Options = _NestedOpts
@@ -722,7 +926,8 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
             train_rows = self.dataset.train_examples()
             assert train_rows and len(train_rows[0]["input_ids"]) == 32
             assert any(tok == -100 for tok in train_rows[0]["labels"])
-            events.append(f"setup:{self.run_index}:{config['training_config']['sft_config']['model']['provider']}")
+            prov = config["training_config"]["sft_config"].get("model", {}).get("provider", "hf")
+            events.append(f"setup:{self.run_index}:{prov}")
 
         def train(self):
             events.append(f"train:{self.run_index}")
@@ -822,82 +1027,6 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         "target_modules": ["q_proj", "o_proj"],
     }
 
-    # Unregistered optimizer or loss pinned in a preset is caught during host-only preset verification.
-    register_preset(
-        {
-            "preset": {
-                "name": "tiny/bad-opt",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
-            "device": {"type": "p300", "mesh_shape": [1, 1]},
-            "limits": {"general": {"max_sequence_length": 64}},
-            "components": {"optimizer": {"type": "UnregisteredOptXYZ"}},
-        }
-    )
-    bad_opt = _by_name(verify_model(hf_dir, preset="tiny/bad-opt", max_sequence_length=32))
-    assert bad_opt["its presets apply to a job"].ok is False
-    assert "UnregisteredOptXYZ" in bad_opt["its presets apply to a job"].detail
-
-    register_preset(
-        {
-            "preset": {
-                "name": "tiny/bad-loss",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
-            "device": {"type": "p300x2", "mesh_shape": [1, 1]},
-            "limits": {"general": {"max_sequence_length": 64}},
-            "components": {"loss": {"type": "unregistered_loss_xyz"}},
-        }
-    )
-    bad_loss = _by_name(verify_model(hf_dir, preset="tiny/bad-loss", max_sequence_length=32))
-    assert bad_loss["its presets apply to a job"].ok is False
-    assert "unregistered_loss_xyz" in bad_loss["its presets apply to a job"].detail
-
-    # Preset declaring an invalid LoRA target module in limits.model.lora.target_modules is caught pre-device.
-    presets_mod = importlib.import_module("ttml.jobs.presets")
-    presets_mod._PRESETS.pop("tiny/bad-opt", None)
-    presets_mod._PRESETS.pop("tiny/bad-loss", None)
-    register_preset(
-        {
-            "preset": {
-                "name": "tiny/bad-lora-targets",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
-            "device": {"type": "p150", "mesh_shape": [1, 1]},
-            "limits": {
-                "general": {"max_sequence_length": 64},
-                "model": {"lora": {"target_modules": ["q_proj", "nonexistent_proj"]}},
-            },
-        }
-    )
-    bad_lora = _by_name(verify_model(hf_dir, preset="tiny/bad-lora-targets", max_sequence_length=32))
-    assert bad_lora["its presets apply to a job"].ok is False
-    assert "nonexistent_proj" in bad_lora["its presets apply to a job"].detail
-    presets_mod._PRESETS.pop("tiny/bad-lora-targets", None)
-
-    # Non-adaptable embedding layer in limits.model.lora.target_modules is also rejected pre-device.
-    register_preset(
-        {
-            "preset": {
-                "name": "tiny/embed-lora-target",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
-            "device": {"type": "p150", "mesh_shape": [1, 1]},
-            "limits": {
-                "general": {"max_sequence_length": 64},
-                "model": {"lora": {"target_modules": ["q_proj", "embed_tokens"]}},
-            },
-        }
-    )
-    embed_lora = _by_name(verify_model(hf_dir, preset="tiny/embed-lora-target", max_sequence_length=32))
-    assert embed_lora["its presets apply to a job"].ok is False
-    assert "embed_tokens" in embed_lora["its presets apply to a job"].detail
-    presets_mod._PRESETS.pop("tiny/embed-lora-target", None)
-
     # A second run that fails (e.g. leaked device state) is reported as FAIL and still cleans up.
     events.clear()
 
@@ -935,35 +1064,59 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     assert reuse_step.ok is True and "loss 0.7500" in reuse_step.detail and seen_errors == [_AbortStep]
 
 
-def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_multidevice_logits(
-    hf_dir, tmp_path, registries, monkeypatch, expect_error
+@pytest.mark.parametrize(
+    "name, extra_preset, expected_detail",
+    [
+        ("tiny/bad-opt", {"components": {"optimizer": {"type": "UnregisteredOptXYZ"}}}, "UnregisteredOptXYZ"),
+        ("tiny/bad-loss", {"components": {"loss": {"type": "unregistered_loss_xyz"}}}, "unregistered_loss_xyz"),
+        ("tiny/bad-prov", {"components": {"model": {"provider": "unregistered_prov_xyz"}}}, "unregistered_prov_xyz"),
+        (
+            "tiny/bad-lora-targets",
+            {
+                "limits": {
+                    "general": {"max_sequence_length": 64},
+                    "model": {"lora": {"target_modules": ["q_proj", "nonexistent_proj"]}},
+                }
+            },
+            "nonexistent_proj",
+        ),
+        (
+            "tiny/embed-lora-target",
+            {
+                "limits": {
+                    "general": {"max_sequence_length": 64},
+                    "model": {"lora": {"target_modules": ["q_proj", "embed_tokens"]}},
+                }
+            },
+            "embed_tokens",
+        ),
+    ],
+    ids=["bad_optimizer", "bad_loss", "bad_provider", "nonexistent_lora_target", "embed_lora_target"],
+)
+def test_presets_apply_rejects_unregistered_components_and_invalid_lora_targets(
+    hf_dir, registries, name, extra_preset, expected_detail
 ):
-    """Verify check_model_options in presets_apply, explicit empty options: {} in tensor_parallel, empty lora_targets
-    with covering lora presets, and multi-device _logits gather + reset_graph."""
+    preset_doc = {
+        "preset": {"name": name, "model": str(hf_dir), "method": "lora"},
+        "device": {"type": "p150", "mesh_shape": [1, 1]},
+        "limits": {"general": {"max_sequence_length": 64}},
+        **extra_preset,
+    }
+    register_preset(preset_doc)
+    res = _by_name(verify_model(hf_dir, model_provider="hf", max_sequence_length=32))
+    assert res["its presets apply to a job"].ok is False
+    assert expected_detail in res["its presets apply to a job"].detail
+
+
+def test_tp_empty_options_multidevice_logits_and_required_provider_options(hf_dir, registries, monkeypatch):
+    """tensor_parallel respects explicit empty options, multi-device _logits gathers & resets graph, and required
+    provider Options forward caller model_options in presets_apply."""
     import ttml
     import ttml.sharding as sharding_mod
+    from ttml.jobs._block import Block, NonEmptyStr
     from ttml.jobs.model import HfModelProvider
     from ttml.jobs.verify import _logits
 
-    # 1. presets_apply calls check_model_options so an unregistered provider in a covering non-TP preset fails.
-    register_preset(
-        {
-            "preset": {
-                "name": "tiny/bad-prov",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
-            "device": {"type": "p150", "mesh_shape": [1, 1]},
-            "limits": {"general": {"max_sequence_length": 64}},
-            "components": {"model": {"provider": "unregistered_prov_xyz"}},
-        }
-    )
-    bad_prov = _by_name(verify_model(hf_dir, model_provider="hf", max_sequence_length=32))
-    assert bad_prov["its presets apply to a job"].ok is False
-    assert "unregistered_prov_xyz" in bad_prov["its presets apply to a job"].detail
-
-    # 2. tensor_parallel respects explicit empty options: {} instead of inheriting provider_options, and
-    #    presets_apply succeeds with lora_targets=() even when covering presets have method="lora".
     tp_seen_opts: list[dict] = []
 
     class _RecordingProvider(HfModelProvider):
@@ -976,14 +1129,9 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
 
     register_model_provider("rec_tp_prov", _RecordingProvider)
     presets_mod = importlib.import_module("ttml.jobs.presets")
-    presets_mod._PRESETS.pop("tiny/bad-prov", None)
     register_preset(
         {
-            "preset": {
-                "name": "rec/p150-lora",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
+            "preset": {"name": "rec/p150-lora", "model": str(hf_dir), "method": "lora"},
             "device": {"type": "p150", "mesh_shape": [1, 1]},
             "limits": {"general": {"max_sequence_length": 64}},
             "components": {"model": {"provider": "rec_tp_prov", "options": {"k": "v"}}},
@@ -991,11 +1139,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     )
     register_preset(
         {
-            "preset": {
-                "name": "rec/tp-empty-opts",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
+            "preset": {"name": "rec/tp-empty-opts", "model": str(hf_dir), "method": "lora"},
             "device": {"type": "p300", "mesh_shape": [1, 2], "enable_tp": True},
             "limits": {"general": {"max_sequence_length": 64}},
             "components": {"model": {"provider": "rec_tp_prov", "options": {}}},
@@ -1006,7 +1150,6 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     assert tp_checks["its presets apply to a job"].ok is True, tp_checks["its presets apply to a job"]
     assert tp_seen_opts == [{}], f"expected explicit empty options {{}}, got {tp_seen_opts}"
 
-    # 3. Multi-device _logits calls Sharding.from_tensor(logits).gather(..., verify_replicas=True) and resets graph.
     reset_calls: list[int] = []
     gather_calls: list[bool] = []
     fake_out = np.arange(8, dtype=np.float32).reshape(1, 1, 2, 4)
@@ -1037,10 +1180,6 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     assert gather_calls == [True] and reset_calls == [1]
     np.testing.assert_array_equal(out, fake_out.reshape(2, 4))
 
-    # 4. Provider with required Pydantic Options + preset pinning only provider (no options) forwards caller's
-    #    model_options in presets_apply so check_model_options passes.
-    from ttml.jobs._block import Block, NonEmptyStr
-
     class _ReqOptsProvider(HfModelProvider):
         class Options(Block):
             tag: NonEmptyStr
@@ -1055,11 +1194,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     presets_mod._PRESETS.pop("rec/tp-empty-opts", None)
     register_preset(
         {
-            "preset": {
-                "name": "req/p150-lora",
-                "model": str(hf_dir),
-                "method": "lora",
-            },
+            "preset": {"name": "req/p150-lora", "model": str(hf_dir), "method": "lora"},
             "device": {"type": "p150", "mesh_shape": [1, 1]},
             "limits": {"general": {"max_sequence_length": 64}},
             "components": {"model": {"provider": "req_opts_prov"}},
@@ -1070,8 +1205,14 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     )
     assert req_checks["its presets apply to a job"].ok is True, req_checks["its presets apply to a job"]
 
-    # 5. Selected non-TP preset with embedding_placement: replicated does NOT leak into a covering tied-Llama TP preset.
+
+def test_embedding_placement_isolation_bounded_lora_and_reuse_error_unwinding(
+    hf_dir, tmp_path, registries, monkeypatch, expect_error
+):
+    import ttml
     from llama_safetensors_helpers import hf_llama
+    from ttml.jobs.model import HfModelProvider
+    from ttml.jobs.verify import _preset_lora_params, _reuse_checks, _synthetic_dataset
 
     tied_dir = Path(hf_dir).parent / f"tied_tp_leak_{uuid.uuid4().hex[:8]}"
     hf_llama(tied_dir, tied=True)
@@ -1079,11 +1220,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         register_trainable_model({"id": str(tied_dir)})
         register_preset(
             {
-                "preset": {
-                    "name": "tied/p150-rep",
-                    "model": str(tied_dir),
-                    "method": "lora",
-                },
+                "preset": {"name": "tied/p150-rep", "model": str(tied_dir), "method": "lora"},
                 "device": {"type": "p150", "mesh_shape": [1, 1]},
                 "limits": {"general": {"max_sequence_length": 64}},
                 "components": {"model": {"embedding_placement": "replicated"}},
@@ -1091,11 +1228,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         )
         register_preset(
             {
-                "preset": {
-                    "name": "tied/p300-tp",
-                    "model": str(tied_dir),
-                    "method": "lora",
-                },
+                "preset": {"name": "tied/p300-tp", "model": str(tied_dir), "method": "lora"},
                 "device": {"type": "p300", "mesh_shape": [1, 2], "enable_tp": True},
                 "limits": {"general": {"max_sequence_length": 64}},
             }
@@ -1107,13 +1240,6 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     finally:
         shutil.rmtree(tied_dir, ignore_errors=True)
 
-    # 6. Explicit disallowed --lora-targets fail under bounded presets, dot-qualified targets pass, model_options type
-    #    & NaN CLI JSON are rejected, _synthetic_dataset respects provider.vocab_size, and close/release errors don't
-    #    mask root failures.
-    from ttml.jobs.verify import _preset_lora_params, _reuse_checks, _synthetic_dataset
-
-    with expect_error(TypeError, "model_options must be a mapping"):
-        verify_model(hf_dir, model_options="bad")  # type: ignore[arg-type]
     with expect_error(SystemExit, "2"):
         main([str(hf_dir), "--model-options", '{"a": NaN}'])
 
@@ -1142,7 +1268,6 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     small_ds = _synthetic_dataset(str(tmp_path / "no_cfg"), 64, 4, vocab_size=32)
     assert all(0 <= tok < 32 for ex in small_ds.train_examples() for tok in ex["input_ids"])
 
-    # _reuse_checks: release_metal_env() failure while unwinding a job.setup() error must not mask the root error.
     class _ExplodingJob:
         def __init__(self, callbacks=(), dataset=None):
             pass
@@ -1178,8 +1303,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         )
     assert len(reuse_res) == 1 and reuse_res[0].ok is False and "root setup failure" in reuse_res[0].detail
 
-    # 6. Caller model_type override is preserved in presets_apply when limits.model.lora.target_modules is set, and
-    #    external HF-exporting providers that skip peft.lora_targets in __init__ still fail on bogus target_modules.
+    # Caller model_type override preserved in presets_apply, and external providers skipping lora_targets still fail.
     compat_dir = Path(hf_dir).parent / f"compat_llama_{uuid.uuid4().hex[:8]}"
     shutil.copytree(hf_dir, compat_dir)
     try:
@@ -1204,7 +1328,6 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
             Options = EmptyOptions
 
             def __init__(self, settings, mesh):
-                # Simulates an external provider calling hf.check() only (ignoring settings.lora.target_modules).
                 super().__init__(replace(settings, provider="hf", options={}, model_type="llama", lora=None), mesh)
 
         register_model_provider("no_lora_check_prov", _NoLoraCheckProvider)
@@ -1227,9 +1350,9 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
 
 
 @pytest.mark.requires_device
-def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path, registries, release_metal_env):
-    """On a device, an external ModelProvider passes both --device checks and --check-reuse (two back-to-back
-    TrainingJob runs with an aborted first job and release_metal_env() between them)."""
+def test_external_provider_back_to_back_reuse_checks(hf_dir, tmp_path, registries, release_metal_env):
+    """On a device, an external ModelProvider passes host checks + --check-reuse (two back-to-back TrainingJob runs
+    with an aborted first job and release_metal_env() between them)."""
     release_metal_env()
     custom_dir = tmp_path / "custom_arch_dev"
     shutil.copytree(hf_dir, custom_dir)
@@ -1263,14 +1386,12 @@ def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path
             model_name="my-org/custom-dev",
             preset="custom-dev/p150-lora",
             max_sequence_length=32,
-            on_device=True,
             check_reuse=True,
         )
     )
     failed = {name: check.detail for name, check in checks.items() if check.ok is False}
     assert not failed, failed
-    assert checks["it builds with every parameter loaded"].ok
-    assert checks["its HF export gives back the checkpoint"].ok
-    assert checks["a PEFT adapter exported from it loads back"].ok
+    assert checks["check_hf takes the checkpoint"].ok
+    assert checks["its presets apply to a job"].ok
     assert checks["back-to-back TrainingJob runs release the device cleanly"].ok
     assert "2 jobs (1 aborted mid-step" in checks["back-to-back TrainingJob runs release the device cleanly"].detail

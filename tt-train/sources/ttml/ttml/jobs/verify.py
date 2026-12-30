@@ -77,32 +77,10 @@ class _NotApplicable(Exception):
 
 
 def _resolve_source_mapping(checkpoint: Any, hf_spec: Any) -> tuple[dict[str, str], dict[str, int], set[str]]:
-    """Resolve ``(canonical_to_source, target_slices, ignored)`` via ``ttml.formats.hf``'s load plan."""
-    from ttml.formats.hf._reader import _resolve_load_plan, _validate_plan_overrides
+    """Resolve ``(canonical_to_source, target_slices, ignored)`` via ``ttml.formats.hf.plan_load``."""
+    from ttml.formats.hf import plan_load
 
-    active_rules, _, pad_allowed, slice_names, source = _resolve_load_plan(checkpoint, hf_spec, hf_spec.ttml_names)
-    ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
-    target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
-
-    canonical_to_source: dict[str, str] = {}
-    for rule in active_rules:
-        for ref in rule.target.tensors:
-            if (src := source(ref.name)) is not None:
-                canonical_to_source[ref.name] = src
-    consumed = set(canonical_to_source.values())
-
-    ignored: set[str] = set()
-    suffixes = getattr(hf_spec, "ignored_key_suffixes", ()) or ()
-    if suffixes:
-        ignored.update(n for n in checkpoint.names if n.endswith(suffixes))
-    tied = getattr(hf_spec, "tied_embeddings", None)
-    if tied is not None:
-        embed_key, head_key = tied
-        embed_src = source(embed_key)
-        head_src = source(head_key)
-        if embed_src is not None and embed_src in consumed and head_src is not None and head_src not in consumed:
-            ignored.add(head_src)
-    return canonical_to_source, target_slices, ignored
+    return plan_load(checkpoint, hf_spec)
 
 
 def _unread_tensors(source_dir: str, hf_spec: Any) -> list[str]:
@@ -222,7 +200,7 @@ def verify_model(
     model_options: Optional[Mapping[str, Any]] = None,
     preset: Optional[str] = None,
     plugins: Iterable[str] = (),
-    max_sequence_length: int = 128,
+    max_sequence_length: Optional[int] = None,
     lora_targets: Optional[Sequence[str]] = None,
     on_device: bool = False,
     check_reuse: bool = False,
@@ -244,17 +222,19 @@ def verify_model(
     from .model import ModelSettings, build_model_provider, check_model_options
     from .presets import _thaw, apply_preset, get_preset, presets
 
-    try:
-        seq_len = validate_int_arg(max_sequence_length, "max_sequence_length")
-    except TypeError:
-        raise ValueError(
-            f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}"
-        ) from None
-    if seq_len < 32:
-        raise ValueError(f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}")
-    if seq_len % 32:
-        raise ValueError(f"max_sequence_length ({seq_len}) must be a multiple of 32")
-    max_sequence_length = seq_len
+    explicit_seq_len: Optional[int] = None
+    if max_sequence_length is not None:
+        try:
+            seq_len = validate_int_arg(max_sequence_length, "max_sequence_length")
+        except TypeError:
+            raise ValueError(
+                f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}"
+            ) from None
+        if seq_len < 32:
+            raise ValueError(f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}")
+        if seq_len % 32:
+            raise ValueError(f"max_sequence_length ({seq_len}) must be a multiple of 32")
+        explicit_seq_len = seq_len
 
     tol = validate_finite_float(logits_tolerance, name="logits_tolerance")
     if tol <= 0.0:
@@ -284,6 +264,18 @@ def verify_model(
         if not _run(checks, "the preset exists", lambda: (selected_holder.setdefault("p", get_preset(preset))).name):
             return checks
         selected_preset = selected_holder["p"]
+
+    if explicit_seq_len is not None:
+        if selected_preset is not None and explicit_seq_len > selected_preset.limits.max_sequence_length:
+            raise ValueError(
+                f"max_sequence_length ({explicit_seq_len}) exceeds preset {selected_preset.name!r} limit "
+                f"({selected_preset.limits.max_sequence_length})"
+            )
+        resolved_seq_len = explicit_seq_len
+    elif selected_preset is not None:
+        resolved_seq_len = min(128, selected_preset.limits.max_sequence_length)
+    else:
+        resolved_seq_len = 128
 
     if explicit_lora_targets is not None:
         resolved_lora_targets = explicit_lora_targets
@@ -330,7 +322,7 @@ def verify_model(
         settings = ModelSettings(
             provider=provider_name,
             name=hf_dir,
-            max_sequence_length=max_sequence_length,
+            max_sequence_length=resolved_seq_len,
             options=dict(provider_options),
             model_type=resolved_type,
             runner_type=runner_type,
@@ -392,7 +384,7 @@ def verify_model(
             p_settings = ModelSettings(
                 provider=p_provider,
                 name=hf_dir,
-                max_sequence_length=max_sequence_length,
+                max_sequence_length=min(resolved_seq_len, p.limits.max_sequence_length),
                 options=p_options,
                 model_type=p.model_type if p.model_type is not None else model_type,
                 runner_type=p.runner_type,
@@ -457,7 +449,6 @@ def verify_model(
                         settings.model,
                         name=hf_dir,
                         model_type=p.model_type if p.model_type is not None else model_type,
-                        max_sequence_length=max_sequence_length,
                         lora=p_lora,
                     ),
                     p_mesh,
@@ -656,9 +647,8 @@ def _device_checks(
                 infos = inspect_model(adapted.model, roles=("param",))
                 layers = lora_layers(adapted.model, adapted.hf_spec)
                 adapter_shapes = {n: infos[n].canonical_shape for layer in layers for n in (layer.a, layer.b)}
-                scale = {
-                    n: shape[-1] ** -0.5 * (0.5 if n.endswith("lora_B") else 1.0) for n, shape in adapter_shapes.items()
-                }
+                b_names = {layer.b for layer in layers}
+                scale = {n: shape[-1] ** -0.5 * (0.5 if n in b_names else 1.0) for n, shape in adapter_shapes.items()}
                 values = {
                     n: (rng.standard_normal(shape) * scale[n]).astype(np.float32) for n, shape in adapter_shapes.items()
                 }
@@ -833,48 +823,95 @@ def _reuse_checks(
                 self.train_errors += 1
 
         batch_size = max(1, mesh.dp_size)
-        sft: dict[str, Any] = {
-            "model": {"provider": base_settings.provider, "options": _thaw(base_settings.options)},
-            "data": {"provider": "sst2"},
-            "eval_on_start": False,
-            "eval_on_end": False,
-        }
         use_lora = not mesh.fsdp and (
             selected_preset.method == "lora" if selected_preset is not None else bool(lora_targets)
         )
-        if use_lora:
-            rank, targets = _preset_lora_params(selected_preset, lora_targets, default_rank=4)
-            sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
-        if selected_preset is not None and selected_preset.loss_type is not None:
-            sft["loss"] = {"type": selected_preset.loss_type, "options": _thaw(selected_preset.loss_options)}
-        transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
-        if base_settings.model_type is not None:
-            transformer["model_type"] = base_settings.model_type
-        if base_settings.runner_type is not None:
-            transformer["runner_type"] = base_settings.runner_type
-        if base_settings.embedding_placement is not None:
-            transformer["embedding_placement"] = base_settings.embedding_placement
-        optimizer: dict[str, Any] = {"type": "AdamW", "lr": 1e-4}
-        if selected_preset is not None and selected_preset.optimizer_config:
-            optimizer = {k: v for k, v in {"lr": 1e-4}.items() if k not in selected_preset.optimizer_config}
-            optimizer.update(_thaw(selected_preset.optimizer_config))
-        training_cfg: dict[str, Any] = {
-            "model_source": hf_dir,
-            "seed": 0,
-            "batch_size": batch_size,
-            "validation_batch_size": batch_size,
-            "max_steps": 1,
-            "eval_every": 0,
-            "optimizer": optimizer,
-            "sft_config": sft,
-        }
-        if selected_preset is not None and selected_preset.precision:
-            training_cfg["precision"] = _thaw(selected_preset.precision)
-        config = {
-            "training_config": training_cfg,
-            "transformer_config": transformer,
-            "device_config": _thaw(raw_device_config),
-        }
+        can_apply_preset = (
+            selected_preset is not None
+            and selected_preset.covers(hf_dir)
+            and (selected_preset.model_provider is None or base_settings.provider == selected_preset.model_provider)
+            and (selected_preset.model_type is None or base_settings.model_type == selected_preset.model_type)
+            and (
+                "options" not in selected_preset.model_component
+                or _thaw(base_settings.options) == _thaw(selected_preset.model_options)
+            )
+        )
+        if can_apply_preset:
+            from .presets import apply_preset
+
+            sft: dict[str, Any] = {"data": {"provider": "sst2"}, "eval_on_start": False, "eval_on_end": False}
+            model_block: dict[str, Any] = {}
+            if selected_preset.model_provider is None and base_settings.provider != "hf":
+                model_block["provider"] = base_settings.provider
+            if "options" not in selected_preset.model_component and base_settings.options:
+                model_block["options"] = _thaw(base_settings.options)
+            if model_block:
+                sft["model"] = model_block
+            if use_lora:
+                rank, targets = _preset_lora_params(selected_preset, lora_targets, default_rank=4)
+                sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
+            optimizer = {
+                k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in selected_preset.optimizer_config
+            }
+            transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
+            if selected_preset.model_type is None and base_settings.model_type is not None:
+                transformer["model_type"] = base_settings.model_type
+            config = apply_preset(
+                selected_preset,
+                {
+                    "training_config": {
+                        "model_source": hf_dir,
+                        "seed": 0,
+                        "batch_size": batch_size,
+                        "validation_batch_size": batch_size,
+                        "max_steps": 1,
+                        "eval_every": 0,
+                        "optimizer": optimizer,
+                        "sft_config": sft,
+                    },
+                    "transformer_config": transformer,
+                },
+            )
+        else:
+            sft = {
+                "model": {"provider": base_settings.provider, "options": _thaw(base_settings.options)},
+                "data": {"provider": "sst2"},
+                "eval_on_start": False,
+                "eval_on_end": False,
+            }
+            if use_lora:
+                rank, targets = _preset_lora_params(selected_preset, lora_targets, default_rank=4)
+                sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
+            if selected_preset is not None and selected_preset.loss_type is not None:
+                sft["loss"] = {"type": selected_preset.loss_type, "options": _thaw(selected_preset.loss_options)}
+            transformer = {"max_sequence_length": base_settings.max_sequence_length}
+            if base_settings.model_type is not None:
+                transformer["model_type"] = base_settings.model_type
+            if base_settings.runner_type is not None:
+                transformer["runner_type"] = base_settings.runner_type
+            if base_settings.embedding_placement is not None:
+                transformer["embedding_placement"] = base_settings.embedding_placement
+            optimizer = {"type": "AdamW", "lr": 1e-4}
+            if selected_preset is not None and selected_preset.optimizer_config:
+                optimizer = {k: v for k, v in {"lr": 1e-4}.items() if k not in selected_preset.optimizer_config}
+                optimizer.update(_thaw(selected_preset.optimizer_config))
+            training_cfg: dict[str, Any] = {
+                "model_source": hf_dir,
+                "seed": 0,
+                "batch_size": batch_size,
+                "validation_batch_size": batch_size,
+                "max_steps": 1,
+                "eval_every": 0,
+                "optimizer": optimizer,
+                "sft_config": sft,
+            }
+            if selected_preset is not None and selected_preset.precision:
+                training_cfg["precision"] = _thaw(selected_preset.precision)
+            config = {
+                "training_config": training_cfg,
+                "transformer_config": transformer,
+                "device_config": _thaw(raw_device_config),
+            }
         dataset = _synthetic_dataset(
             source_dir, base_settings.max_sequence_length, max(4, 2 * batch_size), vocab_size=vocab_size
         )
@@ -952,7 +989,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="a registered preset whose device and components settings the device and reuse checks run on",
     )
     parser.add_argument("--plugin", action="append", default=[], metavar="MODULE", help="a plug-in to load first")
-    parser.add_argument("--max-sequence-length", type=int, default=128)
+    parser.add_argument(
+        "--max-sequence-length",
+        type=int,
+        default=None,
+        help="sequence length for verification (default: min(128, preset limit) when --preset is set, else 128)",
+    )
     parser.add_argument(
         "--lora-targets",
         default=None,
@@ -979,7 +1021,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     model_options = None
     if args.model_options is not None:
-        from ttml.formats._io import reject_json_constant
+        from ttml.formats import reject_json_constant
 
         try:
             parsed = json.loads(
