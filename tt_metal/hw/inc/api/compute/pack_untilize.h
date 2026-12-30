@@ -30,7 +30,11 @@ template <
     bool dense,
     bool configure_remap,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
+ALWI void pack_untilize_dest_init_impl(
+    uint32_t ocb,
+    uint32_t call_line = __builtin_LINE(),
+    [[maybe_unused]] uint32_t icb = 0,
+    [[maybe_unused]] bool check_unpack_to_dest = false) {
     state_configure<Operand::PACK>(ocb, call_line);
 #ifndef ARCH_QUASAR
 #ifdef ARCH_BLACKHOLE
@@ -41,14 +45,44 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
     }
 #endif
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
+#ifdef ARCH_BLACKHOLE
+    PACK(([&] {
+        if constexpr (is_fp32_dest_acc_en) {
+            if (check_unpack_to_dest) {
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
+                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
+                    llk_pack_untilize_init<
+                        block_ct_dim,
+                        full_ct_dim,
+                        false /*diagonal*/,
+                        narrow_row,
+                        row_num_datums,
+                        dense,
+                        true /*unpack_to_dest*/>(ocb);
+                    return;
+                }
+            }
+        }
+        llk_pack_untilize_init<
+            block_ct_dim,
+            full_ct_dim,
+            false /*diagonal*/,
+            narrow_row,
+            row_num_datums,
+            dense,
+            false /*unpack_to_dest*/>(ocb);
+    }()));
+#else
     PACK((
         llk_pack_untilize_init<block_ct_dim, full_ct_dim, false /*diagonal*/, narrow_row, row_num_datums, dense>(ocb)));
+#endif
     PACK((llk_init_packer_dest_offset_registers<PackMode::Untilize, false /*diagonal*/>(ocb)));
 #else
-    static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
-    static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
+    // The Quasar packer addresses L1 in 16-datum rows, so a narrow row is exactly one face wide.
+    static_assert(!narrow_row || row_num_datums == FACE_C_DIM, "Quasar narrow_row needs row_num_datums == FACE_C_DIM");
+    static_assert(narrow_row || row_num_datums == TILE_C_DIM, "non-default row_num_datums needs narrow_row");
     static_assert(dense == false, "non-default dense not supported on Quasar");
-    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim>(ocb)));
+    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim, narrow_row, row_num_datums>(ocb)));
 #endif
 }
 
@@ -82,7 +116,77 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
         TILE_C_DIM,
         false /*dense*/,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line);
+        is_fp32_dest_acc_en>(ocb, call_line, icb, true /*check_unpack_to_dest*/);
+}
+
+// pack_untilize_block reading its block_ct_dim input tiles from icb at input_tile_index onwards, so a caller
+// that holds a whole row in icb can untilize it block by block without popping between blocks.
+template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool is_fp32_dest_acc_en>
+ALWI void pack_untilize_block_impl(
+    uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index, uint32_t input_tile_index) {
+    for (uint32_t r = 0; r < block_rt_dim; ++r) {
+        MATH((llk_math_wait_for_dest_available()));
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        for (uint32_t c = 0; c < block_ct_dim; ++c) {
+#ifndef ARCH_QUASAR
+            UNPACK((llk_unpack_A<
+                    BroadcastType::NONE,
+                    false /*acc_to_dest*/,
+                    EltwiseBinaryReuseDestType::NONE,
+                    UnpackToDestEn>(icb, input_tile_index + c)));
+            MATH((llk_math_eltwise_unary_datacopy<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn>(c, icb)));
+#else
+            UNPACK((llk_unpack_A<
+                    BroadcastType::NONE,
+                    false /*acc_to_dest*/,
+                    EltwiseBinaryReuseDestType::NONE,
+                    UnpackToDestEn>(icb, input_tile_index + c, c /*dst_tile_index*/)));
+            MATH((llk_math_eltwise_unary_datacopy<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn>(c, icb)));
+#endif
+        }
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK((llk_packer_wait_for_math_done()));
+#ifdef ARCH_BLACKHOLE
+        PACK(([&] {
+            if constexpr (is_fp32_dest_acc_en) {
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
+                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
+                    llk_pack_untilize<
+                        block_ct_dim,
+                        full_ct_dim,
+                        false /*diagonal*/,
+                        false /*narrow_row*/,
+                        TILE_C_DIM,
+                        0 /*tile_dst_ct_offset*/,
+                        false /*dense*/,
+                        true /*unpack_to_dest*/>(1 /*num_blocks*/, ocb, block_c_index);
+                    return;
+                }
+            }
+            llk_pack_untilize<
+                block_ct_dim,
+                full_ct_dim,
+                false /*diagonal*/,
+                false /*narrow_row*/,
+                TILE_C_DIM,
+                0 /*tile_dst_ct_offset*/,
+                false /*dense*/,
+                false /*unpack_to_dest*/>(1 /*num_blocks*/, ocb, block_c_index);
+        }()));
+#else
+        PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
+#endif
+        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+    }
 }
 
 }  // namespace pack_untilize_detail
@@ -113,6 +217,10 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
  * By default this init configures BH DEST remap. Pass `configure_remap = false` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
  *
+ * NOTE: On Blackhole this init programs the packer strides that `pack_untilize_dest` walks: the DEST tile stride
+ * and the L1 row stride. `pack_reconfig_data_format` rewrites both, so call it before this init, never between
+ * this init and `pack_untilize_dest`.
+ *
  * Return value: None
  *
  * | Param Type | Name            | Description                                         | Type      | Valid Range               | Required              |
@@ -125,6 +233,8 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
  * | Template   | configure_remap      | Whether to (re)configure BH DEST remap (BH only)    | bool      | true/false                | False (default true)  |
  * | Template   | is_fp32_dest_acc_en  | DEST accumulation mode                              | bool      | true/false                | False                 |
  * | Function   | ocb                  | Output circular buffer identifier                   | uint32_t  | 0 to 31                   | True                  |
+ *
+ * NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.
  *
  * NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim;
  * full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset
@@ -148,7 +258,7 @@ ALWI void pack_untilize_dest_init(uint32_t ocb, uint32_t call_line = __builtin_L
         row_num_datums,
         dense,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line);
+        is_fp32_dest_acc_en>(ocb, call_line, 0 /*icb*/, false /*check_unpack_to_dest*/);
 }
 
 // clang-format off
@@ -171,6 +281,9 @@ ALWI void pack_untilize_dest_init(uint32_t ocb, uint32_t call_line = __builtin_L
  *
  * This default init configures BH DEST remap. Use `pack_untilize_init_skip_remap` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
+ *
+ * NOTE: This function calls `pack_untilize_dest_init`, so the same ordering holds: on Blackhole call
+ * `pack_reconfig_data_format` before this init, never between this init and `pack_untilize_block`.
  *
  * Return value: None
  *
@@ -255,38 +368,8 @@ ALWI void pack_untilize_init_skip_remap(uint32_t icb, uint32_t ocb, uint32_t cal
 template <uint32_t block_ct_dim = 8, uint32_t full_ct_dim = block_ct_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index = 0) {
     LLK_SAN_FUNCTION();
-    for (uint32_t r = 0; r < block_rt_dim; ++r) {
-        MATH((llk_math_wait_for_dest_available()));
-        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        for (uint32_t c = 0; c < block_ct_dim; ++c) {
-#ifndef ARCH_QUASAR
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, c)));
-            MATH((
-                llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
-                    c, icb)));
-#else
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, c, c /*dst_tile_index*/)));
-            MATH((llk_math_eltwise_unary_datacopy<
-                  DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  UnpackToDestEn>(c, icb)));
-#endif
-        }
-        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_packer_wait_for_math_done()));
-        PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
-    }
+    pack_untilize_detail::pack_untilize_block_impl<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(
+        icb, block_rt_dim, ocb, block_c_index, 0 /*input_tile_index*/);
 }
 
 // clang-format off
@@ -319,6 +402,8 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)                    | uint32_t  | 0 to (full_ct_dim / block_ct_dim) - 1   | False (default=0)     |
  * | Function   | tile_dst_offset    | Runtime offset for the index of the tile in the dest from which to pack      | uint32_t  | 0 to 7 (0 to 3 if fp32 dest is enabled) | False (default=0)     |
  *
+ * NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.
+ *
  * NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim;
  * full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset
  * is computed as block_c_index * block_ct_dim.
@@ -345,12 +430,13 @@ ALWI void pack_untilize_dest(
     PACK((llk_pack_untilize<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums, tile_dst_ct_offset, dense>(
         block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
 #else
-    static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
-    static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
+    static_assert(!narrow_row || row_num_datums == FACE_C_DIM, "Quasar narrow_row needs row_num_datums == FACE_C_DIM");
+    static_assert(narrow_row || row_num_datums == TILE_C_DIM, "non-default row_num_datums needs narrow_row");
     static_assert(tile_dst_ct_offset == 0, "non-default tile_dst_ct_offset not supported on Quasar");
     static_assert(dense == false, "non-default dense not supported on Quasar");
     static_assert(diagonal == false, "non-default diagonal not supported on Quasar");
-    PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
+    PACK((llk_pack_untilize<block_ct_dim, full_ct_dim, narrow_row>(
+        block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
 #endif
 }
 

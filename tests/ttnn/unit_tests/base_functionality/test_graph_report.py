@@ -5370,18 +5370,15 @@ class TestGraphCaptureToFile:
         assert json.loads(topology[1][1]) == [{"start": {"x": 4, "y": 0}, "end": {"x": 4, "y": 4}}]
 
     @skip_for_slow_dispatch()
-    def test_unplaced_execution_from_a_real_program_is_still_recorded(self, device, tmp_report_dir):
-        """A real program the resolver cannot place still gets its row, with no sub-device link.
+    def test_program_without_circular_buffers_is_placed_by_its_kernel_cores(self, device, tmp_report_dir):
+        """A real program with no circular buffers is placed on the sub-device that holds its kernel cores.
 
-        resolve_program_placement uses circular buffers as a proxy for kernel groups, so a program
-        that allocates none cannot be placed. The import-path tests feed synthetic nodes with
-        sub_device_id already omitted; this drives the C++ resolver itself with a real program and
-        checks the contract it promises -- record the execution, drop only the placement.
-
-        The other unresolved branch, an eth-only program (a CCL op), needs more than one chip and
-        so is not reachable here.
+        resolve_program_placement places a program by the Tensix cores it runs kernels on, so a program without
+        circular buffers (ttnn.clone here, and every Metal 2.0 program) is placed like any other. The import-path
+        tests cover an execution with no placement using synthetic nodes; a real program reaches that branch only if
+        it runs on no Tensix cores (an eth-only CCL op), which needs more than one chip.
         """
-        report_path = tmp_report_dir / "unplaced_report.json"
+        report_path = tmp_report_dir / "kernel_cores_report.json"
         db_dir = tmp_report_dir / "db"
         sub_device_0_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 3))})
         sub_device_1_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(4, 0), ttnn.CoreCoord(4, 4))})
@@ -5399,7 +5396,6 @@ class TestGraphCaptureToFile:
             with ttnn.manage_config("enable_fast_runtime_mode", False), ttnn.manage_config("enable_logging", True):
                 ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
                 try:
-                    # ttnn.clone allocates no circular buffers, so the proxy has nothing to match.
                     _ = ttnn.clone(operand)
                     ttnn.synchronize_device(device)
                 finally:
@@ -5409,45 +5405,18 @@ class TestGraphCaptureToFile:
             device.clear_loaded_sub_device_manager()
             device.remove_sub_device_manager(manager)
 
+        # Premise: the program has no circular buffers to stand in for its cores.
+        assert not [node for node in captured_graph if node.get("node_type") == "circular_buffer_allocate"]
         execution_nodes = [node for node in captured_graph if node.get("node_type") == "program_execution"]
-        assert execution_nodes, "the operation must still produce a program_execution node"
-        manager_nodes = [node for node in captured_graph if node.get("node_type") == "sub_device_manager"]
-        assert len(manager_nodes) == 1
-        manager_params = manager_nodes[0]["params"]
-        unplaced = [node for node in execution_nodes if "sub_device_id" not in node["params"]]
-        if not unplaced:
-            # Premise guard rather than a failure: if clone starts allocating circular buffers the
-            # resolver can place it, and this test needs repointing at another CB-less program.
-            pytest.skip("ttnn.clone now resolves to a sub-device, so it no longer covers this branch")
-
-        for node in unplaced:
-            params = node["params"]
-            # Everything except the placement is still recorded.
-            assert params["device_id"] == device.id()
-            assert params["global_call_count"] == (params["runtime_id"] << 10) | params["physical_device_id"]
-            # Placement is dropped whole: no sub-device, and no worker cores standing in for one.
-            assert "worker_core_ranges" not in params
-            # The manager the program ran under is still known, only the sub-device within it is not.
-            assert params["sub_device_manager_id"] == manager_params["sub_device_manager_id"]
+        assert len(execution_nodes) == 1
+        params = execution_nodes[0]["params"]
+        assert params["sub_device_id"] == 0
+        assert json.loads(params["worker_core_ranges"]) == [{"start": {"x": 0, "y": 0}, "end": {"x": 3, "y": 3}}]
 
         db_path = graph_report.import_report(report_path, db_dir)
         with sqlite3.connect(db_path) as conn:
-            recorded = conn.execute(
-                "SELECT COUNT(*) FROM operation_executions e "
-                "LEFT JOIN execution_sub_devices x ON x.execution_id = e.execution_id AND x.rank = e.rank "
-                "WHERE x.execution_id IS NULL"
-            ).fetchone()[0]
-            dangling = conn.execute(
-                "SELECT COUNT(*) FROM operation_executions e "
-                "LEFT JOIN devices d ON d.device_id = e.device_id AND d.rank = e.rank "
-                "WHERE d.device_id IS NULL"
-            ).fetchone()[0]
-            # The manager snapshot is independent of placement, so the partition is still described.
-            topology = conn.execute("SELECT sub_device_id FROM sub_devices ORDER BY sub_device_id").fetchall()
-
-        assert recorded == len(unplaced), "an unplaced execution must keep its operation_executions row"
-        assert dangling == 0
-        assert [sub_device_id for (sub_device_id,) in topology] == [0, 1]
+            linked = conn.execute("SELECT sub_device_id FROM execution_sub_devices").fetchall()
+        assert linked == [(0,)]
 
     def test_report_contains_device_info(self, device, tmp_report_dir):
         """Test that report contains device information."""
@@ -5802,6 +5771,117 @@ class TestReportVersion:
             report = json.load(f)
 
         assert report["version"] == ttnn.graph.REPORT_VERSION
+
+
+class TestReportIndexes:
+    """``import_report`` indexes the tables ttnn-visualizer reads by key (tenstorrent/ttnn-visualizer#2779)."""
+
+    # Pinned rather than read from ``_REPORT_INDEXES_SQL``, so dropping, renaming or reordering one fails here.
+    EXPECTED_INDEXES = {
+        "idx_buffers_operation_device_address": (
+            "buffers",
+            ["operation_id", "device_id", "address", "buffer_type", "max_size_per_bank", "rank"],
+        ),
+        "idx_buffers_address_operation": ("buffers", ["address", "operation_id"]),
+        "idx_buffer_chunks_operation": ("buffer_chunks", ["operation_id"]),
+        "idx_input_tensors_tensor": ("input_tensors", ["tensor_id"]),
+        "idx_output_tensors_tensor": ("output_tensors", ["tensor_id"]),
+        "idx_device_tensors_tensor": ("device_tensors", ["tensor_id"]),
+    }
+
+    @staticmethod
+    def _plan(cursor, query, params=()):
+        return " | ".join(row[-1] for row in cursor.execute(f"EXPLAIN QUERY PLAN {query}", params))
+
+    def test_import_creates_the_indexes(self, tmp_path, single_relu_mock_graph):
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            indexes = {}
+            for name, table in cursor.execute(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+            ).fetchall():
+                columns = [row[2] for row in cursor.execute(f"PRAGMA index_info({name})")]
+                indexes[name] = (table, columns)
+        finally:
+            conn.close()
+        for name, expected in self.EXPECTED_INDEXES.items():
+            assert indexes.get(name) == expected, (name, indexes.get(name))
+
+    def test_visualizer_lookups_use_an_index(self, tmp_path, single_relu_mock_graph):
+        """The shapes of ttnn-visualizer's per-request queries (``DatabaseQueries`` in
+        ``backend/ttnn_visualizer/queries.py``) search an index rather than scan the table or build a temporary one."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            # ``query_buffer_chunks``: one operation's chunks, for the buffer-pages route.
+            chunks = self._plan(cursor, "SELECT * FROM buffer_chunks WHERE operation_id = ? AND rank = ?", (1, 0))
+            # ``query_next_buffer``: the next allocation at an address after an operation.
+            next_buffer = self._plan(
+                cursor,
+                "SELECT * FROM buffers WHERE address = ? AND operation_id > ? AND rank = ? ORDER BY operation_id",
+                (0, 1, 0),
+            )
+            # ``query_tensors``: a tensor joined to its buffer, through the operations using it.
+            tensor = self._plan(
+                cursor,
+                "SELECT t.tensor_id, b.max_size_per_bank, GROUP_CONCAT(dt.address) FROM tensors t "
+                "LEFT JOIN input_tensors it ON it.tensor_id = t.tensor_id AND it.rank = t.rank "
+                "LEFT JOIN output_tensors ot ON ot.tensor_id = t.tensor_id AND ot.rank = t.rank "
+                "LEFT JOIN buffers b ON b.operation_id = COALESCE(it.operation_id, ot.operation_id) "
+                "AND t.address = b.address AND t.device_id = b.device_id AND b.rank = t.rank "
+                "LEFT JOIN device_tensors dt ON dt.tensor_id = t.tensor_id AND dt.rank = t.rank "
+                "WHERE t.tensor_id IN (?) AND t.rank = ? GROUP BY t.tensor_id, t.rank",
+                (101, 0),
+            )
+        finally:
+            conn.close()
+        assert "idx_buffer_chunks_operation" in chunks, chunks
+        assert "SCAN" not in chunks, chunks
+        assert "idx_buffers_address_operation (address=? AND operation_id>?)" in next_buffer, next_buffer
+        for index in (
+            "idx_buffers_operation_device_address",
+            "idx_input_tensors_tensor",
+            "idx_output_tensors_tensor",
+            "idx_device_tensors_tensor",
+        ):
+            assert index in tensor, tensor
+        assert "AUTOMATIC" not in tensor, tensor
+        # ``tensors`` itself is searched by its primary key; nothing else is scanned.
+        assert "SCAN" not in tensor, tensor
+
+    def test_whole_table_buffer_reads_stay_on_the_index(self, tmp_path, single_relu_mock_graph):
+        """ttnn-visualizer's whole-table ``buffers`` reads walk ``idx_buffers_operation_device_address`` in operation
+        order; the index carries every column they read, so they never go back to the table for a row."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            plans = [
+                # ``query_buffer_totals_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, buffer_type, device_id, SUM(max_size_per_bank), COUNT(*) FROM buffers "
+                    "WHERE 1=1 AND rank = ? GROUP BY operation_id, buffer_type, device_id",
+                    (0,),
+                ),
+                # ``iter_buffer_sizes``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, address, max_size_per_bank FROM buffers WHERE buffer_type = ? AND rank = ? "
+                    "ORDER BY operation_id",
+                    (1, 0),
+                ),
+                # ``iter_l1_extents_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, device_id, address, MAX(max_size_per_bank) FROM buffers "
+                    "WHERE buffer_type IN (?, ?) AND address IS NOT NULL AND max_size_per_bank > 0 AND rank = ? "
+                    "GROUP BY operation_id, device_id, address ORDER BY operation_id",
+                    (1, "L1", 0),
+                ),
+            ]
+        finally:
+            conn.close()
+        # A plain ``USING INDEX`` would mean a table lookup per row: slower than scanning with no index at all.
+        for plan in plans:
+            assert "USING COVERING INDEX idx_buffers_operation_device_address" in plan, plan
 
 
 class TestBufferChunksSchemaAndAggregation:
@@ -8976,8 +9056,8 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
     cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
-    active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
-    hasn't seen, and the capture used to read that closed device's allocator and segfault.
+    active. Freeing ttnn.add's program tracks the release of its program-scope L1 on a device the capture hasn't seen,
+    and the capture used to read that closed device's allocator and segfault.
 
     Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
     capture reads a closed device, not a freed one.

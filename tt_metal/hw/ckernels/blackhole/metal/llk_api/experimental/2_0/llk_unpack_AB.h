@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include "llk_unpack_AB_api.h"  // legacy CB-id API + unified llk_unpack_AB_init_impl / llk_unpack_AB_impl
+#include "data_format_derive.h"
+#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_AB_float32_format_srca
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"
 
@@ -15,7 +17,9 @@
  * Same function names as the CB-id API (llk_unpack_AB_init / llk_unpack_AB), distinguished by taking an
  * LLKMemDescriptor (of operand A -- the shape source, mirroring the CB-id API) as the first NTTP. AB unpack
  * is FORMAT-FREE at the op level (src/dst formats are programmed once at compute_kernel_hw_startup), so the
- * op forwards only the two runtime L1 base pointers (from cb_operand_helpers.h::cb_read_address). Both
+ * op forwards only the two runtime L1 base pointers (from cb_operand_helpers.h::cb_read_address). The one
+ * exception is a Float32 operand A at a 32-bit Dest: the init programs its Src format on unpacker A, which an
+ * unpack-to-Dest copy earlier in the kernel leaves at Float32 (see experimental/2_0/llk_unpack_A.h). Both
  * overloads forward to the same unified cores as the CB-id API. NONE / COL / SCALAR need no operand-B format;
  * the ROW broadcast path additionally consumes operand B's L1 format, passed as the OperandBFormat NTTP (the
  * id-free stand-in for the CB-id API's unpack_src_format[operandB_id]); it is [[maybe_unused]] for the others.
@@ -32,17 +36,8 @@ inline void llk_unpack_AB_init(
     [[maybe_unused]] const std::uint32_t l1_base_a = 0,
     [[maybe_unused]] const std::uint32_t l1_base_b = 0) {
     SAN_HOOK(unsupported());
+    llk_unpack_AB_float32_format_srca<DESC_A, DESC_B>();
     llk_unpack_AB_init_impl<BType>(DESC_A.shape, transpose);
-}
-
-// Operand B with its own geometry, e.g. a [1,32] ROW/SCALAR broadcast operand.
-template <
-    ckernel::experimental::LLKMemDescriptor DESC_A,
-    ckernel::experimental::LLKMemDescriptor DESC_B,
-    BroadcastType BType = BroadcastType::NONE>
-inline void llk_unpack_AB_init(const ckernel::Transpose transpose = ckernel::Transpose::None) {
-    SAN_HOOK(unsupported());
-    llk_unpack_AB_init_impl<BType>(DESC_A.shape, DESC_B.shape, transpose);
 }
 
 template <

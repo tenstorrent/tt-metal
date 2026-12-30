@@ -383,6 +383,15 @@ if _reuse.reuse_enabled():
         _reuse.close_all()
 
 
+@pytest.fixture
+def moe_block_mesh_reset(mesh_device):
+    """Leave a reused mesh (see _reuse) as it was opened: no MoE block, program or tensor of this test on it."""
+    yield
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+
+    _reuse.reset_device(mesh_device, release_blocks)
+
+
 @pytest.fixture(autouse=True)
 def _assert_certified_torus_profile(request):
     """Fail closed after mesh open for every certified TorusXY (or 4x4-stage TorusX) parametrized case."""

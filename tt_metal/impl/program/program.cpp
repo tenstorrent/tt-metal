@@ -1043,34 +1043,23 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     return names;
 }
 
-void ProgramImpl::register_mesh_socket_parameter(
-    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+void ProgramImpl::register_socket_parameter(
+    const SocketParameter& parameter,
+    const distributed::MeshDevice& device,
+    const distributed::MeshCoordinateRange& devices) {
     if (!metal2_registry_) {
         metal2_registry_ = Metal2NameRegistry{};
     }
-    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
-        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
-    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+    const auto [it, inserted] = metal2_registry_->socket_parameters.try_emplace(
+        parameter.name, RegisteredSocketParameter{.parameter = parameter, .device = &device, .devices = devices});
+    TT_FATAL(
+        inserted, "Duplicate {} parameter name: {}", SocketTypeName(parameter.name), SocketParamString(parameter.name));
 }
 
-const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
-    const std::string& name) const {
-    if (!metal2_registry_) {
-        return nullptr;
-    }
-    auto it = metal2_registry_->mesh_socket_parameters.find(name);
-    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
-}
-
-std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
-    std::vector<std::string> names;
-    if (metal2_registry_) {
-        names.reserve(metal2_registry_->mesh_socket_parameters.size());
-        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
-            names.push_back(name);
-        }
-    }
-    return names;
+const std::unordered_map<SocketParamName, ProgramImpl::RegisteredSocketParameter>& ProgramImpl::get_socket_parameters()
+    const {
+    static const std::unordered_map<SocketParamName, RegisteredSocketParameter> empty;
+    return metal2_registry_ ? metal2_registry_->socket_parameters : empty;
 }
 
 detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
@@ -2718,9 +2707,9 @@ std::map<CoreCoord, std::vector<std::pair<uint64_t, uint64_t>>> detail::ProgramI
 }
 
 void detail::ProgramImpl::deallocate_circular_buffers() {
-    // Deallocate all circular buffers for this program on ALL devices
-    // This notifies the GraphTracker to report deallocations
-    if (!this->cb_devices_.empty() && !this->circular_buffers_.empty()) {
+    // Deallocate this program's program-scope L1 (circular buffers, dataflow buffers, scratchpads) on ALL devices.
+    // Every program registers in allocate_circular_buffers, with or without circular buffers.
+    if (!this->cb_devices_.empty()) {
         for (const IDevice* idevice : this->cb_devices_) {
             tt::tt_metal::GraphTracker::instance().track_deallocate_cb(idevice);
         }

@@ -36,7 +36,6 @@ _tt_ccl_cache: dict[int, "TT_CCL"] = {}
 
 @dataclass(frozen=True)
 class SparseMlaOverlapResources:
-    profile: str
     manager_id: object
     topk_subdevice_id: ttnn.SubDeviceId
     gather_subdevice_id: ttnn.SubDeviceId
@@ -46,17 +45,12 @@ class SparseMlaOverlapResources:
     data_valid_semaphore: object
 
 
-# Tensix grid each profile requires. Every profile gives the KV gather the worker row right below the Ethernet row
-# (logical row 0, the full width) and top-k the other nine rows. Blackhole has all its Ethernet cores in one row and
-# harvests only columns, so that row holds a core directly below every Ethernet core on every chip,
+# The Tensix grids the overlap is laid out for: LoudBox / Galaxy and QB2. The KV gather gets the worker row right below
+# the Ethernet row (logical row 0, the full width) and top-k the other nine rows. Blackhole has all its Ethernet cores in
+# one row and harvests only columns, so that row holds a core directly below every Ethernet core on every chip,
 # whichever links the fabric routes through: the fabric CCL senders sit one NoC hop from their links. A column strip
 # (the previous 80/40 split) forced them across the chip (QuietBox, standalone: 1.7-2x slower KV gather).
-_SPARSE_MLA_OVERLAP_PROFILE_GRIDS = {
-    "loudbox_rows1": (12, 10),
-    "qb2_rows1": (11, 10),
-}
-# A Galaxy has the LoudBox's 12x10 grid, so it takes the same profile.
-_SPARSE_MLA_OVERLAP_PROFILE_ALIASES = {"galaxy_rows1": "loudbox_rows1"}
+_SPARSE_MLA_OVERLAP_GRIDS = ((12, 10), (11, 10))
 _SPARSE_MLA_OVERLAP_GATHER_ROWS = 1
 
 
@@ -202,10 +196,10 @@ class TT_CCL:
         # Full-indexer layers execute serially, so they reuse the same resources. The pair belongs
         # exclusively to the SP KV-prefix gather branch and is never shared with the TP index gather.
         self.sparse_mla_overlap_resources: SparseMlaOverlapResources | None = None
-        # The pair itself, per profile, for the life of this TT_CCL (the mesh): releasing the overlap removes only its
+        # The pair itself, for the life of this TT_CCL (the mesh): releasing the overlap removes only its
         # sub-device manager. Cached gather programs keep their own references to the pair, so a pair created anew for
         # each model built on the mesh would leave the previous one pinned in L1_SMALL beside it.
-        self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
+        self.sparse_mla_overlap_semaphores: tuple | None = None
 
         self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
         self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
@@ -306,53 +300,26 @@ class TT_CCL:
             ttnn.synchronize_device(self.mesh_device)
         return self.indexer_fused_semaphore
 
-    def get_sparse_mla_overlap_resources(self, profile: str) -> SparseMlaOverlapResources:
-        """Create or return the sparse-MLA overlap profile: KV gather on the top worker row, top-k on the rest.
+    def get_sparse_mla_overlap_resources(self) -> SparseMlaOverlapResources:
+        """Create or return the sparse-MLA overlap resources: KV gather on the top worker row, top-k on the rest.
 
         Resource creation happens outside the hot forward path. Semaphore allocation is followed by a
         mesh-wide synchronization so every participating device observes the zero initialization before
         the first Fabric atomic increment. After a release, the next call registers a new manager over the
         same semaphore pair (see sparse_mla_overlap_semaphores).
         """
-        profile = profile.lower()
-        profile = _SPARSE_MLA_OVERLAP_PROFILE_ALIASES.get(profile, profile)
-        if profile == "auto":
-            grid = self.mesh_device.compute_with_storage_grid_size()
-            profile = {
-                (11, 10): "qb2_rows1",
-                (12, 10): "loudbox_rows1",
-            }.get((grid.x, grid.y))
-            if profile is None:
-                raise ValueError(
-                    "automatic sparse MLA overlap requires an 11x10 QB2 or 12x10 "
-                    f"LoudBox/Galaxy Tensix grid, got {grid.x}x{grid.y}"
-                )
-        if profile not in _SPARSE_MLA_OVERLAP_PROFILE_GRIDS:
-            raise ValueError(
-                f"unknown sparse MLA overlap profile {profile!r}; expected one of "
-                f"{sorted([*_SPARSE_MLA_OVERLAP_PROFILE_GRIDS, *_SPARSE_MLA_OVERLAP_PROFILE_ALIASES])}"
-            )
-        existing = self.sparse_mla_overlap_resources
-        if existing is not None:
-            if existing.profile != profile:
-                raise ValueError(
-                    f"mesh already owns sparse MLA overlap profile {existing.profile!r}; "
-                    f"cannot also create {profile!r}"
-                )
-            return existing
+        if self.sparse_mla_overlap_resources is not None:
+            return self.sparse_mla_overlap_resources
 
         grid = self.mesh_device.compute_with_storage_grid_size()
-        expected_grid = _SPARSE_MLA_OVERLAP_PROFILE_GRIDS[profile]
-        if (grid.x, grid.y) != expected_grid:
+        if (grid.x, grid.y) not in _SPARSE_MLA_OVERLAP_GRIDS:
             raise ValueError(
-                f"sparse MLA overlap profile {profile!r} requires a {expected_grid[0]}x{expected_grid[1]} "
-                f"Tensix grid, got {grid.x}x{grid.y}"
+                f"sparse MLA with SP > 1 needs a 12x10 (LoudBox/Galaxy) or 11x10 (QB2) Tensix grid, got {grid.x}x{grid.y}"
             )
 
         topk_core_grid, gather_core_grid = attention_and_communication_grids(grid)
 
-        semaphores = self.sparse_mla_overlap_semaphores.get(profile)
-        if semaphores is None:
+        if self.sparse_mla_overlap_semaphores is None:
             l1_small_view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL)
             semaphore_buffer_type = (
                 ttnn.BufferType.L1_SMALL if l1_small_view.total_bytes_per_bank > 0 else ttnn.BufferType.L1
@@ -362,9 +329,9 @@ class TT_CCL:
                 for _ in range(2)
             )
             ttnn.synchronize_device(self.mesh_device)
-            self.sparse_mla_overlap_semaphores[profile] = semaphores
+            self.sparse_mla_overlap_semaphores = semaphores
         # A reused pair is at zero: release resets it after draining.
-        ready_semaphore, data_valid_semaphore = semaphores
+        ready_semaphore, data_valid_semaphore = self.sparse_mla_overlap_semaphores
 
         manager_id = self.mesh_device.create_sub_device_manager(
             [ttnn.SubDevice([topk_core_grid]), ttnn.SubDevice([gather_core_grid])],
@@ -372,7 +339,6 @@ class TT_CCL:
         )
 
         resources = SparseMlaOverlapResources(
-            profile=profile,
             manager_id=manager_id,
             topk_subdevice_id=ttnn.SubDeviceId(0),
             gather_subdevice_id=ttnn.SubDeviceId(1),
@@ -383,7 +349,7 @@ class TT_CCL:
         )
         self.sparse_mla_overlap_resources = resources
         logger.info(
-            f"Sparse MLA overlap profile {profile}: top-k={topk_core_grid.num_cores()} cores, "
+            f"Sparse MLA overlap: top-k={topk_core_grid.num_cores()} cores, "
             f"KV gather={gather_core_grid.num_cores()} cores"
         )
         return resources
@@ -563,22 +529,19 @@ class TT_CCL:
         reserved for it (reserve_mla_sparse_kv_gather_rows).
 
         Each layer gathers one selected cache slot's prefix into this replicated batch-1 scratch (or dispatches
-        compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
-        stable-address buffer per cache representation is sufficient for the model.
+        compact rows into it). Both paths populate every row selected by sparse SDPA, so the buffer needs
+        no initial fill. Layers run serially and share one stable buffer per cache representation.
         """
-        import torch
-
         key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
             rows = self.mla_sparse_kv_gather_rows.get(key)
             assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
-            self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
-                torch.zeros(1, 1, rows, row_width),
+            self.mla_sparse_kv_gather_buffers[key] = ttnn.empty(
+                (1, 1, rows, row_width),
                 device=self.mesh_device,
                 layout=layout,
                 dtype=dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
         return self.mla_sparse_kv_gather_buffers[key]
 

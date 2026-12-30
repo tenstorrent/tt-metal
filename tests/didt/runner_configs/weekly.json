@@ -46,7 +46,7 @@
       "margin": true,
       "timeout": 3600,
       "force": "failing",
-      "budget_s": 2700
+      "budget_s": 3600
     },
     "util_throttle": {
       "env": {
@@ -68,44 +68,48 @@
   },
   "steps": [
     {
-      "key": "nd:minimal",
-      "runner": "pytest",
-      "ids": [
-        "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
-      ],
-      "opts": [
-        "--didt-workload-iterations=1000",
-        "--determinism-check-interval=50",
-        "--timeout=0"
-      ],
-      "env": {},
-      "timeout": null,
-      "check": "nd_report",
-      "fallbacks": [
-        "throttle",
-        "vf_sweep"
-      ],
-      "note": "minimal matmul on all 32 chips; settings of the gwdt matmul:minimal step"
-    },
-    {
       "key": "nd:ff1",
       "runner": "pytest",
       "ids": [
         "tests/didt/test_ff1_matmul.py::test_ff1_matmul[blackhole-galaxy-without_gelu]"
       ],
       "opts": [
-        "--didt-workload-iterations=1000",
-        "--determinism-check-interval=50",
+        "--didt-workload-iterations=50000",
+        "--determinism-check-interval=1",
         "--timeout=0"
       ],
-      "env": {},
+      "env": {
+        "DIDT_ND_QUEUE": "100"
+      },
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
         "throttle",
         "vf_sweep"
       ],
-      "note": "FF1 matmul without gelu; settings of the gwdt matmul:ff1 step"
+      "note": "FF1 matmul without gelu, every output checked by tile hash. 50000 matmuls, in each sweep point too: enough to see a chip that fails 1 in thousands, few enough for the sweep's budget_s"
+    },
+    {
+      "key": "nd:minimal",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=3000",
+        "--determinism-check-interval=1",
+        "--timeout=0"
+      ],
+      "env": {
+        "DIDT_ND_QUEUE": "10"
+      },
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "minimal matmul on all 32 chips, every output checked by tile hash"
     },
     {
       "key": "nd:lm-head",
@@ -126,29 +130,6 @@
         "vf_sweep"
       ],
       "note": "LM head matmul; not in gwdt, iterations and interval as ff1"
-    },
-    {
-      "key": "nd:duty-cycle-bursty-5",
-      "runner": "pytest",
-      "ids": [
-        "tests/didt/test_duty_cycle.py::test_duty_cycle[blackhole-duty-5-rep-1000x-all]"
-      ],
-      "opts": [
-        "--didt-workload-iterations=10",
-        "--determinism-check-interval=1",
-        "--timeout",
-        "1800"
-      ],
-      "env": {
-        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
-      },
-      "timeout": null,
-      "check": "nd_report",
-      "fallbacks": [
-        "throttle",
-        "vf_sweep"
-      ],
-      "note": "bursty matmul, 5 non-matmul loops per 1000 matmul reps; settings of the gwdt step"
     },
     {
       "key": "nd:sdxl-conv-unet-resnet-2560x1280",
