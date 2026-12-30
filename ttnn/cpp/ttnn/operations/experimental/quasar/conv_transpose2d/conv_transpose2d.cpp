@@ -58,6 +58,16 @@ ConvTranspose2dResultWithOptions result_to_result_with_options(
     return std::get<0>(result);
 }
 
+// The conv2d sharded factory that runs this op always has the split reader off, so the config must say so before
+// any L1 estimate: get_cb_info() leaves an unset force_split_reader to the split-reader timing check, which throws
+// for MX output dtypes.
+static Conv2dConfig with_split_reader_resolved(Conv2dConfig conv_config) {
+    if (!conv_config.force_split_reader.has_value()) {
+        conv_config.force_split_reader = false;
+    }
+    return conv_config;
+}
+
 ConvTranspose2dResult conv_transpose2d_L1(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
@@ -79,7 +89,7 @@ ConvTranspose2dResult conv_transpose2d_L1(
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const MemoryConfig>& memory_config,
     bool mirror_kernel) {
-    Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+    Conv2dConfig conv_config = with_split_reader_resolved(conv_config_.value_or(Conv2dConfig()));
     const DataType output_dtype = dtype.value_or(input_tensor.dtype());
     // Use weights_dtype from config if set, otherwise use weight tensor's dtype
     DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor.dtype());
@@ -275,6 +285,14 @@ ConvTranspose2dResult conv_transpose2d_L1(
             transform_weights_for_conv_transpose2d(weight_for_transform, mirror_kernel);
         tie(weight_tensor_on_device, bias_tensor_on_device) =
             prepare_conv_weights_biases_and_move_to_device(transformed_weight_tensor, bias_tensor, params, device);
+    }
+    if (bias_tensor_on_device.has_value() && ttnn::is_device_tensor(bias_tensor_on_device.value())) {
+        TT_FATAL(
+            bias_tensor_on_device->padded_shape()[-1] >= weight_tensor_on_device.padded_shape()[-1],
+            "conv_transpose2d: the prepared bias is {} wide but the weights cover {} output channels. Prepare the "
+            "bias with the same arguments as the weights, including output_padding.",
+            bias_tensor_on_device->padded_shape()[-1],
+            weight_tensor_on_device.padded_shape()[-1]);
     }
     Tensor output;
     if (mm_conv) {
@@ -929,7 +947,7 @@ Result conv_transpose2d_DRAM(
     const std::optional<const MemoryConfig>& memory_config_,
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_,
     bool mirror_kernel) {
-    Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+    Conv2dConfig conv_config = with_split_reader_resolved(conv_config_.value_or(Conv2dConfig()));
     const DataType output_dtype = dtype.value_or(input_tensor.dtype());
     // Use weights_dtype from config if set, otherwise use weight tensor's dtype
     DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor.dtype());

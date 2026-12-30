@@ -11,6 +11,7 @@
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 #include "internal/local_mem/address_access.h"
+#include "api/numeric/bfloat16.h"
 
 #define TILE_WIDTH 32
 
@@ -44,13 +45,13 @@ void kernel_main() {
             int32_t idx = w + tile_idx * TILE_WIDTH;
             value val;
             val.f = start_u.f + step_u.f * idx;
-            ptr[w] = uint16_t(val.u >> 16);
+            ptr[w] = fp32_to_bf16(val.f);
         }
         for (uint32_t w = 0; w < 16; w++) {
             int32_t idx = (w + 16) + tile_idx * TILE_WIDTH;
             value val;
             val.f = start_u.f + step_u.f * idx;
-            ptr[w + 256] = uint16_t(val.u >> 16);
+            ptr[w + 256] = fp32_to_bf16(val.f);
         }
 #endif
 #ifdef OUTPUT_DTYPE_INT32

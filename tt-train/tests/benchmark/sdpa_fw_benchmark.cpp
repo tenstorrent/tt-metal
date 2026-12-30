@@ -109,16 +109,6 @@ struct Row {
     std::string skipped;
 };
 
-uint32_t env_or(const char* name, uint32_t fallback) {
-    if (const char* value = std::getenv(name)) {
-        const int parsed = std::atoi(value);
-        if (parsed > 0) {
-            return static_cast<uint32_t>(parsed);
-        }
-    }
-    return fallback;
-}
-
 void run_scenario(
     const Scenario& sc,
     const std::vector<ttml::metal::SDPAForwardProgramConfig>& extra_configs,
@@ -226,8 +216,8 @@ int main(int argc, char** argv) {
             filter = argv[i];
         }
     }
-    const uint32_t num_warmup = env_or("TTML_SDPA_BENCH_WARMUP", 2U);
-    const uint32_t num_measure = env_or("TTML_SDPA_BENCH_MEASURE", 10U);
+    const uint32_t num_warmup = ttml::benchmark_utils::env_or("TTML_SDPA_BENCH_WARMUP", 2U);
+    const uint32_t num_measure = ttml::benchmark_utils::env_or("TTML_SDPA_BENCH_MEASURE", 10U);
     try {
         ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 1));
         ttml::autograd::ctx().get_device().enable_program_cache();

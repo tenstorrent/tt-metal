@@ -13,8 +13,8 @@
 #include <tt-metalium/vocabulary/device_types.hpp>
 
 namespace tt::umd {
-class SysmemBuffer;
-}
+class SystemMemoryBuffer;
+}  // namespace tt::umd
 
 namespace tt::tt_metal {
 
@@ -75,12 +75,12 @@ public:
     PinnedMemory& operator=(const PinnedMemory&) = delete;
 
     /**
-     * @brief Get the underlying SysmemBuffer for a specific device
+     * @brief Get the underlying SystemMemoryBuffer for a specific device
      * @param device_id The device ID to get the buffer for
-     * @return Reference to the SysmemBuffer
+     * @return Reference to the SystemMemoryBuffer
      */
-    tt::umd::SysmemBuffer& get_buffer(ChipId device_id);
-    const tt::umd::SysmemBuffer& get_buffer(ChipId device_id) const;
+    tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id);
+    const tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id) const;
 
     /**
      * @brief Get host pointer to the shared pinned memory

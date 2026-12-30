@@ -75,7 +75,13 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 
 * `AdamW` \- AdamW with weight decay
 * `MorehAdamW` \- Moreh-optimized AdamW
+* `AdamWComposite` \- AdamW built from individual TTNN ops
 * `SGD` \- Stochastic Gradient Descent
+* `SGDComposite` \- SGD built from individual TTNN ops
+* `MuonComposite` \- Muon built from individual TTNN ops
+* `NoOp` \- No parameter updates
+
+See [Available Optimizer Types](../configs/README.md#available-optimizer-types) for details.
 
 ### Schedulers
 
@@ -1058,10 +1064,10 @@ tt-train/
 │   │   │   ├── losses.cpp       # MSE, CE, NLL
 │   │   │   └── distributed/     # all_reduce, all_gather, etc.
 │   │   ├── modules/             # Composable layers
-│   │   │   └── linear_layer.hpp
+│   │   │   └── linear_module.hpp
 │   │   ├── models/              # Full model implementations
 │   │   │   └── mlp.hpp
-│   │   ├── optimizers/          # AdamW, SGD
+│   │   ├── optimizers/          # AdamW, SGD, MuonComposite, ...
 │   │   ├── schedulers/          # LR schedulers
 │   │   ├── metal/               # Custom TT kernels
 │   │   └── nanobind/            # Python bindings
@@ -1266,6 +1272,20 @@ TEST(OpsTest, MatmulBackward) {
     // ... test gradient computation
 }
 ```
+
+### **Where a test goes**
+
+Test each behaviour once, in one language:
+
+- **Ops and kernels** (`ttml::ops`, `ttml::metal`): C++ gtests in `tests/ops/`. The merge gate runs only these
+  (`ttml_tests` without the `NIGHTLY_` tests), so they are the tests that keep a bad change out of main. Numerics
+  against a float64 reference, edge cases, program-cache hits and preallocated outputs belong here. The device
+  tilize behind `core::from_vector` and the default Python upload stores a NaN as +inf; to keep every bf16 bit
+  pattern, tilize on the host with `test_utils::from_bf16_bits`, as `SwigluPackedOpTest.Backward_EveryBf16Gate` does.
+- **Python** (`tests/python/`): these run only in the L2 nightly, after the merge. Use them for code written in
+  Python (modules, models, trainers, autograd functions defined in Python). For a C++ op, only check its binding:
+  one call per entry point, its defaults, and the error type that reaches Python.
+- Do not mirror a C++ test in Python, or a Python test in C++.
 
 ### **Nightly Tests**
 

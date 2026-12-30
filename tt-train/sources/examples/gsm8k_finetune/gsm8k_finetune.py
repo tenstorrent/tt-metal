@@ -350,11 +350,11 @@ def train():
 
     # initialize device
     device_config = DeviceConfig(yaml_config)
-    ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
-        ttml.autograd.DistributedConfig(enable_ddp=device_config.enable_ddp, enable_tp=device_config.enable_tp)
-    )
-    # no need to initialize device if #devices=1
+    # A single device needs neither a parallelism context (it rejects ddp=False, tp=False) nor a mesh.
     if device_config.total_devices() > 1:
+        ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
+            ttml.autograd.DistributedConfig(enable_ddp=device_config.enable_ddp, enable_tp=device_config.enable_tp)
+        )
         initialize_device(yaml_config)
 
     # Download safetensors
@@ -385,8 +385,8 @@ def train():
 
     # Load dataset
     print("Loading GSM8K dataset...")
-    training_data = datasets.load_dataset("gsm8k", "main", split="train", verification_mode="no_checks")
-    testing_data = datasets.load_dataset("gsm8k", "main", split="test", verification_mode="no_checks")
+    training_data = datasets.load_dataset("openai/gsm8k", "main", split="train", verification_mode="no_checks")
+    testing_data = datasets.load_dataset("openai/gsm8k", "main", split="test", verification_mode="no_checks")
 
     training_data = tokenize_dataset(training_data, tokenizer)
     testing_data = tokenize_dataset(testing_data, tokenizer)

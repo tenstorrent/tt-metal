@@ -39,10 +39,9 @@ _GENERATED_QUICK_GELU_SPECIAL_RESULTS = {
 }
 _GENERATED_QUICK_GELU_TINY = torch.finfo(torch.float32).tiny  # 2^-126, the smallest normal
 _GENERATED_QUICK_GELU_BF16_MAX = torch.finfo(torch.bfloat16).max
-# Results the kernel may store as 0: within this relative distance above the smallest normal, and at every input at or
-# below the next, where the exp leaf's e^-|z| is 0.
+# Results the kernel may store as 0: within this relative distance above the smallest normal. The last multiply can
+# round such a result below 2^-126.
 _GENERATED_QUICK_GELU_BOUNDARY_BAND = 2.0**-12
-_GENERATED_QUICK_GELU_LOGISTIC_FLUSH_INPUT = -51.5
 
 
 def _generated_quick_gelu_run(device, values):
@@ -56,9 +55,9 @@ def _generated_quick_gelu_run(device, values):
 def _generated_quick_gelu_assert(inputs, actual):
     """The generated kernel's BF16 outputs ``actual`` for BF16 ``inputs``: below 1 pure ULP of the exact result of the
     input as the SFPU reads it (a subnormal as 0, as stock does). The exact result is the formula in float64, which
-    has no cancellation here. A lane the kernel stores as 0 where the logistic factor underflows, or whose exact
-    result lies in the band just above the smallest normal, is not scored; a result below the smallest normal is
-    0 or the smallest normal it rounds to."""
+    has no cancellation here. A lane whose exact result lies in the band just above the smallest normal and that the
+    kernel stores as 0 is not scored; a result below the smallest normal is 0 or the smallest normal it rounds to.
+    x * e^(-1.702 |x|) is a normal float until x = -53.65, so the kernel must not return 0 below -51.31."""
     tiny = _GENERATED_QUICK_GELU_TINY
     x = inputs.to(torch.float64)
     actual = actual.to(torch.float64)
@@ -67,7 +66,7 @@ def _generated_quick_gelu_assert(inputs, actual):
     normal = (exact.abs() >= tiny) & (exact.abs() <= _GENERATED_QUICK_GELU_BF16_MAX)
     ulp = torch.exp2(torch.floor(torch.log2(exact.abs().clamp(min=tiny))) - 7)  # a BF16 step: 7 stored mantissa bits
     edge = exact.abs() < tiny * (1 + _GENERATED_QUICK_GELU_BOUNDARY_BAND)
-    flushed = normal & (actual == 0) & ((x <= _GENERATED_QUICK_GELU_LOGISTIC_FLUSH_INPUT) | edge)
+    flushed = normal & (actual == 0) & edge
     scored = ((actual - exact).abs() / ulp)[normal & ~flushed]
     worst, over = scored.max().item(), int((scored >= 1.0).sum())
     assert worst < 1.0, f"max {worst:.4f} pure ULP; {over} of {scored.numel()} scored lanes at or above 1"

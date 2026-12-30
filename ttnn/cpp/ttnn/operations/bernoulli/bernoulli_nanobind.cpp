@@ -21,6 +21,8 @@ void bind_bernoulli_operation(nb::module_& mod) {
 
         Args:
             input (ttnn.Tensor): The input tensor of probability values for the Bernoulli distribution.
+            seed (int, optional): Each value is a function of the seed and the element's position, so a seed reproduces
+                the same tensor whatever the core grid. 0 draws a fresh random seed. Defaults to 0.
 
         Keyword args:
             output (ttnn.Tensor, optional): The output tensor.

@@ -33,10 +33,11 @@ namespace ttnn::prim {
 
 ttml::metal::ops::swiglu_elemwise_bw::device::SwigluElemwiseBwDeviceOperation::tensor_return_value_t
 ttml_swiglu_elemwise_bw(
-    const ttnn::Tensor& linear1,
     const ttnn::Tensor& gate,
-    const ttnn::Tensor& dL_dprod,
-    const std::optional<ttnn::Tensor>& preallocated_dL_dlinear1 = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_dL_dgate = std::nullopt);
+    const ttnn::Tensor& up,
+    const ttnn::Tensor& dL_dh,
+    const ttml::metal::GluActivation& activation = {},
+    const std::optional<ttnn::Tensor>& preallocated_dgate = std::nullopt,
+    const std::optional<ttnn::Tensor>& preallocated_dup = std::nullopt);
 
 }  // namespace ttnn::prim

@@ -29,7 +29,7 @@ from models.demos.common.prefill.prefill_chunk import (
 )
 from models.demos.common.prefill.runners.runner_utils import axis_mapper_config, build_h2d_service, make_h2d_spec
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import forward_of_fullest_chunks
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import MAX_FRAMES_PER_VIDEO
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests" / "kimi_k3_1_media.json"
 SP_AXIS = 1
