@@ -91,12 +91,14 @@ _QUASAR_L1 = L1Support(
             DataFormat.Fp8_e4m3,
             DataFormat.Int32,
             DataFormat.Int16,
+            DataFormat.UInt16,
             DataFormat.Int8,
             DataFormat.UInt8,
             DataFormat.Int4,
             DataFormat.UInt4,
         }
     ),
+    extra_dest_formats=frozenset({DataFormat.UInt16}),
 )
 
 
@@ -128,6 +130,7 @@ class QuasarArch(ArchGolden):
             DataFormat.Float16_b: _QUASAR_TO_SRC_FLOAT,
             DataFormat.Fp8_e4m3: _QUASAR_TO_SRC_FLOAT,
             DataFormat.Int16: frozenset({DataFormat.Int16}),
+            DataFormat.UInt16: frozenset({DataFormat.UInt16}),
             DataFormat.Int8: frozenset({DataFormat.Int8}),
             DataFormat.UInt8: frozenset({DataFormat.UInt8}),
             DataFormat.Int4: frozenset({DataFormat.Int8}),
@@ -144,6 +147,7 @@ class QuasarArch(ArchGolden):
             DataFormat.Fp8_e4m3: _QUASAR_NARROW_FLOAT_DEST,
             DataFormat.Int32: frozenset({DataFormat.Int32}),
             DataFormat.Int16: frozenset({DataFormat.Int16}),
+            DataFormat.UInt16: frozenset({DataFormat.UInt16}),
             DataFormat.Int8: frozenset({DataFormat.Int8}),
             DataFormat.UInt8: frozenset({DataFormat.UInt8}),
         },
@@ -173,6 +177,7 @@ class QuasarArch(ArchGolden):
                 {DataFormat.Int32, DataFormat.Int8, DataFormat.UInt8}
             ),
             DataFormat.Int16: frozenset({DataFormat.Int16}),
+            DataFormat.UInt16: frozenset({DataFormat.UInt16}),
             DataFormat.Int8: frozenset({DataFormat.Int8}),
             DataFormat.UInt8: frozenset({DataFormat.UInt8}),
         },

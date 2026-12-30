@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import List
+from typing import List, Optional
 
 import pytest
 import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
-from helpers.data_format_inference import unpacks_to_dest
+from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
-from helpers.golden_generators import (
-    DataCopyGolden,
-    TilizeGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    get_golden,
 )
 from helpers.llk_params import (
     DataCopyType,
@@ -34,7 +33,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_SYNC,
@@ -233,6 +236,28 @@ PERF_UNPACK_TILIZE_COMBINATIONS = generate_unpack_tilize_combinations(
 )
 
 
+def data_copy_type_for(unpacker_sel: UnpackerEngine) -> DataCopyType:
+    """The src register the kernel copies through."""
+    return DataCopyType.B2D if unpacker_sel == UnpackerEngine.UnpB else DataCopyType.A2D
+
+
+def dest_format_for(
+    formats: FormatConfig, dest_acc: DestAccumulation, unpack_to_dest: bool
+) -> Optional[DataFormat]:
+    """The 16-bit Dest format the harness configures, or None for a 32-bit Dest.
+
+    A Float32 input does not name its own register family, so the golden needs it.
+    """
+    if dest_acc == DestAccumulation.Yes:
+        return None
+    return infer_data_formats(
+        input_format=formats.input_format,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        unpacking_to_dest=unpack_to_dest,
+    ).unpack_A_dst
+
+
 def run_unpack_tilize(
     formats,
     dest_acc,
@@ -262,18 +287,39 @@ def run_unpack_tilize(
     )
 
     num_faces = tile_shape.total_num_faces()
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
-    generate_golden = get_golden_generator(TilizeGolden)
-    golden_src = src_B if unpacker_sel == UnpackerEngine.UnpB else src_A
-    if formats.input_format.is_mx_format():
-        golden_src = quantize_mx_tensor_chunked(golden_src, formats.input_format)
-    golden_tensor = generate_golden(
-        golden_src,
-        input_dimensions,
-        formats.output_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-    )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            DataCopySpec(
+                None if unpack_to_dest else data_copy_type_for(unpacker_sel),
+                tilize_ct_dim=input_dimensions[1] // tile_shape.total_col_dim(),
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = golden.run(
+            stimuli_B if unpacker_sel == UnpackerEngine.UnpB else stimuli_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            dest_format=dest_format_for(formats, dest_acc, unpack_to_dest),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -290,11 +336,7 @@ def run_unpack_tilize(
                 tile_dimensions=tile_dimensions,
             ),
             UNPACKER_ENGINE_SEL(unpacker_sel),
-            DATA_COPY_TYPE(
-                DataCopyType.B2D
-                if unpacker_sel == UnpackerEngine.UnpB
-                else DataCopyType.A2D
-            ),
+            DATA_COPY_TYPE(data_copy_type_for(unpacker_sel)),
             DEST_SYNC(dest_sync),
         ],
         "runtimes": [
@@ -305,9 +347,9 @@ def run_unpack_tilize(
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -318,7 +360,7 @@ def run_unpack_tilize(
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
-        "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
+        "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
 
@@ -464,26 +506,36 @@ def test_unpack_tilize_then_unary_quasar(
         spec_A=sequential_spec,
         spec_B=sequential_spec,
     )
-    golden_src = src_B if unpacker_sel == UnpackerEngine.UnpB else src_A
-
-    # Section 0 is the tilized input, section 1 the input copied tile by tile.
-    tilize_golden = get_golden_generator(TilizeGolden)(
-        golden_src,
-        input_dimensions,
-        formats.output_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-    )
-    copy_golden = get_golden_generator(DataCopyGolden)(
-        golden_src,
-        formats.output_format,
-        num_faces=num_faces,
-        input_dimensions=input_dimensions,
-        face_r_dim=tile_shape.face_r_dim,
-        input_format=formats.input_format,
-        tile_shape=tile_shape,
-    )
-    golden_tensor = torch.cat([tilize_golden.flatten(), copy_golden.flatten()])
+    skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    stimuli_A, stimuli_B = src_A, src_B
+    golden_tensor = None
+    if should_compute_direct_golden():
+        # Section 0 is the tilized input, section 1 the input copied tile by tile.
+        sections = [
+            get_golden(
+                DataCopySpec(data_copy_type_for(unpacker_sel), tilize_ct_dim=ct_dim),
+                QUASAR,
+            )
+            for ct_dim in (input_dimensions[1] // tile_shape.total_col_dim(), None)
+        ]
+        stimuli_A, stimuli_B = sections[0].pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = torch.cat(
+            [
+                golden.run(
+                    stimuli_B if unpacker_sel == UnpackerEngine.UnpB else stimuli_A,
+                    formats.input_format,
+                    formats.output_format,
+                    num_faces=num_faces,
+                    face_r_dim=tile_shape.face_r_dim,
+                ).flatten()
+                for golden in sections
+            ]
+        )
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -499,11 +551,7 @@ def test_unpack_tilize_then_unary_quasar(
                     tile_dimensions=tile_dimensions,
                 ),
                 UNPACKER_ENGINE_SEL(unpacker_sel),
-                DATA_COPY_TYPE(
-                    DataCopyType.B2D
-                    if unpacker_sel == UnpackerEngine.UnpB
-                    else DataCopyType.A2D
-                ),
+                DATA_COPY_TYPE(data_copy_type_for(unpacker_sel)),
                 DEST_SYNC(DestSync.Half),
             ],
             "runtimes": [
@@ -514,9 +562,9 @@ def test_unpack_tilize_then_unary_quasar(
                 NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             ],
             "variant_stimuli": StimuliConfig(
-                src_A,
+                stimuli_A,
                 formats.input_format,
-                src_B,
+                stimuli_B,
                 formats.input_format,
                 formats.output_format,
                 tile_count_A=tile_cnt,
