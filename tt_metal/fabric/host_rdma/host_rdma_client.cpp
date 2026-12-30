@@ -337,7 +337,7 @@ size_t HostRdmaClient::split(
     return taken;
 }
 
-void HostRdmaClient::post(uint32_t entry, std::span<const sabi::Request> requests) {
+void HostRdmaClient::enqueue(uint32_t entry, std::span<const sabi::Request> requests) {
     Channel& ch = channel(entry);
     const uint32_t base = channel_addr(entry);
     while (!requests.empty()) {
@@ -351,20 +351,33 @@ void HostRdmaClient::post(uint32_t entry, std::span<const sabi::Request> request
         ch.produced += static_cast<uint32_t>(chunk.size());
         requests = requests.subspan(chunk.size());
     }
-    l1_->fence();
-    const auto posted = static_cast<uint8_t>(ch.produced);
-    l1_->write(posted_addr(entry), &posted, sizeof(posted));
+}
+
+void HostRdmaClient::publish(uint32_t entries) {
+    if (entries == 0) {
+        return;
+    }
+    l1_->fence();  // the requests before their counts
+    for (uint32_t entry = 0; entry < sabi::MAX_CHANNELS; ++entry) {
+        if ((entries >> entry & 1u) != 0) {
+            const auto posted = static_cast<uint8_t>(channel(entry).produced);
+            l1_->write(posted_addr(entry), &posted, sizeof(posted));
+        }
+    }
     l1_->fence();
 }
 
 void HostRdmaClient::post(Shares& shares) {
+    uint32_t enqueued = 0;
     for (uint32_t entry = 0; entry < shares.size(); ++entry) {
         if (!shares[entry].empty()) {
             // Per call, so that a caller that stops part way leaves no write uncounted.
             count_runs_once(shares[entry]);
-            post(entry, shares[entry]);
+            enqueue(entry, shares[entry]);
+            enqueued |= 1u << entry;
         }
     }
+    publish(enqueued);
 }
 
 void HostRdmaClient::post_all(Shares& shares) {
@@ -379,6 +392,7 @@ void HostRdmaClient::post_all(Shares& shares) {
     auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
     while (left != 0) {
         size_t posted = 0;
+        uint32_t enqueued = 0;
         for (uint32_t entry = 0; entry < rest.size(); ++entry) {
             if (rest[entry].empty()) {
                 continue;
@@ -389,11 +403,13 @@ void HostRdmaClient::post_all(Shares& shares) {
             }
             const size_t count = std::min<size_t>(rest[entry].size(), ch.room());
             if (count != 0) {
-                post(entry, rest[entry].first(count));
+                enqueue(entry, rest[entry].first(count));
+                enqueued |= 1u << entry;
                 rest[entry] = rest[entry].subspan(count);
                 posted += count;
             }
         }
+        publish(enqueued);
         left -= posted;
         const auto now = std::chrono::steady_clock::now();
         if (posted != 0) {

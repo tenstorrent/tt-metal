@@ -212,8 +212,10 @@ private:
     void post_all(Shares& shares);
     // Counts `posting` (split's `transfer`) as posted, and brings `fences` up to date.
     void add_to_fences(std::span<const LinkFence> posting, std::vector<LinkFence>& fences);
-    // Posts requests the queue has room for, with one update of its posted count.
-    void post(uint32_t entry, std::span<const service_abi::Request> requests);
+    // Posting: enqueue() what the queues have room for, then publish() the posted counts of those channels, a bit each.
+    // All queues come before any count: a queue write right behind a count stalls the host.
+    void enqueue(uint32_t entry, std::span<const service_abi::Request> requests);
+    void publish(uint32_t entries);
 
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;

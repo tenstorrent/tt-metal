@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <random>
 #include <thread>
 #include <type_traits>
@@ -825,12 +826,14 @@ public:
     void write(uint32_t addr, const void* src, size_t bytes) override {
         std::memcpy(at(addr), src, bytes);
         ++writes_;
+        const uint32_t posted_counts = layout_addr_ + offsetof(sabi::Layout, header) + offsetof(sabi::Header, posted);
+        order += addr >= posted_counts && addr < posted_counts + sabi::MAX_CHANNELS ? 'c' : 'w';
     }
     void read(uint32_t addr, void* dst, size_t bytes) const override {
         reads.insert(addr);
         std::memcpy(dst, at(addr), bytes);
     }
-    void fence() override {}
+    void fence() override { order += '|'; }
     const sabi::Layout& layout() const { return *layout_; }
     uint32_t writes() const { return writes_; }
     // All requests posted on `channel`, from the low byte that the service gets.
@@ -846,6 +849,7 @@ public:
     void take(uint32_t channel, uint32_t requests) { layout_->channels[channel].consumed += requests; }
 
     mutable std::set<uint32_t> reads;  // the addresses read
+    std::string order;                 // c: a posted count written, w: anything else, |: a fence
 
 private:
     uint8_t* at(uint32_t addr) const { return reinterpret_cast<uint8_t*>(layout_.get()) + (addr - layout_addr_); }
@@ -1320,6 +1324,19 @@ TEST(HostRdmaClient, LinkRowsAreUniqueAcrossMeshes) {
     }
     EXPECT_EQ(rows.size(), sabi::MAX_LINK_ROWS);
     EXPECT_EQ(without_row, 128u);
+}
+
+// Every queue, a fence, then every count: a queue write right behind a count costs the host more than its own time.
+TEST_F(HostRdmaClientLinks, PublishesAllQueuesTogether) {
+    const std::vector<WriteRequest> writes(8, write(far, 1024));
+    client->write_transfer(writes);  // also marks that transfers have begun
+    memory->order.clear();
+    client->write_transfer(writes);
+    EXPECT_EQ(memory->order, "ww|cc|");
+    memory->order.clear();
+    std::vector<LinkFence> fences;
+    EXPECT_EQ(client->try_write_transfer(writes, fences), writes.size());
+    EXPECT_EQ(memory->order, "ww|cc|");
 }
 
 TEST_F(HostRdmaClientLinks, ShareWrapsAroundTheQueue) {
