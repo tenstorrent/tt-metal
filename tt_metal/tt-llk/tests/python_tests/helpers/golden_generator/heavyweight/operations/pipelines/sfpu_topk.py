@@ -105,22 +105,21 @@ class TopKGolden(Golden):
                 (0, values, cfg),
                 (1, indices, index_cfg),
             ):
-                for t, dest in enumerate(dests):
-                    chain.then(
-                        self.l1_to_srcA(
-                            operand_cfg,
-                            source=In(operand, row * n + t),
-                            index=operand,
-                            transpose=Transpose.Yes,
-                        ),
-                        self.src_to_dest(
-                            operand_cfg,
-                            lambda regs: regs[Reg.SRC_A],
-                            into=dest,
-                            mov=True,
-                            name="datacopy",
-                        ),
-                    )
+                chain.then(
+                    self.l1_to_srcA(
+                        operand_cfg,
+                        source=[In(operand, row * n + t) for t in range(n)],
+                        index=operand,
+                        transpose=Transpose.Yes,
+                    ),
+                    self.src_to_dest(
+                        operand_cfg,
+                        lambda regs: regs[Reg.SRC_A],
+                        into=dests,
+                        mov=True,
+                        name="datacopy",
+                    ),
+                )
             chain.then(self._sort(values, indices))
             chain.then(self.dest_to_l1(pack_cfg, into=Out(row), source=packed))
         return chain
