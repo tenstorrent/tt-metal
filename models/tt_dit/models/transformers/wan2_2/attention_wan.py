@@ -394,6 +394,7 @@ class WanAttention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
+                config_rows=self.row_capacity,
             )
         else:
             # Cross-attention: Q from spatial, fused KV from prompt
@@ -404,6 +405,7 @@ class WanAttention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
+                config_rows=self.row_capacity,
             )
             k_1BNF, v_1BNF = self.to_kv(kv_input, compute_kernel_config=self.mm_compute_kernel_config)
 
@@ -562,6 +564,7 @@ class WanAttention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
                 persistent_buffer_rows=self.row_capacity,
+                config_rows=self.row_capacity,
             )
 
         return spatial_1BND

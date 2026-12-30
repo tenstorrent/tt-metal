@@ -39,6 +39,7 @@ struct NeighborPadAsyncParams {
     uint32_t logical_h = 0;    // 0 = no masking; >0 zeros interior rows at
                                // global index >= logical_h
     uint32_t t_front_pad = 0;  // 0 = no T-front padding; >0 prepends zero T-frames to output (B=1 only)
+    uint32_t logical_w = 0;    // 0 = no masking; >0 zeros the sticks of pad_dim2 at global index >= logical_w
     // When set, one program serves every size of the padded dims (see
     // neighbor_pad_async_is_shape_free), and a cache hit then rewrites the
     // size-dependent runtime args. The flag is not an attribute, since where it has no effect
@@ -67,6 +68,7 @@ struct NeighborPadAsyncParams {
         bool using_persistent_buffers = false,
         uint32_t logical_h = 0,
         uint32_t t_front_pad = 0,
+        uint32_t logical_w = 0,
         bool runtime_shape = false) :
         dim(dim),
         padding_left(padding_left),
@@ -88,6 +90,7 @@ struct NeighborPadAsyncParams {
         using_persistent_buffers(using_persistent_buffers),
         logical_h(logical_h),
         t_front_pad(t_front_pad),
+        logical_w(logical_w),
         runtime_shape(runtime_shape) {}
 
     // Program-cache hash / canonical-key fields
@@ -107,7 +110,8 @@ struct NeighborPadAsyncParams {
         "pad2_cluster_axis",
         "pad2_num_links",
         "logical_h",
-        "t_front_pad");
+        "t_front_pad",
+        "logical_w");
 
     auto attribute_values() const {
         return std::forward_as_tuple(
@@ -126,7 +130,8 @@ struct NeighborPadAsyncParams {
             this->pad2_cluster_axis,
             this->pad2_num_links,
             this->logical_h,
-            this->t_front_pad);
+            this->t_front_pad,
+            this->logical_w);
     }
 };
 

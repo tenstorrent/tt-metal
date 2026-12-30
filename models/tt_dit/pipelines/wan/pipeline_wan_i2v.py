@@ -191,7 +191,9 @@ def interleave_model_input(
     sequence length. Each product is a bfloat16 value times one, accumulated in float32 with zeros,
     so the result is exactly equal to the concat."""
     if latents.dtype == ttnn.float32:
-        latents = ttnn.typecast(latents, ttnn.bfloat16, runtime_rows=True)
+        # An `add` of zero converts it, since binary programs don't key on the row count. typecast's
+        # do when the tensor has fewer pages than there are cores, as small sizes have.
+        latents = ttnn.add(latents, 0.0, dtype=ttnn.bfloat16)
     scattered = _linear(
         latents,
         scatter,
