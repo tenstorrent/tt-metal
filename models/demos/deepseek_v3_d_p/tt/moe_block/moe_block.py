@@ -111,6 +111,7 @@ class MoEBlock:
             + (f", {self.splits} splits of {resources.config.split_tokens} tokens" if self.splits > 1 else "")
         )
         self.chunk_words = None  # (a padded chunk's scalars given as ints: two persistent device words, rewritten)
+        self.chunk_words_values = None  # (the (start, end) chunk_words hold)
         self.meta_words = None  # (a forward given as host chunks: its metadata words, a persistent device tensor)
 
     def _plan(self, accumulators, max_tokens_per_expert, layout, accumulator_count):
@@ -199,20 +200,21 @@ class MoEBlock:
 
     def chunk_scalars(self, actual_start: int, actual_end: int) -> tuple:
         """The block's persistent pair of one-word device tensors (replicated, uint32, DRAM - main's metadata scalars'
-        form) holding a padded chunk's actual_start / actual_end, rewritten with these values (host writes: not inside a
-        trace capture - a traced caller copies its own metadata scalars, or passes them as they are)."""
+        form) holding a padded chunk's actual_start / actual_end, rewritten when the values change (host writes: not
+        inside a trace capture - a traced caller copies its own metadata scalars, or passes them as they are)."""
         chunk = self.resources.config.chunk_tokens
         assert (
             actual_start <= actual_end <= actual_start + chunk
         ), f"MoEBlock: chunk [{actual_start}, {actual_end}) holds more than {chunk} tokens or is reversed"
         if self.chunk_words is None:
             self.chunk_words = self._words(actual_start, actual_end)
-        else:
+        elif self.chunk_words_values != (actual_start, actual_end):  # (every layer of a chunk asks for the same pair)
             word = lambda v: torch.tensor([[[[v]]]], dtype=torch.int64)  # noqa: E731
             for v, t in zip((actual_start, actual_end), self.chunk_words):
                 ttnn.copy_host_to_device_tensor(
                     ttnn.from_torch(word(v), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), t
                 )
+        self.chunk_words_values = (actual_start, actual_end)
         return self.chunk_words
 
     def __call__(

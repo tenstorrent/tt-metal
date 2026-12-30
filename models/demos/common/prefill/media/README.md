@@ -1,9 +1,9 @@
 # Adding media input to a model
 
 This is what a model team builds in tt-metal to serve media input for a new model, and which existing code to
-copy. Two models support media: MiniMax-M3 (images) and Kimi K3 / K3.1 (images and video). The serving side
-(frontend, adapter, engine, encoder service) lives outside tt-metal; this page describes only what it expects from
-tt-metal.
+copy. Three models support media: MiniMax-M3 (images), Kimi K3 / K3.1 (images and video) and GLM-5.4 (images). The
+serving side (frontend, adapter, engine, encoder service) lives outside tt-metal; this page describes only what it
+expects from tt-metal.
 
 ## How a media item reaches the model
 
@@ -100,9 +100,10 @@ the deployment's options.
 
 ### Stored value
 
-Each model owns its stored-value module, `format.py`, written by `encode` and read by prefill. Both models use the
-same layout: a 16-byte header (`uint8` media-kind index, 15 pad bytes), then N rows of `hidden` bf16 values. Prefill
-gets N from the ref (`end_pos - start_pos`) and checks the value against it.
+Each model owns its stored-value module, `format.py`, written by `encode` and read by prefill. MiniMax-M3 and Kimi
+use the same layout: a 16-byte header (`uint8` media-kind index, 15 pad bytes), then N rows of `hidden` bf16 values.
+GLM-5.4's header also holds the image's token rows and columns for M-RoPE (`uint32` each, in bytes 8-15; zeros for
+none). Prefill gets N from the ref (`end_pos - start_pos`) and checks the value against it.
 
 ```python
 # models/demos/minimax_m3/multimodal/format.py, models/experimental/kimi_k3_moonvit_v2/service/format.py
@@ -120,7 +121,12 @@ names: a new model's `format.py` must provide them with the same meaning, even i
 With `PREFILL_MEDIA_MAX_REFS` = K > 0 (the same on every rank and in the engine; adapters get it as
 `PrefillRunParams.media_max_refs`), the first rank's H2D metadata continues after the chunk records with a ref count
 and up to K `MediaRef(chunk_index, start_pos, end_pos, media_key)` records (layout in `prefill_chunk.py`). The D2D,
-D2H and indices records keep their sizes.
+D2H and indices records keep their sizes, except on an M-RoPE adapter (below).
+
+For an adapter with `supports_rope_offset` (one chunk per forward), K > 0 also adds a fourth word to every chunk record:
+the engine's M-RoPE offset of the media before the chunk (its `prefill_rope_offset`, which must be on), so H2D, D2D and
+D2H records grow by 4 B. The D2D record also ends with the chunk's image grids (`media_grid_words`, 1 + 3K words), which
+the first rank reads from its stored values and later ranks position their media tokens by; D2H acks leave them out.
 
 - **Validate.** The runner decodes the refs and checks them with `validate_media_refs`: each overlaps a non-empty
   chunk of the forward, and they come in chunk order, then position order, without overlaps. A runtime may rely on
@@ -136,10 +142,14 @@ D2H and indices records keep their sizes.
   ranks. Use one 2,560-token chunk per forward with tracing and D2H layer acknowledgments enabled. The first rank
   splices the image rows before the attention reads that feed the drafter. Only the H2D record carries the refs.
   The D2D metadata and layer acknowledgments keep the same layout as text.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`,
-  above what one H2D socket page holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`).
-  Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk
-  forward.
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, above what one H2D socket page holds,
+  and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`). Traced media requires `supports_traced_media`
+  and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk forward.
+- **MTP.** The MTP layer uses the token embeddings at media positions, not the image rows. With MTP the first rank's
+  input is already embedded, and on a single rank the MTP layer reads it after the layers, so the splice must write a
+  new tensor and leave that input unchanged (not overwrite or free it). The runner does not check this: an adapter
+  with both `supports_media` and `supports_mtp` must test it before serving images with MTP. A splice that overwrites
+  the input fails silently (MTP drafts worse); one that frees it leaves MTP reading a freed tensor.
 
 ## Integration steps
 
@@ -217,15 +227,17 @@ D2H and indices records keep their sizes.
 
    Copy `TtKimiK3Runtime._enable_traced_media`, `prefill_forward`, `prefill_chunk` and `_stage_traced_media`
    (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`), `KimiMediaSplice.stage`, and `supports_traced_media` on
-   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
+   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`). GLM-5.4 traces one chunk
+   per forward: `TtGlm54Runtime.compile` and `prefill_chunk`, and `TtGlm54Transformer.stage_media`
+   (`models/demos/deepseek_v3_d_p/tt/glm54/`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
    every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
-   6.75 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi images. Set the real size per
-   deployment. Values read from another host also need a read buffer on top of the segment: it grows to the distinct
-   values one forward reads remotely (whole values, not only the rows it splices), up to 230 MiB per Kimi image; with
-   the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
+   6.75 MiB, a GLM-5.4 value up to 94 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi
+   images. Set the real size per deployment. Values read from another host also need a read buffer on top of the
+   segment: it grows to the distinct values one forward reads remotely (whole values, not only the rows it splices),
+   up to 230 MiB per Kimi image; with the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
    `models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json`.
 8. **Tests.** See [Testing](#testing).
 
@@ -241,6 +253,9 @@ prefill and in the engine; K = 0 turns media off.
   runner refuses a K above `media_refs_capacity(forward_chunks, page_bytes)` at start.
 - **Example.** Kimi K3.1 runs four 2,560-token chunks per forward. At the encoder's default limit of 10 images per
   request, images need K = 4 x 10 = 40. The 10,240 B page holds up to 231 refs.
+- **GLM-5.4.** `glm54_mtp_kv_share_media.json` is the production manifest with K = 40, Kimi's, at one 5,120-token
+  chunk per forward: the encoder's 10 images a request need K = 10, and the 2,688 B page holds up to 60. Media
+  turns the M-RoPE offset on, so the engine also needs `prefill_rope_offset`.
 
 ## Model nuances
 
@@ -258,9 +273,9 @@ prefill and in the engine; K = 0 turns media off.
 ### Kimi K3 / K3.1
 
 - Images and video.
-- MoonViT-V2 on a `1x4` Blackhole ring with ring attention. Every item is padded to 73,728 patch rows and replays one
-  encoder trace, then one small merge-and-project trace per frame count (1 for an image, up to 4 for a video
-  segment).
+- MoonViT-V2 on a `1x4` Blackhole ring with ring attention. Every item is padded to the shortest of three lengths
+  that holds it, 6,144, 24,576 or 73,728 patch rows, and replays that length's encoder trace, then its small
+  merge-and-project trace of the item's frame count (1 for an image, up to 4 for a video segment).
 - Image resize is the processor's own (not `smart_resize`), with black padding to a multiple of 28 and alpha
   composited onto a chessboard in `prepare_image`.
 - Video sampling is up to 8 frames a second and at most 640 frames, grouped in fours; each frame is resized at a
@@ -275,6 +290,19 @@ prefill and in the engine; K = 0 turns media off.
 - Prefill embedding is 1D (`by_position=True`), and the splice reads values with `media_rows`.
 - `hidden` 7168; up to 16,830 tokens (230 MiB stored) per image.
 - K3 and K3.1 share the media module and the splice; only K3.1 splices under trace.
+
+### GLM-5.4
+
+- Images only.
+- GLM-5.3-Flash's vision tower with a 6144 output (`GLM54Media`, `models/demos/glm53_flash/multimodal/media.py`) on one
+  chip, no fabric, no trace. `load` compiles every padded call size.
+- Resize is `Glm5NextImageProcessor.resize`, padded to a multiple of 28.
+- Expansion: N x `<|image|>` (also the placeholder), between the template's `<|begin_of_image|>` and `<|end_of_image|>`.
+- The stored value's header holds the image's token grid ([Stored value](#stored-value)).
+- Prefill embedding is 1D (`by_position=True`).
+- `hidden` 6144; up to 8,000 tokens (94 MiB stored) per image.
+- Traced splice at one chunk per forward.
+- With MTP, the MTP layer keeps the token embeddings at image positions ([MTP](#media-refs-in-prefill)).
 
 ## Testing
 
@@ -300,8 +328,10 @@ the test producer (`models/demos/common/prefill/runners/prefill_producer.py`) wi
 media items at `start:num_tokens` positions, keyed by `stub_media_key`). The end-to-end check is a media
 eval through a full deployment (Kimi K3.1 signs off on OCRBench and MMMU-Pro).
 
-Note: the media CI jobs are in two files. `tests/pipeline_reorg/models_unit_tests.yaml` has the media embedding
-store, Kimi-K3.1's one-card and Galaxy splice jobs, and MiniMax-M3's splice and vision jobs.
-`tests/pipeline_reorg/blaze_models_prefill_tests.yaml` has Kimi-K3.1's 4x4-stage media job (`test_media_splice_4x4.py`,
-the traced `-k 4x4` cases and `test_media_refs_h2d.py`) and MoonViT's device tests on the real checkpoint. Add the new
-model's tests to the same files.
+Note: the media CI jobs are in four files in `tests/pipeline_reorg/`. `models_unit_tests.yaml` has the media
+embedding store, Kimi-K3.1's one-card and Galaxy splice jobs, MiniMax-M3's splice and vision jobs, and GLM-5.4's media
+module job. `blaze_models_prefill_tests.yaml` has Kimi-K3.1's 4x4-stage media job (`test_media_splice_4x4.py`, the
+traced `-k 4x4` cases and `test_media_refs_h2d.py`), MoonViT's device tests on the real checkpoint, MiniMax-M3's SC1
+runner job with media refs, and GLM-5.4's Galaxy media cases and vision tower. `ops_unit_tests.yaml` has the splice
+plan host test (`test_media_embedding.py`) and GLM-5.4's M-RoPE and media host tests, and `blackhole_e2e_tests.yaml`
+has GLM-5.4's LoudBox splice job (`test_glm54_media_splice.py`). Add the new model's tests to the same files.

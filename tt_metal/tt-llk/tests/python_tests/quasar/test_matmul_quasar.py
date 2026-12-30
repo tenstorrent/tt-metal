@@ -68,6 +68,7 @@ from helpers.test_variant_parameters import (
     IN_FACE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_TILE_MODE,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -490,6 +491,27 @@ def _dedupe_cases(cases):
     return list(unique.values())
 
 
+def perf_dest_sync_twins(cases):
+    """Perf rows: every SyncHalf case, and a SyncFull case only when the same case also runs at SyncHalf.
+
+    With both modes timed on one shape, a Full row differs from its Half twin only in the one-section
+    handshake (math waits for pack's whole-Dest clear) instead of two sections that overlap. Shapes
+    that need a Full section (ct or rt * ct over one Half section) stay functional-only.
+    """
+
+    def key(case):
+        return tuple(
+            repr(plain(value))
+            for field, value in zip(case._fields, case)
+            if field != "dest_sync"
+        )
+
+    half = {key(case) for case in cases if case.dest_sync == DestSync.Half}
+    return [
+        case for case in cases if case.dest_sync == DestSync.Half or key(case) in half
+    ]
+
+
 def quasar_perf_long_matmul_cases():
     """The existing non-MX K=32 perf rows, with every row owned by a functional golden."""
     formats_list = MATMUL_FORMAT + FLOAT32_MATMUL_FORMATS
@@ -712,6 +734,8 @@ QUASAR_BH_K3_MATMUL_CASES = _dedupe_cases(
         and case.unpack_transpose_faces == Transpose.No
     ]
 )
+_FP16B = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+_FP16B_TO_FP32 = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)
 QUASAR_DEST_HANDOFF_CASES = [
     case
     for case in QUASAR_PERF_MATH_MATMUL_CASES
@@ -722,6 +746,27 @@ QUASAR_DEST_HANDOFF_CASES = [
     and case.register_format_hint is None
     and case.enable_direct_indexing is False
     and case.unpack_transpose_faces == Transpose.No
+]
+
+# Tile mode (one _llk_math_matmul_tile_ per output tile, the per-tile matmul_tiles path): wide,
+# tall, two-section, 32-bit Dest and one tiny-tile output. Standard MOP only. The SyncFull 8x2 case
+# fills the whole 16-tile Dest, so Dest indices 8..15 (rows 512 and up) take the per-tile path too.
+QUASAR_TILE_MODE_MATMUL_CASES = [
+    _case(shape, formats, MathFidelity.LoFi, dest_sync, dest_acc, rt, ct, kt)
+    for shape, formats, dest_sync, dest_acc, (rt, ct, kt) in (
+        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (1, 1, 1)),
+        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (2, 4, 2)),
+        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Full, DestAccumulation.No, (8, 2, 2)),
+        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (8, 2, 1)),
+        (
+            FULL_MATMUL_SHAPES[0],
+            _FP16B_TO_FP32,
+            DestSync.Half,
+            DestAccumulation.Yes,
+            (2, 2, 4),
+        ),
+        (((16, 32), (32, 32)), _FP16B, DestSync.Half, DestAccumulation.No, (2, 2, 2)),
+    )
 ]
 
 
@@ -745,6 +790,7 @@ def _run_matmul_test(
     is_perf=False,
     perf_report=None,
     repeat_blocks=1,
+    matmul_tile_mode=False,
 ):
 
     # Reassign formats with register_format_hint so that test config generation and stimulus generation are aware of the register formats hint.
@@ -913,6 +959,7 @@ def _run_matmul_test(
         MATH_FIDELITY(math_fidelity),
         ENABLE_2X_FORMAT(enable_2x_format),
         ENABLE_DIRECT_INDEXING(enable_direct_indexing),
+        MATMUL_TILE_MODE(matmul_tile_mode),
         DEST_SYNC(dest_sync),
         UNPACK_TRANS_FACES(unpack_transpose_faces),
         QUASAR_VARIANT(),
@@ -1109,6 +1156,49 @@ def test_math_matmul(
         unpack_transpose_faces,
         run_types=run_types,
         loop_factor=loop_factor,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(MATMUL_CASE_AXES, QUASAR_TILE_MODE_MATMUL_CASES),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+    matmul_tile_mode=[True],
+)
+def test_matmul_tile_mode(
+    input_tile_dimensions,
+    formats,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    register_format_hint,
+    enable_direct_indexing,
+    unpack_transpose_faces,
+    run_types,
+    loop_factor,
+    matmul_tile_mode,
+):
+    """Each output tile by its own _llk_math_matmul_tile_ call at its own Dest index."""
+    _run_matmul_case(
+        input_tile_dimensions,
+        formats,
+        math_fidelity,
+        dest_sync,
+        dest_acc,
+        rt_dim,
+        ct_dim,
+        kt_dim,
+        register_format_hint,
+        enable_direct_indexing,
+        unpack_transpose_faces,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        matmul_tile_mode=matmul_tile_mode,
     )
 
 

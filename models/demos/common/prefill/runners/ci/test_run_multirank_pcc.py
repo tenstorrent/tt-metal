@@ -182,6 +182,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
                 last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
                 if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
                     f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
+                if rank == 0:
+                    f.write(os.environ.get("TEST_RUNNER_LOG", ""))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
         # teardown, as in run 40947298596. Only the watchdog's kill ends it. Mid-request, as there,
@@ -334,12 +336,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
             "kimi_k3_1_dflash.json",
+            "kimi_k3_1_dflash_packed.json",
+            "kimi_k3_1_dflash_packed4.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "glm54_mtp_kv_share.json",
+            "glm54_mtp_kv_share_media.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -891,6 +897,33 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn("--variant packed runs the 4x4 configs", result.stderr)
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
 
+    def test_kimi_k3_1_dflash_packed_sc4_rr(self):
+        for variant, n, users, probes in (
+            ("dflash_packed", 2, 97, "5632,8192"),
+            ("dflash_packed4", 4, 94, "5632,1024,1536,8192"),
+        ):
+            with self.subTest(variant=variant):
+                result, records = self.run_harness(
+                    "kimi_k3_1",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    args=["--variant", variant],
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                manifest = runner["PREFILL_MANIFEST"]
+                self.assertTrue(manifest.endswith(f"manifests/kimi_k3_1_{variant}.json"))
+                self.assertEqual(manifest, producer["PREFILL_PRODUCER_MANIFEST"])
+                env = json.loads(Path(manifest).read_text())["env"]
+                self.assertEqual(int(env["PREFILL_NUM_USERS"]), users)
+                self.assertEqual(int(env["PREFILL_FORWARD_TOKENS_BUDGET"]), n * int(env["PREFILL_CHUNK_SIZE"]))
+                self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], probes)
+                self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+                self.assertEqual(runner["DFLASH_HF_MODEL"], producer["DFLASH_HF_MODEL"])
+                self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
+                self.assertIn("PCC GATE PASS", result.stdout)
+
     def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
         """Only the calibrated sc4_rr layout may launch the K3.1 DFlash2 CI leg."""
         result, records = self.run_harness(
@@ -1309,7 +1342,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         launch = self.one_record(records, "runner_launch")["args"]
         self.assertTrue(launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_mgd.textproto"))
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # The production split is the runner's default over the 106 passes: no layer counts, no 4x4 layout.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
@@ -1333,9 +1366,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
             self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
             self.assertNotIn("TT_GLM53_MTP_TTNN_CACHE", command)
-        # GLM-5.3's production MTP settings, on both sides.
+        # One computed MTP level and seven decode levels, on both sides.
         for env in (runner, producer):
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
@@ -1358,7 +1391,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
@@ -1372,11 +1405,44 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for env in (runner, producer):
             self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
             self.assertNotIn("PREFILL_TTNN_CACHE", env)
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")
         self.assertIn("PCC GATE SKIPPED", result.stdout)
+
+    def test_glm54_sc1_media_gates_the_splices_and_the_staged_positions(self):
+        staged = (
+            "[glm54] splicing 2 media ref(s)\n"
+            "[glm54] mrope [0, 5120) offset 0 grids [(2048, 16, 24), (4864, 16, 32)]\n"
+            "[glm54] splicing 2 media ref(s)\n"
+            "[glm54] mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]\n"
+        )
+        legs = (
+            ("pass", staged, 0, ("MEDIA GATE PASS", "MROPE GATE PASS")),
+            ("no splice", staged.replace("splicing 2", "splicing 0"), 1, ("MEDIA GATE FAIL", "MROPE GATE PASS")),
+            ("no grids", staged.replace("grids [(4864, 16, 32), (6144, 24, 25)]", "grids []"), 1, ("MROPE GATE FAIL",)),
+            ("no offset", staged.replace("offset -360", "offset 0"), 1, ("MROPE GATE FAIL",)),
+            ("staged twice", staged + staged.splitlines(keepends=True)[1], 1, ("MROPE GATE FAIL",)),
+        )
+        for name, log, rc, verdicts in legs:
+            with self.subTest(name):
+                result, records = self.run_harness(
+                    "glm54",
+                    config="sc1_media",
+                    hosts=self.SC4_HOSTS[:1],
+                    extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1", "TEST_RUNNER_LOG": log},
+                )
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                for verdict in verdicts:
+                    self.assertIn(verdict, result.stdout)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share_media.json"))
+        self.assertEqual(runner["PREFILL_MEDIA_STUB_EMBEDDINGS"], "1")
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "2")
+        self.assertEqual(producer["PREFILL_MEDIA_MAX_REFS"], "40")
+        self.assertEqual(producer["PREFILL_PRODUCER_MEDIA"], "2048:384,4864:512,6144:600")
 
     def test_glm54_uses_per_run_shm_names_in_ci(self):
         """In CI GLM-5.4 names its service and ring after the run (MINFRA-2672); runner and producer share the id."""

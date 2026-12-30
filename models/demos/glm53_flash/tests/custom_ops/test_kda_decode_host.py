@@ -52,7 +52,9 @@ from models.demos.glm53_flash.tt.kda import (
 
 K = V = 128
 GRIDS = [(12, 10), (13, 10), (14, 10), (8, 8), (10, 10), (11, 6)]
-ACC_WORDS = [2, 2048]  # one interleaved DRAM accessor: (config = IsDram, aligned page size)
+# Placeholders for TensorAccessorArgs words: the op only has to place them in order, so the values are arbitrary.
+ACC_WORDS = [1001, 1002]  # one tile tensor's accessor
+PAGE_ACC_WORDS = [2001, 2002]  # the gate / step page's accessor
 
 
 class Grid:
@@ -459,8 +461,8 @@ def test_decode_linear_for_applies_override_and_bias():
 
 
 # ---------------------------------------------------------------------------------------------- gated variant
-GATED_ACC = ACC_WORDS * 8 + [2, 128]  # the reader's 8 blocks + the gate page accessor (RM int32, 128 B pages)
-GATED_WACC = ACC_WORDS * 2 + [2, 128]
+GATED_ACC = ACC_WORDS * 8 + PAGE_ACC_WORDS  # the reader's 8 blocks + the gate page accessor (RM int32, 128 B pages)
+GATED_WACC = ACC_WORDS * 2 + PAGE_ACC_WORDS
 
 
 def test_gated_variant_selection_and_twin():
@@ -510,7 +512,7 @@ def test_gated_reader_abi():
     )
     reader, _, comp = op.compile_time_args(32, 6, GATED_ACC, GATED_WACC)
     v2 = _op(gates="pre", placement="rect").compile_time_args(32, 6, ACC_WORDS * 8, ACC_WORDS * 2)
-    assert reader[:12] == v2[0][:12] and reader == v2[0] + [2, 128], "the v2 vector + the gate block"
+    assert reader[:12] == v2[0][:12] and reader == v2[0] + PAGE_ACC_WORDS, "the v2 vector + the gate block"
     assert comp == v2[2] and len(comp) == KdaDecode.COMPUTE_CT_LEN["gated"] == 12
     assert KdaDecode(num_heads=16, gates="act", gated=True).compile_time_args(4, 5, GATED_ACC, GATED_WACC)[0][11] == 1
     rt = _rt_indices(src)
@@ -533,7 +535,7 @@ def test_gated_writer_abi():
         and "gate_a = TensorAccessorArgs<st_a.next_compile_time_args_offset()>" in src
     )
     _, writer, _ = op.compile_time_args(40, 3, GATED_ACC, GATED_WACC)
-    assert writer == [4, 4, 2, 40, 16, 3, 64] + ACC_WORDS * 2 + [2, 128]
+    assert writer == [4, 4, 2, 40, 16, 3, 64] + ACC_WORDS * 2 + PAGE_ACC_WORDS
     rt = _rt_indices(src)
     names = {("out" if k == "o_addr" else k.replace("_addr", "")): v for k, v in rt.items()}
     assert names == KdaDecode.WRITER_RT_GATED and max(rt.values()) + 1 == KdaDecode.WRITER_RT_LEN["gated"] == 8

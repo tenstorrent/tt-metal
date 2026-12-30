@@ -44,10 +44,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces),
         ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 
-    _llk_unpack_tilizeA_B_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /* ct_dim */, num_faces, face_r_dim, face_r_dim);
+    // Tiny tiles are face_r_dim x 32 (2 faces).
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    _llk_unpack_tilizeA_B_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /*ct_dim*/, tensor_shape, tensor_shape);
 
     // Teardown under test. No reconfig follows it.
-    _llk_unpack_tilizeA_B_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
+    _llk_unpack_tilizeA_B_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
 
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         0 /* transpose_of_faces */,
@@ -112,8 +114,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tile_size   = face_r_dim * params.TEST_FACE_C_DIM * num_faces;
 
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-        formats.pack_src, formats.pack_dst, tile_size, face_r_dim, TILE_C_DIM, num_faces);
-    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats.pack_dst, face_r_dim, TILE_C_DIM, num_faces);
+        formats.pack_src, formats.pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
+    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(
+        formats.pack_dst, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>();
 
     _llk_packer_wait_for_math_done_();

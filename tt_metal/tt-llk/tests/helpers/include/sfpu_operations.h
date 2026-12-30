@@ -87,7 +87,6 @@
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
-#include "llk_sfpu/ckernel_sfpu_prelu.h"
 #include "llk_sfpu/ckernel_sfpu_quant.h"
 #include "llk_sfpu/ckernel_sfpu_rand.h"
 #ifdef ARCH_BLACKHOLE
@@ -140,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -151,6 +151,12 @@
 #endif
 #ifndef RAND_SEED
 #define RAND_SEED 0x12345678u
+#endif
+
+// SFPU_INPUT_OFFSET: the Dest tile the op reads, relative to the one it writes. Only the llk::sfpu op
+// classes take it; the legacy kernels run in place.
+#ifndef SFPU_INPUT_OFFSET
+#define SFPU_INPUT_OFFSET 0
 #endif
 
 // SFPU_SCAN_CHAIN 1: the tiles of a Dest block form one cumsum / cumprod chain (only block tile 0
@@ -714,6 +720,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(polygamma_init<APPROX_MODE>);
     }
+    else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
+    {
+        llk::sfpu::Prelu::init();
+    }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(xielu_init<APPROX_MODE>);
@@ -835,13 +845,13 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (
         OPERATION == SfpuType::floor || OPERATION == SfpuType::ceil || OPERATION == SfpuType::trunc || OPERATION == SfpuType::frac ||
         OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min ||
-        OPERATION == SfpuType::lrelu || OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity ||
-        OPERATION == SfpuType::cast_fp32_to_fp16a || OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
+        OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity || OPERATION == SfpuType::cast_fp32_to_fp16a ||
+        OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
     {
         // These ops need only the generic per-op init (SFPU config reg from
         // llk_math_sfpu_init_once() above, plus a dest RWC counter reset), so route them through
         // the bare `unused` init. The reason each op is safe to route this way varies:
-        //   - floor/ceil/trunc/frac/round/relu_max/relu_min/lrelu/hardtanh/clamp: their production/metal
+        //   - floor/ceil/trunc/frac/round/relu_max/relu_min/hardtanh/clamp: their production/metal
         //     <op>_init() genuinely reduces to math::reset_counters, so the bare init here
         //     matches production behavior.
         //   - add1/identity/cast_fp32_to_fp16a/sqrt_custom/expm1_cw: the
@@ -1418,10 +1428,6 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 DST_SYNC_MODE, DST_ACCUM_MODE, _relu_min_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, float), dst_index, vector_mode, 5.0f /* threshold */);
         }
     }
-    else if constexpr (OPERATION == SfpuType::lrelu)
-    {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_lrelu_, (APPROX_MODE), dst_index, vector_mode, ITERATIONS, 0x3dcccccdu /* slope = 0.1f */);
-    }
     else if constexpr (OPERATION == SfpuType::add_int32)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add_int32, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 5u /* scalar */);
@@ -1641,9 +1647,16 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
         }
 #endif
     }
-    else if constexpr (OPERATION == SfpuType::prelu)
+    else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_prelu, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 0x3e800000u /* slope = 0.25f */);
+        // leaky_relu_tile runs on the Prelu op class.
+        constexpr std::uint32_t slope = OPERATION == SfpuType::prelu ? 0x3e800000u /* 0.25f */ : 0x3dcccccdu /* 0.1f */;
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr bool WHOLE_TILE = ITERATIONS == 32;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, slope); });
     }
     else if constexpr (OPERATION == SfpuType::rpow)
     {

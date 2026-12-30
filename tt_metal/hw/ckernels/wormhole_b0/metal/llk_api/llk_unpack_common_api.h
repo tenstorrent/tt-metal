@@ -110,7 +110,7 @@ inline void llk_unpack_wait_fp32_dest_acc(bool enable) {
  * @param new_operand Candidate operand id to switch to.
  * @return True if the src or dst data format differs between the operands.
  */
-inline bool should_reconfigure_cbs(std::uint32_t old_operand, std::uint32_t new_operand) {
+TT_ALWAYS_INLINE bool should_reconfigure_cbs(std::uint32_t old_operand, std::uint32_t new_operand) {
     return (unpack_src_format[old_operand] != unpack_src_format[new_operand]) ||
            (unpack_dst_format[old_operand] != unpack_dst_format[new_operand]);
 }
@@ -186,7 +186,7 @@ inline void llk_unpack_reconfig_data_format_srcb(const std::uint32_t srcb_new_op
  * @param  srca_new_operand    New srcA operand id to switch to.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format_srca(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format_srca(
     const std::uint32_t srca_old_operand, const std::uint32_t srca_new_operand) {
     std::uint32_t old_srca_operand_id = get_operand_id(srca_old_operand);
     std::uint32_t new_srca_operand_id = get_operand_id(srca_new_operand);
@@ -217,7 +217,7 @@ inline void llk_unpack_reconfig_data_format_srca(
  * @param  srcb_new_operand    New srcB operand id to switch to.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format_srcb(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format_srcb(
     const std::uint32_t srcb_old_operand, const std::uint32_t srcb_new_operand) {
     std::uint32_t old_srcb_operand_id = get_operand_id(srcb_old_operand);
     std::uint32_t new_srcb_operand_id = get_operand_id(srcb_new_operand);
@@ -253,6 +253,41 @@ inline void llk_unpack_reconfig_data_format(
 }
 
 /**
+ * Determine whether the unpacker's data format or face geometry must be reprogrammed when switching operands.
+ *
+ * @param old_operand Currently configured operand id.
+ * @param new_operand Candidate operand id to switch to.
+ */
+TT_ALWAYS_INLINE bool should_reconfigure_operand(const std::uint32_t old_operand, const std::uint32_t new_operand) {
+    return get_operand_face_r_dim(get_operand_id(old_operand)) != get_operand_face_r_dim(get_operand_id(new_operand)) ||
+           get_operand_num_faces(get_operand_id(old_operand)) != get_operand_num_faces(get_operand_id(new_operand)) ||
+           should_reconfigure_cbs(old_operand, new_operand);
+}
+
+/**
+ * Slow path of the conditional two-source reconfig below: runs the conditional reconfig of each source.
+ *
+ * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @tparam dim_stride_target   Dimension/stride programming target for the unpacker.
+ * @tparam skip_int8           Skip re-deriving the SrcUnsigned bit from the new format.
+ * @param  srca_old_operand    Currently configured srcA operand id.
+ * @param  srca_new_operand    New srcA operand id.
+ * @param  srcb_old_operand    Currently configured srcB operand id.
+ * @param  srcb_new_operand    New srcB operand id.
+ */
+template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
+inline void llk_unpack_reconfig_data_format_changed(
+    const std::uint32_t srca_old_operand,
+    const std::uint32_t srca_new_operand,
+    const std::uint32_t srcb_old_operand,
+    const std::uint32_t srcb_new_operand) {
+    llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
+        srca_old_operand, srca_new_operand);
+    llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
+        srcb_old_operand, srcb_new_operand);
+}
+
+/**
  * Conditionally reconfigure both srcA and srcB unpackers when switching operands (using the old
  * operands to decide whether reprogramming is needed) and refresh the zero-source flag.
  *
@@ -266,15 +301,21 @@ inline void llk_unpack_reconfig_data_format(
  * @param  srcb_new_operand    New srcB operand id.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format(
     const std::uint32_t srca_old_operand,
     const std::uint32_t srca_new_operand,
     const std::uint32_t srcb_old_operand,
     const std::uint32_t srcb_new_operand) {
-    llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
-        srca_old_operand, srca_new_operand);
-    llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
-        srcb_old_operand, srcb_new_operand);
+    // Inlined so that, without a stride target, a call whose compile-time operands match costs nothing.
+    if constexpr (dim_stride_target != p_dim_stride_target::IGNORE) {
+        llk_unpack_reconfig_data_format_changed<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
+            srca_old_operand, srca_new_operand, srcb_old_operand, srcb_new_operand);
+    } else if (
+        should_reconfigure_operand(srca_old_operand, srca_new_operand) ||
+        should_reconfigure_operand(srcb_old_operand, srcb_new_operand)) {
+        llk_unpack_reconfig_data_format_changed<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
+            srca_old_operand, srca_new_operand, srcb_old_operand, srcb_new_operand);
+    }
 }
 
 /**
@@ -299,7 +340,7 @@ inline void llk_unpack_reconfig_tile_shape_srca(const std::uint32_t srca_new_ope
  * @param srca_old_operand Currently configured srcA operand id.
  * @param srca_new_operand New srcA operand id to switch to.
  */
-inline void llk_unpack_reconfig_tile_shape_srca(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_tile_shape_srca(
     const std::uint32_t srca_old_operand, const std::uint32_t srca_new_operand) {
     SAN_HOOK(unsupported());
     const std::uint32_t old_srca_operand_id = get_operand_id(srca_old_operand);
@@ -334,7 +375,7 @@ inline void llk_unpack_reconfig_tile_shape_srcb(const std::uint32_t srcb_new_ope
  * @param srcb_old_operand Currently configured srcB operand id.
  * @param srcb_new_operand New srcB operand id to switch to.
  */
-inline void llk_unpack_reconfig_tile_shape_srcb(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_tile_shape_srcb(
     const std::uint32_t srcb_old_operand, const std::uint32_t srcb_new_operand) {
     SAN_HOOK(unsupported());
     const std::uint32_t old_srcb_operand_id = get_operand_id(srcb_old_operand);
