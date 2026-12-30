@@ -40,8 +40,12 @@ neither is a value passed_test can meaningfully bound.
 import torch
 from conftest import skip_for_quasar
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
-from helpers.format_config import DataFormat
-from helpers.golden_generators import round_to_dest_width
+from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
+    BF16_MANT_BITS,
+    round_mantissa_away,
+)
+from helpers.golden_generators import round_to_dest_width, truncate_to_bfloat16
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
@@ -85,7 +89,8 @@ ADDENDS = (0.0, 1e-6, 1e-5, 1.0)
 # 5% would accept a result off by an entire bf16 ULP many times over. These are measured
 # envelopes instead: the max relative error observed on BH p100a over the sweep below
 # (uniform(0.1, 4.0), all four addends, both dest_acc settings), with rtol set ~2.5x
-# above it so seed changes and the odd outlier lane stay inside.
+# above it so seed changes and the odd outlier lane stay inside. WH n300 measures the
+# same max_rel in every row.
 #
 #   body            output    measured max_rel   rtol used   vs 0.05 default
 #   SQRT_23-bits    Float32         1.3e-7         1e-6        50000x tighter
@@ -377,6 +382,43 @@ def test_sfpu_add_rsqrt_input_scale(
     ), (
         f"add_rsqrt input_scale mismatch (input_scale={input_scale}, approx={approx.name}, "
         f"dest_acc={dest_acc.name}, rtol={rtol})"
+    )
+
+
+@parametrize(
+    approx=[ApproximationMode.No, ApproximationMode.Yes],
+    typed_bf16_store=[False, True],
+)
+def test_sfpu_add_rsqrt_bf16_rounding(approx, typed_bf16_store):
+    """With a 16-bit Dest the functor stores y rounded to nearest, ties away, not truncated.
+
+    One bf16 step is inside every Float16_b rtol above, so a truncating store passes the main
+    sweep. Here the same bf16 input runs twice, packed to Float32 so the packer adds no rounding:
+    an FP32 Dest stores y as is (run A), a 16-bit Dest stores the functor's own
+    convert<vFloat16b>(Nearest) of it (run B). The rsqrt is the same in both, so B must be A
+    rounded, bit for bit.
+    """
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)
+    variant = dict(addend=1e-6, approx=approx, typed_bf16_store=typed_bf16_store)
+    fp32_cfg, fp32_src = _build_add_rsqrt(formats, DestAccumulation.Yes, **variant)
+    bf16_cfg, bf16_src = _build_add_rsqrt(formats, DestAccumulation.No, **variant)
+    # Build both before running either, as in the negative-guard test below.
+    fp32_cfg = TestConfig(**with_functional_defaults(fp32_cfg))
+    bf16_cfg = TestConfig(**with_functional_defaults(bf16_cfg))
+    fp32_cfg.prepare()
+    bf16_cfg.prepare()
+    unrounded, _ = _finish_add_rsqrt(fp32_cfg, fp32_src, formats, DestAccumulation.Yes)
+    stored, _ = _finish_add_rsqrt(bf16_cfg, bf16_src, formats, DestAccumulation.No)
+
+    stored_bits = stored.contiguous().view(torch.int32)
+    rounded_bits = round_mantissa_away(unrounded, BF16_MANT_BITS).view(torch.int32)
+    truncated_bits = truncate_to_bfloat16(unrounded).view(torch.int32)
+    differs = stored_bits != rounded_bits
+    truncated = differs & (stored_bits == truncated_bits)
+    assert not differs.any(), (
+        f"{int(differs.sum())}/{stored.numel()} lanes are not the FP32 Dest result rounded to "
+        f"nearest, ties away; {int(truncated.sum())} of them are that result truncated "
+        f"(approx={approx.name}, typed_bf16_store={typed_bf16_store})"
     )
 
 
