@@ -129,6 +129,25 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
                 "up_proj",
                 "down_proj",
             ), preset.name
+        if settings.model.provider == "hf" and preset.hf_config:
+            from ttml.formats.peft import lora_targets as check_peft_targets
+            from ttml.models import EmbeddingPlacement
+            from ttml.models.builder import _BUILTINS
+
+            model_type = settings.model.model_type or preset.hf_config.get("model_type")
+            config_cls, model_cls = _BUILTINS[model_type]
+            overrides: dict[str, object] = {}
+            if mesh.tp_strategy is not None:
+                overrides["tp_strategy"] = mesh.tp_strategy
+            if settings.model.embedding_placement is not None:
+                overrides["embedding_placement"] = EmbeddingPlacement.from_string(settings.model.embedding_placement)
+            elif mesh.tensor_parallel and model_type == "llama" and preset.hf_config.get("tie_word_embeddings") is True:
+                overrides["embedding_placement"] = EmbeddingPlacement.VocabParallel
+            model_cfg = config_cls.from_hf(dict(preset.hf_config), length, **overrides)
+            if mesh.tensor_parallel:
+                model_cfg.check_tensor_parallel(mesh.tp_size)
+            if preset.allowed_lora_targets is not None:
+                check_peft_targets(model_cls.hf_spec(model_cfg), preset.allowed_lora_targets)
         too_long = _job(
             preset.model_id,
             lora=preset.method == "lora",
