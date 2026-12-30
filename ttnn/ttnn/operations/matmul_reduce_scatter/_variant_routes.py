@@ -8,30 +8,35 @@ CALLABLE = 'matmul_reduce_scatter'
 BUCKETS = {
     'all': 'all',
     'all_s1': 'all_s1',
+    's1fix': 's1fix',
 }
-# The routing rule: every call runs the bucket of the leaf its features reach (no default). As code:
-#   if input_tensor.cols*input_tensor.rows > 13041499:
-#       return 'all'
-#   else:
-#       return 'all_s1'
-RULE = {'feature': 'input_tensor.cols*input_tensor.rows', 'gt': 13041499, 'then': {'bucket': 'all'}, 'else': {'bucket': 'all_s1'}}
+# The routing rule: one kernel. Every call runs s1fix (all_s1 with one-bucket all's planner rules and remainder fold,
+# the solo_04 strip path for small ring calls, and the Linear packet rules; edited by hand, not by eval/perf_buckets.py).
+# all and all_s1 stay selectable with variant=.
+RULE = {'bucket': 's1fix'}
 # perf case -> the bucket RULE sends it to (for reading; RULE decides)
 CASES = {
-    'deepseek_v3_o_proj': 'all_s1',
-    'deepseek_v3_q_a_proj': 'all_s1',
-    'glm53_dense_ffn_down': 'all_s1',
-    'glm53_dense_ffn_down_packed2': 'all_s1',
-    'glm53_dense_ffn_down_packed4': 'all_s1',
-    'glm53_o_proj': 'all_s1',
-    'glm53_q_a_proj_rows': 'all_s1',
-    'glm53_qkv_a_rows': 'all_s1',
-    'kimi_k27_dflash_fc': 'all_s1',
-    'kimi_k31_o_proj': 'all_s1',
-    'kimi_k31_q_a_proj_rows': 'all_s1',
-    'kimi_k31_qkv_a_rows': 'all_s1',
-    'kimi_k3_dense_ffn_down_packed4_ring': 'all',
-    'kimi_k3_dense_ffn_down_ring': 'all_s1',
-    'kimi_k3_kda_o_proj_ring': 'all_s1',
-    'mimo_v26_flash_mlp_down': 'all_s1',
-    'mimo_v26_flash_o_proj': 'all_s1',
+    'deepseek_v3_o_proj': 's1fix',
+    'deepseek_v3_q_a_proj': 's1fix',
+    'glm53_dense_ffn_down': 's1fix',
+    'glm53_dense_ffn_down_packed2': 's1fix',
+    'glm53_dense_ffn_down_packed4': 's1fix',
+    'glm53_o_proj': 's1fix',
+    'glm53_q_a_proj_rows': 's1fix',
+    'glm53_qkv_a_rows': 's1fix',
+    'kimi_k27_dflash_fc': 's1fix',
+    'kimi_k31_o_proj': 's1fix',
+    'kimi_k31_q_a_proj_rows': 's1fix',
+    'kimi_k31_qkv_a_rows': 's1fix',
+    'kimi_k3_dense_ffn_down': 's1fix',
+    'kimi_k3_dense_ffn_down_packed4': 's1fix',
+    'kimi_k3_dense_ffn_down_packed4_ring': 's1fix',
+    'kimi_k3_dense_ffn_down_ring': 's1fix',
+    'kimi_k3_dspark_fc': 's1fix',
+    'kimi_k3_kda_o_proj': 's1fix',
+    'kimi_k3_kda_o_proj_ring': 's1fix',
+    'kimi_k3_o_proj': 's1fix',
+    'kimi_k3_q_a_proj': 's1fix',
+    'mimo_v26_flash_mlp_down': 's1fix',
+    'mimo_v26_flash_o_proj': 's1fix',
 }
