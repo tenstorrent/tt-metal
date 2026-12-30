@@ -829,6 +829,7 @@ def test_matmul_syncfull_bfp8_non_reuse_a(math_fidelity, formats, dest_acc, dims
             DEST_SYNC(DestSync.Full),
             THROTTLE_LEVEL(),
             MATMUL_ROW_MOP(),
+            MATMUL_IN0_OWN_SLOT(),  # in0 and in1 share one format
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
