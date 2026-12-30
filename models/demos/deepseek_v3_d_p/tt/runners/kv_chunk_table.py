@@ -657,6 +657,16 @@ def _build_and_serialize_merged_kv_chunk_table(
         configs[window_name] = cfg
     table = disagg.KvChunkAddressTable(configs)
 
+    # Every block-cyclic cache shares one layout.
+    block_cyclic = dict(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        seq_len=seq_len,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis if kv_dedup else None,
+        num_users=num_users,
+        chunk_size_global=chunk_size_global,
+    )
     for name, cache, head_idx in entries:
         cfg, config_id = configs[name], table.config_id_of(name)
         if head_idx is None:  # MLA/kimi block-cyclic model cache
@@ -665,13 +675,8 @@ def _build_and_serialize_merged_kv_chunk_table(
             populate_kv_chunk_address_table_block_cyclic(
                 lookup_table=table,
                 config=cfg,
-                mesh_device=mesh_device,
-                mesh_shape=mesh_shape,
-                seq_len=seq_len,
-                sp_axis=sp_axis,
                 tt_kvpe_cache=cache,
                 chunk_size_bytes=cfg.chunk_size_bytes,
-                num_users=num_users,
                 config_id=config_id,
                 stage_layout=layout_of[name],
                 layer_rows=(
@@ -679,9 +684,8 @@ def _build_and_serialize_merged_kv_chunk_table(
                     if name == index_config_name
                     else (kvpe_layer_rows if name == kvpe_config_name else None)
                 ),
-                tp_axis=tp_axis if kv_dedup else None,
                 alias_rows=kvpe_alias_rows if name == kvpe_config_name else None,
-                chunk_size_global=chunk_size_global,
+                **block_cyclic,
             )
         else:  # one global kv-head of the drafter's K or V cache
             populate_kv_chunk_address_table_dflash(
@@ -722,17 +726,11 @@ def _build_and_serialize_merged_kv_chunk_table(
             populate_kv_chunk_address_table_block_cyclic(
                 lookup_table=table,
                 config=configs[DFLASH_LATENT_CONFIG_NAME],
-                mesh_device=mesh_device,
-                mesh_shape=mesh_shape,
-                seq_len=seq_len,
-                sp_axis=sp_axis,
                 tt_kvpe_cache=None,
                 chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
-                num_users=num_users,
                 config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
                 stage_layout=dflash_latent["stage_layout"],
-                chunk_size_global=chunk_size_global,
-                tp_axis=tp_axis if kv_dedup else None,
+                **block_cyclic,
             )
 
     for name, (kind, spec) in kda_configs.items():
@@ -766,17 +764,11 @@ def _build_and_serialize_merged_kv_chunk_table(
         populate_kv_chunk_address_table_block_cyclic(
             lookup_table=replica,
             config=cfg,
-            mesh_device=mesh_device,
-            mesh_shape=mesh_shape,
-            seq_len=seq_len,
-            sp_axis=sp_axis,
             tt_kvpe_cache=caches[0][1],
             chunk_size_bytes=cfg.chunk_size_bytes,
-            num_users=num_users,
             config_id=0,
             stage_layout=[dict(kvpe_restore_stage, first_layer=0)],
-            tp_axis=tp_axis if kv_dedup else None,
-            chunk_size_global=chunk_size_global,
+            **block_cyclic,
         )
         table.add_restore_replica(table.config_id_of(kvpe_config_name), kvpe_restore_stage["first_layer"], replica)
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

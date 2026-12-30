@@ -649,6 +649,7 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
         kv_table_layer_rows=lambda layouts: TtPrefillRuntime.kv_table_layer_rows(runtime, layouts),
     )
     runtime._dflash_table_args = lambda *a: TtPrefillRuntime._dflash_table_args(runtime, *a)
+    runtime._kv_table_args = lambda *a: TtPrefillRuntime._kv_table_args(runtime, *a)
     path = TtPrefillRuntime.build_kv_chunk_table(runtime, caches, str(tmp_path / "ml4.pb"), stage_layouts=stage_layouts)
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
 

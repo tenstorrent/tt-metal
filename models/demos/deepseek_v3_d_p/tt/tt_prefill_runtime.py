@@ -3020,8 +3020,24 @@ class TtPrefillRuntime:
 
         # The table must describe the SAME layout the caches were allocated with and the write op produced.
         return build_and_serialize_kv_chunk_table(
+            **self._kv_table_args(kv_caches, path),
+            dflash_caches=dflash_caches,
+            dflash_spec=dflash_spec,
+            dflash_first_layer=dflash_first_layer,
+            first_layer_idx=first_layer_idx,
+            num_my_layers=num_my_layers,
+            stage_layouts=stage_layouts,
+            layer_rows=self.kv_table_layer_rows(stage_layouts),
+            index_layer_ids=index_layer_ids,
+            kvpe_alias_rows=kvpe_alias_rows,
+        )
+
+    def _kv_table_args(self, kv_caches: MlaKvCaches, path: str) -> dict:
+        """The ``build_and_serialize_kv_chunk_table`` arguments that follow from the caches' allocation alone."""
+        return dict(
             mesh_device=self.mesh_device,
             kvpe_cache=kv_caches.kvpe,
+            index_kv_cache=kv_caches.index,
             seq_len=self.config.max_seq_len,
             num_layers=self.config.num_layers,
             mesh_shape=self.config.mesh_shape,
@@ -3032,16 +3048,6 @@ class TtPrefillRuntime:
             cache_num_users=self.config.cache_num_users,
             chunk_size_global=self.config.chunk_size,  # block-cyclic period (prefill chunk size)
             path=path,
-            index_kv_cache=kv_caches.index,
-            dflash_caches=dflash_caches,
-            dflash_spec=dflash_spec,
-            dflash_first_layer=dflash_first_layer,
-            first_layer_idx=first_layer_idx,
-            num_my_layers=num_my_layers,
-            stage_layouts=stage_layouts,
-            layer_rows=self.kv_table_layer_rows(stage_layouts),
-            index_layer_ids=index_layer_ids,
-            kvpe_alias_rows=kvpe_alias_rows,
         )
 
     def _dflash_table_args(self, stage_layouts, n_block_cyclic: int):

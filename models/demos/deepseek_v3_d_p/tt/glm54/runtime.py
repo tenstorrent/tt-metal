@@ -160,18 +160,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         level1 = len(layers.mla) + len(layers.window) - self.config.mtp_levels
         aliases = mtp_alias_rows(level1, self.config.mtp_levels, self.config.mtp_ack_levels)
         return build_and_serialize_kv_chunk_table(
-            mesh_device=self.mesh_device,
-            kvpe_cache=kv_caches.kvpe,
-            index_kv_cache=kv_caches.index,
-            seq_len=self.config.max_seq_len,
-            num_layers=self.config.num_layers,
-            mesh_shape=self.config.mesh_shape,
-            sp_axis=self.config.sp_axis,
-            tp_axis=self.config.tp_axis,
-            num_users=self.config.num_users,
-            cache_num_users=self.config.cache_num_users,
-            chunk_size_global=self.config.chunk_size,
-            path=path,
+            **self._kv_table_args(kv_caches, path),
             stage_layouts=[mla, index],
             layer_rows=layers.mla,
             index_layer_ids=layers.index,
