@@ -1180,6 +1180,12 @@
         models/tt_dit/tests/models/ideogram4/test_perf_ideogram4.py \
         models/tt_dit/tests/models/ideogram4/test_serving_ideogram4.py \
         -k "bh_galaxy_sp8tp4"
+    # Scratch: unwarmed sizes through the shipped 4x8 preset, all layers.
+    TT_METAL_CACHE="${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}" IDEOGRAM_SCRATCH_MESH=4x8 IDEOGRAM_SCRATCH_LAYERS=34 \
+      IDEOGRAM_SCRATCH_MAX_TOKENS=1 IDEOGRAM_SCRATCH_WARMUP=1 \
+      mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m pytest --timeout 3600 -rs -s \
+        models/tt_dit/tests/models/ideogram4/test_scratch_ideogram4_first_request.py
   model: ideogram-4
   model_family: Ideogram
   skus:
