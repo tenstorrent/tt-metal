@@ -124,12 +124,12 @@ def _shape_param_tables(doctree: nodes.document) -> int:
     the first two. The other columns (such as a kernel API table's data type,
     valid range and required flag) go on a line of their own, each with its
     header label. Breathe puts a table's header row in a ``thead``. On a
-    function with one table, an "Argument | Description" header is dropped, so
-    it does not read as a parameter named "Argument". Every other header stays:
-    a "Template Parameter" header is the only label of its table's rows, a
-    "Param Type | Name | Description" header labels the name and description
-    columns, and on a function with several tables the headers tell the tables
-    apart.
+    function with one table, a header whose name column is labelled "Argument"
+    or "Name" is dropped, so it does not read as a parameter of that name (a
+    "Param Type" table's rows show their param type with the other columns).
+    Every other header stays: a "Template Parameter" header is the only label of
+    its table's rows, and on a function with several tables the headers tell
+    the tables apart.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
@@ -149,16 +149,16 @@ def _shape_param_tables(doctree: nodes.document) -> int:
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
                     continue
-                if (
-                    isinstance(row.parent, nodes.thead)
-                    and len(tables) == 1
-                    and cells[0].astext().strip().lower() == "argument"
-                ):
-                    continue
                 if max(name_index, desc_index) < len(cells):
                     row_name, row_desc = name_index, desc_index
                 else:
                     row_name, row_desc = 0, 1
+                if (
+                    isinstance(row.parent, nodes.thead)
+                    and len(tables) == 1
+                    and cells[row_name].astext().strip().lower() in ("argument", "name")
+                ):
+                    continue
                 name_cell, desc_cell = cells[row_name], cells[row_desc]
 
                 paragraph = nodes.paragraph(classes=["tt-api-param-row"])
