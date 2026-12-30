@@ -34,14 +34,6 @@ from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, from_torch, unflatten
 from .attention_wan import WanAttention
 
-_ABS = ttnn.UnaryWithParam(ttnn.UnaryOpType.ABS)
-
-
-def _binary_abs(x: ttnn.Tensor) -> ttnn.Tensor:
-    """``|x|`` from a binary op with a fused ABS, which has one program for every row count. The
-    program of ``ttnn.abs`` on a DRAM tensor depends on its pages per core."""
-    return ttnn.add(x, 0.0, activations=[_ABS])
-
 
 class WanTransformerBlock(Module):
     def __init__(
@@ -846,9 +838,8 @@ class WanTransformer3DModel(Module):
         )
         # Block outputs may live in CCL ping-pong buffers; take a private copy so the value
         # survives the middle blocks (needed for the Bn residual in `cache_body`). With a row
-        # capacity, an `add` of zero copies it (only -0.0 becomes +0.0), and |x| comes from an ABS
-        # fused into a binary op. Binary programs don't key on the row count, but `clone` does, and
-        # so do unary ops on DRAM, whose read flow depends on the pages per core.
+        # capacity, an `add` of zero copies it (only -0.0 becomes +0.0), since `clone` builds a
+        # program per row count and binary ops don't.
         spatial_1BND = ttnn.clone(spatial_1BND) if self.row_capacity is None else ttnn.add(spatial_1BND, 0.0)
 
         fn_residual_1BND = ttnn.subtract(spatial_1BND, spatial_0_1BND)
@@ -856,12 +847,8 @@ class WanTransformer3DModel(Module):
         if valid_11N1 is not None:
             fn_residual_1BND = ttnn.multiply(fn_residual_1BND, valid_11N1)
 
-        if self.row_capacity is None:
-            diff_1BND = ttnn.abs(ttnn.subtract(fn_residual_1BND, prev_fn_residual_1BND))
-            abs_1BND = ttnn.abs(fn_residual_1BND)
-        else:
-            diff_1BND = ttnn.subtract(fn_residual_1BND, prev_fn_residual_1BND, activations=[_ABS])
-            abs_1BND = _binary_abs(fn_residual_1BND)
+        diff_1BND = ttnn.abs(ttnn.subtract(fn_residual_1BND, prev_fn_residual_1BND))
+        abs_1BND = ttnn.abs(fn_residual_1BND)
         if self.row_capacity is not None:
             # `ttnn.sum` builds a program per row count, so the sums are row sums from a matmul,
             # added up on the host.
@@ -883,7 +870,7 @@ class WanTransformer3DModel(Module):
         column, whose config doesn't depend on the row count, so one program serves every length.
         ``absolute`` says ``x`` is already non-negative."""
         if not absolute:
-            x_1BND = _binary_abs(x_1BND)
+            x_1BND = ttnn.abs(x_1BND)
         d_local = x_1BND.padded_shape[-1]
         ones = self._ones_columns.get(d_local)
         if ones is None:

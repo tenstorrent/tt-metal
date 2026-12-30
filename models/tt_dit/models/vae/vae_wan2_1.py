@@ -35,6 +35,7 @@ from ...utils.conv3d import (
     count_convs,
     get_conv3d_config,
 )
+from ...utils.size_free_programs import size_free_eltwise_programs
 from ...utils.substate import pop_substate, rename_substate
 from ...utils.tensor import (
     fast_device_to_host,
@@ -158,9 +159,7 @@ def _rms_norm(norm: RMSNorm, x: ttnn.Tensor, compute_kernel_config, *, runtime_s
     finally:
         norm.fused_activation = activation
     if activation is not None:
-        # A SiLU fused into an `add` of zero gives the same bits. The program of `ttnn.silu` on a DRAM
-        # tensor depends on its pages per core, and binary programs don't key on the row count.
-        x = ttnn.add(x, 0.0, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)])
+        x = ttnn.silu(x)
     return _to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True) if row_major else x
 
 
@@ -1840,6 +1839,7 @@ class WanDecoder(Module):
         tt_latents_BTHWC, logical_w = conv_pad_width(tt_latents_BTHWC, self.parallel_config.width_parallel.factor)
         return tt_latents_BTHWC, logical_h, logical_w
 
+    @size_free_eltwise_programs(_runtime_shape)
     def forward(
         self,
         z_BTHWC: ttnn.Tensor,
@@ -1915,6 +1915,7 @@ class WanDecoder(Module):
         output_BCTHW = ttnn.to_layout(output_BCTHW, ttnn.ROW_MAJOR_LAYOUT)
         return (output_BCTHW, new_logical_h, new_logical_w)
 
+    @size_free_eltwise_programs(_runtime_shape)
     def forward_chunks(
         self, z_BTHWC: ttnn.Tensor, logical_h: int, *, t_chunk_size: int | None = 1, logical_w: int = 0
     ) -> Iterator[tuple[ttnn.Tensor, int, int]]:
@@ -2258,6 +2259,7 @@ class WanEncoder(Module):
         self._conv_idx = [0]
         self._feat_cache = [None] * self.cached_conv_count
 
+    @size_free_eltwise_programs(_runtime_shape)
     def forward(
         self,
         x_BTHWC: ttnn.Tensor,
