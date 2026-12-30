@@ -406,8 +406,13 @@ void device_setup() {
     // enable_power_management();
 
 #ifdef ARCH_BLACKHOLE
-    // Disable DEST CG
-    *((volatile uint32_t*)RISCV_DEBUG_REG_DEST_CG_CTRL) = 0;
+    // Dst clock gating on: the 24 Dst clock gaters enabled with hysteresis 1, the register's reset value.
+    // Written explicitly rather than left at reset, because the register survives a Tensix soft reset: earlier
+    // firmware wrote 0 here, and that 0 would otherwise persist until a chip reset. Writes of the low halves of
+    // Dst32b rows with a 16-bit Dst configured (MOVA2D/MOVB2D UseDst32bLo with neither Fp32_enabled nor
+    // INT8_math_enabled set) can be lost with the gaters on; the LLKs set INT8_math_enabled around those moves
+    // (see llk_math_transpose_dest.h).
+    *((volatile uint32_t*)RISCV_DEBUG_REG_DEST_CG_CTRL) = 0xFFFFFF01;
 #endif
 
     WRITE_REG(RISCV_TDMA_REG_CLK_GATE_EN, 0x3f);  // Enable clock gating

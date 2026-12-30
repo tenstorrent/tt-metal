@@ -70,7 +70,7 @@ inline __attribute__((always_inline)) void srcb_half_into_dest(const std::uint32
 
 // Write the SrcB halves back into 32-bit Dest with broadcast B, Rows rows at dest_base + each of Offsets: hi16 with
 // SrcA=Tf32, then lo16 with SrcA=Float32 and Fp32 dest mode off (BH HW bug: MOVB2D DEST_32B_LOW is ignored while it
-// is on), then Fp32 dest mode back on.
+// is on) and INT8_math_enabled on (Dst clock-gating erratum), then both restored.
 template <move::Broadcast B, move::RowCount Rows, std::uint32_t... Offsets>
 inline __attribute__((always_inline)) void broadcast_srcb_into_dest(const std::uint32_t dest_base)
 {
@@ -79,7 +79,16 @@ inline __attribute__((always_inline)) void broadcast_srcb_into_dest(const std::u
 
     set_fp32_enabled<0>();
     set_srca_format<DataFormat::Float32>();
+    // The lo16 MOVB2Ds run with INT8_math_enabled set: with Fp32_enabled and INT8_math_enabled both clear they are
+    // clocked like Dst16b accesses, and with the Dst clock gaters on (RISCV_DEBUG_REG_DEST_CG_CTRL, on from reset)
+    // their writes outside the clocked quarter of Dst are lost (MOVB2D.md, ClockGating.md). Per the Blackhole
+    // MOVB2D functional model INT8_math_enabled only forces Use8bExponent (already true for SrcA = Float32) and
+    // selects the Dst32b row-valid bits, so the data written is unchanged (the bits 17:16 clear is Quasar-only).
+    // TODO: needs a silicon bit-exact test of the 32-bit unpack-to-dest ROW / SCALAR / COL broadcasts at every
+    // Dst tile index with the Dst gaters on.
+    set_int8_math_for_dst32b_lo();
     (srcb_half_into_dest<B, Rows, true>(dest_base + Offsets), ...);
+    restore_int8_math_after_dst32b_lo();
 
     set_fp32_enabled<1>();
 }

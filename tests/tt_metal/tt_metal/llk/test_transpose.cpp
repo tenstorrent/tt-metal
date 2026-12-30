@@ -66,6 +66,8 @@ struct TransposeConfig {
     bool dst_full_sync_en = false;
     bool unpack_to_dest = false;
     bool reconfig_srca = false;
+    // Dst tile index transpose_tile writes and pack_tile reads (transpose_wh.cpp only).
+    std::uint32_t dst_index = 0;
 };
 
 // Tiled dimensions derived from a 4-D NCHW tensor shape, with shared validation.
@@ -264,6 +266,10 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     }
     if (test_config.reconfig_srca) {
         compute_defines.emplace("RECONFIG_SRCA", "1");
+    }
+    if (test_config.dst_index != 0) {
+        TT_FATAL(!test_config.transpose_dest, "dst_index is only supported by transpose_wh.cpp");
+        compute_defines.emplace("TRANSPOSE_DST_INDEX", std::to_string(test_config.dst_index));
     }
 
     const char* compute_kernel_path = test_config.transpose_dest
@@ -515,6 +521,30 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat16b) {
             .data_format = tt::DataFormat::Float16_b,
             .dst_full_sync_en = dst_full_sync_en,
             .unpack_to_dest = true,
+        };
+        unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
+    }
+}
+
+// Blackhole Dst clock-gating erratum regression: transpose_tile of Float32 (unpack-to-dest, fp32 Dst, half sync)
+// into every Dst tile of a half-sync bank. The 32-bit transpose_dest writes the low 16 bits of each datum with
+// MOVA2D(DEST_32B_LOW) under Fp32_enabled = 0; unless INT8_math_enabled is set around those moves they are clocked
+// like Dst16b accesses, and with the Dst clock gaters on (RISCV_DEBUG_REG_DEST_CG_CTRL at its reset value) the
+// writes to Dst tiles 2 and 3 were lost on silicon (every datum's low 16 bits). Random Float32 data with
+// non-zero low halves, exact word compare against the host transpose.
+TEST_F(LLKBlackholeSingleCardFixture, TensixComputeTransposeWHFloat32DstIndexHalfSync) {
+    for (const std::uint32_t dst_index : {0u, 1u, 2u, 3u}) {
+        SCOPED_TRACE("dst_index=" + std::to_string(dst_index));
+        unit_tests::compute::transpose::TransposeConfig test_config = {
+            .short_init = false,
+            .transpose_dest = false,
+            .single_tile_size = constants::TILE_HW * sizeof(std::uint32_t),
+            .shape = {1, 2, 64, 64},
+            .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
+            .data_format = tt::DataFormat::Float32,
+            .dst_full_sync_en = false,
+            .unpack_to_dest = true,
+            .dst_index = dst_index,
         };
         unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
     }

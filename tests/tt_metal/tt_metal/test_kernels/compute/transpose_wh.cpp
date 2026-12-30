@@ -10,6 +10,13 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// Dst tile index the tile is transposed into and packed from. Non-zero indices exercise the Dst rows beyond the
+// first tile (e.g. fp32 Dst tiles 2 and 3 of a half-sync bank, rows 128+ of Dst32b, hit by the Blackhole Dst
+// clock-gating erratum on the DEST_32B_LOW moves of the 32-bit transpose_dest).
+#ifndef TRANSPOSE_DST_INDEX
+#define TRANSPOSE_DST_INDEX 0
+#endif
+
 void kernel_main() {
     constexpr uint32_t NHtWt = get_arg(args::NHtWt);
     DataflowBuffer dfb_in(dfb::in);
@@ -40,11 +47,11 @@ void kernel_main() {
         dfb_out.reserve_back(1);
 
         tile_regs_acquire();
-        transpose_tile(dfb::in, 0, 0);
+        transpose_tile(dfb::in, 0, TRANSPOSE_DST_INDEX);
         tile_regs_commit();
 
         tile_regs_wait();
-        pack_tile(0, dfb::out);
+        pack_tile(TRANSPOSE_DST_INDEX, dfb::out);
         tile_regs_release();
 
         dfb_in.pop_front(1);

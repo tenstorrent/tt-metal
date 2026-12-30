@@ -1852,9 +1852,9 @@ inline void fused_step_group(const bool ascending)
 // Tensix instruction count of transpose_dest_face_32b. Nothing checks this: the count is hand maintained,
 // and if the two ever disagree the recording captures the wrong number of instructions and every replayed
 // face is wrong. Re-count when editing transpose_dest_face_32b.
-// 5 x RMWCIB (both CFG fields are single-byte masks, so one instruction each) + 8 x MOVD2B + 2 x TRNSPSRCB
+// 7 x RMWCIB (all three CFG fields are single-byte masks, so one instruction each) + 8 x MOVD2B + 2 x TRNSPSRCB
 // + 4 x MOVB2A + 4 x MOVB2D + 2 x MOVA2D.
-constexpr std::uint32_t transpose_face_body_len = 25;
+constexpr std::uint32_t transpose_face_body_len = 27;
 
 // Transpose one 16x16 face of 32-bit Dst data at `dst_offset` from RWC.Dst. The final MOVA2D uses
 // `last_addr_mod`: ADDR_MOD_7 (the default) leaves RWC.Dst alone, the absolute-offset form for the
@@ -1896,8 +1896,13 @@ inline void transpose_dest_face_32b()
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(0);
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Float32));
 
+    // INT8_math_enabled around the DEST_32B_LOW MOVA2Ds: without it (and with Fp32_enabled = 0) they are clocked
+    // like Dst16b accesses, and with the Dst clock gaters on their writes outside the clocked quarter of Dst are
+    // lost (Blackhole erratum, see ckernel::math::_set_int8_math_for_dst32b_lo_).
+    ckernel::math::_set_int8_math_for_dst32b_lo_();
     TTI_MOVA2D(1, 0, ADDR_MOD_7, p_mova2d::MOV_8_ROWS, dst_offset + 0);
     TTI_MOVA2D(1, 8, last_addr_mod, p_mova2d::MOV_8_ROWS, dst_offset + 8);
+    ckernel::math::_restore_int8_math_after_dst32b_lo_();
 
     // Restore Fp32_enabled=1 for subsequent 32-bit Dst access
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(1);

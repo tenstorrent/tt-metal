@@ -208,6 +208,20 @@ inline __attribute__((always_inline)) void reconfig_int8_math_enabled(const bool
     // (Wormhole's twin uses WAIT_SFPU because there the reconfig also rewrites the SFPU-read SrcB format.)
     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0>(int8_math_enabled);
+    ckernel::math::int8_math_enabled_hw = int8_math_enabled ? 1u : 0u;
+}
+
+// Bracket for MOVA2D/MOVB2D UseDst32bLo moves under a 16-bit Dst configuration (Fp32_enabled = 0); see
+// ckernel::math::_set_int8_math_for_dst32b_lo_ for the erratum. The restore writes back the value the math
+// thread last configured.
+inline void set_int8_math_for_dst32b_lo()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0, 1>();
+}
+
+inline void restore_int8_math_after_dst32b_lo()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0>(ckernel::math::int8_math_enabled_hw);
 }
 
 } // namespace hal_lib
