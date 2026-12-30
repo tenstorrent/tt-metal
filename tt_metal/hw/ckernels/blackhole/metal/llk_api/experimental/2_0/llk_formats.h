@@ -59,8 +59,8 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
 
 /**
  * (internal) True iff the operand's REGISTER format (after fp32-dest-acc rebias) is 32-bit and must take
- * the unpack-to-dest A2D path. Shared by unary bcast and transpose so the same infer+is_32bit check is
- * not spelled twice.
+ * the unpack-to-dest A2D path. Called by llk_src_path_format and llk_direct_path_format below (and, through the
+ * former, by llk_transpose_supported), so the same infer+is_32bit check is spelled once.
  */
 template <DataFormat Format, bool is_fp32_dest_acc_en>
 constexpr bool is_unpack_to_dest() {
@@ -85,6 +85,13 @@ constexpr bool llk_src_path_format() {
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_direct_path_format() {
     return is_unpack_to_dest<F, is_fp32_dest_acc_en>();
+}
+
+// 2.0 transpose_init / transpose_tile / transpose_block (the unpacker transposes on the way into SrcA): any Src-path
+// format.
+template <DataFormat F, bool is_fp32_dest_acc_en>
+constexpr bool llk_transpose_supported() {
+    return llk_src_path_format<F, is_fp32_dest_acc_en>();
 }
 
 // Tile shapes the datapath handles for format F: sub-32-row (partial-height) block-float tiles produce garbage.

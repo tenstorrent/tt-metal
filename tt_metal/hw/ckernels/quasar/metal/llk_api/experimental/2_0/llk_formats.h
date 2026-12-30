@@ -76,6 +76,13 @@ constexpr bool llk_direct_path_format() {
     return is_fp32_dest_acc_en && F == DataFormat::Float32;
 }
 
+// 2.0 transpose_init / transpose_tile / transpose_block: no format. The 2.0 unpack-A init here does not program the
+// unpacker's transpose, so the build stops instead of the kernel copying its tiles untransposed.
+template <DataFormat F, bool is_fp32_dest_acc_en>
+constexpr bool llk_transpose_supported() {
+    return false;
+}
+
 // Tile shapes: every legal tile shape (each op's LLK init checks its own limits, e.g. 32x32 only).
 template <DataFormat F, TensorShape S>
 constexpr bool llk_tile_supported() {

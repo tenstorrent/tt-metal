@@ -90,7 +90,7 @@ ALWI void binary_tile(
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
  */
 // clang-format on
@@ -107,7 +107,7 @@ ALWI void add_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
  */
 // clang-format on
@@ -124,7 +124,7 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Ignored for mul on Blackhole (ELWMUL never accumulates); Quasar accumulates | bool | N/A | False |
  */
 // clang-format on
