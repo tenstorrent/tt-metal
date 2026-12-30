@@ -106,8 +106,8 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     states = [json.loads((tmp_path / f"ckpt-step-{s}" / "trainer_state.json").read_text()) for s in (every, steps)]
     assert all(s["val_loss"] is not None and math.isfinite(s["val_loss"]) for s in states), states
     assert (
-        states[1]["val_loss"] < states[0]["val_loss"]
-    ), f"val_loss did not fall: step {every}={states[0]['val_loss']:.4f}, step {steps}={states[1]['val_loss']:.4f}"
+        states[1]["val_loss"] < 0.5 * states[0]["val_loss"]
+    ), f"val_loss did not drop by >50%: step {every}={states[0]['val_loss']:.4f}, step {steps}={states[1]['val_loss']:.4f}"
     adapter = tmp_path / f"ckpt-step-{steps}"
     assert json.loads((adapter / "dataset_metadata.json").read_text()) == {"dataset_loader": "SST2"}
 
@@ -116,7 +116,14 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     expected = hf_merged - hf_base
     vocab = expected.shape[-1]
     assert np.isfinite(moved[:, :vocab]).all() and np.isfinite(expected).all()
+    base_norm = float(np.linalg.norm(hf_base))
     denom = float(np.linalg.norm(expected))
-    assert denom > 0.0, "adapter produced zero logit delta in peft reference"
+    assert (
+        denom > 1e-2 * base_norm
+    ), f"adapter logit delta too small to compare: ||delta||={denom:.4g}, ||base||={base_norm:.4g}"
     error = float(np.linalg.norm(moved[:, :vocab] - expected) / denom)
+    print(
+        f"SST-2 LoRA e2e: val_loss {states[0]['val_loss']:.4f} -> {states[1]['val_loss']:.4f}, "
+        f"||delta||/||base||={denom / base_norm:.4f}, rel_delta_err={error:.4f}"
+    )
     assert error < MAX_DELTA_ERROR, f"the adapter's effect is {error:.1%} off the peft merge's"

@@ -27,10 +27,10 @@ finally:
 
 ## Config
 
-A run's config follows the YAML layout `train.py` and the GRPO examples read: `training_config`, `device_config`
+A run's config follows a subset of the YAML layout `train.py` and the GRPO examples read: `training_config`, `device_config`
 (read with `ttml.common.config.DeviceConfig`), and `transformer_config` (or the file `training_config.model_config`
 names), matching `TrainingConfig`'s defaults for shared keys (except `max_steps`/`num_epochs`, where at least one is
-required). The strategy is the block `training_config` holds: `sft_config` for supervised fine-tuning, which holds what
+required, and `validation_batch_size`, which defaults to `batch_size`). The strategy is the block `training_config` holds: `sft_config` for supervised fine-tuning, which holds what
 the shared blocks have no key for. Unknown keys are refused at the top level and in `training_config`, inline
 `transformer_config`, `device_config`, and `sft_config`; `ttml.jobs.read_config(config)` reads and checks the whole
 config with no device.
@@ -88,6 +88,8 @@ combined with inline `transformer_config`) have their from-scratch size keys ign
 | The optimizer | `training_config.optimizer.type` + its keys | ttml's (`AdamW`, `SGD`, ...) | `ttml.optimizers.register_optimizer(type, creator)` |
 
 `setup` looks every name up before a device opens; an unknown one is refused with the registered names.
+`register_model_provider`, `register_dataset_provider`, and `register_loss` are provisional while `#71311`, `#71312`,
+and `#71313` finalize the layer-level registries.
 
 ### The model
 
@@ -99,8 +101,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
   returns a `ModelProvider`: its `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf` (and
   optionally `vocab_size` for pre-device token-ID bounds checks).
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
-  LoRA), the base model, its `hf_spec`, and `hf_source_dir` (which the `peft` and `hf` formats need to export weights
-  and copy `config.json`/tokenizer files; without them a run saves `tt` checkpoints).
+  LoRA), the base model, its `hf_spec` (which the `peft` and `hf` formats need to export weights; without it a run
+  saves `tt` checkpoints), and optionally `hf_source_dir` (which the `hf` format uses to copy `config.json` and
+  tokenizer files alongside the exported weights).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
@@ -198,7 +201,7 @@ class MyLossOptions(Block):
 
 
 def build_my_data(options, tokenizer, max_len):
-    return InMemoryProvider(load(options, tokenizer))
+    return InMemoryProvider(load(tokenizer))
 
 
 build_my_data.Options = EmptyOptions
@@ -227,8 +230,8 @@ training_config:
   sft_config:
     model: {provider: store}
     lora: {...}
-    data: {provider: my_data, options: {...}}
-    loss: {type: my_loss, options: {...}}
+    data: {provider: my_data}
+    loss: {type: my_loss, options: {margin: 0.1}}
 transformer_config: {max_sequence_length: 512}
 ```
 
