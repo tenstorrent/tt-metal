@@ -149,7 +149,7 @@ template <bool IS_FP32, class Config = ClampedSiluGluConfigDsV4>
 struct ClampedSiluGluMath {
     using value_type = sfpi::vFloat;
 
-    // _sfpu_sigmoid_'s own init: it owns the Prgm0 requirement noted above.
+    // sigmoid_init programs the Prgm0 constant noted above.
     static void init_op() { sigmoid_init<false /*APPROXIMATION_MODE*/>(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat gate, sfpi::vFloat up) {
@@ -161,8 +161,16 @@ struct ClampedSiluGluMath {
         gate = sfpi::min(gate, limit);
         up = sfpi::clamp(up, -limit, limit);
 
-        // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value.
-        sfpi::vFloat result = gate * _sfpu_sigmoid_<IS_FP32>(gate) * up;
+        // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value. It keeps its scale until the
+        // multiplication by up, as in calculate_clamped_silu_glu.
+        sfpi::vFloat result;
+        if constexpr (IS_FP32) {
+            result = _sfpu_silu_fp32_(gate);
+        } else {
+            result = _sfpu_silu_bf16_(gate, SILU_CUBIC_C1, SILU_CUBIC_C2, SILU_CUBIC_C3);
+        }
+        result = result * up;
+        result = result * (IS_FP32 ? SILU_FP32_UNSCALE : SILU_BF16_UNSCALE);
         if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
