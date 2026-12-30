@@ -6,7 +6,6 @@ import pytest
 import torch
 import ttnn
 from loguru import logger
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
 
@@ -290,7 +289,6 @@ def test_memory_configs(device, memory_config):
     assert comparison_passed, f"Memory config test failed for {memory_config}"
 
 
-@skip_for_blackhole("Incorrect result on BH github issue #36263")
 @pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
 def test_height_sharded_memory(device, interpolation_mode):
     """Test rotation with height and block sharded memory configurations using full grid."""
@@ -327,7 +325,6 @@ def test_height_sharded_memory(device, interpolation_mode):
     assert comparison_passed, f"{interpolation_mode} height sharded memory test failed"
 
 
-@skip_for_blackhole("Incorrect result on BH: https://github.com/tenstorrent/tt-metal/issues/36263")
 @pytest.mark.parametrize(
     "interpolation_mode, input_shape, num_cores, shard_height",
     [
@@ -388,6 +385,44 @@ def test_data_types(device, dtype):
     atol, rtol = get_rotate_tolerances(input_shape, angle, "nearest")
     comparison_passed = torch.allclose(torch_output_nhwc, ttnn_output_torch, atol=atol, rtol=rtol)
     assert comparison_passed, f"Data type test failed for {dtype}"
+
+
+@pytest.mark.parametrize("angle", [0.0, 90.0])
+@pytest.mark.parametrize(
+    "dtype, max_mean_rel_err",
+    [
+        # fp32 must be computed with a 32-bit Dest; a 16-bit Dest gives about 2.8e-3 here.
+        (ttnn.float32, 1.5e-3),
+        # bf16 control
+        (ttnn.bfloat16, 1e-2),
+    ],
+)
+@pytest.mark.parametrize(
+    "input_shape",
+    [
+        (1, 32, 32, 32),
+        # 256 channels are 8 tiles: more than the 4 an fp32 half-sync Dest holds, so this needs dst_full_sync_en.
+        (1, 16, 16, 256),
+    ],
+)
+def test_bilinear_float32_precision(device, angle, dtype, max_mean_rel_err, input_shape):
+    """Bilinear rotation by multiples of 90 degrees selects exact pixels, so only the math precision is measured."""
+    torch.manual_seed(0)
+
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    torch_input_nhwc = torch.rand(input_shape, dtype=torch_dtype) + 0.5
+
+    golden_function = ttnn.get_golden_function(ttnn.rotate)
+    torch_output_nhwc = golden_function(torch_input_nhwc, angle=angle, interpolation_mode="bilinear")
+
+    ttnn_input = ttnn.from_torch(torch_input_nhwc, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, dtype=dtype)
+    ttnn_output = ttnn.rotate(ttnn_input, angle=angle, interpolation_mode="bilinear")
+    ttnn_output_torch = ttnn.to_torch(ttnn_output)
+
+    ref = torch_output_nhwc.double()
+    mean_rel_err = ((ttnn_output_torch.double() - ref).abs().mean() / ref.abs().mean()).item()
+    logger.info(f"mean relative error {mean_rel_err}")
+    assert mean_rel_err < max_mean_rel_err, f"mean relative error {mean_rel_err} for {dtype} angle {angle}"
 
 
 # ============================================================================

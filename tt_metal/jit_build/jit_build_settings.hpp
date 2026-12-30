@@ -108,7 +108,7 @@ inline void emit_semaphore_binding_tokens(std::ostream& os, const std::vector<Se
 //
 // The CRTA buffer is laid out as six back-to-back sections:
 //   [ user-named CRTAs | TensorBinding section | Scratchpad section | GlobalSemaphore section |
-//     MeshSocket section | vararg CRTAs ]
+//     Socket section | vararg CRTAs ]
 //
 // Sections 1–5 are fixed-size at spec-resolution time. This struct records their sizes (and the
 // resulting vararg section start offset) so consumers don't have to re-derive them by walking the
@@ -124,7 +124,7 @@ inline void emit_semaphore_binding_tokens(std::ostream& os, const std::vector<Se
 // buffer then. It sits BEFORE varargs so each binding's absolute CRTA offset is fixed at codegen
 // time (varargs are open-ended / runtime-counted, so a section after them would not be).
 //
-// Sections 4 (GlobalSemaphore) and 5 (MeshSocket) hold one address word per binding, in binding order. The
+// Sections 4 (GlobalSemaphore) and 5 (Socket) hold one address word per binding, in binding order. The
 // address comes from the run args (Program::set_program_run_args / Program::update_program_run_args).
 struct KernelCrtaLayout {
     // Section 1 size, in words. The user-named CRTAs: one word per scalar, then the CRTA arrays
@@ -136,8 +136,9 @@ struct KernelCrtaLayout {
     uint32_t scratchpad_section_words = 0;
     // Section 4 size, in words. Equals the number of GlobalSemaphore bindings (one address word each).
     uint32_t global_semaphore_section_words = 0;
-    // Section 5 size, in words. Equals the number of MeshSocket bindings (one config address word each).
-    uint32_t mesh_socket_section_words = 0;
+    // Section 5 size, in words. Equals the number of MeshSocket and host-device socket bindings (one config address
+    // word each).
+    uint32_t socket_section_words = 0;
     // Start offset of section 6 (varargs), in words.
     // Stored (not computed on demand) so it can be set from a known value at spec resolution
     // and asserted against the derived sum if a consumer wants belt-and-suspenders verification.
@@ -318,6 +319,15 @@ public:
     virtual void process_mesh_socket_binding_handles(
         // NOLINTNEXTLINE(performance-unnecessary-value-param)
         std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const {}
+
+    // Host-device socket binding callback (Metal 2.0):
+    //  - accessor_name: kernel-side identifier, used as the symbol name in the `host_device_socket::` namespace
+    //  - addr_crta_word: word index, within the kernel's CRTA buffer, of the word holding the
+    //    bound H2DSocket's or D2HSocket's config buffer address
+    //  - is_h2d: true when the binding is for an H2DSocket, false when it is for a D2HSocket
+    virtual void process_host_device_socket_binding_handles(
+        // NOLINTNEXTLINE(performance-unnecessary-value-param)
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word, bool is_h2d)>) const {}
 
     // Fabric connection binding callback (Metal 2.0):
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `fabric::` namespace

@@ -9,6 +9,10 @@ G2 writes the rows into its copy of pass 1's cache (bank A) before its forward a
 its model's (``TtGlm54Transformer.loop_index_sets``). Traced, both sides use persistent buffers: G1's sender, which
 its captured forward fills, and G2's inbound buffers, which the D2D drain fills (``claim_persistent_extras``). Eager,
 G1 returns fresh handoff buffers per chunk and G2 takes the received segments as ``prefill_chunk(loop_handoff=...)``.
+
+Media: the first rank takes the chunk's ``media_refs`` and its model splices their image rows, read from
+``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. Traced, ``compile`` allocates
+the splice's buffers before the capture and ``prefill_chunk`` stages each chunk's rows before its replay.
 """
 
 from __future__ import annotations
@@ -17,8 +21,13 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Optional
 
+from loguru import logger
+
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, stage_kv_cache_seq_len
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef, PrefillChunk
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaGrid, MediaPositions
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
@@ -40,7 +49,13 @@ class TtGlm54RuntimeConfig(TtPrefillRuntimeConfig):
 class TtGlm54Runtime(TtPrefillRuntime):
     MODEL_CLS = TtGlm54Transformer
 
-    def __init__(self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig):
+    def __init__(
+        self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig, media_embedding_reader=None
+    ):
+        """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images."""
+        self._media_tables = None
+        # The last chunk's image grids, (start, rows, columns) each, which the runner forwards to later ranks.
+        self.media_grids = ()
         # The loop handoff, built at compile(): the stage's handoff shape and cache layers, the sending stage's
         # persistent buffers (traced), the receiving stage's persistent inbound buffers.
         self._loop_handoff = None
@@ -48,6 +63,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_sender = None
         self._loop_handoff_in = None
         super().__init__(mesh_device, hf_config, state_dict, config)
+        self.media_embedding_reader = self.model.media_embedding_reader = media_embedding_reader
 
     def _mtp_config_and_cache(self, k: int):
         if getattr(self.hf_config, "model_type", None) != "glm_loop_text":
@@ -62,17 +78,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
-
-    def _kv_cache_seq_len(self) -> int:
-        """On a stage running loop pass 2 every slot holds the window ring past max_seq_len."""
-        return stage_kv_cache_seq_len(
-            self.hf_config,
-            self.config.first_layer_idx,
-            self.config.num_layers,
-            self.config.loop_passes,
-            self.config.max_seq_len,
-            self.config.chunk_size,
-        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
@@ -143,7 +148,62 @@ class TtGlm54Runtime(TtPrefillRuntime):
 
     def compile(self, kv_caches: MlaKvCaches) -> None:
         self._build_loop_handoff(kv_caches)
+        cfg = self.config
+        if self.media_embedding_reader is not None and cfg.is_first_rank and cfg.use_trace:
+            self.model.enable_traced_media(cfg.chunk_size)
         super().compile(kv_caches)
+        self._warm_media()
+
+    def _warm_media(self) -> None:
+        """Compile the splice for one chunk, on zero rows (its shapes are fixed by the chunk, not by the refs): serving
+        then compiles nothing for media, and the store need not be reachable yet. Traced, compile()'s warm passes
+        compile it."""
+        cfg = self.config
+        if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace:
+            return
+        n = cfg.chunk_size // cfg.sp_factor
+        self.model.warm_media([MediaRef(0, 0, n, stub_media_key(n, 0))], cfg.chunk_size)
+
+    def _check_media_refs(self) -> None:
+        """Refuse media refs this runtime cannot splice, before any device work."""
+        cfg = self.config
+        if not cfg.is_first_rank:
+            raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        if cfg.use_trace and not self.model.traces_media:
+            raise ValueError(
+                "traced media refs need the splice compiled into the trace: construct the runtime with its "
+                "media_embedding_reader before compile()"
+            )
+
+    def set_layer_completion_sink(self, sink) -> None:
+        super().set_layer_completion_sink(sink)
+        self.model.chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self.model.chunk_failure_sink = sink
+
+    def release_trace(self) -> None:
+        """The runner's pre-close hook: the shared release, then the splice's buffers and the media embedding reader.
+        Idempotent. A failed close is logged, not raised, so it cannot abort device teardown."""
+        try:
+            super().release_trace()
+        finally:
+            try:
+                model = getattr(self, "model", None)
+                if model is not None:
+                    model.release_media()
+            finally:
+                reader, self.media_embedding_reader = self.media_embedding_reader, None
+                if model is not None:
+                    model.media_embedding_reader = None
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        logger.exception("[glm54] closing the media embedding reader")
 
     def _warm_chunk_kwargs(self) -> dict:
         """The eager warm-up chunk of a receiving stage takes a zero loop handoff."""
@@ -182,15 +242,54 @@ class TtGlm54Runtime(TtPrefillRuntime):
         segments = segments if isinstance(segments, list) else [segments]
         return [*segments, *(ttnn.zeros_like(b) for b in self._loop_sender.segments())], md
 
+    def _stage_media_positions(self, slot_id, actual_start, actual_end, positions: MediaPositions) -> None:
+        """Reject invalid media metadata before changing any rotary row, then write the chunk's rotations."""
+        if None in (slot_id, actual_start, actual_end):
+            raise ValueError("Media positions require host slot and chunk bounds")
+        self._check_chunk_bounds(slot_id, actual_start, actual_end)
+        if actual_start < 0 or actual_start % CHUNK_START_ALIGN:
+            raise ValueError(f"Media chunk start {actual_start} must be a nonnegative multiple of {CHUNK_START_ALIGN}")
+        positions.validate(actual_start, actual_end)
+        if self._media_tables is None:
+            self._media_tables = ChunkRotaryTables(
+                self.model.rope_setup, self.config.chunk_size, self.model.indexed_rope
+            )
+        self._media_tables.stage(actual_start, positions)
+        grids = [(g.start, g.height, g.width) for g in positions.grids]
+        logger.info(f"[glm54] mrope [{actual_start}, {actual_end}) offset {positions.offset} grids {grids}")
+
     def prefill_chunk(
-        self, input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, loop_handoff=None, **kwargs
+        self,
+        input_tensor,
+        kv_caches,
+        slot_id,
+        actual_start,
+        actual_end,
+        *args,
+        loop_handoff=None,
+        media_refs=(),
+        media_positions: MediaPositions | None = None,
+        rope_offset: int | None = None,
+        media_grids=None,
+        **kwargs,
     ):
         """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
+
+        media_positions: signed offset from completed media and full merged grids intersecting
+            real rows. Supply the same host (slot, start, end) used to build the trace metadata.
+            KV addresses stay physical. Omit this for unshifted text, including device-only replay.
 
         loop_handoff: exactly when receives_loop_handoff (G2): the received loop handoff segments, ``[KVPE rows, top-k
             set 0, ...]`` (loop_handoff_segments order). The rows are written into this stage's copy of pass 1's KVPE
             at the chunk's (slot, start, end) before the forward reads it. Deallocated here unless they are the
             claimed persistent buffers.
+
+        media_refs: the chunk's MediaRefs (first rank), spliced over its token embeddings (TtGlm54Transformer.forward).
+            They need the chunk's host slot and bounds; traced, they are staged before the replay.
+
+        rope_offset: the engine's offset of the media before the chunk; the chunk's media_positions are built from it
+            and the grids of the images overlapping the chunk: on the first rank its refs' (fetch_images), on a later
+            rank ``media_grids``, the first rank's ``self.media_grids``.
 
         Returns the shared runtime's result; a stage sending the loop handoff (G1) appends its segments.
         """
@@ -198,7 +297,27 @@ class TtGlm54Runtime(TtPrefillRuntime):
             f"loop_handoff must be passed exactly when this stage runs the loop only in passes >= 2 "
             f"(receives_loop_handoff={self.receives_loop_handoff})"
         )
+        rows_of, self.media_grids = None, ()
+        if media_refs:
+            self._check_media_refs()
+            if None in (slot_id, actual_start, actual_end):
+                raise ValueError("media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)")
+            chunk = PrefillChunk(slot_id, actual_start, actual_end)
+            media_refs, rows_of, media_grids = self.model.fetch_images([chunk], media_refs)
+            logger.info(f"[glm54] splicing {len(media_refs)} media ref(s)")
+        if rope_offset is not None:
+            if media_positions is not None:
+                raise ValueError("pass rope_offset or media_positions, not both")
+            self.media_grids = tuple(media_grids or ())
+            if rope_offset or self.media_grids:
+                media_positions = MediaPositions(rope_offset, tuple(MediaGrid(*g) for g in self.media_grids))
+        if media_positions is not None:
+            self._stage_media_positions(slot_id, actual_start, actual_end, media_positions)
+        elif self._media_tables is not None:
+            self._media_tables.restore(actual_start)
         if self.config.use_trace:
+            if self.model.traces_media:
+                self.model.stage_media([PrefillChunk(slot_id, actual_start, actual_end)], media_refs, rows_of)
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:
                     assert all(
@@ -226,7 +345,11 @@ class TtGlm54Runtime(TtPrefillRuntime):
             for src, dst in zip(loop_handoff[1:], self.model.loop_index_sets):
                 ttnn.copy(src, dst)
 
-        out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
+        self.model.media_refs_hook = (tuple(media_refs), rows_of) if media_refs else None
+        try:
+            out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
+        finally:
+            self.model.media_refs_hook = None  # the forward takes it; this covers a failure before it does
 
         loop_sender = None
         if eager_sends:

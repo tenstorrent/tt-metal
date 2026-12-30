@@ -87,7 +87,7 @@ Notice we set the `dram_bank_id = 0`.  In this basic DRAM configuration, this ha
 
 ### **2.3 Circular Buffers for Inbound and Outbound Data**
 
-Recall that each Tensix core has 32 CBs to choose from.  To handle dataflow on each core, we can declare specific circular buffers of our choosing. Let's settle on indices `c_0` and `c_16` for all cores in the `{0, 0}-{3, 0}` group:
+Recall that each Tensix core has 32 CBs on Wormhole (64 on Blackhole) to choose from.  To handle dataflow on each core, we can declare specific circular buffers of our choosing. Let's settle on indices `c_0` and `c_16` for all cores in the `{0, 0}-{3, 0}` group:
 
 ```cpp
 auto cb_src0   = MakeCircularBufferBFP16(program, all_cores_logical, tt::CBIndex::c_0, 1);

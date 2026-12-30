@@ -7,90 +7,61 @@ rows: still images (a reshape, exact) and video chunks of t frames (the mean ove
 
 from __future__ import annotations
 
-import pytest
 import torch
 
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
 from models.experimental.kimi_k3_moonvit_v2.reference.modeling_kimi_k3 import tpool_patch_merger
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     random_tensor,
     assert_quality,
-    device_config,
-    padding_layout_grid,
-    PADDING_LAYOUT_GRIDS,
-    MeshRows,
+    one_chip_config,
+    ChipRows,
     P150,
-    SIMULATOR_GRID,
     SIMULATOR,
-    simulator_config,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
+    BUCKET_IMAGES,
+    BUCKET_VIDEOS,
+    SIMULATOR_BUCKET,
+    SIMULATOR_GRID,
+    bucket_grid,
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.patch_merger import TT_Patch_Merger
 
 
-def check_patch_merger(mesh_device, sp_axis, config, grid) -> None:
-    """`grid` padded to `config.max_patches`, the ring's length; one chip runs its quarter (`MeshRows`)."""
-    tt = TT_Patch_Merger(device_config(config, sp_axis))
+def check_patch_merger(mesh_device, config, bucket, grid) -> None:
+    """An image or a chunk of t frames padded to the bucket's length; one chip runs its quarter (`ChipRows`). Each
+    chip's share is whole windows of 4t rows, so the merged tokens on the mesh are those of its patch rows."""
+    tt = TT_Patch_Merger(one_chip_config(config))
 
-    _, h, w = grid[0]
-    x = random_tensor(h * w, config.hidden_size)
-    (golden,) = tpool_patch_merger(x, torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
-    golden = golden.reshape(-1, config.merged_dim)
-
-    # A window is 4 consecutive rows and each chip's share is whole windows, so the merged tokens on
-    # the mesh are those of its patch rows.
-    rows = MeshRows(h * w, config.max_patches, sp_axis)
-    merged = MeshRows(h * w // config.merge_area, config.max_patches // config.merge_area, sp_axis)
-    out = tt(rows.shard(host_prep.to_window_order(x, h, w, config.merge_kernel_size), mesh_device))
-    # A pure copy: the result must match exactly.
-    golden, actual = merged.real_rows(golden), merged.gather(out, mesh_device)
-    assert_quality(golden, actual)
-    assert torch.equal(golden, actual)
-
-
-@P150
-@PADDING_LAYOUT_GRIDS
-def test_patch_merger(mesh_device, sp_axis, num_links, config, size):
-    check_patch_merger(mesh_device, sp_axis, config, padding_layout_grid(size))
-
-
-# Video chunks (t, h, w) at the production padded length; one P150 runs the last ring chip with real rows:
-#   2x192x192: two frames that fill the padded length exactly
-#   3x156x156: three frames, ending inside the last chip
-#   4x496x36:  four frames of the largest frame grid, the largest chunk (MAX_CHUNK_PATCHES)
-#   2x8x12:    a small chunk, almost all padding
-VIDEO_MERGER_GRIDS = {
-    "2x192x192": (2, 192, 192),
-    "3x156x156": (3, 156, 156),
-    "4x496x36": (4, 496, 36),
-    "2x8x12": (2, 8, 12),
-}
-
-
-def check_video_patch_merger(mesh_device, sp_axis, config, grid) -> None:
-    """A chunk of t frames padded to `config.max_patches`; one chip runs its quarter (`MeshRows`). Each chip's share
-    is whole windows of 4t rows, so the merged tokens on the mesh are those of its patch rows."""
-    tt = TT_Patch_Merger(device_config(config, sp_axis))
-
-    t, h, w = grid
+    ((t, h, w),) = grid
     x = random_tensor(t * h * w, config.hidden_size)
     # The mean of the bf16 values in fp32, rounded once, as the device does.
-    (golden,) = tpool_patch_merger(x.float(), torch.tensor([grid]), merge_kernel_size=config.merge_kernel_size)
+    (golden,) = tpool_patch_merger(x.float(), torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
     golden = golden.reshape(-1, config.merged_dim).bfloat16()
 
-    rows = MeshRows(t * h * w, config.max_patches, sp_axis)
-    merged = MeshRows(h * w // config.merge_area, config.max_patches // (config.merge_area * t), sp_axis)
-    out = tt(rows.shard(host_prep.to_window_order(x, h, w, config.merge_kernel_size, t), mesh_device), t)
+    rows = ChipRows(t * h * w, bucket.padded_length)
+    merged = ChipRows(h * w // config.merge_area, bucket.padded_length // (config.merge_area * t))
+    out = tt(rows.shard(host_prep.to_window_order(x, t, h, w, config.merge_kernel_size), mesh_device), t)
     golden, actual = merged.real_rows(golden), merged.gather(out, mesh_device)
     assert_quality(golden, actual)
+    if t == 1:
+        assert torch.equal(golden, actual)  # a pure copy
 
 
 @P150
-@pytest.mark.parametrize("grid", VIDEO_MERGER_GRIDS.values(), ids=VIDEO_MERGER_GRIDS.keys())
-def test_patch_merger_video(mesh_device, sp_axis, num_links, config, grid):
-    check_video_patch_merger(mesh_device, sp_axis, config, grid)
+@BUCKET_IMAGES
+def test_patch_merger(mesh_device, config, bucket, size):
+    check_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size))
+
+
+@P150
+@BUCKET_VIDEOS
+def test_patch_merger_video(mesh_device, config, bucket, t, size):
+    check_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size, t))
 
 
 @SIMULATOR
-def test_patch_merger_small(mesh_device, sp_axis, num_links, config):
-    """Sized for ttsim: one chip's quarter of a ring padded to SIMULATOR_ROWS."""
-    check_patch_merger(mesh_device, sp_axis, simulator_config(config), SIMULATOR_GRID)
+def test_patch_merger_small(mesh_device, config):
+    """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
+    check_patch_merger(mesh_device, config, SIMULATOR_BUCKET, SIMULATOR_GRID)

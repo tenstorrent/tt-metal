@@ -5,6 +5,7 @@ target_link_libraries(
     distributed_eltwise_add
     PUBLIC
         tt_metal
+        ProgrammingExamples::Common
         pthread
 )
 

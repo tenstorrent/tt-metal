@@ -1037,13 +1037,19 @@ void py_module(nb::module_& m) {
             "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
         py_metal.def(
             "softmax_backward",
-            [](const ttnn::Tensor& softmax_output, const ttnn::Tensor& grad, int32_t dim) {
-                return ttml::metal::softmax_backward(softmax_output, grad, dim);
+            [](const ttnn::Tensor& softmax_output,
+               const ttnn::Tensor& grad,
+               int32_t dim,
+               const std::optional<ttnn::Tensor>& preallocated_output) {
+                return ttml::metal::softmax_backward(
+                    softmax_output, grad, dim, /*sub_core_grids=*/std::nullopt, preallocated_output);
             },
             nb::arg("softmax_output"),
             nb::arg("grad"),
             nb::arg("dim"),
-            "Softmax backward on the last dim: softmax_output * (grad - sum(softmax_output * grad, dim)).");
+            nb::arg("preallocated_output") = nb::none(),
+            "Softmax backward along dim: softmax_output * (grad - sum(softmax_output * grad, dim)). BFLOAT16, FLOAT32 "
+            "or BFLOAT8_B; written into preallocated_output when given.");
     }
 }
 

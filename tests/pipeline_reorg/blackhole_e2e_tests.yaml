@@ -203,8 +203,22 @@
     exit $exit_code
   skus:
     bh_loudbox:
-      timeout: 117
+      timeout: 97
   owner_id: U08E1JCMAJF # Marko Bezulj
+  team: models
+  budget_type: e2e
+
+- id: bh-lb-disaggregated-prefill-glm54-media-splice
+  name: Disaggregated prefill GLM-5.4 media splice tests
+  model-name: disaggregated_prefill
+  cmd: |
+    # GLM-5.4's first rank splicing stored image rows over its token embeddings on SP2xTP4 (layer 0, random weights),
+    # eager and traced.
+    pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_media_splice.py -vvv --tb=short || exit $?
+  skus:
+    bh_loudbox:
+      timeout: 20
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
   team: models
   budget_type: e2e
 
