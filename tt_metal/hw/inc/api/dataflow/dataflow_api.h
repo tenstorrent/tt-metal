@@ -160,7 +160,7 @@ FORCE_INLINE T get_arg_val(int arg_idx) {
  *
  * | Argument              | Description                                    | Type                  | Valid Range | Required |
  * |-----------------------|------------------------------------------------|-----------------------|-------------|----------|
- * | arg_idx               | Common Runtime argument index                  | uint32_t              | 0 to 341    | True     |
+ * | arg_idx               | Common Runtime argument index                  | int                   | 0 to (number of common runtime arguments) - 1 | True     |
  * | T (template argument) | Data type of the returned argument             | Any 4-byte sized type | N/A         | True     |
  */
 // clang-format on
