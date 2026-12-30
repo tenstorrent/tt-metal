@@ -77,7 +77,9 @@ def main() -> int:
         if not name or name[1] != skill:
             problems.append(f"{path.relative_to(LLK)}: name is not {skill}")
         if f"`{skill}`" not in index:
-            problems.append(f"{path.relative_to(LLK)}: not listed in CLAUDE.md or race-audit-all")
+            problems.append(
+                f"{path.relative_to(LLK)}: not listed in CLAUDE.md or race-audit-all"
+            )
 
     print("\n".join(problems) or f"{len(docs)} files: no problems found")
     return bool(problems)
