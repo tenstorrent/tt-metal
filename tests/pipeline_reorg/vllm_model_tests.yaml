@@ -757,6 +757,29 @@
 #   owner_id: U03PUAKE719 # Miguel Tairum Cruz
 #   team: models
 
+- name: "Muse-Glimmer-30B (BH QB2)"
+  model: meta-models/Muse-Glimmer-30B
+  server-timeout: 45
+  benchmark-timeout: 10
+  structured-output-timeout: 15
+  sampling-test-timeout: 15
+  mesh-device: P300x2
+  arch: arch-blackhole
+  tt-config: '{"sample_on_device_mode": "all", "fabric_config": "FABRIC_1D_RING", "trace_region_size": 0}'
+  server-default-top-k: 32
+  additional-server-args: "--max-model-len 131072 --max_num_seqs 32 --block_size 32 --max-num-batched-tokens 512 --enable-chunked-prefill --no-enable-prefix-caching"
+  extra-env: "TT_MODEL_CLASS_OVERRIDES=MuseGlimmerForConditionalGeneration=models.demos.muse_glimmer_30b_qb2.tt.generator_vllm:MuseGlimmerForConditionalGeneration HF_HOME=/mnt/MLPerf/huggingface VLLM_LOGGING_LEVEL=DEBUG"
+  structured-output: true
+  sampling-tests: true
+  sampling-test-filter: structured_output
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 95
+      tier: 3
+  team: models
+  budget_type: vllm
+
 # ── GLM ─────────────────────────────────────────────────────────────────────────────
 - name: "GLM-5.3-Flash device (BH Galaxy)"
   model: zai-org/GLM-5.3-Flash

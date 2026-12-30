@@ -262,6 +262,7 @@ jobs:
             # differ from the docker image (Gemma4 needs transformers==5.5.0).
             case "${{ matrix.test-group.model }}" in
               google/gemma-4-*) uv pip install -r models/demos/gemma4/requirements.txt ;;
+              meta-models/Muse-Glimmer-30B) uv pip install --no-deps -r models/demos/muse_glimmer_30b_qb2/requirements.txt ;;
             esac
 
       - name: ⬇️ Checkout vLLM benchmark sources
