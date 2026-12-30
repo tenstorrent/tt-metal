@@ -29,7 +29,8 @@ Tensor softmax(
     int dim,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     const auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
     const int rank = static_cast<int>(input_tensor.logical_shape().rank());
     TT_FATAL(rank > 0, "softmax: 0D tensors are not supported");
@@ -41,17 +42,25 @@ Tensor softmax(
         rank - 1,
         dim);
     TT_FATAL(
-        dim_calculated == rank - 1,
-        "Quasar softmax only implements the last dimension (dim={} of rank {}); transpose first.",
+        dim_calculated == rank - 1 || dim_calculated == rank - 2,
+        "Quasar softmax only implements the last two dimensions (dim={} of rank {}); transpose first.",
         dim,
         rank);
+    const bool dim_h = dim_calculated == rank - 2;
 
     const auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
                                                                          : ttnn::GetDefaultDevice()->arch();
     const auto kernel_config_val = compute_kernel_config.value_or(softmax_default_compute_config(arch));
 
     const auto threads = ttnn::prim::qsr::thread_plan_from_env("TTNN_QSR_SOFTMAX_THREADS", "softmax");
-    return ttnn::prim::qsr::softmax(input_tensor, output_memory_config, kernel_config_val, numeric_stable, threads);
+    return ttnn::prim::qsr::softmax(
+        input_tensor,
+        output_memory_config,
+        kernel_config_val,
+        numeric_stable,
+        fast_and_approximate_mode,
+        threads,
+        dim_h);
 }
 
 }  // namespace ttnn::operations::experimental::quasar

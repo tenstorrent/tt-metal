@@ -1779,3 +1779,54 @@ def test_auto_config_block_sharded_n_cap_keeps_output_tile_alignment(device):
     # per_core_N is rounded up to 14 (7 wide tiles * 2), not capped to the odd Nt = 13.
     assert tuple(out.memory_config().shard_spec.shape) == (128, 224)
     _check(ttnn.to_torch(out), _golden(a, b), rtol=0.05, pcc=0.999)
+
+
+@pytest.mark.parametrize("with_bias", [False, True], ids=["matmul", "linear_bias"])
+@pytest.mark.parametrize("transposed", ["a", "b"])
+def test_fp32_transposed_on_a_ragged_in1_mcast_grid(device, transposed, with_bias):
+    # A transposed float32 matmul with M = 288 runs the 1D in1-multicast factory on a ragged grid. Its padding cores
+    # run a noop compute that consumes in1 (and the bias), which with a 32-bit Dest needs an unpack mode.
+    torch.manual_seed(0)
+    M, K, N = 288, 64, 32
+    a, b, bias = torch.randn(M, K), torch.randn(K, N), torch.randn(1, N)
+    a_t = ttnn.from_torch(
+        a.t().contiguous() if transposed == "a" else a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    b_t = ttnn.from_torch(
+        b.t().contiguous() if transposed == "b" else b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    flags = dict(transpose_a=transposed == "a", transpose_b=transposed == "b")
+    if with_bias:
+        bias_t = ttnn.from_torch(bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.experimental.quasar.linear(a_t, b_t, bias=bias_t, **flags)
+        golden = _golden(a, b) + bias
+    else:
+        out = ttnn.experimental.quasar.matmul(a_t, b_t, **flags)
+        golden = _golden(a, b)
+    _check(ttnn.to_torch(out), golden)
+
+
+def test_fp32_fused_bias_on_a_ragged_in1_mcast_grid(device):
+    # An explicit 1D in1-multicast config fuses the bias, so the noop compute on the ragged grid's padding cores
+    # also consumes the float32 bias. Nine one-tile blocks of M never fill whole rows of cores.
+    torch.manual_seed(0)
+    M, K, N = 288, 64, 32
+    a, b, bias = torch.randn(M, K), torch.randn(K, N), torch.randn(1, N)
+    a_t, b_t, bias_t = (
+        ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device) for t in (a, b, bias)
+    )
+    config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        in0_block_w=K // TILE,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=False,
+    )
+    out = ttnn.experimental.quasar.linear(a_t, b_t, bias=bias_t, program_config=config)
+    _check(ttnn.to_torch(out), _golden(a, b) + bias)

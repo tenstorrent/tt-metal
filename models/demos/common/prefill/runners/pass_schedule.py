@@ -113,6 +113,17 @@ class PassSchedule:
     def ack_ids(self, first: int, count: int) -> list:
         return [self.ack_id(p) for p in range(first, first + count)]
 
+    def ack_ranges(self, first: int, count: int) -> list:
+        """Positions ``[first, first + count)``'s ack ids as runs ``[(lo, hi), ...]`` in run order: one run per
+        stretch of consecutive ids (a loop pass >= 2 jumps past the model's layers, and back after it)."""
+        runs = []
+        for ack in self.ack_ids(first, count):
+            if runs and runs[-1][1] == ack:
+                runs[-1][1] = ack + 1
+            else:
+                runs.append([ack, ack + 1])
+        return [tuple(run) for run in runs]
+
     @property
     def ack_id_bound(self) -> int:
         """One past the largest ack id any position takes: the layer-id axis a completion reader must accept."""

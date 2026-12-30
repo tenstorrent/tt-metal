@@ -124,6 +124,7 @@ uint32_t _start() {
     asm volatile("csrw %0, %1" : : "i"(CSR_TIMEOUT_COUNT), "r"(0x100000));
 #endif
 
+    disable_trisc_instrn_cache();
     WAYPOINT("K");
     RiscvPmcBegin();
     run_kernel();

@@ -290,7 +290,11 @@ def get_unique_base_names(input_dir: Path):
 
     # Extract base names with regex that handles all patterns (.csv, .post.csv, .counters.csv)
     unique_bases = {
-        re.sub(r"\.(?:gw\d+|master)(?:\.post|\.counters)?\.csv$", "", report_file.name)
+        re.sub(
+            r"\.(?:gw\d+|master)(?:-\d+)?(?:\.post|\.counters)?\.csv$",
+            "",
+            report_file.name,
+        )
         for report_file in csv_files
     }
 
@@ -1055,6 +1059,9 @@ class PerfConfig(TestConfig):
             return
 
         PerfConfig.TEST_COUNTER += 1
+
+        if self.variant_stimuli:
+            self.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
 
         for templates, runtimes, run_type in self.run_configs:
             self.current_run_type = run_type

@@ -40,11 +40,6 @@ TOKENS = (1, 4, 8, 12)  # decode, and speculative verify with 3, 7 and 11 draft 
 MAX_TOKENS = 32  # the most tokens one call takes
 P150_CORES = 110  # the compute grid the case matrix is sized for; larger grids re-check at run time
 
-# The sanity job that runs the unit_tests directory has simulator SKUs (roughly 100x slower than silicon, and their
-# bits are not the silicon's); tests that only add coverage on hardware carry this mark.
-SIM = bool(os.environ.get("TT_METAL_SIMULATOR"))
-hw_only = pytest.mark.skipif(SIM, reason="hardware test only: too slow on the simulator, or its bits are not silicon's")
-
 # Accuracy gates: PCC, and max |delta| relative to max |reference| as a gross-error guard. The FPU reads fp32 operands
 # truncated to tf32-class precision (9-10 mantissa bits), so the current kernel sits at up to 5e-3 relative error at
 # every token count (1 to 12) while its PCC stays above 0.99999.
@@ -298,7 +293,8 @@ def assert_slices_equal_whole_head(device, shape, B, T, mode, *, dtype=ttnn.floa
 # ---- compatibility goldens ------------------------------------------------------------------------------------------
 # The op's bits on fixed inputs, as sha256 digests stored next to this module. A change of the arithmetic anywhere in
 # the call shows there even when it stays within the accuracy gates, so the diff of the JSON in the PR that changes the
-# bits is the review artefact. Hardware-only: the simulator's bits are not the silicon's.
+# bits is the review artefact. The digests are silicon's; the Blackhole simulator sanity-checks qwen27b_tp4/B1/T1/s0 and
+# qwen27b_tp4/B1/T8/s0 against them, and the full digest matrix runs on hardware in the L2 nightly.
 GOLDENS_PATH = pathlib.Path(__file__).with_name("fused_recurrent_gdn_goldens.json")
 GOLDEN_CASES = [  # (shape, B, T); each with and without an initial state
     ("qwen27b_tp4", 1, 1),

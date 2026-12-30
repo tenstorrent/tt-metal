@@ -233,7 +233,8 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     const MoEHeadInputs& args,
     Tensor& /*output*/) {
     ZoneScopedN("moe_head: create (miss)");
-    auto built = build_head_workload(*attrs.model, head_buffers(attrs, args), coords_of(tensor_coords));
+    const auto buffers = head_buffers(attrs, args);
+    auto built = build_head_workload(*attrs.model, buffers, coords_of(tensor_coords));
     TT_FATAL(
         built.addresses.size() == built.workload.programs.size(),
         "moe_head: {} programs, {} address lists",
@@ -243,7 +244,9 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     for (size_t i = 0; i < built.workload.programs.size(); ++i) {
         auto& [range, descriptor] = built.workload.programs[i];
-        workload.add_program(range, tt::tt_metal::Program(*args.y.device(), descriptor));
+        tt::tt_metal::Program program(*args.y.device(), descriptor);
+        built.addresses[i].arena_cbs = arena_backed_cbs(program, descriptor, buffers[SOURCE_ARENA]);
+        workload.add_program(range, std::move(program));
         if (!built.per_device_runtime_args.at(i).empty()) {
             ttnn::apply_per_device_runtime_args(workload, range, built.per_device_runtime_args[i]);
         }

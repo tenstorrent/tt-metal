@@ -10,17 +10,19 @@
 // rounds = ceil(NCHt / C) rows; NEO t's round-k row is row_start + k*C + t when that is a real row of this
 // core, else NEO 0's row of the same round (a duplicate the writer stores again).
 //
-// Per row: tiles 0..Wt-1, streamed once per compute pass (3 passes, 2 without NUMERIC_STABLE).
-// MASK_PADDED_DATA (last dim not tile-aligned): the padded tile Wt-1 is streamed first in every pass, then
-// tiles 0..Wt-2, so the compute can mask it before a pass's reduction starts. One pad-mask tile per NEO goes
+// Per row: tiles 0..Nt-1, streamed once per compute pass (3 passes, 2 without NUMERIC_STABLE).
+// SOFTMAX_DIM_H (softmax over dim -2): a "row" is one tile-column instead: row u is column u % Wt of the
+// u / Wt-th [Ht, Wt] matrix, and its Nt = Ht tiles are Wt pages apart. The pad mask then marks padded rows.
+// MASK_PADDED_DATA (softmax dim not tile-aligned): the padded tile Nt-1 is streamed first in every pass, then
+// tiles 0..Nt-2, so the compute can mask it before a pass's reduction starts. One pad-mask tile per NEO goes
 // through dfb::mask (explicit sync, like the scaler).
 //
 // dfb::in uses DFB implicit sync (noc.async_read<TXN_ID>, DM0 ISR posts credits in half-window batches);
 // the reduce-scaler and pad-mask tiles are filled by the RISC and pushed explicitly, so the host opts them out
 // of implicit sync.
 //
-// Compile-time args: Wt, compute_threads, num_pad_cols   Runtime args: row_start, NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA
+// Compile-time args: Nt, Wt, compute_threads, num_pad   Runtime args: row_start, NCHt
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, SOFTMAX_DIM_H
 
 #include <cstdint>
 
@@ -31,7 +33,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
-#ifdef MASK_PADDED_DATA
+#if defined(MASK_PADDED_DATA) && !defined(SOFTMAX_DIM_H)
 #include "ttnn/operations/normalization/softmax/device/kernels/attention/dataflow/mask_padded_tile.hpp"
 #endif
 
@@ -52,11 +54,39 @@ FORCE_INLINE void generate_reduce_scaler_one(DFB& dfb) {
     dfb.push_back(1);
 }
 
+#if defined(MASK_PADDED_DATA) && defined(SOFTMAX_DIM_H)
+// Pad mask for dim -2: column 0 of faces 0 and 2 (the column a column broadcast reads) is 0 on the real rows and
+// bf16 -inf on the last num_pad_rows rows; the rest of the tile is left unwritten. Each face row is 8 u32 words,
+// and column 0 is the low half of its first word.
+template <uint32_t num_pad_rows, typename DFB>
+FORCE_INLINE void push_row_pad_mask(DFB& dfb) {
+    constexpr uint32_t neg_inf_bf16 = 0xFF80;
+    constexpr uint32_t num_real_rows = 32 - num_pad_rows;
+    constexpr uint32_t face_words = 16 * 16 / 2;
+    dfb.reserve_back(1);
+    volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb.get_write_ptr());
+    for (uint32_t r = 0; r < 32; ++r) {
+        ptr[(r / 16) * 2 * face_words + (r % 16) * 8] = r >= num_real_rows ? neg_inf_bf16 : 0;
+    }
+    // Read back the last word written so the stores reach L1 before the push.
+    (void)ptr[3 * face_words - 8];
+    dfb.push_back(1);
+}
+#endif
+
 void kernel_main() {
     const uint32_t row_start = get_arg(args::row_start);
     const uint32_t NCHt = get_arg(args::NCHt);
-    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t Nt = get_arg(args::Nt);
     constexpr uint32_t C = get_arg(args::compute_threads);
+#ifdef SOFTMAX_DIM_H
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t tile_stride = Wt;
+    auto first_page = [](uint32_t row) __attribute__((always_inline)) { return (row / Wt) * Nt * Wt + row % Wt; };
+#else
+    constexpr uint32_t tile_stride = 1;
+    auto first_page = [](uint32_t row) __attribute__((always_inline)) { return row * Nt; };
+#endif
 #ifdef NUMERIC_STABLE
     constexpr uint32_t passes = 3;
 #else
@@ -84,26 +114,30 @@ void kernel_main() {
         generate_reduce_scaler_one(scaler);
     }
 #ifdef MASK_PADDED_DATA
-    constexpr uint32_t num_pad_cols = get_arg(args::num_pad_cols);
-    static_assert(num_pad_cols > 0 && num_pad_cols < 32, "bad pad column count");
+    constexpr uint32_t num_pad = get_arg(args::num_pad);
+    static_assert(num_pad > 0 && num_pad < 32, "bad pad count");
     DataflowBuffer mask(dfb::mask);
     for (uint32_t j = 0; j < group; ++j) {
+#ifdef SOFTMAX_DIM_H
+        push_row_pad_mask<num_pad>(mask);
+#else
         // Row 0 of faces 0 and 1 only: 0 on the real columns, bf16 -inf on the padded ones. The row broadcast
         // only uses row 0 of faces 0 and 1, so the rest of the tile is left unwritten.
-        push_mask_padded_tile<num_pad_cols, 32 * 32, /*first_row_only=*/true>(mask);
+        push_mask_padded_tile<num_pad, 32 * 32, /*first_row_only=*/true>(mask);
+#endif
     }
     // Stream position w -> tile: the padded tile first, then the rest in order.
-    auto tile_of = [](uint32_t w) __attribute__((always_inline)) { return w == 0 ? Wt - 1 : w - 1; };
+    auto tile_of = [](uint32_t w) __attribute__((always_inline)) { return w == 0 ? Nt - 1 : w - 1; };
 #else
     auto tile_of = [](uint32_t w) __attribute__((always_inline)) { return w; };
 #endif
 
     for (uint32_t k = 0; k < rounds; ++k) {
         for (uint32_t pass = 0; pass < passes; ++pass) {
-            for (uint32_t w = 0; w < Wt; ++w) {
+            for (uint32_t w = 0; w < Nt; ++w) {
                 for (uint32_t j = 0; j < group; ++j) {
                     noc.async_read<NocOptions::TXN_ID>(
-                        in_acc, in, {.page_id = row_of(p + j * R, k) * Wt + tile_of(w)}, {});
+                        in_acc, in, {.page_id = first_page(row_of(p + j * R, k)) + tile_of(w) * tile_stride}, {});
                 }
             }
         }

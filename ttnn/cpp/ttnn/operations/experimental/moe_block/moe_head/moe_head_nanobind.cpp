@@ -143,7 +143,7 @@ void bind_moe_head(nb::module_& mod) {
             actual_start, actual_end: a padded chunk - main's chunked-prefill metadata scalars as they are (the
                 chunk's first real token's absolute position, one past its last), one-element uint32 tensors in DRAM,
                 replicated, read on device every call (a trace replays with their values of the moment). The chunk is
-                in main's KV-pad-aware rotated layout over the SP rows (moe_padding_config): an SP row's real rows are
+                in main's KV-pad-aware rotated layout over the SP rows: an SP row's real rows are
                 a prefix, TP chip p owns the row's tokens p S ... Padding tokens get no routes: not dispatched, not
                 computed by the routed experts, not combined (their combined rows are zero). None: every row is real.
             split: this call's piece of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x:

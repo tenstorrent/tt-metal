@@ -41,9 +41,10 @@ def with_functional_defaults(test_config_kwargs):
     templates = list(test_config_kwargs.get("templates") or [])
     if not any(isinstance(param, PERF_RUN_TYPE) for param in templates):
         templates.append(PERF_RUN_TYPE(PerfRunType.L1_TO_L1))
+    if not any(isinstance(param, LOOP_FACTOR) for param in templates):
+        templates.append(LOOP_FACTOR(1))
     runtimes = list(test_config_kwargs.get("runtimes") or [])
-    if not any(isinstance(param, LOOP_FACTOR) for param in runtimes):
-        runtimes.append(LOOP_FACTOR(1))
+    runtimes = [param for param in runtimes if not isinstance(param, LOOP_FACTOR)]
     return {**test_config_kwargs, "templates": templates, "runtimes": runtimes}
 
 
@@ -72,7 +73,7 @@ def execute_llk(
         for param in list(test_config_kwargs.get("runtimes") or [])
         if not isinstance(param, LOOP_FACTOR)
     ]
-    runtimes.append(LOOP_FACTOR(loop_factor))
+    templates.append(LOOP_FACTOR(loop_factor))
     kwargs = {**test_config_kwargs, "templates": templates, "runtimes": runtimes}
     configuration = create_test_or_perf_config(
         is_perf=is_perf,

@@ -39,7 +39,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/transpose.h"
 #include "api/compute/transpose_dest.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
@@ -151,26 +151,27 @@ void kernel_main() {
     matmul_init(intermediate_cb, transformation_mat_cb);
     compute_kernel_hw_startup(input_cb, input_cb, input_cb);
 
-    CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_stats_local(stats_local_cb);
-    CircularBuffer cb_stats_gathered(stats_gathered_cb);
-    CircularBuffer cb_weight(weight_cb);
-    CircularBuffer cb_bias(bias_cb);
-    CircularBuffer cb_reduce_scalar_sum(reduce_scalar_sum_cb);
-    CircularBuffer cb_reduce_scalar_avg(reduce_scalar_avg_cb);
-    CircularBuffer cb_epsilon(epsilon_cb);
-    CircularBuffer cb_reduce_result(reduce_result_cb);
-    CircularBuffer cb_intermediate(intermediate_cb);
-    CircularBuffer cb_pre_intermediate(pre_intermediate_cb);
-    CircularBuffer cb_output(output_cb);
-    CircularBuffer cb_transformation_mat(transformation_mat_cb);
-    CircularBuffer cb_rope_cos(rope_cos_cb);
-    CircularBuffer cb_rope_sin(rope_sin_cb);
-    CircularBuffer cb_rotated_input(rotated_input_cb);
-    CircularBuffer cb_stats_transposed_local(stats_transposed_local_cb);
-    CircularBuffer cb_stats_transposed_gathered(stats_transposed_gathered_cb);
+    DataflowBuffer cb_input(input_cb);
+    DataflowBuffer cb_stats_local(stats_local_cb);
+    DataflowBuffer cb_stats_gathered(stats_gathered_cb);
+    DataflowBuffer cb_weight(weight_cb);
+    DataflowBuffer cb_bias(bias_cb);
+    DataflowBuffer cb_reduce_scalar_sum(reduce_scalar_sum_cb);
+    DataflowBuffer cb_reduce_scalar_avg(reduce_scalar_avg_cb);
+    DataflowBuffer cb_epsilon(epsilon_cb);
+    DataflowBuffer cb_reduce_result(reduce_result_cb);
+    DataflowBuffer cb_intermediate(intermediate_cb);
+    DataflowBuffer cb_pre_intermediate(pre_intermediate_cb);
+    DataflowBuffer cb_output(output_cb);
+    DataflowBuffer cb_transformation_mat(transformation_mat_cb);
+    DataflowBuffer cb_rope_cos(rope_cos_cb);
+    DataflowBuffer cb_rope_sin(rope_sin_cb);
+    DataflowBuffer cb_rotated_input(rotated_input_cb);
+    DataflowBuffer cb_stats_transposed_local(stats_transposed_local_cb);
+    DataflowBuffer cb_stats_transposed_gathered(stats_transposed_gathered_cb);
     // Aliases the packed-AG or the plain gathered CB, per stats_reduce_src_cb above.
-    CircularBuffer cb_stats_reduce_src(stats_reduce_src_cb);
+    auto& cb_stats_reduce_src = (packed_ag_enabled != 0) ? cb_stats_transposed_gathered : cb_stats_gathered;
+    auto& cb_stats_dest = (is_tp_1 != 0) ? cb_stats_gathered : cb_stats_local;
 
     // One-time waits for reader-produced singletons.
     cb_reduce_scalar_sum.wait_front(1);
@@ -186,9 +187,9 @@ void kernel_main() {
     constexpr uint32_t mul_weight_result_cb = (fuse_rope || has_bias) ? intermediate_cb : output_cb;
     constexpr uint32_t add_bias_result_cb = fuse_rope ? intermediate_cb : output_cb;
 
-    CircularBuffer cb_mul_rms_result(mul_rms_result_cb);
-    CircularBuffer cb_mul_weight_result(mul_weight_result_cb);
-    CircularBuffer cb_add_bias_result(add_bias_result_cb);
+    auto& cb_mul_rms_result = (fuse_rope || has_weight) ? cb_intermediate : cb_output;
+    auto& cb_mul_weight_result = (fuse_rope || has_bias) ? cb_intermediate : cb_output;
+    auto& cb_add_bias_result = fuse_rope ? cb_intermediate : cb_output;
 
     // Process the core's tile rows one at a time (chunk size is always 1).
     // per_head_norm produces num_heads_per_device stats per row (one per
@@ -261,7 +262,11 @@ void kernel_main() {
                         ReduceDim::REDUCE_ROW,
                         pre_intermediate_cb,
                         reduce_scalar_sum_cb,
-                        stats_dest_cb>(compute_kernel_lib::ReduceInputBlockShape::single());
+                        stats_dest_cb>(
+                        cb_pre_intermediate,
+                        cb_reduce_scalar_sum,
+                        cb_stats_dest,
+                        compute_kernel_lib::ReduceInputBlockShape::single());
                 }
             } else {
                 uint32_t input_tiles_waited = 0;
@@ -319,7 +324,11 @@ void kernel_main() {
                             ReduceDim::REDUCE_ROW,
                             pre_intermediate_cb,
                             reduce_scalar_sum_cb,
-                            stats_dest_cb>(compute_kernel_lib::ReduceInputBlockShape::single());
+                            stats_dest_cb>(
+                            cb_pre_intermediate,
+                            cb_reduce_scalar_sum,
+                            cb_stats_dest,
+                            compute_kernel_lib::ReduceInputBlockShape::single());
                     }
                 }
             }
@@ -398,6 +407,9 @@ void kernel_main() {
                                     stats_gathered_cb,
                                     reduce_scalar_avg_cb,
                                     reduce_result_cb>(
+                                    cb_stats_gathered,
+                                    cb_reduce_scalar_avg,
+                                    cb_reduce_result,
                                     compute_kernel_lib::ReduceInputBlockShape::single(),
                                     compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                                     compute_kernel_lib::NoAccumulation{},
@@ -496,6 +508,9 @@ void kernel_main() {
                                     stats_gathered_cb,
                                     reduce_scalar_avg_cb,
                                     reduce_result_cb>(
+                                    cb_stats_gathered,
+                                    cb_reduce_scalar_avg,
+                                    cb_reduce_result,
                                     compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles_cols),
                                     compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                                     compute_kernel_lib::NoAccumulation{},

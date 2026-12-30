@@ -14,7 +14,7 @@ struct FabricConnectionsSpec {
 
     // Invariant:
     // - Must not be empty.
-    // - Must not name a target more than once.
+    // - Must not name a target more than once (except when the fabric uses flat addressing).
     // - Fabric1DTargets: each direction is N, E, S, W or Z, and the fabric is in a 1D mode.
     // - Fabric1DTargets: on each device that the Program runs on, each direction has a fabric neighbour.
     // - Fabric2DTargets: the fabric is in a 2D mode.
@@ -24,6 +24,7 @@ struct FabricConnectionsSpec {
     // Invariant:
     // - Must not be empty.
     // - On each device, each node's link exists in each resolved direction.
+    //   Under flat addressing, the link index is not used (the routing table handles addressing).
     Table<NodeCoord, uint32_t> links;
 };
 ```
@@ -31,3 +32,4 @@ struct FabricConnectionsSpec {
 ## Known gaps
 
 - Fabric 2D: two peers whose first hops share a direction are not tested here.
+- Flat addressing: no mock cluster enables flat addressing, so the flat-addressing relaxations are not covered here.

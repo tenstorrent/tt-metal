@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <fmt/base.h>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
 #include <impl/context/metal_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -21,6 +23,9 @@
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt_stl/cleanup.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -205,9 +210,9 @@ TEST_F(BigMeshDualRankTest2x4, SimpleShardedBufferTest) {
     std::iota(src_vec.begin(), src_vec.end(), 0);
 
     // Write and read back
-    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), mesh_buffer, src_vec);
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), mesh_buffer, src_vec);
     std::vector<uint32_t> dst_vec;
-    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(), dst_vec, mesh_buffer);
+    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(0), dst_vec, mesh_buffer);
 
     // The expectation is that EnqueueWriteMeshBuffer/EnqueueReadMeshBuffer
     // should handle sharding/unsharding transparently, so dst should equal src
@@ -320,7 +325,7 @@ TEST_F(BigMeshDualRankTest2x4, SubmeshCreationSingleSubmesh) {
 
     // Make sure the inactive rank returns a DummyMeshCommandQueue
     if (submesh->get_device_ids().empty()) {
-        auto& cq = submesh->mesh_command_queue();
+        auto& cq = submesh->mesh_command_queue(0);
         EXPECT_TRUE(dynamic_cast<DummyMeshCommandQueue*>(&cq) != nullptr);
     }
 }
@@ -331,6 +336,43 @@ TEST_F(BigMeshDualRankTest2x4, SubmeshCreationMultipleSubmeshes) {
     for (const auto& submesh : submeshes) {
         ASSERT_NE(submesh, nullptr);
         EXPECT_EQ(submesh->shape(), MeshShape(2, 2));
+    }
+}
+
+// Each rank owns one 2x2 half of the mesh, so the other half is a submesh with no local devices. A MeshBuffer there has
+// no local device buffer, yet its alignment and page queries must agree with the same buffer on this rank's half.
+TEST_F(BigMeshDualRankTest2x4, MeshBufferPageQueriesOnRemoteOnlySubmesh) {
+    std::shared_ptr<MeshDevice> local_submesh;
+    std::shared_ptr<MeshDevice> remote_submesh;
+    for (const auto& submesh : mesh_device_->create_submeshes(MeshShape(2, 2))) {
+        (submesh->get_device_ids().empty() ? remote_submesh : local_submesh) = submesh;
+    }
+    ASSERT_NE(local_submesh, nullptr) << "this rank should own one of the 2x2 submeshes";
+    ASSERT_NE(remote_submesh, nullptr) << "the other rank should own one of the 2x2 submeshes";
+
+    constexpr DeviceAddr page_size = 100;
+    constexpr uint32_t num_pages = 5;
+    // 3 shards of 2 pages over 2 nodes: one node holds 2 shards.
+    const BufferDistributionSpec distribution_spec(
+        Shape({num_pages, 1}), Shape({2, 1}), std::vector<NodeCoord>{NodeCoord(0, 0), NodeCoord(0, 1)});
+    const std::vector<std::pair<BufferType, BufferShardingArgs>> configs{
+        {BufferType::DRAM, BufferShardingArgs()},
+        {BufferType::L1, BufferShardingArgs()},
+        {BufferType::L1, BufferShardingArgs(distribution_spec)},
+    };
+    const ReplicatedBufferConfig buffer_config{.size = num_pages * page_size};
+    for (const auto& [buffer_type, sharding_args] : configs) {
+        const DeviceLocalBufferConfig device_local_config{
+            .page_size = page_size, .buffer_type = buffer_type, .sharding_args = sharding_args};
+        auto local_buffer = MeshBuffer::create(buffer_config, device_local_config, local_submesh.get());
+        auto remote_buffer = MeshBuffer::create(buffer_config, device_local_config, remote_submesh.get());
+        EXPECT_EQ(remote_buffer->device_local_size(), local_buffer->device_local_size());
+        EXPECT_EQ(remote_buffer->alignment(), local_buffer->alignment());
+        EXPECT_EQ(remote_buffer->aligned_page_size(), local_buffer->aligned_page_size());
+        EXPECT_EQ(remote_buffer->num_dev_pages(), local_buffer->num_dev_pages());
+        EXPECT_EQ(remote_buffer->aligned_size(), local_buffer->aligned_size());
+        // The bank count comes from a local allocator.
+        EXPECT_ANY_THROW((void)remote_buffer->aligned_size_per_bank());
     }
 }
 

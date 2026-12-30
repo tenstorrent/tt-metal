@@ -12,8 +12,6 @@
 #include <cstdint>
 
 #include "ckernel.h"
-#include "ckernel_instr_params.h"
-#include "ckernel_ops.h"
 #include "ckernel_sfpu_row_common.h"
 #include "ckernel_sfpu_rsqrt.h"
 #include "sfpi.h"
@@ -538,8 +536,7 @@ inline void _row_norm_init_() {
     sqrt_init<APPROXIMATION_MODE>();
 }
 
-// Entry points are noinline to scope GCC's rvtt_replay buffer per leaf, and end with WAIT_SFPU
-// so follow-on FPU ops see completed DEST writes.
+// Entry points are noinline to scope GCC's rvtt_replay buffer per leaf.
 
 // Single-pass in-DST per-row RMSNorm across NUM_TILES tiles starting at dst_reg[0].
 // For NUM_ROWS == 8, processes rows 0..3 then rows 4..7 so native tiles match M == 1 bit for bit.
@@ -567,7 +564,6 @@ __attribute__((noinline)) inline void _calculate_row_rmsnorm_(
             top, bot, inv_width_bits, epsilon_bits);
         row_norm::scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(top, bot);
     }
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // FPU-assisted RMSNorm tail: sums NUM_TILES pre-squared tiles [0, NUM_TILES) in FP32, computes
@@ -592,7 +588,6 @@ __attribute__((noinline)) inline void _calculate_row_reduce_scale_add_rsqrt_(
     row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
         top, bot, inv_width_bits, epsilon_bits);
     row_norm::store_row_vector<0, NUM_ROWS, is_fp32_dest_acc_en, TILE_H, FACE0_ONLY, TILE_W>(top, bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // Single-pass in-DST per-row LayerNorm across NUM_TILES tiles starting at dst_reg[0].
@@ -643,7 +638,6 @@ __attribute__((noinline)) inline void _calculate_row_layernorm_(
             inv_std, unused, inv_width_bits, epsilon_bits);
         row_norm::center_scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(mean, unused, inv_std, unused);
     }
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // Wide-row LayerNorm Pass 1a tail: sums NUM_TILES FPU-accumulated tiles [0, NUM_TILES), scales by
@@ -668,7 +662,6 @@ __attribute__((noinline)) inline void _calculate_row_reduce_mean_(const std::uin
         bot *= inv_w;
     }
     row_norm::store_packed_stat<STATS_TILE, 0, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // Wide-row LayerNorm Pass 1b chunk: reads mean from Face 0 of STATS_TILE (unless ZERO_MEAN is
@@ -705,7 +698,6 @@ __attribute__((noinline)) inline void _calculate_row_sum_centered_squares_() {
         }
     }
     row_norm::store_packed_stat<STATS_TILE, 1, NUM_ROWS, STATS_IS_FP32>(var_top, var_bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // Wide-row LayerNorm Pass 1b finalizer: converts the accumulated sum of squared deviations in
@@ -727,7 +719,6 @@ __attribute__((noinline)) inline void _calculate_row_finalize_inv_std_(
     row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, true>(
         var_top, var_bot, inv_width_bits, epsilon_bits);
     row_norm::store_packed_stat<STATS_TILE, 1, NUM_ROWS, STATS_IS_FP32>(var_top, var_bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 // Wide-row LayerNorm Pass 2 chunk normalize: reads mean (Face 0, unless ZERO_MEAN is true) and
@@ -756,7 +747,6 @@ __attribute__((noinline)) inline void _calculate_row_center_scale_() {
         row_norm::center_scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(
             mean_top, mean_bot, inv_top, inv_bot);
     }
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 }  // namespace ckernel::sfpu

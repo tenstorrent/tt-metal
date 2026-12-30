@@ -33,9 +33,8 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 
 namespace head_plan_detail {
 
-constexpr uint32_t kPortGroup = 4;  // the x gather: a port sender's packet group
 // fabric packet headers a RISC (head_plan.hpp)
-constexpr uint32_t kHeaders = kPacketHeadersPerRisc;
+constexpr uint32_t kHeaders = moe_head_port_headers::kHeadersPerRisc;
 // a router core's runtime-arg bound: tt-metal's portable floor of runtime args a core (kernel_types.hpp)
 constexpr uint32_t kRouterArgs = tt::tt_metal::max_runtime_args;
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
@@ -96,15 +95,15 @@ std::string cores_check(
                " tiles (P " + to_text(reduce_scatter.core_block_tiles) + "), past TP " +
                to_text(counts_words::kCountsBlocks) + " the rows scatter only";
     }
-    if (kPortGroup + 1 > kHeaders) {
-        return "packet headers";
+    if (port_group(shape) == 0) {
+        return "packet headers: none left for the port's packet group (" + to_text(kHeaders) + " a RISC)";
     }
     if (shape.latent) {
         const uint32_t num_destinations = latent_destinations(tp_size, ring);
         constexpr uint32_t kMaxLatentDestinations = moe_head_port_headers::kMaxLatentDestinations;  // (3)
-        if (num_destinations > kMaxLatentDestinations || kPortGroup + 1 + num_destinations > kHeaders) {
+        if (num_destinations > kMaxLatentDestinations) {
             return "latent all-to-all: " + to_text(num_destinations) + " destination blocks a port > " +
-                   to_text(kMaxLatentDestinations) + " (packet headers: " + to_text(kHeaders) + " a RISC)";
+                   to_text(kMaxLatentDestinations);
         }
     }
     const uint32_t num_router_cores =
@@ -210,7 +209,7 @@ std::string cores_check(
     const auto [max_x_packets, max_y_packets, max_senders] = std::get<RoutingPaths>(paths);
     const int64_t slot_bytes = routing_slot_bytes(tokens_per_chip, top_k, experts_per_chip, planner_instances);
     const int64_t x_gather_bytes =
-        port_cb_bytes(layout.k_step_tiles, shape.payload, kPortGroup);  // (the x-gather's staging, after them)
+        port_cb_bytes(layout.k_step_tiles, shape.payload, port_group(shape));  // (the x-gather's staging, after them)
     const int64_t port_bytes =
         align_to_64(align_to_64(logits_partials_bytes) + int64_t(max_x_packets) * slot_bytes) + x_gather_bytes;
     if (port_bytes > arena_cap) {
@@ -355,8 +354,9 @@ uint32_t engine_width(const HeadShape& shape) {
     return engine_columns < 0 ? 0 : uint32_t(engine_columns);
 }
 
-// (engine_rows, row_tiles_per_core, row_chunks)
-std::vector<std::array<uint32_t, 3>> head_layouts(const HeadShape& shape, uint32_t max_row_tiles_per_core = 2) {
+// (engine_rows, row_tiles_per_core, row_chunks; a gate / up pair a row tile in a DEST half)
+std::vector<std::array<uint32_t, 3>> head_layouts(const HeadShape& shape) {
+    constexpr uint32_t max_row_tiles_per_core = kDestTiles / 2;
     const uint32_t tp_size = shape.tp_size, grid_rows = shape.grid[1];
     const uint32_t engine_columns = engine_width(shape);
     const uint32_t row_tiles = shape.rows / 32;
@@ -404,11 +404,18 @@ std::vector<uint32_t> k_steps(const HeadShape& shape) {
 
 using namespace head_plan_detail;
 
+uint32_t port_group(const HeadShape& shape) {
+    const uint32_t others = moe_head_port_headers::headers_besides_group(
+        shape.latent ? latent_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
+    return kHeaders > others ? std::min(kMaxPortGroup, kHeaders - others) : 0;
+}
+
 std::string describe_layout(const HeadLayout& layout) {
     return "matmul cores " + to_text(layout.engine_columns) + "x" + to_text(layout.engine_rows) +
            " row_tiles_per_core " + to_text(layout.row_tiles_per_core) + ", " + to_text(layout.row_chunks) +
            " row chunk" + (layout.row_chunks > 1 ? "s" : "") + ", K step " + to_text(layout.k_step_tiles) +
-           (layout.router_iterations > 1 ? ", " + to_text(layout.router_iterations) + " router iterations" : "");
+           (layout.router_iterations > 1 ? ", " + to_text(layout.router_iterations) + " router iterations" : "") +
+           (layout.whole_k_families ? ", x families over the whole K" : "");
 }
 
 namespace head_plan_detail {
@@ -433,8 +440,9 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
             shape.hidden_dim / 32,
             shape.reduce_scatter_dim(),
             shape.links,
-            kDestTiles / layout.row_tiles_per_core,
-            layout.compact_reduce_scatter_zones);
+            kWidePassTiles / layout.row_tiles_per_core,
+            layout.compact_reduce_scatter_zones,
+            !shape.gate_up_holds_dest);
         SharedExpertArgs sizing_args;
         sizing_args.rows = shape.rows;
         sizing_args.hidden_dim = shape.hidden_dim;
@@ -453,6 +461,8 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         sizing_args.router_iterations = layout.router_iterations;
         sizing_args.arena_max = arena_cap;
         sizing_args.w_dtype = shape.w_dtype;
+        sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+        sizing_args.whole_k_families = layout.whole_k_families;
         sizing.emplace(sizing_args);
     } catch (const ArenaTooLarge& error) {
         return {
@@ -615,16 +625,23 @@ std::vector<HeadPlanned> head_plan_layouts(
                                                        : std::vector<bool>{false};
                 HeadLayout layout;
                 HeadSized sized;
-                for (bool compact : compacts) {
-                    layout = HeadLayout{
-                        .engine_rows = engine_rows,
-                        .row_tiles_per_core = row_tiles_per_core,
-                        .row_chunks = row_chunks,
-                        .k_step_tiles = k_step_tiles,
-                        .engine_columns = engine_columns,
-                        .compact_reduce_scatter_zones = compact,
-                        .router_iterations = iterations};
-                    sized = head_size(shape, layout, arena_max);
+                // (the x families of a shard's K first, then the whole K's)
+                for (bool whole_k_families : {false, true}) {
+                    for (bool compact : compacts) {
+                        layout = HeadLayout{
+                            .engine_rows = engine_rows,
+                            .row_tiles_per_core = row_tiles_per_core,
+                            .row_chunks = row_chunks,
+                            .k_step_tiles = k_step_tiles,
+                            .engine_columns = engine_columns,
+                            .compact_reduce_scatter_zones = compact,
+                            .router_iterations = iterations,
+                            .whole_k_families = whole_k_families};
+                        sized = head_size(shape, layout, arena_max);
+                        if (sized.sizing) {
+                            break;
+                        }
+                    }
                     if (sized.sizing) {
                         break;
                     }
@@ -641,9 +658,10 @@ std::vector<HeadPlanned> head_plan_layouts(
             }
         }
     }
+    // (a tie: the smaller K step - GLM-5.3 at 6 KB, K step 6 over 12: up to -1% moe_head)
     std::stable_sort(out.begin(), out.end(), [](const HeadPlanned& left, const HeadPlanned& right) {
-        return std::make_pair(left.predicted_us, -int64_t(left.layout.k_step_tiles)) <
-               std::make_pair(right.predicted_us, -int64_t(right.layout.k_step_tiles));
+        return std::make_pair(left.predicted_us, int64_t(left.layout.k_step_tiles)) <
+               std::make_pair(right.predicted_us, int64_t(right.layout.k_step_tiles));
     });
     return out;
 }
@@ -733,7 +751,8 @@ HeadFit head_plan_fit(const HeadShape& shape, int64_t arena_max, const HeadFitOp
         const uint32_t owned_row_tiles = shape.rows / 32 / shape.tp_size;
         fit.reason =
             "no matmul-core layout for " + to_text(shape.rows) + " rows a mesh row (" + to_text(owned_row_tiles) +
-            " row tiles an owner: row chunks of whole owner blocks, row_tiles_per_core <= 2, the router cores' cells)";
+            " row tiles an owner: row chunks of whole owner blocks, row_tiles_per_core <= " + to_text(kDestTiles / 2) +
+            ", the router cores' cells)";
         return fit;
     }
     const auto candidates = head_plan_layouts(shape, arena_max, true, options.min_router_iterations);

@@ -31,7 +31,7 @@ from helpers.llk_params import (
     MathOperation,
     format_dict,
 )
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -54,9 +54,9 @@ OPERAND_LOW, OPERAND_HIGH = -4.0, 4.0
 
 FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True)
 
-OPS = [MathOperation.Elwadd, MathOperation.Elwmul]
+OPS = [MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul]
 
-NUM_TILES = [1, 2, 3, 4]
+NUM_TILES = [1, 2, 3, 4, 8]
 
 _FIDELITY_PHASES = {
     MathFidelity.LoFi: 1,
@@ -70,6 +70,11 @@ def _fidelities(mathop):
     if mathop == MathOperation.Elwmul:
         return list(ALL_MATH_FIDELITIES)
     return [MathFidelity.LoFi]
+
+
+def _num_tiles(dest_acc):
+    # The scalar path runs at DestSync.Half: 8 tiles at a 16-bit Dest, 4 at a 32-bit Dest.
+    return [n for n in NUM_TILES if n <= max_dest_tiles(dest_acc, DestSync.Half)]
 
 
 def _clear_dest_values(mathop):
@@ -247,7 +252,7 @@ def _operands_with_full_mantissa_scalar(formats, num_tiles):
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     mathop=OPS,
     math_fidelity=lambda mathop: _fidelities(mathop),
-    num_tiles=NUM_TILES,
+    num_tiles=lambda dest_acc: _num_tiles(dest_acc),
     clear_dest=lambda mathop: _clear_dest_values(mathop),
 )
 def test_bcast_scalar_dest_reuse(
@@ -334,7 +339,7 @@ def test_bcast_scalar_dest_reuse_mul_accumulates_into_dirty_dest(
 @parametrize(
     formats=FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    num_tiles=NUM_TILES,
+    num_tiles=lambda dest_acc: _num_tiles(dest_acc),
 )
 def test_bcast_scalar_dest_reuse_add_overwrites_dirty_dest(
     formats, dest_acc, num_tiles

@@ -6,7 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_fabric {
 

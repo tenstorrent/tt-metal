@@ -106,6 +106,12 @@ inline constexpr Field kPairBlock0{0, kCountBits}, kPairCount0{kPairBlock0.end()
     kPairBlock1{kPairCount0.end(), kCountBits}, kPairCount1{kPairBlock1.end(), kCountBits};
 inline constexpr uint32_t kCountsNoBlock = kPairBlock0.mask();  // 0xFF
 
+// (a down / reduce-scatter op word: kind | a deferred relay finish << 7 | index << 8)
+inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.end(), 1},
+    kOperationIndex{kOperationDeferred.end(), 24};
+// (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
+inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
+
 // (a matmul core's arrival slot word, per direction - head_engine_program.cpp reduce_scatter_column_dataflow_args,
 // shared_expert_column_dataflow.cpp: its threshold | its zone pages << 16)
 inline constexpr Field kArrivalThreshold{0, 16}, kArrivalZonePages{kArrivalThreshold.end(), 16};
@@ -183,11 +189,22 @@ namespace moe_head_alignment {
 inline constexpr uint32_t kAlignBytes = 64;
 }  // namespace moe_head_alignment
 
-// A fabric port's packet headers (kernels/dataflow/fabric_port_sender.cpp, head_plan.cpp cores_check,
-// head_gather_program.cpp ChipProgram::latent_block): a header a latent destination, at most this many (the sender's
-// header array; source not recorded)
+// A fabric port's packet headers (kernels/dataflow/fabric_port_sender.cpp, head_plan.cpp port_group and cores_check,
+// head_gather_program.cpp ChipProgram::latent_block)
 namespace moe_head_port_headers {
+// Blackhole's packet header pool a RISC: NUM_PACKET_HEADERS (6 directions x 2 conventions x 2 DM RISCs) over
+// MaxDMProcessorsPerCoreType (blackhole/dev_mem_map.h); fabric_port_sender asserts it against the pool it allocates
+// from. 8 on Wormhole.
+inline constexpr uint32_t kHeadersPerRisc = 12;
+// A header a latent destination, at most this many (the sender's header array; source not recorded)
 inline constexpr uint32_t kMaxLatentDestinations = 3;
+// The headers fabric_port_sender allocates besides its packet group's: the blocking, routing-exchange and logits
+// headers and, with a latent (latent_destinations > 0), one a destination and the latent's "started" header. A new
+// allocate_header() in the sender belongs here: the group takes what this leaves, so a miscount overflows the pool,
+// which spins instead of failing.
+constexpr uint32_t headers_besides_group(uint32_t latent_destinations) {
+    return 3 + (latent_destinations > 0 ? latent_destinations + 1 : 0);
+}
 }  // namespace moe_head_port_headers
 
 // The router kernels' (router_common.hpp) shares: the joint routing rows' four shares of a row tile's 32 token

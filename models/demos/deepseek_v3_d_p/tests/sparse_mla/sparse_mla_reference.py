@@ -4,20 +4,24 @@
 """
 Test-side glue around the sparse-MLA CPU reference package (`reference.cpu_deepseek_v32`).
 
-The package owns the model + weights API (see its `API_SPEC.md`): a single canonical weights dict
+The package owns the model + weights API (see its `README.md`): a single canonical weights dict
 (HF naming) constructs both `ttMLA` and `SparseMLAReference`, so device and truth are bit-identical
 and PCC is meaningful. This module only adds what's specific to the test harness: deterministic input
 generation, the per-variant disk cache for reference outputs, and a small weight-source helper.
 """
 
+import hashlib
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from loguru import logger
 
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import (
     CANONICAL_WEIGHT_NAMES,
+    IndexerPrecision,
+    SparseMLAConfig,
     SparseMLAReference,
     Weights,
     pretrained_mla_weights,
@@ -45,7 +49,7 @@ def build_weights(variant, config, *, seed=42, layer=None, checkpoint_path=None,
     """Canonical weights + a source tag (so random/pretrained ref caches never collide).
 
     Random by default; pretrained layer `layer` from a local `checkpoint_path` or HF `repo` (defaulting
-    to the variant's own `hf_repo_id` — the test owns the repo, per the package API_SPEC). The same dict
+    to the variant's own `hf_repo_id` — the test owns the repo, per the reference API). The same dict
     feeds both the device (`ttMLA`) and the CPU truth (`SparseMLAReference`).
     """
     if checkpoint_path is not None:
@@ -136,27 +140,86 @@ def run_cpu_reference_ragged(config, weights, hidden_states, seq_len, bounds, ca
     return ref_output, ref_kvpe, ref_index
 
 
-def run_cpu_reference_chunked(config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag):
-    """Chunk-loop sparse-MLA CPU truth (decode branch via actual_start). Disk-cached.
+class ChunkedReference(NamedTuple):
+    output: torch.Tensor  # [1, seq, dim]
+    kvpe: torch.Tensor  # [1, seq, kv_lora_rank + rope]
+    index: torch.Tensor  # [1, seq, index_head_dim]
+    topk: torch.Tensor | None  # [seq, k], -1 for absent keys
 
-    Returns (ref_output [1, seq, dim], ref_kvpe [1, seq, kv_lora_rank + rope],
-    ref_index [1, seq, index_head_dim]).
-    """
-    cache_path = Path(cache_dir) / f"chunked_{cache_tag}{_semantics_tag(config)}_seq{seq_len}_c{chunk}.pt"
-    if cache_path.exists():
-        logger.info(f"Loading cached chunked CPU reference from {cache_path}")
-        cached = torch.load(cache_path, weights_only=True)
-        if "ref_index" in cached:  # pre-index caches lack it — fall through and recompute
-            return cached["ref_output"], cached["ref_kvpe"], cached["ref_index"]
-        logger.info(f"Cached chunked reference at {cache_path} predates the index cache; recomputing")
 
-    ref = SparseMLAReference(config, weights, seq_len=seq_len)
-    outs = [ref.forward(hidden_states[:, s : s + chunk], actual_start=s) for s in range(0, seq_len, chunk)]
-    ref_output = torch.cat(outs, dim=1)
-    ref_kvpe = ref.kvpe_cache.squeeze(1)  # [1, seq, kv_lora_rank + rope] (chunked KVPE comparison layout)
-    ref_index = ref.index_cache  # [1, seq, index_head_dim]
+# Covers the chunked forward, index key quantization and causal selection convention.
+_CHUNKED_REFERENCE_VERSION = 2
 
-    Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe, "ref_index": ref_index}, cache_path)
-    logger.info(f"Saved chunked CPU reference to {cache_path}")
-    return ref_output, ref_kvpe, ref_index
+
+def _chunked_reference_path(
+    config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag, indexer_precision, collect_topk
+) -> Path:
+    # Source tags alone cannot distinguish two checkpoints for the same layer.
+    signature = SparseMLAReference.config_signature(config, seq_len)
+    h = hashlib.sha256(repr((cache_tag, signature, indexer_precision, collect_topk)).encode())
+    for name, tensor in [("hidden", hidden_states), *sorted(weights.items())]:
+        h.update(repr((name, tensor.dtype, tensor.shape)).encode())
+        h.update(memoryview(tensor.detach().contiguous().view(torch.uint8).numpy()))
+    return Path(cache_dir) / f"chunked_v{_CHUNKED_REFERENCE_VERSION}_{h.hexdigest()}_seq{seq_len}_c{chunk}.pt"
+
+
+def _load_chunked_reference(path: Path, collect_topk: bool) -> ChunkedReference | None:
+    if not path.exists():
+        return None
+    cached = torch.load(path, weights_only=True)
+    topk = cached.get("ref_topk") if collect_topk else None
+    if "ref_index" not in cached or (collect_topk and topk is None):
+        logger.info(f"Incomplete chunked CPU reference at {path}, recomputing")
+        return None
+    logger.info(f"Loaded chunked CPU reference from {path}")
+    return ChunkedReference(cached["ref_output"], cached["ref_kvpe"], cached["ref_index"], topk)
+
+
+def _save_chunked_reference(path: Path, result: ChunkedReference) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(ref_output=result.output, ref_kvpe=result.kvpe, ref_index=result.index, ref_topk=result.topk), path)
+    logger.info(f"Saved chunked CPU reference to {path}")
+
+
+def _normalize_topk(ids: torch.Tensor, start: int, k: int) -> torch.Tensor:
+    # Until k causal keys exist, topk may return masked future positions or fewer than k columns.
+    positions = torch.arange(start, start + len(ids))[:, None]
+    causal = ids.masked_fill(ids > positions, -1)
+    return torch.nn.functional.pad(causal.int(), (0, k - ids.shape[-1]), value=-1)
+
+
+def run_cpu_reference_chunked(
+    config: SparseMLAConfig,
+    weights: Weights,
+    hidden_states: torch.Tensor,
+    seq_len: int,
+    chunk: int,
+    cache_dir: Path,
+    cache_tag: str,
+    *,
+    indexer_precision: IndexerPrecision = IndexerPrecision(),
+    collect_topk: bool = False,
+) -> ChunkedReference:
+    """Run chunked sparse MLA, optionally returning each query's causal index selection."""
+    path = _chunked_reference_path(
+        config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag, indexer_precision, collect_topk
+    )
+    cached = _load_chunked_reference(path, collect_topk)
+    if cached is not None:
+        return cached
+
+    ref = SparseMLAReference(config, weights, seq_len=seq_len, indexer_precision=indexer_precision)
+    outputs, selections = [], []
+    for start in range(0, seq_len, chunk):
+        outputs.append(ref.forward(hidden_states[:, start : start + chunk], actual_start=start))
+        if collect_topk:
+            selections.append(_normalize_topk(ref.indexer_topk[0], start, config.index_topk))
+
+    result = ChunkedReference(
+        output=torch.cat(outputs, dim=1),
+        kvpe=ref.kvpe_cache.squeeze(1),
+        index=ref.index_cache,
+        topk=torch.cat(selections) if selections else None,
+    )
+    _save_chunked_reference(path, result)
+    return result

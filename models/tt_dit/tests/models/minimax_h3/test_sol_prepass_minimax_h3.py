@@ -134,7 +134,13 @@ def _check(
 
     tq = _upload(mesh_device, sp_axis, q, q_dtype)
     tk, tv = (_upload(mesh_device, sp_axis, x, kv_dtype) for x in (k, v))
-    pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=tau, route_unit=route_unit)
+    pre = SolPrepass(
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+        tau=tau,
+        route_unit=route_unit,
+    )
     pre.prepare(geo, sink_tokens, scale)
 
     # ---- full pre-pass (both programs are built and launched before any check, so a compile problem shows first)
@@ -208,6 +214,9 @@ def test_sol_prepass(
     S = tuple(mesh_device.shape)[sp_axis]
     if route_unit == "head_shard" and S > 8:
         pytest.skip("(head, shard) route units need at most 8 shards")
+    grid = mesh_device.compute_with_storage_grid_size()
+    if route_unit == "head_shard" and H * S > grid.x * grid.y:
+        pytest.skip(f"(head, shard) route units need {H * S} cores, the grid has {grid.x * grid.y}")
     geo = SolGeometry(shards=S, rows=rows, logical_n=logical_n)
     q, k, v = _structured_qkv(S, rows)
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
@@ -283,8 +292,10 @@ def _rows_for_shards(rows_8: int, shards: int) -> int:
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("rows", "logical_n"),
-    [(4736, 37800), (9184, 73425), (13664, 109101)],  # working points, as the 8-shard local length
-    ids=["5s", "10s", "15s"],
+    # t2va working points, then the two longest ref2va rungs, as the 8-shard local length; the long rungs exercise
+    # Wormhole's 72 cores, where (head, Q-block tile) units stream the pooled K one shard at a time.
+    [(4736, 37800), (9184, 73425), (13664, 109101), (30080, 236000), (40832, 322000)],
+    ids=["5s", "10s", "15s", "ref2va_240640", "ref2va_326656"],
 )
 def test_sol_prepass_bench(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, rows, logical_n, reset_seeds):
     """Production geometries, random data: correctness vs mirror, then wall time of the pre-pass and its parts."""
@@ -292,7 +303,8 @@ def test_sol_prepass_bench(mesh_device, sp_axis, tp_axis, num_links, topology, i
     local_rows = _rows_for_shards(rows, S)
     geo = SolGeometry(shards=S, rows=local_rows, logical_n=logical_n)
     scale = D**-0.5
-    sink_tokens = {13664: 1245, 9184: 849, 4736: 453}[rows]  # real t2va prefix lengths (text + audio) per working point
+    # Real t2va prefix lengths (text + audio) per working point; the ref2va rungs carry a few thousand reference rows.
+    sink_tokens = {13664: 1245, 9184: 849, 4736: 453, 30080: 6000, 40832: 6000}[rows]
     torch.manual_seed(0)
     q, k, v = (torch.randn(S, H, local_rows, D).bfloat16().float() for _ in range(3))
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)

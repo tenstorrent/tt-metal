@@ -65,7 +65,7 @@ public:
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
     // gather
-    uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 4;
+    uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
     // a shard's x segments (x_segment_steps K steps each): the gather sends a shard segment by segment (K-step-major),
     // the watcher counts each segment ready and the engine processes the segments in segment_order - its own shard's,
     // then each arrival wave's shards interleaved a segment at a time - so a peer shard's first steps are worked on

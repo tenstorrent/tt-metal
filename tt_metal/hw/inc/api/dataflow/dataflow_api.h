@@ -727,7 +727,8 @@ FORCE_INLINE void noc_async_read_with_state(
 // clang-format on
 inline void noc_async_read_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd_buf = read_cmd_buf) {
 #ifdef ARCH_BLACKHOLE
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
     noc_cmd_buf_clear_targ_addr_mid(noc, cmd_buf);
 #endif
 }
@@ -1136,7 +1137,8 @@ FORCE_INLINE void noc_async_write_with_state(
 // clang-format on
 inline void noc_async_write_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd_buf = write_cmd_buf) {
 #ifdef ARCH_BLACKHOLE
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
     noc_cmd_buf_clear_ret_addr_mid(noc, cmd_buf);
 #endif
 }
@@ -1931,7 +1933,8 @@ void noc_async_read_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_reads_flushed(noc));
     } else {
-        while (!ncrisc_noc_reads_flushed(noc));
+        while (!ncrisc_noc_reads_flushed(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NRBD");
@@ -1961,7 +1964,8 @@ void noc_async_write_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_flushed(noc));
     } else {
-        while (!ncrisc_noc_nonposted_writes_flushed(noc));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NWBD");
@@ -1990,7 +1994,8 @@ void noc_async_writes_flushed(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_sent(noc));
     } else {
-        while (!ncrisc_noc_nonposted_writes_sent(noc));
+        while (!ncrisc_noc_nonposted_writes_sent(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NWFD");
@@ -2016,7 +2021,8 @@ void noc_async_posted_writes_flushed(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_posted_writes_sent(noc));
     } else {
-        while (!ncrisc_noc_posted_writes_sent(noc));
+        while (!ncrisc_noc_posted_writes_sent(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NPWD");
@@ -2044,7 +2050,8 @@ void noc_async_atomic_barrier(uint8_t noc_idx = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_atomics_flushed(noc_idx));
     } else {
-        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NABD");
@@ -2086,15 +2093,20 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
         WAYPOINT("NFBD");
     } else {
         WAYPOINT("NFBW");
-        while (!ncrisc_noc_reads_flushed(noc_idx));
+        while (!ncrisc_noc_reads_flushed(noc_idx)) {
+        }
         WAYPOINT("NFCW");
-        while (!ncrisc_noc_nonposted_writes_sent(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_sent(noc_idx)) {
+        }
         WAYPOINT("NFDW");
-        while (!ncrisc_noc_nonposted_writes_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc_idx)) {
+        }
         WAYPOINT("NFEW");
-        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx)) {
+        }
         WAYPOINT("NFFW");
-        while (!ncrisc_noc_posted_writes_sent(noc_idx));
+        while (!ncrisc_noc_posted_writes_sent(noc_idx)) {
+        }
         WAYPOINT("NFBD");
     }
 }
@@ -2608,7 +2620,8 @@ void noc_async_read_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT(NocEventType::READ_BARRIER_WITH_TRID, false, noc);
     // Order the counter poll after the NIU processes the read issue.
     // The NOC_CMD_CTRL read-back value must be used; an unused read is insufficient on Blackhole.
-    while (!noc_cmd_buf_ready(noc, read_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, read_cmd_buf)) {
+    }
     while (!ncrisc_noc_read_with_transaction_id_flushed(noc, trid)) {
         continue;
     }
@@ -2757,9 +2770,11 @@ void noc_async_write_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     WAYPOINT("NWTW");
     RECORD_NOC_EVENT(NocEventType::WRITE_BARRIER_WITH_TRID, false, noc);
     // Order the counter poll after the write command reaches the NIU. The read-back value must be used.
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     if constexpr (write_reg_cmd_buf != write_cmd_buf) {
-        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf));
+        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf)) {
+        }
     }
     while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc, trid)) {
         continue;
@@ -2787,9 +2802,11 @@ void noc_async_write_flushed_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT(NocEventType::WRITE_FLUSH_WITH_TRID, false, noc);
     WAYPOINT("NFTW");
     // Order the counter poll after the write command reaches the NIU. The read-back value must be used.
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     if constexpr (write_reg_cmd_buf != write_cmd_buf) {
-        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf));
+        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf)) {
+        }
     }
     while (!ncrisc_noc_nonposted_write_with_transaction_id_sent(noc, trid)) {
         continue;

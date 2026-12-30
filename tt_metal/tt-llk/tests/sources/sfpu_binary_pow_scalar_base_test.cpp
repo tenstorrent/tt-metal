@@ -9,7 +9,8 @@
 // base as a scalar and its exponent from Dest. SFPU_UNARY_SCALAR pins the base (+-0.0 in the
 // zero-base test) and the input tile carries the exponents. Both entry points call _sfpu_binary_power_<is_fp32_dest_acc_en>.
 //
-// Note: MathOperation.SfpuElwpow routes to BinaryOp::POW which is a separate implementation in ckernel_sfpu_binary.h
+// Note: MathOperation.SfpuElwpow (test_eltwise_binary_sfpu.py) runs calculate_sfpu_binary_pow, so it reaches the
+// same _sfpu_binary_power_ with both operands from Dest.
 // Also, sfpu_operations.h hardcodes rpow's base to 2.0f.
 
 #include <cstdint>

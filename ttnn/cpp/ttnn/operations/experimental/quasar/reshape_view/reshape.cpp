@@ -18,6 +18,7 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/reshape_on_device/reshape.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape_host_retile.hpp"
 #include "ttnn/operations/experimental/quasar/sharded_to_interleaved/sharded_to_interleaved.hpp"
 #include "ttnn/operations/experimental/quasar/interleaved_to_sharded/interleaved_to_sharded.hpp"
 #include "ttnn/operations/experimental/quasar/to_memory_config/to_memory_config_op.hpp"
@@ -639,6 +640,10 @@ ttnn::Tensor ttnn::operations::experimental::quasar::reshape(
     TT_FATAL(logical_shape.volume() != 0, "Tensor volume is not 0, but shape volume is 0");
 
     if (!is_device_tensor(tensor)) {
+        if (auto retiled = ttnn::operations::data_movement::detail::retile_host_reshape(
+                tensor, logical_shape, padded_shape, pad_value, skip_padding_fill)) {
+            return *retiled;
+        }
         // This case has been allowed in the past though it means introducing padding values to the data.
         // Exception to the no-op guard's contract: host tensors cannot be device-sharded, so a
         // requested ND/sharded output config is not applied here.

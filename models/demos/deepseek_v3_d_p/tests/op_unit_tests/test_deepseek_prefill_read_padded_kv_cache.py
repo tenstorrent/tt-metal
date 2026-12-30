@@ -18,8 +18,8 @@ the read layers. This is how a pipeline stage forwards a chunk's stored KV rows 
 - Determinism: repeated eager reads and trace replays return identical rows (check_determinism).
 - Rejections: each validated precondition, as one mutation of a call that passes, fails with its message.
 
-The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric. Its
-device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
+The per-device rank is supplied through common runtime arguments even without fabric.
+Device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
 
 All tests share one mesh per shape (the module-scoped mesh_device below); each frees the device memory it allocates,
 which the autouse fixture below checks.

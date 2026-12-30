@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 namespace tt::tt_metal {

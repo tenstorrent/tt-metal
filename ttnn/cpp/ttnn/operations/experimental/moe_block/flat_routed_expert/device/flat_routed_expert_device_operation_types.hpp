@@ -54,6 +54,7 @@ struct FlatRoutedExpertParams {
     uint32_t experts_per_chip = 0;    // E
     uint32_t num_global_experts = 0;  // NG: the counts / regions rows' length
     uint32_t max_tokens = 0;          // m: tokens per expert the program is built for (dispatch capacity)
+    bool x_packed = false;            // indexed BFP8 rows from dispatch, independent of the compute tile format
     bool weights_bf8 = false;         // weight tiles bfp8 (else bfp4)
     uint32_t activation = 0;          // expert_activation::Kind: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU
     uint32_t pin = 1;          // pinning: the hot expert's chunk in sub-blocks (expert_schedule.hpp; 0: no pinning)
@@ -77,6 +78,7 @@ struct FlatRoutedExpertParams {
         "experts_per_chip",
         "num_global_experts",
         "max_tokens",
+        "x_packed",
         "weights_bf8",
         "activation",
         "pin",
@@ -93,6 +95,7 @@ struct FlatRoutedExpertParams {
             experts_per_chip,
             num_global_experts,
             max_tokens,
+            x_packed,
             weights_bf8,
             activation,
             pin,
@@ -109,7 +112,7 @@ struct FlatRoutedExpertParams {
 using FlatRoutedExpertConfig = FlatRoutedExpertParams;
 
 struct FlatRoutedExpertInputs {
-    Tensor x;                  // row-major bf16 dispatch buffer [rows * P, H / P], DRAM interleaved
+    Tensor x;                  // indexed packed dispatch rows or standalone BF16 [rows * P, H / P]
     Tensor counts;             // [1, NG] uint32 row major, DRAM interleaved: tokens per global expert
     Tensor regions;            // [1, NG] uint32: each global expert's first row in x
     Tensor global_expert_ids;  // [E] uint32 row major, DRAM: this device's local experts' global ids

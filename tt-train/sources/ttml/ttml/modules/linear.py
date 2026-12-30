@@ -162,6 +162,10 @@ class ColumnParallelLinear(AbstractModuleBase):
             declaration is recorded on the parameters so ``ttml.distributed_checkpointing``
             can reshard the weight across TP sizes; without it a checkpoint of a
             fused weight loads correctly only onto the same TP size.
+        replicate_input: If ``False`` the caller has already run the input through
+            ``replicate_for_tp`` and the layer uses it as it is. Several projections of
+            one input can share that call, so one all-reduce in the backward sums all
+            their input gradients.
     """
 
     def __init__(
@@ -175,6 +179,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         sequence_parallel: bool = False,
         axis_name: str = "tp",
         fused_segments: Sequence[int] | None = None,
+        replicate_input: bool = True,
     ) -> None:
         super().__init__()
 
@@ -182,6 +187,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         self.out_features = out_features
         self.gather_output = gather_output
         self.sequence_parallel = sequence_parallel
+        self.replicate_input = replicate_input
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
         # The declaration is only recorded here; ttml.distributed_checkpointing checks it when a checkpoint is planned.
@@ -211,7 +217,8 @@ class ColumnParallelLinear(AbstractModuleBase):
             self.bias = None
 
     def forward(self, x):
-        x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
+        if self.replicate_input:
+            x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
         bias_t = self.bias.tensor if self.bias is not None else None
         x = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
         if self.gather_output:

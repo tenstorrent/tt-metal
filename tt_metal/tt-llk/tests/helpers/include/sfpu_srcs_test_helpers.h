@@ -14,19 +14,33 @@
 namespace ckernel::sfpu
 {
 
+// srcs_op_t with the impl IMPL names, or its default when IMPL is empty; an alias template cannot take the pack directly.
+template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl... IMPL>
+struct srcs_dispatch_op
+{
+    using type = srcs_op_t<OP, LAYOUT>;
+};
+
+template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct srcs_dispatch_op<OP, LAYOUT, IMPL>
+{
+    using type = srcs_op_t<OP, LAYOUT, IMPL>;
+};
+
 /**
  * @brief Call fn(op) with the SrcS op type of the op tag @p OP for the LAYOUT matching the runtime SrcS format,
  *        once outside the tile loop. Only the layouts OP takes are compiled in.
  *
  * @tparam OP: Op tag (ckernel::op).
- * @tparam IMPL: Sfpi or LoadMacro, for every layout.
+ * @tparam IMPL: none for each layout's default (@ref srcs_default_impl), or one of Sfpi, LoadMacro, Tti for every layout.
  * @param unpack_S_dst_format: SrcS format the unpacker writes.
  * @param pack_S_src_format: SrcS format the packer reads; must equal unpack_S_dst_format.
  * @param fn: Callable taking the op type by value; use decltype(op)::init / run.
  */
-template <typename OP, SfpuImpl IMPL = SfpuImpl::Sfpi, typename Fn>
+template <typename OP, SfpuImpl... IMPL, typename Fn>
 sfpi_inline void dispatch_sfpu_srcs_op(const DataFormat unpack_S_dst_format, const DataFormat pack_S_src_format, Fn&& fn)
 {
+    static_assert(sizeof...(IMPL) <= 1, "dispatch_sfpu_srcs_op takes at most one SfpuImpl");
     LLK_ASSERT(unpack_S_dst_format == pack_S_src_format, "SrcS ops require matching unpack destination and pack source formats");
     bool handled          = false;
     const auto try_layout = [&](auto op)
@@ -40,19 +54,19 @@ sfpi_inline void dispatch_sfpu_srcs_op(const DataFormat unpack_S_dst_format, con
     };
     if constexpr (op_takes_layout<OP, sfpi::DataLayout::F16a>)
     {
-        try_layout(srcs_op_t<OP, sfpi::DataLayout::F16a, IMPL> {});
+        try_layout(typename srcs_dispatch_op<OP, sfpi::DataLayout::F16a, IMPL...>::type {});
     }
     if constexpr (op_takes_layout<OP, sfpi::DataLayout::F16b>)
     {
-        try_layout(srcs_op_t<OP, sfpi::DataLayout::F16b, IMPL> {});
+        try_layout(typename srcs_dispatch_op<OP, sfpi::DataLayout::F16b, IMPL...>::type {});
     }
     if constexpr (op_takes_layout<OP, sfpi::DataLayout::F32>)
     {
-        try_layout(srcs_op_t<OP, sfpi::DataLayout::F32, IMPL> {});
+        try_layout(typename srcs_dispatch_op<OP, sfpi::DataLayout::F32, IMPL...>::type {});
     }
     if constexpr (op_takes_layout<OP, sfpi::DataLayout::I32>)
     {
-        try_layout(srcs_op_t<OP, sfpi::DataLayout::I32, IMPL> {});
+        try_layout(typename srcs_dispatch_op<OP, sfpi::DataLayout::I32, IMPL...>::type {});
     }
     LLK_ASSERT(handled, "SrcS format not supported by this op");
 }

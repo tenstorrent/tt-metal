@@ -3,9 +3,11 @@
 
 import pytest
 import torch
-from helpers.constraints import is_valid_quasar_unpack_to_dest
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks.data_transfer_blocks import (
+    QuasarDataTransferBlocks,
+)
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
     TILE_DIM,
@@ -21,8 +23,22 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.logger import logger
-from helpers.param_config import DEST_DEPTH_BLOCK_COUNTS, parametrize, runtime
+from helpers.param_config import (
+    DEST_DEPTH_BLOCK_COUNTS,
+    QuasarSfpuVariant,
+    _resolve_quasar_direct_sfpu_variant,
+    _resolve_quasar_fpu_sfpu_variant,
+    parametrize,
+    runtime,
+)
 from helpers.perf.core import create_test_or_perf_config
+from helpers.reduce_prod import (
+    PROD_DIMENSIONS,
+    PROD_STIMULI,
+    check_prod_result,
+    generate_prod_stimuli,
+)
+from helpers.sfpu_domains import specials_safe
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
@@ -37,6 +53,17 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
+
+# Stimuli for the edge guards at the end of this file, shared with the WH/BH twins so both arches
+# probe the same values.
+from test_sfpu_reduce import (
+    _INT32_COLUMN_SUM_BANDS,
+    _REDUCE_SPECIAL_CLASSES,
+    INTEGER_MAX_MIN_BLOCKS,
+    MAX_MIN_POOLS,
+    _build_reduce_specials_tile,
+    _sign_boundary_block,
+)
 
 MAX_TILES_16_BIT = 8
 MAX_TILES_32_BIT = 4
@@ -58,12 +85,17 @@ REDUCE_FORMATS = [
     )
 ]
 
+INT32_FORMATS = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+
 # Relative precision per float format: bf16 has 7 explicit mantissa bits, fp16 10, fp32 23.
 _FLOAT_FORMAT_EPS = {
     DataFormat.Float16_b: 2.0**-8,
     DataFormat.Float16: 2.0**-11,
     DataFormat.Float32: 2.0**-24,
 }
+
+# The heavyweight golden's data-transfer blocks for Quasar: they model what each unpack does to a datum.
+_QUASAR_BLOCKS = QuasarDataTransferBlocks()
 
 
 def get_max_tiles(formats: InputOutputFormat) -> int:
@@ -214,6 +246,47 @@ def get_reduce_tolerance(
     return max(0.05, atol), None
 
 
+def get_reduce_variant(
+    formats: InputOutputFormat, dest_acc: DestAccumulation
+) -> QuasarSfpuVariant:
+    """The route into Dest, picked as the host test (test_sfpu_reduce.cpp) picks it.
+
+    The host sets UnpackToDestEn for Int32 only. Floats go through SrcA and the FPU datacopy, which
+    narrows Float32 to Tf32 on the way; Int32 unpacks straight to Dest.
+    """
+    if formats.input_format.is_integer():
+        variant = _resolve_quasar_direct_sfpu_variant(
+            formats, dest_acc, DataFormat.Int32
+        )
+    else:
+        dest_format = (
+            DataFormat.Float32
+            if dest_acc == DestAccumulation.Yes
+            else formats.input_format
+        )
+        variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
+    assert (
+        variant is not None
+    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} has no legal route into Dest"
+    return variant
+
+
+def srca_operand(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
+    """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32).
+
+    The narrowing is the heavyweight golden's L1 -> SrcA transfer. The other operands pass through:
+    Float16_b has fewer mantissa bits than a Src register, so nothing to narrow, and the golden
+    returns it as float32: casting its +NaN (0x7FC0) back to bfloat16 gives 0xFFFF. Int32 unpacks
+    to Dest, never into a Src register, and the golden's packer clips INT32_MIN (pack_int32).
+    """
+    if variant.unpack_to_dest or variant.formats.input_format != DataFormat.Float32:
+        return src
+    l1_image = _QUASAR_BLOCKS.pack_to_l1(src.flatten(), DataFormat.Float32)
+    return _QUASAR_BLOCKS.l1_to_srcA(
+        l1_image, DataFormat.Float32, dest_acc=variant.dest_acc == DestAccumulation.Yes
+    ).reshape(src.shape)
+
+
 def _reduce_test_config_kwargs(
     formats,
     mathop,
@@ -225,16 +298,22 @@ def _reduce_test_config_kwargs(
     dest_acc,
     loop_factor=1,
 ):
-    """Kernel configuration shared by the sweep and the Int32 range-end guard."""
+    """Kernel configuration shared by the sweep, the scalar PROD test and, through _run_reduce_block, every
+    edge guard.
+
+    The caller applies get_reduce_variant(...).apply_formats to the configuration it builds.
+    """
+    unpack_to_dest = get_reduce_variant(formats, dest_acc).unpack_to_dest
     return {
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(input_dimensions, input_dimensions),
-            # SFPU-only op: operands reach Dest through unpack-to-dest, with no FPU
-            # datacopy staging them via SrcA.
-            UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
+            UNPACKER_ENGINE_SEL(
+                UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
+            ),
             DEST_SYNC(),
         ],
         "runtimes": [
@@ -242,7 +321,6 @@ def _reduce_test_config_kwargs(
             NUM_FACES(4),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -258,7 +336,7 @@ def _reduce_test_config_kwargs(
             twos_complement=formats.input_format == DataFormat.Int32,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": True,
+        "unpack_to_dest": unpack_to_dest,
         "compile_time_formats": True,
     }
 
@@ -294,16 +372,10 @@ def test_sfpu_reduce_quasar(
     The kernel writes only the axis it collapses and leaves the rest of the tile holding leftovers,
     so the assert compares just that axis - which is what a reduce's consumers read.
     """
-    # Not an axis: the unpack-to-dest engine cannot widen, so a 32-bit format needs a 32-bit Dest
-    # and a 16-bit format a 16-bit one - one legal value per format. Nothing is lost by a narrow
-    # Dest: the SFPU still folds in fp32 lanes and stores once per output element, so it only
-    # rounds what the packer would have rounded anyway.
+    # Not an axis: one Dest width per format, as the host test's defaults. Int32 must unpack to Dest,
+    # so its width is forced; floats go through SrcA and the datacopy, so theirs is a choice.
     dest_acc = dest_acc_for(formats.input_format)
-    # Checked against the harness's own rule, so a format whose legal width does not follow from
-    # is_32_bit() fails here rather than on device.
-    assert is_valid_quasar_unpack_to_dest(
-        formats.input_format, formats.input_format, dest_acc
-    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} is not a legal unpack-to-dest pairing"
+    variant = get_reduce_variant(formats, dest_acc)
 
     min_value, max_value = input_bounds
     torch_format = format_dict[formats.input_format]
@@ -342,7 +414,9 @@ def test_sfpu_reduce_quasar(
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     # Golden runs on the untilized view - torch knows nothing about tilization.
-    src_A_untilized = untilize_block(src_A, formats.input_format, dst_dim)
+    src_A_untilized = srca_operand(
+        untilize_block(src_A, formats.input_format, dst_dim), variant
+    )
 
     # The padded rows must not reach the golden.
     golden_input = src_A_untilized
@@ -377,6 +451,7 @@ def test_sfpu_reduce_quasar(
             loop_factor,
         ),
     )
+    variant.apply_formats(configuration.formats_config)
 
     if is_perf:
         configuration.run(perf_report)
@@ -409,34 +484,20 @@ def test_sfpu_reduce_quasar(
     ), "Assert against golden failed"
 
 
-def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
-    """MAX/MIN-reduce one 32x32 Int32 tile with `injected_value` scattered through it.
+def _run_reduce_block(mathop, pool_type, values, formats):
+    """Reduce a hand-built block of whole tiles on device; returns (golden_slice, device_slice).
 
-    Returns (golden_slice, device_slice). Shares the kernel configuration with the sweep; only the
-    stimulus is hand-built here.
+    ``values`` is the untilized [rows, cols] block. Shares the kernel configuration with the sweep;
+    only the stimulus is hand-built by the callers. A column reduce lays its tiles out as one 32-row
+    strip, so it takes a single tile row.
     """
-    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
-    dest_acc = DestAccumulation.Yes  # Int32 is 32-bit, so it needs a 32-bit Dest
-    input_dimensions = [TILE_DIM, TILE_DIM]
-    torch_format = format_dict[formats.input_format]
-
+    input_dimensions = list(values.shape)
+    if mathop == MathOperation.ReduceColumn:
+        assert input_dimensions[0] == TILE_DIM, "a column block is a single tile row"
+    dest_acc = dest_acc_for(formats.input_format)
     tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
 
-    torch.manual_seed(0)
-    src_A = torch.randint(
-        low=base_range[0],
-        high=base_range[1],
-        size=(tile_cnt * ELEMENTS_PER_TILE,),
-        dtype=torch_format,
-    )
-
-    # Six positions in six distinct rows and six distinct columns, so six of the 32 reduced lanes
-    # see the extreme value under either axis and the rest reduce ordinary data. One injection
-    # could pass on a kernel that drops the lane entirely.
-    grid = src_A.view(TILE_DIM, TILE_DIM)
-    for r, c in [(0, 0), (5, 7), (13, 3), (20, 20), (31, 31), (7, 15)]:
-        grid[r, c] = injected_value
-    src_A = grid.flatten()
+    src_A = values.to(format_dict[formats.input_format]).flatten()
 
     dst_dim = (
         [TILE_DIM, tile_cnt * TILE_DIM]
@@ -445,7 +506,11 @@ def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
     )
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
-    src_A_untilized = untilize_block(src_A, formats.input_format, dst_dim)
+    variant = get_reduce_variant(formats, dest_acc)
+    # Golden sees what the SFPU sees, as in the sweep (Float32 narrows to Tf32 on the SrcA route).
+    src_A_untilized = srca_operand(
+        untilize_block(src_A, formats.input_format, dst_dim), variant
+    )
     src_B = torch.zeros_like(src_A)
 
     golden_tensor = get_golden_generator(UnarySFPUGolden)(
@@ -472,6 +537,7 @@ def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
             dest_acc,
         ),
     )
+    variant.apply_formats(configuration.formats_config)
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
@@ -480,6 +546,28 @@ def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
     if mathop == MathOperation.ReduceColumn:
         return golden_tensor[0], res_tensor[0]
     return golden_tensor[:, 0], res_tensor[:, 0]
+
+
+def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
+    """MAX/MIN-reduce one 32x32 Int32 tile with `injected_value` scattered through it.
+
+    Returns (golden_slice, device_slice).
+    """
+    torch.manual_seed(0)
+    grid = torch.randint(
+        low=base_range[0],
+        high=base_range[1],
+        size=(TILE_DIM, TILE_DIM),
+        dtype=format_dict[DataFormat.Int32],
+    )
+
+    # Six positions in six distinct rows and six distinct columns, so six of the 32 reduced lanes
+    # see the extreme value under either axis and the rest reduce ordinary data. One injection
+    # could pass on a kernel that drops the lane entirely.
+    for r, c in [(0, 0), (5, 7), (13, 3), (20, 20), (31, 31), (7, 15)]:
+        grid[r, c] = injected_value
+
+    return _run_reduce_block(mathop, pool_type, grid, INT32_FORMATS)
 
 
 @pytest.mark.quasar
@@ -499,6 +587,20 @@ def test_sfpu_reduce_dest_depth_quasar(formats, pool_type, blocks):
         [TILE_DIM, blocks * get_max_tiles(formats) * TILE_DIM],
         TILE_DIM,
     )
+
+
+def _assert_int32_lanes_equal(expected, result, label):
+    """Exact per-lane Int32 comparison, logging the first mismatches."""
+    expected = expected.to(torch.int64)
+    result = result.to(torch.int64)
+    wrong = (expected != result).nonzero().flatten().tolist()
+    if wrong:
+        detail = "\n".join(
+            f"  idx={i}: expected={int(expected[i])} device={int(result[i])}"
+            for i in wrong[:12]
+        )
+        logger.info("\n{}: {} mismatched lanes\n{}", label, len(wrong), detail)
+    assert not wrong, f"{len(wrong)} mismatched lanes for {label} (see log)"
 
 
 @pytest.mark.quasar
@@ -533,28 +635,152 @@ def test_int32_reduce_extreme(mathop, pool_type, injected_value, base_range):
         mathop, pool_type, injected_value, base_range
     )
 
-    golden = golden_slice.to(torch.int64)
-    res = res_slice.to(torch.int64)
+    _assert_int32_lanes_equal(
+        golden_slice,
+        res_slice,
+        f"{pool_type} {mathop} injected={int(injected_value)} over base_range={base_range}",
+    )
 
-    mismatch = golden != res
-    num_mismatch = int(mismatch.sum().item())
 
-    if num_mismatch:
-        idxs = torch.nonzero(mismatch).flatten().tolist()
-        detail = "\n".join(
-            f"  idx={i}: golden={int(golden[i])} device={int(res[i])}"
-            for i in idxs[:12]
-        )
-        logger.info(
-            "\n{} {} injected={}: {} mismatched lanes\n{}",
-            pool_type,
-            mathop,
-            int(injected_value),
-            num_mismatch,
-            detail,
-        )
+@pytest.mark.quasar
+@pytest.mark.parametrize("block", INTEGER_MAX_MIN_BLOCKS, ids=str)
+@pytest.mark.parametrize("pool_type", MAX_MIN_POOLS)
+def test_int32_reduce_max_min_sign_boundary(block, pool_type):
+    """Int32 MAX/MIN where -1 vs 0, -2 vs -1 or INT32_MIN decides every lane.
 
-    assert num_mismatch == 0, (
-        f"{num_mismatch} mismatched reduction lanes for {pool_type} {mathop} "
-        f"injected={int(injected_value)} over base_range={base_range} (see log)"
+    Random data almost never puts the answer on the sign boundary. The SFPSWAP compare reads the
+    Dest words as two's complement, so this pins that 0 outranks -1 and INT32_MIN is the minimum.
+    The multi-tile row blocks also check that per-tile partial results are combined, and the
+    stimulus varies its pattern every 4 rows so a result written to another row group fails.
+    """
+    values = _sign_boundary_block(block)
+    if pool_type == ReducePool.Max:
+        expected = values.amax(dim=block.reduced_dim)
+    else:
+        expected = values.amin(dim=block.reduced_dim)
+
+    _, result = _run_reduce_block(block.mathop, pool_type, values, INT32_FORMATS)
+
+    _assert_int32_lanes_equal(expected, result, f"{pool_type} {block}")
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize(
+    "band", list(_INT32_COLUMN_SUM_BANDS), ids=list(_INT32_COLUMN_SUM_BANDS)
+)
+def test_int32_reduce_column_average_exact(band):
+    """Int32 column AVG must equal the column sum divided by 32, rounded toward zero, on every lane.
+
+    The sweep keeps every column sum within +-32000, so it never reaches the range ends or pins the
+    rounding direction for every remainder. The kernel shifts the magnitude and restores the sign;
+    the int32_min band sums lane 0 to exactly INT32_MIN, whose magnitude is itself.
+    """
+    column_sums = torch.tensor(_INT32_COLUMN_SUM_BANDS[band], dtype=torch.int64)
+    # Every row holds floor(sum / 32) and row 0 also carries the remainder in [0, 31], so the column
+    # sums to exactly the target and every element fits in Int32.
+    base = torch.div(column_sums, TILE_DIM, rounding_mode="floor")
+    grid = base.repeat(TILE_DIM, 1).clone()
+    grid[0, :] += column_sums - TILE_DIM * base
+    assert torch.equal(
+        grid.sum(dim=0), column_sums
+    ), "band construction lost the column sum"
+    assert (
+        int(grid.abs().max()) <= INT32_MAX
+    ), "an element is not representable in Int32"
+    expected = torch.div(column_sums, TILE_DIM, rounding_mode="trunc")
+
+    _, result = _run_reduce_block(
+        MathOperation.ReduceColumn, ReducePool.Average, grid, INT32_FORMATS
+    )
+
+    _assert_int32_lanes_equal(expected, result, f"Int32 column Average band '{band}'")
+
+
+@pytest.mark.quasar
+@pytest.mark.nightly
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    ],
+    pool_type=REDUCE_POOLS,
+    # Only the stimulus depends on the class; every class builds one 32x32 tile on the same kernel.
+    edge_class=runtime(sorted(_REDUCE_SPECIAL_CLASSES)),
+    mathop=[MathOperation.ReduceColumn, MathOperation.ReduceRow],
+)
+def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
+    """IEEE specials through the fold: a reduce propagates one poisoned lane to its whole output.
+
+    +inf absorbs for Max, -inf for Min, either for Sum/Average; both_inf must still answer +inf /
+    -inf for Max / Min. Those classes put their specials in reduced lane 0 only; all_inf and
+    signed_zero fill the tile (see _build_reduce_specials_tile). signed_zero asserts only that the
+    fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too.
+
+    The golden's Quasar branch carries the two places Quasar departs from Wormhole/Blackhole
+    (#69552): a Float16_b NaN packs as a NaN rather than an infinity, and the fp32 SFPSWAP never
+    swaps on a NaN, so only a NaN in the fold's first position reaches the output. nan_not_first
+    is the class that tells the second apart from the total order.
+
+    dest_acc follows the format (a 32-bit Dest for Float32, a 16-bit Dest for Float16_b); both formats
+    reach Dest through SrcA (see get_reduce_variant), and both cells carry specials.
+    """
+    dest_acc = dest_acc_for(formats.input_format)
+    assert specials_safe(formats.input_format, formats.output_format, dest_acc), (
+        f"{formats.input_format.name}->{formats.output_format.name} at dest_acc={dest_acc} no "
+        "longer carries specials; re-pick this test's format axis from specials_safe()"
+    )
+
+    tile = _build_reduce_specials_tile(
+        edge_class, format_dict[formats.input_format], mathop
+    )
+    golden_slice, res_slice = _run_reduce_block(mathop, pool_type, tile, formats)
+
+    assert passed_test(
+        golden_slice, res_slice, formats.output_format, custom_atol=0, custom_rtol=0
+    ), f"{pool_type} {mathop} on the '{edge_class}' class disagreed with the golden"
+
+
+# Scalar PROD (REDUCE_SCALAR) multiplies each tile's 1024 values onto its element [0][0]. Floats only.
+PROD_FORMATS = [
+    InputOutputFormat(fmt, fmt)
+    for fmt in (DataFormat.Float32, DataFormat.Float16_b, DataFormat.Float16)
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=PROD_FORMATS,
+    stimulus=runtime(PROD_STIMULI),
+    dimension_combinations=PROD_DIMENSIONS,
+)
+def test_sfpu_reduce_prod_quasar(formats, stimulus, dimension_combinations):
+    """Scalar PROD on Quasar: each tile's product lands in its element [0][0] (see prod_result_bounds)."""
+    dest_acc = dest_acc_for(formats.input_format)
+    variant = get_reduce_variant(formats, dest_acc)
+    input_dimensions = dimension_combinations
+    tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
+
+    src_A = generate_prod_stimuli(stimulus, tile_cnt).to(
+        format_dict[formats.input_format]
+    )
+    src_B = torch.zeros_like(src_A)
+
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=(PerfRunType.L1_TO_L1,),
+        test_config_kwargs=_reduce_test_config_kwargs(
+            formats,
+            MathOperation.ReduceScalar,
+            ReducePool.Prod,
+            input_dimensions,
+            tile_cnt,
+            src_A,
+            src_B,
+            dest_acc,
+        ),
+    )
+    variant.apply_formats(configuration.formats_config)
+    res_from_L1 = configuration.run().result
+    check_prod_result(
+        res_from_L1, srca_operand(src_A, variant), tile_cnt, stimulus, formats, dest_acc
     )

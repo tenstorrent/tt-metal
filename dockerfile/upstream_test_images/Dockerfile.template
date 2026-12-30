@@ -1,3 +1,7 @@
+# The wheel is only mounted for the install below, so it never lands in an image layer.
+FROM scratch AS wheel
+COPY ttnn-*.whl /
+
 FROM ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:${TT_METAL_DEV_VERSION} as base
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -27,14 +31,14 @@ RUN ls -hal
 # Can delete these to reduce container image size?
 COPY _tt-metal/build/ ./build/
 COPY _tt-metal/runtime/ ./runtime/
-COPY ttnn-*.whl ./
 
 # UMD api_tests locate their YAML descriptors (soc_descs, cluster_descriptor_examples, ...)
 # relative to the working directory unless UMD_DESCRIPTORS_PATH is set; this image keeps
 # sources under /home/user/tt-metal.
 ENV UMD_DESCRIPTORS_PATH=/home/user/tt-metal/tt_metal/third_party/umd/descriptors
 
-RUN uv pip install $(ls -1 *.whl)
+# No cache, so uv's cache doesn't land in the layer either.
+RUN --mount=type=bind,from=wheel,target=/tmp/wheel uv pip install --no-cache /tmp/wheel/ttnn-*.whl
 
 RUN TRACY_NO_INVARIANT_CHECK=1 TT_METAL_SKIP_ETH_CORES_WITH_RETRAIN=1 ./build/test/tt_metal/unit_tests_dispatch --gtest_filter="UnitMeshCQSingleCardBufferFixture.ShardedBufferLarge*ReadWrites" --gtest_list_tests
 RUN TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'

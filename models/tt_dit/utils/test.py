@@ -6,6 +6,8 @@ import pytest
 
 import ttnn
 
+from ..pipelines.pipeline_api import DEVICE_PARAM_KEYS
+
 
 def create_fabric_router_config(max_packet_payload_size_bytes=8192):
     config = ttnn.FabricRouterConfig()
@@ -37,6 +39,32 @@ line_params_8k_req_exact_devices = {**line_params_8k, "require_exact_physical_nu
 ring_params_req_exact_devices = {**ring_params, "require_exact_physical_num_devices": True}
 ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_num_devices": True}
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
+REQ_EXACT = {"require_exact_physical_num_devices": True}
+
+# Marks for rows that run on one chip type only.
+BH_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole-only mesh configuration")
+WH_ONLY = pytest.mark.skipif(ttnn.device.is_blackhole(), reason="Wormhole-only mesh configuration")
+
+
+def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), marks=()):
+    """A test row `(mesh_shape, device params, pipeline config, *extra)` from the pipeline's presets.
+
+    `config` goes on top of `get_pipeline_config` and `device` on top of `get_device_params`; a None in `device` removes
+    the key, so the opener's default applies. `device` keys outside DEVICE_PARAM_KEYS (fixture-only, e.g. REQ_EXACT) are
+    added after `get_device_params`. A `ValueError` from `get_pipeline_config` (no preset for the shape on this chip
+    type) skips the row, so the test module still collects.
+    """
+    try:
+        pipeline_config = pipeline.get_pipeline_config(mesh_shape, **(config or {}))
+    except ValueError as error:
+        skip = pytest.mark.skip(reason=str(error))
+        return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
+    device = device or {}
+    fixture_only = {key: value for key, value in device.items() if key not in DEVICE_PARAM_KEYS}
+    overrides = {key: value for key, value in device.items() if key in DEVICE_PARAM_KEYS}
+    device_params = {**pipeline.get_device_params(mesh_shape, **overrides), **fixture_only}
+    device_params = {key: value for key, value in device_params.items() if value is not None}
+    return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
 
 
 def is_global_rank_zero():

@@ -80,22 +80,21 @@ void kernel_main() {
     // One DataflowBuffer per constant tile, for the whole kernel: on Quasar a DataflowBuffer drains when it goes
     // out of scope (#60848), and the compute kernel pops these only at its end, after it has consumed the gamma
     // and beta this kernel pushes below. Scoping them to the block below would block it there.
+    // After the all-gather nothing consumes a per-core scaler, so that build has none.
+#ifndef SKIP_LOCAL_SCALER
     DataflowBuffer dfb_scaler_obj(dfb::scaler);
+#endif
     DataflowBuffer dfb_eps_obj(dfb::eps);
     DataflowBuffer dfb_scaler_global_obj(dfb::scaler_global);
 #ifdef DO_COL_MASK
     DataflowBuffer dfb_col_mask_obj(dfb::col_mask);
 #endif
     {
+#ifndef SKIP_LOCAL_SCALER
         const uint32_t scalar_w_bits = get_arg(args::scalar_w);
         const float scalar_w_f = __builtin_bit_cast(float, scalar_w_bits);
         dataflow_kernel_lib::prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
             dfb_scaler_obj, scalar_w_f);
-#ifdef SCALER_SELF_LOOP
-        // After the all-gather nothing consumes the per-core scaler: this kernel holds both ends of it.
-        // Pop the tile it just pushed so the buffer is left balanced.
-        dfb_scaler_obj.wait_front(1);
-        dfb_scaler_obj.pop_front(1);
 #endif
 
         const uint32_t eps = get_arg(args::eps);

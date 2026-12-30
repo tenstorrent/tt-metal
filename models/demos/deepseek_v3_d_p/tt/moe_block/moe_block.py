@@ -226,7 +226,7 @@ class MoEBlock:
         token's absolute position, one past its last) - one-element uint32 device tensors in DRAM, replicated, read on
         device every call (a trace replays with their values of the moment), or ints (host-written words, eager only);
         or metadata = main's (slot_id, actual_start, actual_end) tensors as they are. The chunk is in main's KV-pad-aware
-        rotated layout over the SP rows (moe_padding_config; chunk-aligned start: the natural order, the first
+        rotated layout over the SP rows (chunk-aligned start: the natural order, the first
         end - start tokens real). Padding tokens are not routed, dispatched, computed by the routed experts or combined,
         and the head's shared expert and the tail skip the row tiles holding none: the padding row tiles of the output
         are zero (without a latent; with one, the tail computes them).
@@ -342,7 +342,10 @@ class MoEBlock:
         # (the dispatch's CBs in the call's arena - between the head's use of it and the combine's)
         with _zone("MoEBlock sparse_dispatch_2d"):
             dispatched = ttnn.experimental.moe_block.sparse_dispatch_2d(
-                head.dispatch_buffer, head.route_words, self.resources, arena=arena
+                head.dispatch_buffer,
+                head.route_words,
+                self.resources,
+                arena=arena,
             )
         with _zone("MoEBlock routed_experts_combine"):
             y_own = ttnn.experimental.moe_block.routed_experts_combine(

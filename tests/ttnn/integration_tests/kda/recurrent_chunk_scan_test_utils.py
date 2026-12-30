@@ -90,46 +90,10 @@ def pack_summary(affine_a: torch.Tensor, affine_b: torch.Tensor) -> torch.Tensor
     return torch.cat([affine_a - torch.eye(affine_a.shape[-1]), affine_b], dim=-1)
 
 
-def pack_summary_slots(affine_a: torch.Tensor, affine_b: torch.Tensor, *, slots: int = 1) -> torch.Tensor:
-    """Packed [slots, N, K, K+V] summaries whose head slot holds ``pack_summary``. A rank's unread tail slot is NaN."""
-    head = pack_summary(affine_a, affine_b)
-    return torch.stack([head, torch.full_like(head, float("nan"))][:slots])
-
-
 def unpack_summary(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The transform (A, B) of complement-form [E | B] rows; A = E + I is exact in FP32 for BF16 E."""
     key_dim = packed.shape[-2]
     return packed[..., :key_dim].float() + torch.eye(key_dim), packed[..., key_dim:]
-
-
-def segmented_summary_oracle(
-    host_inputs: tuple[torch.Tensor, ...], groups_per_head: int, chunks_per_group: int, wrap_chunk: int
-) -> tuple[torch.Tensor, ...]:
-    folded_heads = host_inputs[0].shape[0]
-    dim = host_inputs[1].shape[-1]
-    expected_parts: list[list[torch.Tensor]] = [[], [], [], []]
-    identity_a = torch.eye(dim, dtype=torch.float32).unsqueeze(0)
-    identity_b = torch.zeros((1, dim, dim), dtype=torch.float32)
-    for folded_head in range(folded_heads):
-        group = folded_head % groups_per_head
-        group_start = group * chunks_per_group
-        group_end = group_start + chunks_per_group
-        head_count = max(min(wrap_chunk, group_end) - group_start, 0)
-        tail_start = min(max(wrap_chunk - group_start, 0), chunks_per_group)
-        for segment_start, segment_end, destination in (
-            (0, head_count, 0),
-            (tail_start, chunks_per_group, 2),
-        ):
-            if segment_start == segment_end:
-                affine_a, affine_b = identity_a, identity_b
-            else:
-                segment = tuple(
-                    tensor[folded_head : folded_head + 1, segment_start:segment_end] for tensor in host_inputs
-                )
-                affine_a, affine_b = summary_oracle(segment)
-            expected_parts[destination].append(affine_a)
-            expected_parts[destination + 1].append(affine_b)
-    return tuple(torch.cat(parts, dim=0) for parts in expected_parts)
 
 
 def assert_summary_reconstructs_state(
@@ -162,27 +126,6 @@ def to_device(
 
 def device_protocol(protocol: Sequence[torch.Tensor], device: ttnn.Device) -> tuple[ttnn.Tensor, ...]:
     return tuple(to_device(tensor, device) for tensor in protocol)
-
-
-def run_recurrent(
-    protocol: Sequence[ttnn.Tensor],
-    state: ttnn.Tensor,
-    *,
-    actual_start: ttnn.Tensor,
-    groups_per_head: int = 1,
-    memory_config: ttnn.MemoryConfig | None = None,
-    compute_kernel_config: ttnn.DeviceComputeKernelConfig | None = None,
-) -> list[ttnn.Tensor]:
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        return ttnn.experimental.kda.recurrent_chunk_scan(
-            *protocol,
-            state,
-            tail_entry_states=state,
-            actual_start=actual_start,
-            groups_per_head=groups_per_head,
-            memory_config=memory_config,
-            compute_kernel_config=compute_kernel_config,
-        )
 
 
 def run_summary(
@@ -275,15 +218,6 @@ def assert_outputs_accurate(
             nrmse_threshold=nrmse_threshold,
             linf_threshold=linf_threshold,
         )
-
-
-def one_core_height_sharded(shape: tuple[int, int]) -> ttnn.MemoryConfig:
-    shard_spec = ttnn.ShardSpec(
-        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-        list(shape),
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
 
 
 def group_summary_nd_sharded(

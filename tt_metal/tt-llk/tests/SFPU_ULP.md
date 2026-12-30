@@ -252,7 +252,7 @@ two others are gated at 3. `log` answers nothing below 0 and is 1 step from 0 up
 
 ## Gotchas
 
-- **Any host pytest run in `tests/` wipes `/tmp/tt-llk-build`**: chain
+- **Any host pytest run in `tests/` wipes `/tmp/tt-llk-build-<uid>`**: chain
   `--compile-producer` and `--compile-consumer`, and run host suites afterwards.
 - **The sweep is marked `accuracy`**, which the general LLK legs deselect; only the
   `llk_sfpu_ulp_*` legs run it, by file. Locally, run it by name or `-m accuracy`.
@@ -303,9 +303,11 @@ do not say.
   Dest, not the op. The narrowing rows carry exactly that measured step.
 - **`SfpuElwpow` and `SfpuXlogy`** stay on the tolerance metric: their error is a
   property of the op's composition and grows with the operands however the domain is
-  drawn. pow's error is relative and flat, so one `rtol` suits every float column;
-  xlogy's is absolute and linear in x and splits nearly 5x between formats, so each is
-  keyed per output.
+  drawn. pow's error is relative and flat, so one `rtol` per Dest width suits every
+  float column: a 16-bit Dest runs `_sfpu_binary_power_21f_` (under 0.017 relative), a
+  32-bit Dest `_sfpu_binary_power_f32_` (about one fp32 step). The `Float16` row
+  keeps the old 0.15, since no driver reaches it. xlogy's is absolute and linear in x
+  and splits nearly 5x between formats, so each is keyed per output.
 - **`GeluAppx` and `SigmoidAppx`** share one op-wide `atol: 0.13` row: a coarse
   3-segment LUT with one cause, so a retune that moves one should move the other in the
   same diff. Their per-cell rows are numberless and do not shadow that anchor.

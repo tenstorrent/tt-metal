@@ -308,11 +308,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b)
     v_if(q < sfpi::vFloat(0.0f)) { q += b_abs; }
     v_endif;
 
-    // Same-sign operands only: a floor one too low leaves q >= |b|.
-    v_if(a_rel >= sfpi::vFloat(0.0f)) {
-        v_if(diff >= sfpi::vFloat(0.0f)) { q = diff; }
-        v_endif;
-    }
+    // Magnitude correction: a floor one too low leaves q >= |b|. With a and b of the same sign (a_rel >= 0) a correct
+    // floor leaves q exact, so those lanes always correct. With opposite signs an exact multiple also gives q = |b|
+    // when the reciprocal puts a/b a hair past the integer, but so can a correct floor whose q rounds up to |b|
+    // (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26). Those lanes only correct when the remainder for the next
+    // quotient, computed from a, is not negative. As sign bits: diff >= 0 and (a_rel >= 0 or next >= 0); SFPMAD and
+    // SFPMUL give +0, never -0, for all three.
+    const sfpi::vFloat next = a_rel - (floor_div + 1.0f) * b_abs;
+    const sfpi::vInt gate = sfpi::as<sfpi::vInt>(diff) | (sfpi::as<sfpi::vInt>(a_rel) & sfpi::as<sfpi::vInt>(next));
+    v_if(gate >= 0) { q = diff; }
     v_endif;
 
     sfpi::vFloat result = q * sign_b;

@@ -25,6 +25,8 @@ constexpr uint32_t max_experts = get_named_compile_time_arg_val("max_experts");
 constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per_sub_block");
 // gate/up weight ring regions: how many experts' gate/up weights the ring holds at once
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
+// column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
+constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
 // pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
 // pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
@@ -52,6 +54,8 @@ constexpr uint32_t h_tile_bytes = get_named_compile_time_arg_val("h_tile_bytes")
 // ---- x ----
 // K tiles of an x super-block (a row-major chunk of x is super_block_tiles x 32 columns)
 constexpr uint32_t super_block_tiles = get_named_compile_time_arg_val("super_block_tiles");
+// The combined expert reads BFP8 rows from dispatch. Standalone inputs are BF16.
+constexpr bool x_packed = get_named_compile_time_arg_val("x_packed") != 0;
 // x is read through a token index (x row token_index[r] for flat row r) instead of row by row
 constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
 // super-blocks of a sub-block (a sub-block's K tiles are that many super_block_tiles)

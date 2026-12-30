@@ -31,6 +31,7 @@
 namespace ttnn::experimental::prim::apply_tw_shared {
 
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 
 inline constexpr uint32_t kTileElems = 32u * 32u;
 inline constexpr uint32_t kTileBytesFp32 = kTileElems * 4u;  // 4096

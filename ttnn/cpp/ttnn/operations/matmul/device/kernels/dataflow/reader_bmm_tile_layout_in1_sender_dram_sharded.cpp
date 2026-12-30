@@ -35,7 +35,8 @@ void kernel_main() {
         return;
     }
 
-    // in1 / bias are DRAM-sharded: read by bank (this reader's dram_bank_id) at offsets into each tensor.
+    // in1 is DRAM-sharded: read by bank (this reader's dram_bank_id) at offsets into the tensor. The bias is read the
+    // same way when it is sharded like in1, and by page id otherwise (BIAS_READ_BY_PAGE_ID).
     const auto in1_accessor = TensorAccessor(tensor::in1);
 #ifdef FUSE_BIAS
     const auto bias_accessor = TensorAccessor(tensor::bias);
@@ -197,6 +198,32 @@ void kernel_main() {
 #ifdef FUSE_BIAS
     // Operand 1
     dfb_in3.reserve_back(in1_block_w);
+#ifdef BIAS_READ_BY_PAGE_ID
+    // The bias is not DRAM-sharded like in1 (e.g. DRAM interleaved, the ttnn.from_torch default), so in1's bank does
+    // not hold the bias tiles of this reader's columns. Read them by page id through the bias TensorAccessor, as the
+    // batched DRAM-sharded reader does. This reader's columns start at its bank's shard of in1 plus, with
+    // SPLIT_DRAM_BANK, its slice of that shard; columns past the bias width (padding of the last bank) are not read.
+    constexpr auto bias_width_tiles = get_arg(args::bias_width_tiles);
+    const uint32_t bias_entry_bytes = dfb_in3.get_entry_size();
+    // A page is read at the size its own buffer holds it at; in L1 that can be less than a buffer entry.
+    const uint32_t bias_page_bytes = bias_accessor.get_aligned_page_size();
+    const uint32_t bias_start_tile = dram_bank_id * bank_row_stride_tiles + dram_reader_index * reader_width_tiles;
+    uint32_t bias_num_tiles = 0;
+    if (bias_start_tile < bias_width_tiles) {
+        bias_num_tiles = bias_width_tiles - bias_start_tile;
+        if (bias_num_tiles > reader_width_tiles) {
+            bias_num_tiles = reader_width_tiles;
+        }
+    }
+    for (uint32_t t = 0; t < bias_num_tiles; ++t) {
+        noc.async_read(
+            bias_accessor,
+            dfb_in3,
+            bias_page_bytes,
+            {.page_id = bias_start_tile + t},
+            {.offset_bytes = t * bias_entry_bytes});
+    }
+#else
     uint32_t l1_write_addr_in3 = dfb_in3.get_write_ptr();
     uint32_t l1_read_addr_in3 = 0;
 #ifdef SPLIT_DRAM_BANK
@@ -218,6 +245,7 @@ void kernel_main() {
         l1_read_addr_in3 += in3_page_size;
         l1_write_addr_in3 += in3_page_size;
     }
+#endif  // BIAS_READ_BY_PAGE_ID
     // Barrier! make sure the reads are done
     noc.async_read_barrier();
     dfb_in3.push_back(in1_block_w);

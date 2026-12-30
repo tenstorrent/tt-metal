@@ -16,7 +16,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.deepseek_prefill.conf
 
 QUASAR_DEEPSEEK_PREFILL_COPIES = (
     "attn_res_block_mix",
-    "attn_res_weighted_reduce_nc",
     "csa_compressor",
     "extract",
     "insert",

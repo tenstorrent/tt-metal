@@ -6,18 +6,16 @@
 
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "slice_write_device_operation_types.hpp"
 #include "tt-metalium/utils/math.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/experimental/padded_slice/device/padded_slice_utils.hpp"
-#include "ttnn/operations/experimental/padded_slice/device/slice_cb_descriptor.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -26,15 +24,15 @@ using namespace ttnn::operations::experimental::detail;
 namespace ttnn::experimental::prim {
 
 namespace {
-constexpr uint32_t cb_input_index = 0;
+// Writer slots: 1-9 are named fields, then the per-dim block (3 * num_dims words), then padding_width_ntiles.
+constexpr uint32_t kSliceWriteTiledShardedWriterPerDimArgsIdx = 10;
 
 SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const ttnn::Shape& output_tensor_start,
     const ttnn::Shape& output_tensor_end,
-    const std::vector<CoreCoord>& cores,
-    bool clip = false) {
+    const std::vector<CoreCoord>& cores) {
     auto* output_buffer = output_tensor.buffer();
     auto input_shape = input_tensor.padded_shape();
     auto actual_input_shape = input_tensor.logical_shape();
@@ -44,8 +42,8 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     auto output_shape = output_tensor.padded_shape();
     log_debug(tt::LogOp, "Slice Write Output Shape: {}", output_shape);
 
-    tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
+    tt::DataFormat input_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
+    uint32_t input_single_tile_size = tt::tile_size(input_data_format);
 
     auto shard_spec = input_tensor.shard_spec().value();
     auto input_cores = shard_spec.grid;
@@ -134,14 +132,6 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     SliceWriteRuntimeArgs ret_val(num_cores_total);
 
     uint32_t start_offset = ttnn::operations::data_movement::get_tiled_start_offset(output_tensor, output_tensor_start);
-    // With clip, the reader args count the slice's tile columns and rows inside
-    // the output, and the writer skips the others.
-    const auto inside = [](uint32_t start, uint32_t extent, uint32_t size) -> uint32_t {
-        return start < size ? std::min(extent, size - start) : 0;
-    };
-    const uint32_t valid_w_tiles = inside(
-        output_tensor_start[-2] / TILE_HEIGHT, num_input_tiles_per_dim[1], tt::div_up(output_shape[-2], TILE_HEIGHT));
-    const uint32_t valid_h = inside(output_tensor_start[-3], actual_input_shape[-3], output_shape[-3]);
     uint32_t core_index = 0;
     for (const auto& core : cores) {
         uint32_t core_w_index = 0;
@@ -197,10 +187,6 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
         writer_kernel_args[addr_offset] = 1;
         writer_kernel_args.insert(writer_kernel_args.end(), id_per_dim.begin(), id_per_dim.end());
         writer_kernel_args.push_back(num_tiles_per_channel - channels_tiles_this_core);
-        if (clip) {
-            writer_kernel_args.push_back(valid_w_tiles);
-            writer_kernel_args.push_back(valid_h);
-        }
 
         ReaderKernelArgs reader_kernel_args = {num_tiles_this_core};
         ret_val[core_index] = {reader_kernel_args, writer_kernel_args};
@@ -209,20 +195,15 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
 
     return ret_val;
 }
+}  // namespace
 
-// With clip, the writer skips the slice's tiles past the output's rows and tile
-// columns (CLIP_SLICE).
-ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
-    const SliceWriteParams& operation_attributes,
-    const SliceWriteInputs& tensor_args,
-    Tensor& tensor_return_value,
-    bool clip) {
+ttnn::device_operation::ProgramArtifacts SliceWriteTiledShardedInputProgramFactory::create_program_artifacts(
+    const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value) {
     const auto& input = tensor_args.input;
     const auto& output = tensor_return_value;
     const auto& output_tensor_start = operation_attributes.slice_start;
     const auto& output_tensor_end = operation_attributes.slice_end;
 
-    ProgramDescriptor desc;
     const auto& input_padded_shape = input.padded_shape();
 
     auto input_shape = input.logical_shape();
@@ -232,14 +213,16 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
         actual_input_shape[index] = output_tensor_end[index] - output_tensor_start[index];
     }
 
-    tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
-    uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
-    tt::DataFormat output_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
+    tt::DataFormat input_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
+    uint32_t input_single_tile_size = tt::tile_size(input_data_format);
+    tt::DataFormat output_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
 
     log_debug(tt::LogOp, "Slice Write Input Shape : {} ,Actual Input Shape: {}", input_shape, input_shape);
     TT_FATAL(input.dtype() == output.dtype(), "Input & output should have the same dtype");
-    // The start checks are in validate_on_program_cache_miss, which also runs
-    // on a hit, as the runtime-shapes factory's key leaves out the start.
+    TT_FATAL(output_tensor_start[-1] == 0, "Slice write expects output start for the last dimension to be 0");
+    TT_FATAL(
+        output_tensor_start[-2] % TILE_HEIGHT == 0,
+        "Slice write expects output start for the second last dimension to be a multiple of tile height");
 
     TT_FATAL(
         input_padded_shape[-2] % TILE_HEIGHT == 0,
@@ -274,132 +257,136 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
     auto* input_buffer = input.buffer();
     TT_FATAL(input_buffer != nullptr, "Input buffer should be allocated on device");
 
-    const uint32_t src0_cb_index = tt::CBIndex::c_0;
-
     uint32_t num_tiles_height_per_core = shard_spec.shape[0] / TILE_HEIGHT;
     uint32_t num_tiles_channel_per_core = shard_spec.shape[1] / TILE_HEIGHT;
 
     uint32_t num_cores_channels = get_num_cores_channels_from_sharded_tensor(input);
 
     TT_FATAL(
-        input_cb_data_format == output_cb_data_format,
+        input_data_format == output_data_format,
         "Input & output should have the same data format, {} , {}",
-        input_cb_data_format,
-        output_cb_data_format);
+        input_data_format,
+        output_data_format);
 
-    desc.cbs.push_back(make_slice_cb_descriptor(
-        cb_input_index,
-        input_cores,
-        input_single_tile_size,
-        num_tiles_height_per_core * num_tiles_channel_per_core,
-        input_cb_data_format,
-        input_buffer));
+    const DFBSpecName IN_DFB{"in"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
 
-    std::vector<uint32_t> reader_compile_time_args = {(std::uint32_t)src0_cb_index};
-    std::vector<uint32_t> writer_compile_time_args_vec = {(std::uint32_t)src0_cb_index, 0};
-    tt::tt_metal::TensorAccessorArgs(dst_buffer).append_to(writer_compile_time_args_vec);
-    KernelDescriptor::Defines writer_defines;
+    // The input shard's own L1 buffer backs the DFB (borrowed memory), so the tiles are already resident: the
+    // reader only marks them ready and the writer drains them to the output.
+    Group<DataflowBufferSpec> dataflow_buffers;
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IN_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_tiles_height_per_core * num_tiles_channel_per_core,
+        .data_format_metadata = input_data_format,
+        .borrowed_from = INPUT,
+    });
+
+    const uint32_t num_dims = static_cast<uint32_t>(input_shape.rank());
+    KernelSpec reader_kernel{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_sharded_metal2.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN_DFB,
+            .accessor_name = "in",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        }},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles_per_core"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+
+    KernelSpec writer_kernel{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/slice_write/device/kernels/dataflow/"
+            "slice_write_writer_interleaved.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN_DFB,
+            .accessor_name = "out0",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        }},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args = {{"page_offset", 0u}},
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"output_stick_size",
+                     "input_stick_size",
+                     "stick_size_offset",
+                     "num_dims",
+                     "start_id",
+                     "num_sticks_per_core",
+                     "num_sticks_per_core_read",
+                     "num_read_per_barrier",
+                     "dst_page_offset",
+                     "padding_width_ntiles"},
+                .runtime_array_args = {{.name = "per_dim_args", .size = 3 * num_dims}},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
     if (num_tiles_channel_per_core * TILE_WIDTH * num_cores_channels > output_shape[-1]) {
-        writer_defines.emplace_back("UNPAD_INPUT_WIDTH", "1");
+        writer_kernel.compiler_options.defines["UNPAD_INPUT_WIDTH"] = "1";
     }
-    if (clip) {
-        writer_defines.emplace_back("CLIP_SLICE", "1");
-    }
-    KernelDescriptor reader_kernel;
-    reader_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_sharded.cpp";
-    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel.core_ranges = input_cores;
-    reader_kernel.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_kernel;
-    writer_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/slice_write/device/kernels/dataflow/"
-        "slice_write_writer_interleaved.cpp";
-    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel.core_ranges = input_cores;
-    writer_kernel.compile_time_args = std::move(writer_compile_time_args_vec);
-    writer_kernel.defines = std::move(writer_defines);
-    writer_kernel.config = WriterConfigDescriptor{};
 
     const auto iter_cores = corerange_to_cores(input_cores, std::nullopt, rm_orientation);
 
     auto all_runtime_args = get_slice_write_runtime_args_tiled_sharded_input(
-        input, output, output_tensor_start, output_tensor_end, iter_cores, clip);
+        input, output, output_tensor_start, output_tensor_end, iter_cores);
 
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t i = 0;
     for (const auto& core : iter_cores) {
-        reader_kernel.runtime_args.emplace_back(core, all_runtime_args[i].first);
-        emplace_slice_write_runtime_args(writer_kernel, core, all_runtime_args[i].second, dst_buffer);
+        const auto& r = all_runtime_args[i].first;
+        const auto& w = all_runtime_args[i].second;
+        const auto per_dim_end = w.begin() + kSliceWriteTiledShardedWriterPerDimArgsIdx + 3 * num_dims;
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", r[0]}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"output_stick_size", w[1]},
+             {"input_stick_size", w[2]},
+             {"stick_size_offset", w[3]},
+             {"num_dims", w[4]},
+             {"start_id", w[5]},
+             {"num_sticks_per_core", w[6]},
+             {"num_sticks_per_core_read", w[7]},
+             {"num_read_per_barrier", w[8]},
+             {"dst_page_offset", w[9]},
+             {"padding_width_ntiles", *per_dim_end}});
+        writer_run_args.runtime_array_arg_values["per_dim_args"][core] =
+            std::vector<uint32_t>(w.begin() + kSliceWriteTiledShardedWriterPerDimArgsIdx, per_dim_end);
         i++;
     }
 
-    // The runtime-shapes factory's override addresses the kernels by these
-    // indices.
-    desc.kernels.push_back(std::move(reader_kernel));
-    desc.kernels.push_back(std::move(writer_kernel));
-    return desc;
-}
+    Group<KernelSpec> kernels;
+    kernels.push_back(std::move(reader_kernel));
+    kernels.push_back(std::move(writer_kernel));
 
-constexpr uint32_t kSliceWriteTiledReaderKernelIdx = 0;
-constexpr uint32_t kSliceWriteTiledWriterKernelIdx = 1;
-}  // namespace
-
-ProgramDescriptor SliceWriteTiledShardedInputProgramFactory::create_descriptor(
-    const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value) {
-    return slice_write_tiled_sharded_input_descriptor(operation_attributes, tensor_args, tensor_return_value, false);
-}
-
-ProgramDescriptor SliceWriteTiledShardedInputRuntimeShapesProgramFactory::create_descriptor(
-    const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value) {
-    return slice_write_tiled_sharded_input_descriptor(operation_attributes, tensor_args, tensor_return_value, true);
-}
-
-void SliceWriteTiledShardedInputRuntimeShapesProgramFactory::override_runtime_arguments(
-    Program& program,
-    const SliceWriteParams& operation_attributes,
-    const SliceWriteInputs& tensor_args,
-    Tensor& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*coord*/) {
-    const auto& input = tensor_args.input;
-    auto* input_buffer = input.buffer();
-    TT_FATAL(input_buffer != nullptr, "Input buffer should be allocated on device");
-    auto* dst_buffer = tensor_return_value.buffer();
-    TT_FATAL(dst_buffer != nullptr, "Output buffer should be allocated on device!");
-
-    const auto shard_spec = input.shard_spec().value();
-    const auto iter_cores =
-        corerange_to_cores(shard_spec.grid, std::nullopt, shard_spec.orientation == ShardOrientation::ROW_MAJOR);
-    const auto all_runtime_args = get_slice_write_runtime_args_tiled_sharded_input(
-        input, tensor_return_value, operation_attributes.slice_start, operation_attributes.slice_end, iter_cores, true);
-
-    // With this hook the adapter rebinds nothing itself, so the hook rewrites
-    // every arg, the output address and the input-backed CB.
-    const auto patch = [&](uint32_t kernel_idx, const CoreCoord& core, const std::vector<uint32_t>& expected) {
-        auto& args = GetRuntimeArgs(program, kernel_idx, core);
-        TT_FATAL(
-            args.size() == expected.size(),
-            "Slice-write tiled kernel {} has {} runtime args on core {}, expected {}",
-            kernel_idx,
-            args.size(),
-            core.str(),
-            expected.size());
-        for (uint32_t arg_idx = 0; arg_idx < expected.size(); ++arg_idx) {
-            args[arg_idx] = expected[arg_idx];
-        }
+    ProgramSpec spec{
+        .name = "slice_write_tiled_sharded_input",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()},
+            },
+        .work_units = {WorkUnitSpec{
+            .name = "slice_write_tiled_sharded_input",
+            .kernels = {READER, WRITER},
+            .target_nodes = input_cores,
+        }},
     };
-    for (uint32_t i = 0; i < iter_cores.size(); i++) {
-        patch(kSliceWriteTiledReaderKernelIdx, iter_cores[i], all_runtime_args[i].first);
-        auto writer_args = all_runtime_args[i].second;
-        writer_args[kSliceWriteAddressArgIdx] = dst_buffer->address();
-        patch(kSliceWriteTiledWriterKernelIdx, iter_cores[i], writer_args);
-    }
-    for (const auto& cb : program.circular_buffers()) {
-        if (cb->globally_allocated()) {
-            UpdateDynamicCircularBufferAddress(program, cb->id(), *input_buffer);
-        }
-    }
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim

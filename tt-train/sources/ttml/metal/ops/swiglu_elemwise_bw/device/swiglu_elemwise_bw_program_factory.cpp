@@ -4,6 +4,7 @@
 
 #include "swiglu_elemwise_bw_program_factory.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <enchantum/enchantum.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -75,32 +76,38 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
     program.cbs.push_back(make_cb_descriptor(all_cores, kDLLinear1CbIndex, data_format, tile_size_bytes, twice_block));
     program.cbs.push_back(make_cb_descriptor(all_cores, kDLGateCbIndex, data_format, tile_size_bytes, twice_block));
 
-    auto* const linear1_buf = linear1.buffer();
-    auto* const gate_buf = gate.buffer();
-    auto* const dL_dprod_buf = dL_dprod.buffer();
-    auto* const dL_dlinear1_buf = output.dL_dlinear1.buffer();
-    auto* const dL_dgate_buf = output.dL_dgate.buffer();
+    const auto& linear1_tensor = linear1.mesh_tensor();
+    const auto& gate_tensor = gate.mesh_tensor();
+    const auto& dL_dprod_tensor = dL_dprod.mesh_tensor();
+    const auto& dL_dlinear1_tensor = output.dL_dlinear1.mesh_tensor();
+    const auto& dL_dgate_tensor = output.dL_dgate.mesh_tensor();
 
     std::vector<uint32_t> reader_ct_args{block_size, Wt};
-    tt::tt_metal::TensorAccessorArgs(linear1_buf).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(gate_buf).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(dL_dprod_buf).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(linear1_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(gate_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(dL_dprod_tensor).append_to(reader_ct_args);
     program.kernels.push_back(  // kReaderKernelIdx
         make_reader_kernel_descriptor(all_cores, reader_ct_args, {}, kReaderKernelPath));
 
     std::vector<uint32_t> writer_ct_args{block_size, Wt};
-    tt::tt_metal::TensorAccessorArgs(dL_dlinear1_buf).append_to(writer_ct_args);
-    tt::tt_metal::TensorAccessorArgs(dL_dgate_buf).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(dL_dlinear1_tensor).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(dL_dgate_tensor).append_to(writer_ct_args);
     program.kernels.push_back(  // kWriterKernelIdx
         make_writer_kernel_descriptor(all_cores, writer_ct_args, {}, kWriterKernelPath));
 
-    std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt};
-    // BF16 DEST: swiglu_gate_bw_block's swiglu_gate_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
+    // The activation and, for swigluoai, its two constants as the bit patterns of two fp32 values.
+    const auto activation = static_cast<uint32_t>(args.activation.kind);
+    const uint32_t alpha_bits = std::bit_cast<uint32_t>(args.activation.alpha);
+    const uint32_t limit_bits = std::bit_cast<uint32_t>(args.activation.limit);
+
+    std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt, activation, alpha_bits, limit_bits};
+    // BF16 DEST: the gate blocks' SFPU passes evaluate a BF16 DEST (see swiglu_gate_bw_compute.hpp and
+    // swigluoai_gate_bw_sfpu.h).
     program.kernels.push_back(make_compute_kernel_descriptor(
         core_group_1, compute_g1_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
 
     if (!core_group_2.ranges().empty()) {
-        std::vector<uint32_t> compute_g2_args = {num_rows_g2, block_size, Wt};
+        std::vector<uint32_t> compute_g2_args = {num_rows_g2, block_size, Wt, activation, alpha_bits, limit_bits};
         program.kernels.push_back(make_compute_kernel_descriptor(
             core_group_2, compute_g2_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
     }
@@ -111,8 +118,8 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
     auto& writer = program.kernels[kWriterKernelIdx];
     for_each_core_with_work(split, [&](const CoreWork& work) {
         const auto& [core, core_index, num_rows, start_row, in_group_1] = work;
-        reader.emplace_runtime_args(core, {linear1_buf, gate_buf, dL_dprod_buf, num_rows, start_row});
-        writer.emplace_runtime_args(core, {dL_dlinear1_buf, dL_dgate_buf, num_rows, start_row});
+        reader.emplace_runtime_args(core, {linear1_tensor, gate_tensor, dL_dprod_tensor, num_rows, start_row});
+        writer.emplace_runtime_args(core, {dL_dlinear1_tensor, dL_dgate_tensor, num_rows, start_row});
     });
 
     return program;

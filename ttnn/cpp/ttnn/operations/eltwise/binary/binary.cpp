@@ -820,9 +820,7 @@ inline auto invoke_binary_ng_impl(
                 a_dtype,
                 scalar_value,
                 a_dtype);
-        } else if (
-            binary_op_type == operations::binary::BinaryOpType::SUB &&
-            (a_dtype == DataType::UINT8 || a_dtype == DataType::INT8)) {
+        } else if (operations::binary::utils::is_8bit_wrapping_op(binary_op_type, a_dtype)) {
             const float scalar_value = std::visit([](auto v) { return static_cast<float>(v); }, rhs);
             TT_FATAL(
                 operations::binary::utils::scalar_fits_integer_dtype(scalar_value, a_dtype),
@@ -1361,6 +1359,11 @@ Tensor binary_operation_addalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
@@ -1384,6 +1387,11 @@ Tensor binary_operation_subalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
@@ -1676,10 +1684,11 @@ std::optional<FusedActivationOperands> fused_activation_operands(
         if (gate.size() != 1 || !up.empty()) {
             return std::nullopt;
         }
-        const auto parameters = gate[0].get_params_if<float>();
+        const auto parameter = gate[0].get_param_as<float>(0);
+        const bool one_parameter = parameter.has_value() && !gate[0].get_param_as<float>(1).has_value();
         for (const auto& route : fused_activation_routes) {
             const bool same_call = route.gate_parameter.has_value()
-                                       ? parameters.size() == 1 && parameters[0] == *route.gate_parameter
+                                       ? one_parameter && *parameter == *route.gate_parameter
                                        : !gate[0].has_parameter();
             if (route.gate_activation == gate[0].type() && route.arch == arch && same_call) {
                 return route.op;

@@ -31,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .host_prep import pos_embeds
+from .host_prep import pos_embeds, time_embeds
 from .image_prep import IMAGE_MEAN, IMAGE_STD
 from .model_config import MoonViTConfig
 
@@ -46,7 +46,7 @@ POOL_THREADS = min(8, os.cpu_count() or 1)
 _POOL = ThreadPoolExecutor(max_workers=POOL_THREADS, thread_name_prefix="moonvit-host")
 
 
-def _run_split(count: int, elements_each: int, work) -> None:
+def run_split(count: int, elements_each: int, work) -> None:
     """Run `work(start, stop)` over range(count) in pieces of at least MIN_TASK_ELEMENTS elements: inline when there
     is one piece, else on the pool."""
     tasks = max(1, min(count, POOL_THREADS, count * elements_each // MIN_TASK_ELEMENTS))
@@ -82,50 +82,59 @@ def _as_numpy_bits(x: torch.Tensor) -> np.ndarray:
 
 
 def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonViTConfig) -> None:
-    """uint8 pixels [h*p, w*p, 3] (`image_prep.resize_image`) -> dst[:, :patch_dim] (dst [h*w, >= patch_dim] of a
-    2- or 4-byte float dtype): the patches of `image_prep.pixels_to_patches`, flattened as `host_prep.patch_rows`,
-    in window order and cast to dst's dtype, bit for bit."""
+    """uint8 pixels [h*p, w*p, 3] (`image_prep.resize_image`), or a video chunk of t such frames [t, h*p, w*p, 3] ->
+    dst[:, :patch_dim] (dst [t*h*w, >= patch_dim] of a 2- or 4-byte float dtype): the patches of
+    `image_prep.pixels_to_patches`, flattened as `host_prep.patch_rows`, in window order (each window's patches frame
+    by frame) and cast to dst's dtype, bit for bit."""
     p = config.patch_size
     kh, kw = config.merge_kernel_size
-    h, w = pixels.shape[0] // p, pixels.shape[1] // p
+    frames = pixels if pixels.ndim == 4 else pixels[None]
+    t, h, w = frames.shape[0], frames.shape[1] // p, frames.shape[2] // p
     table = _normalized_table(dst.dtype)
     out = _as_numpy_bits(dst)[:, : config.patch_dim]
-    rows_per_window_row = (w // kw) * kh * kw
+    rows_per_window_row = (w // kw) * t * kh * kw
 
     def work(i0: int, i1: int) -> None:
-        # One window row per np.take: it copies its uint8 indices to intp first, and a copy of one window row is small
-        # enough for the allocator to reuse freed memory. A copy of the whole share would be new memory on every call,
-        # and on a host with fragmented memory numpy's huge-page request for it can stall for hundreds of ms.
+        # One window row of one frame per np.take: it copies its uint8 indices to intp first, and a copy of one window
+        # row is small enough for the allocator to reuse freed memory. A copy of the whole share would be new memory on
+        # every call, and on a host with fragmented memory numpy's huge-page request for it can stall for hundreds of
+        # ms.
         for i in range(i0, i1):
-            # (kh, py, window col, kw, px, c) -> (window col, kh, kw, c, py, px)
-            src = pixels[i * kh * p : (i + 1) * kh * p].reshape(1, kh, p, w // kw, kw, p, 3)
-            dst_rows = out[i * rows_per_window_row : (i + 1) * rows_per_window_row]
-            np.take(
-                table,
-                src.transpose(0, 3, 1, 4, 6, 2, 5),
-                out=dst_rows.reshape(1, w // kw, kh, kw, 3, p, p),
-                mode="clip",  # uint8 indices are always in range; "raise" would buffer the output
-            )
+            # (window col, frame, kh, kw, c, py, px): the window order of this window row's rows
+            dst_rows = out[i * rows_per_window_row : (i + 1) * rows_per_window_row].reshape(w // kw, t, kh, kw, 3, p, p)
+            for f in range(t):
+                # (kh, py, window col, kw, px, c) -> (window col, kh, kw, c, py, px)
+                src = frames[f, i * kh * p : (i + 1) * kh * p].reshape(1, kh, p, w // kw, kw, p, 3)
+                np.take(
+                    table,
+                    src.transpose(0, 3, 1, 4, 6, 2, 5),
+                    out=dst_rows[None, :, f],
+                    mode="clip",  # uint8 indices are always in range; "raise" would buffer the output
+                )
 
-    _run_split(h // kh, rows_per_window_row * config.patch_dim, work)
+    run_split(h // kh, rows_per_window_row * config.patch_dim, work)
 
 
-def patch_values_into(dst: torch.Tensor, pixel_values: torch.Tensor, h: int, w: int, config: MoonViTConfig) -> None:
-    """`pixel_values` (h*w, 3, p, p) in raster order -> dst[:, :patch_dim] in window order, cast to dst's dtype."""
-    rows = pixel_values.reshape(h * w, config.patch_dim)
+def patch_values_into(
+    dst: torch.Tensor, pixel_values: torch.Tensor, h: int, w: int, config: MoonViTConfig, t: int = 1
+) -> None:
+    """`pixel_values` (t*h*w, 3, p, p), t frames one after another, each in raster order -> dst[:, :patch_dim] in
+    window order (`host_prep.window_order`), cast to dst's dtype."""
     kh, kw = config.merge_kernel_size
-    dst[:, : config.patch_dim].view(h // kh, w // kw, kh, kw, config.patch_dim).copy_(
-        _window_view(rows, h, w, config.merge_kernel_size)
-    )
+    pd = config.patch_dim
+    # (frame, window row, row in window, window col, col in window) -> (window row, window col, frame, row, col)
+    frames = pixel_values.reshape(t, h // kh, kh, w // kw, kw, pd).permute(1, 3, 0, 2, 4, 5)
+    dst[:, :pd].view(h // kh, w // kw, t, kh, kw, pd).copy_(frames)
 
 
 class PosEmbedTable:
-    """`host_prep.pos_embeds` in window order, from the weight's channel chunks interpolated as one batch."""
+    """`host_prep.grid_pos_embeds` in window order, from the weight's channel chunks interpolated as one batch."""
 
     def __init__(self, weight: torch.Tensor, config: MoonViTConfig) -> None:
         self.weight = weight
         self.config = config
         height, width, hidden = weight.shape
+        self.time = time_embeds(hidden, config.pos_emb_time)
         # The reference permutes the contiguous (H, W, C) weight to (1, C, H, W), which is channels-last, so torch
         # takes its channels-last kernel, which runs on one thread. Here the channels are cut into chunks that form
         # a batch, (C / chunk, chunk, H, W), channels-last: the same kernel and the same per-element arithmetic, but
@@ -141,7 +150,23 @@ class PosEmbedTable:
             else None
         )
 
-    def window_rows(self, h: int, w: int) -> torch.Tensor:
+    def window_rows(self, h: int, w: int, t: int = 1) -> torch.Tensor:
+        """(t*h*w, hidden) float32, rows in window order: `to_window_order(grid_pos_embeds(config, weight, t, h, w))`.
+        Each window's rows of one frame plus each frame's time embedding, for t > 1."""
+        rows = self._frame_rows(h, w)
+        if t == 1:
+            return rows
+        kh, kw = self.config.merge_kernel_size
+        hidden = rows.shape[-1]
+        out = torch.empty(h * w * t, hidden, dtype=torch.float32)
+        torch.add(
+            rows.view(-1, 1, kh * kw, hidden),
+            self.time[:t].view(1, t, 1, hidden),
+            out=out.view(-1, t, kh * kw, hidden),
+        )
+        return out
+
+    def _frame_rows(self, h: int, w: int) -> torch.Tensor:
         """(h*w, hidden) float32, rows in window order: `to_window_order(pos_embeds(weight, h, w, mode))`."""
         config = self.config
         hidden = self.weight.shape[-1]
@@ -179,17 +204,19 @@ def _rope_axis_tables(config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor
     return tuple(tables)
 
 
-def rope_window_rows(config: MoonViTConfig, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """cos, sin (h*w, head_dim) float32 in window order: `to_window_order` of `host_prep.rope_cos_sin`.
+def rope_window_rows(config: MoonViTConfig, h: int, w: int, t: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    """cos, sin (t*h*w, head_dim) float32 in window order: `host_prep.rope_tables` without the padding.
 
-    Window order (window row i, window col j, row a, col b in the window) puts patch (y, x) = (kh*i + a, kw*j + b)
-    there, so each table is a broadcast sum over (i, a) and (j, b): one pass, exact, as one of the two terms of
-    every lane is zero."""
+    Window order (window row i, window col j, frame f, row a, col b in the window) puts patch (y, x) =
+    (kh*i + a, kw*j + b) of frame f there, and RoPE has no time axis, so each table is a broadcast sum over (i, a)
+    and (j, b), the same for every frame: one pass, exact, as one of the two terms of every lane is zero."""
     kh, kw = config.merge_kernel_size
     d = config.head_dim
     cos_x, sin_x, cos_y, sin_y = _rope_axis_tables(config)
     cos, sin = (
-        (y[:h].view(h // kh, 1, kh, 1, d) + x[:w].view(1, w // kw, 1, kw, d)).view(h * w, d)
+        (y[:h].view(h // kh, 1, 1, kh, 1, d) + x[:w].view(1, w // kw, 1, 1, kw, d))
+        .expand(h // kh, w // kw, t, kh, kw, d)
+        .reshape(t * h * w, d)
         for x, y in ((cos_x, cos_y), (sin_x, sin_y))
     )
     return cos, sin

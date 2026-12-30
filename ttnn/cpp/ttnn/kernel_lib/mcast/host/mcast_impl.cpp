@@ -574,8 +574,11 @@ std::vector<uint32_t> McastImpl::compile_time_args_(
     const wire::CompileTimeLayout layout(wire::compile_time_control(metadata));
     std::vector<uint32_t> args(layout.words);
     wire::encode_compile_time_metadata(args, metadata);
+    std::set<uint32_t> bound;
     for (const auto role : {wire::DATA_READY, wire::CONSUMER_READY, wire::SIGNAL_SOURCE}) {
         if (const auto offset = layout.semaphore(role); offset != wire::OMITTED) {
+            TT_FATAL(ids[role] != UNUSED_SEM_ID, "Multicast semaphore role {} is unbound", uint32_t(role));
+            TT_FATAL(bound.insert(ids[role]).second, "Multicast semaphore roles must use distinct semaphores");
             args[offset] = ids[role];
         }
     }
@@ -603,7 +606,12 @@ CoreRangeSet McastImpl::sender_only_cores() const {
     return participating_.subtract(receivers_);
 }
 uint32_t McastImpl::required_semaphores_() const {
-    return wire::transfer_mode(layout_.flags) == TransferMode::ChainUnicast ? 3u : cfg_.handshake ? 2u : 1u;
+    // Roles are positional: SIGNAL_SOURCE implies a handshake, so its CONSUMER_READY slot is always present.
+    if (wire::uses_signal_source(layout_.flags, layout_.rotating_span != 0)) {
+        TT_FATAL(cfg_.handshake, "Mcast: a signal-source channel requires a consumer-ready handshake");
+        return 3u;
+    }
+    return cfg_.handshake ? 2u : 1u;
 }
 
 }  // namespace ttnn::kernel_lib::host

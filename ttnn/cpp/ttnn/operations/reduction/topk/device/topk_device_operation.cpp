@@ -9,6 +9,7 @@
 #include "ttnn/operations/reduction/topk/device/topk_utils.hpp"
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/device_operation_detail.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt_stl/assert.hpp>
 #include "tt-metalium/mesh/allocator.hpp"
@@ -51,10 +52,9 @@ tt::DataFormat index_cb_data_format_for(
                                                                         : tt::DataFormat::UInt32;
 }
 
-// The multi-core factory is built on the ProgramDescriptor API with circular buffers, which Quasar does not
-// run (Quasar firmware sets up only Metal 2.0 dataflow buffers). Quasar always takes the single-core factory,
-// which is built on the Metal 2.0 ProgramSpec API. Shared by select_program_factory and
-// validate_on_program_cache_miss so the two cannot disagree on which factory runs.
+// The multi-core factory has not been brought up on Quasar, which always takes the single-core factory.
+// Shared by select_program_factory and validate_on_program_cache_miss so the two cannot disagree on which
+// factory runs.
 bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != tt::ARCH::QUASAR; }
 }  // namespace
 
@@ -97,7 +97,7 @@ bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != t
  *    - Must be genuinely multi-core beneficial (require > 1 core)
  *
  * 5. ARCHITECTURE: not Quasar (multicore_factory_supported_on_arch)
- *    - The multi-core factory uses the ProgramDescriptor API, which Quasar does not run
+ *    - The multi-core factory has not been brought up on Quasar
  *
  * If any condition fails, falls back to single-core execution.
  *
@@ -326,24 +326,12 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
             input_tensor_dtype);
     }
 
-    // On Quasar the sort runs only on BFLOAT16 values with 16-bit indices. On Quasar a 32-bit tile is
-    // transposed only through unpack-to-dest, and the kernels switch the unpacker between the value and the
-    // index buffers with reconfig_data_format_srca, which on Quasar rejects a 32-bit unpack-to-dest buffer
-    // (#63025). FLOAT32 values always come with 32-bit indices, so both are ruled out. Quasar also has no
-    // BFLOAT8_B data format.
+    // Quasar has no BFLOAT8_B data format.
     if (input_tensor.device()->arch() == tt::ARCH::QUASAR) {
         TT_FATAL(
-            input_tensor_dtype == DataType::BFLOAT16,
-            "TopK on Quasar supports only BFLOAT16 input, got: {}. FLOAT32 needs 32-bit buffers that the Quasar "
-            "unpacker reconfiguration does not support yet (#63025), and Quasar has no BFLOAT8_B data format.",
+            input_tensor_dtype != DataType::BFLOAT8_B,
+            "TopK on Quasar supports only BFLOAT16 and FLOAT32 input, got: {}. Quasar has no BFLOAT8_B data format.",
             input_tensor_dtype);
-        const DataType resolved_index_dtype = resolve_index_dtype(args, tensor_args);
-        TT_FATAL(
-            resolved_index_dtype == DataType::UINT16,
-            "TopK on Quasar supports only UINT16 indices, but this call needs {} indices (a padded reduced "
-            "dimension wider than 65536, or a 32-bit indices tensor or preallocated indices tensor). 32-bit "
-            "indices need 32-bit buffers that the Quasar unpacker reconfiguration does not support yet (#63025).",
-            resolved_index_dtype);
     }
 
     ReduceOpDeviceGridValidationOptions topk_grid_opts;
@@ -475,18 +463,28 @@ TopKDeviceOperation::spec_return_value_t TopKDeviceOperation::compute_output_spe
 
 TopKDeviceOperation::tensor_return_value_t TopKDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // Return preallocated tensors if provided
-    if (tensor_args.preallocated_outputs.has_value()) {
-        return tensor_args.preallocated_outputs.value();
+    // Use preallocated tensors if provided, else create new tensors based on computed specifications
+    const auto [values, indices] = [&]() -> std::tuple<Tensor, Tensor> {
+        if (tensor_args.preallocated_outputs.has_value()) {
+            return tensor_args.preallocated_outputs.value();
+        }
+        const auto output_specs = compute_output_specs(args, tensor_args);
+        return {
+            create_device_tensor(std::get<0>(output_specs), tensor_args.input.device()),  // Values tensor
+            create_device_tensor(std::get<1>(output_specs), tensor_args.input.device()),  // Indices tensor
+        };
+    }();
+
+    // The multi-core factory's final core gathers the local cores' results in L1 tensors of its own, freed after
+    // the call. A command list would replay their addresses after that, so recording this path is rejected.
+    if (std::holds_alternative<TopKMultiCoreProgramFactory>(select_program_factory(args, tensor_args))) {
+        ttnn::device_operation::detail::throw_if_recording_command_list(
+            "topk (multi-core factory: per-call L1 gather tensors)");
+        auto [gathered_values, gathered_indices] =
+            TopKMultiCoreProgramFactory::create_gather_tensors(args, tensor_args, indices);
+        return {values, indices, std::move(gathered_values), std::move(gathered_indices)};
     }
-
-    // Create new tensors based on computed specifications
-    const auto output_specs = compute_output_specs(args, tensor_args);
-
-    return {
-        create_device_tensor(std::get<0>(output_specs), tensor_args.input.device()),  // Values tensor
-        create_device_tensor(std::get<1>(output_specs), tensor_args.input.device()),  // Indices tensor
-    };
+    return {values, indices, std::nullopt, std::nullopt};
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
@@ -502,7 +500,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
     const std::optional<std::tuple<Tensor, Tensor>>& preallocated_output_tensors,
     std::optional<uint32_t> output_k,
     std::optional<uint32_t> prefetcher_signal_addr) {
-    return ttnn::device_operation::launch<TopKDeviceOperation>(
+    auto [values, indices, gathered_values, gathered_indices] = ttnn::device_operation::launch<TopKDeviceOperation>(
         TopkParams{
             .k = k,
             .output_k = output_k,
@@ -515,5 +513,6 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
             .prefetcher_signal_addr = prefetcher_signal_addr},
         TopkInputs{
             .input = input_tensor, .indices = indices_tensor, .preallocated_outputs = preallocated_output_tensors});
+    return {std::move(values), std::move(indices)};
 }
 }  // namespace ttnn::prim

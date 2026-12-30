@@ -8,14 +8,14 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <utility>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
-#include "tt-metalium/mesh/mesh_device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "mesh_device_impl.hpp"
 #include "mesh_event_impl.hpp"
 #include "mesh_command_queue_base.hpp"
 #include "mesh_workload_impl.hpp"
-#include "tt-metalium/workload/program.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include <tt-metalium/workload/program.hpp>
+#include "dispatch/host_cq.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/context/metal_context.hpp"
@@ -23,7 +23,7 @@
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
 #ifdef TT_METAL_USE_EMULE
-#include "emule_mesh_command_queue.hpp"
+#include "emulated_program_runner.hpp"  // emule::note_fd_enqueue
 #endif
 
 namespace tt::tt_metal::distributed {
@@ -129,15 +129,29 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     }
 
     auto& env = mesh_impl.metal_env();
-    // Emulated devices have no dispatch firmware: tt-emule's queue compiles and launches each program itself
-    // through the slow-dispatch path, so the fast-dispatch compile, binary upload and command generation are skipped.
-    const bool emulated = env.get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
     // Fail on an unbound CB before either dispatch mode writes anything to the device.
     mesh_workload.impl().check_circular_buffers_bound();
-    if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
+    if (env.get_rtoptions().get_fast_dispatch()) {
         mesh_workload.impl().compile(mesh_cq.device());
+        // Refuse before writing binaries: written ones stay in flight until dispatch, so a workload refused after
+        // writing them could never be enqueued again.
+        mesh_workload.impl().check_single_sub_device(mesh_cq.device());
         mesh_workload.impl().load_binaries(mesh_cq);
         mesh_workload.impl().generate_dispatch_commands(mesh_cq);
+#ifdef TT_METAL_USE_EMULE
+        // The emulator pairs each record with the next launch of the program, so it is taken before the enqueue
+        // (the emulated dispatcher can launch during the enqueue's host writes). A trace capture launches nothing
+        // and its replays have no enqueue behind them, so a capture records nothing.
+        if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Emule && !mesh_cq.trace_id().has_value()) {
+            for (auto& [device_range, program] : programs) {
+                for (const auto& coord : device_range) {
+                    if (auto* device = mesh_cq.device()->impl().get_device(coord)) {
+                        emule::note_fd_enqueue(device, program);
+                    }
+                }
+            }
+        }
+#endif
     } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
         // Slow dispatch normally JIT-compiles and checks the KERNEL_CONFIG window inside LaunchProgram, but the SD
         // mesh CQ short-circuits for mock devices (no hardware to dispatch to). Do both here so kernel artifacts are
@@ -157,20 +171,12 @@ void EventSynchronize(const MeshEvent& event) {
         event.device()->mesh_command_queue(event.impl().mesh_cq_id()).enqueue_wait_for_event(event);
         return;
     }
-#ifdef TT_METAL_USE_EMULE
-    // tt-emule's queue tracks its events itself; there are no sysmem completion counters to poll.
-    if (event.device()->impl().metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-        emule::event_synchronize(event);
-        return;
-    }
-#endif
     // The completion-queue reader thread advances the event counter; if it failed, the counter never moves.
     auto* mesh_cq = dynamic_cast<MeshCommandQueueBase*>(&event.device()->mesh_command_queue(event.impl().mesh_cq_id()));
     TT_FATAL(mesh_cq != nullptr, "MeshCommandQueue is not a MeshCommandQueueBase");
     for (const auto& coord : event.impl().device_range()) {
         auto* physical_device = event.device()->impl().get_device(coord);
-        while (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
-               event.impl().id()) {
+        while (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
             mesh_cq->throw_if_reader_failed();
         }
     }
@@ -180,16 +186,11 @@ bool EventQuery(const MeshEvent& event) {
     if (!event.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
         return true;
     }
-#ifdef TT_METAL_USE_EMULE
-    if (event.device()->impl().metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-        return emule::event_query(event);
-    }
-#endif
     bool event_completed = true;
     for (const auto& coord : event.impl().device_range()) {
         auto* physical_device = event.device()->impl().get_device(coord);
         event_completed &=
-            physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) >= event.impl().id();
+            host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() >= event.impl().id();
     }
     return event_completed;
 }
@@ -216,7 +217,7 @@ void Synchronize(MeshDevice* device, std::optional<uint8_t> cq_id, ttsl::Span<co
         return;
     }
     if (cq_id.has_value()) {
-        Synchronize(*device, device->mesh_command_queue(cq_id), sub_device_ids);
+        Synchronize(*device, device->mesh_command_queue(*cq_id), sub_device_ids);
     } else {
         Synchronize(*device, std::nullopt, sub_device_ids);
     }

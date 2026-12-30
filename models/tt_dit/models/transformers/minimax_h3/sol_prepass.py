@@ -9,7 +9,8 @@ the two pooled all-gathers.
   one program for the three tensors, every core busy.
 * two all-gathers of the pooled K and V along the SP ring (``ttnn.experimental.all_gather_async``).
 * ``sol_route`` (``sol_kernels/sol_route_*.cpp``): moments, thresholds, proxy scores and the uint32 block mask in
-  one program.
+  one program. With (head, Q-block tile) route units the K moments come from ``_k_moments`` (one batched matmul)
+  instead, and the program streams the pooled K one shard at a time.
 
 Per device it produces, from the local Q/K/V shards [1, H_local, R, D]:
 
@@ -39,6 +40,7 @@ from __future__ import annotations
 
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -66,6 +68,18 @@ def _pad32(n: int) -> int:
 
 def _f32_bits(x: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def sink_ranges(sink: int | Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Half-open token ranges of the exact sink; a bare length is the prefix [0, length). Hashable, so it can key the
+    per-geometry constants."""
+    if isinstance(sink, int):
+        return ((0, sink),)
+    return tuple((int(start), int(stop)) for start, stop in sink)
+
+
+def _touches(ranges: tuple[tuple[int, int], ...], start: int, stop: int) -> bool:
+    return any(lo < stop and start < hi for lo, hi in ranges)
 
 
 @dataclass(frozen=True)
@@ -105,7 +119,7 @@ def build_constants(
     geo: SolGeometry,
     *,
     band: int,
-    sink_tokens: int,
+    sink_tokens: int | Sequence[tuple[int, int]],
     force_first_block: bool,
     scale: float,
     dense_prefix_queries: bool = True,
@@ -117,6 +131,7 @@ def build_constants(
     so a column bias of ln(len)/scale weights the pooled column by exactly `len`.
     """
     S, nb, nbp, nbg = geo.shards, geo.nb, geo.nb_pad, geo.n_blocks_pad
+    sink = sink_ranges(sink_tokens)
     lengths = geo.block_lengths()  # [S, nbp]
     # Pooling matrix transposed, per shard: [S, 1, rows, nb_pad], entry 1/len for a block's valid rows.
     pool_t = torch.zeros(S, 1, geo.rows, nbp)
@@ -140,17 +155,19 @@ def build_constants(
         band_m[s, 0] = ((qg[:, None] - gidx[None, :]).abs() <= band).float() * valid_row[None, :]
         if dense_prefix_queries:
             # Prefix (text + condition) QUERY rows attend densely, as the reference implementation recomputes them
-            # outside the sparse kernel: every Q block whose first token lies before sink_tokens keeps all valid K
-            # blocks. Folded into the band constant so it costs no extra op. (The ragged last block stays pooled:
-            # the kernel only gathers full blocks.)
+            # outside the sparse kernel: every Q block that touches the sink keeps all valid K blocks. Folded into
+            # the band constant so it costs no extra op. (The ragged last block stays pooled: the kernel only
+            # gathers full blocks.)
             for b in range(nb):
-                if s * geo.rows + b * geo.block < sink_tokens:
+                start = s * geo.rows + b * geo.block
+                if _touches(sink, start, min(start + geo.block, (s + 1) * geo.rows)):
                     band_m[s, 0, b] = valid_row
-    # Sink columns: blocks whose first token lies before sink_tokens.
+    # Sink columns: blocks that touch the sink.
     sink_row = torch.zeros(1, 1, 1, nbg)
     for s in range(S):
         for b in range(nb):
-            if s * geo.rows + b * geo.block < sink_tokens and lengths[s, b] > 0:
+            start = s * geo.rows + b * geo.block
+            if _touches(sink, start, min(start + geo.block, (s + 1) * geo.rows)) and lengths[s, b] > 0:
                 sink_row[0, 0, 0, s * nbp + b] = 1.0
     # Forced columns: block 0 of every shard (every Q block computes at least one block per ring iteration)
     force_row = torch.zeros(1, 1, 1, nbg)
@@ -177,7 +194,13 @@ def build_constants(
 
 
 def build_route_constants(
-    geo: SolGeometry, *, band: int, sink_tokens: int, force_first_block: bool, scale: float, dense_prefix_queries: bool
+    geo: SolGeometry,
+    *,
+    band: int,
+    sink_tokens: int | Sequence[tuple[int, int]],
+    force_first_block: bool,
+    scale: float,
+    dense_prefix_queries: bool,
 ) -> dict:
     """Host constants of the route program (torch fp32), derived from build_constants.
 
@@ -252,8 +275,9 @@ class SolPrepass(Module):
         # pooled_dtype: dtype of the returned pooled_k / pooled_v (the sparse ring op wants K's dtype). None: the dtype
         # of the k passed to forward. The route program always scores in bf16; bf8 copies are cast for the caller.
         # route_unit: how the route program splits its work. "head_shard": one core per (head, K shard), the cores of a
-        # head exchange partial K moments; "head_q_tile": one core per (head, 32 Q blocks), reading every shard's K;
-        # "auto" picks head_shard when it fits (at most 8 shards and heads * shards <= cores). Tests force each kind.
+        # head exchange partial K moments; "head_q_tile": one core per (head, 32 Q blocks), the head's K moments come
+        # from _k_moments and every shard's K is streamed through for scoring, one shard at a time; "auto" picks
+        # head_shard when it fits (at most 8 shards and heads * shards <= cores). Tests force each kind.
         assert route_unit in ("auto", "head_shard", "head_q_tile"), route_unit
         assert thresh_type == "diag", "the pre-pass implements the diag threshold (H3 policy)"
         super().__init__()
@@ -298,16 +322,17 @@ class SolPrepass(Module):
             mapper = ttnn.ReplicateTensorToMesh(self.mesh_device)
         return ttnn.from_torch(t, dtype=dtype, layout=layout, device=self.mesh_device, mesh_mapper=mapper)
 
-    def prepare(self, geo: SolGeometry, sink_tokens: int, scale: float) -> None:
+    def prepare(self, geo: SolGeometry, sink_tokens: int | Sequence[tuple[int, int]], scale: float) -> None:
         """Build and upload the constants of a geometry; a no-op while geometry, sink and scale are unchanged."""
-        key = (geo, sink_tokens, scale)
+        sink = sink_ranges(sink_tokens)
+        key = (geo, sink, scale)
         if key == self._key:
             return
         self._release_state()
         c = build_route_constants(
             geo,
             band=self.band,
-            sink_tokens=sink_tokens,
+            sink_tokens=sink,
             force_first_block=self.force_first_block,
             scale=scale,
             dense_prefix_queries=self.dense_prefix_queries,
@@ -331,6 +356,7 @@ class SolPrepass(Module):
             "pool_prog": None,
             "route_prog": None,
             "pool_outs": None,
+            "moment_rows": None,
         }
         self.geo = geo
         self._key = key
@@ -343,6 +369,8 @@ class SolPrepass(Module):
             return
         for name in ("const_or", "valid_blocks", "ones", "shsel", "geo"):
             ttnn.deallocate(st[name])
+        if st.get("moment_rows") is not None:
+            ttnn.deallocate(st["moment_rows"])
         for t in st["pool_outs"] or []:
             ttnn.deallocate(t)
         self._state = None
@@ -468,23 +496,16 @@ class SolPrepass(Module):
 
     # ------------------------------------------------------------------ route program
 
-    def _route_program(self, q_bar, kc, mask) -> ttnn.ProgramDescriptor:
+    def _route_program(self, q_bar, kc, moments, mask) -> ttnn.ProgramDescriptor:
         st, geo = self._state, self.geo
         _, num_heads, _, head_dim = q_bar.shape
         # Names match the compile-time args of sol_route_compute.cpp.
         num_shards, head_dim_tiles = geo.shards, head_dim // TILE
         shard_block_tiles = geo.nb_pad // TILE  # blocks per shard, padded, / 32
-        all_block_tiles = num_shards * shard_block_tiles
         assert shard_block_tiles * head_dim_tiles <= 8 * 32 and head_dim_tiles <= 4, (shard_block_tiles, head_dim_tiles)
         log2_scale = st["scale"] * LOG2E
         grid_x, grid_y, cores = self._cores()
-        # Unit = (head, shard): num_heads * num_shards units, which keeps the core grid filled. The partial-moment
-        # exchange packs at most 8 shards, so a 32-shard mesh (4x32) uses (head, Q-block tile) units, which read every
-        # shard's pooled K.
-        fits = num_shards <= 8 and num_heads * num_shards <= grid_x * grid_y
-        if self.route_unit == "head_shard":
-            assert fits, (num_shards, num_heads, grid_x * grid_y)
-        units_per_shard = int(fits and self.route_unit != "head_q_tile")
+        units_per_shard = self._units_per_shard(num_heads)
         num_units = num_heads * num_shards if units_per_shard else num_heads * shard_block_tiles
         self.route_units = (num_units, units_per_shard)
         ct = [
@@ -510,13 +531,15 @@ class SolPrepass(Module):
         # other num_shards - 1 cores over the NoC (reader semaphore 1).
         core_xy = self._core_noc_xy(grid_x, grid_y) if units_per_shard else []
         st["route_core_xy"] = core_xy
+        # k_pooled: (head, shard) units hold their shard's K; (head, Q-block tile) units take one shard at a time,
+        # two in flight when they fit.
+        shard_k = shard_block_tiles * head_dim_tiles
         sizes = {
-            0: (shard_block_tiles if units_per_shard else all_block_tiles) * head_dim_tiles,  # k_pooled
+            0: shard_k if units_per_shard else 2 * shard_k,  # k_pooled
             1: shard_block_tiles * head_dim_tiles,  # q_pooled
             2: 1,  # ones
             6: shard_block_tiles,  # const_or
             7: shard_block_tiles,  # valid_blocks
-            8: 8,  # partial_moments
             9: 8,  # moments
             10: head_dim_tiles,  # q_squared
             11: 1,  # threshold_col
@@ -524,27 +547,35 @@ class SolPrepass(Module):
             13: shard_block_tiles,  # block_hits
             20: head_dim_tiles,  # variance
         }
-        if units_per_shard:  # 14: block_mask, 23: gather tiles, 24: this shard's reduced tiles, 29: shard_select
-            sizes.update({14: shard_block_tiles, 23: (num_shards + 3) // 4, 24: 8, 29: 8})
+        if units_per_shard:  # 8: partial moments, 14: block_mask, 23: gather tiles, 24: this shard's reduced tiles,
+            # 29: shard_select
+            sizes.update({8: 8, 14: shard_block_tiles, 23: (num_shards + 3) // 4, 24: 8, 29: 8})
         else:  # 16: mask_out tiles
             sizes[16] = shard_block_tiles
-        cbs = [self._cb(i, n, cores) for i, n in sizes.items()]
         total = sum(sizes.values()) * TILE_BYTES
         block_row_bytes = geo.nb_pad * 4  # one shard's words of a mask row
         if units_per_shard:  # 16: two pages of the 32 row-major uint32 mask rows of (Q-block tile, shard)
-            cbs.append(self._cb(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
-            total += 2 * 32 * block_row_bytes
+            extra = 2 * 32 * block_row_bytes
         else:  # 22: the writer's ring of row buffers
+            extra = SCRATCH_PAGES * block_row_bytes
+        total += extra
+        if not units_per_shard and total > L1_CB_BUDGET:  # one shard of K in flight instead of two
+            sizes[0] = shard_k
+            total -= shard_k * TILE_BYTES
+        cbs = [self._cb(i, n, cores) for i, n in sizes.items()]
+        if units_per_shard:
+            cbs.append(self._cb(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
+        else:
             cbs.append(self._cb(22, SCRATCH_PAGES, cores, page_size=block_row_bytes, dtype=ttnn.uint32))
-            total += SCRATCH_PAGES * block_row_bytes
         if total > L1_CB_BUDGET:
             raise ValueError(f"sol_route circular buffers need {total} B of L1 (> {L1_CB_BUDGET}); geometry too large")
-        acc_extra = list(ttnn.TensorAccessorArgs(st["shsel"]).get_compile_time_args())
+        # (head, shard) units read the shard selectors, (head, Q-block tile) units the precomputed moments.
+        acc_extra = [a for t in (st["shsel"], moments) for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
         reader = self._kernel(
             "sol_route_reader.cpp",
             cores,
-            ct + acc_in + acc_extra + [units_per_shard],  # last arg: pooled Q shared over the head's cores
-            [0] * 6 + core_xy,
+            ct + acc_in + acc_extra + [units_per_shard],  # last arg: Q_SHARED
+            [0] * 7 + core_xy,
             ttnn.ReaderConfigDescriptor(),
         )
         writer = self._kernel("sol_route_writer.cpp", cores, ct + acc_out, [0], ttnn.WriterConfigDescriptor())
@@ -556,6 +587,17 @@ class SolPrepass(Module):
         )
         return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
 
+    def _units_per_shard(self, num_heads: int) -> int:
+        """1: (head, shard) route units, num_heads * num_shards of them, which keeps the core grid filled. The
+        partial-moment exchange packs at most 8 shards and needs one core per unit, so otherwise (a 4x32 mesh, or
+        Wormhole's 72 cores) the units are (head, Q-block tile), which read every shard's pooled K."""
+        grid_x, grid_y, _ = self._cores()
+        num_shards = self.geo.shards
+        fits = num_shards <= 8 and num_heads * num_shards <= grid_x * grid_y
+        if self.route_unit == "head_shard":
+            assert fits, (num_shards, num_heads, grid_x * grid_y)
+        return int(fits and self.route_unit != "head_q_tile")
+
     def _core_noc_xy(self, grid_x: int, grid_y: int) -> list[int]:
         """NoC coordinates (x | y << 8) of every logical worker core, index y * grid_x + x. One program with common runtime
         args runs on every chip of the mesh; the virtual worker coordinates are the same on every chip."""
@@ -566,9 +608,44 @@ class SolPrepass(Module):
         ]
         return [w.x | (w.y << 8) for w in xy]
 
+    def _k_moments(self, kc: ttnn.Tensor) -> ttnn.Tensor:
+        """The head's pooled-K moments for (head, Q-block tile) route units: [1, H, 32, 2 * D] bf16, row 0 holding
+        the mean over the valid K blocks (columns 0..D-1) and E[x^2] (columns D..2D-1), rows 1..31 zero -- the
+        layout of the route kernel's moment tiles. One matmul: [K | K^2] summed over the blocks by a row of
+        1 / num_valid_blocks (fp32 in0, fp32 accumulation). Padding blocks of the pooled K are zero, so summing every
+        block and dividing by the valid count matches the kernel's own phases A..C."""
+        st = self._state
+        _, H, n_blocks, _ = kc.shape
+        if st["moment_rows"] is None:
+            rows = torch.zeros(1, H, TILE, n_blocks)
+            rows[:, :, 0, :] = 1.0 / st["n_valid_blocks"]
+            st["moment_rows"] = self._upload(rows, shard=False, dtype=ttnn.float32)
+        config = ttnn.init_device_compute_kernel_config(
+            self.mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        squares = ttnn.square(kc)
+        k_and_squares = ttnn.concat([kc, squares], dim=3)
+        ttnn.deallocate(squares)
+        moments = ttnn.matmul(
+            st["moment_rows"],
+            k_and_squares,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=config,
+        )
+        ttnn.deallocate(k_and_squares)
+        return moments
+
     def _run_route(self, q_bar: ttnn.Tensor, kc: ttnn.Tensor) -> ttnn.Tensor:
         st, geo = self._state, self.geo
         _, H, _, _ = q_bar.shape
+        # (head, shard) units build the moments in the route program; the reader's moments accessor then points at
+        # the shard selectors and is not read.
+        moments = st["shsel"] if self._units_per_shard(H) else self._k_moments(kc)
         mask = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, H, geo.nb_pad, geo.n_blocks_pad]),
             ttnn.uint32,
@@ -577,14 +654,14 @@ class SolPrepass(Module):
             ttnn.DRAM_MEMORY_CONFIG,
         )
         if st["route_prog"] is None:
-            st["route_prog"] = self._route_program(q_bar, kc, mask)
+            st["route_prog"] = self._route_program(q_bar, kc, moments, mask)
         prog = st["route_prog"]
-        ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"]]
-        prog.kernels[0].common_runtime_args = (
-            [t.buffer_address() for t in ins] + [st["shsel"].buffer_address()] + st["route_core_xy"]
-        )
+        ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"], st["shsel"], moments]
+        prog.kernels[0].common_runtime_args = [t.buffer_address() for t in ins] + st["route_core_xy"]
         prog.kernels[1].common_runtime_args = [mask.buffer_address()]
-        ttnn.generic_op([*ins, st["shsel"], mask], prog)
+        ttnn.generic_op([*ins[:-1], *([] if moments is st["shsel"] else [moments]), mask], prog)
+        if moments is not st["shsel"]:
+            ttnn.deallocate(moments)
         return mask
 
     def _gather(self, t: ttnn.Tensor) -> ttnn.Tensor:

@@ -46,18 +46,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
-    const std::uint32_t TEST_FACE_R_DIM    = params.TEST_FACE_R_DIM;
+    const int in0_face_r_dim               = params.in0_face_r_dim;
+    const int in1_face_r_dim               = params.in1_face_r_dim;
     const int num_faces_r_dim_A            = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A            = params.num_faces_c_dim_A;
     const Operand& buffer_A                = params.buffer_A;
     const Operand& buffer_B                = params.buffer_B;
 #endif
-    TEST_TENSOR_SHAPE(tensor_shape, TEST_FACE_R_DIM, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+    TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    // Production pool ops store the scaler as 1-row faces; only the first row of each SrcB face reaches the reduce.
+    const std::uint32_t scaler_face_r_dim = in1_face_r_dim;
 
     {
         START_PERF_MEASURE("INIT")
@@ -67,15 +69,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_dst,
             formats.unpack_B_dst,
             tensor_shape.face_r_dim,
-            tensor_shape.face_r_dim,
+            scaler_face_r_dim,
             num_faces,
             num_faces,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
         _llk_unpack_tilizeA_B_init_wrapper_<NEGINF_SRCA, RELOAD_B, ZERO_SRCA, ZERO_SRCA_REDUCE>(
-            formats.unpack_A_src, formats.unpack_A_dst, TILE_CNT, num_faces, tensor_shape.face_r_dim);
+            formats.unpack_A_src, formats.unpack_A_dst, TILE_CNT, num_faces, tensor_shape.face_r_dim, scaler_face_r_dim);
         PROFILER_SYNC();
     }
+#ifdef ENABLE_LLK_ASSERT
+    // The result cannot show SrcB's face height: every height leaves the same first row in each SrcB face, and the
+    // packer masks the other rows. Read back the unpacker B face size instead. Perf builds compile asserts out.
+    tensix_sync();
+    LLK_ASSERT(
+        (get_cfg_pointer()[THCON_SEC1_REG0_TileDescriptor_ADDR32] >> 16) == scaler_face_r_dim * FACE_C_DIM, "unpacker B face height is not the scaler's");
+#endif
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
@@ -115,13 +124,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
+    const int in0_face_r_dim            = params.in0_face_r_dim;
     const int num_faces_r_dim_A         = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A         = params.num_faces_c_dim_A;
 #endif
-    TEST_TENSOR_SHAPE(tensor_shape, TEST_FACE_R_DIM, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+    TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
     [[maybe_unused]] const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
     {
@@ -177,14 +185,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
+    const int in0_face_r_dim            = params.in0_face_r_dim;
     const int num_faces_r_dim_A         = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A         = params.num_faces_c_dim_A;
     const Operand& buffer_Res           = params.buffer_Res;
 #endif
-    TEST_TENSOR_SHAPE(tensor_shape, TEST_FACE_R_DIM, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+    TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
 
     const std::uint32_t tile_size = tensor_shape.total_tensor_size();
     const std::uint32_t num_faces = tensor_shape.total_num_faces();

@@ -40,6 +40,10 @@ std::vector<ttnn::Tensor> strided_all_gather_minimal_matmul_async(
     // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N; the matmul
     // emits silu(gate) * up, so the output width is N. Mutually exclusive with fused_activation
     // and the fused ternary (addcmul) inputs.
-    bool fuse_swiglu = false);
+    bool fuse_swiglu = false,
+    // Gather in1 instead of in0: weight_tensor is then a shard of in1, [K / n, N] or with transpose_b its
+    // transpose, [N, K / n] and input_tensor is the whole in0, [M, K].
+    bool gather_in1 = false,
+    bool transpose_b = false);
 
 }  // namespace ttnn::experimental

@@ -43,7 +43,8 @@ protected:
         const std::optional<BufferRegion>& region,
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         std::shared_ptr<experimental::PinnedMemory> pinned_memory = nullptr,
-        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr) = 0;
+        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr,
+        uint64_t host_page_stride = 0) = 0;
     virtual void read_shard_from_device(
         const MeshBuffer& buffer,
         const MeshCoordinate& device_coord,
@@ -66,6 +67,7 @@ protected:
     virtual void prepare_shard_reads() {}
 
     tt::TargetDevice get_target_device_type() const;
+    bool runs_dispatch_firmware() const;
 
     // Host transfer stats (TT_METAL_HOST_TRANSFER_STATS). Each transfer API call is one transfer.
     // Open and close the transfer of one API call while stats are on, for queues whose transfers finish after the

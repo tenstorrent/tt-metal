@@ -19,6 +19,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "two_pass_read_stats.h"
+#include "ckernel.h"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/gn_runtime_size_args.h"
 
 void kernel_main() {
@@ -485,9 +486,18 @@ void kernel_main() {
             // per-core local, so the cross-device Chan merge sees full per-device statistics.
             stick_u16[m * 2 + 0] = global_result.mean;
             stick_u16[m * 2 + 1] = global_result.variance;
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the NoC write to the forwarder reads this stick.
+            (void)ckernel::load_blocking(&stick_u16[m * 2]);
+            (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
 #endif
 
 #ifndef GN_DISTRIBUTED_AG
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the NoC multicast reads this L1.
+            (void)ckernel::load_blocking(p_global_means);
+            (void)ckernel::load_blocking(p_global_vars);
+
             if (num_mcast_cores > 1) {
                 // mcast to other cores
                 const uint32_t global_means_offset = global_means_ptr - global_base_ptr;
@@ -644,9 +654,16 @@ void kernel_main() {
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
             p_out_vars[0] = merged.variance;
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the multicast reads this L1.
+            (void)ckernel::load_blocking(p_out_means);
+            (void)ckernel::load_blocking(p_out_vars);
 #ifdef GN_DISTRIBUTED_AG_2D
             second_stick_u16[m * 2 + 0] = merged.mean;
             second_stick_u16[m * 2 + 1] = merged.variance;
+            // Same for the second stick, before the NoC write to the second forwarder reads it.
+            (void)ckernel::load_blocking(&second_stick_u16[m * 2]);
+            (void)ckernel::load_blocking(&second_stick_u16[m * 2 + 1]);
 #endif
             out_ptr += 2 * single_tile_size_bytes;
         }
@@ -711,6 +728,10 @@ void kernel_main() {
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
             p_out_vars[0] = merged.variance;
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the multicast reads this L1.
+            (void)ckernel::load_blocking(p_out_means);
+            (void)ckernel::load_blocking(p_out_vars);
             out_ptr += 2 * single_tile_size_bytes;
         }
         dfb_stats_gathered.pop_front(second_ring_size);

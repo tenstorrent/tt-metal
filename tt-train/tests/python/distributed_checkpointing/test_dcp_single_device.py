@@ -240,7 +240,7 @@ def test_a_shard_is_freed_before_its_budget_is_released(tmp_path, monkeypatch):
     told the bytes are free while they are still held, and the host buffers in flight outgrow max_inflight_bytes."""
     model, opt = _trained_pair()
     views, alive_at_release = [], []
-    real_logical_bytes = _save._logical_bytes
+    real_logical_bytes = _save.logical_bytes
 
     def recorded_logical_bytes(view, sizes, itemsize):
         out = real_logical_bytes(view, sizes, itemsize)
@@ -252,7 +252,7 @@ def test_a_shard_is_freed_before_its_budget_is_released(tmp_path, monkeypatch):
             alive_at_release.append(sum(ref() is not None for ref in views))
             super().release(nbytes)
 
-    monkeypatch.setattr(_save, "_logical_bytes", recorded_logical_bytes)
+    monkeypatch.setattr(_save, "logical_bytes", recorded_logical_bytes)
     monkeypatch.setattr(_save, "_ByteBudget", _Checked)
     dcp.save(str(tmp_path / "step_0000001"), model=model, optimizer=opt, threads=1)  # one writer, one shard at a time
     assert views and len(alive_at_release) == len(views), "every shard written released its budget"
