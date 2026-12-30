@@ -279,6 +279,16 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Test Muse-Glimmer adapter on QB2
+        if: ${{ matrix.test-group.model == 'meta-models/Muse-Glimmer-30B' && matrix.test-group.sku == 'bh_quietbox_2' }}
+        timeout-minutes: 30
+        uses: ./docker-job/.github/actions/run-with-log
+        with:
+          log-file: ./output/muse_glimmer_adapter_test.log
+          run: |
+            HF_HOME=/mnt/MLPerf/huggingface python -m pytest -v --timeout 540 \
+              models/demos/muse_glimmer_30b_qb2/tests/test_vllm_adapter.py
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
