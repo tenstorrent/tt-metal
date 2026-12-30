@@ -301,11 +301,11 @@ def test_language_model_prefill_checkpoint_pcc(mesh_device, openvla_weights_path
 # TEST 5: Action tokens
 # =============================================================================
 # Written by references/generate_reference_actions.py: HF's greedy action tokens and, at each step, the action tokens
-# within the proposed tolerance (6 logits) of HF's best
+# within the tolerance (6 logits) of HF's best
 REFERENCE_ACTIONS = json.loads(Path(__file__).with_name("reference_actions.json").read_text())
 OPENVLA_VOCAB_SIZE = 32000
 OPENVLA_ACTION_BINS = 256
-# An action is x, y, z, roll, pitch, yaw and the gripper (0 closes it, 1 opens it). Proposed limits for the
+# An action is x, y, z, roll, pitch, yaw and the gripper (0 closes it, 1 opens it). Limits for the
 # teacher-forced actions: each motion dimension at most a tenth of its q01 to q99 range from HF's (25 of the 255 bins),
 # the gripper on HF's side of 0.5
 GRIPPER = 6

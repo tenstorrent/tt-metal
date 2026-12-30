@@ -24,7 +24,7 @@ from transformers import AutoModelForVision2Seq, AutoTokenizer
 OUTPUT = Path(__file__).resolve().parent.parent / "tests" / "reference_actions.json"
 # The bfloat16 CPU logits depend on the thread count and the CPU, enough to change near-ties
 NUM_THREADS = 6
-# Proposed tolerance: above the largest gap below HF's best seen on an N150 (5.5)
+# Tolerance: above the largest gap below HF's best seen on an N150 (5.5)
 LOGIT_TOLERANCE = 6.0
 ACTION_TOKENS = range(31744, 32000)
 

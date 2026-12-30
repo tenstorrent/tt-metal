@@ -106,20 +106,20 @@ fixed 224x224 test pattern and the prompt `In: What action should the robot take
 The `predict_action` test uses action tokens from the HF model in bfloat16 on CPU, made by
 `references/generate_reference_actions.py`.
 
-| Test | Tolerance | ttsim Wormhole |
-|------|-----------|----------------|
-| Q/K attention scores after key mapping, random weights (host only) | PCC > 0.9999 | host only |
-| SigLIP features, random weights | PCC > 0.99 | 0.998 |
-| DINOv2 features, checkpoint weights | PCC > 0.97 | 0.981 |
-| SigLIP features, checkpoint weights | PCC > 0.97 | 0.988 |
-| Logits after 2 decoder layers, BOS + 256 patches + prompt | PCC > 0.97, TT top-1 in reference top-5 | 0.996, same top-1 |
-| `predict_action`, four prompts on three solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, at every step TT top-1 is within 6 logits of HF's best and each motion dimension differs from HF's by at most a tenth of its q01 to q99 range; where only HF's token is within 6 logits, the gripper opens or closes like HF's and the action is HF's (proposed) | |
-| `predict_action` token order and non-action tokens (host only) | returns the language model's generated tokens in order, decoded in that order; on device an end-of-sequence or other non-action token raises | host only |
-| Language model decode order and page table (host only, device calls stubbed) | prefill token first, each decode step takes the previous token, the decode page table covers every position written and starts with the prefill's blocks | host only |
+| Test | Tolerance | ttsim Wormhole | N150 |
+|------|-----------|----------------|------|
+| Q/K attention scores after key mapping, random weights (host only) | PCC > 0.9999 | host only | host only |
+| SigLIP features, random weights | PCC > 0.99 | 0.998 | 0.998 |
+| DINOv2 features, checkpoint weights | PCC > 0.97 | 0.981 | 0.980 |
+| SigLIP features, checkpoint weights | PCC > 0.97 | 0.988 | 0.987 |
+| Logits after 2 decoder layers, BOS + 256 patches + prompt | PCC > 0.97, TT top-1 in reference top-5 | 0.996, same top-1 | 0.996, same top-1 |
+| `predict_action`, four prompts on three solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, at every step TT top-1 is within 6 logits of HF's best and each motion dimension differs from HF's by at most a tenth of its q01 to q99 range; where only HF's token is within 6 logits, the gripper opens or closes like HF's and the action is HF's | not run | all four cases pass; with the reference tokens fed back in, the largest motion error is 0.0049 (z in `gray_grab_cup`, limit 0.0066) and the gripper opens or closes like HF's in all four |
+| `predict_action` token order and non-action tokens (host only) | returns the language model's generated tokens in order, decoded in that order; on device an end-of-sequence or other non-action token raises | host only | host only |
+| Language model decode order and page table (host only, device calls stubbed) | prefill token first, each decode step takes the previous token, the decode page table covers every position written and starts with the prefill's blocks | host only | host only |
 
 The `predict_action` test reads the config and `norm_stats` from the `OPENVLA_WEIGHTS` snapshot, so it should be revision 47a0ec7f (`references/setup_openvla_weights.sh` downloads that revision).
 
-The motion limits, computed from the `bridge_orig` statistics in the checkpoint, are 0.0057, 0.0083, 0.0066, 0.0163, 0.0171 and 0.0411 for x, y, z, roll, pitch and yaw (25 of the 255 action bins). The gripper action is 0 for close and 1 for open, split at 0.5. In the `orange_red_block` case HF has both gripper tokens within 6 logits, so its gripper is printed but not checked. HF clearly opens the gripper in the two blue cases and closes it in `gray_grab_cup`, so a gripper stuck either way fails.
+The motion limits, computed from the `bridge_orig` statistics in the checkpoint, are 0.0057, 0.0083, 0.0066, 0.0163, 0.0171 and 0.0411 for x, y, z, roll, pitch and yaw (25 of the 255 action bins). The gripper action is 0 for close and 1 for open, split at 0.5. In the `orange_red_block` case HF has both gripper tokens within 6 logits, so its gripper is printed but not checked. HF clearly opens the gripper in the two blue cases and closes it in `gray_grab_cup`, so a gripper stuck either way fails. The greedy output is not compared with HF's: on the N150 it was the same in the two blue cases, while in the other two it took another token within the 6 logits and then went past the 25-bin limit (84 bins off in yaw in `orange_red_block`, 40 in z in `gray_grab_cup`).
 
 ## Known Issues
 
