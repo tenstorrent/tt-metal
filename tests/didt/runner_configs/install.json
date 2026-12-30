@@ -68,26 +68,6 @@
   },
   "steps": [
     {
-      "key": "nd:minimal",
-      "runner": "pytest",
-      "ids": [
-        "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
-      ],
-      "opts": [
-        "--didt-workload-iterations=1000",
-        "--determinism-check-interval=50",
-        "--timeout=0"
-      ],
-      "env": {},
-      "timeout": null,
-      "check": "nd_report",
-      "fallbacks": [
-        "throttle",
-        "vf_sweep"
-      ],
-      "note": "minimal matmul on all 32 chips; settings of the gwdt matmul:minimal step"
-    },
-    {
       "key": "nd:ff1",
       "runner": "pytest",
       "ids": [
@@ -108,6 +88,28 @@
         "vf_sweep"
       ],
       "note": "FF1 matmul without gelu, every output checked by tile hash. 50000 matmuls, in each sweep point too: enough to see a chip that fails 1 in thousands, few enough for the sweep's budget_s"
+    },
+    {
+      "key": "nd:minimal",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=3000",
+        "--determinism-check-interval=1",
+        "--timeout=0"
+      ],
+      "env": {
+        "DIDT_ND_QUEUE": "10"
+      },
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "minimal matmul on all 32 chips, every output checked by tile hash"
     },
     {
       "key": "nd:lm-head",
