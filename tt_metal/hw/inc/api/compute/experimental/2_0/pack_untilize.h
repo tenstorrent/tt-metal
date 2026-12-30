@@ -210,7 +210,10 @@ ALWI void pack_untilize_src_to_dest_block(
  * from OUT. Pair with pack_untilize_dest_block / pack_untilize_uninit.
  * Quasar: programs a Pack0 buffer descriptor at out's base, the packer input format (Float32 with a 32-bit Dest),
  * L1 accumulation off, and the untilize strides + MOP. out's base is the DFB ring base, so one init serves every
- * back() of the ring. Re-init when another op ran in between (Quasar rule). 32x32 tiles; formats as pack_init.
+ * back() of the ring. Re-init when another op ran in between (Quasar rule). Formats as pack_init.
+ * Output tile shape (legacy: the output CB's face geometry): 32x32, or a tile of one face row (for example 1x32, one
+ * output row per tile): then only the first rows of each Dest tile are untilized. On Quasar Dest must hold tiles of
+ * out's shape.
  * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
  * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
@@ -268,6 +271,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * pack_untilize_dest_init.
  * Quasar: tile row r of out starts full_ct_dim * r tiles after out's first tile. Contiguous out (stride 1, asserted):
  * bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives stride_tiles > 1.
+ * Tiles of out count in out's tile shape (with 1x32 tiles, output_tile_index counts output rows of one tile width).
  *
  * | Param Type | Name               | Description                                                    | Type       | Valid Range                             | Required              |
  * |------------|--------------------|----------------------------------------------------------------|------------|-----------------------------------------|-----------------------|

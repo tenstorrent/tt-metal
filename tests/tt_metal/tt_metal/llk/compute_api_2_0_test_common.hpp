@@ -155,6 +155,10 @@ struct ProgramIo {
     std::uint32_t mid_depth = 0;             // > 0: entries of the compute self-loop DFB `mid`
     std::uint32_t scratch_tiles = 0;         // > 0: tiles of the compute Scratchpad `pad`
     std::vector<tt::DataFormat> in_formats;  // FPU operand L1 format of in<i> (overrides the above; Float32 -> Src)
+    // Tile rows of every input / output DFB (tiles rows x 32, one face row; Float16_b). Their streams, tile counts and
+    // depths count tiles of that shape.
+    std::uint32_t in_tile_rows = TILE_DIM;
+    std::uint32_t out_tile_rows = TILE_DIM;
 };
 
 // Builds and runs one program, returns one tile stream per output DFB.
@@ -168,10 +172,13 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : io.l1_format;
     };
     const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : io.l1_format;
-    auto tile_halves = [](tt::DataFormat f) { return tt::tile_size(f) / 2; };  // uint16 per tile
+    // uint16 per tile of `rows` rows
+    auto tile_halves = [](tt::DataFormat f, std::uint32_t rows = TILE_DIM) {
+        return tt::tile_size(f) / 2 * rows / TILE_DIM;
+    };
 
-    auto make_buffer = [&](std::uint32_t tiles, tt::DataFormat f) {
-        const std::uint32_t tile_bytes = 2 * tile_halves(f);
+    auto make_buffer = [&](std::uint32_t tiles, tt::DataFormat f, std::uint32_t rows) {
+        const std::uint32_t tile_bytes = 2 * tile_halves(f, rows);
         // The direct reader/writer address one DRAM bank: page_size = whole buffer keeps it in one bank.
         const distributed::DeviceLocalBufferConfig cfg{
             .page_size = tile_bytes * tiles, .buffer_type = BufferType::DRAM};
@@ -257,14 +264,16 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     auto set_pages_per_call = [&](KernelSpec& k, P p) {
         k.compiler_options.defines["PAGES_PER_CALL"] = std::to_string(p == P::BLOCKED ? io.block : 1u);
     };
-    auto dfb_spec = [&](const std::string& name, std::uint32_t depth, tt::DataFormat f) {
+    auto dfb_spec = [&](const std::string& name, std::uint32_t depth, tt::DataFormat f, std::uint32_t rows = TILE_DIM) {
         return DataflowBufferSpec{
             .unique_id = DFBSpecName{name},
-            .entry_size = io.entry_tiles * 2 * tile_halves(f),
+            .entry_size = io.entry_tiles * 2 * tile_halves(f, rows),
             .num_entries = depth,
             .data_format_metadata = f,
+            .tile_format_metadata = rows == TILE_DIM ? std::nullopt : std::optional<Tile>(Tile({rows, TILE_DIM})),
         };
     };
+    const std::uint32_t in_rows = io.in_tile_rows, out_rows = io.out_tile_rows;
 
     std::vector<std::shared_ptr<distributed::MeshBuffer>> in_bufs, out_bufs;
     ProgramRunArgs params;
@@ -273,14 +282,14 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     for (std::size_t i = 0; i < io.inputs.size(); ++i) {
         const std::string dfb = "in" + std::to_string(i);
         const tt::DataFormat fmt = in_format(i);
-        const std::uint32_t tiles = io.inputs[i].size() / tile_halves(fmt);
+        const std::uint32_t tiles = io.inputs[i].size() / tile_halves(fmt, in_rows);
         if (io.lta) {
             const MeshTensor& t = make_tensor(dfb, tiles, fmt == tt::DataFormat::Float32);
             slow_dispatch::WriteToBuffer(t.mesh_buffer(), pack32(io.inputs[i]));
             compute.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{dfb}, .accessor_name = dfb});
             continue;
         }
-        in_bufs.push_back(make_buffer(std::max(tiles, 1u), fmt));  // 0 tiles: the reader reads nothing
+        in_bufs.push_back(make_buffer(std::max(tiles, 1u), fmt, in_rows));  // 0 tiles: the reader reads nothing
         if (tiles != 0) {
             distributed::EnqueueWriteMeshBuffer(cq, in_bufs.back(), pack32(io.inputs[i]), /*blocking=*/true);
         }
@@ -288,7 +297,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         if (one_reader) {
             // The reader pushes the streams one after the other, so every DFB but the last holds its whole stream.
             const bool last = i + 1 == io.inputs.size();
-            dfbs.push_back(dfb_spec(dfb, last ? io.in_depth[i] : std::max(tiles / io.entry_tiles, 1u), fmt));
+            dfbs.push_back(dfb_spec(dfb, last ? io.in_depth[i] : std::max(tiles / io.entry_tiles, 1u), fmt, in_rows));
             if (i == 0) {
                 kernels.push_back(KernelSpec{
                     .unique_id = KernelSpecName{"reader"},
@@ -310,7 +319,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             }
             continue;
         }
-        dfbs.push_back(dfb_spec(dfb, io.in_depth[i], fmt));
+        dfbs.push_back(dfb_spec(dfb, io.in_depth[i], fmt, in_rows));
         const KernelSpecName name{"reader" + std::to_string(i)};
         kernels.push_back(KernelSpec{
             .unique_id = name,
@@ -329,7 +338,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
                  {{"src_addr", in_bufs.back()->address()},
                   {"src_bank_id", 0u},
                   {"num_tiles", tiles / io.entry_tiles / io.readers},
-                  {"dram_page_stride", io.entry_tiles * 2 * tile_halves(fmt)}})});
+                  {"dram_page_stride", io.entry_tiles * 2 * tile_halves(fmt, in_rows)}})});
     }
     for (std::size_t i = 0; i < io.out_tiles.size(); ++i) {
         const std::string dfb = "out" + std::to_string(i);
@@ -340,7 +349,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             compute.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{dfb}, .accessor_name = dfb});
             continue;
         }
-        dfbs.push_back(dfb_spec(dfb, io.out_depth[i], out_format));
+        dfbs.push_back(dfb_spec(dfb, io.out_depth[i], out_format, out_rows));
         compute.dfb_bindings.push_back(bind(io.out_pattern, /*producer=*/true, dfb, dfb));
         const KernelSpecName name{"writer" + std::to_string(i)};
         kernels.push_back(KernelSpec{
@@ -356,9 +365,12 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         const bool all_writers =
             io.writer_pattern == P::ALL;  // each writer writes every tile: writers copies of out<i>
         const std::uint32_t buf_tiles = std::max(io.out_tiles[i] * (all_writers ? io.writers : 1u), 1u);
-        out_bufs.push_back(make_buffer(buf_tiles, out_format));
+        out_bufs.push_back(make_buffer(buf_tiles, out_format, out_rows));
         distributed::EnqueueWriteMeshBuffer(
-            cq, out_bufs.back(), pack32(Tiles(buf_tiles * tile_halves(out_format), SENTINEL)), /*blocking=*/true);
+            cq,
+            out_bufs.back(),
+            pack32(Tiles(buf_tiles * tile_halves(out_format, out_rows), SENTINEL)),
+            /*blocking=*/true);
         params.kernel_run_args.push_back(
             {.kernel = name,
              .runtime_arg_values = MakeRuntimeArgsForSingleNode(
@@ -366,7 +378,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
                  {{"dst_addr", out_bufs.back()->address()},
                   {"dst_bank_id", 0u},
                   {"num_tiles", io.out_tiles[i] / io.entry_tiles / (all_writers ? 1u : io.writers)},
-                  {"dram_page_stride", io.entry_tiles * 2 * tile_halves(out_format)}})});
+                  {"dram_page_stride", io.entry_tiles * 2 * tile_halves(out_format, out_rows)}})});
     }
     if (io.mid_depth != 0) {
         // The self-loop's two ends need distinct accessor names (dfb_test_common.hpp, intra-Tensix DFB).

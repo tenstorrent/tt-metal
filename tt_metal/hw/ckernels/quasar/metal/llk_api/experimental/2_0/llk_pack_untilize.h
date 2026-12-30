@@ -14,7 +14,9 @@
 
 /**
  * @brief Init for untilizing `block_ct_dim`-tile blocks of a `full_ct_dim`-tile-wide row: Pack0 descriptor at
- * `l1_base`, packer formats (L1 accumulation off), ReLU, MOP. Full 32x32 tiles; no narrow_row / dense / partial rows.
+ * `l1_base`, packer formats (L1 accumulation off), ReLU, MOP. No narrow_row / dense / partial rows.
+ * Output tiles other than 32x32 (one face row) use the strided pack, with the descriptor in strided mode; Dest holds
+ * tiles of the same shape.
  * @tparam relu_config: packer ReLU as ReluConfig::from_packed takes it (0 = none).
  */
 template <
@@ -33,13 +35,18 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
         "pack_untilize (Quasar 2.0): output Float16_b, or Float32 at a 32-bit Dest.");
-    static_assert(ckernel::experimental::is_32x32(OUT_DESC.shape), "pack_untilize (Quasar 2.0): 32x32 tiles only.");
+    constexpr bool strided = _llk_pack_untilize_is_strided_(OUT_DESC.shape);
+    static_assert(
+        ckernel::experimental::is_32x32(OUT_DESC.shape) || OUT_DESC.shape.num_faces_r_dim == 1,
+        "pack_untilize (Quasar 2.0): 32x32 output tiles, or tiles of one face row.");
     static_assert(
         ckernel::experimental::llk_block_fits_dest<is_fp32_dest_acc_en, block_ct_dim>(),
         "pack_untilize: block_ct_dim exceeds the Dest section.");
     namespace qd = ckernel::experimental::llk_detail;
     qd::pack_mode_reset();
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+    ckernel::trisc::program_bfd<
+        ckernel::trisc::BFD_ID_PACK0,
+        strided ? ckernel::trisc::L1AccessMode::Strided : ckernel::trisc::L1AccessMode::Continuous>(
         OUT_DESC.shape, l1_base, static_cast<std::uint32_t>(OUT_DESC.format));
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         qd::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(), ckernel::ReluConfig::from_packed(relu_config));
