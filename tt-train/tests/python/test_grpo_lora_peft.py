@@ -641,3 +641,110 @@ def test_grpo_lora_fsdp_multi_device_training_merge_and_peft_export(tmp_path, fr
         acfg = json.loads((peft_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
         assert acfg["target_modules"] == ["o_proj", "q_proj", "v_proj"]
         assert (peft_dir / ADAPTER_WEIGHTS_NAME).is_file()
+
+
+def test_adapter_reload_weight_sync_and_private_peft_surface(tmp_path, expect_error, monkeypatch):
+    """Covers AdapterReloadWeightSync, private PEFT helper surface, and removal of _TrainableModelView."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import ttml.trainers.grpo_trainer as grpo_pkg
+    from ttml.trainers.grpo_trainer import AdapterReloadWeightSyncConfig, HttpRolloutConfig, grpo_trainer as grpo_mod
+    from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import (
+        AdapterReloadWeightSync,
+        HttpRolloutClient,
+    )
+
+    # 1. PEFT helpers stay private; _TrainableModelView / _trainable_parameters removed.
+    assert not hasattr(grpo_pkg, "export_peft_adapter")
+    assert not hasattr(grpo_pkg, "resolve_lora_targets")
+    assert not hasattr(grpo_mod, "_TrainableModelView")
+    assert not hasattr(grpo_mod, "_trainable_parameters")
+
+    # 2. adapter_reload weight_sync requires peft_config.
+    ws_cfg = AdapterReloadWeightSyncConfig(adapter_dir=str(tmp_path / "adapters"), keep_last=2)
+    with expect_error(ValueError, "requires 'peft_config'"):
+        GRPOConfig(
+            **{
+                **_BASE_GRPO_DICT,
+                "rollout_backend": "http_remote_sync",
+                "http_rollout": HttpRolloutConfig(worker_url="http://127.0.0.1:8000", weight_sync=ws_cfg),
+            }
+        )
+
+    # 3. AdapterReloadWeightSync + push_weights never merges full weights and reloads PEFT dir in place.
+    requests_seen = []
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            requests_seen.append((self.path, body))
+            if self.path in ("/pause_generation", "/flush_cache"):
+                # Simulate an OpenAI/vLLM server without SGLang pause/flush endpoints.
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        from ttml.trainers.grpo_trainer import peft_export
+
+        def _fake_export(model, out_dir, base_model, **_k):
+            p = Path(out_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            (p / ADAPTER_CONFIG_NAME).write_text("{}", encoding="utf-8")
+            return p
+
+        monkeypatch.setattr(peft_export, "export_peft_adapter", _fake_export)
+        monkeypatch.setattr(
+            grpo_ttml_model,
+            "weights_ref_hf_view",
+            lambda _m: (_ for _ in ()).throw(AssertionError("merged weights_ref_hf_view must not be called")),
+        )
+
+        adapter_root = tmp_path / "sync_adapters"
+        ws = AdapterReloadWeightSync(
+            worker_url=f"{base}/v1/completions",
+            adapter_dir=str(adapter_root),
+            base_model_name_or_path="dummy/model",
+            adapter_name="policy_lora",
+            protocol="openai",
+            keep_last=2,
+        )
+        client = HttpRolloutClient(
+            worker_url=f"{base}/v1/completions",
+            weight_sync=ws,
+            num_generations=2,
+            max_completion_length=8,
+            protocol="openai",
+        )
+        assert client.uses_adapter_reload is True
+
+        for v in (0, 1, 2):
+            grpo_ttml_model.push_weights(client, object(), version=v)
+
+        reload_calls = [(p, b) for p, b in requests_seen if p == "/v1/load_lora_adapter"]
+        assert len(reload_calls) == 3
+        assert reload_calls[-1][1]["lora_name"] == "policy_lora"
+        assert reload_calls[-1][1]["load_inplace"] is True
+        assert reload_calls[-1][1]["lora_path"].endswith("/v2")
+        # keep_last=2 pruned v0 while keeping v1 and v2.
+        assert not (adapter_root / "v0").exists()
+        assert (adapter_root / "v1").is_dir()
+        assert (adapter_root / "v2").is_dir()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)

@@ -4,6 +4,8 @@
 
 from .grpo_trainer import (
     ROLLOUT_BACKENDS,
+    AdapterReloadWeightSyncConfig,
+    DisaggregatedWeightSyncConfig,
     GRPOConfig,
     GRPOMonitor,
     GRPOTrainer,
@@ -25,8 +27,6 @@ from .grpo_trainer import (
     upload_micro_advantages,
 )
 from .chunked_loss import chunked_grpo_loss_and_backward, chunked_ref_nlog_probs
-from .dcp_io import find_latest_grpo_checkpoint, load_dcp_checkpoint, resolve_dcp_ranks, save_dcp_checkpoint
-from .peft_export import export_peft_adapter, resolve_lora_targets
 from .rollout_batch_source import (
     InProcessRolloutBatchSource,
     RolloutBatchSource,

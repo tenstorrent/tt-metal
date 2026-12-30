@@ -94,25 +94,25 @@ def _squeeze2d(t: torch.Tensor, key: str) -> torch.Tensor:
     raise ValueError(f"Unexpected tensor rank {t.dim()} shape {tuple(t.shape)} for key {key!r}")
 
 
-def _load_ttml_state(src: Path) -> tuple[dict[str, torch.Tensor], str]:
-    """Read the model parameters of either a DCP ``state/`` dir or a legacy ``checkpoint.pkl``."""
+def _load_dcp_state(src: Path) -> dict[str, torch.Tensor] | None:
+    """Read model parameters from a complete DCP ``state/`` directory if present."""
     state_dir = src / "state"
-    if state_dir.is_dir():
-        import ttml.distributed_checkpointing as dcp
+    if not state_dir.is_dir():
+        return None
+    import ttml.distributed_checkpointing as dcp
 
-        if dcp.is_complete(str(state_dir)):
-            tensors = {
-                name: torch.from_numpy(np.asarray(arr, dtype=np.float32))
-                for name, arr in dcp.iter_canonical(str(state_dir))
-            }
-            return tensors, "state/ (DCP)"
-    st_path = src / "checkpoint.pkl"
-    if not st_path.exists():
-        raise SystemExit(f"missing {st_path} or complete DCP {state_dir}")
-    with open(st_path, "rb") as f:
+    if not dcp.is_complete(str(state_dir)):
+        return None
+    return {
+        name: torch.from_numpy(np.asarray(arr, dtype=np.float32)) for name, arr in dcp.iter_canonical(str(state_dir))
+    }
+
+
+def _load_ttml_state(path: Path) -> dict[str, torch.Tensor]:
+    """Read the model parameters of a ttml ``checkpoint.pkl``: a header record, then one array per tensor."""
+    with open(path, "rb") as f:
         names = pickle.load(f)["manifest"]["model"]["named_parameters"]
-        tensors = {name: torch.from_numpy(np.asarray(pickle.load(f), dtype=np.float32)) for name in names}
-        return tensors, "checkpoint.pkl"
+        return {name: torch.from_numpy(np.asarray(pickle.load(f), dtype=np.float32)) for name in names}
 
 
 def _copy_side_files(src: Path, dst: Path, files: Iterable[str]) -> None:
@@ -146,7 +146,15 @@ def convert(src: Path, dst: Path, dtype: torch.dtype, root_prefix: str) -> None:
     )
     print(f"[convert] output dtype: {dtype}")
 
-    ttml, src_label = _load_ttml_state(src)
+    ttml = _load_dcp_state(src)
+    if ttml is not None:
+        src_label = "state/ (DCP)"
+    else:
+        st_path = src / "checkpoint.pkl"
+        if not st_path.exists():
+            raise SystemExit(f"missing {st_path} or complete DCP {src / 'state'}")
+        ttml = _load_ttml_state(st_path)
+        src_label = "checkpoint.pkl"
     print(f"[convert] loaded {len(ttml)} ttml tensors from {src_label}")
 
     def get(key: str) -> torch.Tensor:

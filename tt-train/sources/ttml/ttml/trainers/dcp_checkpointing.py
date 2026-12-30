@@ -105,6 +105,7 @@ class DcpCheckpointing:
     header: dict[str, Any] = field(default_factory=dict)
     trainable_only: bool = False
     overwrite: bool = True
+    ranks: list[int] | None = None
     _warned_stateless_save: bool = field(default=False, init=False, repr=False, compare=False)
     _warned_stateless_load: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -117,27 +118,34 @@ class DcpCheckpointing:
         if not isinstance(self.overwrite, bool):
             raise TypeError(f"overwrite must be a bool, got {type(self.overwrite).__name__}")
 
-    def _prepare_save(self, trainer: Any, directory: str | os.PathLike[str]) -> tuple[str, Any, dict[str, Any]]:
+    def _prepare_save(self, trainer: Any, directory: str | os.PathLike[str]) -> tuple[str, Any, Any, dict[str, Any]]:
         step = _validate_step(trainer.step, what="trainer.step")
         target = resolve_str_path(directory, "directory")
         loader = _stateful(trainer.train_dataloader)
+        scheduler = _stateful(getattr(trainer, "lr_scheduler", None) or getattr(trainer, "scheduler", None))
         header = {**self.header, "step": step, "tt_metal_version": tt_metal_version()}
-        return target, loader, header
+        return target, loader, scheduler, header
 
     def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
         """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
-        group = _coordinator.current_group()
-        target, loader, header = group.phase("preparing the checkpoint", lambda: self._prepare_save(trainer, directory))
-        group.agree("trainer.step", _coordinator.state_hash(header["step"]), shown=header["step"])
-        dcp.save(
-            target,
-            model=trainer.model,
-            optimizer=trainer.optimizer,
-            dataloader=loader,
-            header=header,
-            overwrite=self.overwrite,
-            trainable_only=self.trainable_only,
+        group = _coordinator.current_group(self.ranks)
+        target, loader, scheduler, header = group.phase(
+            "preparing the checkpoint", lambda: self._prepare_save(trainer, directory)
         )
+        group.agree("trainer.step", _coordinator.state_hash(header["step"]), shown=header["step"])
+        save_kwargs: dict[str, Any] = {
+            "model": trainer.model,
+            "optimizer": trainer.optimizer,
+            "dataloader": loader,
+            "header": header,
+            "overwrite": self.overwrite,
+            "trainable_only": self.trainable_only,
+        }
+        if scheduler is not None:
+            save_kwargs["scheduler"] = scheduler
+        if self.ranks is not None:
+            save_kwargs["ranks"] = self.ranks
+        dcp.save(target, **save_kwargs)
         if loader is None and trainer.train_dataloader is not None and not self._warned_stateless_save:
             self._warned_stateless_save = True
             logger.warning(
@@ -150,15 +158,20 @@ class DcpCheckpointing:
     def load(self, trainer: Any, directory: str | os.PathLike[str]) -> int:
         """Restore the trainer's state from the checkpoint *directory*; returns its step."""
         loader = _stateful(trainer.train_dataloader)
-        result = dcp.load(
-            directory,
-            model=trainer.model,
-            optimizer=trainer.optimizer,
-            dataloader=loader,
-            rng=True,
-            trainable_only=self.trainable_only,
-            validate_header=lambda header: _validate_header(self.header, header, os.fspath(directory)),
-        )
+        scheduler = _stateful(getattr(trainer, "lr_scheduler", None) or getattr(trainer, "scheduler", None))
+        load_kwargs: dict[str, Any] = {
+            "model": trainer.model,
+            "optimizer": trainer.optimizer,
+            "dataloader": loader,
+            "rng": True,
+            "trainable_only": self.trainable_only,
+            "validate_header": lambda header: _validate_header(self.header, header, os.fspath(directory)),
+        }
+        if scheduler is not None:
+            load_kwargs["scheduler"] = scheduler
+        if self.ranks is not None:
+            load_kwargs["ranks"] = self.ranks
+        result = dcp.load(directory, **load_kwargs)
         if (
             loader is None
             and trainer.train_dataloader is not None

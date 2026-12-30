@@ -26,13 +26,13 @@ from ttml.trainers.grpo_trainer import (
     chunked_ref_nlog_probs,
     get_grpo_config,
     policy_nlog_probs,
-    resolve_lora_targets,
     upload_micro_advantages,
 )
 from ttml.trainers.grpo_trainer.chunked_loss import _tensor_to_host_f32
 from ttml.trainers.grpo_trainer.distributed import BatchLayout, resolve_batch_layout
 from ttml.trainers.grpo_trainer.grpo_trainer import completion_weights, grpo_per_token_objective
 from ttml.trainers.grpo_trainer.grpo_ttml_model import _fully_shard
+from ttml.trainers.grpo_trainer.peft_export import resolve_lora_targets
 
 _BASE_CFG = dict(
     epsilon=0.2,
