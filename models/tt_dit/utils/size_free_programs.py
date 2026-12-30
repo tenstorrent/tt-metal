@@ -36,13 +36,18 @@ def size_free_eltwise_programs(when: Callable[[Any], bool]) -> Callable[[_F], _F
                 if not when(self):
                     yield from generator
                     return
-                while True:
-                    with ttnn.manage_config("size_dependent_eltwise_programs", False):
-                        try:
-                            item = next(generator)
-                        except StopIteration as stop:
-                            return stop.value
-                    yield item
+                try:
+                    sent = None
+                    while True:
+                        with ttnn.manage_config("size_dependent_eltwise_programs", False):
+                            try:
+                                item = generator.send(sent)
+                            except StopIteration as stop:
+                                return stop.value
+                        sent = yield item
+                finally:
+                    # On close or an exception at a yield, the inner generator is closed with it.
+                    generator.close()
 
             return generator_wrapper  # type: ignore[return-value]
 
