@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 
 _VAE_SCALE_FACTOR = 16
 
-# Flux1's pipeline config per chip type and mesh shape, every key on every row (Flux1PipelineConfig.default keywords).
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (1, 2): dict(sp=(1, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
     (2, 2): dict(sp=(2, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
@@ -115,7 +114,6 @@ class Flux1Pipeline(PipelineAPIMixin):
 
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        # Every preset runs Linear.
         params = {
             "l1_small_size": 32768,
             "trace_region_size": 50_000_000,
