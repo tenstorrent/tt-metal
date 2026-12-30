@@ -148,18 +148,26 @@ struct ClampedSiluGluConfigDsV4 {
 template <bool IS_FP32, class Config = ClampedSiluGluConfigDsV4>
 struct ClampedSiluGluMath {
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 2;
+
+    struct Setup {
+        HoistedIf<!IS_FP32> c1, c2, c3;
+    };
 
     // sigmoid_init programs the Prgm0 constant noted above.
     static void init_op() { sigmoid_init<false /*APPROXIMATION_MODE*/>(); }
 
-    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat gate, sfpi::vFloat up) {
+    sfpi_inline static Setup setup() { return {SILU_CUBIC_C1, SILU_CUBIC_C2, SILU_CUBIC_C3}; }
+
+    template <typename Gate, typename Up, typename Output>
+    sfpi_inline static void apply(
+        const Setup& setup, const Gate& gate_in, const Up& up_in, const Output& output, const int index) {
         constexpr float limit = Config::limit;
 
         // The gate half clamps only the top, the up half clamps both ends. The asymmetry is
         // the model's (DeepseekV4Experts._apply_gate for the routed experts this kernel serves,
         // and DeepseekV4MLP.forward for the dense/shared one), not a saturation bound.
-        gate = sfpi::min(gate, limit);
-        up = sfpi::clamp(up, -limit, limit);
+        sfpi::vFloat gate = sfpi::min(gate_in.load(index), limit);
 
         // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value. It keeps its scale until the
         // multiplication by up, as in calculate_clamped_silu_glu.
@@ -167,14 +175,15 @@ struct ClampedSiluGluMath {
         if constexpr (IS_FP32) {
             result = _sfpu_silu_fp32_(gate);
         } else {
-            result = _sfpu_silu_bf16_(gate, SILU_CUBIC_C1, SILU_CUBIC_C2, SILU_CUBIC_C3);
+            result = _sfpu_silu_bf16_(gate, setup.c1, setup.c2, setup.c3);
         }
+        sfpi::vFloat up = sfpi::clamp(up_in.load(index), -limit, limit);
         result = result * up;
         result = result * (IS_FP32 ? SILU_FP32_UNSCALE : SILU_BF16_UNSCALE);
         if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
-        return result;
+        output.store(index, result);
     }
 };
 
