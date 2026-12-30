@@ -87,4 +87,22 @@ bool check_firmware_capabilities(
            resolved_out.eth_ptp_trace == requested.eth_ptp_trace;
 }
 
+void warn_about_known_firmware_issues(tt::ARCH arch, const FirmwareVersions& fw_versions) {
+    if (arch != tt::ARCH::BLACKHOLE || !fw_versions.firmware_bundle) {
+        return;
+    }
+    // Before 19.15.0, ARC firmware read the board's clock-gating setting inverted (fixed in tt-system-firmware
+    // 49ae3c4b3, "fix cg_en logic"), so boards meant to gate their Tensix clocks came up with the gaters off. On a QB2
+    // that costs 18-20 W per open, idle chip (#71414).
+    constexpr tt::umd::FirmwareBundleVersion k_min_tensix_clock_gating_version(19, 15, 0, 0);
+    if (fw_versions.firmware_bundle.value() < k_min_tensix_clock_gating_version) {
+        log_warning(
+            tt::LogLLRuntime,
+            "Blackhole firmware bundle {0} is older than {1}: its ARC firmware can leave the Tensix clock gaters off, "
+            "so idle Tensix cores draw more power. Update the firmware bundle to {1} or newer.",
+            fw_versions.firmware_bundle->to_string(),
+            k_min_tensix_clock_gating_version.to_string());
+    }
+}
+
 }  // namespace tt::tt_metal

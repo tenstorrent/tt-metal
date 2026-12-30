@@ -43,4 +43,13 @@ bool check_firmware_capabilities(
     const FirmwareCapabilityRequest& requested,
     FirmwareCapabilityResult& resolved_out);
 
+/**
+ * Warn about firmware versions with known issues that tt-metal does not work around, such as Blackhole bundles
+ * older than 19.15.0 that can leave the Tensix clock gaters off.
+ *
+ * @param arch Platform architecture (from cluster/rtoptions, not HAL).
+ * @param fw_versions Available firmware versions (e.g. from cluster driver).
+ */
+void warn_about_known_firmware_issues(tt::ARCH arch, const FirmwareVersions& fw_versions);
+
 }  // namespace tt::tt_metal

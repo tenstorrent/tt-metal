@@ -275,6 +275,10 @@ void MetalEnvImpl::initialize_base_objects() {
         switch_quasar_noc_att_for_full_dram(*cluster_, *this->rtoptions_);
     }
     this->verify_fw_capabilities();
+    if (cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {
+        warn_about_known_firmware_issues(
+            platform_arch, {.firmware_bundle = cluster_->get_cluster_desc()->get_cluster_firmware_bundle_version()});
+    }
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
         // An explicit TT_METAL_DRAM_BACKED_CQ setting (including =0) wins over the force-enable.
