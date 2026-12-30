@@ -7,7 +7,7 @@
 // element against a host reference (rtol/atol 0.02); outputs start as a sentinel. Formats (S1 add and mul): both
 // operands in MxFp8P / MxFp8R / Float32, at 16- and 32-bit Dest. S1 add Float32 -> Float32 at 32-bit Dest checks
 // Tf32 Src precision (atol 2.5e-3; a bf16 Src misses it). _tile: S2 through the tile forms (add / sub / mul_tiles and
-// pack_tile per tile; on Blackhole after the one-operand add / sub / mul_init(a)).
+// pack_tile per tile).
 // Test names: <S>_<op>_<sync>_<dest>[_<format>][_f32out][_tile].
 // Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull (all three ops on S1 and S2, add
 // on the rest), minus what Blackhole does not take: a second output (S7: a third data movement kernel on the core) and

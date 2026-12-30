@@ -5,8 +5,8 @@
 #pragma once
 
 // Blackhole half of the 2.0 operand: the operand type, its tile addressing, the init base check, and the Blackhole-only
-// binary inits that take operand A alone. Included by api/compute/experimental/2_0/llk_operand.h, on every TRISC;
-// Quasar has its own file under the same name.
+// binary broadcast init that takes operand A alone. Included by api/compute/experimental/2_0/llk_operand.h, on every
+// TRISC; Quasar has its own file under the same name.
 
 #include <cstdint>
 
@@ -56,71 +56,9 @@ ALWI bool contiguous([[maybe_unused]] LLKOperand<Format, Shape> op) {
 }  // namespace detail
 
 // -----------------------------------------------------------------------------------------------------
-// Blackhole-only inits that take operand A alone, for the two-operand eltwise ops (add / sub / mul) and the binary
-// broadcasts. Blackhole needs only operand A at init, so each forwards to its two-operand form with A in both places
-// (api/compute/experimental/2_0/eltwise_binary.h and bcast.h; found at the call through the operand's namespace).
-// Quasar programs operand B's buffer descriptor at init, so it has no such form.
+// Blackhole-only init that takes operand A alone, for the binary broadcasts. It forwards to the two-operand form with A
+// in both places (api/compute/experimental/2_0/bcast.h; found at the call through the operand's namespace).
 // -----------------------------------------------------------------------------------------------------
-
-// clang-format off
-/**
- * Paired init for add_tiles (ELWADD). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at add_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- * New code should call the two-operand add_init(a, b), which is the portable form (Blackhole and Quasar).
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST           | bool                   | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void add_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    add_init(a, a, acc_to_dest);
-}
-
-// clang-format off
-/**
- * Paired init for sub_tiles (ELWSUB). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at sub_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- * New code should call the two-operand sub_init(a, b), which is the portable form (Blackhole and Quasar).
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST           | bool                   | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void sub_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    sub_init(a, a, acc_to_dest);
-}
-
-// clang-format off
-/**
- * Paired init for mul_tiles (ELWMUL). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at mul_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- * New code should call the two-operand mul_init(a, b), which is the portable form (Blackhole and Quasar).
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST (no-op for ELWMUL) | bool          | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    mul_init(a, a, acc_to_dest);
-}
 
 // clang-format off
 /**

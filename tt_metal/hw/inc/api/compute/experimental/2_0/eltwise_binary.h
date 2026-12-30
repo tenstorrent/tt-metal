@@ -82,9 +82,6 @@ ALWI void binary_tile(
 }
 }  // namespace detail
 
-// Blackhole also has add_init / sub_init / mul_init forms that take operand A alone. They are Blackhole-only, so they
-// live in its wrapper folder: experimental/2_0/llk_operand_arch.h.
-
 // clang-format off
 /**
  * Paired init for add_tiles / add_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
@@ -398,7 +395,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void add_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call add_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call add_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWADD, reuse_dest>(in);
 }
 
@@ -417,7 +414,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void sub_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call sub_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call sub_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWSUB, reuse_dest>(in);
 }
 
@@ -436,7 +433,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void mul_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWMUL, reuse_dest>(in);
 }
 
