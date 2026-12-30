@@ -204,7 +204,7 @@ CPMAddPackage(
 )
 # UMD and spdlog link fmt::fmt-header-only by name. Point that target at the compiled library, so that fmt's formatting
 # code is generated once instead of in every translation unit.
-if(fmt_ADDED)
+if(fmt_ADDED AND NOT TT_METAL_FMT_HEADER_ONLY)
     set_property(
         TARGET
             fmt-header-only
