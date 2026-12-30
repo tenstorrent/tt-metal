@@ -1015,6 +1015,22 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
+        if runtime_rows and not use_persistent_buffer and dim == 2 and tensor.layout == ttnn.TILE_LAYOUT:
+            # all_gather_async takes its composite path (all_broadcast and concat) for rows that are not
+            # whole tiles, and its minimal path for whole tiles, so a size whose rows are whole tiles
+            # would build the minimal path's program. Both steps here key only on the row width.
+            parts = ttnn.all_broadcast(
+                tensor,
+                cluster_axis=mesh_axis,
+                num_links=self.num_links,
+                topology=self.get_topology(mesh_axis),
+                runtime_rows=True,
+            )
+            tensor = ttnn.concat(parts, dim=dim, runtime_rows=True)
+            if rank < 4:
+                tensor = ttnn.reshape(tensor, list(tuple(tensor.shape)[4 - rank :]))
+            return tensor
+
         params = self.get_ag_hyperparams(shape, rows=hyperparam_rows) if use_hyperparams else {}
         if num_workers_per_link is not None:
             params["num_workers_per_link"] = num_workers_per_link
