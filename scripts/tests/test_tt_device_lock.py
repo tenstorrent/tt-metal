@@ -70,9 +70,11 @@ class TtDeviceResetTests(unittest.TestCase):
         self.dev = self.base / "dev"
         self.dev.mkdir()
         (self.base / "locks").mkdir()
+        (self.base / "links").mkdir()  # /var/tmp
         (self.base / "scripts").mkdir()
         for name in ("tt-device-lock.sh", "tt-probe.sh"):
             text = (SCRIPTS / name).read_text()
+            text = text.replace("/var/tmp/tt-device", f"{self.base}/links/tt-device")
             text = text.replace("/tmp/tt-device", f"{self.base}/locks/tt-device")
             (self.base / "scripts" / name).write_text(text.replace("/dev/tenstorrent", str(self.dev)))
         self.lock_sh = self.base / "scripts/tt-device-lock.sh"
@@ -506,6 +508,51 @@ class TtDeviceResetTests(unittest.TestCase):
         for run in runs:
             self.assertEqual(run.communicate(timeout=30)[0], "rc=0\n")
         self.assertEqual(self.read(self.events), ["start", "end", "start", "end"])
+
+    def restore(self, *args):
+        script = f'. {self.lock_sh}; tt_device_restore_links {" ".join(args)}; echo rc=$?'
+        env = dict(self.env, TT_VISIBLE_DEVICES="0,1,2,3")  # as run_eval's own environment: not used
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30).stdout
+
+    def test_links_are_restored_once_nobody_is_on_the_host(self):
+        self.host(LADDER, LADDER_PCI)
+        self.assertIn("rc=0", self.restore())
+        self.assertEqual(self.resets(), [])  # no link is down
+        self.own_scope("4,5")
+        self.reset("0,1,2,3", then=self.CLEAR)
+        self.events.unlink()
+        other = self.run_lock("4,5,6,7", hold_s=1.5, reset=False)
+        time.sleep(0.5)
+        self.assertIn("rc=1", self.restore("0"))
+        self.assertEqual(self.resets(), [])
+        self.assertIn("rc=0", self.restore("20"))
+        other.communicate(timeout=30)
+        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
+        self.assertIn("rc=0", self.restore())  # nothing left to do
+        self.assertEqual(len(self.resets()), 1)
+        self.assertEqual(self.starts(None), "clean")
+
+    def test_links_can_be_restored_without_a_flag(self):
+        self.host(LADDER, LADDER_PCI)
+        self.assertIn("rc=0", self.restore("0", "always"))
+        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
+
+    def test_the_links_flag_outlives_a_cleared_tmp(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        self.reset("0,1,2,3", then=self.CLEAR)
+        for path in (self.base / "locks").iterdir():  # Slurm's epilog, when the job ends
+            path.unlink()
+        self.assertEqual(self.starts("2,3,4,5"), "dirty")
+        self.assertEqual(self.starts("0,1,2,3"), "clean")
+
+    def test_a_links_flag_from_before_the_boot_does_not_count(self):
+        self.host(LADDER, LADDER_PCI)
+        flag = self.base / "links/tt-device.links-down.0-1-2-3"
+        flag.touch()
+        self.assertEqual(self.starts(None), "dirty")
+        os.utime(flag, (1, 1))
+        self.assertEqual(self.starts(None), "clean")
 
     def test_a_failed_own_scope_reset_leaves_the_chips_dirty(self):
         self.host(LADDER, LADDER_PCI)

@@ -45,8 +45,13 @@
 # linked chips, by taking their chip locks: a run that opens its chips while the far end of one of their links resets
 # fails ("failed to initialize FW", seen on a Galaxy; tt-metal also starts firmware on the Ethernet cores that face
 # chips outside the run). Runs on other chips go on. The links to the linked chips can stay down after such a reset, so
-# it leaves /tmp/tt-device.links-down.<chips>. A later run whose chips lie partly in and partly out of <chips> may need
-# them: it counts as dirty and resets every board first. A reset of every board ends the flag.
+# it leaves /var/tmp/tt-device.links-down.<chips>. A later run whose chips lie partly in and partly out of <chips> may
+# need them: it counts as dirty and resets every board first. A reset of every board leaves links-up.<uid>, which ends
+# older flags; so does a reboot. They are in /var/tmp because Slurm nodes clear a user's /tmp when a job ends, while
+# the links stay down. Programs that do not use this script see neither, so whoever makes such resets calls this last:
+# tt_device_restore_links [timeout_s] [always]
+#                        resets every board when links are down (or "always"), once no run is on the host. Waits at most
+#                        timeout_s seconds for that (default 0), else returns non-zero. Call it without holding a lock.
 #
 # Every tt-metal process serves its Inspector on localhost:50051 by default, and tt-triage reads it there. Two runs on
 # one host would share it, and the second run's triage would describe the first. So with TT_VISIBLE_DEVICES set,
@@ -147,14 +152,30 @@ _tt_device_reset_since() {
     return 1
 }
 
+_tt_device_all_reset() {
+    touch "/tmp/tt-device.reset.$(id -u)" "/var/tmp/tt-device.links-up.$(id -u)"
+    rm -f /var/tmp/tt-device.links-down.* 2> /dev/null  # another user's stays, and is older than links-up
+    return 0
+}
+
+# Whether links-down flag $1 still counts: set since the host booted, and no reset of every board since.
+_tt_device_links_flag_counts() {
+    local up boot
+    boot="$(awk '/^btime/ {print $2}' /proc/stat 2> /dev/null)"
+    (( $(stat -c %Y "$1" 2> /dev/null || echo 0) >= ${boot:-0} )) || return 1
+    for up in /var/tmp/tt-device.links-up.*; do
+        [[ "$up" -nt "$1" ]] && return 1
+    done
+    return 0
+}
+
 # Succeeds when a reset of only some linked chips took down links this run may use, and nothing reset every board since.
 _tt_device_links_down() {
     local flag key chip inside
-    for flag in /tmp/tt-device.links-down.*; do
-        [[ -e "$flag" ]] || continue
-        _tt_device_reset_since "$flag" any && continue
+    for flag in /var/tmp/tt-device.links-down.*; do
+        [[ -e "$flag" ]] && _tt_device_links_flag_counts "$flag" || continue
         (( ${#TT_DEVICE_CHIPS[@]} )) || return 0  # a whole-host run uses every link
-        key="${flag#/tmp/tt-device.links-down.}"
+        key="${flag#/var/tmp/tt-device.links-down.}"
         key="${key%.u*}"
         inside=0
         for chip in "${TT_DEVICE_CHIPS[@]}"; do
@@ -240,7 +261,7 @@ _tt_device_reset_own() {
     elif [[ "$1" == true ]] && ! _tt_device_chips_dirty; then
         echo "tt-device-lock: another run reset chips ${TT_DEVICE_CHIPS[*]} meanwhile; not resetting them again" >&2
     else
-        links="$(_tt_device_own_name "/tmp/tt-device.links-down.${TT_DEVICE_KEY}")"
+        links="$(_tt_device_own_name "/var/tmp/tt-device.links-down.${TT_DEVICE_KEY}")"
         _tt_device_lock_open_fd 19 /tmp/tt-device.reset-own.lock && flock 19 && touch "$links" || rc=1
         if (( rc == 0 )); then
             echo "tt-device-lock: resetting only chips ${TT_DEVICE_CHIPS[*]} (TT_DEVICE_LINKED_CHIPS is set)" >&2
@@ -255,15 +276,14 @@ _tt_device_reset_own() {
 }
 
 tt_device_reset() {
-    local fd rc host_chips stamp marked=true
+    local fd rc host_chips stamp marked=true every=true
     stamp="/tmp/tt-device.reset.$(id -u)"
     host_chips=$(ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l)
     # Before the chips are unlocked: a run that gets one of them before the reset must see that it is dirty.
     touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null || marked=false
     if (( ${#TT_DEVICE_CHIPS[@]} == 0 || ${#TT_DEVICE_CHIPS[@]} >= host_chips )); then
         env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}" || return
-        touch "$stamp"
-        return 0
+        _tt_device_all_reset
     fi
     if [[ -n "${TT_DEVICE_LINKED_CHIPS:-}" ]] && ! _tt_device_links_down; then
         _tt_device_reset_own "$marked"
@@ -284,7 +304,7 @@ tt_device_reset() {
         rc=$?
     fi
     case $rc in
-        0) stamp="${stamp}.${TT_DEVICE_KEY}" ;;
+        0) stamp="${stamp}.${TT_DEVICE_KEY}"; every=false ;;
         1) echo "tt-device-lock: chips ${TT_DEVICE_CHIPS[*]} are linked to other chips; resetting every board" >&2
            TT_SMI_RESET_TARGETS=() ;;
         *) echo "tt-device-lock: could not read the chip links (UMD topology discovery); resetting every board" >&2
@@ -293,7 +313,9 @@ tt_device_reset() {
     env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
     rc=$?
     TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
-    (( rc == 0 )) && touch "$stamp"
+    if (( rc == 0 )); then
+        if [[ "$every" == true ]]; then _tt_device_all_reset; else touch "$stamp"; fi
+    fi
     _tt_device_retake "$rc"
 }
 
@@ -308,3 +330,18 @@ _tt_device_retake() {
         return
     fi
 }
+
+tt_device_restore_links() (
+    unset TT_VISIBLE_DEVICES TT_DEVICE_LINKED_CHIPS
+    tt_device_lock_setup
+    [[ "${2:-}" == always ]] || _tt_device_links_down || return 0
+    tt_device_lock_open || return 1
+    if ! flock -x -w "${1:-0}" 9; then
+        echo "tt-device-lock: links between chips are down after a reset of some of them, but another run is on" \
+            "this host; not resetting every board" >&2
+        return 1
+    fi
+    [[ "${2:-}" == always ]] || _tt_device_links_down || return 0  # reset meanwhile
+    echo "tt-device-lock: links between chips are down after a reset of some of them; resetting every board" >&2
+    tt_device_reset && rm -f "$TT_DEVICE_DIRTY_FLAG"
+)
