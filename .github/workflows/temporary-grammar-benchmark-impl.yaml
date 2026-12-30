@@ -199,20 +199,35 @@ jobs:
               google/gemma-4-*) uv pip install -r models/demos/gemma4/requirements.txt ;;
             esac
 
+      - name: Checkout vLLM benchmark sources
+        timeout-minutes: 10
+        run: |
+          VLLM_VERSION="$(python3 -c 'from importlib.metadata import version; print(version("vllm").split("+", 1)[0])')"
+          git init vllm-source
+          git -C vllm-source remote add origin https://github.com/vllm-project/vllm.git
+          git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
+          git -C vllm-source checkout --detach FETCH_HEAD
+
       - name: Benchmark host and device grammar
         timeout-minutes: 215
         env:
           MODEL_PROFILE: ${{ toJson(matrix.test-group) }}
         run: python3 -u .github/scripts/grammar-benchmark/run.py
 
-      - name: Publish comparisons
+      - name: Publish measured runs
         if: always()
         run: |
           shopt -s nullglob
-          for report in output/comparison-*.md; do
-            cat "$report" >> "$GITHUB_STEP_SUMMARY"
-            echo >> "$GITHUB_STEP_SUMMARY"
-          done
+          {
+            echo '| Run | Correct % | Completed | Masked steps | TPOT p50 (ms) | Tokens/s | TTFT p50 (ms) | TTFT p95 (ms) |'
+            echo '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+            for report in output/*-c*-r*.json; do
+              jq -r --arg run "${report#output/}" '
+                [$run, ."correct_rate(%)", .completed, .masked_steps, .median_tpot_ms,
+                  .output_throughput, .median_ttft_ms, .p95_ttft_ms] | "| " + join(" | ") + " |"
+              ' "$report"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set artifact prefix
         if: ${{ !cancelled() }}

@@ -1,5 +1,8 @@
 - name: gemma-4-12B-it grammar
   model: google/gemma-4-12B-it
+  benchmark-prompts: 128
+  benchmark-backend: openai-chat
+  benchmark-endpoint: /v1/chat/completions
   server-timeout: 20
   mesh-device: P150x4
   arch: arch-blackhole
@@ -17,6 +20,7 @@
   budget_type: vllm
 - name: Qwen3.8-27B grammar
   model: Qwen/Qwen3.8-27B
+  benchmark-tokenizer-revision: 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
   server-timeout: 25
   mesh-device: P150x4
   arch: arch-blackhole

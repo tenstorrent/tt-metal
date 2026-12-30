@@ -17,7 +17,9 @@ from urllib.request import urlopen
 
 ROOT = Path(os.environ.get("TT_METAL_HOME", "/work"))
 PLUGIN = Path(os.environ.get("PLUGIN_DIR", "/work/vllm-tt-plugin"))
-SCRIPTS = Path(__file__).resolve().parent
+BENCHMARK = Path("vllm-source/benchmarks/benchmark_serving_structured_output.py")
+MEASURED_START = "Starting main benchmark run..."
+MASKED_STEP = b"TT device grammar sampling active count="
 BASE_URL = "http://127.0.0.1:8000"
 OUTPUT = Path("output")
 CAPABILITIES = {
@@ -110,6 +112,73 @@ def stop_server(server):
         raise RuntimeError("Server did not stop cleanly")
 
 
+def run_benchmark(profile, env, route, concurrency, repetition, server_log):
+    model = profile["model"]
+    prompts = profile.get("benchmark-prompts", 32)
+    path = OUTPUT / f"{route}-c{concurrency}-r{repetition}.json"
+    command = [
+        sys.executable,
+        "-u",
+        str(BENCHMARK),
+        "--backend",
+        profile.get("benchmark-backend", "vllm"),
+        "--endpoint",
+        profile.get("benchmark-endpoint", "/v1/completions"),
+        "--base-url",
+        BASE_URL,
+        "--model",
+        model,
+        "--max-concurrency",
+        str(concurrency),
+        "--num-prompts",
+        str(prompts),
+        "--dataset",
+        "json-unique",
+        "--output-len",
+        "1024",
+        "--seed",
+        "0",
+        "--percentile-metrics",
+        "ttft,tpot,itl,e2el",
+        "--metric-percentiles",
+        "50,95,99",
+        "--disable-tqdm",
+        "--save-results",
+        "--result-filename",
+        str(path),
+    ]
+    if tokenizer_revision := profile.get("benchmark-tokenizer-revision"):
+        tokenizer = Path(env["HF_HUB_CACHE"]) / f"models--{model.replace('/', '--')}" / "snapshots" / tokenizer_revision
+        command.extend(["--tokenizer", str(tokenizer)])
+
+    print(f"{route} concurrency {concurrency} repetition {repetition}")
+    offset = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as client:
+        for line in client.stdout:
+            if MEASURED_START in line:
+                offset = server_log.stat().st_size
+            print(line, end="")
+        if client.wait() != 0:
+            return False
+
+    if offset is None:
+        raise RuntimeError(f"{path}: upstream benchmark start marker missing")
+    with server_log.open("rb") as stream:
+        stream.seek(offset)
+        masked_steps = stream.read().count(MASKED_STEP)
+    report = json.loads(path.read_text())
+    report["masked_steps"] = masked_steps
+    path.write_text(json.dumps(report, indent=2) + "\n")
+
+    route_matches = (masked_steps > 0) == (route == "device")
+    valid = route_matches and report["completed"] == prompts and report["correct_rate(%)"] == 100
+    print(
+        f"{path}: completed={report['completed']}/{prompts}, "
+        f"correct_rate={report['correct_rate(%)']}, timed masked steps={masked_steps}"
+    )
+    return valid
+
+
 def benchmark_route(route, command, env, profile, order):
     log = OUTPUT / f"server-{route}.log"
     route_env = dict(env, TT_GRAMMAR_BENCH_DEVICE=str(int(route == "device")))
@@ -125,42 +194,8 @@ def benchmark_route(route, command, env, profile, order):
             wait_ready(server, int(profile["server-timeout"]))
             passed = True
             for concurrency in order:
-                report = OUTPUT / f"{route}-c{concurrency}.json"
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-u",
-                        str(SCRIPTS / "benchmark.py"),
-                        "--model",
-                        profile["model"],
-                        "--base-url",
-                        BASE_URL,
-                        "--grammar",
-                        route,
-                        "--concurrency",
-                        str(concurrency),
-                        "--repetitions",
-                        "3",
-                        "--server-log",
-                        str(log),
-                        "--output",
-                        str(report),
-                    ],
-                    check=False,
-                )
-                if result.returncode:
-                    print(f"{route} concurrency {concurrency} failed with status {result.returncode}")
-                    passed = False
-                if report.is_file():
-                    runs = json.loads(report.read_text())["runs"]
-                    events = [run["metrics"]["device_events"] for run in runs]
-                    route_matches = (
-                        all(count == 0 for count in events)
-                        if route == "host"
-                        else all(count is not None and count > 0 for count in events)
-                    )
-                    if not route_matches:
-                        print(f"{route} concurrency {concurrency} has unexpected masked step counts {events}")
+                for repetition in range(1, 4):
+                    if not run_benchmark(profile, route_env, route, concurrency, repetition, log):
                         passed = False
             return passed
         finally:
@@ -175,6 +210,9 @@ def main():
     startup = {
         "tt_metal": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "plugin": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PLUGIN, text=True).strip(),
+        "vllm_benchmark": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=BENCHMARK.parents[1], text=True
+        ).strip(),
         "packages": {package: importlib.metadata.version(package) for package in ("vllm", "transformers", "xgrammar")},
         "runner": os.environ.get("RUNNER_NAME"),
         "run_id": os.environ.get("GITHUB_RUN_ID"),
@@ -196,23 +234,7 @@ def main():
 
     host_passed = benchmark_route("host", command, env, profile, [1, capacity])
     device_passed = benchmark_route("device", command, env, profile, [capacity, 1])
-    if not (host_passed and device_passed):
-        return 1
-    for concurrency in (1, capacity):
-        subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPTS / "compare.py"),
-                "--host",
-                str(OUTPUT / f"host-c{concurrency}.json"),
-                "--device",
-                str(OUTPUT / f"device-c{concurrency}.json"),
-                "--markdown",
-                str(OUTPUT / f"comparison-c{concurrency}.md"),
-            ],
-            check=True,
-        )
-    return 0
+    return int(not (host_passed and device_passed))
 
 
 if __name__ == "__main__":
