@@ -566,7 +566,7 @@ def test_http_worker_info_strips_openai_endpoint_and_validates_boolq_yaml(expect
     )
     with open(yaml_path, encoding="utf-8") as f:
         cfg_dict = yaml.safe_load(f)
-    parsed = get_grpo_config(cfg_dict, total_devices=1)
+    parsed = get_grpo_config(cfg_dict)
     assert parsed.rollout_backend == "http_remote_sync"
     assert parsed.per_device_train_batch_size % parsed.num_generations == 0
 

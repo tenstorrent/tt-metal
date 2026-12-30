@@ -528,7 +528,7 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
         assert v2_done.wait(timeout=5.0)
         assert v2_err == []
 
-        # 4. Inject a failing commit on v=3 (wire_version=9): worker must still resume, and error must surface!
+        # 4. Inject a failing commit on v=3 (wire_version=9): worker must remain paused (no resume after attempted commit), and error must surface!
         with state_lock:
             state["fail_commit_versions"].add(9)
         async_client.send_weights(w3, version=3)
@@ -543,12 +543,12 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
         src.close()
         assert sender.send_pads == {}
 
-        # Verify strict pause -> commit -> flush -> resume ordering on v=0, v=1, v=2 and pause -> commit(fail) -> resume on v=3!
+        # Verify strict pause -> commit -> flush -> resume ordering on v=0, v=1, v=2 and fail-closed pause -> commit(fail) (no flush, no resume) on v=3!
         with state_lock:
             events = list(state["events"])
             paused_at_end = state["paused"]
             gen_during = state["gen_during_migrate"]
-        assert paused_at_end is False
+        assert paused_at_end is True
         assert gen_during >= 1
         assert events == [
             ("pause", 5),
@@ -564,8 +564,7 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
             ("flush", 8),
             ("resume", 8),
             ("pause", 8),
-            ("commit", 9, 0),
-            ("resume", 8),  # commit failed -> guaranteed resume without flush!
+            ("commit", 9, 0),  # commit failed -> stay paused without flush or resume!
         ]
     finally:
         migrate_release.set()
