@@ -14,7 +14,9 @@
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "impl/context/metal_context.hpp"
+#include "jit_build/jit_device_config.hpp"
 #include "llrt/hal.hpp"
+#include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include <llrt/tt_cluster.hpp>
@@ -158,6 +160,13 @@ void DispatchQueryManager::reset(DispatchCoreConfig& dispatch_core_config, uint8
     fds_signalling_enabled_ = resolved_dispatch_core_type_ == CoreType::DISPATCH && hal.supports_fds() &&
                               rtoptions.get_fast_dispatch() && cq_dispatch_layout_.num_cqs_per_core == 1 &&
                               !rtoptions.get_disable_fds();
+    // FDS done lanes cover one die's workers. On a package of several dies one dispatch engine drives every die, so
+    // go/completion stays on the NOC.
+    if (fds_signalling_enabled_ &&
+        get_noc_die_rows(cluster.get_soc_desc(*cluster.all_chip_ids().begin())).row_pitch != 0) {
+        log_info(tt::LogMetal, "FDS is off on this Quasar package of several dies; go and completion use the NOC");
+        fds_signalling_enabled_ = false;
+    }
     // Reset the dispatch cores reported by the manager. Will be re-populated when the associated query is made
     dispatch_cores_ = {};
     dispatch_cores_ready_.store(false, std::memory_order_release);
