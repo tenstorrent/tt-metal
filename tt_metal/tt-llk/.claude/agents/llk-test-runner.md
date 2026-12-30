@@ -132,7 +132,7 @@ PASS — perf_pack_l1_acc.py (arch=wormhole, command=run, perf, speed-of-light)
 ```
 FAIL — test_sfpu_square_trisc3_quasar.py (arch=quasar, command=run)
 - 24 variants, 3 failed
-- Failing: test_sfpu_square_trisc3_quasar[format_variant:...-dest_sync:Full-input_dimensions:[32, 32]] — DATA_MISMATCH
+- Failing: test_sfpu_square_trisc3_quasar[...-dest_sync:Full-...] — DATA_MISMATCH
 ```
 
 ```

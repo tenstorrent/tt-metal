@@ -207,7 +207,7 @@ Open the gate job's summary, or the PR comment. The first line says which kind o
 - `unmeasured`: stage 2 ran out of time or could not run on one side. In the PR gate, run the full stage 2 with `placement_run_id`.
 - `placement`, `partial`, `not-reproduced`: the slowdown depends on where the code is linked, or did not come back. These do not block.
 
-To measure one test between two commits on your own machine, use `tt_metal/tt-llk/.claude/scripts/perf_compare_commits.sh` ([perf-regression-check](../../.claude/skills/perf-regression-check/SKILL.md)).
+To measure one test between two commits on your own machine, use `tt_metal/tt-llk/.claude/scripts/perf_compare_commits.sh` ([perf-regression-check](../../.claude/skills/perf-regression-check/README.md)).
 
 ## Accepting a regression
 The `llk-perf-accept-regression` label lets one PR merge with an LLK perf regression. The PR gate and the merge gate accept the label only if the person who added it last:

@@ -125,7 +125,7 @@
 #   # Single variant by parametrize ID (single-quotes and brackets are safe)
 #   bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" simulate \
 #       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
-#       --test-id "test_sfpu_square_trisc3_quasar.py::test_sfpu_square_trisc3_quasar[format_variant:...-dest_sync:Full-input_dimensions:[32, 32]]"
+#       --test-id "test_sfpu_square_trisc3_quasar.py::test_sfpu_square_trisc3_quasar[...-dest_sync:Full-...]"
 #
 #   # Perf report, speed-of-light build as the nightly LLK perf run measures.
 #   # A run tag is single-use: pick a new one for every run.

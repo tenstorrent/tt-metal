@@ -49,7 +49,7 @@ The three Tensix threads coordinate through **8 hardware semaphores** (`Semaphor
 | 0   | `FPU_SFPU`            | fpu↔sfpu; also reused (aliased `SFPU_FPU`) in some experimental kernels |
 | 1   | `MATH_PACK`           | math↔pack on **dest** register (the main double-buffer) |
 | 2   | `UNPACK_TO_DEST`      | unpack↔math, unpack-direct-to-dest |
-| 3   | `UNPACK_OPERAND_SYNC` | not used in tt-llk; backs the BH compute-API semaphore (`api/compute/experimental/semaphore_compute_impl.h`) |
+| 3   | `UNPACK_OPERAND_SYNC` | not used by the LLK library; the test harness barrier uses it as its release semaphore (`tests/helpers/include/barrier.h`), and it backs the BH compute-API semaphore (`api/compute/experimental/semaphore_compute_impl.h`) |
 | 4   | `PACK_DONE`           | pack iteration begin/end (perf) |
 | 5   | `UNPACK_SYNC`         | RISC↔unpack, config-context acquire/release |
 | 6   | `UNPACK_MATH_DONE`    | (see name reuse note below) |
