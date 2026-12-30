@@ -15,10 +15,13 @@ import ttnn
 
 from ....pipelines.wan.pipeline_wan import WanPipelineConfig
 from ....pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
-from ....utils.test import line_params_req_exact_devices
+from ....utils.test import line_params_req_exact_devices, ring_params_8k_req_exact_devices
 from .common import DEMO_PROMPT, demo_image
 
 CONFIGURED = (832, 480, 81)
+
+
+_MESH = tuple(int(n) for n in os.environ.get("WAN_TIMING_MESH", "2x4").split("x"))
 
 
 @pytest.mark.timeout(10000)
@@ -26,8 +29,12 @@ CONFIGURED = (832, 480, 81)
     ("mesh_device", "device_params"),
     [
         (
-            tuple(int(n) for n in os.environ.get("WAN_TIMING_MESH", "2x4").split("x")),
-            {**line_params_req_exact_devices, "trace_region_size": 256 * 1024 * 1024},
+            _MESH,
+            # The Blackhole 4x8 preset runs a Ring.
+            {
+                **(ring_params_8k_req_exact_devices if _MESH == (4, 8) else line_params_req_exact_devices),
+                "trace_region_size": 256 * 1024 * 1024,
+            },
         )
     ],
     indirect=True,
