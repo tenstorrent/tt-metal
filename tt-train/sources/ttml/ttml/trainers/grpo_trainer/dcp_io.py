@@ -2,14 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Distributed checkpointing (DCP) save/resume helpers for GRPOTrainer.
+"""Internal DCP checkpointing and sidecar helpers for GRPOTrainer.
 
-Wraps ``ttml.distributed_checkpointing`` to save and restore:
-  * policy model weights (or adapter weights only when LoRA + ``trainable_only``)
-  * optimizer state (including moments & step counter)
-  * LR scheduler state (via ``scheduler.get_state_dict`` / ``set_state_dict``)
-  * rollout prompt-batch cursor (via ``dataloader.get_state_dict`` / ``set_state_dict``)
-  * all 5 RNG streams (``ttml``, ``ttml.init``, Python, NumPy, PyTorch)
+Delegates distributed checkpoint save/load to :class:`ttml.trainers.DcpCheckpointing`
+and directory discovery to :func:`ttml.distributed_checkpointing.parse_dir_name` /
+:func:`ttml.distributed_checkpointing.find_latest`.
 
 When running multi-rank MPI GRPO (``ttt_remote_sync`` / ``ttt_remote_async``),
 passes ``ranks=[0]`` so trainer rank 0 checkpoints without blocking on the
@@ -22,22 +19,23 @@ import json
 import logging
 import math
 import os
-import re
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import ttml.distributed_checkpointing as dcp
-
+from ttml.distributed_checkpointing._index import parse_dir_name
 from ttml.modules.lora import LoraModel
+from ttml.trainers.dcp_checkpointing import DcpCheckpointing
 
 DCP_STATE_SUBDIR = "state"
-_STEP_DIR_RE = re.compile(r"^grpo_step_(\d+)$")
+GRPO_CKPT_PREFIX = "grpo"
 
 
 def resolve_dcp_ranks(config: Any) -> Optional[List[int]]:
-    """Determine ``ranks=`` for ``dcp.save`` / ``dcp.load`` under multi-rank MPI GRPO.
+    """Determine ``ranks=`` for :class:`DcpCheckpointing` under multi-rank MPI GRPO.
 
     In ``ttt_remote_sync`` / ``ttt_remote_async`` jobs, MPI world contains both
     the trainer rank (rank 0) and the rollout rank (rank 1). Passing ``ranks=[0]``
@@ -48,13 +46,6 @@ def resolve_dcp_ranks(config: Any) -> Optional[List[int]]:
     backend = getattr(config, "backend", None)
     if getattr(backend, "transport", None) == "mpi":
         return [0]
-    return None
-
-
-def _stateful(obj: Any) -> Any:
-    """Return ``obj`` if it exposes ``get_state_dict`` and ``set_state_dict``, else ``None``."""
-    if obj is not None and hasattr(obj, "get_state_dict") and hasattr(obj, "set_state_dict"):
-        return obj
     return None
 
 
@@ -89,6 +80,46 @@ def _json_safe(value: Any) -> Any:
         return str(value)
 
 
+def _write_checkpoint_sidecars(
+    ckpt_dir: str | os.PathLike,
+    *,
+    model_source: Optional[str] = None,
+    tokenizer: Any = None,
+    grpo_config: Any = None,
+) -> None:
+    """Write HF config, tokenizer, ``generation_config.json``, and ``timestamp.txt`` on rank 0."""
+    if not _is_rank0():
+        return
+    out = Path(ckpt_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    if model_source:
+        try:
+            from transformers import AutoConfig
+
+            hf_config = AutoConfig.from_pretrained(model_source)
+            hf_config.save_pretrained(out)
+        except Exception as exc:
+            logging.warning("Could not save HF config for %s: %s", model_source, exc)
+
+    if tokenizer is not None:
+        tokenizer.save_pretrained(out)
+
+    if grpo_config is not None:
+        gen_config: Dict[str, Any] = {
+            "temperature": grpo_config.temperature,
+            "max_new_tokens": grpo_config.max_completion_length,
+        }
+        if tokenizer is not None:
+            gen_config["eos_token_id"] = tokenizer.eos_token_id
+            gen_config["pad_token_id"] = tokenizer.pad_token_id
+        with open(out / "generation_config.json", "w", encoding="utf-8") as f:
+            json.dump(gen_config, f, indent=2)
+
+    with open(out / "timestamp.txt", "w", encoding="utf-8") as f:
+        f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
+
+
 def resolve_state_dir(ckpt_dir: str | os.PathLike) -> Path:
     """Return the DCP ``state/`` directory inside ``ckpt_dir`` (or ``ckpt_dir`` itself if it is already a DCP dir)."""
     p = Path(ckpt_dir)
@@ -109,24 +140,57 @@ def is_dcp_checkpoint_dir(ckpt_dir: str | os.PathLike) -> bool:
 
 
 def find_latest_grpo_checkpoint(output_dir: str | os.PathLike) -> Optional[str]:
-    """Return the newest complete GRPO DCP checkpoint directory under ``<output_dir>/checkpoints``, or ``None``."""
+    """Return the newest complete GRPO DCP checkpoint directory under ``<output_dir>/checkpoints``, or ``None``.
+
+    Uses :func:`dcp.find_latest` (for direct ``grpo_step_<N>`` DCP directories and
+    leftover ``.partial-`` warnings) and :func:`dcp.parse_dir_name` (for GRPO's
+    ``grpo_step_<N>/state/`` layout).
+    """
     ckpts_root = Path(output_dir) / "checkpoints"
     if not ckpts_root.is_dir():
         return None
+
     candidates: List[tuple[int, Path]] = []
+    # Check direct DCP directories under checkpoints/ (and emit dcp's leftover .partial- warnings).
+    direct = dcp.find_latest(str(ckpts_root), prefix=GRPO_CKPT_PREFIX)
+    if direct is not None:
+        parsed_direct = parse_dir_name(direct)
+        if parsed_direct is not None:
+            candidates.append((parsed_direct[1], Path(direct)))
+
+    # Check GRPO's grpo_step_<N>/state/ layout using parse_dir_name + dcp.is_complete.
     for entry in ckpts_root.iterdir():
         if not entry.is_dir():
             continue
-        m = _STEP_DIR_RE.match(entry.name)
-        if m is None:
+        parsed = parse_dir_name(entry.name)
+        if parsed is None or parsed[0] != GRPO_CKPT_PREFIX:
             continue
         state_dir = entry / DCP_STATE_SUBDIR
         if state_dir.is_dir() and dcp.is_complete(str(state_dir)):
-            candidates.append((int(m.group(1)), entry))
+            candidates.append((parsed[1], entry))
+
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0])
     return str(candidates[-1][1])
+
+
+def _build_grpo_dcp_header(
+    *,
+    step: int,
+    is_lora: bool,
+    model_source: Optional[str] = None,
+    learning_rate: Optional[float] = None,
+    grpo_config: Any = None,
+) -> Dict[str, Any]:
+    lr_val = _json_safe(float(learning_rate)) if learning_rate is not None else None
+    return {
+        "global_step": int(step),
+        "learning_rate": lr_val,
+        "model_source": model_source,
+        "peft_enabled": is_lora,
+        "grpo_config": _json_safe(grpo_config) if grpo_config is not None else None,
+    }
 
 
 def save_dcp_checkpoint(
@@ -141,72 +205,46 @@ def save_dcp_checkpoint(
     rollout_batch_source: Any = None,
     model_source: Optional[str] = None,
     learning_rate: Optional[float] = None,
+    ckpt_dir: Optional[str | os.PathLike] = None,
 ) -> str:
-    """Save a full, exact-resumable GRPO checkpoint using ``ttml.distributed_checkpointing``.
-
-    Writes DCP state into ``<output_dir>/checkpoints/grpo_step_<step>/state/``
-    alongside HF config, tokenizer, ``generation_config.json``, and
-    ``timestamp.txt``. Returns the checkpoint directory path.
-    """
-    ckpt_dir = Path(output_dir) / "checkpoints" / f"grpo_step_{step}"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    state_dir = ckpt_dir / DCP_STATE_SUBDIR
+    """Save a full, exact-resumable GRPO checkpoint via :class:`ttml.trainers.DcpCheckpointing`."""
+    target_ckpt = (
+        Path(ckpt_dir) if ckpt_dir is not None else Path(output_dir) / "checkpoints" / f"{GRPO_CKPT_PREFIX}_step_{step}"
+    )
+    target_ckpt.mkdir(parents=True, exist_ok=True)
+    state_dir = target_ckpt / DCP_STATE_SUBDIR
 
     is_lora = isinstance(model, LoraModel)
-    lr_val = _json_safe(float(learning_rate)) if learning_rate is not None else None
-    header: Dict[str, Any] = {
-        "step": int(step),
-        "global_step": int(step),
-        "learning_rate": lr_val,
-        "model_source": model_source,
-        "peft_enabled": is_lora,
-        "grpo_config": _json_safe(grpo_config) if grpo_config is not None else None,
-    }
-
-    save_kwargs: Dict[str, Any] = {
-        "model": model,
-        "optimizer": optimizer,
-        "scheduler": _stateful(lr_scheduler),
-        "dataloader": _stateful(rollout_batch_source),
-        "header": header,
-        "rng": True,
-        "overwrite": True,
-        "trainable_only": is_lora,
-    }
+    header = _build_grpo_dcp_header(
+        step=step,
+        is_lora=is_lora,
+        model_source=model_source,
+        learning_rate=learning_rate,
+        grpo_config=grpo_config,
+    )
     ranks = resolve_dcp_ranks(grpo_config) if grpo_config is not None else None
-    if ranks is not None:
-        save_kwargs["ranks"] = ranks
+    checkpointer = DcpCheckpointing(
+        header=header,
+        trainable_only=is_lora,
+        overwrite=True,
+        ranks=ranks,
+    )
+    trainer_view = SimpleNamespace(
+        step=int(step),
+        model=model,
+        optimizer=optimizer,
+        lr_scheduler=lr_scheduler,
+        train_dataloader=rollout_batch_source,
+    )
+    checkpointer.save(trainer_view, state_dir)
 
-    dcp.save(str(state_dir), **save_kwargs)
-
-    if _is_rank0():
-        if model_source:
-            try:
-                from transformers import AutoConfig
-
-                hf_config = AutoConfig.from_pretrained(model_source)
-                hf_config.save_pretrained(ckpt_dir)
-            except Exception as exc:
-                logging.warning("Could not save HF config for %s: %s", model_source, exc)
-
-        if tokenizer is not None:
-            tokenizer.save_pretrained(ckpt_dir)
-
-        if grpo_config is not None:
-            gen_config: Dict[str, Any] = {
-                "temperature": grpo_config.temperature,
-                "max_new_tokens": grpo_config.max_completion_length,
-            }
-            if tokenizer is not None:
-                gen_config["eos_token_id"] = tokenizer.eos_token_id
-                gen_config["pad_token_id"] = tokenizer.pad_token_id
-            with open(ckpt_dir / "generation_config.json", "w", encoding="utf-8") as f:
-                json.dump(gen_config, f, indent=2)
-
-        with open(ckpt_dir / "timestamp.txt", "w", encoding="utf-8") as f:
-            f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
-
-    return str(ckpt_dir)
+    _write_checkpoint_sidecars(
+        target_ckpt,
+        model_source=model_source,
+        tokenizer=tokenizer,
+        grpo_config=grpo_config,
+    )
+    return str(target_ckpt)
 
 
 def load_dcp_checkpoint(
@@ -217,27 +255,24 @@ def load_dcp_checkpoint(
     lr_scheduler: Any = None,
     rollout_batch_source: Any = None,
     grpo_config: Any = None,
-    strict: bool = True,
-) -> Dict[str, Any]:
-    """Restore model, optimizer, LR scheduler, prompt-batch cursor, and all RNGs from a GRPO DCP checkpoint.
+) -> int:
+    """Restore model, optimizer, LR scheduler, prompt-batch cursor, and RNGs via :class:`DcpCheckpointing`.
 
-    Returns the saved ``header`` dict (including ``step`` / ``global_step``).
+    Returns the checkpoint's saved integer step.
     """
     state_dir = resolve_state_dir(ckpt_dir)
     is_lora = isinstance(model, LoraModel)
-
-    load_kwargs: Dict[str, Any] = {
-        "model": model,
-        "optimizer": optimizer,
-        "scheduler": _stateful(lr_scheduler),
-        "dataloader": _stateful(rollout_batch_source),
-        "rng": True,
-        "strict": strict,
-        "trainable_only": is_lora,
-    }
     ranks = resolve_dcp_ranks(grpo_config) if grpo_config is not None else None
-    if ranks is not None:
-        load_kwargs["ranks"] = ranks
-
-    result = dcp.load(str(state_dir), **load_kwargs)
-    return dict(result.header or {})
+    checkpointer = DcpCheckpointing(
+        header={},
+        trainable_only=is_lora,
+        ranks=ranks,
+    )
+    trainer_view = SimpleNamespace(
+        step=0,
+        model=model,
+        optimizer=optimizer,
+        lr_scheduler=lr_scheduler,
+        train_dataloader=rollout_batch_source,
+    )
+    return checkpointer.load(trainer_view, state_dir)

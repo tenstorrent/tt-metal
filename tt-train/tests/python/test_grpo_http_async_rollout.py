@@ -84,8 +84,11 @@ def test_http_remote_async_config_validation_and_wiring(expect_error, caplog):
 
     hc = {
         "worker_url": "http://127.0.0.1:30000",
-        "weight_transfer_url": "http://127.0.0.1:8080",
-        "weight_table_path": "/tmp/train.pb",
+        "weight_sync": {
+            "type": "disaggregated",
+            "transfer_url": "http://127.0.0.1:8080",
+            "weight_table_path": "/tmp/train.pb",
+        },
     }
     raw = {
         "training_config": {
@@ -206,7 +209,7 @@ def test_async_http_rollout_client_credit_gating_and_no_overgeneration(monkeypat
     two_generated = threading.Event()
     three_generated = threading.Event()
 
-    def _fake_generate(prompts, extra):
+    def _fake_generate(prompts):
         nonlocal gen_count
         with gen_lock:
             gen_count += 1
@@ -223,7 +226,7 @@ def test_async_http_rollout_client_credit_gating_and_no_overgeneration(monkeypat
             weight_version=0,
         )
 
-    monkeypatch.setattr(async_client, "_generate_batch", _fake_generate)
+    monkeypatch.setattr(async_client._sampler, "generate", _fake_generate)
     try:
         async_client._start_producer_if_needed()
         assert two_generated.wait(timeout=5.0)
@@ -263,7 +266,7 @@ def test_async_http_rollout_client_staleness_filter_exact_boundary(monkeypatch):
     versions = iter([0, 1, 2, 3])
     ver_lock = threading.Lock()
 
-    def _fake_generate(prompts, extra):
+    def _fake_generate(prompts):
         with ver_lock:
             v = next(versions, 3)
         repeated = [p for p in prompts for _ in range(2)]
@@ -274,7 +277,7 @@ def test_async_http_rollout_client_staleness_filter_exact_boundary(monkeypatch):
             weight_version=v,
         )
 
-    monkeypatch.setattr(async_client, "_generate_batch", _fake_generate)
+    monkeypatch.setattr(async_client._sampler, "generate", _fake_generate)
     src = AsyncRemoteRolloutBatchSource(
         client=async_client,
         num_batches=2,
@@ -617,3 +620,172 @@ def test_http_rollout_client_mixed_versions_check_version_match_false():
         srv.shutdown()
         srv.server_close()
         thr.join(timeout=5.0)
+
+
+@pytest.mark.requires_device
+def test_async_http_inflight_generate_across_commit_reports_start_version(tmp_path):
+    """Hold a /generate open across a commit: worker must drain/snap request-start version so older v returns."""
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    state_lock = threading.Lock()
+    state: Dict[str, Any] = {
+        "wire_version": 0,
+        "paused": False,
+        "in_flight": 0,
+        "pause_waited_for_drain": False,
+        "gen_calls": 0,
+    }
+    in_flight_zero = threading.Condition(state_lock)
+    gen_entered = threading.Event()
+    gen_release = threading.Event()
+    pause_entered = threading.Event()
+
+    class _QuiescingWorkerHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def _reply(self, code: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            if self.path == "/pause_generation":
+                pause_entered.set()
+                with in_flight_zero:
+                    state["paused"] = True
+                    if state["in_flight"] > 0:
+                        state["pause_waited_for_drain"] = True
+                    while state["in_flight"] > 0:
+                        in_flight_zero.wait(timeout=5.0)
+                    ver = state["wire_version"]
+                self._reply(200, {"status": "paused", "landing_slot": 0, "weight_version": ver})
+                return
+            if self.path == "/commit_weights":
+                with state_lock:
+                    assert state["paused"] and state["in_flight"] == 0
+                    state["wire_version"] = int(req["weight_version"])
+                self._reply(200, {"status": "ok", "weight_version": state["wire_version"]})
+                return
+            if self.path == "/flush_cache":
+                self._reply(200, {"status": "ok"})
+                return
+            if self.path == "/resume_generation":
+                with in_flight_zero:
+                    state["paused"] = False
+                    in_flight_zero.notify_all()
+                self._reply(200, {"status": "ok"})
+                return
+            if self.path == "/generate":
+                with in_flight_zero:
+                    while state["paused"]:
+                        in_flight_zero.wait(timeout=5.0)
+                    state["gen_calls"] += 1
+                    call_no = state["gen_calls"]
+                    state["in_flight"] += 1
+                    start_ver = state["wire_version"]
+                try:
+                    if call_no == 1:
+                        gen_entered.set()
+                        gen_release.wait(timeout=5.0)
+                    self._reply(
+                        200,
+                        {
+                            "output_ids": [10, 11],
+                            "meta_info": {
+                                "output_token_logprobs": [[-0.2, 10], [-0.3, 11]],
+                                "weight_version": start_ver,
+                            },
+                        },
+                    )
+                finally:
+                    with in_flight_zero:
+                        state["in_flight"] -= 1
+                        if state["in_flight"] == 0:
+                            in_flight_zero.notify_all()
+                return
+            self._reply(404, {"error": "not found"})
+
+    class _FastTransferHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            body = json.dumps({"migrationId": req["migration_id"], "status": "SUCCESSFUL", "settled": True}).encode(
+                "utf-8"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    w_srv, w_thr, w_url = _start_server(_QuiescingWorkerHandler)
+    t_srv, t_thr, t_url = _start_server(_FastTransferHandler)
+    w0 = {"w": _make_bf16_tile_tensor(device, [32, 32], 1.0)}
+    w1 = {"w": _make_bf16_tile_tensor(device, [32, 32], 2.0)}
+    sender = DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights=w0,
+        pb_path=str(tmp_path / "quiesce.pb"),
+        transfer_url=t_url,
+        receiver_id="rollout-0",
+    )
+    http_client = HttpRolloutClient(
+        worker_url=w_url,
+        weight_sender=sender,
+        num_generations=1,
+        max_completion_length=4,
+        request_timeout_s=5.0,
+    )
+    async_client = AsyncHttpRolloutClient(
+        http_client=http_client,
+        prompts=[[1, 2], [3, 4]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=_DummyTokenizer(),
+        reward_funcs=[_zero_reward],
+        num_generations=1,
+        max_completion_length=4,
+        rollout_queue_capacity=2,
+    )
+    try:
+        # Initial sync commits logical v=0 (wire=1) and starts the producer thread.
+        async_client.send_weights(w0, version=0)
+        pause_entered.clear()
+        assert gen_entered.wait(timeout=5.0)
+
+        # Trigger v=1 commit while /generate #1 (started at v=0) is still in flight.
+        async_client.send_weights(w1, version=1)
+        assert pause_entered.wait(timeout=5.0)
+        # Release the in-flight /generate #1 so /pause_generation drains to quiescence and commits v=1.
+        gen_release.set()
+
+        first_batch = async_client.pop()
+        assert first_batch is not None
+        assert first_batch.rollout.weight_version == 0  # Older (request-start) version, NOT v=1!
+
+        # Wait for v=1 background commit to finish, then confirm newer batches report v=1.
+        async_client._join_inflight_sync()
+        with state_lock:
+            assert state["pause_waited_for_drain"] is True
+            assert state["wire_version"] == 2
+        second_batch = async_client.pop()
+        assert second_batch is not None
+        assert second_batch.rollout.weight_version == 1
+    finally:
+        gen_release.set()
+        async_client.shutdown()
+        for d in (w0, w1):
+            for t in d.values():
+                ttnn.deallocate(t, force=True)
+        for srv, thr in ((w_srv, w_thr), (t_srv, t_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=5.0)

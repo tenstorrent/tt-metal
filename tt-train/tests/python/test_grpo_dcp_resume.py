@@ -36,12 +36,10 @@ from ttml.trainers.grpo_trainer import (
     RemoteRolloutConfig,
     RolloutBatch,
     RolloutSampler,
-    find_latest_grpo_checkpoint,
     get_grpo_config,
-    resolve_dcp_ranks,
 )
 from ttml.trainers.grpo_trainer import grpo_ttml_model
-from ttml.trainers.grpo_trainer.dcp_io import DCP_STATE_SUBDIR
+from ttml.trainers.grpo_trainer.dcp_io import DCP_STATE_SUBDIR, find_latest_grpo_checkpoint, resolve_dcp_ranks
 from ttml.trainers.grpo_trainer.remote_rollout.async_http_rollout_client import AsyncHttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.async_remote_rollout_batch_source import AsyncRemoteRolloutBatchSource
 from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import HttpRolloutClient
@@ -774,3 +772,55 @@ def test_grpo_dcp_exact_resume_fsdp_multi_device(monkeypatch, tmp_path: Path, fr
         lora_b = _snapshot_params(trainer_b.model, trainable_only=True, mesh_device=dev)
         for name in lora_a:
             np.testing.assert_allclose(lora_b[name], lora_a[name], rtol=1e-4, atol=1e-4)
+
+
+def test_dcp_checkpointing_reuse_trainer_hooks_and_private_exports(tmp_path: Path):
+    """Covers DcpCheckpointing reuse, GRPOTrainer save/load hooks, shared sidecars, and private exports."""
+    import ttml.trainers.grpo_trainer as grpo_pkg
+    from ttml.trainers import DcpCheckpointing
+    from ttml.trainers.grpo_trainer.dcp_io import _write_checkpoint_sidecars
+
+    # 1. Internal DCP helpers are NOT publicly exported from ttml.trainers.grpo_trainer.
+    for name in (
+        "save_dcp_checkpoint",
+        "load_dcp_checkpoint",
+        "find_latest_grpo_checkpoint",
+        "resolve_dcp_ranks",
+    ):
+        assert not hasattr(grpo_pkg, name), f"{name} should stay private out of grpo_trainer.__init__"
+
+    # 2. DcpCheckpointing accepts ranks=[0] cleanly.
+    cp = DcpCheckpointing(header={"run": "grpo"}, trainable_only=True, ranks=[0])
+    assert cp.ranks == [0]
+
+    # 3. GRPOTrainer.save_checkpoint / load_checkpoint honor checkpoint_saver / checkpoint_loader hooks.
+    events = []
+    stub = object.__new__(GRPOTrainer)
+    stub.config = _cfg(output_dir=str(tmp_path), checkpointing=True, checkpoint_interval=1, num_iterations=1)
+    stub.global_step = 3
+    stub.metrics = {"lr": 1e-4}
+    stub.model = object()
+    stub._optimizer = None
+    stub._lr_scheduler = None
+    stub.rollout_batch_source = None
+    stub.rollout_sampler = None
+    stub.tokenizer = None
+    stub.model_source = "dummy/model"
+    stub._checkpoint_saver = lambda trainer, path: (events.append(("save", trainer.step, path)), path)[1]
+    stub._checkpoint_loader = lambda trainer, path: (events.append(("load", path)), 7)[1]
+
+    saved_path = stub.save_checkpoint()
+    assert saved_path == str(tmp_path / "checkpoints" / "grpo_step_3")
+    restored = stub.load_checkpoint(saved_path)
+    assert restored == 7
+    assert stub.global_step == 7
+    assert stub.step == 7
+    assert events == [("save", 3, saved_path), ("load", saved_path)]
+
+    # 4. Shared _write_checkpoint_sidecars writes generation_config.json and timestamp.txt.
+    sidecar_dir = tmp_path / "sidecars"
+    _write_checkpoint_sidecars(sidecar_dir, grpo_config=stub.config)
+    gen_cfg = json.loads((sidecar_dir / "generation_config.json").read_text(encoding="utf-8"))
+    assert gen_cfg["temperature"] == stub.config.temperature
+    assert gen_cfg["max_new_tokens"] == stub.config.max_completion_length
+    assert (sidecar_dir / "timestamp.txt").is_file()

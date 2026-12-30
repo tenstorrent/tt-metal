@@ -484,8 +484,17 @@ def weights_ref_hf_view(model) -> Mapping[str, ttnn.Tensor]:
 
 
 def push_weights(client: Any, model: Any, version: int) -> float:
-    """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds."""
+    """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds.
+
+    When ``client`` supports runtime adapter reload (``uses_adapter_reload``),
+    delegates directly to ``client.send_model_weights(model, version=version)``
+    so only the PEFT LoRA adapter is exported and reloaded without merging base
+    weights.
+    """
     start = time.perf_counter()
+    if getattr(client, "uses_adapter_reload", False):
+        client.send_model_weights(model, version=version)
+        return time.perf_counter() - start
     hf_weights = weights_ref_hf_view(model)
     try:
         client.send_weights(hf_weights, version=version)
