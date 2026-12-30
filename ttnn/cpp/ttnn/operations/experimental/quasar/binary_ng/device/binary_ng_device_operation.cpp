@@ -913,6 +913,10 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if (out_dtype != dtype && !narrowing && !widening && !mx_conversion && !mixed_fp32_bf16) {
         return false;
     }
+    // Int32 add runs on SrcS, which writes the operands' format.
+    if (int32_add && out_dtype != dtype) {
+        return false;
+    }
     // One fp32 and one bf16 operand are validated for the six base ops, with no activation, into an fp32 or a bf16
     // output. The reader fills a broadcast fp32 operand; a broadcast bf16 one would need unary_bcast in a kernel that
     // unpacks to Dest.
