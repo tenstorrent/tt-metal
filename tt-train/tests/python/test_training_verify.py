@@ -346,8 +346,20 @@ def test_verify_allows_ignored_keys_and_checks_2d_ddp_tp_splits(hf_dir, tmp_path
     )
     tied_checks = _by_name(verify_model(tied_dir))
     assert tied_checks["the layout reads every tensor"].ok, tied_checks["the layout reads every tensor"]
+    assert tied_checks["its presets apply to a job"].ok, tied_checks["its presets apply to a job"]
     tp_check = tied_checks["the presets' tensor-parallel splits"]
     assert tp_check.ok and "[2]" in tp_check.detail, tp_check
+
+    # FSDP preset (dp_size=4, full fine-tune) also passes presets_apply with batch_size=dp_size.
+    register_preset(
+        {
+            "preset": {"name": "tiny/fsdp-1x4-full", "model": str(tied_dir), "method": "full"},
+            "device": {"type": "p300x2", "mesh_shape": [1, 4], "enable_fsdp": True},
+            "limits": {"general": {"max_sequence_length": 64}},
+        }
+    )
+    fsdp_checks = _by_name(verify_model(tied_dir, preset="tiny/fsdp-1x4-full"))
+    assert fsdp_checks["its presets apply to a job"].ok, fsdp_checks["its presets apply to a job"]
 
 
 def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tmp_path, registries, monkeypatch):
