@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, List
 
@@ -287,6 +287,28 @@ LLAMA32_1B_PERFORMANCE = Llama32_1BPrecisionConfig(
     mlp_w1_w3_dtype=ttnn.bfloat4_b,
     mlp_ff1_3_compute_kernel_cfg=_LOFI_COMPUTE_KERNEL_CFG,
 )
+
+
+def _quasar_precision(precision: Llama32_1BPrecisionConfig) -> Llama32_1BPrecisionConfig:
+    """Map the block-float dtypes of a recipe to formats Quasar has.
+
+    Quasar has no bf8_b / bf4_b (a Gen2 DFB rejects them, TT_FATAL); its block formats are MX. The matmul weights
+    become MXINT8 (8-bit mantissas sharing one scale per 32 values), which halves their DRAM reads against bf16; the
+    KV cache becomes bf16. A recipe without bf4_b w1 / w3 (``LLAMA32_1B_ACCURACY``) keeps w2 in bf16: with w2 in MXINT8
+    the model is less accurate than with bf8_b weights, because bf8_b shares its exponent over 16 values, not 32.
+    """
+    block_float = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+    bf16_fields = {"kv_cache_dtype"}
+    if precision.mlp_w1_w3_dtype != ttnn.bfloat4_b:
+        bf16_fields.add("mlp_w2_dtype")
+    return replace(
+        precision,
+        **{
+            f.name: ttnn.bfloat16 if f.name in bf16_fields else ttnn.mxint8
+            for f in fields(precision)
+            if getattr(precision, f.name) in block_float
+        },
+    )
 
 
 # =============================================================================
@@ -751,20 +773,8 @@ class Llama32_1BTransformer1D(LightweightModule):
         ttnn.SetDefaultDevice(mesh_device)
         cache_path = Path(cache_dir) if cache_dir else None
         if is_quasar():
-            # Quasar has no bf8_b / bf4_b (a Gen2 DFB rejects them, TT_FATAL); its block formats are MX. Store the
-            # block-float matmul weights as MXINT8 (8-bit mantissas sharing one scale per 32 values), which halves
-            # their DRAM reads against bf16; the KV cache stays bf16.
-            import dataclasses as _dc
-
-            _bf = (ttnn.bfloat8_b, ttnn.bfloat4_b)
-            _repl = {
-                f.name: ttnn.bfloat16 if f.name == "kv_cache_dtype" else ttnn.mxint8
-                for f in _dc.fields(precision)
-                if getattr(precision, f.name, None) in _bf
-            }
-            if _repl:
-                precision = _dc.replace(precision, **_repl)
-                logger.info(f"[quasar] block-float dtypes -> {_repl}")
+            precision = _quasar_precision(precision)
+            logger.info(f"[quasar] precision: {precision}")
             if cache_path is not None:
                 # Quasar keeps its own weight cache subdir, apart from the WH/BH one.
                 cache_path = cache_path / "quasar_mx"
