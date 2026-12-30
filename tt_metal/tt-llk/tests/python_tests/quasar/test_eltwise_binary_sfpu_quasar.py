@@ -580,7 +580,7 @@ _DIV_SPECIAL_CASE_LANES = [
     (15, -1.5, -0.0, "pos_inf"),
     (16, 1.5, _INF, "zero"),
     (17, -1.5, -_INF, "zero"),
-    # An inf dividend with a finite or zero divisor must not trip (mag0 & mag1) >= inf_bits.
+    # An inf dividend with a finite or zero divisor must still give ±inf.
     (18, _INF, 1.5, "pos_inf"),
     (19, _INF, 0.0, "pos_inf"),
     # A sign-set or bit-identical NaN must still end up NaN after the shortcuts.
@@ -596,6 +596,8 @@ _DIV_SPECIAL_CASE_LANES = [
     (27, -0.0, 1.5, "zero"),
     # x / -x takes the exact-quotient shortcut too; only the sign differs from x / x.
     (28, 2.7, -2.7, "neg_one"),
+    # An inf dividend over a NaN divisor must stay NaN, not take the ±inf of lanes 18-19.
+    (29, _INF, _NAN, "nan"),
 ]
 
 

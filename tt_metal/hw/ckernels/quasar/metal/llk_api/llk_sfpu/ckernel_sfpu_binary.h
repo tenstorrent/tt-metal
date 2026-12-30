@@ -21,34 +21,21 @@
 namespace ckernel {
 namespace sfpu {
 
-// Bits of |x| as an integer: 0 for ±0, inf_bits for ±inf and above it for NaN.
-sfpi_inline sfpi::vInt sfpu_binary_magnitude_bits(const sfpi::vFloat x) {
-    return sfpi::as<sfpi::vInt>(sfpi::setsgn(x, 0 /*sgn*/));
-}
-
 // DIV special cases, applied to result = in0 * recip(in1); listed in calculate_sfpu_binary's DIV note.
+// That product is already NaN for 0 / 0, inf / inf and a NaN operand, and ±inf for x / ±0.
 sfpi_inline sfpi::vFloat sfpu_binary_div_special_cases(
     sfpi::vFloat result, const sfpi::vFloat in0, const sfpi::vFloat in1) {
-    // SFPSETCC's zero test reads the raw bits, so classify on the magnitude bits:
-    // that also matches -0.0. Above inf_bits is NaN.
-    constexpr std::int32_t inf_bits = 0x7F800000;
-    const sfpi::vInt mag0 = sfpu_binary_magnitude_bits(in0);
-    const sfpi::vInt mag1 = sfpu_binary_magnitude_bits(in1);
-    const sfpi::vFloat sign = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(in0) ^ sfpi::as<sfpi::vInt>(in1));
+    const sfpi::vUInt bits0 = sfpi::as<sfpi::vUInt>(in0);
+    const sfpi::vUInt sign_bits = bits0 ^ sfpi::as<sfpi::vUInt>(in1);
+    const sfpi::vFloat sign = sfpi::as<sfpi::vFloat>(sign_bits);
+    const sfpi::vFloat zero_or_nan = in0 * 0.0f;  // NaN for an inf or NaN dividend, else +0
 
-    // The reciprocal flushes to ±0 for |in1| >= 2**126, so route an inf dividend here
-    // rather than let inf * recip(in1) become NaN.
-    v_if(mag1 == 0 || mag0 == inf_bits) {
-        result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), sign);
-    }
-    // Compare magnitudes so x / -x also takes the shortcut; the sign comes from the operands.
-    v_elseif(mag0 == mag1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), sign); }
-    v_endif
-
-    // 0 / 0, inf / inf and NaN operands; overrides both shortcuts above. vInt min_max compares
-    // as two's complement on Quasar, so a denormal magnitude sorts above 0 and a NaN above inf.
-    const auto [mag_lo, mag_hi] = sfpi::min_max(mag0, mag1);
-    v_if(mag_hi == 0 || mag_lo >= inf_bits || mag_hi > inf_bits) { result = std::numeric_limits<float>::quiet_NaN(); }
+    // x / ±x is exactly ±1.0, NaN for inf and NaN. << 1 drops the sign, so the first test is |in0| == |in1|
+    // and the second leaves ±0 / ±0 out.
+    v_if((sign_bits << 1) == 0 && (bits0 << 1) != 0) { result = zero_or_nan + sfpi::copysgn(sfpi::vFloat(1.0f), sign); }
+    // The reciprocal flushes to ±0 for |in1| >= 2**126, where inf * recip(in1) is NaN rather than ±inf.
+    // in1 * 0 keeps a NaN divisor NaN.
+    v_elseif(sfpi::as<sfpi::vInt>(zero_or_nan) != 0) { result = in1 * 0.0f + sfpi::copysgn(in0, sign); }
     v_endif
     return result;
 }
@@ -181,6 +168,7 @@ inline void calculate_sfpu_binary_two_row(
  *   - x / ±0 and ±inf / x -> ±inf, sign of the dividend XOR sign of the divisor
  *   - x / ±x -> ±1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
  *   - x / ±inf and ±0 / x -> +0, as in0 * recip(in1) gives (IEEE gives -0 for opposite signs)
+ *   - denormal / ±0 -> NaN, since SFPMUL reads a denormal as 0 (IEEE gives ±inf)
  * @note XLOGY is in0 * ln(in1): NaN for a negative (also negative denormal) or NaN in1, in0 * -inf for +-0 and
  *       positive denormal in1.
  * @note NEXTAFTER / NEXTAFTER_BF16 step in0 one fp32 / bfloat16 ULP toward in1 (in1 when they are equal); a
