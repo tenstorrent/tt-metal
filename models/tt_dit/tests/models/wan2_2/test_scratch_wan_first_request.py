@@ -171,6 +171,12 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
         resolutions=[(width0, height0)],
         num_frames=frames0,
         max_tokens=max_tokens,
+        # WAN_SCRATCH_VAE_CHUNK: another mesh's VAE frame chunk, to show its programs here.
+        **(
+            {"vae_t_chunk_size": int(os.environ["WAN_SCRATCH_VAE_CHUNK"])}
+            if os.environ.get("WAN_SCRATCH_VAE_CHUNK")
+            else {}
+        ),
     )
     if os.environ.get("WAN_SCRATCH_ROW_CAPACITY") and max_tokens is None:
         # The transformer's row capacity: the largest padded length of the cases run, per SP device.
@@ -247,6 +253,10 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
             for buffers in (pipe._latent_buffers, pipe._condition_buffers, pipe._rope_slots, pipe._valid_rows):
                 buffers.pop(length, None)
             print(f"WAN released length {length}: DRAM/chip {_dram_mb(mesh_device):.0f} MB", flush=True)
+    if os.environ.get("WAN_SCRATCH_TRACED_LAST"):
+        # The configured case traced once more after the new sizes: it must still need nothing new.
+        w, h, frames = cases[0]
+        run_case(pipe, image, w, h, frames, step_list[0], kernel_root, entries, traced=True)
 
 
 def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=False) -> None:
