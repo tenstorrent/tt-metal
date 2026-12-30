@@ -13,7 +13,7 @@ so one tensor serves the float and the integer instructions alike.
 
 import struct
 from enum import IntEnum, IntFlag
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -201,6 +201,27 @@ def to_fp16_toward_zero(values: torch.Tensor) -> torch.Tensor:
     return torch.where(
         grew, torch.nextafter(nearest, torch.zeros_like(nearest)), nearest
     )
+
+
+def _bf16_immediate(imm16: int) -> float:
+    """The fp32 value of a BF16 immediate, its top 16 bits."""
+    return _fp32((imm16 & 0xFFFF) << 16)
+
+
+def _mad(
+    a: Union[torch.Tensor, float],
+    b: Union[torch.Tensor, float],
+    c: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """a * b + c as the MAD sub-unit computes it, rounded once to fp32. A
+    denormal input is zero, a product beyond the fp32 range is infinite
+    before the add, and a result below the normal range is a zero of its
+    sign. Without `c` the result is the product, whose zero keeps its sign."""
+    a, b = (flush_to_zero(torch.as_tensor(x, dtype=torch.float64)) for x in (a, b))
+    product = a * b
+    product = torch.where(product.abs() >= 2.0**128, product * float("inf"), product)
+    total = product if c is None else product + flush_to_zero(c)
+    return flush_to_zero(_to_fp32(total))
 
 
 def _wrap_int32(values: torch.Tensor) -> torch.Tensor:
@@ -574,27 +595,38 @@ class VectorUnit:
         self._write(vd, value, self.lane_enabled())
 
     def sfpmad(self, va: int, vb: int, vc: int, vd: int, mod1: MadMod1) -> None:
-        """SFPMAD: LReg[VD] = LReg[VA] * LReg[VB] + LReg[VC], rounded once to
-        fp32. A denormal input is zero, a product beyond the fp32 range is
-        infinite before the add, and a result below the normal range is a zero
-        of its sign. SFPMUL is the same instruction with VC 9, and SFPADD
-        with VA 10, which holds 1.0."""
+        """SFPMAD: LReg[VD] = LReg[VA] * LReg[VB] + LReg[VC], with the MAD
+        sub-unit's rounding (`_mad`). SFPMUL is the same instruction with VC 9,
+        and SFPADD with VA 10, which holds 1.0."""
         mod1 = MadMod1(mod1)
         if mod1 & (MadMod1.INDIRECT_VA | MadMod1.INDIRECT_VD):
             raise ValueError("SFPMAD with an indirect VA or VD is not modelled")
-        a, b, c = (flush_to_zero(self.lreg[v]) for v in (va, vb, vc))
+        a, b, c = (self.lreg[v] for v in (va, vb, vc))
         if mod1 & MadMod1.NEGATE_VA:
             a = -a
         if mod1 & MadMod1.NEGATE_VC:
             c = -c
-        product = a * b
-        product = torch.where(
-            product.abs() >= 2.0**128, product * float("inf"), product
-        )
-        self._write(vd, flush_to_zero(_to_fp32(product + c)), self.lane_enabled())
+        self._write(vd, _mad(a, b, c), self.lane_enabled())
 
     sfpmul = sfpmad
     sfpadd = sfpmad
+
+    def sfpaddi(self, imm16: int, vd: int, mod1: int = 0) -> None:
+        """SFPADDI: LReg[VD] += the BF16 `imm16`, as SFPMAD does it."""
+        if mod1:
+            raise ValueError(f"SFPADDI with mod1={mod1} is not modelled")
+        self._write(
+            vd, _mad(_bf16_immediate(imm16), 1.0, self.lreg[vd]), self.lane_enabled()
+        )
+
+    def sfpmuli(self, imm16: int, vd: int, mod1: int = 0) -> None:
+        """SFPMULI: LReg[VD] *= the BF16 `imm16`, as SFPMAD does it. On
+        Quasar a zero result keeps the sign of the product."""
+        if mod1:
+            raise ValueError(f"SFPMULI with mod1={mod1} is not modelled")
+        self._write(
+            vd, _mad(self.lreg[vd], _bf16_immediate(imm16)), self.lane_enabled()
+        )
 
     def sfpiadd(self, imm12: int, vc: int, vd: int, mod1: IaddMod1) -> None:
         """SFPIADD: LReg[VD] = LReg[VC] + LReg[VD], or LReg[VC] - LReg[VD],

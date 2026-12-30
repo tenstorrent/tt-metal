@@ -27,6 +27,7 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     WORMHOLE,
     Add,
+    BinopWithScalar,
     Chain,
     DataCopyGolden,
     DataCopySpec,
@@ -1887,6 +1888,81 @@ def test_sfpu_golden_copies_into_dest_runs_the_op_and_packs(direct):
     _typecast(torch.ones(TILE), src, dst, src, trace=trace)
     copy = ["l1_to_dest(in0)"] if direct else ["l1_to_srcA(in0)", "datacopy"]
     assert [r.name for r in trace] == copy + ["typecast(dest)", "dest_to_l1(out)"]
+
+
+def _binop_scalar(mathop, value_bits, values, dest_format, model):
+    """`values` unpacked to Dest as `dest_format`, x op s, and packed."""
+    golden = get_golden(SfpuSpec(BinopWithScalar(mathop, value_bits)), QUASAR)
+    return golden.run(
+        values,
+        dest_format,
+        dest_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=model,
+    ).flatten()
+
+
+_FP32_TWO, _FP32_HALF = 0x40000000, 0x3F000000
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "mathop, bits, expected",
+    [
+        (MathOperation.ScalarAdd, _FP32_TWO, [3 + 2**-7, 1.0]),
+        (MathOperation.ScalarSub, _FP32_TWO, [-1 + 2**-7, -3.0]),
+        (MathOperation.ScalarMul, _FP32_TWO, [2 + 2**-6, -2.0]),
+        (MathOperation.ScalarDiv, _FP32_HALF, [0.5 + 2**-8, -0.5]),
+        (MathOperation.ScalarRsub, _FP32_TWO, [1 - 2**-7, 3.0]),
+    ],
+)
+def test_binop_with_scalar_on_a_float32_dest(model, mathop, bits, expected):
+    """DIV is given 1 / divisor and multiplies."""
+    tile = _tile_repeating([1 + 2**-7, -1.0], torch.float32)
+    out = _binop_scalar(mathop, bits, tile, DataFormat.Float32, model)
+    assert out[:2].tolist() == expected
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binop_with_scalar_rsub_rounds_into_a_float16_b_dest_and_add_truncates(model):
+    """2 - (1 + 2**-7) is 1 - 2**-7 exactly, but 2 - 2**-9 needs rounding:
+    RSUB rounds it to 2.0, where ADD's store of -2**-9 + 2 truncates."""
+    tile = _tile_repeating([2.0**-9], torch.bfloat16)
+    rsub = _binop_scalar(
+        MathOperation.ScalarRsub, _FP32_TWO, -tile, DataFormat.Float16_b, model
+    )
+    add = _binop_scalar(
+        MathOperation.ScalarAdd, _FP32_TWO, -tile, DataFormat.Float16_b, model
+    )
+    assert rsub[0].item() == 2.0
+    assert add[0].item() == 2.0 - 2**-7
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binop_with_scalar_on_int32_wraps(model):
+    tile = _tile_repeating([2**31 - 2, -(2**31) + 1, 7], torch.int32)
+    add = _binop_scalar(MathOperation.AddInt32, 5, tile, DataFormat.Int32, model)
+    sub = _binop_scalar(MathOperation.SubInt32, 5, tile, DataFormat.Int32, model)
+    assert add[:3].tolist() == [-(2**31) + 3, -(2**31) + 6, 12]
+    assert sub[:3].tolist() == [2**31 - 7, 2**31 - 4, 2]
+
+
+@pytest.mark.parametrize(
+    "mathop, bits",
+    [(MathOperation.ScalarAdd, 0x3EAAAAAB), (MathOperation.AddInt32, 5000)],
+    ids=["not_bf16", "not_imm12"],
+)
+def test_binop_with_scalar_the_compiler_cannot_fold_is_refused_by_granular(
+    mathop, bits
+):
+    fmt = DataFormat.Int32 if mathop == MathOperation.AddInt32 else DataFormat.Float32
+    tile = torch.ones(TILE, dtype=format_dict[fmt])
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified"
+    ):  # allow-pytest.raises: host-only test
+        _binop_scalar(mathop, bits, tile, fmt, SfpuModel.Granular)
+    _binop_scalar(mathop, bits, tile, fmt, SfpuModel.Simplified)
 
 
 def _on_srcs(op, operands, fmt, model=SfpuModel.Granular, out=None, trace=None):
