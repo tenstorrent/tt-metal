@@ -20,6 +20,7 @@ import ttnn
 from models.tt_dit.blocks.rope import RopeConfig, RotaryEmbedding
 from models.tt_dit.encoders.mrope import mrope_position_ids, vision_position_ids
 from models.tt_dit.utils import tensor
+from models.tt_dit.utils.mochi import rope_halfsplit_to_interleaved_perm
 
 HEAD_SIZE = 128
 
@@ -262,3 +263,8 @@ def test_tensors_match_reference(mesh_device: ttnn.MeshDevice) -> None:
         actual = tensor.to_torch(actual)
         assert actual.shape == expected.shape
         assert torch.allclose(actual, expected, atol=1e-2)
+
+
+def test_rope_halfsplit_to_interleaved_perm() -> None:
+    """Interleaved slot 2i reads half-split channel i, slot 2i + 1 channel i + head_dim / 2."""
+    assert rope_halfsplit_to_interleaved_perm(128)[:4].tolist() == [0, 64, 1, 65]

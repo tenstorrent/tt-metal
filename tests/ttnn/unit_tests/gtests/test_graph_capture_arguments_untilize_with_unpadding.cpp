@@ -57,7 +57,7 @@ TEST_F(TestGraphCaptureArgumentsUntilizeWithUnpadding, UntilizeWithUnpadding) {
 
     // The host-side op identity now carries one space heuristic bit (height) instead of
     // separate width and height bits.
-    EXPECT_TRUE(op_attrs.find(", 1, 0, 1, std::nullopt)") != std::string::npos);
+    EXPECT_TRUE(op_attrs.find(", 1, 0, 1, std::nullopt, 0)") != std::string::npos);
     EXPECT_TRUE(op_attrs.find(", 1, 0, 0, 1, std::nullopt)") == std::string::npos);
 
     const auto& tensor_args = operation.arguments[1];

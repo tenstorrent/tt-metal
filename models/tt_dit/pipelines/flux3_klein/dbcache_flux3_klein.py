@@ -27,7 +27,7 @@ def flux3_klein_dbcache_config(num_references: int = 0) -> DBCacheConfig:
     )
 
 
-class Flux3KleinCachedSample:
+class Flux3KleinCachedBranch:
     """One sample of a request as a ``CachedTransformer``; the step's inputs are the prologue's arguments."""
 
     def __init__(self, transformer, **request_inputs) -> None:
@@ -41,7 +41,7 @@ class Flux3KleinCachedSample:
         return self._transformer.prologue(**self._request_inputs, **step_inputs)
 
 
-def content_mask(layout, device: ttnn.MeshDevice, sp_axis: int) -> ttnn.Tensor:
+def dbcache_diff_mask(layout, device: ttnn.MeshDevice, sp_axis: int) -> ttnn.Tensor:
     """1 on the image and reference rows, which come first in the single stage; the difference skips text and padding."""
     mask = torch.zeros(1, layout.total_padded, 1)
     mask[:, : layout.attended("image") + layout.attended("image_cond")] = 1.0

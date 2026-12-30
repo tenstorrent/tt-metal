@@ -2,11 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only checks of the single-reference rule and the reference token layout. No device needed.
+"""Host-only checks of the single- and multi-reference rules and the reference token layout. No device needed.
 
-The canvas sizes are BFL's own (reference/src/flux3/pipeline.py reference_canvas, evaluated on these inputs). A reference
-padded to its token bucket must put every masked row (text past text_valid, the bucket's pad, alignment) after every
-attended row, and a reference that fills its bucket must keep the unpadded layout.
+The canvas sizes are BFL's own (reference/src/flux3/pipeline.py reference_canvas and prepare_multi_reference, evaluated
+on these inputs). A reference padded to its token bucket must put every masked row (text past attended_text_length,
+the bucket's pad, alignment) after every attended row, and a reference that fills its bucket must keep the unpadded
+layout.
 """
 
 from __future__ import annotations
@@ -16,9 +17,13 @@ import pytest
 import torch
 from PIL import Image
 
-from ....models.transformers.flux3_klein.transformer_flux3_klein import MODES, Flux3KleinSequenceLayout
+from ....models.transformers.flux3_klein.transformer_flux3_klein import TOKEN_MODES, Flux3KleinSequenceLayout
+from ....models.vae.vae_flux3_klein import Flux3KleinVae
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
+    MAX_REFERENCES,
+    MULTI_REFERENCE_TOKEN_BUCKETS,
     REFERENCE_TOKEN_BUCKETS,
+    prepare_multi_reference,
     prepare_reference,
     reference_bucket,
     reference_canvas,
@@ -37,6 +42,17 @@ BFL_CANVAS = {
     (2048, 2048): ((2048, 2048), (2048, 2048)),
     (1366, 768): ((1366, 768), (1376, 768)),
     (3840, 2160): ((2717, 1528), (2720, 1536)),
+}
+
+BFL_MULTI = {
+    (1024, 1024): (1024, 1024),
+    (2048, 2048): (1024, 1024),
+    (4000, 3000): (1168, 880),
+    (1600, 900): (1360, 768),
+    (300, 200): (288, 192),
+    (3840, 2160): (1360, 768),
+    (1366, 768): (1360, 752),
+    (50, 40): (48, 32),
 }
 
 
@@ -69,30 +85,66 @@ def test_reference_bucket(expect_error):
         reference_bucket(16385)
 
 
-def _layout(cond_valid: int, cond_rows: int, text: int = 512, text_valid: int = 300, image: int = 4096, sp: int = 8):
-    return Flux3KleinSequenceLayout(sp, {"image": image, "image_cond": cond_rows, "text": text}, text_valid, cond_valid)
+def test_encode_refuses_a_side_off_the_16_pixel_grid(expect_error):
+    with expect_error(ValueError, "reference sides must be multiples of 16, got 1032x1024"):
+        Flux3KleinVae.encode(None, Image.new("RGB", (1032, 1024)))
 
 
-@pytest.mark.parametrize("cond_valid, cond_rows", [(4096, 4096), (2584, 4096), (10625, 16384), (16384, 16384), (0, 0)])
-def test_masked_rows_after_attended(cond_valid, cond_rows):
-    layout = _layout(cond_valid, cond_rows)
+@pytest.mark.parametrize("size", list(BFL_MULTI))
+def test_prepare_multi_reference_matches_bfl(size):
+    assert prepare_multi_reference(Image.new("RGB", size)).size == BFL_MULTI[size]
+
+
+def test_multi_reference_buckets(expect_error):
+    assert MAX_REFERENCES == 10
+    assert MULTI_REFERENCE_TOKEN_BUCKETS == (4096, 8192, 16384, 40960)
+    for n in (1, 2, 4, 10):
+        assert reference_bucket(n * 4096, MULTI_REFERENCE_TOKEN_BUCKETS) == n * 4096
+    assert reference_bucket(4097, MULTI_REFERENCE_TOKEN_BUCKETS) == 8192
+    assert reference_bucket(3 * 4096, MULTI_REFERENCE_TOKEN_BUCKETS) == 16384
+    with expect_error(ValueError, "40961 reference tokens exceed 40960"):
+        reference_bucket(40961, MULTI_REFERENCE_TOKEN_BUCKETS)
+
+
+def _layout(
+    attended_reference_length: int,
+    reference_length: int,
+    text: int = 512,
+    attended_text_length: int = 300,
+    image: int = 4096,
+    sp: int = 8,
+):
+    return Flux3KleinSequenceLayout(
+        sp,
+        {"image": image, "image_cond": reference_length, "text": text},
+        attended_text_length,
+        attended_reference_length,
+    )
+
+
+@pytest.mark.parametrize(
+    "attended_reference_length, reference_length",
+    [(4096, 4096), (2584, 4096), (10625, 16384), (16384, 16384), (0, 0), (8192, 8192), (12288, 16384), (40960, 40960)],
+)
+def test_masked_rows_after_attended(attended_reference_length, reference_length):
+    layout = _layout(attended_reference_length, reference_length)
     rows = layout.single_rows()
     assert len(rows) == layout.total
     attended = layout.attended()
-    assert attended == 4096 + cond_valid + 300
+    assert attended == 4096 + attended_reference_length + 300
     head = rows[:attended]
     assert sum(m == "image" for m, _ in head) == 4096
-    assert sorted(i for m, i in head if m == "image_cond") == list(range(cond_valid))
+    assert sorted(i for m, i in head if m == "image_cond") == list(range(attended_reference_length))
     assert sorted(i for m, i in head if m == "text") == list(range(300))
     ids = layout.mode_ids()
     assert len(ids) == layout.total_padded
-    assert ids[: layout.total].tolist() == [MODES.index(m) for m, _ in rows]
-    assert len(layout.assembly_indices()) == layout.total_padded
+    assert ids[: layout.total].tolist() == [TOKEN_MODES.index(m) for m, _ in rows]
+    assert len(layout.single_stage_gather_indices()) == layout.total_padded
 
 
 def test_full_bucket_keeps_unpadded_layout():
     full = _layout(4096, 4096)
     legacy = Flux3KleinSequenceLayout(8, {"image": 4096, "image_cond": 4096, "text": 512}, 300)
     assert full.single_rows() == [(m, i) for m in legacy.modes for i in range(legacy.lengths[m])]
-    assert torch.equal(full.assembly_indices(), legacy.assembly_indices())
+    assert torch.equal(full.single_stage_gather_indices(), legacy.single_stage_gather_indices())
     assert torch.equal(full.mode_ids(), legacy.mode_ids())
