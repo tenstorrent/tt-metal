@@ -81,7 +81,7 @@ the ordering wrong. State both halves — the `_init_` that must run before and 
  * @param tensor_shape: Tile dimensions of the operands.
  * @param dst_index: Tile index into the destination register.
  * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args before this
- *       function, and @ref _llk_math_eltwise_binary_uninit_ after it to restore modified state.
+ *       function, and @ref _llk_math_eltwise_binary_uninit_ after it (a no-op: there is no state to restore).
  */
 ```
 

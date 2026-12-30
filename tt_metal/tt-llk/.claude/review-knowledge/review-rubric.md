@@ -35,18 +35,17 @@ guarantee. TRISC instruction memory is small, so code size matters.
   sync.
 - **`unpack_to_dest` format/DEST bit-width must match** — the direct-to-DEST path
   is only valid when the format bit-width matches DEST mode: non-32-bit +
-  `dest_acc=No` (16b→16b), or 32-bit + `dest_acc=Yes` (32b→32b). A mismatch
+  `dest_acc=No` (16b→16b, Quasar only), or 32-bit + `dest_acc=Yes` (32b→32b). A mismatch
   silently produces **all-zeros** in DEST and must instead take the FPU/datacopy
   path. Flag an `unpack_to_dest=true` path that doesn't gate on this bit-width
   match.
 - **Counter / state contract** — every LLK API should *start* from a clean
   counter state, not clear it at the end. Flag an end-of-call counter clear; the
   next call is supposed to assume clean state (that's the shared API contract).
-  Note: the repo's own `common-errors.md` / `porting-guide.md` still frame this as
-  "`_uninit_` must restore every register `_init_` touched" — the team's current
-  direction is clean-state-on-entry (see `learnings.md`, the move away from
-  `unset`/`revert`/`uninit`-flag APIs), so don't push a *missing `_uninit_`
-  restore* as the fix; flag the state escape and prefer a clean re-set on entry.
+  An existing `_uninit_` still has to restore the non-transient state its `_init_`
+  changed. For new code the direction is clean-state-on-entry (see `learnings.md`,
+  the move away from `unset`/`revert`/`uninit`-flag APIs): flag the state escape
+  and prefer a clean re-set on entry over adding a new `_uninit_`.
 - **CFG register read-after-write ordering** — reading a config register that may
   have in-flight tensix/MMIO writes needs ordering: drain prior writes, read into
   a temp, place NOPs/sync correctly (reads usually belong *before* the NOPs).
@@ -90,9 +89,9 @@ not silently miscompiled. Flag a missing guard, and prefer suggesting one:
 - **Quasar diverges structurally** — QSR has unpack0/1/2 + pack0/1 (different
   engine counts) and newer/stricter naming conventions. A WH/BH idiom may be
   outright wrong on QSR.
-- **Quasar is gated on testing** — QSR files must not be modified until proper
-  regressions exist for them. Flag QSR changes that ride along without test
-  coverage.
+- **Quasar changes need test coverage** — QSR has its own regression tests
+  (`tests/python_tests/quasar/`, run on ttsim in the PR and merge gates). Flag
+  QSR changes that ride along without a test that exercises them.
 
 ## Metal integration & breaking changes
 

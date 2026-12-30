@@ -1,6 +1,6 @@
 ---
 name: perf-parameter-impact
-description: Analyze LLK performance-report CSV files and create evidence-backed parameter-impact reports in a Cursor Canvas. Use when asked how formats, fidelity, dimensions, accumulation, indexing, loop factors, or other parameters affect TILE_LOOP or another marker in a .post.csv report.
+description: Analyze LLK performance-report CSV files and create evidence-backed parameter-impact reports as a Cursor Canvas or a self-contained HTML page. Use when asked how formats, fidelity, dimensions, accumulation, indexing, loop factors, or other parameters affect TILE_LOOP or another marker in a .post.csv report.
 user_invocable: true
 ---
 
@@ -222,8 +222,10 @@ from the current CSV.
 
 ## Canvas report
 
-Read and follow the available `canvas` skill before creating or editing a
-`.canvas.tsx` file. Embed analyzed data in one self-contained canvas.
+In Cursor, read and follow the available `canvas` skill before creating or
+editing a `.canvas.tsx` file. Where no `canvas` skill exists (Claude Code),
+write one self-contained HTML file with the same content instead. Embed the
+analyzed data in it either way.
 
 Order the report:
 

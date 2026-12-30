@@ -173,7 +173,7 @@ Grep for "_init_" in tt_llk_{target_arch}/llk_lib/llk_{type}_{op}.h with context
 Grep for "_uninit_" in tt_llk_{target_arch}/llk_lib/llk_{type}_{op}.h with context
 ```
 
-Every register modified in `_init_` must be restored in `_uninit_`. Transient state is the exception: MOP config, replay buffers and ADDR_MODs are programmed by every init that uses them, so `_uninit_` does not reset them. Do NOT reset the device — it masks the bug.
+For an op that has an `_uninit_`, every register modified in `_init_` must be restored there. Transient state is the exception: MOP config, replay buffers and ADDR_MODs are programmed by every init that uses them, so `_uninit_` does not reset them. In new APIs prefer an `_init_` that sets all the state it depends on, over a new `unset`/`revert` flag or end-of-call cleanup. Do NOT reset the device — it masks the bug.
 
 ---
 

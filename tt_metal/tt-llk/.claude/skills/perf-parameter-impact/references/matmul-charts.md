@@ -35,4 +35,5 @@ axes, use this design unless the user requests another:
 10. State sample counts separately for every displayed subgroup and composite
     geometry/destination category.
 
-Use host-theme colors; never hardcode red or other colors.
+Use host-theme color tokens, including the theme's red for the whiskers; never
+hardcode color values.

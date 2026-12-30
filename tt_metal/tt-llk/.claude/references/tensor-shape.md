@@ -62,7 +62,8 @@ From `tests/python_tests`:
 # Optional bootstrap from checked-in headers
 python3 helpers/tensor_shape_coverage_parser.py seed
 
-TT_LLK_DISABLE_ASSERTS=1 pytest --logging-level=DEBUG <tests>
+# Run the tests through the run-test skill with these two variables exported
+export TT_LLK_DISABLE_ASSERTS=1 LOGURU_LEVEL=DEBUG
 
 python3 helpers/tensor_shape_coverage_parser.py harvest <label>
 python3 helpers/tensor_shape_coverage_parser.py emit

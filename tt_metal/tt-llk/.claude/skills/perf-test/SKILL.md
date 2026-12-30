@@ -203,6 +203,7 @@ Branch with `if constexpr (PERF_RUN_TYPE == ...)`.
   and stays outside the zones.
 - Open each zone on every thread in every run type, with the same name on
   every thread. `L1_TO_L1` pairs unpack's zone start with pack's zone end.
+  `UNINIT` is the exception: a thread with nothing to uninit need not open it.
 - Never leave a zone empty on every thread. Its `L1_TO_L1` then times only
   skew, and it can come out negative, which the runner rejects. If a template
   moves the uninit into `TILE_LOOP`, leave the last iteration's uninit in
@@ -263,7 +264,7 @@ and part of the gap to `L1_TO_L1` is that bookkeeping, not handshake cost.
   thread.
 - Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone after
   `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
-  thread, for every run type. See the zone rules above. The exception is a
+  thread that has one, for every run type. See the zone rules above. The exception is a
   template axis that measures the unpack side of production's per-block
   init/uninit cadence (`REINIT_PER_BLOCK` in `unpack_tilize_test.cpp`): it
   brackets each block with the unpack init/uninit inside `TILE_LOOP` and skips

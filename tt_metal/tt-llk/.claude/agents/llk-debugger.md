@@ -39,7 +39,7 @@ Determine the target architecture from (in priority order):
 | COMPILE_ERROR | `error:`, `undefined reference` | No — device not involved |
 | TIMEOUT | `TENSIX TIMED OUT` | Yes |
 | ASSERTION | `LLK ASSERT HIT` (runtime) | Yes — if during kernel execution |
-| DATA_MISMATCH | `Assert against golden failed` or another `AssertionError` (reported as `⨯ <test>`) | Only if persistent across reruns without code changes |
+| DATA_MISMATCH | `Assert against golden failed` or another `AssertionError` (reported as `⨯ <test>`) | Only if intermittent across reruns without code changes |
 | ENV_ERROR | `No module named`, setup issues | No — environment problem |
 | RECONFIG_ESCAPE | Test passes alone, fails after another test | **No** — resetting masks the bug |
 

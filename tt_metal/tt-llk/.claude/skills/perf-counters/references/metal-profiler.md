@@ -39,8 +39,9 @@ a Tracy-enabled build `TT_METAL_DEVICE_PROFILER` fails.
 TT_METAL_DEVICE_PROFILER=1 ./build/<your_app>
 
 # a ttnn test or model: ops report
-./tools/tracy/profile_this.py -n <short_name> -c "pytest path/to/test.py::test_name"
 python -m tracy -r -m "pytest path/to/test.py::test_name"
+# older wrapper, to be phased out in favour of tracy -r
+./tools/tracy/profile_this.py -n <short_name> -c "pytest path/to/test.py::test_name"
 ```
 
 - `-r` writes the ops report, `-m` runs a module. `profile_this.py` makes a

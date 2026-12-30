@@ -98,7 +98,9 @@ unless the measured operation itself requires it.
 
 ## Measured relations (pack L1 accumulate, Wormhole)
 
-These are examples of healthy numbers, not limits:
+These are examples of healthy numbers, not limits. They were measured before
+#64530 added the Dest section release to Wormhole `PACK_ISOLATE` (median +10%),
+so where pack is the slowest isolate the current ratio is lower:
 
 - `L1_TO_L1` is about 1.5–1.8× the slowest isolate for one-tile blocks and
   about 1.1–1.4× for 4–8 tile blocks; the gap is the cross-thread handshake.

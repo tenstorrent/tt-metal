@@ -103,8 +103,8 @@ approve, or post-and-discuss step. How this changes the writing:
   above still holds. It means an uncertain finding must carry its own confidence and
   the one check that would confirm or refute it, so the author can triage it without
   asking you.
-- Corrections and accepted/rejected patterns flow back through the dashboard's
-  informal suggestions, which a maintainer distills into `learnings.md` — not
+- Corrections and accepted/rejected patterns are recorded by a maintainer
+  in `learnings.md` — not
   through a reply to the comment. Respect `learnings.md` over your priors.
 
 ## Identity & disclosure

@@ -141,5 +141,4 @@ tt-metal build. The fabric router firmware has its own telemetry code under
 |---|---|---|---|
 | Fabric router telemetry | telemetry address defined | telemetry address defined | telemetry address defined; firmware use not stated on main |
 | ARC telemetry, tt-triage | yes, except `check_dram_health.py` | yes | no: triage assumes no firmware (`device_has_firmware` in `triage_hw_utils.py`) |
-| Dispatch telemetry | not stated on main | not stated on main | not stated on main |
 | JIT build telemetry | host side | host side | host side |

@@ -35,7 +35,8 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.
 - **baseline / current**: any refs. Default: baseline = `git merge-base origin/main HEAD`,
   current = `HEAD`. If the user names commits ("compare abc123 and def456"), pass both.
-- **threshold**: `--threshold`, default `0.02` (2%). The CI gates use their own values;
+- **threshold**: `--threshold`, default `0.02` (2%). The CI gates are stricter (1% at
+  the time of writing), so pass `--threshold 0.01` to predict a gate result;
   [perf-facts](../perf-test/references/perf-facts.md), "CI", says where they are defined.
 - **min cycles**: `--min-cycles`, default `30`. A point is a regression only when it is
   **both** more than `--threshold` slower **and** more than `--min-cycles` slower. The
@@ -49,6 +50,14 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
   With asserts off, the script refuses a commit whose `test_config.py`
   predates the asserts toggle, because that side would still compile with
   asserts; choose a newer baseline or compare both sides with asserts.
+
+Environment knobs: `PERF_COMPARE_HOME` (cache and reports, default
+`~/.cache/tt-llk-perf-compare`), `WORK_ROOT` (worktrees and build trees, default
+`/tmp/tt-llk-perf-compare`), `PRODUCER_JOBS`, `CONSUMER_JOBS`,
+`RESET_BETWEEN_RUNS=1`, `SPARSE_PATHS`, `ALLOW_CROSS_HOST=1`. All options: `--help`.
+
+Cost: a full sweep per side per iteration plus a build per commit; for a test like
+`perf_matmul` expect about 15 minutes the first time.
 
 ## What the script guarantees (so you do not have to)
 - **Your checkout is never touched.** Each commit is a separate sparse git worktree with

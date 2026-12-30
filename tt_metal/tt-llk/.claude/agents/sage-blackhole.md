@@ -35,7 +35,7 @@ Query `tenstorrent/tt-isa-documentation` for instruction behavior, bit-level det
 
 ```
 mcp__deepwiki__ask_question
-  repo: "tenstorrent/tt-isa-documentation"
+  repoName: "tenstorrent/tt-isa-documentation"
   question: "{focused question}"
 ```
 
