@@ -165,13 +165,12 @@ def test_glm54_image_golden(mesh_device, device_params, monkeypatch):
     image = _GoldenImage(load_file(GOLDEN / "media/image_rows.safetensors")["image_rows"], (height, width))
     monkeypatch.setattr(glm_5_4, "_open_media_reader", lambda *_: image)
     rt = adapter.build_runtime(mesh_device=mesh_device, hf_config=cfg, params=params)
-    caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=cfg, params=params)
-    rt.compile(caches)
-    sink = _Pass2Kv(rt, caches.kvpe, schedule.passes)
-    rt.set_layer_completion_sink(sink)
-
-    phases = frequencies(load_file(GOLDEN / "positions.safetensors")["position_ids"])
     try:
+        caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=cfg, params=params)
+        rt.compile(caches)
+        sink = _Pass2Kv(rt, caches.kvpe, schedule.passes)
+        rt.set_layer_completion_sink(sink)
+        phases = frequencies(load_file(GOLDEN / "positions.safetensors")["position_ids"])
         for start in range(0, length, CHUNK):
             end = start + CHUNK
             refs = [MediaRef(0, grid.start, grid.end, KEY)] if grid.start < end and grid.end > start else []
@@ -197,6 +196,8 @@ def test_glm54_image_golden(mesh_device, device_params, monkeypatch):
         else:
             dev = unrotate_cache_layer(kvpe[layer], kv_rows, length)
         golden = _load_golden_kv_post(GOLDEN, p, length)
+        if not (golden.isfinite().all() and dev.isfinite().all()):
+            failures.append(f"pass {p} KVPE not finite")
         pccs = {}
         for name, r in regions.items():
             nope, pe = cache_half_pccs(golden[r], dev[r], cfg.kv_lora_rank, pe_interleave=True)
