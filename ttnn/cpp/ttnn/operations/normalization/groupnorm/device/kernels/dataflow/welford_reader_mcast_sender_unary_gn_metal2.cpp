@@ -16,6 +16,9 @@
 #include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
+#ifdef GN_RUNTIME_SIZE_ARGS
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#endif
 #ifdef GN_DISTRIBUTED_AG
 #include "api/scratchpad.h"
 #endif
@@ -29,30 +32,38 @@ void kernel_main() {
     constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
     const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
-    const std::uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr std::uint32_t tile_height = get_arg(args::tile_height);
     constexpr std::uint32_t tile_width = get_arg(args::tile_width);
-
-    const std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
-
-    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
-
     const std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
-    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const uint32_t num_channels_tiles = get_arg(args::num_channels_tiles);
 #ifdef GN_RUNTIME_SIZE_ARGS
     const std::uint32_t pad_row_first_page = get_arg(args::pad_row_first_page);
     const std::uint32_t pad_row_valid_rows = get_arg(args::pad_row_valid_rows);
     const float pad_stats_scale = __builtin_bit_cast(float, get_arg(args::pad_stats_scale));
     // The caller's own zero padding: padded / real elements of a group over the mesh, 1 for none.
     const float mesh_pad_stats_scale = __builtin_bit_cast(float, get_arg(args::mesh_pad_stats_scale));
-    // The tile rows are split unevenly over the cores of the group. The first num_tall_cores hold
-    // base_rows + 1, the others base_rows. The sender is the first core of its group, so its own
-    // per-core args hold base_rows + 1 when any core does.
-    const std::uint32_t base_rows = get_arg(args::base_rows);
-    const std::uint32_t num_tall_cores = get_arg(args::num_tall_cores);
+    // The tile rows are split over the cores of the group as the host splits them
+    // (runtime_length.hpp): the first num_tall_cores hold base_rows + 1, the others base_rows.
+    // The sender is the first core of its group, slot 0, and its column of the channels is its
+    // channel slot, both fixed when the program is built.
+    const std::uint32_t num_tile_rows = get_arg(args::num_tile_rows);
+    const std::uint32_t base_rows = num_tile_rows / num_mcast_cores;
+    const std::uint32_t num_tall_cores = num_tile_rows % num_mcast_cores;
+    const auto [first_row, end_row] = ttnn::runtime_length::balanced_range(0, num_tile_rows, num_mcast_cores);
+    const std::uint32_t per_core_M = end_row - first_row;
+    const std::uint32_t block_h = per_core_M;
+    const std::uint32_t num_tiles_per_batch = per_core_M * num_channels_tiles;
+    const std::uint32_t num_rows_per_group = per_core_M * tile_height;
+    const uint32_t start_id = (first_row * num_channels_tiles) + (per_core_N * get_arg(args::channel_slot));
+#else
+    const std::uint32_t per_core_M = get_arg(args::per_core_M);
+    const std::uint32_t block_h = get_arg(args::block_h);
+    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const uint32_t start_id = get_arg(args::start_id);
 #endif
 
 #ifdef GN_DISTRIBUTED_AG
@@ -84,9 +95,6 @@ void kernel_main() {
     constexpr uint32_t gather1_ring_size = get_arg(args::gather1_ring_size);
 #endif
 #endif
-
-    const uint32_t start_id = get_arg(args::start_id);
-    const uint32_t num_channels_tiles = get_arg(args::num_channels_tiles);
 
     const bool has_mcast_first_group = get_arg(args::has_mcast_first_group) == 1;
     const bool has_mcast_last_group = get_arg(args::has_mcast_last_group) == 1;

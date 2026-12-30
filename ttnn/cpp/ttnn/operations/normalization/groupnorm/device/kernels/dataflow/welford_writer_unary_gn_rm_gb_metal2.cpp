@@ -13,6 +13,9 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
+#ifdef GN_RUNTIME_SIZE_ARGS
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#endif
 #if defined(MASK_SYNTHESIZE)
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/dataflow/groupnorm_mask_synthesize.hpp"
 #endif
@@ -66,7 +69,6 @@ void kernel_main() {
     constexpr uint32_t num_batches_per_core = get_arg(args::num_batches_per_core);
 
     constexpr uint32_t num_cols_per_group = get_arg(args::num_cols_per_group);
-    const uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
     constexpr uint32_t block_w_last = get_arg(args::block_w_last);
     constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_arg(args::GROUP_SIZE_IS_POWER_OF_2) == 1;
@@ -74,7 +76,6 @@ void kernel_main() {
     constexpr uint32_t group_row_offset = get_arg(args::group_row_offset);
     const uint32_t num_out_blocks = get_arg(args::num_out_blocks);
 
-    const uint32_t block_h = get_arg(args::block_h);
     constexpr uint32_t block_w = get_arg(args::block_w);
 
     constexpr bool use_welford = get_arg(args::groupnorm_mode) > 0;
@@ -86,13 +87,25 @@ void kernel_main() {
     constexpr uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
 
     const uint32_t eps_val = get_arg(args::eps);
+    const uint32_t num_channels_tiles = get_arg(args::num_channels_tiles);
+#ifdef GN_RUNTIME_SIZE_ARGS
+    // This core's tile rows, split as the host splits them (runtime_length.hpp), by the core's
+    // slot in its group and its column of the channels, both fixed when the program is built.
+    const auto [first_row, end_row] = ttnn::runtime_length::balanced_range(
+        get_arg(args::tile_row_slot), get_arg(args::num_tile_rows), get_arg(args::num_mcast_cores));
+    const uint32_t block_h = end_row - first_row;
+    const uint32_t num_tiles_per_batch = block_h * num_channels_tiles;
+    const uint32_t out_start_id = (first_row * num_channels_tiles) + (per_core_N * get_arg(args::channel_slot));
+#else
+    const uint32_t block_h = get_arg(args::block_h);
+    const uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
     const uint32_t out_start_id = get_arg(args::out_start_id);
+#endif
     const uint32_t gamma_tile_start_id = get_arg(args::gamma_tile_start_id);
     const uint32_t beta_tile_start_id = get_arg(args::beta_tile_start_id);
 #if !defined(MASK_SYNTHESIZE)
     const uint32_t input_mask_tile_start_id = get_arg(args::input_mask_tile_start_id);
 #endif
-    const uint32_t num_channels_tiles = get_arg(args::num_channels_tiles);
 
 #ifdef FUSE_GAMMA
     constexpr uint32_t dfb_gamma_id = dfb::gamma;

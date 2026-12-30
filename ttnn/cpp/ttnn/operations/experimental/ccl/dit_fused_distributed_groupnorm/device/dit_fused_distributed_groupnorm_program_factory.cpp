@@ -83,8 +83,8 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
 // device-local one) back to its column. Compute + writer run verbatim on every reduction core and
 // are agnostic to sender/receiver role and to whether the stat is device-local or global. Unlike
 // stock, a column's tile rows need not split evenly over its cores, so the program serves every
-// spatial size (gn_choose_grid, set_size_run_args), and the intra-device combine weights the
-// cores by their row counts.
+// spatial size (gn_choose_grid, set_slot_run_args, set_size_run_args), and the intra-device
+// combine weights the cores by their row counts.
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
@@ -100,11 +100,47 @@ constexpr const char* BETA_TENSOR = "beta";
 constexpr const char* INPUT_MASK_TENSOR = "input_mask";
 constexpr const char* STATS_DRAM_TENSOR = "stats_dram";
 
+// Sets the run args that place each core in the work split, once at program creation. Each group
+// column's tile rows are split over its num_virtual_rows cores in order of their tile-row slot, and
+// the kernels compute a core's rows and start pages from its slots and the tile-row count that
+// set_size_run_args writes (runtime_length.hpp). The first core of each column, which holds
+// tile-row slot 0, runs the sender reader, the others the receiver reader.
+void set_slot_run_args(
+    const DitFusedDistributedGroupnormGrid& grid,
+    KernelRunArgs& reader_sender,
+    KernelRunArgs& reader_receiver,
+    KernelRunArgs& writer,
+    KernelRunArgs& compute) {
+    const uint32_t num_virtual_rows = grid.num_virtual_rows;
+    for (auto* kernel : {&reader_sender, &reader_receiver, &writer, &compute}) {
+        kernel->common_runtime_arg_values["num_mcast_cores"] = num_virtual_rows;
+    }
+    const uint32_t num_reduction_cores = grid.num_virtual_cols * num_virtual_rows;
+    const std::vector<CoreCoord> cores = grid_to_cores(
+        num_reduction_cores, grid.num_virtual_cols * grid.col_replication, grid.num_actual_rows, /*row_wise=*/false);
+    const std::vector<CoreCoord> virtual_cores =
+        grid_to_cores(num_reduction_cores, grid.num_virtual_cols, num_virtual_rows, /*row_wise=*/false);
+    for (size_t i = 0; i < cores.size(); ++i) {
+        const CoreCoord& core = cores[i];
+        const auto tile_row_slot = static_cast<uint32_t>(virtual_cores[i].y);
+        const auto channel_slot = static_cast<uint32_t>(virtual_cores[i].x);
+        if (tile_row_slot == 0) {
+            AddRuntimeArgsForNode(reader_sender.runtime_arg_values, core, {{"channel_slot", channel_slot}});
+        } else {
+            AddRuntimeArgsForNode(
+                reader_receiver.runtime_arg_values,
+                core,
+                {{"tile_row_slot", tile_row_slot}, {"channel_slot", channel_slot}});
+        }
+        AddRuntimeArgsForNode(
+            writer.runtime_arg_values, core, {{"tile_row_slot", tile_row_slot}, {"channel_slot", channel_slot}});
+        AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"tile_row_slot", tile_row_slot}});
+    }
+}
+
 // Sets every run arg that depends on the input's spatial size, and the caller's
-// padded_to_real_ratio, at program creation and on every program cache hit. Each group column's Ht
-// tile rows are split over its num_virtual_rows cores in order, the first Ht % num_virtual_rows of
-// them taking one row more than the others. The first core of each column, which holds tile-row
-// slot 0, runs the sender reader, the others the receiver reader.
+// padded_to_real_ratio, at program creation and on every program cache hit. They are all common
+// args, so a hit writes no per-core args.
 void set_size_run_args(
     const DitFusedDistributedGroupnormGrid& grid,
     const Tensor& input,
@@ -119,7 +155,6 @@ void set_size_run_args(
     const uint32_t H = static_cast<uint32_t>(shape.volume() / W);
     const uint32_t Ht = H / TILE_HEIGHT;
     const uint32_t Wt = W / TILE_WIDTH;
-    const uint32_t per_core_Nt = tt::div_up(W / grid.num_virtual_cols, TILE_WIDTH);
     const uint32_t num_virtual_rows = grid.num_virtual_rows;
     TT_FATAL(
         num_virtual_rows <= Ht,
@@ -127,16 +162,9 @@ void set_size_run_args(
         Ht,
         num_virtual_rows);
     const uint32_t base_rows = Ht / num_virtual_rows;
-    const uint32_t num_tall_cores = Ht % num_virtual_rows;
-    const auto rows_of = [&](uint32_t slot) {
-        const auto [start, end] = ttnn::runtime_length::balanced_range(slot, Ht, num_virtual_rows);
-        return end - start;
-    };
-    const auto start_page_of = [&](const CoreCoord& v) {
-        const uint32_t first_row =
-            ttnn::runtime_length::balanced_start(static_cast<uint32_t>(v.y), Ht, num_virtual_rows);
-        return (first_row * Wt) + (per_core_Nt * static_cast<uint32_t>(v.x));
-    };
+    for (auto* kernel : {&reader_sender, &reader_receiver, &writer, &compute}) {
+        kernel->common_runtime_arg_values["num_tile_rows"] = Ht;
+    }
 
     // A spatial extent that is not whole tiles leaves padding rows in the last
     // tile row. The readers zero them and the sender corrects the statistics,
@@ -150,56 +178,20 @@ void set_size_run_args(
         reader->common_runtime_arg_values["pad_row_first_page"] = pad_row_first_page;
         reader->common_runtime_arg_values["pad_row_valid_rows"] = pad_row_valid_rows;
     }
-    reader_sender.common_runtime_arg_values["base_rows"] = base_rows;
-    reader_sender.common_runtime_arg_values["num_tall_cores"] = num_tall_cores;
-    reader_sender.common_runtime_arg_values["num_mcast_cores"] = num_virtual_rows;
     reader_sender.common_runtime_arg_values["pad_stats_scale"] = pad_stats_scale;
     // When the caller padded the spatial extent with zeros of its own, such as an image extended to
     // split evenly over the devices, the statistics merged over all devices cover the padded extent.
     // The sender corrects them once, after the last merge.
     reader_sender.common_runtime_arg_values["mesh_pad_stats_scale"] = std::bit_cast<uint32_t>(padded_to_real_ratio);
 
-    const uint32_t num_reduction_cores = grid.num_virtual_cols * num_virtual_rows;
-    const std::vector<CoreCoord> cores = grid_to_cores(
-        num_reduction_cores, grid.num_virtual_cols * grid.col_replication, grid.num_actual_rows, /*row_wise=*/false);
-    const std::vector<CoreCoord> virtual_cores =
-        grid_to_cores(num_reduction_cores, grid.num_virtual_cols, num_virtual_rows, /*row_wise=*/false);
-    for (size_t i = 0; i < cores.size(); ++i) {
-        const CoreCoord& core = cores[i];
-        const CoreCoord& v = virtual_cores[i];
-        const uint32_t rows = rows_of(v.y);
-        const uint32_t start = start_page_of(v);
-        AddRuntimeArgsForNode(
-            v.y == 0 ? reader_sender.runtime_arg_values : reader_receiver.runtime_arg_values,
-            core,
-            {
-                {"start_id", start},
-                {"per_core_M", rows},
-                {"block_h", rows},
-                {"num_tiles_per_batch", rows * Wt},
-                {"num_rows_per_group", rows * TILE_HEIGHT},
-            });
-        AddRuntimeArgsForNode(
-            writer.runtime_arg_values,
-            core,
-            {
-                {"out_start_id", start},
-                {"block_h", rows},
-                {"num_tiles_per_batch", rows * Wt},
-            });
-        AddRuntimeArgsForNode(
-            compute.runtime_arg_values,
-            core,
-            {
-                {"per_core_M", rows},
-                {"block_h", rows},
-                {"per_core_MN", rows * per_core_Nt},
-                // The two-pass mean's 1/N over this core's 32 row-columns of each
-                // group, each covering num_channels_per_group * rows elements.
-                {"sfpu_two_pass_reciprocal",
-                 std::bit_cast<uint32_t>(1.0f / static_cast<float>(std::max(1U, num_channels_per_group * rows)))},
-            });
-    }
+    // The two-pass mean's 1/N over a core's 32 row-columns of each group, each covering
+    // num_channels_per_group * rows elements, for the two row counts a core can hold. Each core
+    // picks the one for its rows, so the float is computed here and not on the device.
+    const auto reciprocal_for = [&](uint32_t rows) {
+        return std::bit_cast<uint32_t>(1.0f / static_cast<float>(std::max(1U, num_channels_per_group * rows)));
+    };
+    compute.common_runtime_arg_values["sfpu_two_pass_reciprocal_base"] = reciprocal_for(base_rows);
+    compute.common_runtime_arg_values["sfpu_two_pass_reciprocal_tall"] = reciprocal_for(base_rows + 1);
 }
 
 ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
@@ -270,8 +262,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         num_virtual_rows <= Ht, "internal: num_virtual_rows ({}) exceeds the tile rows ({})", num_virtual_rows, Ht);
 
     // The tile rows are split unevenly over a column's cores (see
-    // set_size_run_args), so the per-core height is a runtime arg; the
-    // program depends on the height only through the grid.
+    // set_slot_run_args), so the kernels compute the per-core height at run
+    // time; the program depends on the height only through the grid.
     const uint32_t per_core_N = W / num_virtual_cols;
     const uint32_t per_core_Nt = (per_core_N + tile_w - 1) / tile_w;
     const uint32_t num_shards_c = W / per_core_N;  // == num_virtual_cols
@@ -542,9 +534,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const uint32_t interm_block_tiles = in0_block_tiles;
 
     // Kernels are the stock welford GroupNorm _metal2 kernels plus the shared fused-norm CCL forwarder. The
-    // fused-specific behaviour lives behind two defines in the two reader kernels, GN_DISTRIBUTED_AG (the
-    // cross-device stats exchange, set when there are gathers) and GN_RUNTIME_SIZE_ARGS (the Welford combines
-    // that take the size-dependent counts at run time). The arithmetic is the stock one.
+    // fused-specific behaviour lives behind two defines, GN_DISTRIBUTED_AG in the two reader kernels (the
+    // cross-device stats exchange, set when there are gathers) and GN_RUNTIME_SIZE_ARGS in all four (each
+    // core's rows from the tile-row count at run time, and the Welford combines that take the
+    // size-dependent counts). The arithmetic is the stock one.
     const std::string gn_kernel_base = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
     const std::string ccl_kernel_base = "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/";
 
@@ -575,21 +568,20 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     }
 
     // Values that depend on the input's spatial size go to the kernels as
-    // runtime args instead of compile-time args, so a new input size reuses
-    // the program. set_size_run_args writes them, here and on every program
-    // cache hit. The kernels read them with the same get_arg either way; the
-    // readers' runtime Welford combines support bf16 stats only, which
-    // cb_data_format pins.
+    // common runtime args instead of compile-time args, so a new input size
+    // reuses the program. set_size_run_args writes them, here and on every
+    // program cache hit. Under GN_RUNTIME_SIZE_ARGS each kernel computes its
+    // core's rows and start pages from them and the core's slots, which
+    // set_slot_run_args writes once here. The readers' runtime Welford
+    // combines support bf16 stats only, which cb_data_format pins.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    const std::vector<std::string> reader_common_size_args = {"pad_row_first_page", "pad_row_valid_rows"};
-    const std::vector<std::string> sender_common_size_args = {
-        "base_rows", "num_tall_cores", "num_mcast_cores", "pad_stats_scale", "mesh_pad_stats_scale"};
-    const std::vector<std::string> reader_core_size_args = {
-        "per_core_M", "block_h", "num_tiles_per_batch", "num_rows_per_group"};
-    const std::vector<std::string> writer_core_size_args = {"block_h", "num_tiles_per_batch"};
-    const std::vector<std::string> compute_core_size_args = {
-        "per_core_M", "block_h", "per_core_MN", "sfpu_two_pass_reciprocal"};
+    const std::vector<std::string> reader_common_size_args = {
+        "pad_row_first_page", "pad_row_valid_rows", "num_tile_rows", "num_mcast_cores"};
+    const std::vector<std::string> sender_common_size_args = {"pad_stats_scale", "mesh_pad_stats_scale"};
+    const std::vector<std::string> writer_common_size_args = {"num_tile_rows", "num_mcast_cores"};
+    const std::vector<std::string> compute_common_size_args = {
+        "num_tile_rows", "num_mcast_cores", "sfpu_two_pass_reciprocal_base", "sfpu_two_pass_reciprocal_tall"};
     // An mcast group has at most this many cores, whatever the input height, so the noc coordinate arrays
     // keep one size.
     const uint32_t max_cores_per_mcast_group = col_rep_max * grid_size.y;
@@ -632,7 +624,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             {
                 .runtime_arg_names =
                     {
-                        "start_id",
+                        "channel_slot",
                         "has_mcast_first_group",
                         "has_mcast_last_group",
                         "mcast_dest_noc_start_x",
@@ -680,7 +672,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .compile_time_args = reader_receiver_ct,
         .runtime_arg_schema =
             {
-                .runtime_arg_names = {"start_id", "mcast_sender_noc_x", "mcast_sender_noc_y"},
+                .runtime_arg_names = {"tile_row_slot", "channel_slot", "mcast_sender_noc_x", "mcast_sender_noc_y"},
                 .common_runtime_arg_names = {"num_channels_tiles"},
             },
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
@@ -689,8 +681,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
         auto& common_names = reader->runtime_arg_schema.common_runtime_arg_names;
         common_names.insert(common_names.end(), reader_common_size_args.begin(), reader_common_size_args.end());
-        auto& names = reader->runtime_arg_schema.runtime_arg_names;
-        names.insert(names.end(), reader_core_size_args.begin(), reader_core_size_args.end());
     }
     {
         auto& names = reader_sender_spec.runtime_arg_schema.common_runtime_arg_names;
@@ -731,6 +721,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     if (has_beta) {
         writer_defines["FUSE_BETA"] = "1";
     }
+    writer_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
     KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = gn_kernel_base + "dataflow/welford_writer_unary_gn_rm_gb_metal2.cpp",
@@ -760,15 +751,19 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .runtime_arg_schema =
             {
                 .runtime_arg_names =
-                    {"out_start_id", "gamma_tile_start_id", "beta_tile_start_id", "input_mask_tile_start_id"},
+                    {"tile_row_slot",
+                     "channel_slot",
+                     "gamma_tile_start_id",
+                     "beta_tile_start_id",
+                     "input_mask_tile_start_id"},
                 .common_runtime_arg_names = {"eps", "num_channels_tiles"},
             },
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-    writer_spec.runtime_arg_schema.runtime_arg_names.insert(
-        writer_spec.runtime_arg_schema.runtime_arg_names.end(),
-        writer_core_size_args.begin(),
-        writer_core_size_args.end());
+    writer_spec.runtime_arg_schema.common_runtime_arg_names.insert(
+        writer_spec.runtime_arg_schema.common_runtime_arg_names.end(),
+        writer_common_size_args.begin(),
+        writer_common_size_args.end());
     writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"});
     if (has_gamma) {
         writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = GAMMA, .accessor_name = "gamma"});
@@ -795,6 +790,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     if (row_stats_normalize) {
         compute_defines["ROW_STATS_NORMALIZE"] = "1";
     }
+    compute_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
     // Optional fused unary activation. "dst0" is the DEST index the final output tile lives in
     // when the compute kernel applies the activation (see welford_groupnorm_metal2.cpp).
     if (args.fused_activation.has_value()) {
@@ -824,7 +820,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 {"enable_fp32_reconfig", static_cast<uint32_t>(enable_fp32_reconfig)},
                 {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
             },
-        .runtime_arg_schema = {.runtime_arg_names = compute_core_size_args},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"tile_row_slot"}, .common_runtime_arg_names = compute_common_size_args},
         .hw_config = ttnn::to_compute_hardware_config(args.compute_kernel_config),
     };
 
@@ -996,7 +993,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         for (size_t j = 0; j < group.size(); ++j) {
             const CoreCoord core = group[j];
             const CoreCoord virtual_core = virtual_group[j];
-            // set_size_run_args, which writes the start pages and the tile rows, takes the j-th core of an
+            // set_slot_run_args, which gives each core its tile-row slot, takes the j-th core of an
             // mcast group to hold tile-row slot j, and the sender to be the core of slot 0.
             TT_FATAL(
                 virtual_core.y == j,
@@ -1148,6 +1145,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .target_nodes = mcast_sender_cores,
     }};
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    set_slot_run_args(grid_choice, reader_sender_run_args, reader_receiver_run_args, writer_run_args, compute_run_args);
     set_size_run_args(
         grid_choice,
         input_tensor,

@@ -24,6 +24,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#ifdef GN_RUNTIME_SIZE_ARGS
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#endif
 
 // The optional fused activation is applied to the final output tile in DEST, right before it is
 // packed into dfb_out (see "Write out the final output" below). The UNTILIZE_OUT branch routes the
@@ -98,12 +101,30 @@ void kernel_main() {
     constexpr uint32_t num_batches = get_arg(args::batch);
     constexpr uint32_t num_groups = get_arg(args::group);
 
-    const uint32_t block_h = get_arg(args::block_h);
     constexpr uint32_t block_w = get_arg(args::block_w);
-
-    const uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+#ifdef GN_RUNTIME_SIZE_ARGS
+    // This core's tile rows, split as the host splits them (runtime_length.hpp), by the core's
+    // slot in its group, fixed when the program is built.
+    const uint32_t tile_row_slot = get_arg(args::tile_row_slot);
+    const uint32_t num_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
+    const auto [first_row, end_row] =
+        ttnn::runtime_length::balanced_range(tile_row_slot, num_tile_rows, num_mcast_cores);
+    const uint32_t per_core_M = end_row - first_row;
+    const uint32_t block_h = per_core_M;
+    const uint32_t per_core_MN = per_core_M * per_core_N;
+    // The host computes the two-pass mean's 1/N for both row counts a core can hold, so the float
+    // is computed on the host and not here.
+    const bool is_tall_core = tile_row_slot < num_tile_rows % num_mcast_cores;
+    const uint32_t sfpu_two_pass_reciprocal =
+        is_tall_core ? get_arg(args::sfpu_two_pass_reciprocal_tall) : get_arg(args::sfpu_two_pass_reciprocal_base);
+#else
+    const uint32_t block_h = get_arg(args::block_h);
+    const uint32_t per_core_M = get_arg(args::per_core_M);
     const uint32_t per_core_MN = get_arg(args::per_core_MN);
+    const uint32_t sfpu_two_pass_reciprocal = get_arg(args::sfpu_two_pass_reciprocal);
+#endif
 
     constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
     constexpr uint32_t num_tiles_input_mask = get_arg(args::num_tiles_input_mask);
@@ -162,7 +183,6 @@ void kernel_main() {
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
     constexpr bool enable_fp32_reconfig = get_arg(args::enable_fp32_reconfig) != 0;
     constexpr bool sfpu_two_pass_l1_replay = get_arg(args::sfpu_two_pass_l1_replay) != 0;
-    const uint32_t sfpu_two_pass_reciprocal = get_arg(args::sfpu_two_pass_reciprocal);
     constexpr uint32_t dfb_eps_id = dfb::eps;
 #ifdef FUSE_GAMMA
     constexpr uint32_t dfb_gamma_id = dfb::gamma;

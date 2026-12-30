@@ -9,6 +9,7 @@
 #include <cstdint>
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 constexpr uint32_t stick_size = get_arg(args::stick_size);
 
@@ -25,11 +26,17 @@ void kernel_main() {
     const uint32_t t_front_pad_stick_offset = get_arg(args::t_front_pad_stick_offset);
     const bool do_masking = (logical_h > 0);
 
-    // Per-core runtime args (only work distribution — truly unique per core)
-    const uint32_t total_rows_start = get_arg(args::total_rows_start);
-    const uint32_t rows_count = get_arg(args::rows_count);
-    const uint32_t zero_fill_start = get_arg(args::zero_fill_start);
-    const uint32_t zero_fill_count = get_arg(args::zero_fill_count);
+    // This core's rows and its share of the T front padding's zero sticks, each split over the
+    // local-copy cores as the host splits them (runtime_length.hpp), by the core's index, fixed
+    // when the program is built.
+    const uint32_t local_core_index = get_arg(args::local_core_index);
+    const uint32_t num_local_cores = get_arg(args::num_local_cores);
+    const auto [total_rows_start, rows_end] =
+        ttnn::runtime_length::balanced_range(local_core_index, get_arg(args::local_copy_units), num_local_cores);
+    const uint32_t rows_count = rows_end - total_rows_start;
+    const auto [zero_fill_start, zero_fill_end] =
+        ttnn::runtime_length::balanced_range(local_core_index, t_front_pad_stick_offset, num_local_cores);
+    const uint32_t zero_fill_count = zero_fill_end - zero_fill_start;
 
     const auto dst_accessor = TensorAccessor(tensor::output);
 

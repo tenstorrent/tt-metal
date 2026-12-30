@@ -8,6 +8,7 @@
 #include <cstdint>
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 constexpr uint32_t stick_size = get_arg(args::stick_size);
 
@@ -18,9 +19,11 @@ void kernel_main() {
     const uint32_t num_sticks_to_read = get_arg(args::num_sticks_to_read);
     const uint32_t num_sticks_per_halo_dim = get_arg(args::num_sticks_per_halo_dim);
 
-    // Per-core runtime args (only work distribution — truly unique per core)
-    const uint32_t total_rows_start = get_arg(args::total_rows_start);
-    const uint32_t rows_count = get_arg(args::rows_count);
+    // This core's rows: the rows to copy split over the local-copy cores as the host splits them
+    // (runtime_length.hpp), by the core's index, fixed when the program is built.
+    const auto [total_rows_start, rows_end] = ttnn::runtime_length::balanced_range(
+        get_arg(args::local_core_index), get_arg(args::local_copy_units), get_arg(args::num_local_cores));
+    const uint32_t rows_count = rows_end - total_rows_start;
 
     uint32_t read_size = stick_size;
     const auto src_accessor = TensorAccessor(tensor::input);

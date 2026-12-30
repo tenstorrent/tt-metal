@@ -18,7 +18,6 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
-#include <array>
 #include <utility>
 #include <optional>
 #include <set>
@@ -201,15 +200,19 @@ NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
     return values;
 }
 
-// Returns the local-copy args {unit_offset, units, fill_offset, fill_count} of
-// core i of num_cores. The units are the rows to copy and the fill the T front
-// padding's zero sticks, each split evenly over the cores. The reader takes the
-// first two.
-std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, uint32_t num_cores, uint32_t i) {
-    using ttnn::runtime_length::balanced_range;
-    const auto [units_start, units_end] = balanced_range(i, v.local_copy_units, num_cores);
-    const auto [fill_start, fill_end] = balanced_range(i, v.t_front_pad_stick_offset, num_cores);
-    return {units_start, units_end - units_start, fill_start, fill_end - fill_start};
+// The local-copy kernels' place in the work split, on the cores in local_cores, once at program
+// creation. Every core the kernels run on gets an index, including cores with no work.
+void set_local_copy_core_args(
+    ProgramRunArgs::KernelRunArgs& reader,
+    ProgramRunArgs::KernelRunArgs& writer,
+    const std::vector<CoreCoord>& local_cores) {
+    const auto num_local_cores = static_cast<uint32_t>(local_cores.size());
+    for (auto* kernel : {&reader, &writer}) {
+        kernel->common_runtime_arg_values["num_local_cores"] = num_local_cores;
+        for (uint32_t i = 0; i < num_local_cores; ++i) {
+            AddRuntimeArgsForNode(kernel->runtime_arg_values, local_cores[i], {{"local_core_index", i}});
+        }
+    }
 }
 
 // These functions write the shape values to each kernel's run args. The
@@ -251,35 +254,23 @@ void set_h_shape_args(
     }
 }
 
-// The local-copy kernels, on the cores in local_cores.
+// The local-copy kernels. Each core splits the rows to copy, and the writer also the T front
+// padding's zero sticks, over the cores by its index (runtime_length.hpp).
 void set_local_copy_shape_args(
     ProgramRunArgs::KernelRunArgs& reader,
     ProgramRunArgs::KernelRunArgs& writer,
-    const std::vector<CoreCoord>& local_cores,
     const NeighborPadShapeRuntimeArgs& v) {
     reader.common_runtime_arg_values["input_halo_dim_size"] = v.input_halo_dim_size;
     reader.common_runtime_arg_values["num_sticks_to_read"] = v.num_sticks_per_halo_dim;
     reader.common_runtime_arg_values["num_sticks_per_halo_dim"] = v.num_sticks_per_halo_dim;
+    reader.common_runtime_arg_values["local_copy_units"] = v.local_copy_units;
     writer.common_runtime_arg_values["input_halo_dim_size"] = v.input_halo_dim_size;
     writer.common_runtime_arg_values["output_halo_dim_size"] = v.output_halo_dim_size;
     writer.common_runtime_arg_values["num_sticks_to_read"] = v.num_sticks_per_halo_dim;
     writer.common_runtime_arg_values["num_sticks_per_halo_dim"] = v.output_num_sticks_per_halo_dim;
     writer.common_runtime_arg_values["device_h_offset"] = v.mask_device_h_offset;
     writer.common_runtime_arg_values["t_front_pad_stick_offset"] = v.t_front_pad_stick_offset;
-    // Every core the kernels run on gets its work split, including cores with no work.
-    const uint32_t num_local_cores = local_cores.size();
-    for (uint32_t i = 0; i < num_local_cores; ++i) {
-        const auto work = local_copy_work(v, num_local_cores, i);
-        AddRuntimeArgsForNode(
-            reader.runtime_arg_values, local_cores[i], {{"total_rows_start", work[0]}, {"rows_count", work[1]}});
-        AddRuntimeArgsForNode(
-            writer.runtime_arg_values,
-            local_cores[i],
-            {{"total_rows_start", work[0]},
-             {"rows_count", work[1]},
-             {"zero_fill_start", work[2]},
-             {"zero_fill_count", work[3]}});
-    }
+    writer.common_runtime_arg_values["local_copy_units"] = v.local_copy_units;
 }
 
 // The W fabric kernels, for 2D padding.
@@ -826,9 +817,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
             .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"}},
             .compile_time_args = {{"stick_size", page_size}},
             .runtime_arg_schema =
-                {.runtime_arg_names = {"total_rows_start", "rows_count"},
+                {.runtime_arg_names = {"local_core_index"},
                  .common_runtime_arg_names =
-                     {"stick_start_id", "input_halo_dim_size", "num_sticks_to_read", "num_sticks_per_halo_dim"}},
+                     {"stick_start_id",
+                      "input_halo_dim_size",
+                      "num_sticks_to_read",
+                      "num_sticks_per_halo_dim",
+                      "num_local_cores",
+                      "local_copy_units"}},
             .hw_config = ttnn::create_reader_datamovement_config(),
         });
         spec.kernels.push_back(KernelSpec{
@@ -842,7 +838,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
             .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}},
             .compile_time_args = {{"stick_size", page_size}},
             .runtime_arg_schema =
-                {.runtime_arg_names = {"total_rows_start", "rows_count", "zero_fill_start", "zero_fill_count"},
+                {.runtime_arg_names = {"local_core_index"},
                  .common_runtime_arg_names =
                      {"stick_start_id",
                       "input_halo_dim_size",
@@ -852,7 +848,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
                       "num_sticks_per_halo_dim",
                       "logical_h",
                       "device_h_offset",
-                      "t_front_pad_stick_offset"}},
+                      "t_front_pad_stick_offset",
+                      "num_local_cores",
+                      "local_copy_units"}},
             .hw_config = ttnn::create_writer_datamovement_config(),
         });
         spec.scratchpads.push_back(ScratchpadSpec{.unique_id = ZERO_STICK, .size_per_node = page_size});
@@ -882,12 +880,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
             {"t_front_pad_stick_offset", t_front_pad_stick_offset},
         };
 
-        // Distribute work evenly across local-copy cores and set per-core runtime args
-        set_local_copy_shape_args(
+        // Each local-copy core gets its index here, and the kernels split the work evenly by it
+        set_local_copy_core_args(
             local_reader_run_args,
             local_writer_run_args,
-            corerange_to_cores(local_copy_cores, std::nullopt, /*row_wise=*/true),
-            shape_values);
+            corerange_to_cores(local_copy_cores, std::nullopt, /*row_wise=*/true));
+        set_local_copy_shape_args(local_reader_run_args, local_writer_run_args, shape_values);
         run_args.kernel_run_args.push_back(std::move(local_reader_run_args));
         run_args.kernel_run_args.push_back(std::move(local_writer_run_args));
     }
@@ -1193,11 +1191,7 @@ ProgramRunArgs NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
         if (!layout.local_copy_cores.empty()) {
             KernelRunArgs local_reader{.kernel = KernelSpecName{LOCAL_READER_KERNEL}};
             KernelRunArgs local_writer{.kernel = KernelSpecName{LOCAL_WRITER_KERNEL}};
-            set_local_copy_shape_args(
-                local_reader,
-                local_writer,
-                corerange_to_cores(layout.local_copy_cores, std::nullopt, /*row_wise=*/true),
-                values);
+            set_local_copy_shape_args(local_reader, local_writer, values);
             run_args.kernel_run_args.push_back(std::move(local_reader));
             run_args.kernel_run_args.push_back(std::move(local_writer));
         }
