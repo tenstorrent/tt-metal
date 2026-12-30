@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -928,6 +930,19 @@ class WanPipeline(PipelineAPIMixin):
         self._last_cache_runners = runners
         return runners
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _releasing_cache_runners(runners: list[ExpertCacheRunner] | None, *, new_size: bool) -> Iterator[None]:
+        """Drops what the call's cache runners hold for it when the denoising loop ends, also when
+        it raises: the inputs the untraced pieces keep, and for a new size the runners' buffers."""
+        try:
+            yield
+        finally:
+            for runner in runners or []:
+                runner.release_untraced_inputs()
+                if new_size:
+                    runner.release_buffers()
+
     def cache_summary(self) -> list[dict[str, object]]:
         """DBCache statistics (cached steps, residual diffs, optional profile) per expert for the most recent call."""
         out = []
@@ -1129,12 +1144,19 @@ class WanPipeline(PipelineAPIMixin):
         latent_frames, latent_height, latent_width = latents.shape[2], latents.shape[3], latents.shape[4]
         prepared_prompts = [False, False]
 
-        with tqdm.tqdm(total=num_inference_steps) as progress_bar:
+        with (
+            self._releasing_cache_runners(cache_runners, new_size=new_size),
+            tqdm.tqdm(total=num_inference_steps) as progress_bar,
+        ):
             for i, t in enumerate(timesteps):
                 warmup_t2 = i == 1 and len(timesteps) == 2  # Ensure transformer_2 is also warmed up
 
                 # 0=> wan2.1 or high-noise stage in wan2.2 (transformer) | 1=> low-noise stage in wan2.2 (transformer_2)
                 transformer_idx = 0 if (t >= boundary_timestep) and not warmup_t2 else 1
+                if new_size and cache_runners is not None and transformer_idx == 1:
+                    # The high-noise expert doesn't run again in this call, so its runner's
+                    # buffers go now rather than at the end, which keeps the call's peak lower.
+                    cache_runners[0].release_buffers()
                 self._prepare_transformer(transformer_idx)
                 ts = self.transformer_states[transformer_idx]
                 if not prepared_prompts[transformer_idx]:
@@ -1246,10 +1268,6 @@ class WanPipeline(PipelineAPIMixin):
                 on_event(DenoiseStep(step=i + 1, total=num_inference_steps, sigma=self._solver.sigmas[i]))
 
         self._current_timestep = None
-        for runner in cache_runners or []:
-            runner.release_untraced_inputs()
-            if new_size:
-                runner.release_buffers()
 
         sp_axis = ts.model.parallel_config.sequence_parallel.mesh_axis
         if self._max_tokens is None:
