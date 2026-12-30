@@ -2230,6 +2230,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             act_mode="fused",
             batch_shard_axis=batch_shard_axis,
         )
+        # The lengths `_warm_audio_decode` compiles; a frame count between them decodes at the next one's total.
+        self._audio_decoder.warm_latent_lengths = tuple(latents.shape[-1] for latents in self._audio_warm_inputs())
 
     def _audio_decoder_spec(self) -> dict:
         decoder = self._audio_decoder
@@ -3126,6 +3128,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ):
             with self._audio_ccl_transient():
                 decoder(latents)
+                # One latent short of a warmed length decodes at that length's total with the runtime tail
+                # (`MiniMaxH3AudioDecoder._runtime_total`), which compiles the tail's own programs there.
+                if latents.shape[-1] - 1 not in decoder.warm_latent_lengths:
+                    decoder(latents[..., :-1])
         self._host_log(f"audio decode warmed: +{self.mesh_device.num_program_cache_entries() - before} programs")
 
     def _capture_audio(self, trace_audio: bool) -> None:

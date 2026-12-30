@@ -103,6 +103,9 @@ class MiniMaxH3AudioDecoder(Module):
                     f"mesh axis {batch_shard_axis} has length {mesh_shape[batch_shard_axis]}; nothing to shard"
                 )
         self._pad_masks: dict = {}
+        # Latent lengths whose programs were compiled at their own padding; the pipeline sets them after its
+        # warm-up. Other lengths decode at the padded total of the next one (`_runtime_total`).
+        self.warm_latent_lengths: tuple[int, ...] = ()
 
         # H3's audio channel schedule differs from LTX's at both ends, so every conv misses
         # _FP32_BLOCKINGS. Seed stubs before any conv is built; see that module for why stubs.
@@ -177,7 +180,8 @@ class MiniMaxH3AudioDecoder(Module):
         _, channels, _ = latents_BCT.shape
         assert channels == self.latent_channels, f"expected {self.latent_channels} latent channels, got {channels}"
         x = latents_BCT.transpose(1, 2).float().contiguous()
-        t_pad = self.decoder.t_pad_for(x.shape[1])
+        runtime_total = None if traced else self._runtime_total(x.shape[1])
+        t_pad = self.decoder.t_pad_for(x.shape[1]) if runtime_total is None else runtime_total - x.shape[1]
         if t_pad:
             x = torch.nn.functional.pad(x, (0, 0, 0, t_pad))
         if self.batch_shard_axis is None:
@@ -186,14 +190,41 @@ class MiniMaxH3AudioDecoder(Module):
             x_dev = self._upload_batch_sharded(x)
             self.decoder.batch_shard = (self.batch_shard_axis, x.shape[0])
         projected_dev = self.dec_in_proj(x_dev)
-        if t_pad:
-            projected_dev = ttnn.multiply(projected_dev, self._pad_row_mask(x.shape[1], t_pad))
-        return self.decoder.forward_device_BTC(
-            projected_dev,
-            t_pad=t_pad,
-            traced=traced,
-            trace_key=tuple(latents_BCT.shape),
-        )
+        if runtime_total is None:
+            if t_pad:
+                projected_dev = ttnn.multiply(projected_dev, self._pad_row_mask(x.shape[1], t_pad))
+            return self.decoder.forward_device_BTC(
+                projected_dev,
+                t_pad=t_pad,
+                traced=traced,
+                trace_key=tuple(latents_BCT.shape),
+            )
+        # A length that wasn't warmed: the masks are built for this call only, and the tail fixes take the
+        # form whose programs follow the padded total alone.
+        mask = self._row_mask(x.shape[1], t_pad)
+        projected_dev = ttnn.multiply(projected_dev, mask)
+        ttnn.deallocate(mask)
+        self.decoder.runtime_tail = True
+        try:
+            return self.decoder.forward_device_BTC(projected_dev, t_pad=t_pad)
+        finally:
+            self.decoder.runtime_tail = False
+            self.decoder.release_runtime_masks()
+
+    def _runtime_total(self, num_latents: int) -> int | None:
+        """The padded total to decode ``num_latents`` at, or None for the usual per-length padding.
+
+        A length in ``warm_latent_lengths`` keeps its own padding and programs. Any other length is padded
+        to the smallest total a warmed length pads to that holds it, so the convolutions reuse that
+        length's programs, and the pad tail is fixed with `_set_tpad_tail_runtime`. Then the real rows
+        see the same values as at their own total, and the extra pad is cropped from the waveform.
+        """
+        if not self.warm_latent_lengths or num_latents in self.warm_latent_lengths:
+            return None
+        if self.parallel_config is None or self.parallel_config.factor <= 1 or self.batch_shard_axis is None:
+            return None
+        totals = sorted(n + self.decoder.t_pad_for(n) for n in self.warm_latent_lengths)
+        return next((total for total in totals if total > num_latents), None)
 
     def _upload_batch_sharded(self, x_BTC: torch.Tensor) -> ttnn.Tensor:
         """Mesh row r: batch r % B."""
@@ -215,11 +246,14 @@ class MiniMaxH3AudioDecoder(Module):
         key = (t_total, t_pad)
         mask = self._pad_masks.get(key)
         if mask is None:
-            m = torch.ones(1, t_total, 1, dtype=torch.float32)
-            m[:, t_total - t_pad :, :] = 0.0
-            mask = ttnn.from_torch(m, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype)
+            mask = self._row_mask(t_total, t_pad)
             self._pad_masks[key] = mask
         return mask
+
+    def _row_mask(self, t_total: int, t_pad: int) -> ttnn.Tensor:
+        m = torch.ones(1, t_total, 1, dtype=torch.float32)
+        m[:, t_total - t_pad :, :] = 0.0
+        return ttnn.from_torch(m, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype)
 
     def _t_padding(self, num_frames: int) -> int:
         """T padding needed for tile-aligned per-chip shards; zero when unsharded."""
