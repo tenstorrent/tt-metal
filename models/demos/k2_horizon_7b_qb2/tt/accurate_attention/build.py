@@ -134,7 +134,13 @@ def prepare_decode_kernel():
     )
     kernel = replace_checked(
         kernel,
-        "reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(\n"
+        "reduce_c<\n"
+        "                    PoolType::SUM,\n"
+        "                    ReduceDim::REDUCE_ROW,\n"
+        "                    cb_qk_im,\n"
+        "                    cb_identity_scale_in,\n"
+        "                    Sq_chunk_t,\n"
+        "                    stats_vector_mode>(\n"
         "                    cb_cur_sum, cb_cur_sum, Sk_chunk_t_dynamic, false);\n",
         "k2d_row_sum<Sq_chunk_t>(cb_qk_im, tt::CBIndex::c_11, cb_cur_sum, Sk_chunk_t_dynamic);\n",
         1,
