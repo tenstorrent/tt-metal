@@ -23,7 +23,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import (
     NORM_EPS,
-    block_file,
+    block_name,
     chunked_attention,
     encoder_steps,
     to_fp32,
@@ -44,7 +44,7 @@ def test_encoder_steps_match_encoder(config, reference):
         # Resuming at block 1 from block 0's output gives the same result.
         resumed = dict(encoder_steps(reference, steps["block_00"], grid_thws, start=1))
 
-    blocks = [block_file(i)[:-3] for i in range(config.num_hidden_layers)]
+    blocks = [block_name(i) for i in range(config.num_hidden_layers)]
     assert list(steps) == blocks + ["final_layernorm", "mm_projector"]
     assert torch.equal(steps["final_layernorm"], expected)
     assert torch.equal(resumed["final_layernorm"], expected)

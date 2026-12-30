@@ -5,6 +5,7 @@ target_link_libraries(
     distributed_buffer_rw
     PUBLIC
         tt_metal
+        ProgrammingExamples::Common
         pthread
 )
 

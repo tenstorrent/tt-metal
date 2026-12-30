@@ -64,7 +64,7 @@ CHECK_CATEGORY = {
     "pcie_enum_count_after_tests": "pcie",
     "firmware_reads": "firmware",  # read in the tests phase, but no stress test
 }
-STRESS_PHASES = {"tests", "retest"}
+STRESS_PHASES = {"tests", "retest", "didt"}
 # A stress test that ran no test cases tested nothing (executed=0). The galaxy
 # load's bus-bar steps count none: each runs one program, so a PASS or FAIL ran.
 BUSBAR_STEP_PREFIX = "busbar_"
