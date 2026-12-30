@@ -302,7 +302,7 @@ def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
 
 def _check_paired_keys_trace_replay(shape, expect_error):
     """A query sees only completed pairs across striped K, including after a shorter replay."""
-    from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+    from tt_py_test_utils_common.measure.accuracy import assert_equal
 
     ranks = shape[0] * shape[1]
     tokens = 160 * ranks
