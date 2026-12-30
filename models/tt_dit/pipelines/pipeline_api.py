@@ -29,7 +29,6 @@ class _Pipeline(Protocol[_R_co]):
         seed: int,
         traced: bool,
         on_event: PipelineEventCallback | None,
-        **kwargs: Any,
     ) -> _R_co:
         ...
 
