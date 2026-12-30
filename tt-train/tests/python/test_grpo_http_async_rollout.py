@@ -340,9 +340,7 @@ def test_async_http_rollout_client_missing_weight_version_raises(expect_error):
 
 
 @pytest.mark.requires_device
-def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failure_on_device(
-    tmp_path, expect_error
-):
+def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failure_on_device(tmp_path, expect_error):
     device = ttml.autograd.AutoContext.get_instance().get_device()
     state_lock = threading.Lock()
     state: Dict[str, Any] = {
@@ -533,12 +531,9 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
             state["fail_commit_versions"].add(9)
         async_client.send_weights(w3, version=3)
 
-        # Wait until next send_weights or pop surfaces the background commit failure.
-        deadline = time.monotonic() + 5.0
+        # Next send_weights synchronously joins v=3 and surfaces the background commit failure.
         with expect_error(RuntimeError, "background weight sync failed"):
-            while time.monotonic() < deadline:
-                async_client.send_weights(w3, version=4)
-                time.sleep(0.05)
+            async_client.send_weights(w3, version=4)
 
         src.close()
         assert sender.send_pads == {}
@@ -576,3 +571,49 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=5.0)
+
+
+def test_http_rollout_client_mixed_versions_check_version_match_false():
+    lock = threading.Lock()
+    wire_versions = iter([7, 9, 8, 9])
+
+    class _MixedVersionHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            _ = self.rfile.read(n)
+            with lock:
+                wv = next(wire_versions)
+            body = json.dumps(
+                {
+                    "output_ids": [10, 11],
+                    "meta_info": {"output_token_logprobs": [[-0.1, 10], [-0.2, 11]], "weight_version": wv},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, thr, base_url = _start_server(_MixedVersionHandler)
+    try:
+        client = HttpRolloutClient(
+            worker_url=base_url,
+            num_generations=2,
+            max_completion_length=4,
+            request_timeout_s=5.0,
+        )
+        client._version_offset = 5
+        comps, lps, batch_ver, mask = client.remote_generate(
+            [[1, 2], [3, 4]], check_version_match=False, daemon_threads=True
+        )
+        assert len(comps) == 4
+        assert len(lps) == 4
+        assert batch_ver == 2  # min(7-5, 9-5, 8-5, 9-5) = 2
+        assert mask is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)

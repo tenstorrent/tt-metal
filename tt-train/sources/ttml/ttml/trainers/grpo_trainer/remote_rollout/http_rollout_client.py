@@ -30,6 +30,7 @@ Error recovery:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -155,7 +156,7 @@ class HttpRolloutClient:
         )
 
     def remote_generate(
-        self, prompts: List[List[int]], *, check_version_match: bool = True
+        self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
     ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
         """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``.
 
@@ -165,21 +166,57 @@ class HttpRolloutClient:
         between concurrent requests), returns ``min(logical_versions)`` as a
         conservative staleness bound while still requiring every response to
         carry a valid integer ``weight_version``.
+
+        When ``daemon_threads`` is ``True`` (used by async rollout producers),
+        generation requests run on daemon ``threading.Thread`` instances bounded
+        by ``max_workers`` rather than ``ThreadPoolExecutor`` so interpreter exit
+        never hangs waiting on an in-flight request against a paused worker.
         """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
             return [], [], self._last_logical_version, None
 
-        pool = ThreadPoolExecutor(max_workers=min(total, self._max_workers))
-        futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
-        try:
-            results = [f.result() for f in futures]
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+        max_workers = min(total, self._max_workers)
+        if daemon_threads:
+            sem = threading.Semaphore(max_workers)
+            results_buf: List[Optional[Tuple[List[int], List[float], int, Optional[List[float]]]]] = [None] * total
+            errors: List[Optional[BaseException]] = [None] * total
+
+            def _run(idx: int, prompt_ids: List[int]) -> None:
+                try:
+                    with sem:
+                        results_buf[idx] = self._generate_one(prompt_ids)
+                except BaseException as exc:  # noqa: BLE001
+                    errors[idx] = exc
+
+            threads = [
+                threading.Thread(
+                    target=_run,
+                    args=(idx, p),
+                    name=f"http-rollout-gen-{idx}",
+                    daemon=True,
+                )
+                for idx, p in enumerate(repeated_prompts)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for err in errors:
+                if err is not None:
+                    raise err
+            results = [r for r in results_buf if r is not None]
         else:
-            pool.shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
+            try:
+                results = [f.result() for f in futures]
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
