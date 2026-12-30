@@ -419,6 +419,20 @@ def test_dcp_checkpointing_rotate_uncommits_index_before_removing_shards_and_log
     assert not old.exists()
     assert any("failed to remove" in r.getMessage() for r in caplog.records)
 
+    # If unlinking index.json fails with OSError, rmtree must NOT run (never delete shards beneath a live index.json).
+    perm_dir = tmp_path / "perm_rot"
+    perm_dir.mkdir()
+    locked = _write_dcp_dir(perm_dir, dcp.step_dir_name(1))
+    _write_dcp_dir(perm_dir, dcp.step_dir_name(2))
+    rmtree_called: list[str] = []
+    monkeypatch.setattr(os, "unlink", lambda _p, *a, **kw: (_ for _ in ()).throw(PermissionError("locked")))
+    monkeypatch.setattr(shutil, "rmtree", lambda p, *a, **kw: rmtree_called.append(str(p)))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        DcpCheckpointing(keep_last=1)._rotate(str(perm_dir), None)
+    assert not rmtree_called and dcp.is_complete(str(locked))
+    assert any("failed to unlink" in r.getMessage() for r in caplog.records)
+
 
 def _fake_job_provider():
     return SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)

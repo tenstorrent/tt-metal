@@ -206,6 +206,7 @@ def _remove_dcp_dir(path: str) -> None:
         pass
     except OSError as error:
         logger.warning("failed to unlink %s during checkpoint rotation: %s", index_path, error)
+        return
 
     def _on_error(_func, target, exc_info) -> None:
         logger.warning("failed to remove %s during checkpoint rotation: %s", target, exc_info[1])
