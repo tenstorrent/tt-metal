@@ -85,10 +85,13 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
     assert "meta-llama/Llama-3.1-8B-Instruct" in model_ids
     assert "meta-llama/Llama-3.1-8B-Instruct" in registered_components()["trainable_models"]
     names = {preset.name for preset in presets()}
-    llama_8b = {
-        f"llama-3.1-8b-instruct/sft-{name}-1k" for name in ("p150-lora", "p300-lora", "p300x2-lora", "p300x2-full")
+    llama_8b_meshes = {
+        "llama-3.1-8b-instruct/sft-p150-lora-1k": ([1, 1], False, False),
+        "llama-3.1-8b-instruct/sft-p300-lora-1k": ([1, 2], True, False),
+        "llama-3.1-8b-instruct/sft-p300x2-lora-1k": ([1, 4], True, False),
+        "llama-3.1-8b-instruct/sft-p300x2-full-1k": ([1, 4], False, True),
     }
-    assert llama_8b <= names
+    assert set(llama_8b_meshes) <= names
     from ttml.jobs.presets import builtin_presets_dir
 
     builtin_root = str(builtin_presets_dir())
@@ -105,6 +108,13 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
         )
         settings = read_config(apply_preset(preset, job))
         assert list(settings.device.mesh_shape) == list(preset.device_config["mesh_shape"]), preset.name
+        if preset.name in llama_8b_meshes:
+            exp_shape, exp_tp, exp_fsdp = llama_8b_meshes[preset.name]
+            assert (list(settings.device.mesh_shape), settings.device.enable_tp, settings.device.enable_fsdp) == (
+                exp_shape,
+                exp_tp,
+                exp_fsdp,
+            ), preset.name
         assert settings.model.provider == "hf", preset.name
         assert settings.model.runner_type == preset.runner_type, preset.name
         assert settings.optimizer["type"] == "AdamW", preset.name

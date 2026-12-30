@@ -342,8 +342,9 @@ and that the model's `hf_config` matches its checkpoint. Nightly CI currently ru
 
 | Preset | Mesh | `max_sequence_length` | CI hardware status |
 |---|---|---|---|
-| `llama-3.1-8b-instruct/sft-p150-lora-1k` | one chip | 1024 | Verified (`bh_p150b_civ2` nightly e2e) |
-| `llama-3.1-8b-instruct/sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024 | Schema-tested (pending `p300`/`p300x2` e2e leg) |
+| `llama-3.1-8b-instruct/sft-p150-lora-1k` | 1 chip | 1024 | Verified (`bh_p150b_civ2` nightly e2e) |
+| `llama-3.1-8b-instruct/sft-p300-lora-1k` | 2 chips, TP | 1024 | Schema-tested (pending `p300` e2e leg) |
+| `llama-3.1-8b-instruct/sft-p300x2-lora-1k` | 4 chips, TP | 1024 | Schema-tested (pending `p300x2` e2e leg) |
 | `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024 | Schema-tested (pending `p300x2` e2e leg) |
 
 All of them run `memory_efficient` (gradient checkpointing).
