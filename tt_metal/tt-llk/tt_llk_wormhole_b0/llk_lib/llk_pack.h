@@ -284,13 +284,15 @@ inline void _llk_pack_mop_config_(
  * Used to switch the packer to a new data format without a full HW re-configure.
  *
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam src_formats: Formats pack_src_format can take, see @ref data_format_set.
+ * @tparam dst_formats: Formats pack_dst_format can take, see @ref data_format_set.
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param tile_size: Size of one output tile in bytes.
  * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  * @param partial_face: True if packing a partial (sub-face-row) face.
  */
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
 inline void _llk_pack_reconfig_data_format_(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -301,8 +303,11 @@ inline void _llk_pack_reconfig_data_format_(
     LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_reconfig_data_format_", tensor_shape);
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(may_contain_format(src_formats, static_cast<DataFormat>(pack_src_format)), "pack_src_format is not in src_formats");
+    LLK_ASSERT(may_contain_format(dst_formats, static_cast<DataFormat>(pack_dst_format)), "pack_dst_format is not in dst_formats");
 
-    reconfig_packer_data_format<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, tile_size, tensor_shape, partial_face);
+    reconfig_packer_data_format<is_fp32_dest_acc_en, src_formats, dst_formats>(
+        pack_src_format, pack_dst_format, tile_size, tensor_shape, partial_face);
 }
 
 /**

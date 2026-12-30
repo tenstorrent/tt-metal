@@ -315,21 +315,21 @@ inline void _llk_unpack_tilize_(
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce: Clear SrcA to zero before unpacking for a reduce fused with tilize.
  * @param tensor_shape: Operand A tile geometry. A tile one face wide (num_faces_c_dim == 1) unpacks a
- *        single face per MOP run. With zero_srcA only a single-face tile may be one face wide: the
- *        zero_srcA MOP covers the whole tile in one run, so it cannot be run once per face.
+ *        single face per MOP run.
  */
 template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
 inline void _llk_unpack_tilizeA_B_mop_config_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    // Workaround: zero_srcA hangs on Wormhole (unpack finishes, math never starts). See #69177.
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole: it hangs (see #69177).");
     // No LLK_VALIDATE_TENSOR_SHAPE_UNPACK on the tilizeA_B path: ttnn pool runs production shapes
     // (operand A min(kh*kw,16)x32, operand B a 1x32 scalar CB) that no tt-llk test exercises.
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool narrow_tile        = (tensor_shape.num_faces_c_dim == 1);
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    LLK_ASSERT(!(zero_srcA && narrow_tile && num_faces > 1), "tilizeA_B with zero_srcA supports a narrow tile only when it has a single face");
     static constexpr std::uint32_t unpack_srca =
         TT_OP_UNPACR(p_srcs::SrcA, (zero_srcA ? 0b010001 : 0b1), 0, 0, 0, 1, (zero_srcA ? 0 : 1), p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t unpack_srcb = TT_OP_UNPACR(
@@ -390,14 +390,13 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const ckernel::TensorShape tensor_
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce: Clear SrcA to zero before unpacking for a reduce fused with tilize.
  * @param unpack_src_format: Source data format of operand A in L1.
  * @param unpack_dst_format: Destination data format operand A is converted to.
  * @param ct_dim: Number of column tiles in the block, used to size the column stride.
  * @param tensor_shape_a: Operand A tile geometry. Supported: 32x32, 16x32, 32x16, 16x16, and
- *        1/2/4/8x32 (face_r_dim < 16 only with one row of two faces). With zero_srcA only a single-face
- *        tile may be one face wide; see @ref _llk_unpack_tilizeA_B_mop_config_.
+ *        1/2/4/8x32 (face_r_dim < 16 only with one row of two faces).
  * @param tensor_shape_b: Operand B tile geometry; only its face_r_dim is used.
  * @note Asserts operand A face_r_dim < 16 only on 1/2/4/8x32.
  * @note Call @ref _llk_unpack_tilizeA_B_uninit_ after this function to revert the config it writes.
@@ -411,6 +410,8 @@ inline void _llk_unpack_tilizeA_B_init_(
     const ckernel::TensorShape tensor_shape_a = ckernel::DEFAULT_TENSOR_SHAPE,
     const ckernel::TensorShape tensor_shape_b = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    // Workaround: zero_srcA hangs on Wormhole (unpack finishes, math never starts). See #69177.
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole: it hangs (see #69177).");
     const std::uint32_t num_faces       = tensor_shape_a.total_num_faces();
     const bool narrow_tile              = (tensor_shape_a.num_faces_c_dim == 1);
     const std::uint32_t unpA_face_r_dim = tensor_shape_a.face_r_dim;
@@ -454,11 +455,11 @@ inline void _llk_unpack_tilizeA_B_init_(
 /**
  * @brief Tilize operand A and unpack operand B, face by face, into SrcA and SrcB.
  *
- * Loops over the faces, computing each face's SrcA L1 address, optionally clearing SrcA to
- * zero, unpacking the SrcB face, then unpacking the face's rows into SrcA (row by row via the MOP)
+ * Loops over the faces, computing each face's SrcA L1 address, unpacking the SrcB face,
+ * then unpacking the face's rows into SrcA (row by row via the MOP)
  * and setting data-valid, synchronizing through the unpack semaphore each iteration.
  *
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @param unpA_src_format: Source data format of operand A in L1.
  * @param base_address_a: L1 base address of operand A's tile buffer.
  * @param address_b: L1 address of operand B's face data.
@@ -477,6 +478,8 @@ inline void _llk_unpack_tilizeA_B_(
     std::uint32_t block_ct_dim,
     const ckernel::TensorShape tensor_shape_a = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    // Workaround: zero_srcA hangs on Wormhole (unpack finishes, math never starts). See #69177.
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole: it hangs (see #69177).");
     LLK_ASSERT(
         tensor_shape_a.total_num_faces() == 1 || tensor_shape_a.total_num_faces() == 2 || tensor_shape_a.total_num_faces() == 4,
         "num_faces must be 1, 2, or 4");

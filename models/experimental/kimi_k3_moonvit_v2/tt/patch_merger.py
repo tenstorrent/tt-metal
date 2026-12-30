@@ -6,28 +6,27 @@
 
 Each 2x2 window of patches becomes one token of the window's four patches concatenated, in
 (row, column) order, averaged over the frames of a video chunk (t of them; with one still image, t = 1
-and the mean is a no-op). The rows arrive in window order (`host_prep.to_window_order`): a window is
+and the mean is a no-op). The rows arrive in window order (`tests.host_prep.to_window_order`): a window is
 4t consecutive rows, its four patches in frame 0, then frame 1, and so on. So the merge is a reshape
 on each device to one row per window of its t merged tokens side by side, then the mean of those t
 slices: no collective, and the output is in the reference's token order.
 
 The reshape runs on row-major rows: the input is untilized into L1, reshaped there, and tilized
-back, which gives the same output as a reshape of the tiled tensor and was faster on one chip at the
-production shape.
+back, which gives the same output as a reshape of the tiled tensor.
 
 The mean adds the t slices in fp32 and scales by 1/t into bf16, as the reference's bf16 `mean`
 accumulates in fp32 and rounds once. The fp32 slices and sums sit in L1. t is a Python int, part of the
 op sequence: each t runs its own programs, so a trace serves one t.
 
-Each device's share of `max_patches` must be a whole number of 32-row tiles of merged rows for t
-(`resolve_parallel` checks t = 1, `forward` checks t; `model_config.RING_ROW_MULTIPLE` holds every t
-of a chunk).
+Each device's share of a bucket must be a whole number of 32-row tiles of merged rows for every t the
+bucket serves (`bucket_config.bucket_length_multiple`; `resolve_parallel` checks the buckets, `forward` its input).
 """
 
 from __future__ import annotations
 
 import ttnn
 
+from .bucket_config import TILE_SIZE
 from .model_config import MoonViTConfig
 from .module import Module
 
@@ -37,15 +36,17 @@ class TT_Patch_Merger(Module):
         super().__init__()
         self.config = config
 
-    def forward(self, x: ttnn.Tensor, frames: int = 1) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, frames: int) -> ttnn.Tensor:
         """[1, 1, S/sp, hidden] in window order, `frames` frames per window -> [1, 1, S/(4*frames*sp), 4*hidden],
         bf16. `x` is left allocated: the caller owns it."""
         *batch, rows, _ = x.shape
         group = self.config.merge_area * frames
         if not 1 <= frames <= self.config.pos_emb_time:
             raise ValueError(f"frames={frames}: a grid has 1 to {self.config.pos_emb_time}")
-        if rows % (group * 32):
-            raise ValueError(f"{rows} rows per device do not merge into 32-row tiles of {frames}-frame windows")
+        if rows % (group * TILE_SIZE):
+            raise ValueError(
+                f"{rows} rows per device do not merge into {TILE_SIZE}-row tiles of {frames}-frame windows"
+            )
         width = self.config.merged_dim
         merged_rows = rows // group
         row_major = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)

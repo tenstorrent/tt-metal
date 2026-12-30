@@ -35,14 +35,14 @@ void kernel_main() {
 
             tile_regs_acquire();
             tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-            copy_tile(in_id, /*tile_index=*/0, /*dst_index=*/0);
+            copy_tile(in_id, /*in_tile_index=*/0, /*dst_tile_index=*/0);
             tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             tile_regs_commit();
             tile_regs_wait();
             tile_regs_borrow<DstClient::PACK, DstClient::SFPU>();
-            ExpOp::tile(/*dst_index=*/0);  // exp(Dest[0]) in place
+            ExpOp::tile(/*idst=*/0);  // exp(Dest[0]) in place
             tile_regs_return<DstClient::PACK, DstClient::SFPU>();
-            pack_tile(/*dst_index=*/0, out_id);
+            pack_tile(/*ifrom_dst=*/0, out_id);
             tile_regs_release();
 
             dfb_out.push_back(1);
