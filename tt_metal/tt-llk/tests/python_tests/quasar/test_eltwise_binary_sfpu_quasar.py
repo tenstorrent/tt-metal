@@ -36,13 +36,11 @@ from helpers.param_config import (
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
-    quasar_sfpu_dest_acc_modes,
     quasar_sfpu_fpu_route_variants,
     quasar_sfpu_variant_axes,
     resolve_quasar_sfpu_variant,
     runtime,
     select_quasar_sfpu_variant,
-    unique_quasar_sfpu_formats,
 )
 from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
@@ -736,15 +734,6 @@ def _approx_modes_for_mathop(mathop):
     return [ApproximationMode.No]
 
 
-def _quasar_sfpu_unpack_to_dest_modes(variants, formats, dest_acc):
-    """The routes (unpack_to_dest values) *variants* keep for one format pair and Dest mode."""
-    return [
-        variant.unpack_to_dest
-        for variant in variants
-        if variant.formats == formats and variant.dest_acc == dest_acc
-    ]
-
-
 # Float16_b also runs the FPU datacopy route where Unpack-to-Dest is valid: a real kernel
 # stages a bf16 operand through SrcA whenever an FPU op feeds the SFPU.
 _FPU_ROUTE_INPUT_FORMATS = (DataFormat.Float16_b,)
@@ -771,11 +760,7 @@ _BCAST_ROUTE_VARIANTS = [
 
 
 FLOAT_SWEEP = dict(
-    formats=unique_quasar_sfpu_formats(_FLOAT_ROUTE_VARIANTS),
-    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_FLOAT_ROUTE_VARIANTS, formats),
-    unpack_to_dest=lambda formats, dest_acc: _quasar_sfpu_unpack_to_dest_modes(
-        _FLOAT_ROUTE_VARIANTS, formats, dest_acc
-    ),
+    **quasar_sfpu_variant_axes(_FLOAT_ROUTE_VARIANTS),
     mathop=_FLOAT_MATHOPS,
     approx_mode=_approx_modes_for_mathop,
 )
@@ -1300,11 +1285,7 @@ def test_eltwise_binary_sfpu_dest_depth_quasar(
 # Broadcast float ops (add, sub, mul) with src1 col 0 (COL) or row 0 (ROW).
 # ===========================================================================
 BCAST_SWEEP = dict(
-    formats=unique_quasar_sfpu_formats(_BCAST_ROUTE_VARIANTS),
-    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_BCAST_ROUTE_VARIANTS, formats),
-    unpack_to_dest=lambda formats, dest_acc: _quasar_sfpu_unpack_to_dest_modes(
-        _BCAST_ROUTE_VARIANTS, formats, dest_acc
-    ),
+    **quasar_sfpu_variant_axes(_BCAST_ROUTE_VARIANTS),
     mathop=[
         MathOperation.SfpuElwadd,
         MathOperation.SfpuElwsub,

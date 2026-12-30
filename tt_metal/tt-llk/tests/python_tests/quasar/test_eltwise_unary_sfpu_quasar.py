@@ -4894,11 +4894,8 @@ _DROPOUT_VARIANTS = generate_quasar_sfpu_format_variants(
 
 
 @pytest.mark.quasar
-@parametrize(
-    mathop=[MathOperation.Dropout],
-    **quasar_sfpu_variant_axes(_DROPOUT_VARIANTS),
-)
-def test_dropout_reseed_quasar(mathop, formats, dest_acc, unpack_to_dest):
+@parametrize(**quasar_sfpu_variant_axes(_DROPOUT_VARIANTS))
+def test_dropout_reseed_quasar(formats, dest_acc, unpack_to_dest):
     """Seeds A, A, B at p = 1/2: masks look random, the same seed repeats the mask, a different one changes it."""
     variant = select_quasar_sfpu_variant(
         _DROPOUT_VARIANTS, formats, dest_acc, unpack_to_dest
@@ -5018,7 +5015,7 @@ test_eltwise_unary_sfpu_sigmoid_edges_op_types_quasar = op_types_twin(
 # Signbit has an op type on a float Dest.
 test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_signbit_fpu_route_quasar,
-    keep=lambda format_variant, **_: not format_variant.formats.input_format.is_integer(),
+    keep=lambda formats, **_: not formats.input_format.is_integer(),
 )
 test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_overwrite_quasar
