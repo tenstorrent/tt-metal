@@ -490,7 +490,7 @@ def test_orchestrator_pause_drains_active_episode():
         release_turn.set()
         assert pause_done.wait(timeout=5.0)
         assert ep_done.wait(timeout=5.0)
-        assert pause_res["out"]["active_episodes"] == 0
+        assert pause_res["out"]["active_generations"] == 0
         assert orch_rt.paused is True
         orch_rt.resume_episodes()
         assert orch_rt.paused is False
@@ -582,11 +582,13 @@ def test_async_http_rollout_client_forwards_agent_loss_mask():
 
 
 def test_http_rollout_config_agent_fields_and_trainer_wiring(tmp_path, expect_error, monkeypatch):
+    from ttml.trainers.grpo_trainer.remote_rollout import http_rollout_factory
+
     wt_path = str(tmp_path / "wt.pb")
+    ws_cfg = {"type": "disaggregated", "transfer_url": "http://127.0.0.1:9000", "weight_table_path": wt_path}
     cfg = HttpRolloutConfig(
         worker_url="http://127.0.0.1:8000",
-        weight_transfer_url="http://127.0.0.1:9000",
-        weight_table_path=wt_path,
+        weight_sync=ws_cfg,
         agent_orchestrator_url="http://127.0.0.1:30500",
     )
     assert cfg.env_id is None
@@ -595,8 +597,7 @@ def test_http_rollout_config_agent_fields_and_trainer_wiring(tmp_path, expect_er
     with expect_error(ValueError, "max_turns"):
         HttpRolloutConfig(
             worker_url="http://127.0.0.1:8000",
-            weight_transfer_url="http://127.0.0.1:9000",
-            weight_table_path=wt_path,
+            weight_sync=ws_cfg,
             max_turns=0,
         )
 
@@ -634,8 +635,7 @@ def test_http_rollout_config_agent_fields_and_trainer_wiring(tmp_path, expect_er
                 rollout_backend="http_remote_sync",
                 http_rollout=HttpRolloutConfig(
                     worker_url="http://127.0.0.1:8000",
-                    weight_transfer_url="http://127.0.0.1:9000",
-                    weight_table_path=wt_path,
+                    weight_sync=ws_cfg,
                     agent_orchestrator_url="http://127.0.0.1:30500",
                     env_id="my-env",
                     max_turns=6,
@@ -646,31 +646,164 @@ def test_http_rollout_config_agent_fields_and_trainer_wiring(tmp_path, expect_er
             self.tokenizer = None
             self.transformer_config = None
 
-    monkeypatch.setattr(grpo_ttml_model, "weights_ref_hf_dict", lambda m: {"w": m})
-    monkeypatch.setattr(
-        "ttml.trainers.grpo_trainer.remote_rollout.disaggregated_weight_bridge.DisaggregatedWeightSender",
-        _FakeSender,
-    )
-    monkeypatch.setattr(
-        "ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client.wait_for_worker_ready",
-        lambda url, **_k: ready_urls.append(url),
-    )
-    monkeypatch.setattr(
-        "ttml.trainers.grpo_trainer.grpo_trainer._validate_http_worker_info",
-        lambda *_a, **_k: "dummy/model",
-    )
+    monkeypatch.setattr(http_rollout_factory, "weights_ref_hf_dict", lambda m: {"w": m})
+    monkeypatch.setattr(http_rollout_factory, "DisaggregatedWeightSender", _FakeSender)
+    monkeypatch.setattr(http_rollout_factory, "wait_for_worker_ready", lambda url, **_k: ready_urls.append(url))
+    monkeypatch.setattr(http_rollout_factory, "validate_http_worker_info", lambda *_a, **_k: "dummy/model")
 
     def _capture_client(**kwargs):
         captured.update(kwargs)
         return types.SimpleNamespace(close=lambda: None)
 
-    monkeypatch.setattr(
-        "ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client.HttpRolloutClient",
-        _capture_client,
-    )
+    monkeypatch.setattr(http_rollout_factory, "HttpRolloutClient", _capture_client)
     trainer = _FakeTrainer()
     trainer._build_rollout_client(None)
     assert ready_urls == ["http://127.0.0.1:8000", "http://127.0.0.1:30500"]
     assert captured["agent_orchestrator_url"] == "http://127.0.0.1:30500"
     assert captured["env_id"] == "my-env"
     assert captured["max_turns"] == 6
+
+
+def test_pause_episodes_failure_still_resumes_and_env_reward_and_chat_template(expect_error):
+    """Covers /pause_episodes timeout recovery, env_reward/assistant_completions, standalone imports, and chat template."""
+    import ast
+
+    # 1. Verify agent_orchestrator.py has zero ttml / ttnn imports.
+    orch_src = (_AGENT_HARNESS_DIR / "agent_orchestrator.py").read_text(encoding="utf-8")
+    tree = ast.parse(orch_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("ttml", "ttnn")), f"Forbidden import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("ttml", "ttnn")), f"Forbidden import: {node.module}"
+
+    # 2. Verify format_tool_observation_text uses tokenizer.chat_template (tool role) when present.
+    class _ChatTok:
+        chat_template = "dummy-template"
+
+        def apply_chat_template(self, msgs, add_generation_prompt=False, tokenize=False):
+            out = "".join(f"<|{m['role']}|>{m.get('content', '')}<|end|>" for m in msgs)
+            if add_generation_prompt:
+                out += "<|assistant|>"
+            return out
+
+    formatted = agent_orchestrator.format_tool_observation_text("405", tool_name="calculator", tokenizer=_ChatTok())
+    assert formatted == "<|tool|>405<|end|><|assistant|>"
+    assert (
+        agent_orchestrator.format_tool_observation_text("405", tokenizer=None)
+        == "\n<tool_response>405</tool_response>\n"
+    )
+
+    # 3. Verify /pause_episodes failure STILL triggers idempotent /resume_episodes, AND env_reward bypasses host reward_funcs.
+    events: List[str] = []
+    mode = {"fail_pause_ep": True}
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code: int, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            events.append(self.path)
+            if self.path == "/pause_episodes" and mode["fail_pause_ep"]:
+                self._reply(504, {"error": "pause_episodes timed out"})
+                return
+            if self.path == "/v1/rollout/episode":
+                self._reply(
+                    200,
+                    {
+                        "output_ids": [65, 66, 48, 49, 67],  # "AB" (asst), "01" (tool), "C" (asst)
+                        "logprobs": [-0.1, -0.2, 0.0, 0.0, -0.1],
+                        "loss_mask": [1.0, 1.0, 0.0, 0.0, 1.0],
+                        "weight_version": 0,
+                        "env_reward": 0.75,
+                    },
+                )
+                return
+            self._reply(200, {"status": "ok", "landing_slot": 0})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        client = HttpRolloutClient(
+            worker_url=base,
+            agent_orchestrator_url=base,
+            weight_sender=types.SimpleNamespace(send_weights=lambda *a, **k: None, close=lambda: None),
+            num_generations=2,
+            max_completion_length=8,
+        )
+        with expect_error(RuntimeError, "504"):
+            client.send_weights({}, version=0)
+        # Must call idempotent /resume_episodes even though /pause_episodes failed!
+        assert events == ["/pause_episodes", "/resume_episodes"]
+
+        # Verify env_reward flows through RolloutBatch.rewards -> ScoredRolloutBatch without calling host reward_funcs.
+        host_reward_called = {"val": False}
+
+        def _should_not_run(completions, **_k):
+            host_reward_called["val"] = True
+            return [999.0] * len(completions)
+
+        src = SyncRemoteRolloutBatchSource(
+            client=client,
+            prompts=[[1, 2]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=types.SimpleNamespace(decode=lambda ids, **kw: "".join(chr(i) for i in ids)),
+            reward_funcs=[_should_not_run],
+            num_generations=2,
+            max_completion_length=8,
+            weight_sync_every=1,
+        )
+        src._pushed_version = 0
+        batches = list(src)
+        assert len(batches) == 1
+        assert host_reward_called["val"] is False
+        assert batches[0].rewards.tolist() == [0.75, 0.75]
+        assert "env_reward" in batches[0].reward_components
+
+        # Also verify assistant_completions excludes loss_mask==0 tokens when host reward_funcs DO run.
+        from ttml.trainers.grpo_trainer.grpo_trainer import RolloutBatch
+        from ttml.trainers.grpo_trainer.rollout_batch_source import score_rollout
+        import numpy as np
+
+        seen_asst = []
+
+        def _check_asst(completions, assistant_completions, **_k):
+            seen_asst.extend(assistant_completions)
+            return [1.0] * len(completions)
+
+        rb = RolloutBatch(
+            weight_version=0,
+            prompts=[[1, 2]],
+            completions=[[65, 66, 48, 49, 67]],
+            logprobs=np.zeros((1, 8), dtype=np.float32),
+            loss_mask=np.array([[1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        )
+        score_rollout(
+            rb,
+            [[1, 2]],
+            {},
+            tokenizer=types.SimpleNamespace(decode=lambda ids, **kw: "".join(chr(i) for i in ids)),
+            reward_funcs=[_check_asst],
+            num_generations=1,
+            generation_time_s=0.0,
+        )
+        assert seen_asst == ["ABC"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
