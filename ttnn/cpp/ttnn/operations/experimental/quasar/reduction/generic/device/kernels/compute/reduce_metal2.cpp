@@ -48,7 +48,9 @@ void kernel_main() {
         [](uint32_t dst_idx) {
             constexpr uint32_t post_mul_scaler_bits = get_arg(args::post_mul_scaler_bits);
             constexpr DataFormat reduce_format = static_cast<DataFormat>(unpack_src_format[dfb::in]);
-            compute_kernel_lib::detail::reduce_post_mul_tile<reduce_format>(dst_idx, post_mul_scaler_bits);
+            compute_kernel_lib::detail::
+                reduce_post_mul_tile<reduce_format, compute_kernel_lib::reduce_output_iterations<REDUCE_DIM>>(
+                    dst_idx, post_mul_scaler_bits, compute_kernel_lib::reduce_output_vector_mode<REDUCE_DIM>);
         }
 #else
         compute_kernel_lib::NoOp{}
