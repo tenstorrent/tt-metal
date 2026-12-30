@@ -647,15 +647,19 @@
         models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_mrope.py::test_runtime_rejects_invalid_media_before_writing \
         models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_mrope.py::test_text_restores_only_the_modified_rows_it_can_read \
         models/demos/deepseek_v3_d_p/reference/glm_5_4/tests/test_ops.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_schedule.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_placement.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stack_floor.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_pass1_index_set_maps_loop_layers_to_groups models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_layout models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_attention_semaphore_ownership models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_pass2_gather_reserves_the_dispatch_rows models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_window_check_catches_a_wrong_carry models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_weights_shape_dtype_and_seed models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_bias_is_the_logit_of_the_centre models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_spread_on_independent_unit_rms_inputs models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_reduced_config_roles models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_media_host.py -vvv --tb=short || exit_code=$?
-    # Check downstream placeholders and GLM-5.4 KV migration tables on a mock Galaxy.
+    # Check downstream placeholders and GLM KV migration tables on a mock Galaxy.
     T=models/demos/deepseek_v3_d_p/tests
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest \
         $T/test_prefill_placeholder_distribution.py \
         $T/test_kv_chunk_table.py::test_glm54_106_positions_and_window_snapshot \
         $T/test_kv_chunk_table.py::test_glm54_mtp_migration \
         $T/test_kv_chunk_table.py::test_glm54_verify_migrated_window_and_token_caches \
-        $T/test_kv_chunk_table.py::test_glm54_migration_contract \
+        $T/test_kv_chunk_table.py::test_glm54_migration_accepts_only_sc1_and_sc4_splits \
+        $T/test_kv_chunk_table.py::test_glm54_export_refuses_a_misaligned_cache_and_ambiguous_windows \
+        $T/test_kv_chunk_table.py::test_glm54_refuses_the_golden_check \
         $T/test_kv_chunk_table.py::test_glm54_window_snapshot_sources \
+        $T/test_kv_chunk_table.py::test_glm53_migration_covers_the_mtp_rows \
+        $T/test_kv_chunk_table.py::test_glm53_source_dump_holds_the_mtp_rows \
         -vvv --tb=short || exit_code=$?
     # Mistral Large 4 host contracts on a mock Galaxy (no device): config and layer schedules, stage layout and binding
     # limits, cache rules, start-up cache completeness, LeRoPE/SSMax tables, the checkpoint reader on hand-made files,

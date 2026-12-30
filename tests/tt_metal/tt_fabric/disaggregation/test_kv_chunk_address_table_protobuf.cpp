@@ -1305,5 +1305,30 @@ TEST(KvChunkAddressTableProtobuf, SingleChunkResidueStrideIsCanonical) {
     EXPECT_EQ(pb_a.SerializeAsString(), pb_b.SerializeAsString());
 }
 
+TEST(KvChunkAddressTableProtobuf, RestoreReplicaRoundTrip) {
+    auto table = make_test_table();
+    auto cfg = table.config();
+    cfg.num_layers = 2;
+    KvChunkAddressTable replica(cfg);
+    auto group = replica.add_device_group({make_proto_fnid(2, 1)});
+    replica.set_fabric_node_host(make_proto_fnid(2, 1), "gamma-host");
+    replica.set(1, 32, 4, KvCacheLocation{.noc_addr = 0x4'0000'1000, .size_bytes = 512, .device_group_index = group});
+    table.add_restore_replica(0, 5, replica);
+
+    const std::string data = export_to_protobuf(table);
+    const auto restored = import_from_protobuf(data);
+    ASSERT_EQ(restored.restore_replicas().size(), 1u);
+    const auto& entry = restored.restore_replicas()[0];
+    EXPECT_EQ(entry.config_id, 0u);
+    EXPECT_EQ(entry.first_layer, 5u);
+    expect_tables_equal(replica, *entry.locations);
+
+    // Without its first layer the replica would silently cover layer 0 onwards.
+    ::tt::disaggregation::proto::KvChunkAddressTable pb;
+    ASSERT_TRUE(pb.ParseFromString(data));
+    pb.mutable_restore_replicas(0)->clear_first_layer();
+    EXPECT_ANY_THROW(import_from_protobuf(pb.SerializeAsString()));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation

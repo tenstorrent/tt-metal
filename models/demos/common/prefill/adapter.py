@@ -239,6 +239,11 @@ class PrefillModelAdapter(ABC):
         issues one call per run of consecutive layers with equal ranges and byte-verifies that range."""
         return 0, real_len
 
+    def validate_migration_placement(self, split: list[tuple[int, int]], layout, mesh_shape: tuple) -> None:
+        """Raise if a looped model cannot export its KV from this stage split. The runner calls it only for a model
+        with a pass schedule, before it opens devices, so such a model must override it to support migration."""
+        raise NotImplementedError(f"{self.name}: KV migration is not supported for this looped model")
+
     def pipeline_activation_planes(self, boundary_layer_idx: int) -> int:
         """Planes on dim 1 of the D2D payload at a rank boundary placed before `boundary_layer_idx`.
 

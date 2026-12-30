@@ -3010,14 +3010,13 @@ class TtPrefillRuntime:
         kvpe_alias_rows = None
         computed_levels, decode_levels = self.config.mtp_levels, self.config.mtp_ack_levels
         if decode_levels > computed_levels:
-            from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import merged_num_layers
+            from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import merged_num_layers, mtp_alias_rows
 
             # From the gathered stages, not this rank's config: rank 0 builds the table and holds no MTP row.
             physical_rows = (
                 merged_num_layers(stage_layouts[0]) if stage_layouts else self.config.num_layers + computed_levels
             )
-            level1_row = physical_rows - computed_levels
-            kvpe_alias_rows = {level1_row + level: level1_row for level in range(computed_levels, decode_levels)}
+            kvpe_alias_rows = mtp_alias_rows(physical_rows - computed_levels, computed_levels, decode_levels)
 
         # The table must describe the SAME layout the caches were allocated with and the write op produced.
         return build_and_serialize_kv_chunk_table(

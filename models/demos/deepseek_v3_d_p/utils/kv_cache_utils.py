@@ -267,6 +267,11 @@ def merged_num_layers(stage_layout):
     return total
 
 
+def mtp_alias_rows(level1_row: int, computed_levels: int, decode_levels: int) -> dict:
+    """Table row -> source row of the MTP levels decode runs past the computed ones. They all read level 1's KV."""
+    return {level1_row + level: level1_row for level in range(computed_levels, decode_levels)}
+
+
 def declared_seq_shard_factor(t) -> int:
     """Product of mesh extents over the axes whose placement shards tensor dim 2 (mirrors the op's
     tensor_dim_shard_factor). 0 when the topology does not describe the tensor's mesh."""

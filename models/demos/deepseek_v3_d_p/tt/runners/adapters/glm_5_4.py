@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 from functools import cached_property
-from itertools import groupby
 from pathlib import Path
 
 from loguru import logger
@@ -138,33 +137,33 @@ class GLM54Adapter(GLM53Adapter):
         """Check the whole split on every rank before opening devices or gathering cache addresses."""
         schedule = self.pipeline_schedule()
         # SC4 places the prelude, each whole loop pass and the coda on separate stages.
-        sc4 = []
-        for _, group in groupby(enumerate(schedule.passes), key=lambda item: item[1][1]):
-            positions = list(group)
-            sc4.append((positions[0][0], len(positions)))
+        cuts = sorted({0, len(schedule), *(edge for pass_range in schedule.pass_ranges() for edge in pass_range)})
+        sc4 = [(start, end - start) for start, end in zip(cuts, cuts[1:])]
         if not layout.is_single_host or tuple(mesh_shape) != (8, 4) or split not in ([(0, len(schedule))], sc4):
             raise ValueError("GLM-5.4 migration requires the complete SC1 or SC4 trunk on single-host 8x4 stages")
 
     def cache_kind(self, config_id: int) -> str:
         return "window" if config_id == 2 else super().cache_kind(config_id)
 
-    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
+    @cached_property
+    def _migration_geometry(self) -> tuple:
+        """The pass positions each cache holds, and the length of a saved window."""
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
 
+        config = self.load_hf_config()
+        return migration_layers(config), config.loop_window_size
+
+    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
         if config_id not in (0, 1, 2):
             return {}
-        layers = migration_layers(self.load_hf_config())
+        layers, _ = self._migration_geometry
         if num_layers != len(layers.mla) + len(layers.window):
             raise ValueError("GLM-5.4 migration requires the entire trunk")
         return {p: p for p in (layers.mla, layers.index, layers.window)[config_id]}
 
     def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
-        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
-
-        config = self.load_hf_config()
-        passes = pass_schedule(config).passes
-        is_window = layer_idx < len(passes) and passes[layer_idx][1] == 2
-        return 0, config.loop_window_size if is_window else real_len
+        layers, window = self._migration_geometry
+        return 0, window if layer_idx in layers.window else real_len
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""
@@ -214,7 +213,8 @@ class GLM54Adapter(GLM53Adapter):
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """GLM-5.3's caches, sized for the stage: a stage running the loop only in passes >= 2 (G2) has no indexer,
-        so no index cache; its KVPE cache holds the loop layers' pass-1 KV copy (bank A), never migrated."""
+        so no index cache; its KVPE cache holds the loop layers' pass-1 KV copy (bank A), exported only as a
+        prefill restore destination, never to decode."""
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import runs_only_later_loop_passes, stage_config
 
         if runs_only_later_loop_passes(params.loop_passes):
@@ -227,7 +227,7 @@ class GLM54Adapter(GLM53Adapter):
 
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
         """SC1 shares one Bank A across both passes. Check its alignment at export.
-        A pass-2-only stage never publishes its local Bank A copy.
+        A pass-2-only stage exports its Bank A copy only as a restore replica.
         """
         from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_pass2_layers
 

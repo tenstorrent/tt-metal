@@ -114,10 +114,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
         ):
             raise ValueError("Saved window geometry must match the scaled FP8 MLA allocation")
 
+        check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
         if part.loop_passes == (2,):
             # G2's Bank A is a copy. Its empty ranges start just past G1 in each dense cache.
             end = part.first_layer + part.num_layers
-            check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
             if storage.shape[0] != c.cache_num_users * part.num_layers:
                 raise ValueError("Bank A allocation must contain all loop layers for every cache slot")
             stages = [
@@ -127,7 +127,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         else:
             if kv_caches.index is None:
                 raise ValueError("GLM-5.4 migration requires the index cache on every MLA owner")
-            check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
             stages = super().kv_migration_stages(kv_caches)
         stages.append(
             KvCacheStage(window.saved_kv.buffer_address(), 0, window.layout.layers)
@@ -149,6 +148,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
     ) -> str:
         from models.demos.common.prefill.runners.migration import allgather_kv_stage_layouts
         from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import mtp_alias_rows
 
         if stage_layouts is None:
             stages = self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
@@ -167,7 +167,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             replica = dict(bank_a[0], first_layer=self.hf_config.loop_first_layer, count=len(layers.window))
         # Decode's MTP levels past level 1 read level 1's rows, published after the last trunk pass.
         level1 = len(layers.mla) + len(layers.window) - self.config.mtp_levels
-        aliases = {level1 + level: level1 for level in range(self.config.mtp_levels, self.config.mtp_ack_levels)}
+        aliases = mtp_alias_rows(level1, self.config.mtp_levels, self.config.mtp_ack_levels)
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device,
             kvpe_cache=kv_caches.kvpe,

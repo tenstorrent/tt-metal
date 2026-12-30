@@ -751,5 +751,38 @@ TEST(KvChunkAddressTable, CPU_SetStridedRowOnUnrolledConfigThrows) {
     EXPECT_ANY_THROW(table.set_strided_row(0, 0, 64, {0x1}, {0x1}, {g0}));
 }
 
+// --- Restore replicas ---
+
+TEST(KvChunkAddressTable, CPU_RestoreReplicaMustMatchItsConfig) {
+    const KvChunkAddressTableConfig primary{
+        .num_layers = 6, .max_sequence_length = 64, .num_slots = 2, .chunk_n_tokens = 32, .chunk_size_bytes = 128};
+    auto fitting = primary;
+    fitting.num_layers = 2;
+    KvChunkAddressTable table(primary);
+    table.add_restore_replica(0, 4, KvChunkAddressTable(fitting));
+    ASSERT_EQ(table.restore_replicas().size(), 1u);
+    EXPECT_EQ(table.restore_replicas()[0].first_layer, 4u);
+
+    // Layers 5 and 6 of a six-layer config, then a first layer past the end.
+    EXPECT_ANY_THROW(table.add_restore_replica(0, 5, KvChunkAddressTable(fitting)));
+    EXPECT_ANY_THROW(table.add_restore_replica(0, 6, KvChunkAddressTable(fitting)));
+
+    std::vector<KvChunkAddressTableConfig> wrong(6, fitting);
+    wrong[0].num_layers = 0;
+    wrong[1].max_sequence_length = 96;
+    wrong[2].num_slots = 1;
+    wrong[3].chunk_n_tokens = 16;
+    wrong[4].chunk_size_bytes = 64;
+    wrong[5].tensor_type = KvChunkTensorType::Snapshot;
+    for (size_t i = 0; i < wrong.size(); i++) {
+        EXPECT_ANY_THROW(table.add_restore_replica(0, 0, KvChunkAddressTable(wrong[i]))) << "mismatch " << i;
+    }
+
+    KvChunkAddressTable nested(fitting);
+    nested.add_restore_replica(0, 0, KvChunkAddressTable(fitting));
+    EXPECT_ANY_THROW(table.add_restore_replica(0, 0, nested));
+    EXPECT_EQ(table.restore_replicas().size(), 1u);
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation

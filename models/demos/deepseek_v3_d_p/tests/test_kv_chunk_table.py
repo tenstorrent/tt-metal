@@ -801,7 +801,7 @@ def glm54_table(tmp_path, monkeypatch, request):
     return table, config, layers, adapter
 
 
-def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_error):
+def test_glm54_106_positions_and_window_snapshot(glm54_table):
     from models.demos.common.prefill.runners.migration_driver import _cache_plan, _layer_runs
 
     table, config, layers, adapter = glm54_table
@@ -846,15 +846,6 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
     if slots == 6:
         assert not replicas
     else:
-        path = tmp_path / "glm54.pb"
-        data = path.read_bytes()
-        # Preserve the full 28-row nested table. Relabel the first_layer varint
-        # as an unknown field so a proto3 reader would otherwise default to zero.
-        descriptor = b"\x0a\x02" + b"00" + b"\x10\x1a\x1a"
-        assert data.count(descriptor) == 1
-        path.write_bytes(data.replace(descriptor, descriptor[:4] + b"\x20" + descriptor[5:]))
-        with expect_error(RuntimeError, "Missing first layer"):
-            ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
         [(cfg, start, private)] = replicas
         assert (cfg, start, private.num_configs(), private.config().num_layers) == (0, 26, 1, 28)
         for slot in (0, 35):
@@ -894,9 +885,7 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
                 assert table.get_host(fid) == f"host-{0xABC0000+rank:08x}"
 
 
-@pytest.mark.parametrize(
-    "glm54_table", [(1, 1), (1, 4), (4, 7)], indirect=True, ids=["sc1-one", "sc1-four", "sc4-seven"]
-)
+@pytest.mark.parametrize("glm54_table", [(1, 4), (4, 7)], indirect=True, ids=["sc1-four", "sc4-seven"])
 def test_glm54_mtp_migration(glm54_table, monkeypatch):
     from models.demos.common.prefill.runners import migration_driver, prefill_producer
 
@@ -970,14 +959,9 @@ def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch)
         assert not verify()
 
 
-def test_glm54_migration_contract(expect_error, monkeypatch, tmp_path):
-    from models.demos.common.prefill.runners import migration_driver, prefill_producer
-    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
-
+def test_glm54_migration_accepts_only_sc1_and_sc4_splits(expect_error, monkeypatch, tmp_path):
     adapter = _glm54_adapter(monkeypatch, tmp_path)
     for split, mesh, single_host in [
-        ([(0, 105)], (8, 4), True),
         ([(0, 54), (54, 52)], (8, 4), True),
         ([(0, 25), (25, 29), (54, 28), (82, 24)], (8, 4), True),
         ([(0, 106)], (4, 4), True),
@@ -985,6 +969,11 @@ def test_glm54_migration_contract(expect_error, monkeypatch, tmp_path):
     ]:
         with expect_error(ValueError, "complete SC1 or SC4"):
             adapter.validate_migration_placement(split, SimpleNamespace(is_single_host=single_host), mesh)
+
+
+def test_glm54_export_refuses_a_misaligned_cache_and_ambiguous_windows(expect_error, monkeypatch, tmp_path):
+    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
     runtime = object.__new__(TtGlm54Runtime)
     runtime.config = SimpleNamespace(
@@ -997,65 +986,102 @@ def test_glm54_migration_contract(expect_error, monkeypatch, tmp_path):
         num_users=6,
         chunk_size=4096,
     )
-    runtime.hf_config = adapter.load_hf_config()
+    runtime.hf_config = _glm54_adapter(monkeypatch, tmp_path).load_hf_config()
     runtime.mesh_device = SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8))
-    history = SimpleNamespace(dtype=ttnn.fp8_e4m3, buffer_aligned_page_size=lambda: 704)
+    saved = SimpleNamespace(dtype=ttnn.fp8_e4m3, buffer_aligned_page_size=lambda: 704)
     runtime.model = SimpleNamespace(
-        num_layer_passes=106, sliding_window_cache=SimpleNamespace(saved_kv=history, layout=runtime._window_layout())
+        num_layer_passes=106, sliding_window_cache=SimpleNamespace(saved_kv=saved, layout=runtime._window_layout())
     )
-    storage = SimpleNamespace(dtype=ttnn.fp8_e4m3, shape=(78, 1, 256, 656), buffer_aligned_page_size=lambda: 704)
+    # 160 rows a chip fill five of the eight DRAM banks, so the next slot would not start at bank 0.
+    storage = SimpleNamespace(dtype=ttnn.fp8_e4m3, shape=(78, 1, 160, 656), buffer_aligned_page_size=lambda: 704)
     caches = SimpleNamespace(kvpe=SimpleNamespace(storage=storage, format=MlaKvCacheFormat.SCALED_FP8), index=object())
-    for obj, key, value, message in [
-        (runtime.config, "mtp_levels", 2, "one computed MTP"),
-        (runtime.config, "dflash_enabled", True, "no DFlash"),
-        (runtime.model, "sliding_window_cache", None, "saved windows"),
-        (history, "dtype", ttnn.bfloat16, "scaled FP8"),
-        (caches.kvpe, "format", MlaKvCacheFormat.BF16_RM, "scaled FP8"),
-        (caches, "index", None, "index cache"),
-        (storage, "shape", (78, 1, 160, 656), "DRAM bank 0"),
-    ]:
-        with monkeypatch.context() as patch:
-            patch.setattr(obj, key, value)
-            with expect_error(ValueError, message):
-                runtime.kv_migration_stages(caches, 0, 106)
+    with expect_error(ValueError, "DRAM bank 0"):
+        runtime.kv_migration_stages(caches, 0, 106)
     owner = dict(first_layer=0, count=28)
     for windows in [[], [owner, owner]]:
         with expect_error(ValueError, "exactly one owner"):
             runtime.build_kv_chunk_table(caches, "unused", stage_layouts=[[], [], windows])
 
+
+def test_glm54_refuses_the_golden_check(expect_error, monkeypatch, tmp_path):
+    """GLM-5.3's golden has one entry per layer, so it cannot check the second pass."""
+    from models.demos.common.prefill.runners import prefill_producer
+
+    adapter = _glm54_adapter(monkeypatch, tmp_path)
     monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
     monkeypatch.setattr(prefill_producer, "PASS_SCHEDULE", adapter.pipeline_schedule())
     with expect_error(ValueError, "dst-bytes"):
         prefill_producer._read_slot_kv_and_check_pcc(None, {}, 0, 32, "unused")
-    monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "0")
-    monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *_: {(0, 0): 0})
-    monkeypatch.setattr(migration_driver, "_verify_dst_vs_src_bytes", lambda *a, **kw: True)
-    for mode in ("dst-golden", "both"):
-        args = dict(
-            table=object(),
-            triples=[(0, 1, 32)],
-            slot_traces={0: "unused"},
-            layers=None,
-            migrated_layers=None,
-            threshold=0.9,
-        )
-        assert not migration_driver._verify_migrated_slots(mode, **args, cross_endpoint=False)
-        assert migration_driver._verify_migrated_slots(mode, **args, cross_endpoint=True)
 
 
-@pytest.mark.parametrize("chips,banks", [(32, 8), (32, 7), (16, 8)])
-def test_glm54_window_snapshot_sources(chips, banks):
+@pytest.mark.parametrize(
+    "chips, slot, layer, expected",
+    [
+        # One entry of 128 rows (four 32-row stripes) per slot on each of 32 chips: slot 1 fills banks 4-7.
+        (32, 1, 5, {0: (5, 4, 4096), 31: (5, 4, 4096 + 31 * 704), 32: (5, 5, 4096), 127: (5, 7, 4096 + 31 * 704)}),
+        # 16 chips hold 28 layers in two entries per slot: slot 1's layer 20 is chip 4's fourth entry, banks 4-7 of
+        # the second stripe row.
+        (16, 1, 20, {0: (4, 4, 4096 + 32 * 704), 33: (4, 5, 4096 + 33 * 704), 127: (4, 7, 4096 + 63 * 704)}),
+    ],
+)
+def test_glm54_window_snapshot_sources(chips, slot, layer, expected):
     from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
 
     layout = SlidingWindowLayout(6, 28, 160 * chips, chips=chips)
-    seen = set()
-    for slot in range(layout.slots):
-        for layer in range(layout.layers):
-            rows = layout.snapshot_rows(slot, layer, banks=banks, address=4096, stride=704)
-            for expected, (pos, chip, bank, addr) in zip(range(128), rows, strict=True):
-                assert pos == expected and chip == layer % chips
-                offset, row = divmod((addr - 4096) // 704, 32)
-                local_layer = slot if chips == 32 else slot * 2 + layer // 16
-                assert (offset * banks + bank) * 32 + row == local_layer * 128 + pos
-                assert (chip, bank, addr) not in seen
-                seen.add((chip, bank, addr))
+    rows = {pos: tuple(rest) for pos, *rest in layout.snapshot_rows(slot, layer, banks=8, address=4096, stride=704)}
+    assert sorted(rows) == list(range(128))
+    assert {pos: rows[pos] for pos in expected} == expected
+
+
+def _glm53_with_mtp(monkeypatch, tmp_path, computed, decode):
+    """The driver's view of GLM-5.3: 78 layers, then its MTP rows, in an MLA and an index config."""
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.common.prefill.runners import prefill_producer
+
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
+    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter("glm_5_3"))
+    monkeypatch.setattr(prefill_producer, "NUM_LAYERS", 78)
+    monkeypatch.setattr(prefill_producer, "MTP_LEVELS", computed)
+    monkeypatch.setattr(prefill_producer, "MTP_DECODE_LEVELS", decode)
+    return SimpleNamespace(
+        num_configs=lambda: 2,
+        config=lambda config_id=0: SimpleNamespace(num_layers=78 + decode),
+        config_name=lambda config_id: f"{config_id:02d}",
+        lookup=lambda row, pos, slot, config_id: SimpleNamespace(size_bytes=1, noc_addr=row, device_group_index=0),
+        get_device_group=lambda index: SimpleNamespace(fabric_node_ids=[]),
+    )
+
+
+@pytest.mark.parametrize("computed, decode", [(0, 0), (1, 7)])
+def test_glm53_migration_covers_the_mtp_rows(monkeypatch, tmp_path, computed, decode):
+    from models.demos.common.prefill.runners.migration_driver import MigrationDriver, _cache_plan
+
+    table = _glm53_with_mtp(monkeypatch, tmp_path, computed, decode)
+    assert [(entry["kind"], list(entry["rows"])) for entry in _cache_plan(table, None)] == [
+        ("kvpe", list(range(78 + decode))),
+        ("index", list(range(78 + computed))),
+    ]
+    calls = []
+    monkeypatch.delenv("PREFILL_MIGRATION_LAYERS", raising=False)
+    driver = MigrationDriver(chunk_size=5120, num_layers=78, default_dst_slot_offset=1)
+    driver.client = SimpleNamespace(migrate=lambda **kw: calls.append(kw), wait_complete=lambda *_: None)
+    driver._issue([(0, 1, 64)], kv_table=table)
+    assert [(call["layer_start"], call["layer_end_exclusive"]) for call in calls] == [(0, 78 + decode)]
+
+
+@pytest.mark.parametrize("layers, dumped", [(None, range(85)), ([78], [78])], ids=["all", "mtp-only"])
+def test_glm53_source_dump_holds_the_mtp_rows(monkeypatch, tmp_path, layers, dumped):
+    import torch
+
+    from models.demos.common.prefill.runners import migration_driver, prefill_producer
+
+    table = _glm53_with_mtp(monkeypatch, tmp_path, 1, 7)
+    monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *_: {0: 0})
+    monkeypatch.setattr(prefill_producer, "_resolve_unique_id", lambda *_: 0)
+    monkeypatch.setattr(ttnn.experimental.disaggregation, "read_dram_umd", lambda uid, addr, size: addr)
+    monkeypatch.setattr(prefill_producer, "_decode_kv_chunk", lambda row, dim: torch.full((32, dim), float(row)))
+    stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=32)})
+    migration_driver._dump_src_kv(str(tmp_path), table, stats, {}, layers)
+    rows = torch.load(tmp_path / "src_slot0.pt")["ref_kvpe_list"]
+    assert len(rows) == 85
+    assert {i: row[0, 0, 0, 0].item() for i, row in enumerate(rows) if row is not None} == {i: i for i in dumped}

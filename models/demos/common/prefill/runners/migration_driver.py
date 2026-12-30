@@ -405,7 +405,8 @@ def _dump_src_kv(dump_dir: str, table, stats, slot_traces: dict, layers) -> None
         return
 
     tokens_per_block = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    wanted = set(layers) if layers else set(range(producer.NUM_LAYERS))
+    num_layers = producer.NUM_LAYERS + producer.MTP_DECODE_LEVELS
+    wanted = set(layers) if layers else set(range(num_layers))
     base_dir = os.path.abspath(os.path.expanduser(dump_dir))
     os.makedirs(base_dir, exist_ok=True)
 
@@ -451,7 +452,7 @@ def _dump_src_kv(dump_dir: str, table, stats, slot_traces: dict, layers) -> None
 
         refs = {}
         for cfg_id, selected, head_dim in dumpable:
-            per_layer = [None] * producer.NUM_LAYERS
+            per_layer = [None] * num_layers
             for layer, row in sorted(selected.items()):
                 if table.lookup(row, 0, slot_id, cfg_id).size_bytes == 0:
                     continue
