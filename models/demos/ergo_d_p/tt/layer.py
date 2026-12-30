@@ -5,8 +5,8 @@
 
 HF computes ``s * (post_norm(branch) ) + c * residual`` with ``s = sigmoid(w)`` and
 ``c = sqrt(1 + s) * exp(-softplus(w) / 2)`` (so ``s^2 + c^2 = 1``) per hidden channel. Here ``s`` is folded
-into the post-norm gamma once at load, so each gate is one RMSNorm, one channel multiply and one add. The
-residual stream stays bf16 on device (HF keeps it fp32) and TP-sharded on hidden: the norms and gates run on each
+into the post-norm gamma once at load and ``c * residual`` is the norm's epilogue, so each gate is one launch.
+The residual stream stays bf16 on device (HF keeps it fp32) and TP-sharded on hidden: the norms and gates run on each
 chip's hidden slice, and only the normed inputs of attention and the FFN are all-gathered to the full hidden
 (attention's inside its QKV matmul).
 """
@@ -130,11 +130,20 @@ class ErgoDecoderLayer:
         return full
 
     def _gate(self, branch, post_norm, residual_scale, residual):
-        """``post_norm(branch) + c * residual``; ``post_norm`` carries the branch gate in its gamma."""
-        normed = self._norm(branch, post_norm, gate=True)
+        """``post_norm(branch) + c * residual``, one norm launch; ``post_norm`` carries the branch gate in its gamma."""
+        out = tp_rms_norm(
+            branch,
+            post_norm,
+            self.mesh_config,
+            self.ccl,
+            self.config.rms_norm_eps,
+            self.norm_compute,
+            gate=True,
+            residual=residual,
+            residual_scale=residual_scale,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         branch.deallocate(True)
-        out = ttnn.addcmul(normed, residual, residual_scale, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        normed.deallocate(True)
         return out
 
     def attend(

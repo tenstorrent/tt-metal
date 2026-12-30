@@ -15,14 +15,29 @@ residual-gate norm (post-attention gate then FFN norm, shared expert norm then p
 next layer's or chunk's attention norm), so gate norms take one pair and every other norm the other. The pair is
 fixed per call site rather than alternated per call: a captured chunk can hold an odd number of norms, and then
 alternation would give the last norm of one replay and the first norm of the next the same pair.
+
+A residual add after a norm rides in the same launch: the op takes the residual as a per-token bias and the per-channel
+residual gate as its scale, and adds them to the fp32 ``normed * gamma`` before the one bf16 rounding of the output.
 """
 
 import ttnn
 
 
-def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config, *, gate):
-    """RMSNorm of a TP-sharded ``x`` [.., hidden/TP] with its TP-sharded gamma ``weight``; ``gate`` marks a
-    residual-gate norm. The output sits in L1, as the next op consumes it."""
+def tp_rms_norm(
+    x,
+    weight,
+    mesh_config,
+    ccl,
+    epsilon,
+    compute_kernel_config,
+    *,
+    gate,
+    residual=None,
+    residual_scale=None,
+    memory_config=ttnn.L1_MEMORY_CONFIG,
+):
+    """RMSNorm of a TP-sharded ``x`` [.., hidden/TP] with its TP-sharded gamma ``weight``, plus
+    ``residual_scale * residual`` when a ``residual`` of ``x``'s shape is given; ``gate`` marks a residual-gate norm."""
     semaphores, stats = ccl.get_fused_rmsnorm_resources(x, mesh_config.tp_axis)[int(gate)]
     return ttnn.experimental.dit_fused_distributed_rmsnorm(
         x,
@@ -32,10 +47,12 @@ def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config, *, 
         topology=ccl.topology,
         epsilon=epsilon,
         weight=weight,
+        bias=residual,
+        bias_scale=residual_scale,
         dtype=ttnn.bfloat16,
         persistent_output_buffer=stats,
         num_preferred_links=ccl.num_links,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=memory_config,
         compute_kernel_config=compute_kernel_config,
     )
 
