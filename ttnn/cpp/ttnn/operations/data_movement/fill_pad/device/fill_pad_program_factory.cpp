@@ -435,10 +435,8 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
                 row = i / num_cols;
                 col = i % num_cols;
             } else {
-                // COL_MAJOR places shard (row r, column c) on core (start.x + r, start.y + c), and all_shard_cores
-                // walks the grid column by column, so i = r * num_rows + c.
-                row = i / num_rows;
-                col = i % num_rows;
+                col = i / num_rows;
+                row = i % num_rows;
             }
         }
 

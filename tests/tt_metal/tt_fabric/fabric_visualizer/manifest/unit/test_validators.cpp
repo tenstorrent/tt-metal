@@ -171,12 +171,12 @@ TEST(ManifestValidators, FlagsAPerEriscListThatIsNotOnePerErisc) {
         edge_fields, k_e0 + "/vcs/vc0/intra_chip_downstream_edges/edge1/fields", "has 0 entries, one per ERISC");
 }
 
-TEST(ManifestValidators, RejectsUnknownAndNonHeaderTypesAsPacketHeaders) {
+// ============ Type names are registered ============
+
+TEST(ManifestValidators, FlagsATypeThisBuildDoesNotRegister) {
     auto packet_header = make_facts();
     packet_header.fabric.packet_header = "NotAType";
-    expect_violation(packet_header, "/fabric/packet_header", "unknown packet header type");
-    packet_header.fabric.packet_header = "EDMStatus";
-    expect_violation(packet_header, "/fabric/packet_header", "unknown packet header type");
+    expect_violation(packet_header, "/fabric/packet_header", "a type this build doesn't register");
 }
 
 // ============ Derived values follow their definitions ============

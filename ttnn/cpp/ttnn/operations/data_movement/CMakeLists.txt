@@ -121,6 +121,7 @@ target_sources(
             concat/device/concat_s2s_tiled_program_factory.hpp
             concat/device/concat_tiled_unaligned_program_factory.hpp
             concat/device/concat_tiled_row_shift_program_factory.hpp
+            concat/device/concat_rm_flat_program_factory.hpp
             # copy/
             copy/copy_nanobind.hpp
             # data_movement nanobind
@@ -180,6 +181,7 @@ target_sources(
             pad/pad_nanobind.hpp
             pad/device/pad_device_operation.hpp
             pad/device/pad_device_operation_types.hpp
+            pad/device/pad_rm_reader_writer_multi_core_program_factory.hpp
             pad/device/pad_rm_reader_writer_multi_core_default_program_factory.hpp
             pad/device/pad_rm_reader_writer_program_factory.hpp
             pad/device/pad_rm_sharded_height_only_program_factory.hpp
@@ -261,6 +263,7 @@ target_sources(
             slice/device/slice_device_operation.hpp
             slice/device/slice_device_operation_types.hpp
             slice/device/slice_program_factory_rm.hpp
+            slice/device/slice_program_factory_rm_pages.hpp
             slice/device/slice_program_factory_rm_sharded.hpp
             slice/device/slice_program_factory_rm_stride.hpp
             slice/device/slice_program_factory_tile.hpp

@@ -74,7 +74,6 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     {
         const auto& mask = tensor_args.input_mask.value();
         TT_FATAL(mask.layout() == Layout::TILE, "input_mask layout must be TILE, got {}", mask.layout());
-        TT_FATAL(mask.physical_volume() > 0, "input_mask must be non-empty, got shape {}", mask.padded_shape());
         TT_FATAL(mask.storage_type() == StorageType::DEVICE, "input_mask must be on device");
         TT_FATAL(mask.is_allocated(), "input_mask must be allocated");
         TT_FATAL(input.device() == mask.device(), "input and input_mask must be on the same device");
@@ -109,7 +108,6 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
             name,
             t.dtype());
         TT_FATAL(t.layout() == Layout::ROW_MAJOR, "{} layout must be ROW_MAJOR, got {}", name, t.layout());
-        TT_FATAL(t.physical_volume() > 0, "{} must be non-empty, got shape {}", name, t.padded_shape());
         TT_FATAL(
             t.padded_shape()[3] == TILE_WIDTH,
             "{} inner dim must equal TILE_WIDTH ({}), got {}",
@@ -139,10 +137,10 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
             args.gathers[0].cluster_axis);
     }
     TT_FATAL(
-        args.global_semaphores.size() >= args.gathers.size(),
+        args.multi_device_global_semaphore.size() >= args.gathers.size(),
         "one global semaphore per gather: {} gathers, {} semaphores",
         args.gathers.size(),
-        args.global_semaphores.size());
+        args.multi_device_global_semaphore.size());
 
     const auto sizing = compute_sizing(args, input);
     if (!sizing.is_local) {
@@ -283,7 +281,7 @@ Tensor dit_fused_distributed_groupnorm(
         .fused_activation = fused_activation,
         .gathers = ttnn::experimental::prim::gn_make_gathers(input_tensor, cluster_axes, topology),
         .padded_to_real_ratio = padded_to_real_ratio,
-        .global_semaphores = multi_device_global_semaphore,
+        .multi_device_global_semaphore = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
 

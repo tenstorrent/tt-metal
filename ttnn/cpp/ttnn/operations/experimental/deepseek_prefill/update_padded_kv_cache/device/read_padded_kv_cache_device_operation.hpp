@@ -62,7 +62,8 @@ struct ReadPaddedKvCacheDeviceOperation {
         using tensor_return_value_t = ReadPaddedKvCacheDeviceOperation::tensor_return_value_t;
     };
 
-    // Common word zero holds the per-device rank. Metadata addresses change on cache hits.
+    // As UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory: one program for the whole mesh when a chip table
+    // is available, and the metadata tensors' raw addresses patched on every cache hit.
     struct MeshWorkloadFactory {
         using descriptor_adapter_t = ttnn::device_operation::MeshDeviceOperationAdapter<
             DescriptorAdapterOperation>::DescriptorMeshWorkloadAdapter<ProgramFactory>;

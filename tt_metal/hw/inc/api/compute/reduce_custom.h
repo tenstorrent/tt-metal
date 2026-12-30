@@ -186,7 +186,8 @@ ALWI void reduce_block_max_row_reinit_short(std::uint32_t ocb) {
 
 #ifdef ARCH_BLACKHOLE
 /**
- * Minimal reinit: only ADDR_MOD_1 to ADDR_MOD_3. The MOP and the replay buffer of the previous reduce must be intact.
+ * Minimal reinit: only ADDR_MOD_1 + ADDR_MOD_2. Requires copy_tile_custom
+ * (which uses ADDR_MOD_4) so ADDR_MOD_3 is preserved from the previous reduce.
  */
 template <std::uint32_t block_ct_dim, bool respect_trigger = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_block_max_row_reinit_minimal(const ckernel::TensorShape& tensor_shape, std::uint32_t ocb) {
@@ -203,8 +204,9 @@ ALWI void reduce_block_max_row_reinit_minimal(std::uint32_t ocb) {
 }
 
 /**
- * Minimal reinit (runtime variant): only ADDR_MOD_1 to ADDR_MOD_3. The MOP and the replay buffer of the previous
- * reduce must be intact.
+ * Minimal reinit (runtime variant): only ADDR_MOD_1 + ADDR_MOD_2.
+ * Requires copy_tile_custom (which uses ADDR_MOD_4) so ADDR_MOD_3 is preserved
+ * from the previous reduce.
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_block_max_row_reinit_minimal_runtime(

@@ -133,8 +133,7 @@ template <
     bool narrow_row                  = false,
     std::uint32_t row_num_datums     = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
-    bool dense /*maybe_unused*/      = false,
-    bool is_fp32_dest_acc_en         = false>
+    bool dense /*maybe_unused*/      = false>
 inline void _llk_pack_untilize_wrapper_(
     const std::uint32_t address,
     const std::uint32_t pack_dst_format,
@@ -142,7 +141,7 @@ inline void _llk_pack_untilize_wrapper_(
     [[maybe_unused]] const std::uint32_t num_faces = 4,
     const std::uint32_t tile_dst_rt_offset         = 0)
 {
-    _llk_pack_untilize_<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums, tile_dst_ct_offset, is_fp32_dest_acc_en>(
+    _llk_pack_untilize_<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums, tile_dst_ct_offset>(
         address, pack_dst_format, face_r_dim, tile_dst_rt_offset);
 }
 
@@ -260,8 +259,7 @@ template <
     bool narrow_row                               = false,
     std::uint32_t row_num_datums /*maybe_unused*/ = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset              = 0,
-    bool dense                                    = false,
-    bool is_fp32_dest_acc_en /*maybe_unused*/     = false>
+    bool dense                                    = false>
 inline void _llk_pack_untilize_wrapper_(
     const std::uint32_t address,
     [[maybe_unused]] const std::uint32_t pack_dst_format,

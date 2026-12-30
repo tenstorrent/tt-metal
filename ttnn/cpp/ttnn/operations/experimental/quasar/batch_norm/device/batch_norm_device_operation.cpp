@@ -148,7 +148,7 @@ Tensor batch_norm(
     float eps,
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
-    const std::optional<ThreadPlan>& threads) {
+    const ThreadPlan& threads) {
     return ttnn::device_operation::launch<BatchNormDeviceOperation>(
         BatchNormParams{
             .eps = eps,

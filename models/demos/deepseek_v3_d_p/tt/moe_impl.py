@@ -3,9 +3,8 @@
 
 """Which MoE a prefill block builds: TtMoe or the MoE block's C++ ops (ttnn.experimental.moe_block).
 
-The adapter selects the implementation. MOE_IMPL cannot switch block adapters to TtMoe.
-Cache builders and synthetic tests can explicitly request moe_impl="ttmoe".
-Everything the block needs of a model comes through its adapter: its dims
+The model's adapter decides (PrefillModelAdapter.moe_impl, "ttmoe" by default); a caller's ``moe_impl`` ("block" /
+"ttmoe"), else $MOE_IMPL, overrides it. Everything the block needs of a model comes through its adapter: its dims
 from the adapter's model_config (moe_block_dims), the non-routed weights from moe_block_nonrouted_weights, the routed
 experts from the TtMoe tensorbin cache (moe_block_routed_cache, else the caller's cache_path) and the persistent words'
 slab from moe_block_words_slab. Nothing here names a model.
@@ -57,20 +56,11 @@ def moe_block_words_slab(model=None) -> int:
     return int(own) if own is not None else int(moe_block_utils.MoEBlockConfig().words_slab_bytes)
 
 
-def validate_moe_block_capacity(forward_chunks: int) -> None:
-    """Match the forward metadata supported by MoEBlockConfig before allocating device buffers."""
-    if not 1 <= forward_chunks <= 8:
-        raise ValueError(f"MoE block requires 1..8 chunks per forward, got {forward_chunks}")
-
-
 def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     """ "block" or "ttmoe" for a model (its adapter, or its config class)."""
-    choice = moe_impl
+    choice = moe_impl or os.environ.get("MOE_IMPL")
     if not choice:
-        default = getattr(model_adapter(model), "moe_impl", None) or TTMOE
-        choice = os.environ.get("MOE_IMPL") or default
-        if default == BLOCK and choice == TTMOE:
-            raise ValueError("This model runs on the MoE block only. Unset MOE_IMPL=ttmoe.")
+        choice = getattr(model_adapter(model), "moe_impl", None) or TTMOE
     assert choice in (
         BLOCK,
         TTMOE,

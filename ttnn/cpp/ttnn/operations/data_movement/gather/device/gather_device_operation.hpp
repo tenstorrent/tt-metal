@@ -60,6 +60,7 @@ Tensor gather(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
+    bool sparse_grad,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& output_tensors,
     const std::optional<CoreRangeSet>& sub_core_grids);

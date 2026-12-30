@@ -9,8 +9,6 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 
-#include "ttnn/compiled_program.hpp"
-
 namespace ttnn {
 
 namespace device {
@@ -88,11 +86,7 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
-void close_device(MeshDevice& device) {
-    const int device_id = device.id();
-    device.close();
-    ttnn::device_operation::detail::clear_compiled_workloads(device_id);
-}
+void close_device(MeshDevice& device) { device.close(); }
 
 bool is_wormhole_or_blackhole(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 or arch == tt::ARCH::BLACKHOLE; }
 
@@ -102,7 +96,6 @@ void deallocate_buffers(MeshDevice* device) {
     // Cached programs own their kernel-binary buffers; drop them while the allocator still tracks those
     // addresses, or a later program could be loaded over a binary the cache still dispatches.
     device->clear_program_cache();
-    ttnn::device_operation::detail::clear_compiled_workloads(device->id());
     device->allocator()->deallocate_buffers();
 }
 

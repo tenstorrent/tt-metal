@@ -5,14 +5,12 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
+#include "ckernel_template.h"
 #include "experimental/llk_hw_cleanup.h"
-#include "hal/cfg.h"
-#include "hal/mop.h"
-#include "hal/nop.h"
 #include "llk_math_common.h"
 
 using namespace ckernel::math;
@@ -31,16 +29,6 @@ inline void _llk_math_hw_cleanup_init_dest_sync_()
     _llk_math_pack_sync_init_<Dst, is_fp32_dest_acc_en>();
 }
 
-namespace hal_lib
-{
-template <std::size_t... Slot>
-inline void zero_math_addr_mods(std::index_sequence<Slot...>)
-{
-    constexpr addr_mod::Math cleared {};
-    (addr_mod::set<static_cast<hal::AddressModifier>(Slot), cleared>(), ...);
-}
-} // namespace hal_lib
-
 /**
  * @brief Zero the transient math/unpack-style ADDR_MOD_0..5 so stale increments cannot survive.
  *
@@ -49,9 +37,11 @@ inline void zero_math_addr_mods(std::index_sequence<Slot...>)
  */
 inline void _llk_math_hw_cleanup_poison_addr_mods_()
 {
-    // for (mod_index = 0; mod_index < 6; ++mod_index) addr_mod_t {}.set(mod_index): three zero SETC16 per slot.
-    hal_lib::zero_math_addr_mods(std::make_index_sequence<6> {});
-    hal_lib::addr_mod::restore_addr_mod6();
+    for (std::uint8_t mod_index = 0; mod_index < 6; ++mod_index)
+    {
+        addr_mod_t {}.set(mod_index);
+    }
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 /**
@@ -75,8 +65,8 @@ inline void _llk_math_hw_cleanup_canonical_()
 
     _llk_math_reconfig_remap_(true);
 
-    // 1x1 NOP double-loop so an accidental MOP run is a no-op.
-    hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::nop::thread_operation())));
+    // 1x1 NOP double-loop so accidental ckernel_template::run() is a no-op.
+    ckernel::ckernel_template(1, 1).program();
     _llk_math_hw_cleanup_poison_addr_mods_();
 
     hw_cleanup::finish<ThreadId::MathThreadId>();

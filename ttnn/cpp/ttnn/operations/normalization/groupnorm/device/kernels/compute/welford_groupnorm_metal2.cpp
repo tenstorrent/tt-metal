@@ -94,20 +94,21 @@ void kernel_main() {
 #else
     constexpr bool do_beta = false;
 #endif
+    constexpr uint32_t num_cores_per_mcast_group = get_arg(args::num_cores_per_mcast_group);
 
     constexpr uint32_t num_batches = get_arg(args::batch);
     constexpr uint32_t num_groups = get_arg(args::group);
 
-    const uint32_t block_h = get_arg(args::block_h);
+    constexpr uint32_t block_h = get_arg(args::block_h);
     constexpr uint32_t block_w = get_arg(args::block_w);
 
-    const uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr uint32_t per_core_N = get_arg(args::per_core_N);
-    const uint32_t per_core_MN = get_arg(args::per_core_MN);
+    constexpr uint32_t per_core_MN = get_arg(args::per_core_MN);
 
     constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
     constexpr uint32_t num_tiles_input_mask = get_arg(args::num_tiles_input_mask);
-    const uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    constexpr uint32_t num_out_blocks = get_arg(args::num_out_blocks);
 
     // These are numbers in absolute terms, on a per group, per batch without tiling
     constexpr uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
@@ -162,7 +163,7 @@ void kernel_main() {
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
     constexpr bool enable_fp32_reconfig = get_arg(args::enable_fp32_reconfig) != 0;
     constexpr bool sfpu_two_pass_l1_replay = get_arg(args::sfpu_two_pass_l1_replay) != 0;
-    const uint32_t sfpu_two_pass_reciprocal = get_arg(args::sfpu_two_pass_reciprocal);
+    constexpr uint32_t sfpu_two_pass_reciprocal = get_arg(args::sfpu_two_pass_reciprocal);
     constexpr uint32_t dfb_eps_id = dfb::eps;
 #ifdef FUSE_GAMMA
     constexpr uint32_t dfb_gamma_id = dfb::gamma;
@@ -314,11 +315,11 @@ void kernel_main() {
     compute_kernel_hw_startup(dfb_in0_id, dfb_in0_id, dfb_in0_id);
 #endif
 
-    const uint32_t out_block_h_normal = block_h / num_out_blocks;
+    constexpr uint32_t out_block_h_normal = block_h / num_out_blocks;
     uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     uint32_t out_block_h_last = out_block_h_normal;
-    if (block_h % num_out_blocks != 0) {
+    if constexpr (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = (block_h % num_out_blocks);

@@ -98,22 +98,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_B_src,
                 formats.unpack_A_dst,
                 formats.unpack_B_dst,
-                ckernel::DEFAULT_TENSOR_SHAPE,
-                ckernel::DEFAULT_TENSOR_SHAPE);
-            _llk_unpack_tilize_init_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, ckernel::DEFAULT_TENSOR_SHAPE);
+                FACE_R_DIM,
+                FACE_R_DIM,
+                4 /* unpA_num_faces */,
+                4 /* unpB_num_faces */);
+            _llk_unpack_tilize_init_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */);
             PROFILER_SYNC();
         }
         {
             START_PERF_MEASURE("TILE_LOOP")
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                _llk_unpack_tilize_(L1_ADDRESS(buffer_A[0]), 0, formats.unpack_A_src, formats.unpack_A_dst, ckernel::DEFAULT_TENSOR_SHAPE);
+                _llk_unpack_tilize_(
+                    L1_ADDRESS(buffer_A[0]), 0, formats.unpack_A_src, formats.unpack_A_dst, FACE_R_DIM, 4 /* num_faces */, false /* narrow_tile */);
             }
             PROFILER_SYNC();
         }
         {
             ZONE_SCOPED("UNINIT")
-            _llk_unpack_tilize_uninit_(formats.unpack_A_dst, ckernel::DEFAULT_TENSOR_SHAPE);
+            _llk_unpack_tilize_uninit_(formats.unpack_A_dst, ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, 4 /* num_faces */));
             PROFILER_SYNC();
         }
         return;
@@ -126,7 +129,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, unpack_dst, formats.unpack_B_dst, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            unpack_dst,
+            formats.unpack_B_dst,
+            FACE_R_DIM,
+            FACE_R_DIM,
+            4 /* unpA_num_faces */,
+            4 /* unpB_num_faces */);
         if constexpr (!per_row_init)
         {
             _llk_unpack_fast_tilize_init_(unpack_dst, BLOCK_CT_DIM, unit_dims[0]);

@@ -5,7 +5,6 @@
 #pragma once
 
 #include "hostdev/fabric_edm_packet_header.hpp"
-#include "hostdev/fabric_a2a_packet_header.hpp"
 #include "api/debug/assert.h"
 
 namespace tt::tt_fabric {
@@ -29,13 +28,6 @@ FORCE_INLINE void validate(const HybridMeshPacketHeader& packet_header) {
     ASSERT(packet_header.noc_send_type <= NOC_SEND_TYPE_LAST);
 }
 FORCE_INLINE bool is_valid(const HybridMeshPacketHeader& packet_header) {
-    return (packet_header.noc_send_type <= NOC_SEND_TYPE_LAST);
-}
-
-FORCE_INLINE void validate(const AllToAllPacketHeader& packet_header) {
-    ASSERT(packet_header.noc_send_type <= NOC_SEND_TYPE_LAST);
-}
-FORCE_INLINE bool is_valid(const AllToAllPacketHeader& packet_header) {
     return (packet_header.noc_send_type <= NOC_SEND_TYPE_LAST);
 }
 

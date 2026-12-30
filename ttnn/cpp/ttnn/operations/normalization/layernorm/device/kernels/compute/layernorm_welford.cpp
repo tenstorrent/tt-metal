@@ -205,7 +205,6 @@ void kernel_main() {
             constexpr uint32_t pre_add_residual_dst = 1;
             dfb_in_fp32_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
             dfb_inb_fp32_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
-            reconfig_data_format_srca(dfb_in_fp32);
             copy_init(dfb_in_fp32);
             for (auto i : block.local()) {
                 tile_regs_acquire();
@@ -443,7 +442,7 @@ void kernel_main() {
         }
         for (auto block : generic::blocks(Wt, blk)) {
             if constexpr (compact_fp32_finalizer) {
-                reconfig_data_format(dfb_x_welford, dfb_ex);
+                reconfig_data_format(dfb_x, dfb_ex);
             } else {
                 reconfig_data_format(dfb_xmm, dfb_ex2pe);
             }
@@ -462,9 +461,6 @@ void kernel_main() {
                 for (uint32_t i = 0; i < block.size(); i += 2) {
                     const bool has_second_tile = i + 1 < block.size();
                     tile_regs_acquire();
-                    if (i > 0) {
-                        reconfig_data_format_srca(dfb_ex2pe_fp32, dfb_x_welford);
-                    }
                     copy_init(dfb_x_welford);
                     copy_tile(dfb_x_welford, i, data_dst);
                     if (has_second_tile) {
@@ -515,11 +511,7 @@ void kernel_main() {
 #ifndef FUSE_BETA
                 pack_reconfig_data_format(dfb_out);
 #endif
-                if constexpr (compact_fp32_finalizer) {
-                    reconfig_data_format(dfb_fusion, dfb_gamma);
-                } else {
-                    reconfig_data_format_srcb(dfb_ex2pe, dfb_gamma);
-                }
+                reconfig_data_format_srcb(dfb_ex2pe, dfb_gamma);
                 // gamma's product goes to the streaming intermediate when beta still has to be
                 // added, and straight to the output otherwise.
 #ifdef FUSE_BETA
@@ -558,11 +550,7 @@ void kernel_main() {
 #ifdef FUSE_GAMMA
                 reconfig_data_format_srcb(dfb_gamma, dfb_beta);
 #else
-                if constexpr (compact_fp32_finalizer) {
-                    reconfig_data_format(dfb_fusion, dfb_beta);
-                } else {
-                    reconfig_data_format_srcb(dfb_ex2pe, dfb_beta);
-                }
+                reconfig_data_format_srcb(dfb_ex2pe, dfb_beta);
 #endif
 
                 add_bcast_rows_init(dfb_fusion, dfb_beta);

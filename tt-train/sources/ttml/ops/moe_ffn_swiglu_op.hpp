@@ -7,22 +7,19 @@
 #include <vector>
 
 #include "autograd/tensor.hpp"
-#include "metal/common/glu/glu_activation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttml::ops {
 
 // MoE FFN forward+backward with SwiGLU, for tokens already packed per local
 // expert by the group op. For each local expert e:
-//     Y_e = act(X_e @ W_gate_e^T, X_e @ W_up_e^T) @ W_down_e^T
-// where X_e = grouped[offsets[e] : offsets[e+1], :] and act(gate, up) is `activation`: SiLU(gate) * up by
-// default, or swigluoai (see metal::GluActivation).
+//     Y_e = (SiLU(X_e @ W_gate_e^T) * (X_e @ W_up_e^T)) @ W_down_e^T
+// where X_e = grouped[offsets[e] : offsets[e+1], :].
 //
 // Contract: each expert's slot [offsets[e], offsets[e+1]) is tile-aligned (offsets are
 // multiples of 32), and the grouping op zero-fills the within-slot pad rows beyond the
 // expert's real token count. The matmuls process the whole slot, so those pad rows must be
-// zero for Y's (and grouped's gradient's) pad rows to come out zero. With swigluoai the gradient that reaches Y
-// must be zero in those pad rows too: its gate gradient is not zero for a zero row.
+// zero for Y's (and grouped's gradient's) pad rows to come out zero.
 //
 // `offsets` carries no gradient and stays a raw ttnn::Tensor.
 // Per-expert weights are passed as parallel lists of TensorPtr — one entry
@@ -44,7 +41,6 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
     const ttnn::Tensor& offsets,
     const std::vector<autograd::TensorPtr>& w_gate,
     const std::vector<autograd::TensorPtr>& w_up,
-    const std::vector<autograd::TensorPtr>& w_down,
-    const metal::GluActivation& activation = {});
+    const std::vector<autograd::TensorPtr>& w_down);
 
 }  // namespace ttml::ops

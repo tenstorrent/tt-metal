@@ -53,9 +53,8 @@ BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
 filter="InterDomain.$TEST"
-# AllAtOnce and SplitCreditOrder read packet counts from bandwidth telemetry.
-if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} &&
-      ( $TEST == *AllAtOnce* || $TEST == *SplitCreditOrder* || $TEST == *'*'* || $TEST == *'?'* ) ]]; then
+# AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
+if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
 fi
 
@@ -263,16 +262,7 @@ for r in "${!world_dom[@]}"; do
             if (result == "RUN") {
                 if (pending || (filter ~ /^[[:alnum:]_.]+$/ && name[1] != filter)) failed = 1
                 pending = name[1]
-            } else if (result == "SKIPPED" && name[1] == "InterDomain.RelayingPlanes" && pending == name[1] &&
-                       (filter == "InterDomain.*" || filter == name[1])) {
-                # where the host wiring cannot show its scenario: the case says why
-                print pending " (skipped)"
-                print "InterDomain.RelayingPlanes skipped in " FILENAME > "/dev/stderr"
-                skipped++
-                pending = ""
-            } else if (result == "SKIPPED" && name[1] == "InterDomain.RelayingPlanes" && skipped && pending == "") {
-                # gtest lists the skipped tests again at the end
-            } else if (result == "SKIPPED" && filter == "InterDomain.*" && name[1] == "InterDomain.SplitCreditOrder") {
+            } else if (result == "SKIPPED" && filter == "InterDomain.*" && name[1] == "InterDomain.RelayingPlanes") {
                 if (pending == name[1]) pending = ""
             } else if (result == "OK" && pending == name[1]) {
                 print pending
@@ -282,7 +272,7 @@ for r in "${!world_dom[@]}"; do
                 failed = 1
             }
         }
-        END { exit (failed || !(passed || skipped) || pending != "") }
+        END { exit (failed || !passed || pending != "") }
     ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
         echo "rank $r failed verification for $filter" >&2
         seen_failed[$r]=1

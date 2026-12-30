@@ -10,7 +10,6 @@
 #include "llk_pack_common.h"
 #include "llk_sync.h"
 #include "llk_defs.h"
-#include "llk_compute_api_claim.h"
 #include "api/dataflow/dataflow_buffer.h"
 
 namespace llk_pack_detail {
@@ -33,14 +32,13 @@ inline constexpr bool always_false_v = false;
  */
 template <ckernel::trisc::L1AccessMode MODE = ckernel::trisc::L1AccessMode::Continuous>
 inline void llk_pack_program_bfd(const std::uint32_t output_id) {
-    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     LLK_REINIT_GUARD_NOTE_PROGRAMMED(ckernel::trisc::BFD_ID_PACK0, output_id);
     // TODO: multi-TC not handled — only tc_slots[0]'s L1 base is programmed. When a DFB is mapped
     // across multiple TCs this must program one descriptor per active tc_slot (same gap in
     // llk_unpack_program_bfd). Tied to the DFB<->buffer-descriptor decouple work.
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0, MODE>(
         get_output_tensor_shape(output_id),
-        dfb_ring_base_addr(get_local_dfb_interface(output_id)),
+        get_local_dfb_interface(output_id).tc_slots[0].base_addr,
         static_cast<std::uint32_t>(pack_dst_format[output_id]));
 }
 
@@ -56,7 +54,6 @@ inline void llk_pack_program_bfd(const std::uint32_t output_id) {
  */
 template <bool EN_32BIT_DEST>
 inline void llk_pack_hw_configure(const std::uint32_t pack_output) {
-    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     const std::uint32_t output_id = get_output_id(pack_output);
 
     _llk_pack_hw_configure_<p_pacr::PACK0, EN_32BIT_DEST>(
@@ -75,7 +72,6 @@ inline bool should_reconfig_pack_in_data_format(const std::uint32_t old_output, 
  */
 template <bool EN_32BIT_DEST /*maybe_unused*/>
 inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
-    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     const std::uint32_t output_id = get_output_id(new_output);
     _llk_pack_reconfig_data_format_<p_pacr::PACK0>(pack_src_format[output_id], pack_dst_format[output_id]);
 }

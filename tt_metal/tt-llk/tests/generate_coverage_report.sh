@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
 
-if [ -n "${RUNNER_TEMP:-}" ]; then
-    ARTEFACTS_DIR="$RUNNER_TEMP/tt-llk-build"
-else
-    # The harness's default root: tempfile.gettempdir() also reads TEMP/TMP and checks the dir is writable.
-    ARTEFACTS_DIR="$(python3 -c 'import os, tempfile; print(os.path.join(tempfile.gettempdir(), f"tt-llk-build-{os.getuid()}"))')"
-fi
+ARTEFACTS_DIR="${RUNNER_TEMP:-/tmp}/tt-llk-build"
 COVERAGE_INFO="${ARTEFACTS_DIR}/merged_coverage.info"
 
 if [ ! -f "$COVERAGE_INFO" ]; then

@@ -51,14 +51,12 @@ ExpressInjectionPolicy::ExpressInjectionPolicy(
     const PerDirectionCapabilities& capabilities,
     ZPortRole chip_z_role,
     RoutingDirection egress,
-    EdgeCapability egress_capability,
-    bool intermesh_vc_disabled) :
+    EdgeCapability egress_capability) :
     queries_(queries),
     capabilities_(capabilities),
     chip_z_role_(chip_z_role),
     egress_(egress),
-    egress_capability_(egress_capability),
-    intermesh_vc_disabled_(intermesh_vc_disabled) {}
+    egress_capability_(egress_capability) {}
 
 bool ExpressInjectionPolicy::participates(uint32_t vc) const {
     // VC2 stays out of the derivation: the optional existing VC2 behavior is separate from the
@@ -74,37 +72,22 @@ bool ExpressInjectionPolicy::worker_is_injection(uint32_t /*vc*/) const {
 }
 
 bool ExpressInjectionPolicy::producer_is_injection(uint32_t vc, eth_chan_directions producer) const {
-    const auto effect = producer_effect(vc, producer);
-    return effect.has_value() && is_injection_effect(*effect);
-}
-
-std::optional<ProtectedDomainEffect> ExpressInjectionPolicy::producer_effect(
-    uint32_t vc, eth_chan_directions producer) const {
     const auto ingress = builder::eth_direction_to_routing_direction(producer);
     const auto& ingress_capability = capabilities_.at(ingress);
     if (!ingress_capability.has_value()) {
-        return std::nullopt;  // no neighbour that way, so nothing is wired into this slot
+        return false;  // no neighbour that way, so nothing is wired into this slot
     }
     // The wiring gate stays ahead of classification: under express wiring some slots carry no
     // producer (an intramesh X ingress is dimension-order-unwired from every intramesh Y egress,
     // and nothing is wired into a Z egress on a chip with no Z port), so a DOR-forbidden turn that
     // still reaches classify_producer_effect genuinely signals map/derivation disagreement, not a
     // correctly unwired slot.
-    if (is_z_intermesh_router(ingress, *ingress_capability)) {
-        if (target_vc_from_z_boundary(egress_, intermesh_vc_disabled_) != vc) {
-            return std::nullopt;
-        }
-    } else if (!wires_into(
-                   ingress,
-                   *ingress_capability,
-                   egress_,
-                   egress_capability_,
-                   chip_z_role_,
-                   queries_.express_axis,
-                   vc)) {
-        return std::nullopt;
+    if (!wires_into(
+            ingress, *ingress_capability, egress_, egress_capability_, chip_z_role_, queries_.express_axis, vc)) {
+        return false;
     }
-    return classify_producer_effect(queries_, ingress, *ingress_capability, egress_, egress_capability_);
+    return is_injection_effect(
+        classify_producer_effect(queries_, ingress, *ingress_capability, egress_, egress_capability_));
 }
 
 std::vector<bool> compute_sender_channel_injection_flags(

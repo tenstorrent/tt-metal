@@ -16,6 +16,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.deepseek_prefill.conf
 
 QUASAR_DEEPSEEK_PREFILL_COPIES = (
     "attn_res_block_mix",
+    "attn_res_weighted_reduce_nc",
     "csa_compressor",
     "extract",
     "insert",
@@ -24,12 +25,8 @@ QUASAR_DEEPSEEK_PREFILL_COPIES = (
     "moe_grouped_topk",
     "moe_hash_gate",
     "offset_cumsum",
-    "pack_scaled_fp8_kv_cache",
-    "per_token_cast_back",
-    "per_token_cast_to_fp8",
     "post_combine_reduce",
     "rotary_embedding_indexed",
-    "update_padded_kv_cache",
 )
 
 

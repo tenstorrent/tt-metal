@@ -259,34 +259,16 @@ constexpr bool matmul_supports_tensor_shapes(const TensorShape& in0_tensor_shape
     return k_dims_match && in1_full_faces && !in1_is_16x16 && in0_faces_ok;
 }
 
-// Out of line because C++17 allows no asm (the assert) in a constexpr body.
-inline void assert_invalid_legacy_num_faces_()
-{
-    LLK_ASSERT(false, "num_faces must be one of the valid values: 1, 2, or 4");
-}
-
 /**
  * @brief Construct a TensorShape from the legacy (face_r_dim, num_faces) pair.
  *
  * Same argument order, mapping, and limitations as @ref tensor_shape_from_num_faces: num_faces == 2
  * becomes 1x2 (16x32-class), not 2x1 (32x16). Prefer @ref make_tensor_shape for narrow tiles.
- * @note constexpr so a shape built from constants folds away instead of being reloaded per tile.
  */
-constexpr TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_dim, const std::uint8_t num_faces)
+inline TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_dim, const std::uint8_t num_faces)
 {
-    if (!(num_faces == 1 || num_faces == 2 || num_faces == 4))
-    {
-        assert_invalid_legacy_num_faces_();
-    }
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be one of the valid values: 1, 2, or 4");
     return tensor_shape_from_num_faces(face_r_dim, num_faces);
-}
-
-/**
- * @brief @ref make_tensor_shape_from_legacy with a narrow_tile flag: a narrow tile is one face wide (32x16 or 16x16).
- */
-constexpr TensorShape make_tensor_shape_from_legacy_narrow(const std::uint8_t face_r_dim, const std::uint8_t num_faces, const bool narrow_tile)
-{
-    return narrow_tile ? make_tensor_shape(face_r_dim, MAX_FACE_C_DIM, num_faces, 1 /*num_faces_c_dim*/) : make_tensor_shape_from_legacy(face_r_dim, num_faces);
 }
 
 /**
@@ -331,22 +313,6 @@ constexpr bool validate_tensor_shape_sub_bcast_col_custom_(const TensorShape& te
 constexpr bool is_tensor_shape_2x1_face_grid(const TensorShape& tensor_shape)
 {
     return tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.total_num_faces() == MAX_NUM_FACES_R_DIM;
-}
-
-/**
- * @brief Whether the WH unpack A ROW broadcast with acc_to_dest supports a tile shape.
- *
- * Its MOP unpacks SrcB faces 0, 1, 0, 1, so on a 2x1 face grid (32x16) the bottom face is broadcast from
- * tile row 16 instead of row 0: wrong output, not a hang. With asserts on, the math-side ROW datacopy
- * assert on 32x16 stops the core first, so relaxing only this check shows up as a timeout.
- *
- * @param row_broadcast: BType == BroadcastType::ROW.
- * @param acc_to_dest: The acc_to_dest template argument of unpack A.
- * @param tensor_shape: The operand's tile shape.
- **/
-constexpr bool is_unpack_A_row_acc_to_dest_supported(const bool row_broadcast, const bool acc_to_dest, const TensorShape& tensor_shape)
-{
-    return !(row_broadcast && acc_to_dest && is_tensor_shape_2x1_face_grid(tensor_shape));
 }
 
 /**

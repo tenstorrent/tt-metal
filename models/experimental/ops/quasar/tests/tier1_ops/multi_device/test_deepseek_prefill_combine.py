@@ -69,6 +69,7 @@ CASES = [
             "topology": {"k": "lit", "v": "Linear"},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
             "init_zeros": {"k": "lit", "v": True},
+            "use_fp8_combine": {"k": "lit", "v": False},
         },
         "outs": [],
         "notes": (
@@ -93,11 +94,12 @@ CASES = [
             "AXIS",
             "fabric1d",
             "INIT_ZEROS=1",
+            "bf16",
         ],
         "covers": {
             "models": ["gpt-oss-120b"],
             "merged_calls": 2,
-            "sources": ["models/demos/deepseek_v3_d_p/tt/moe/tt_combine.py:122"],
+            "sources": ["models/demos/deepseek_v3_d_p/tt/moe/tt_combine.py:144"],
         },
     },
     {
@@ -147,6 +149,7 @@ CASES = [
             "topology": {"k": "lit", "v": "Linear"},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
             "init_zeros": {"k": "lit", "v": True},
+            "use_fp8_combine": {"k": "lit", "v": False},
         },
         "outs": [],
         "notes": (
@@ -172,11 +175,12 @@ CASES = [
             "AXIS",
             "fabric1d",
             "INIT_ZEROS=1",
+            "bf16",
         ],
         "covers": {
             "models": ["minimax-m3"],
             "merged_calls": 1,
-            "sources": ["models/demos/deepseek_v3_d_p/tt/moe/tt_combine.py:122"],
+            "sources": ["models/demos/deepseek_v3_d_p/tt/moe/tt_combine.py:144"],
         },
     },
 ]

@@ -70,8 +70,7 @@ D2DStreamConfig make_config(
     std::string fabric_link_group,
     std::optional<D2DStageGateConfig> stage_gate = std::nullopt,
     std::vector<ttnn::D2DStreamTensorConfig> extra_tensors = {},
-    bool relay = false,
-    uint32_t packed_chunks = 1) {
+    bool relay = false) {
     return D2DStreamConfig{
         .global_spec = global_spec,
         .mapper = std::move(mapper),
@@ -84,7 +83,6 @@ D2DStreamConfig make_config(
         .fabric_link_group = std::move(fabric_link_group),
         .stage_gate = stage_gate,
         .relay = relay,
-        .packed_chunks = packed_chunks,
     };
 }
 
@@ -395,8 +393,7 @@ void py_module_types(nb::module_& mod) {
                const std::string& fabric_link_group,
                const std::optional<D2DStageGateConfig>& stage_gate,
                const nb::list& extra_tensors,
-               bool relay,
-               uint32_t packed_chunks) {
+               bool relay) {
                 auto cfg = make_config(
                     global_spec,
                     std::move(mapper),
@@ -409,8 +406,7 @@ void py_module_types(nb::module_& mod) {
                     fabric_link_group,
                     stage_gate,
                     make_extra_tensors(*sender_mesh, extra_tensors),
-                    relay,
-                    packed_chunks);
+                    relay);
                 return D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(cfg));
             },
             nb::arg("sender_mesh"),
@@ -427,18 +423,12 @@ void py_module_types(nb::module_& mod) {
             nb::arg("stage_gate") = nb::none(),
             nb::arg("extra_tensors") = nb::list(),
             nb::arg("relay") = false,
-            nb::arg("packed_chunks") = 1u,
             R"doc(
                 Build a sender+receiver pair in a SINGLE process (both meshes owned here).
 
                 `extra_tensors` is a list of (global_spec, mapper) pairs carried on the same
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
-
-                For packed_chunks > 1, every send requires the full metadata record. Word 0
-                selects the leading chunks to send in each plane of the primary tiled activation.
-                Stage gate fields must use other words. The receiver must ignore trailing chunks.
-                Other segments and control messages are sent in full.
 
                 Returns:
                     Tuple[D2DStreamServiceSender, D2DStreamServiceReceiver]
@@ -461,8 +451,7 @@ void py_module_types(nb::module_& mod) {
                bool share_fabric_links,
                const std::string& fabric_link_group,
                const nb::list& extra_tensors,
-               bool relay,
-               uint32_t packed_chunks) {
+               bool relay) {
                 auto cfg = make_config(
                     global_spec,
                     std::move(mapper),
@@ -475,8 +464,7 @@ void py_module_types(nb::module_& mod) {
                     fabric_link_group,
                     std::nullopt,
                     make_extra_tensors(*sender_mesh, extra_tensors),
-                    relay,
-                    packed_chunks);
+                    relay);
                 // distributed_context left null -> the service uses get_current_world().
                 D2DEndpointConfig endpoints{
                     .sender_rank = Rank{sender_rank},
@@ -498,7 +486,6 @@ void py_module_types(nb::module_& mod) {
             nb::arg("fabric_link_group") = "",
             nb::arg("extra_tensors") = nb::list(),
             nb::arg("relay") = false,
-            nb::arg("packed_chunks") = 1u,
             R"doc(
                 Build the SENDER endpoint in this (sender-rank) process. Must be called on
                 the rank equal to `sender_rank`; the matching `create_receiver` runs in the
@@ -508,11 +495,6 @@ void py_module_types(nb::module_& mod) {
                 `extra_tensors` is a list of (global_spec, mapper) pairs carried on the same
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
-
-                For packed_chunks > 1, every send requires the full metadata record. Word 0
-                selects the leading chunks to send in each plane of the primary tiled activation.
-                Stage gate fields must use other words. The receiver must ignore trailing chunks.
-                Other segments and control messages are sent in full.
 
                 Returns:
                     D2DStreamServiceSender
@@ -535,8 +517,7 @@ void py_module_types(nb::module_& mod) {
                const std::optional<D2DStageGateConfig>& stage_gate,
                const nb::list& extra_tensors,
                bool relay,
-               bool reserve_links_for_later_service,
-               uint32_t packed_chunks) {
+               bool reserve_links_for_later_service) {
                 auto cfg = make_config(
                     global_spec,
                     std::move(mapper),
@@ -549,8 +530,7 @@ void py_module_types(nb::module_& mod) {
                     fabric_link_group,
                     stage_gate,
                     make_extra_tensors(*receiver_mesh, extra_tensors),
-                    relay,
-                    packed_chunks);
+                    relay);
                 cfg.reserve_links_for_later_service = reserve_links_for_later_service;
                 D2DEndpointConfig endpoints{
                     .sender_rank = Rank{sender_rank},
@@ -574,7 +554,6 @@ void py_module_types(nb::module_& mod) {
             nb::arg("extra_tensors") = nb::list(),
             nb::arg("relay") = false,
             nb::arg("reserve_links_for_later_service") = true,
-            nb::arg("packed_chunks") = 1u,
             R"doc(
                 Build the RECEIVER endpoint in this (receiver-rank) process. Must be called
                 on the rank equal to `receiver_rank`; the matching `create_sender` runs in
@@ -584,11 +563,6 @@ void py_module_types(nb::module_& mod) {
                 `extra_tensors` is a list of (global_spec, mapper) pairs carried on the same
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
-
-                For packed_chunks > 1, every send requires the full metadata record. Word 0
-                selects the leading chunks to send in each plane of the primary tiled activation.
-                Stage gate fields must use other words. The receiver must ignore trailing chunks.
-                Other segments and control messages are sent in full.
 
                 `reserve_links_for_later_service` (relay mode): whether this process builds another
                 D2D service on this mesh after the receiver, e.g. a middle pipeline stage's outbound

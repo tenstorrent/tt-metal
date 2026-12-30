@@ -24,7 +24,7 @@
 namespace tt::umd {
 class Cluster;
 struct CoreCoord;
-class SystemMemoryBuffer;
+class SysmemBuffer;
 }  // namespace tt::umd
 
 namespace tt::tt_metal::internal::drisc_service {
@@ -41,7 +41,7 @@ inline constexpr uint32_t num_nocs = 2;
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
 // takes for its first byte. Throws when the chip has no sysmem manager or the IOVA lies at or above 1 << 58, which the
 // PCIe tile does not pass through.
-std::unique_ptr<tt::umd::SystemMemoryBuffer> allocate_host_buffer(
+std::unique_ptr<tt::umd::SysmemBuffer> allocate_host_buffer(
     tt::umd::Cluster& cluster, ChipId chip, size_t size, uint64_t& device_addr);
 
 // Memory a copy reads or writes, on one Client's chip: made by Client::dram(), host() and l1(). Any seat of that Client

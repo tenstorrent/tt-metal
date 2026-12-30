@@ -107,10 +107,15 @@ class ExpertCacheRunner:
         *,
         config: DBCacheConfig,
         name: str,
+        persistent: bool = True,
     ) -> None:
+        """``persistent=False`` builds a runner for one untraced call at an unconfigured size. It
+        keeps references to the step's own tensors instead of copying them into slots, which would
+        compile a copy per length, and holds them only until the call ends."""
         self.model = model
         self.mesh_device = model.mesh_device
         self.config = config
+        self.persistent = persistent
         self.context = DBCacheContext(config, name=name, num_branches=self.NUM_BRANCHES)
 
         if config.Fn_compute_blocks + config.Bn_compute_blocks >= len(model.blocks):
@@ -175,6 +180,14 @@ class ExpertCacheRunner:
             msg = f"DBCache buffers were allocated for {self._buffer_key}, cannot re-allocate for {key}"
             raise RuntimeError(msg)
 
+        if not self.persistent:
+            # Only the previous Fn residual needs a value before the first step computes one.
+            for branch in range(self.NUM_BRANCHES):
+                self.prev_fn_residual[branch] = self._zeros((1, B, n_local, d_local), ttnn.bfloat16)
+                self.forecasters[branch] = ResidualForecaster(order, None)
+            self._buffer_key = key
+            return
+
         num_residual_buffers = self.NUM_BRANCHES * (1 + 2 * (order + 1))
         logger.info(
             f"[{self.context.name}] allocating DBCache buffers: "
@@ -191,17 +204,45 @@ class ExpertCacheRunner:
             self.velocity[branch] = self._zeros((1, B, n_local, out_dim), model.output_dtype)
         self._buffer_key = key
 
+    def release_untraced_inputs(self) -> None:
+        """Drop the inputs the untraced pieces keep from their last call. A run whose last steps
+        skip the body leaves the body holding an earlier step's timestep projection, which the
+        next run would otherwise find still allocated."""
+        for tracer in (self.head, self.body, self.tail):
+            if not tracer.trace_captured:
+                tracer.release_inputs()
+
+    def release_buffers(self) -> None:
+        """Free the buffers `ensure_buffers` allocated. A runner built for one call at an
+        unconfigured size releases them when the call ends, so the call keeps no device memory."""
+        tensors = [self.spatial_in, self.prompt_in, self.prev_fn_in, *self.prev_fn_residual, *self.velocity]
+        for forecaster in self.forecasters:
+            if forecaster is not None:
+                tensors += [*forecaster.cur, *forecaster.prev]
+        for t in tensors:
+            if t is not None:
+                ttnn.deallocate(t)
+        self.spatial_in = self.prompt_in = self.prev_fn_in = None
+        self.prev_fn_residual = [None] * self.NUM_BRANCHES
+        self.forecasters = [None] * self.NUM_BRANCHES
+        self.velocity = [None] * self.NUM_BRANCHES
+        self._buffer_key = None
+
     def _zeros(self, shape: tuple[int, ...], dtype: ttnn.DataType) -> ttnn.Tensor:
         # Replicated across the mesh: every device gets its own zero-initialised shard-sized buffer.
         return from_torch(torch.zeros(shape, dtype=torch.float32), device=self.mesh_device, dtype=dtype)
 
     # ------------------------------------------------------------------ diff readback
-    def read_sums(self, sums_1B12: ttnn.Tensor) -> tuple[float, float]:
-        """One mesh-wide readback of the packed head sums: (sum|fn - prev|, sum|fn|) over all shards."""
+    def read_sums(self, sums_1B12: ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor]) -> tuple[float, float]:
+        """One mesh-wide readback of the packed head sums: (sum|fn - prev|, sum|fn|) over all shards.
+        With a row capacity, the head returns the two as row sums (`abs_row_sums`) instead."""
         if ttnn.using_distributed_env():
             msg = "DBCache residual-diff readback is not implemented for multi-host meshes"
             raise NotImplementedError(msg)
         composer = ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)
+        if isinstance(sums_1B12, tuple):
+            diff, cur = (float(ttnn.to_torch(t, mesh_composer=composer).double().sum()) for t in sums_1B12)
+            return diff, cur
         totals = ttnn.to_torch(sums_1B12, mesh_composer=composer).double().sum(dim=(0, 1, 2))
         return float(totals[0]), float(totals[1])
 
@@ -211,9 +252,12 @@ class ExpertCacheRunner:
         if norm is None:
             prev = self.prev_fn_residual[branch]
             assert prev is not None
-            abs_prev = ttnn.abs(prev)
-            local = ttnn.sum(abs_prev, dim=[2, 3], keepdim=True)
-            ttnn.deallocate(abs_prev)
+            if self.model.row_capacity is not None:
+                local = self.model.abs_row_sums(prev)
+            else:
+                abs_prev = ttnn.abs(prev)
+                local = ttnn.sum(abs_prev, dim=[2, 3], keepdim=True)
+                ttnn.deallocate(abs_prev)
             composer = ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)
             norm = float(ttnn.to_torch(local, mesh_composer=composer).double().sum())
             ttnn.deallocate(local)
@@ -274,16 +318,22 @@ class ExpertCacheRunner:
         multi_branch = len(prompts_1BLP) > 1
         outputs: list[ttnn.Tensor] = []
 
-        assert self.spatial_in is not None and self.prompt_in is not None and self.prev_fn_in is not None
-        ttnn.copy(spatial_1BNI, self.spatial_in)
-        spatial_1BNI = self.spatial_in
+        if self.persistent:
+            assert self.spatial_in is not None and self.prompt_in is not None and self.prev_fn_in is not None
+            ttnn.copy(spatial_1BNI, self.spatial_in)
+            spatial_1BNI = self.spatial_in
 
         for branch, branch_prompt_1BLP in enumerate(prompts_1BLP):
             t0 = time.perf_counter() if self.profile_enabled else 0.0
-            # Stage this branch's inputs in the shared slots (see `spatial_in` comment).
-            ttnn.copy(branch_prompt_1BLP, self.prompt_in)
-            prompt_1BLP = self.prompt_in
-            ttnn.copy(self.prev_fn_residual[branch], self.prev_fn_in)
+            if self.persistent:
+                # Stage this branch's inputs in the shared slots (see `spatial_in` comment).
+                ttnn.copy(branch_prompt_1BLP, self.prompt_in)
+                prompt_1BLP = self.prompt_in
+                ttnn.copy(self.prev_fn_residual[branch], self.prev_fn_in)
+                prev_fn_in = self.prev_fn_in
+            else:
+                prompt_1BLP = branch_prompt_1BLP
+                prev_fn_in = self.prev_fn_residual[branch]
 
             spatial_1BND, fn_residual, sums_1B12, temb_11BD, timestep_proj_1BTD = self.head(
                 spatial_1BNI,
@@ -293,7 +343,7 @@ class ExpertCacheRunner:
                 trans_mat,
                 N,
                 timestep,
-                self.prev_fn_in,
+                prev_fn_in,
                 valid_11N1,
                 num_fn_blocks=cfg.Fn_compute_blocks,
                 traced=traced,
@@ -330,7 +380,11 @@ class ExpertCacheRunner:
                     num_bn_blocks=cfg.Bn_compute_blocks,
                     traced=traced,
                 )
-                ttnn.copy(fn_residual, self.prev_fn_residual[branch])
+                if self.persistent:
+                    ttnn.copy(fn_residual, self.prev_fn_residual[branch])
+                else:
+                    # The head's own output, a new tensor every step.
+                    self.prev_fn_residual[branch] = fn_residual
                 self.prev_fn_norm[branch] = cur_norm  # None if not read this step -> computed lazily
                 forecaster.update(bn_residual, ctx.current_step)
                 ctx.add_computed_step(branch)
@@ -352,7 +406,7 @@ class ExpertCacheRunner:
                 gather_output=gather_output,
                 traced=traced,
             )
-            if multi_branch:
+            if multi_branch and self.persistent:
                 # The tail tracer hands back the same output tensor every call; park this branch's
                 # result in a private buffer before the next branch overwrites it.
                 ttnn.copy(velocity, self.velocity[branch])

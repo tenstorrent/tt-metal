@@ -397,9 +397,7 @@ enum class NopMode : std::uint32_t
     Delay    = 2
 };
 
-// always_inline: the engine is only known once the call is inlined, and an UNPACR word left to fold until then
-// inflates the inline size estimate of every LLK that issues a transfer (top32_rm's API wrapper stopped inlining).
-inline constexpr __attribute__((always_inline)) std::uint32_t transfer_operation(const Engine engine, const Transfer options)
+constexpr std::uint32_t transfer_operation(const Engine engine, const Transfer options)
 {
     return TT_OP_UNPACR(
         value(engine),
@@ -534,7 +532,7 @@ public:
          * @tparam Options: Data-transfer options.
          */
         template <Transfer Options>
-        [[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation transfer() const;
+        [[nodiscard]] constexpr hal::Operation transfer() const;
 
         /**
          * @brief Encode a runtime-selected data transfer.
@@ -542,7 +540,7 @@ public:
          * @param options: Data-transfer options.
          * @note Invalid options fail constant evaluation; at runtime, enable LLK assertions to diagnose them.
          */
-        [[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation transfer(Transfer options) const;
+        [[nodiscard]] constexpr hal::Operation transfer(Transfer options) const;
 
         /**
          * @brief Encode a source-bank clear.

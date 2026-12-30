@@ -3,8 +3,6 @@
 **Authors**: Punith Sekar and Dalar Vartanians\
 **Correspondence**: `dvartanians@tenstorrent.com`
 
-> **Snapshot:** the `models/demos/yolov4` implementation referenced here has been removed from main.
-
 ## Contents
 
 - [YOLOv4 in TT-NN](#YOLOv4-in-tt-nn)
@@ -129,7 +127,7 @@ The diagram below illustrates that using HEIGHT_SHARDED for the first convolutio
 
 #### How to generate the graph?
 1. Generate the Performance Sheet:
-   - First, build with the default `./build_metal.sh` (Tracy profiler is enabled by default).
+   - First, build the profiler using the command: ./scripts/build_scripts/build_with_profiler_opt.sh.
    - Next, execute the command: ./tools/tracy/profile_this.py -n <Folder_name> -c "pytest <path_to_test_file>".
    - Download the generated CSV file (the file path will be displayed in the terminal).
 2. Access the Analysis Tool:

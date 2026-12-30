@@ -346,7 +346,8 @@ std::vector<std::optional<Tensor>> pow_bw(
     if (!input_grad.has_value()) {
         input_grad = ttnn::empty_like(input, std::nullopt, std::nullopt, std::nullopt, output_mem_config);
     }
-    if (exponent == 0.0f) {
+    const float ZERO_THRESHOLD = std::numeric_limits<float>::epsilon() * 10.0f;
+    if (std::abs(exponent) < ZERO_THRESHOLD) {
         // Write through input_grad so a caller-supplied tensor is filled, matching the
         // non-zero-exponent path below and fill_bw.
         input_grad = ttnn::zeros_like(input, std::nullopt, std::nullopt, std::nullopt, output_mem_config, input_grad);

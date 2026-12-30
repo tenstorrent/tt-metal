@@ -60,11 +60,7 @@ def test_decode_forward_forwards_configured_ep_and_axis(mesh_config_factory, exp
     )
     reshaped_sparsity = object()
 
-    with (
-        patch("models.experimental.ops.quasar.gpt_oss.tt.experts.decode.ttnn") as mock_ttnn,
-        patch("models.experimental.ops.quasar.gpt_oss.tt.experts.decode.gate_up_output_memory_config"),
-    ):
-        mock_ttnn.TILE_SIZE = 32
+    with patch("models.experimental.ops.quasar.gpt_oss.tt.experts.decode.ttnn") as mock_ttnn:
         mock_ttnn.reshape.return_value = reshaped_sparsity
 
         def capture(*args, **kwargs):

@@ -29,8 +29,8 @@
 // fuser reduce test); this is enforced in the Python parametrization.
 //
 // POLLUTER selects which experimental op X is:
-//   0 = matmul_custom_no_mop     (MATH: at THROTTLE_LEVEL 0 clobbers ADDR_MODs — BH and WH write
-//                                 0..5; ADDR_MOD_6 is set and restored
+//   0 = matmul_custom_no_mop     (MATH: at THROTTLE_LEVEL 0 clobbers ADDR_MODs — BH full-tile path
+//                                 writes 0/1/2/4/5, WH writes 0..5; ADDR_MOD_6 is set and restored
 //                                 in the execute only at nonzero throttling — and loads a replay image; empty uninit)
 //   1 = reduce_block_max_row     (MATH: clobbers ADDR_MOD_1/2/3 + programs a MOP template (the execute restores ADDR_MOD_6 to its invariant); empty uninit.
 //                                 UNPACK: RMWs Haloize_mode, and under fp32 DEST also
@@ -109,8 +109,7 @@ static inline void unpack_experimental_(RUNTIME_PARAMETERS params, [[maybe_unuse
         // sdpa_sub_bcast_col: RMW Haloize_mode=0 (transpose within face) + set both unpacker x_end.
         // Loads srcB once + ct_dim srcA tiles, paired with the MATH bcast-col reuse scaffold.
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
-        // One SrcA tile: no step to the next tile, so the format does not matter.
-        _llk_unpack_AB_sub_bcast_col_custom_<false /* is_block_float_a */>(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 1 /* ct_dim */);
+        _llk_unpack_AB_sub_bcast_col_custom_(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 1 /* ct_dim */);
         _llk_unpack_AB_sub_bcast_col_uninit_custom_();
     }
 }
@@ -143,8 +142,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats.unpack_B_src,
         formats.unpack_A_dst,
         formats.unpack_B_dst,
-        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, NUM_FACES),
-        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, NUM_FACES));
+        FACE_R_DIM /* unpA_face_r_dim */,
+        FACE_R_DIM /* unpB_face_r_dim */,
+        NUM_FACES /* unpA_num_faces */,
+        NUM_FACES /* unpB_num_faces */);
 
     // ---- Run 0 (discarded) ----
     if constexpr (SEQUENCE == SEQ_REVERSE)
@@ -187,8 +188,9 @@ static inline void math_experimental_(RUNTIME_PARAMETERS params, [[maybe_unused]
 {
     if constexpr (POLLUTER == 0)
     {
-        // matmul_custom_no_mop: this THROTTLE_LEVEL 0 full-tile init clobbers ADDR_MODs (BH and WH
-        // write 0..5) and records the replay image; empty uninit. ADDR_MOD_6 is only set (and restored) in the execute at nonzero throttling.
+        // matmul_custom_no_mop: this THROTTLE_LEVEL 0 full-tile init clobbers ADDR_MODs (BH writes
+        // 0/1/2/4/5 — no ADDR_MOD_3 in the full-tile custom path; WH writes 0..5) and records the
+        // replay image; empty uninit. ADDR_MOD_6 is only set (and restored) in the execute at nonzero throttling.
         _llk_math_matmul_init_no_mop_<MATH_FIDELITY, 0 /* THROTTLE_LEVEL */>(
             TILE_R_DIM /* in0_tile_r_dim */,
             TILE_C_DIM /* in0_tile_c_dim */,

@@ -330,16 +330,9 @@ class RunChecks:
         return result
 
     def run_per_device_check(
-        self,
-        check: Callable[[Device], object],
-        print_broken_devices: bool = True,
-        include_broken_devices: bool = False,
+        self, check: Callable[[Device], object], print_broken_devices: bool = True
     ) -> list[PerDeviceCheckResult] | None:
-        """Run a check function on each device, collecting results.
-
-        include_broken_devices: also run the check on devices an earlier check marked broken. Only for a
-        check that does not access the device.
-        """
+        """Run a check function on each device, collecting results."""
         result: list[PerDeviceCheckResult] = []
         with create_progress() as progress:
             device_task = progress.add_task(
@@ -348,7 +341,7 @@ class RunChecks:
             try:
                 for device in self.devices:
                     # Skipping broken devices
-                    if not include_broken_devices and self._session.is_device_broken(device):
+                    if self._session.is_device_broken(device):
                         continue
                     try:
                         check_result = check(device)

@@ -44,6 +44,4 @@ class TransposeDestFpu(Fpu):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        en_32bit_dest = config.dest_acc.cpp_enum_value
-        transpose_faces = compute_unit.transpose_faces.cpp_enum_value
-        return f"_llk_math_transpose_dest_<{transpose_faces}, {en_32bit_dest}>({block.tile_id_dest});\n"
+        return f"_llk_math_transpose_dest_({block.tile_id_dest});\n"

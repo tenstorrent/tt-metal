@@ -222,7 +222,6 @@ init_packages() {
                 "wget"
                 "curl"
                 "xxd"
-                "file" # SFPI dependency check
             )
             if has_prebuilt_toolchains; then
                 PACKAGES+=("libc++-20-dev" "libc++abi-20-dev")
@@ -280,7 +279,6 @@ init_packages() {
                 "wget"
                 "curl"
                 "vim-common" # Includes xxd
-                "file" # SFPI dependency check
             )
             if [ "$distributed" -eq 1 ]; then
                 PACKAGES+=("openmpi" "openmpi-devel")

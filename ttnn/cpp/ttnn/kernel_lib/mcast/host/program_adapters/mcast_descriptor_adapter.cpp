@@ -22,8 +22,6 @@ namespace wire = dataflow_kernel_lib::mcast_wire;
 
 namespace {
 
-constexpr uint32_t kNumSemaphores = 16;  // tt_metal NUM_SEMAPHORES
-
 NOC kernel_noc(const KernelDescriptor& kernel, tt::ARCH arch) {
     return std::visit(
         ttsl::overloaded{
@@ -65,11 +63,7 @@ void McastImpl::attach(
     std::array<uint32_t, 3> ids{UNUSED_SEM_ID, UNUSED_SEM_ID, UNUSED_SEM_ID};
     const auto count = required_semaphores_();
     TT_FATAL(
-        first_semaphore_id <= kNumSemaphores && count <= kNumSemaphores - first_semaphore_id,
-        "Multicast semaphore IDs {}..{} exceed the {} available",
-        first_semaphore_id,
-        first_semaphore_id + count - 1,
-        kNumSemaphores);
+        first_semaphore_id <= std::numeric_limits<uint32_t>::max() - count, "Multicast semaphore ID range overflows");
     for (uint32_t role = 0; role < count; ++role) {
         ids[role] = first_semaphore_id + role;
         const bool collision = std::any_of(semaphores.begin(), semaphores.end(), [&](const auto& sem) {

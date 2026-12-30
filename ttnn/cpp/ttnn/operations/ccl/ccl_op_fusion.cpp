@@ -635,14 +635,15 @@ void MatmulFusedOpSignaler::init_fused_op(
 }
 
 void MatmulFusedOpSignaler::push_matmul_fused_op_rt_args(
-    std::vector<uint32_t>& out_rt_args, const tt::tt_metal::CoreCoord& curr_worker_core) {
+    std::vector<uint32_t>& out_rt_args, uint32_t curr_worker_in0_idx, uint32_t curr_worker_in1_idx) {
     TT_FATAL(initialized_fused_op && initialized_reduce_scatter, "MatmulFusedOpSignaler not initialized fully.");
 
     out_rt_args.push_back(static_cast<uint32_t>(this->matmul_worker_cores_noc.size()));
     uint32_t curr_worker_index = 0;
     bool core_found = false;
     for (uint32_t i = 0; i < this->matmul_worker_cores.size(); i++) {
-        if (matmul_worker_cores.at(i) == curr_worker_core) {
+        if ((curr_worker_in0_idx == matmul_worker_cores.at(i).y) &&
+            (curr_worker_in1_idx == matmul_worker_cores.at(i).x)) {
             curr_worker_index = i;
             core_found = true;
             break;

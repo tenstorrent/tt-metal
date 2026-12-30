@@ -137,9 +137,13 @@ def _mode(checkpoint_name: str) -> _Mode:
 def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: int) -> tuple[int, ...]:
     """One spatial bucket per number of input images, in multiples of 128.
 
-    Each fits the output and that many input images at any of ``resolutions``.
+    Each fits the output and that many input images at any of ``resolutions``, or at diffusers' edit
+    size for an aspect ratio from 1:4 to 4:1, which the input images and the default output take.
     """
-    tokens = max((w // (_VAE_SCALE_FACTOR * 2)) * (h // (_VAE_SCALE_FACTOR * 2)) for w, h in resolutions)
+    edit_sizes = {edit_size(_EDIT_AREA, 4 ** (i / 500)) for i in range(-500, 501)}
+    tokens = max(
+        (w // (_VAE_SCALE_FACTOR * 2)) * (h // (_VAE_SCALE_FACTOR * 2)) for w, h in {*resolutions, *edit_sizes}
+    )
     return tuple(-(-tokens * (k + 1) // 128) * 128 for k in range(1, max_images + 1))
 
 
@@ -686,17 +690,19 @@ class QwenImagePipeline(PipelineAPIMixin):
     ) -> list[Image.Image]:
         """Generates an image from the prompt.
 
-        ``width`` and ``height`` must be one of the configured resolutions. They default to
-        1024 x 1024, when inpainting to the configured resolution closest to the image in aspect
-        ratio, and when editing to the size of the last input image.
+        ``width`` and ``height`` may be any size whose latents the VAE splits evenly over the mesh
+        and that fits the largest warmed spatial bucket, with the input images. Sizes the warm-up
+        did not run use its programs, with the VAE untraced. They default to 1024 x 1024, when
+        inpainting to the configured resolution closest to the image in aspect ratio, and when
+        editing to the size of the last input image.
 
         Inpainting: pass ``image`` and ``mask_image``. The white part of the mask is regenerated,
         the rest is kept. ``strength`` sets how much the white part may change: 1 ignores what was
         there, lower values stay closer to it.
 
         Editing, with the Qwen-Image-Edit checkpoints: pass the input ``image``, or up to
-        ``max_images`` of them for Edit-2509 and 2511. Each is resized to the configured resolution
-        closest to it in aspect ratio. With ``mask_image`` and a single input image, only the white
+        ``max_images`` of them for Edit-2509 and 2511. Each is resized to about 1024² pixels at its
+        aspect ratio, as by diffusers. With ``mask_image`` and a single input image, only the white
         part of the mask is edited, as by diffusers' ``QwenImageEditInpaintPipeline``; the output
         then has the input image's size.
 
@@ -725,7 +731,7 @@ class QwenImagePipeline(PipelineAPIMixin):
             if inpaint and len(images) != 1:
                 msg = "edit inpainting takes a single input image"
                 raise ValueError(msg)
-            conditions = [self._nearest_size(img) for img in images]
+            conditions = [self._condition_size(img) for img in images]
         else:
             if (image is None) != (mask_image is None):
                 msg = "inpainting needs both image and mask_image"
@@ -745,12 +751,9 @@ class QwenImagePipeline(PipelineAPIMixin):
             elif inpaint:
                 size = self._nearest_size(images[0])
             else:
-                size = self._image_sizes.get((1024, 1024))
+                size = self._size(1024, 1024)
         else:
-            size = self._image_sizes.get((width, height))
-        if size is None:
-            msg = f"unsupported size {width}x{height}, supported are {list(self._image_sizes)}"
-            raise ValueError(msg)
+            size = self._size(width, height)
         if edit and inpaint and size != conditions[0]:
             msg = f"edit inpainting generates at the input image's size {conditions[0].width}x{conditions[0].height}"
             raise ValueError(msg)
@@ -1003,6 +1006,20 @@ class QwenImagePipeline(PipelineAPIMixin):
         aspect_ratio = image.width / image.height
         return min(self._image_sizes.values(), key=lambda s: abs(math.log(s.width / s.height / aspect_ratio)))
 
+    def _size(self, width: int, height: int) -> _ImageSize:
+        """The size ``width`` x ``height``, configured or not."""
+        size = self._image_sizes.get((width, height))
+        return size if size is not None else self._image_size(width, height)
+
+    def _condition_size(self, image: Image.Image) -> _ImageSize:
+        """The size an input image is edited at: diffusers', about 1024² pixels at its aspect ratio."""
+        return self._size(*edit_size(_EDIT_AREA, image.width / image.height))
+
+    def _warmed(self, size: _ImageSize) -> bool:
+        """Whether the warm-up ran the VAE at ``size``. Only those sizes have VAE traces; the others run
+        the VAE untraced, with the programs the warm-up built."""
+        return (size.width, size.height) in self._image_sizes
+
     def _vision_images(self, images: Sequence[Image.Image], sizes: Sequence[_ImageSize]) -> list[Image.Image]:
         """The input images as the text encoder sees them.
 
@@ -1119,7 +1136,7 @@ class QwenImagePipeline(PipelineAPIMixin):
 
     def _encode_image(self, image: Image.Image, *, size: _ImageSize, traced: bool) -> torch.Tensor:
         pixels = self._image_processor.preprocess(image, height=size.height, width=size.width)
-        latents = self._vae_encoder.encode(pixels.to(torch.float32), traced=traced)
+        latents = self._vae_encoder.encode(pixels.to(torch.float32), traced=traced and self._warmed(size))
         return self._transformers[0].patchify(latents)
 
     def _latent_mask(self, mask_image: Image.Image, *, size: _ImageSize) -> torch.Tensor:
@@ -1137,7 +1154,7 @@ class QwenImagePipeline(PipelineAPIMixin):
             torch_latents, height=size.latents_height, width=size.latents_width
         )
 
-        decoded_output = self._vae.decode(torch_latents, traced=traced)
+        decoded_output = self._vae.decode(torch_latents, traced=traced and self._warmed(size))
 
         image = self._image_processor.postprocess(decoded_output, output_type="pt")
         assert isinstance(image, torch.Tensor)
