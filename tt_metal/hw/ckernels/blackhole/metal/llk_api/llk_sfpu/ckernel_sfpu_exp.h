@@ -231,12 +231,6 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_prgm_(sfpi::vFloat val, C0 c0, C1 c1
     return _sfpu_exp_21f_bf16_<is_fp32_dest_acc_en>(val, sfpi::vConstFloatPrgm1, c0, c1, c2);
 }
 
-// Loads the c2 that _sfpu_exp_21f_bf16_tti_ reads from LREG13. Every init of that body calls this, so the coefficient
-// and the polynomial that uses it cannot drift apart. Clobbers LREG0.
-inline void _sfpu_exp_21f_bf16_tti_load_c2_() {
-    _sfpu_load_config32_(p_sfpu::LREG13, Converter::hi16(EXP_21F_C2_FRAC), Converter::lo16(EXP_21F_C2_FRAC));
-}
-
 /*
  * Implementation of _sfpu_exp_21f_bf16_ (same algorithm) with TTI intrinsics
  * This implementation is faster, and give comparable accuracy as _sfpu_exp_21f_bf16_
@@ -244,10 +238,23 @@ inline void _sfpu_exp_21f_bf16_tti_load_c2_() {
  *
  * Requires exp_init<false, 0, false, true>() to have been called to load:
  *   - LREG12 = 1/ln2 (sfpi::vConstFloatPrgm0)
- *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff EXP_21F_C2_FRAC, from _sfpu_exp_21f_bf16_tti_load_c2_()
+ *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff EXP_21F_C2_FRAC
+ *
+ * A caller with its own init uses the overload below, which needs only LREG12. SCALE_FP32 has no default so that a
+ * call without it selects that overload.
+ *
+ * @tparam LREG_C2: Register holding EXP_21F_C2_FRAC. LREG4 is free unless it holds an fp32 scale.
  */
-template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS, bool SCALE_FP32 = false>
+template <
+    bool SCALE_EN,
+    bool is_fp32_dest_acc_en,
+    bool CLAMP_NEGATIVE,
+    int ITERATIONS,
+    bool SCALE_FP32,
+    std::uint32_t LREG_C2 = p_sfpu::LREG13>
 inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
+    static_assert(LREG_C2 != p_sfpu::LREG4 || !(SCALE_EN && SCALE_FP32), "LREG4 holds the fp32 scale");
+
     // Iteration-invariant constants. Loaded once before the loop.
     //
     //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN && SCALE_FP32 only)
@@ -255,7 +262,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     //   LREG6 = 0.65763629f                 (poly coeff c1, EXP_21F_C1 * 2^23)
     //   LREG7 = 1.0017248f                  (poly coeff c0)
     //   LREG12 = 1/ln2                      (programmable, set in init)
-    //   LREG13 = 0.33718944f                (poly coeff c2, EXP_21F_C2_FRAC; programmable, set in init)
+    //   LREG_C2 = 0.33718944f               (poly coeff c2, EXP_21F_C2_FRAC; set by the caller or the init)
     //
     // In-loop scratch:
     //   LREG0 = val → integer-part work
@@ -273,9 +280,9 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
         _sfpu_load_imm32_(p_sfpu::LREG4, exp_base_scale_factor);
     }
 
-    // Number of instructions in one iteration of the loop body: the recorded
-    // lambda plus the inline tail below. MUST match exactly the count of TTI_
-    // instructions they emit, or the replay buffer will misalign.
+    // Number of instructions in one iteration of the loop body. MUST match
+    // exactly the count of TTI_ instructions the recorded lambda emits, or
+    // the replay buffer will misalign.
     //
     //   Base body:                                                13
     //     SFPLOAD, SFPMAD, SFPLOADI(255), SFPSWAP,
@@ -287,19 +294,14 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     constexpr int BODY_LEN = 13 + (SCALE_EN ? 1 : 0) + (is_fp32_dest_acc_en ? 0 : 1);
 
     // Replay slots [0, replay_buf_offset) are the SFPU's; matmul records its MVMUL sequence in the slots above.
-    // The scaled bf16 body is one instruction too long for the SFPU's slots, so its last one, the SFPSTORE, is
-    // issued inline on every iteration instead of being recorded. Every other variant records its whole body.
-    constexpr int TAIL_LEN = BODY_LEN > static_cast<int>(ckernel::math::replay_buf_offset) ? 1 : 0;
-    constexpr int HEAD_LEN = BODY_LEN - TAIL_LEN;
     static_assert(
-        HEAD_LEN <= static_cast<int>(ckernel::math::replay_buf_offset),
-        "the recorded head must stay inside the SFPU's replay slots");
-    auto store = [] { TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0); };
+        BODY_LEN <= static_cast<int>(ckernel::math::replay_buf_offset),
+        "the recorded body must stay inside the SFPU's replay slots");
 
-    // Record the head of the loop body into replay buffer slot 0 the first
+    // Record the loop body into replay buffer slot 0 the first
     // time through. Subsequent iterations replay the recorded sequence, which
     // shrinks the unrolled kernel binary from ~ITERATIONS*BODY_LEN
-    // instructions down to BODY_LEN + (ITERATIONS - 1) * (1 + TAIL_LEN).
+    // instructions down to BODY_LEN + (ITERATIONS - 1).
     //
     // Per-element runtime is unchanged: the recorded instructions execute
     // exactly as if they had been issued inline, and dst_reg is advanced
@@ -307,12 +309,12 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // element correctly.
     //
     // Callers that mix this function with other replay-buffer clients should
-    // not rely on slots [0, HEAD_LEN) surviving the call.
+    // not rely on slots [0, BODY_LEN) surviving the call.
     //
     // The record goes through load_replay_buf, which brackets it with
     // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined
     // and compiles to the bare record otherwise.
-    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [exp_base_scale_factor, store] {
+    load_replay_buf<Exec>(0 /*start*/, BODY_LEN, [exp_base_scale_factor] {
         // val = sfpi::dst_reg[0]
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 
@@ -359,7 +361,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
         // Polynomial refinement of 2^x_f on [0, 1] in Horner form:
         //   frac = c0 + frac * (c1 + frac * c2)
         //        = 1.0017248 + frac * (0.65763629 + frac * 0.33718944)
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+        TTI_SFPMAD(p_sfpu::LREG1, LREG_C2, p_sfpu::LREG6, p_sfpu::LREG2, 0);
 
         // Apply the mask to the integer part *before* SETEXP: for lanes with
         // xlog2 <= 0 the mask is 0, zeroing the int_part.
@@ -384,24 +386,31 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
                 sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         }
 
-        if constexpr (TAIL_LEN == 0) {
-            store();
-        }
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     });
-    if constexpr (TAIL_LEN == 1) {
-        store();
-    }
 
 #pragma GCC unroll 8
     for (std::uint32_t i = 1; i < ITERATIONS; i++) {
-        // Replay the recorded head for the remaining ITERATIONS - 1 elements.
+        // Replay the recorded body for the remaining ITERATIONS - 1 elements.
         // Each replay is one REPLAY-equivalent issue; the body executes as
         // if it had been issued inline, dst_reg advancing via ADDR_MOD_6.
-        TTI_REPLAY(0, HEAD_LEN, 0, 0);
-        if constexpr (TAIL_LEN == 1) {
-            store();
-        }
+        TTI_REPLAY(0, BODY_LEN, 0, 0);
     }
+}
+
+// The same body for callers that program LREG12 themselves (tt-train's SDPA folds its scale into it). It loads c2 into
+// LREG4, two instructions per call, so it does not depend on what their init leaves in LREG13.
+template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS>
+inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, Converter::lo16(EXP_21F_C2_FRAC));
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, Converter::hi16(EXP_21F_C2_FRAC));
+    _sfpu_exp_21f_bf16_tti_<
+        SCALE_EN,
+        is_fp32_dest_acc_en,
+        CLAMP_NEGATIVE,
+        ITERATIONS,
+        /*SCALE_FP32=*/false,
+        p_sfpu::LREG4>(exp_base_scale_factor);
 }
 
 // Utility function to round a float to a 32-bit integer while also calculating the
@@ -611,7 +620,9 @@ sfpi_inline void _sfpu_exp_fp32_assemble_() {
  * LREG3..5, and each multiply-add of one row fills the latency slot of the other's. That leaves LREG6/7 for the
  * polynomial coefficients, which are reloaded for each pair. An odd last vector runs alone.
  *
- * Nothing is recorded, so the replay buffer is left as it was. Each store advances DEST by ADDR_MOD_6.
+ * Nothing is recorded, so the replay buffer is left as it was. Row d + 1 is loaded from offset 2, so the ADDR_MOD_6 of
+ * the stores must advance DEST by 2. The overload below takes any step; SCALE_FP32 has no default so that a call
+ * without it selects that overload.
  *
  * A bf16 scale (SCALE_FP32 false) is an SFPMULI immediate. An fp32 scale does not fit one, so it is reloaded into
  * LREG6 (LREG2 for an odd last vector) before the multiply.
@@ -628,7 +639,7 @@ sfpi_inline void _sfpu_exp_fp32_assemble_() {
  * new to the fp32 DEST path: the sfpi form this replaces (still the Wormhole fp32 path) loads every constant
  * as an immediate, so an exp_init, other init, exp sequence that was correct with it is not correct here.
  */
-template <bool SCALE_EN, int ITERATIONS, bool SCALE_FP32 = false>
+template <bool SCALE_EN, int ITERATIONS, bool SCALE_FP32>
 inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
@@ -759,6 +770,86 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
         _sfpu_exp_fp32_assemble_<p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG3>();
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    }
+}
+
+/**
+ * @brief _sfpu_exp_fp32_accurate_<false> over ITERATIONS vectors, one row at a time, for any DEST step.
+ *
+ * For callers that set their own ADDR_MOD_6 step: tt-train's SDPA steps by 4 to visit only the even columns. Each row
+ * is loaded and stored at the current DEST position, so the step is free. Bit-identical to the interleaved body above.
+ *
+ * The first 15 instructions (16 with SCALE_EN) are recorded into the SFPU's replay slots and replayed. The other 9 are
+ * issued inline: the whole body would spill into the slots where matmul keeps its MVMUL sequence.
+ *
+ * @tparam SCALE_EN: Multiply the input by exp_base_scale_factor first
+ * @tparam ITERATIONS: Vectors per call
+ * @param exp_base_scale_factor: bfloat16 bits of the scale in the low 16 bits, read when SCALE_EN.
+ * @note Requires exp_init<false, scale, clamp, true> (LREG12..14), as the interleaved body does. Writes LREG0..7 and
+ * replay slots [0, 15 + SCALE_EN).
+ */
+template <bool SCALE_EN, int ITERATIONS>
+inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
+    _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG4, Converter::as_uint(EXP_FP32_P1)>();
+    _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG5, Converter::as_uint(EXP_FP32_C2)>();
+    _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG6, Converter::as_uint(EXP_FP32_C3)>();
+    _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG7, Converter::as_uint(EXP_FP32_C4)>();
+
+    // Instructions the head emits; MUST match the lambda exactly (load_replay_buf does not check the count, and a
+    // mismatch misaligns every replay):
+    //   SFPLOAD, [SFPMULI scale], SFPMUL, SFPLOADI r0, SFP_STOCH_RND, SFPCAST,
+    //   2 SFPMAD (f), 4 SFPMAD (Horner), SFPCAST, 2 SFPMAD (y, r), SFPMULI inf      = 15 + SCALE_EN
+    constexpr std::uint32_t HEAD_LEN = 15 + (SCALE_EN ? 1 : 0);
+    static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
+
+    auto head = [exp_base_scale_factor] {
+        // LREG1 = a (times the scale); LREG3 = j = a / ln2; LREG0 = r0
+        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+        if constexpr (SCALE_EN) {
+            TT_SFPMULI(static_cast<std::uint16_t>(exp_base_scale_factor), p_sfpu::LREG1, 0);
+        }
+        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
+        // LREG3 = sm = round(j) as a sign-magnitude int16; LREG2 = j = float(sm)
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST,
+            0,
+            p_sfpu::LCONST_0,
+            p_sfpu::LREG3,
+            p_sfpu::LREG3,
+            sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        // LREG1 = f = a - j ln2, two parts
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+        // LREG0 = r = (((r0 f + c1) f + c2) f + c3) f + c4;
+        // LREG3 = i = two's complement of sm, in the chain's shadow
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
+        // INT32_TO_SM32 is its own inverse on sign-magnitude values, so on sm it gives the two's complement the
+        // sfpi form builds with abs and copysgn. Exact because FP32_TO_SMAG16 never produces SM -0, the one input
+        // where the two would differ.
+        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+        // LREG0 = y = r f + 1; LREG1 = r = y f + 1; y *= inf
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+        TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
+    };
+    auto tail = [] {
+        _sfpu_exp_fp32_assemble_<p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG3>();
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    };
+
+    // The first vector records the head while executing it; load_replay_buf brackets the record with
+    // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined.
+    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, head);
+    tail();
+#pragma GCC unroll 8
+    for (int d = 1; d < ITERATIONS; d++) {
+        TTI_REPLAY(0, HEAD_LEN, 0, 0);
+        tail();
     }
 }
 
@@ -1395,7 +1486,7 @@ void exp_init() {
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xaa3b);
             TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
 
-            _sfpu_exp_21f_bf16_tti_load_c2_();
+            _sfpu_load_config32_(p_sfpu::LREG13, Converter::hi16(EXP_21F_C2_FRAC), Converter::lo16(EXP_21F_C2_FRAC));
         } else {
 #ifdef DISABLE_SFPLOADMACRO
             // fp32 scalar path (_sfpu_exp_fp32_accurate_) — uses the scalar

@@ -179,7 +179,7 @@ inline void calculate_add_rsqrt(uint32_t param0) {
         }
 #endif
     } else if constexpr (!APPROXIMATION_MODE && !FAST_APPROX && fp32_dest_acc_en && INPUT_SCALE == 0x3f800000u) {
-        // Hoist addend and +inf outside the 8-row loop (LV-02).
+        // Hoist addend and +inf outside the row loop.
         _sfpu_load_imm32_(p_sfpu::LREG7, param0);
         TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);
 
