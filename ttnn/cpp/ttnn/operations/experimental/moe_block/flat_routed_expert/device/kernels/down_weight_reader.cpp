@@ -37,6 +37,8 @@
 #include "down_projection_k_split_reduce.hpp"
 
 void kernel_main() {
+    // An id an earlier op left on the reads would hold up the partials' and y writes that are polled by the same id.
+    noc_async_read_set_trid(0);
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t in1_cb = get_named_compile_time_arg_val("down_weight_cb");
     constexpr uint32_t block_tiles = flat_options::down_block_tiles;

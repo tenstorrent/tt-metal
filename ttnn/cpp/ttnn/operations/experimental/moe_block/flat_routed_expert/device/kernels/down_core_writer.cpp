@@ -53,6 +53,10 @@
 constexpr uint8_t h_vc = 0;
 
 void kernel_main() {
+    // The reads' transaction id is sticky across programs, and an earlier op may have left one set. If it is one of the h
+    // chain's ids (1..3), a forwarded h piece only counts as delivered once the weight read in flight has landed too:
+    // K3 at 10K was 11-20% slower that way.
+    noc_async_read_set_trid(0);
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t h_all_cb = get_named_compile_time_arg_val("h_all_cb");
     constexpr uint32_t h_all_tiles = get_named_compile_time_arg_val("h_all_tiles");
