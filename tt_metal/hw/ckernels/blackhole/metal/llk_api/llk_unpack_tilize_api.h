@@ -16,25 +16,54 @@
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/). They take
 // already-resolved scalar format/geometry (+ the runtime base address for the op); the per-source
 // prologue (resolving these from a CB id, or from an MemDescriptor) lives in the callers.
-inline void llk_unpack_tilize_init_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_init_impl(
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t ct_dim,
+    const ckernel::TensorShape tensor_shape) {
+    SAN_HOOK(init<OperationUnpackTilize>(
+        StateVal<OperationUnpackTilize::BlockCtDim>(ct_dim),
+        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
+        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
+        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces())));
+
+    _llk_unpack_tilize_init_(src_format, dst_format, ct_dim, tensor_shape);
+}
+
+__attribute__((always_inline)) inline void llk_unpack_tilize_impl(
+    const std::uint32_t base_address,
+    const std::uint32_t tile_index,
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const ckernel::TensorShape tensor_shape) {
+    WAYPOINT("UPTW");
+    SAN_HOOK(execute<OperationUnpackTilize>(
+        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
+        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
+        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces()),
+        StateDiscard<std::uint32_t>(tile_index)));
+
+    _llk_unpack_tilize_(base_address, tile_index, src_format, dst_format, tensor_shape);
+    WAYPOINT("UPTD");
+}
+
+// Old-argument forms, kept for the experimental/2_0 callers and kernels outside this repo.
+__attribute__((always_inline)) inline void llk_unpack_tilize_init_impl(
     const std::uint32_t src_format,
     const std::uint32_t dst_format,
     const std::uint32_t ct_dim,
     const std::uint32_t face_r_dim,
     const bool narrow_tile,
     const std::uint32_t num_faces) {
-    SAN_HOOK(init<OperationUnpackTilize>(
-        StateVal<OperationUnpackTilize::BlockCtDim>(ct_dim),
-        StateVal<OperationUnpackTilize::NarrowTile>(narrow_tile),
-        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
-        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(num_faces)));
-
-    _llk_unpack_tilize_init_(src_format, dst_format, ct_dim, face_r_dim, narrow_tile, num_faces);
+    llk_unpack_tilize_init_impl(
+        src_format, dst_format, ct_dim, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 }
 
-inline void llk_unpack_tilize_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_impl(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
     const std::uint32_t src_format,
@@ -42,17 +71,12 @@ inline void llk_unpack_tilize_impl(
     const std::uint32_t face_r_dim,
     const std::uint32_t num_faces,
     const bool narrow_tile) {
-    WAYPOINT("UPTW");
-    SAN_HOOK(execute<OperationUnpackTilize>(
-        StateVal<OperationUnpackTilize::NarrowTile>(narrow_tile),
-        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
-        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(num_faces),
-        StateDiscard<std::uint32_t>(tile_index)));
-
-    _llk_unpack_tilize_(base_address, tile_index, src_format, dst_format, face_r_dim, num_faces, narrow_tile);
-    WAYPOINT("UPTD");
+    llk_unpack_tilize_impl(
+        base_address,
+        tile_index,
+        src_format,
+        dst_format,
+        ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 }
 
 /**
@@ -63,15 +87,11 @@ inline void llk_unpack_tilize_impl(
  * @param operand Input circular buffer / operand index.
  * @param ct_dim  Number of tiles along the column (tilize block width).
  */
-inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint32_t ct_dim) {
+__attribute__((always_inline)) inline void llk_unpack_tilize_init(
+    const std::uint32_t operand, const std::uint32_t ct_dim) {
     const std::uint32_t operand_id = get_operand_id(operand);
     llk_unpack_tilize_init_impl(
-        unpack_src_format[operand_id],
-        unpack_dst_format[operand_id],
-        ct_dim,
-        get_operand_face_r_dim(operand_id),
-        get_operand_narrow_tile(operand_id),
-        get_operand_num_faces(operand_id));
+        unpack_src_format[operand_id], unpack_dst_format[operand_id], ct_dim, get_operand_tensor_shape(operand_id));
 }
 
 /**
@@ -93,10 +113,7 @@ inline void llk_unpack_tilize_uninit_impl(const std::uint32_t dst_format, const 
 
 inline void llk_unpack_tilize_uninit(const std::uint32_t operand) {
     std::uint32_t operand_id = get_operand_id(operand);
-    const std::uint32_t num_faces = get_operand_num_faces(operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operand_id);
-    llk_unpack_tilize_uninit_impl(
-        (std::uint32_t)unpack_dst_format[operand_id], ckernel::tensor_shape_from_num_faces(face_r_dim, num_faces));
+    llk_unpack_tilize_uninit_impl((std::uint32_t)unpack_dst_format[operand_id], get_operand_tensor_shape(operand_id));
 }
 
 /**
@@ -108,7 +125,7 @@ inline void llk_unpack_tilize_uninit(const std::uint32_t operand) {
  * @param operand    Input circular buffer / operand index.
  * @param tile_index Tile index within the input to tilize.
  */
-inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
+__attribute__((always_inline)) inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
     std::uint32_t operand_id = get_operand_id(operand);
     std::uint32_t base_address =
         get_local_cb_interface(operand_id).fifo_rd_ptr - 1;  // Remove header size added by descriptor
@@ -118,9 +135,7 @@ inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
         tile_index,
         unpack_src_format[operand_id],
         unpack_dst_format[operand_id],
-        get_operand_face_r_dim(operand_id),
-        get_operand_num_faces(operand_id),
-        get_operand_narrow_tile(operand_id));
+        get_operand_tensor_shape(operand_id));
 }
 
 /**
@@ -130,7 +145,8 @@ inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
  * @param block_c_tiles    Number of column tiles in the block.
  * @param input_tile_index Starting tile index within the input (defaults to 0).
  */
-inline void llk_unpack_tilize_block(std::uint32_t operand, std::uint32_t block_c_tiles, std::uint32_t input_tile_index = 0) {
+__attribute__((always_inline)) inline void llk_unpack_tilize_block(
+    std::uint32_t operand, std::uint32_t block_c_tiles, std::uint32_t input_tile_index = 0) {
     // Not sure if input_tile_index can be arbitrary but it works for moving across rows of files,
     // i.e. input_tile_index % block_c_tiles == 0
     const std::uint32_t tile_r_dim = get_operand_tile_r_dim(get_operand_id(operand));
@@ -153,13 +169,20 @@ inline void llk_unpack_tilize_block(std::uint32_t operand, std::uint32_t block_c
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
  * @tparam zero_srcA        Zero out srcA.
  * @tparam zero_srcA_reduce Zero out srcA for the reduce path.
- * @param  num_faces        Number of faces per tile (defaults to 4).
+ * @param  tensor_shape     Operand A tile geometry (defaults to 32x32).
  */
 // TODO: add support for all the template parameters
 template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
-inline void llk_unpack_tilizeA_B_mop_config(const std::uint32_t num_faces = 4) {
+inline void llk_unpack_tilizeA_B_mop_config(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE) {
     SAN_HOOK(unsupported());
-    _llk_unpack_tilizeA_B_mop_config_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(num_faces);
+    _llk_unpack_tilizeA_B_mop_config_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(tensor_shape);
+}
+
+// Old-argument form, kept for kernels outside this repo.
+template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
+inline void llk_unpack_tilizeA_B_mop_config(const std::uint32_t num_faces) {
+    llk_unpack_tilizeA_B_mop_config<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
+        ckernel::make_tensor_shape_from_legacy(ckernel::MAX_FACE_R_DIM, num_faces));
 }
 
 /**
@@ -183,27 +206,23 @@ inline void llk_unpack_tilizeA_B_init(
     SAN_HOOK(unsupported());
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
-    const std::uint32_t num_faces = get_operand_num_faces(operandA_id);
-    const std::uint32_t unpA_face_r_dim = get_operand_face_r_dim(operandA_id);
-    const std::uint32_t unpB_face_r_dim = get_operand_face_r_dim(operandB_id);
+    const ckernel::TensorShape tensor_shape_a = get_operand_tensor_shape(operandA_id);
+    const ckernel::TensorShape tensor_shape_b = get_operand_tensor_shape(operandB_id);
 
     LLK_ASSERT_BLOCK(are_unpackers_AB_configured_correctly<UnpackerProgramType::ProgramByFace>(
         unpack_src_format[operandA_id],
         unpack_dst_format[operandA_id],
         unpack_src_format[operandB_id],
         unpack_dst_format[operandB_id],
-        unpA_face_r_dim,
-        unpB_face_r_dim,
-        num_faces,
-        get_operand_num_faces(operandB_id)));
+        tensor_shape_a,
+        tensor_shape_b));
 
     _llk_unpack_tilizeA_B_init_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
         unpack_src_format[operandA_id],
         unpack_dst_format[operandA_id],
         ct_dim,
-        num_faces,
-        unpB_face_r_dim
-    );
+        tensor_shape_a,
+        tensor_shape_b);
 }
 
 /**
@@ -233,9 +252,6 @@ inline void llk_unpack_tilizeA_B(
     std::uint32_t operandA_id = get_operand_id(operandA);
     std::uint32_t operandB_id = get_operand_id(operandB);
 
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operandA_id);
-    const std::uint32_t num_faces = get_operand_num_faces(operandA_id);
-
     const std::uint32_t base_address_a =
         get_local_cb_interface(operandA_id).fifo_rd_ptr - 1;  // Remove header size added by descriptor
 
@@ -249,22 +265,18 @@ inline void llk_unpack_tilizeA_B(
         unpack_dst_format[operandA_id],
         unpack_src_format[operandB_id],
         unpack_dst_format[operandB_id],
-        face_r_dim,
-        get_operand_face_r_dim(operandB_id),
-        num_faces,
-        get_operand_num_faces(operandB_id)));
+        get_operand_tensor_shape(operandA_id),
+        get_operand_tensor_shape(operandB_id)));
 
     WAYPOINT("UPTW");
 
     _llk_unpack_tilizeA_B_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
         unpack_src_format[operandA_id],
-        face_r_dim,
         base_address_a,
         address_b,
         tile_index_a,
         block_ct_dim,
-        num_faces
-    );
+        get_operand_tensor_shape(operandA_id));
 
     WAYPOINT("UPTD");
 }
@@ -272,6 +284,9 @@ inline void llk_unpack_tilizeA_B(
 /**
  * Unpack and tilize a block of srcA column tiles against srcB by repeatedly calling
  * llk_unpack_tilizeA_B.
+ *
+ * On Blackhole this sets one dvalid per tile, so pair it only with reduce consumers and not with a consumer
+ * that waits for every face, such as eltwise binary.
  *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
@@ -307,5 +322,5 @@ inline void llk_unpack_tilizeA_B_block(
 inline void llk_unpack_tilizeA_B_uninit(const std::uint32_t operand) {
     SAN_HOOK(unsupported());
     std::uint32_t operand_id = get_operand_id(operand);
-    _llk_unpack_tilizeA_B_uninit_((std::uint32_t)unpack_dst_format[operand_id]);
+    _llk_unpack_tilizeA_B_uninit_((std::uint32_t)unpack_dst_format[operand_id], get_operand_tensor_shape(operand_id));
 }

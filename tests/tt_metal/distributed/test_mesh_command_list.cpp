@@ -18,25 +18,26 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/allocator.hpp>
-#include <tt-metalium/experimental/command_list.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/execution/command_list.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -52,6 +53,7 @@ using m2::test_helpers::BindTensorParameterToKernel;
 using m2::test_helpers::MakeMinimalDFB;
 using m2::test_helpers::MakeMinimalGen1DMKernel;
 using m2::test_helpers::MakeMinimalWorkUnit;
+using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
@@ -367,8 +369,8 @@ TEST_F(CommandListTest, BuildsIndependentSnapshotsAndReplaysBlockingAndNonBlocki
     builder.add(cq, workload_b);
     auto list_ab = builder.build(cq);
     EXPECT_EQ(&list_a.device(), mesh_device_.get());
-    EXPECT_EQ(list_a.cq_id(), cq.id());
-    EXPECT_EQ(list_ab.cq_id(), cq.id());
+    EXPECT_EQ(&list_a.command_queue(), &cq);
+    EXPECT_EQ(&list_ab.command_queue(), &cq);
 
     // The first snapshot contains only workload A.
     write_l1(mesh_device_, kAddressA, 0);
@@ -1250,8 +1252,13 @@ void kernel_main() {
         EXPECT_NE(per_device, nullptr);
         return per_device != nullptr ? per_device->device_images.rebuilds : 0;
     };
+    // With TT_METAL_WORKLOAD_FAN_OUT=1 the workers patch each device's command and build no images, so only the
+    // values are checked.
+    const bool images = !mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out();
     const uint64_t before = rebuilds();
-    ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    if (images) {
+        ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    }
 
     for (uint32_t round = 0; round < 3; ++round) {
         const uint32_t other = 900 + round;
@@ -1269,7 +1276,9 @@ void kernel_main() {
             EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA + sizeof(uint32_t)), other)
                 << "Device coordinate: " << coord << ", round " << round;
         }
-        EXPECT_EQ(rebuilds(), before) << "round " << round;
+        if (images) {
+            EXPECT_EQ(rebuilds(), before) << "round " << round;
+        }
     }
 }
 
@@ -1693,26 +1702,26 @@ TEST_F(CommandListTest, BuilderLifecyclePreservesBuiltLists) {
     builder.add(cq, workload);
     auto command_list = builder.build(cq);
 
-    // Moving transfers the recording and reservation; explicit deallocation invalidates
-    // the destination and releases the reservation for a replacement builder.
-    CommandListBuilder moved_builder(std::move(builder));
-    EXPECT_THAT(
-        [&] { builder.add(cq, workload); },  // NOLINT(bugprone-use-after-move)
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been moved from")));
-    EXPECT_EQ(&moved_builder.device(), mesh_device_.get());
-    moved_builder.deallocate();
-    EXPECT_THAT(
-        [&] { (void)moved_builder.device(); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been deallocated")));
-    EXPECT_THAT(
-        [&] { moved_builder.clear(); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been deallocated")));
-    EXPECT_THAT(
-        [&] { moved_builder.add(cq, workload); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been deallocated")));
-    EXPECT_THAT(
-        [&] { (void)moved_builder.build(cq); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been deallocated")));
+    // Moving transfers the recording and reservation and invalidates the source; destroying
+    // the destination releases the reservation for a replacement builder.
+    {
+        CommandListBuilder moved_builder(std::move(builder));
+        EXPECT_EQ(&moved_builder.device(), mesh_device_.get());
+        // NOLINTBEGIN(bugprone-use-after-move)
+        EXPECT_THAT(
+            [&] { (void)builder.device(); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been moved from")));
+        EXPECT_THAT(
+            [&] { builder.clear(); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been moved from")));
+        EXPECT_THAT(
+            [&] { builder.add(cq, workload); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been moved from")));
+        EXPECT_THAT(
+            [&] { (void)builder.build(cq); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("CommandListBuilder has been moved from")));
+        // NOLINTEND(bugprone-use-after-move)
+    }
 
     EXPECT_NO_THROW({ CommandListBuilder replacement(*mesh_device_); });
 
@@ -1723,7 +1732,7 @@ TEST_F(CommandListTest, BuilderLifecyclePreservesBuiltLists) {
     EXPECT_EQ(read_l1(mesh_device_, kAddressA), kValueA);
 }
 
-TEST_F(CommandListTest, CommandListMoveAndDeallocateInvalidateTheHandle) {
+TEST_F(CommandListTest, CommandListMoveInvalidatesTheSource) {
     // Move the built list and verify only the destination remains usable.
     auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "list_lifecycle");
     auto& cq = mesh_device_->mesh_command_queue(0);
@@ -1732,32 +1741,24 @@ TEST_F(CommandListTest, CommandListMoveAndDeallocateInvalidateTheHandle) {
     auto command_list = builder.build(cq);
 
     CommandList moved_list(std::move(command_list));
+    // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true); },  // NOLINT(bugprone-use-after-move)
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been moved from")));
     EXPECT_THAT(
-        [&] { command_list.update_args({}); },  // NOLINT(bugprone-use-after-move)
+        [&] { (void)command_list.device(); },
         ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been moved from")));
+    EXPECT_THAT(
+        [&] { (void)command_list.command_queue(); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been moved from")));
+    EXPECT_THAT(
+        [&] { command_list.update_args({}); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been moved from")));
+    // NOLINTEND(bugprone-use-after-move)
 
     write_l1(mesh_device_, kAddressA, 0);
     EnqueueCommandList(cq, moved_list, /*blocking=*/true);
     EXPECT_EQ(read_l1(mesh_device_, kAddressA), kValueA);
-
-    // Explicit deallocation is idempotent and invalidates every remaining operation.
-    moved_list.deallocate();
-    moved_list.deallocate();
-    EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, moved_list, /*blocking=*/true); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been deallocated")));
-    EXPECT_THAT(
-        [&] { (void)moved_list.device(); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been deallocated")));
-    EXPECT_THAT(
-        [&] { (void)moved_list.cq_id(); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been deallocated")));
-    EXPECT_THAT(
-        [&] { moved_list.update_args({}); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("CommandList has been deallocated")));
 }
 
 TEST_F(CommandListTest, RejectsEmptyAndLegacyWorkloadsWithoutChangingTheRecording) {
@@ -1906,6 +1907,39 @@ TEST_F(CommandListTest, RejectsWorkloadWithUnboundArenaScratchpad) {
         [&] { builder.add(cq, workload); }, ThrowsMessage<std::runtime_error>(HasSubstr("has no bound SRAMArena")));
 }
 
+// A semaphore reaching another sub-device is refused when added to a command list, as when enqueued.
+TEST_F(CommandListTest, RefusesAProgramWhoseSemaphoreReachesAnotherSubDevice) {
+    auto spec = make_l1_write_spec("semaphore_in_another_sub_device");
+    spec.semaphores = {m2::SemaphoreSpec{
+        .unique_id = m2::SemaphoreSpecName{"spilled"},
+        .target_nodes = CoreRangeSet(std::vector{CoreRange(kNode, kNode), CoreRange({3, 3}, {3, 3})})}};
+    // Built before the manager is loaded.
+    distributed::MeshWorkload workload(*mesh_device_, spec);
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    workload.get_programs().begin()->second.set_program_run_args(args);
+    const auto split = mesh_device_->create_sub_device_manager(
+        {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))}),
+         SubDevice(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))})},
+        3200);
+    mesh_device_->load_sub_device_manager(split);
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    {
+        CommandListBuilder builder(*mesh_device_);
+        EXPECT_THAT(
+            [&] { builder.add(cq, workload); },
+            ThrowsMessage<std::runtime_error>(AllOf(
+                HasSubstr("Programs must be executed on a single sub-device"),
+                HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
+    }
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(split);
+}
+
 TEST_F(CommandListTest, ReplaysCommandListsUnderTheirRecordedSubDeviceLayouts) {
     // Define two distinct layouts that both contain the workload's target node.
     const auto worker_grid = mesh_device_->compute_with_storage_grid_size();
@@ -1976,8 +2010,8 @@ TEST_F(CommandListMultiCQTest, EnforcesTheCommandQueueUsedAtBuildTime) {
     builder.add(cq1, workload);
     auto list0 = builder.build(cq0);
     auto list1 = builder.build(cq1);
-    EXPECT_EQ(list0.cq_id(), cq0.id());
-    EXPECT_EQ(list1.cq_id(), cq1.id());
+    EXPECT_EQ(&list0.command_queue(), &cq0);
+    EXPECT_EQ(&list1.command_queue(), &cq1);
 
     // The enqueue helper rejects a mismatched queue and accepts the bound queue.
     EXPECT_THAT(
@@ -1995,17 +2029,17 @@ TEST_F(CommandListTest, TracesAndCommandListsCanRunInSequenceButNotCoexist) {
     auto& cq = mesh_device_->mesh_command_queue(0);
 
     // A live builder, and then live lists on their own, block trace capture until the last list is
-    // released. The remaining list is released by its destructor rather than by deallocate().
+    // released. The builder and first list are destroyed when the lambda returns the second list.
     {
-        CommandListBuilder builder(*mesh_device_);
-        EXPECT_THAT(
-            [&] { (void)mesh_device_->begin_mesh_trace(cq); },
-            ThrowsMessage<std::runtime_error>(HasSubstr("while a CommandListBuilder or CommandList exists")));
-        builder.add(cq, list_workload);
-        auto first_list = builder.build(cq);
-        auto second_list = builder.build(cq);
-        builder.deallocate();
-        first_list.deallocate();
+        auto second_list = [&] {
+            CommandListBuilder builder(*mesh_device_);
+            EXPECT_THAT(
+                [&] { (void)mesh_device_->begin_mesh_trace(cq); },
+                ThrowsMessage<std::runtime_error>(HasSubstr("while a CommandListBuilder or CommandList exists")));
+            builder.add(cq, list_workload);
+            auto first_list = builder.build(cq);
+            return builder.build(cq);
+        }();
         EXPECT_THAT(
             [&] { (void)mesh_device_->begin_mesh_trace(cq); },
             ThrowsMessage<std::runtime_error>(HasSubstr("while a CommandListBuilder or CommandList exists")));

@@ -5,7 +5,8 @@
 """all_reduce_async(residual_tensor=...): the residual add inside the reduction kernel.
 
 The shape is the Qwen3.8-27B TP=8 decode residual: [1, 1, rows, 5120] bf16, L1 width-sharded over a 10x4 core grid
-(shard [32, 128]), with a persistent [32, 5120 * 8] buffer on the same grid.
+(shard [32, 128]), with a persistent [32, 5120 * 8] buffer on the same grid. It also checks COL_MAJOR shards on the
+default path.
 
 Run on 8 chips:
   pytest tests/ttnn/unit_tests/operations/ccl/test_all_reduce_async_residual.py
@@ -31,19 +32,20 @@ FABRICS = [
 MESH_1X8 = [pytest.param((1, 8), id="1x8")]
 
 
-def _width_mem(shard_w, grid_xy=GRID):
+def _width_mem(shard_w, grid_xy=GRID, orientation=ttnn.ShardOrientation.ROW_MAJOR):
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_xy[0] - 1, grid_xy[1] - 1))})
     return ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
-        ttnn.ShardSpec(grid, [ttnn.TILE_SIZE, shard_w], ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(grid, [ttnn.TILE_SIZE, shard_w], orientation),
     )
 
 
-def _setup(mesh_device):
+def _setup(mesh_device, orientation=ttnn.ShardOrientation.ROW_MAJOR):
+    """The input and output shard orientation is a parameter. The persistent buffer stays ROW_MAJOR on the same grid."""
     tp = list(mesh_device.shape)[1]
     ncores = GRID[0] * GRID[1]
-    mem = _width_mem(DIM // ncores)
+    mem = _width_mem(DIM // ncores, orientation=orientation)
     grid = mesh_device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
     sems = [ttnn.create_global_semaphore(mesh_device, all_cores, 0) for _ in range(2)]
@@ -176,6 +178,32 @@ def test_all_reduce_async_residual_trace_follows_buffer_contents(mesh_device):
     finally:
         ttnn.release_trace(mesh_device, tid)
     ttnn.deallocate(traced)
+
+
+@pytest.mark.parametrize("device_params", FABRICS, indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
+@pytest.mark.parametrize("rows", [1, 32])
+def test_all_reduce_async_col_major_shards(mesh_device, rows):
+    tp, mem_row, sems, buf = _setup(mesh_device)
+    mem_col = _width_mem(DIM // (GRID[0] * GRID[1]), orientation=ttnn.ShardOrientation.COL_MAJOR)
+    full, _ = _random(tp, rows, seed=100 + rows)
+    inp_row = _partials_host(mesh_device, full).to(mesh_device, mem_row)
+    inp_col = _partials_host(mesh_device, full).to(mesh_device, mem_col)
+
+    # The ROW_MAJOR result is the reference. It has to match torch.
+    out = _ar(mesh_device, inp_row, buf, sems[0], mem_row)
+    ref = _per_device(out)
+    ttnn.deallocate(out)
+    expected = full.float().sum(dim=1, keepdim=True)
+    err = (ref[0].float() - expected).abs().max().item()
+    assert err <= 0.02 * expected.abs().max().item(), f"rows={rows}: |sum - torch| = {err:.3e}"
+
+    # Every output element is the same chip-ordered sum whichever core holds it. So COL_MAJOR is bit-identical.
+    for it in range(2):  # The second call is a program-cache hit
+        out = _ar(mesh_device, inp_col, buf, sems[(it + 1) % 2], mem_col)
+        got = _per_device(out)
+        ttnn.deallocate(out)
+        _assert_same(got, ref, f"rows={rows} call {it}, COL_MAJOR vs ROW_MAJOR")
 
 
 @pytest.mark.parametrize("device_params", FABRICS[:1], indirect=True)

@@ -1,0 +1,90 @@
+---
+# The ASan build the shadow test jobs install from; never required.
+jobs:
+  - id: asan-build
+    name: ASan build
+    description: Configure and compile tt-metal (ASan, --build-all) in the CI build image
+    # Leaves room for a build with a cold compiler cache.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          # Measured: 16 jobs peak at 13.2 GiB; a CPU limit throttled 53% of periods.
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Keeps cache keys path-independent.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # A downloaded source without its own .git must not find tt-metal's repo above it.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
+    artifacts:
+      publish:
+        # For smoke, sdk-examples and build-prebuilt-tests-image.
+        - name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
+          path: packages.tar
+          content-type: application/x-tar
+          retention: dependents
+        # For build-docs (TT_FROM_PRECOMPILED_DIR).
+        - name: ttnn-import-ASan
+          path: ttnn-import.tar.zst
+          content-type: application/zstd
+          retention: dependents
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type ASan
+              --toolchain-path cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --use-system-sfpi --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: package
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target package
+            - ls -1sh build/*.deb build/*.ddeb || true
+      - id: stage-packages
+        kind: shell
+        shell:
+          run:
+            - >-
+              find build -maxdepth 1 -type f \( -name '*.deb' -o -name '*.ddeb' \)
+              -printf '%f\n' | sort > packages.list
+            - test -s packages.list
+            - tar -cf packages.tar -C build -T packages.list
+      - id: stage-ttnn-import
+        kind: shell
+        shell:
+          run:
+            # The TT_FROM_PRECOMPILED_DIR layout build-docs imports.
+            - rm -rf ttnn-import
+            - mkdir -p ttnn-import/build/lib
+            - cp -a build/lib/*.so* ttnn-import/build/lib/
+            - find ttnn-import/build/lib -type f -name '*.so*' -exec strip --strip-unneeded {} +
+            - cp -a runtime ttnn-import/runtime
+            - du -sh ttnn-import ttnn-import/build/lib
+            - tar -I 'zstd -1 -T0' -cf ttnn-import.tar.zst -C ttnn-import .

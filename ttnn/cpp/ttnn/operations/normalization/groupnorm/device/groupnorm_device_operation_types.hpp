@@ -6,7 +6,7 @@
 
 #include <variant>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
@@ -60,6 +60,9 @@ struct GroupNormInputs {
     std::optional<Tensor> beta;
     std::optional<Tensor> input_mask;
     std::optional<Tensor> negative_mask;
+    // Optional preallocated [1, 1, N, num_groups] outputs, written in place (interleaved, non-Welford only).
+    std::optional<Tensor> mean;
+    std::optional<Tensor> rstd;
 };
 
 }  // namespace ttnn::prim

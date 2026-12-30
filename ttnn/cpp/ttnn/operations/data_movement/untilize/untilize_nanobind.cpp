@@ -21,8 +21,12 @@ void bind_untilize(nb::module_& mod) {
         R"doc(
             Changes the layout of the input tensor from TILE to ROW_MAJOR.
 
-            The output has the input's logical shape: the tile padding of a tensor whose last two dimensions are not
-            multiples of 32 is left out.
+            The output has the input's logical shape. Tile padding, present when the last two dimensions are not
+            multiples of 32, is handled as follows:
+
+            - Interleaved input: the padding is removed.
+            - Sharded input: the padding is kept, so the output's shards must cover the padded shape. To remove it,
+              use ``ttnn.untilize_with_unpadding``.
 
             Args:
                 input_tensor (ttnn.Tensor): the input tensor, on device, in TILE layout with 32x32 tiles.
@@ -33,7 +37,7 @@ void bind_untilize(nb::module_& mod) {
                 sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores. It needs an interleaved input and output and ``use_multicore=True``. When the last two dimensions are multiples of 32, the input must also be one tile row tall: the product of all its dimensions but the last must be 32.
 
             Returns:
-                ttnn.Tensor: the output tensor, in ROW_MAJOR layout with the input's dtype. A ``BFLOAT8_B`` input gives a ``BFLOAT16`` output.
+                ttnn.Tensor: the output tensor, in ROW_MAJOR layout with the input's dtype. A ``BFLOAT8_B`` or MX input gives a ``BFLOAT16`` output.
 
             Note:
                 Supported dtypes and layouts:
@@ -43,8 +47,10 @@ void bind_untilize(nb::module_& mod) {
 
                    * - Dtypes
                      - Layouts
-                   * - BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32, UINT16, UINT8
+                   * - BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32, UINT16, UINT8, INT8
                      - TILE
+
+                On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout.
 
                 ``BFLOAT16`` input values must not be NaN.
 

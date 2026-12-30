@@ -36,13 +36,14 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -215,6 +216,10 @@ enum class TailRings { kAllowed, kNone };
 // Whether the anchor may hold pad slots. Across a pad slot the change of a held operand's page does not show, so a
 // program with a held operand (COL, SCALAR) takes no anchor with pad slots: its operands move over the NoC.
 enum class PadSlots { kAllowed, kNone };
+
+// The route of an SFPU op type (BINARY_SFPU_OP_TAG). Dest: both operands in DST. SrcS: both from L1 through SrcS.
+// Mixed: one operand in DST, the other from L1 through SrcS.
+enum class SfpuRoute { kDest, kSrcS, kMixed };
 
 struct BorrowAnchor {
     AnchorKind kind = AnchorKind::kNone;
@@ -505,12 +510,16 @@ ProgramArtifacts create_native_artifacts(
     const bool is_scalar = !tensor_args.input_tensor_b.has_value();
     TT_FATAL(
         !is_scalar || op.scalar.has_value(), "binary_ng Quasar-native: a tensor-scalar op requires a scalar value");
+    // A one-element MX operand is not VALUE: the reader's first-element fill writes a full bf16 tile (2048 B) into the
+    // ring entry, which an MX entry (1056 B for 8-bit MX) cannot hold. It takes the SCALAR mode instead, which the
+    // compute expands into a Float16_b held ring.
     // Fires before any JIT work on a type that matches_quasar_native_slice, the only admitting caller, refuses.
     const std::array<OperandMode, 2> modes = operand_modes(
         op.subtile_broadcast_type,
         is_scalar,
-        a.logical_shape().volume() == 1,
-        !is_scalar && tensor_args.input_tensor_b->logical_shape().volume() == 1);
+        a.logical_shape().volume() == 1 && !is_mx(a.dtype()),
+        !is_scalar && tensor_args.input_tensor_b->logical_shape().volume() == 1 &&
+            !is_mx(tensor_args.input_tensor_b->dtype()));
     // A held operand (COL, SCALAR) is expanded once per page change. It runs its activation chain while it expands,
     // so it has no post ring. A held or VALUE operand is read at one ring entry for a run of tiles.
     const auto held = [](OperandMode mode) { return mode == OperandMode::COL || mode == OperandMode::SCALAR; };
@@ -529,6 +538,12 @@ ProgramArtifacts create_native_artifacts(
     const bool is_sfpu = op.is_sfpu;
     const DataType input_dtype = op.input_dtype;
     const auto op_type = op.binary_op_type;
+    // where with two tensors and one scalar (WHERE_TST, WHERE_TTS): a is the condition, b the tensor value, and the
+    // scalar the other value, which the SFPU kernel's where branch fills into DST.
+    const bool is_where = op.is_where_op;
+    TT_FATAL(
+        !is_where || (is_sfpu && !is_scalar && op.scalar.has_value()),
+        "binary_ng Quasar-native: where needs the SFPU kernel, a tensor b and a scalar");
 
     const auto* a_buffer = &a.mesh_buffer();
     Buffer* b_buffer = is_scalar ? nullptr : b_opt->buffer();
@@ -574,6 +589,35 @@ ProgramArtifacts create_native_artifacts(
         compute_defines["ISCLOSE_OP"] = "1";
         compute_defines["ISCLOSE_EQUAL_NAN"] = op.equal_nan ? "1" : "0";
     }
+    // The form of where: the scalar is the true value (WHERE_TST) or the false value (WHERE_TTS). The kernel checks
+    // its DST layout against the slot count that sized the batch.
+    if (is_where) {
+        compute_defines[op_type == BinaryOpType::WHERE_TST ? "WHERE_TST" : "WHERE_TTS"] = "1";
+        compute_defines["WHERE_DST_SLOTS"] = std::to_string(kNativeWhereDstSlots);
+    }
+
+    // --- The SFPU route of plain float32 and int32 add. SrcS: no chain, no held operand, no post activation or RELU.
+    // Mixed: a chain on exactly one operand, which is not VALUE. Dest: the rest. The gate admits int32 only where
+    // the route is SrcS. ---
+    // An activation that emits no text (IDENTITY) is no chain.
+    const auto emits_text = [](ttsl::Span<const unary::EltwiseUnaryWithParam> activations, DataType dtype) {
+        std::map<std::string, std::string> defines;
+        add_activation_defines(defines, activations, "OPERAND", dtype);
+        return !defines.at("PROCESS_OPERAND_ACTIVATIONS(i)").empty();
+    };
+    const bool lhs_chain = emits_text(op.lhs_activations, a_dtype) || op_config.process_lhs.has_value();
+    const bool rhs_chain = emits_text(op.rhs_activations, b_dtype) || op_config.process_rhs.has_value();
+    const bool post_chain = !op.post_activations.empty() || op_config.postprocess.has_value();
+    const bool sfpu_pipeline_ok = compute_defines.contains("BINARY_SFPU_OP_TAG") && !post_chain && !held_a && !held_b &&
+                                  a_df == b_df && (c_df == a_df || c_df == tt::DataFormat::Float16_b);
+    const bool one_chain = lhs_chain != rhs_chain;
+    const bool chain_on_value = lhs_chain ? value_a : value_b;
+    const SfpuRoute sfpu_route = !sfpu_pipeline_ok                ? SfpuRoute::kDest
+                                 : (one_chain && !chain_on_value) ? SfpuRoute::kMixed
+                                 : (!lhs_chain && !rhs_chain)     ? SfpuRoute::kSrcS
+                                                                  : SfpuRoute::kDest;
+    TT_FATAL(
+        a_df != tt::DataFormat::Int32 || sfpu_route == SfpuRoute::kSrcS, "int32 runs only on the SrcS route of add");
 
     // --- Activation assembly (faithful copy of the descriptor factory). ---
     {
@@ -604,7 +648,12 @@ ProgramArtifacts create_native_artifacts(
 
         const bool is_integer_division =
             (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
-        if (binary::utils::is_typecast(a_dtype, c_dtype) && !is_integer_division) {
+        // The unpacker and the packer convert MX, never a fused TYPECAST: its define carries host DataFormat values,
+        // and the device numbers MxInt8, MxInt4 and MxInt2 differently.
+        const bool involves_mx = is_mx(a_dtype) || is_mx(c_dtype);
+        // On SrcS and mixed packer 1 narrows the result.
+        if (binary::utils::is_typecast(a_dtype, c_dtype) && !is_integer_division && !involves_mx &&
+            sfpu_route == SfpuRoute::kDest) {
             post_activations.push_back({
                 unary::UnaryOpType::TYPECAST,
                 {static_cast<int>(a_dtype), static_cast<int>(c_dtype)},
@@ -614,9 +663,9 @@ ProgramArtifacts create_native_artifacts(
         add_activation_defines(compute_defines, lhs_activations, "LHS", a_dtype);
         add_activation_defines(compute_defines, rhs_activations, "RHS", b_dtype);
 
-        // PACK_RELU stays off beside a subtile broadcast: an expansion that packs into its own ring (the FPU kernel's
-        // staging ring, a held ring) reconfigures the packer and clears its ZERO_RELU state, which drops the RELU clip
-        // on the final pack. The SFPU kernel's ROW expansion packs nothing, but the guard holds there too.
+        // PACK_RELU stays off beside any subtile broadcast: the packer's RELU persists across pack_init and
+        // pack_reconfig_data_format, so a RELU set for the output would also clamp an expansion's pack into its own
+        // ring (the FPU kernel's staging ring, a held ring; the SFPU kernel's ROW expansion packs nothing).
         const bool is_subtile_broadcast = op.subtile_broadcast_type != SubtileBroadcastType::NONE;
 
         // PACK_RELU fast path (no-broadcast only). Other single post-acts expand to the SFPU post chain
@@ -636,8 +685,9 @@ ProgramArtifacts create_native_artifacts(
 
     const bool has_lhs_act = !compute_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty();
     const bool has_rhs_act = !compute_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty();
-    const bool post_a = has_lhs_act && !held_a;
-    const bool post_b = has_rhs_act && !held_b;
+    // On the mixed route the chain's result stays in DST, so its operand has no post ring.
+    const bool post_a = has_lhs_act && !held_a && sfpu_route != SfpuRoute::kMixed;
+    const bool post_b = has_rhs_act && !held_b && sfpu_route != SfpuRoute::kMixed;
     const bool op_has_exp =
         op_type == BinaryOpType::LOGADDEXP || op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::LOGADDEXP2;
 
@@ -693,9 +743,18 @@ ProgramArtifacts create_native_artifacts(
     // The values this program runs with. Where both inputs are borrowed the reader runs one thread, and where
     // the output is borrowed the writer does; a borrowed ring's stride is then max(R, C) or max(C, W), which the
     // anchor's tile count divides.
+    // The SFPU kernel holds a tile in two DST slots only on the Dest route, and where in three.
+    const uint32_t dst_slots_per_tile = is_where                                      ? kNativeWhereDstSlots
+                                        : (is_sfpu && sfpu_route == SfpuRoute::kDest) ? kNativeSfpuDstSlots
+                                                                                      : kNativeFpuDstSlots;
     const NativeConfig cfg = resolve_native_config(
         t,
-        {.inputs = !a_borrowed || !b_borrowed, .output = !c_borrowed, .sfpu = is_sfpu, .dst_32bit = fp32_dest_acc_en});
+        {.inputs = !a_borrowed || !b_borrowed,
+         .output = !c_borrowed,
+         .dst_slots_per_tile = dst_slots_per_tile,
+         .dst_32bit = fp32_dest_acc_en,
+         .srcs = sfpu_route == SfpuRoute::kSrcS,
+         .mixed = sfpu_route == SfpuRoute::kMixed});
     const uint32_t reader_threads = cfg.reader_threads;
     // A held or VALUE operand needs each compute thread to own one tile counter of its input ring, as the gate checks.
     TT_FATAL(
@@ -750,13 +809,16 @@ ProgramArtifacts create_native_artifacts(
     const uint32_t c_main_tiles = borrowed_tiles - tail_tiles;
     const uint32_t num_tiles_per_cycle = cfg.tiles_per_cycle;
     // A batch must fit one DST section, so a larger set batch is refused.
-    const uint32_t max_tiles_per_cycle = native_max_tiles_per_cycle(is_sfpu, fp32_dest_acc_en);
+    const uint32_t max_tiles_per_cycle = native_max_tiles_per_cycle(dst_slots_per_tile, fp32_dest_acc_en);
     TT_FATAL(
         num_tiles_per_cycle <= max_tiles_per_cycle,
         "binary_ng Quasar-native: tiles_per_cycle={} exceeds {}, the most the {} kernel runs in a {}-bit DST",
         describe_native_value(t.tiles_per_cycle, num_tiles_per_cycle),
         max_tiles_per_cycle,
-        is_sfpu ? "SFPU" : "FPU",
+        is_where                          ? "SFPU where"
+        : !is_sfpu                        ? "FPU"
+        : sfpu_route == SfpuRoute::kMixed ? "mixed-route SFPU"
+                                          : "SFPU",
         fp32_dest_acc_en ? 32 : 16);
     // Capacity rules for the NoC rings; the borrowed path builds none. reserve_back(n) and wait_front(n)
     // cannot complete if n exceeds a thread's capacity, entries_per_thread, and the ring must hold two batches
@@ -823,8 +885,8 @@ ProgramArtifacts create_native_artifacts(
     // --- DataflowBuffers (mirrors the descriptor factory's CB block). A BORROWED operand backs the DFB
     // with its resident L1 shard or slice (num_entries == its borrowed part, borrowed_from set); any
     // NoC-read operand is a derived-depth ring filled over the NoC.
-    // post_lhs/post_rhs exist only when that operand has activations; their format is the op_has_exp
-    // Float16_b intermediate on the FPU path, else the operand's own format. ---
+    // post_lhs/post_rhs exist only when that operand has activations; their format is Float16_b for an MX operand
+    // and for the op_has_exp intermediate on the FPU path, else the operand's own format. ---
     // capacity = num_entries / max(producers, consumers) is what reaches the credit register, so the
     // knob is PER-THREAD and num_entries is derived. A global depth is meaningless: depth 2 is illegal
     // at R=4 (must divide by max(R,C)) and depth 4 at R=C=4 gives capacity 1, i.e. no double buffering.
@@ -885,8 +947,9 @@ ProgramArtifacts create_native_artifacts(
         dfbs.push_back(make_dfb(OUT_TAIL, c_tile_bytes, compute_threads, c_df, c_tile, std::nullopt));
     }
 
-    const tt::DataFormat a_inter_df = is_sfpu ? a_df : (op_has_exp ? tt::DataFormat::Float16_b : a_df);
-    const tt::DataFormat b_inter_df = is_sfpu ? b_df : (op_has_exp ? tt::DataFormat::Float16_b : b_df);
+    // An MX intermediate would quantize again between the activation and the binary op, so keep it in Float16_b.
+    const tt::DataFormat a_inter_df = (is_mx(a_dtype) || (!is_sfpu && op_has_exp)) ? tt::DataFormat::Float16_b : a_df;
+    const tt::DataFormat b_inter_df = (is_mx(b_dtype) || (!is_sfpu && op_has_exp)) ? tt::DataFormat::Float16_b : b_df;
     // post_lhs/post_rhs intermediate rings (c_3/c_4), allocated only when that operand has an activation chain.
     // Each compute thread produces (PREPROCESS) and consumes (binary op) its own tile counter of the ring, in
     // program order, so the ring holds one batch per compute thread.
@@ -910,20 +973,25 @@ ProgramArtifacts create_native_artifacts(
     }
     // A staging ring, like a post ring, holds one batch per compute thread: each thread expands a batch into its own
     // tile counter, and the binary op reads it.
+    // The expansion rings of an MX operand hold Float16_b: an MX ring would quantize the expanded tile again.
+    const tt::DataFormat a_ring_df = is_mx(a_dtype) ? tt::DataFormat::Float16_b : a_df;
+    const tt::DataFormat b_ring_df = is_mx(b_dtype) ? tt::DataFormat::Float16_b : b_df;
+    const uint32_t a_ring_bytes = static_cast<uint32_t>(a_tile.get_tile_size(a_ring_df));
+    const uint32_t b_ring_bytes = static_cast<uint32_t>(b_tile.get_tile_size(b_ring_df));
     if (stage_a) {
         dfbs.push_back(
-            make_dfb(STAGE_LHS, a_tile_bytes, compute_threads * num_tiles_per_cycle, a_df, a_tile, std::nullopt));
+            make_dfb(STAGE_LHS, a_ring_bytes, compute_threads * num_tiles_per_cycle, a_ring_df, a_tile, std::nullopt));
     }
     if (stage_b) {
         dfbs.push_back(
-            make_dfb(STAGE_RHS, b_tile_bytes, compute_threads * num_tiles_per_cycle, b_df, b_tile, std::nullopt));
+            make_dfb(STAGE_RHS, b_ring_bytes, compute_threads * num_tiles_per_cycle, b_ring_df, b_tile, std::nullopt));
     }
     // A held ring holds two entries per compute thread: each thread expands its new page before it pops the old one.
     if (held_a) {
-        dfbs.push_back(make_dfb(HELD_LHS, a_tile_bytes, 2 * compute_threads, a_df, a_tile, std::nullopt));
+        dfbs.push_back(make_dfb(HELD_LHS, a_ring_bytes, 2 * compute_threads, a_ring_df, a_tile, std::nullopt));
     }
     if (held_b) {
-        dfbs.push_back(make_dfb(HELD_RHS, b_tile_bytes, 2 * compute_threads, b_df, b_tile, std::nullopt));
+        dfbs.push_back(make_dfb(HELD_RHS, b_ring_bytes, 2 * compute_threads, b_ring_df, b_tile, std::nullopt));
     }
 
     // --- Dataflow defines. SRC_SHARDED[_B]/DST_SHARDED select the BORROWED (publish/drain a resident
@@ -975,8 +1043,8 @@ ProgramArtifacts create_native_artifacts(
         (*defines)["HAS_MAIN_RING"] = has_main_ring ? "1" : "0";
     }
 
-    // A ROW, COL or SCALAR operand in fp32 is filled: unary_bcast takes no 32-bit operand on Quasar, so the reader
-    // expands it in software and the compute copies it, as production fills where its LLK lacks a format.
+    // A ROW, COL or SCALAR operand in fp32 is filled: the reader expands it in software and the compute copies it.
+    // Quasar's unary_bcast takes a 32-bit operand that unpacks to Dest, but this path does not use it yet.
     const auto filled = [](OperandMode mode, tt::DataFormat df) {
         return mode != OperandMode::FULL && mode != OperandMode::VALUE && df == tt::DataFormat::Float32;
     };
@@ -984,6 +1052,13 @@ ProgramArtifacts create_native_artifacts(
     const bool filled_b = filled(modes[1], b_df);
     // fp32 runs only the SFPU kernel, which has the copy; the FPU kernel has none.
     TT_FATAL(!(filled_a || filled_b) || is_sfpu, "binary_ng Quasar-native: a filled operand on the FPU kernel");
+
+    // The route of the op type; Dest where neither is defined.
+    if (sfpu_route == SfpuRoute::kSrcS) {
+        compute_defines["BINARY_SFPU_SRCS"] = "1";
+    } else if (sfpu_route == SfpuRoute::kMixed) {
+        compute_defines["BINARY_SFPU_MIXED"] = "1";
+    }
 
     // A mapped program names each operand's mode and outer broadcast, for the reader and the compute. A dense program
     // defines none of them, and its kernels compile to their dense form.
@@ -1011,13 +1086,30 @@ ProgramArtifacts create_native_artifacts(
             unpack_modes.emplace(dfb, is_sfpu ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
         }
     };
+    // The rings the SFPU pipeline reads and writes (config_2xx); a listed ring takes no unpack mode.
+    const bool a_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && !lhs_chain);
+    const bool b_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && lhs_chain);
+    m2::ComputeHardwareConfig::Compute2XXConfig sfpu_pipeline;
+    const auto consume = [&](const m2::DFBSpecName& dfb, tt::DataFormat df, bool through_srcs) {
+        if (through_srcs) {
+            sfpu_pipeline.sfpu_pipeline_consumed_dfbs.push_back(dfb);
+        } else {
+            set_unpack_mode(dfb, df);
+        }
+    };
     if (has_main_ring) {
-        set_unpack_mode(IN0, a_df);
-        set_unpack_mode(IN1, b_df);
+        consume(IN0, a_df, a_through_srcs);
+        consume(IN1, b_df, b_through_srcs);
+        if (sfpu_route != SfpuRoute::kDest) {
+            sfpu_pipeline.sfpu_pipeline_produced_dfbs.push_back(OUT);
+        }
     }
     if (tail_tiles > 0) {
-        set_unpack_mode(IN0_TAIL, a_df);
-        set_unpack_mode(IN1_TAIL, b_df);
+        consume(IN0_TAIL, a_df, a_through_srcs);
+        consume(IN1_TAIL, b_df, b_through_srcs);
+        if (sfpu_route != SfpuRoute::kDest) {
+            sfpu_pipeline.sfpu_pipeline_produced_dfbs.push_back(OUT_TAIL);
+        }
     }
     if (post_a) {
         set_unpack_mode(POST_LHS, a_inter_df);
@@ -1199,6 +1291,9 @@ ProgramArtifacts create_native_artifacts(
         compute_rt_names.push_back("rtol_bits");
         compute_rt_names.push_back("atol_bits");
     }
+    if (is_where) {
+        compute_rt_names.push_back("where_scalar_bits");
+    }
 
     // to_compute_hardware_config maps the common knobs; it deliberately leaves the per-DFB unpack_modes
     // default, so set it here.
@@ -1208,6 +1303,9 @@ ProgramArtifacts create_native_artifacts(
         .fp32_dest_acc_en = fp32_dest_acc_en,
     });
     compute_hw.unpack_modes = unpack_modes;
+    if (sfpu_route != SfpuRoute::kDest) {
+        compute_hw.config_2xx = sfpu_pipeline;
+    }
 
     m2::KernelSpec compute_spec{
         .unique_id = COMPUTE,
@@ -1278,6 +1376,14 @@ ProgramArtifacts create_native_artifacts(
     // The scalar, packed in a's format, which the gate makes the format of in1, for the reader's fill (as
     // production's binary_ng packs it). The same value on every cluster. Quant never reaches this factory (gated out).
     const uint32_t packed_scalar = is_scalar ? pack_scalar_runtime_arg(*op.scalar, a.dtype(), /*is_quant*/ false) : 0u;
+    // The scalar of where, rounded to bf16 to nearest even (torch's result for a Python scalar beside a bf16 tensor),
+    // as fp32 bits for fill_tile_bitcast. A bf16 value fills a 16-bit DST exactly. The program hash holds the scalar: a
+    // cache hit sets the tensor bindings only, not this arg.
+    uint32_t where_scalar_bits = 0;
+    if (is_where) {
+        const float scalar = std::visit([](auto value) { return static_cast<float>(value); }, *op.scalar);
+        where_scalar_bits = std::bit_cast<uint32_t>(static_cast<float>(bfloat16(scalar)));
+    }
 
     std::set<CoreRange> target_ranges;
     uint32_t start_tile_id = 0;
@@ -1368,6 +1474,9 @@ ProgramArtifacts create_native_artifacts(
         if (op_type == BinaryOpType::ISCLOSE) {
             compute_args["rtol_bits"][node] = isclose_rtol_bits;
             compute_args["atol_bits"][node] = isclose_atol_bits;
+        }
+        if (is_where) {
+            compute_args["where_scalar_bits"][node] = where_scalar_bits;
         }
     }
     m2::NodeRangeSet target_nodes(target_ranges);

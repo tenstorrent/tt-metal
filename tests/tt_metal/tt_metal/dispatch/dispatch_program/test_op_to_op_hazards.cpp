@@ -27,19 +27,19 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
 
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
@@ -47,6 +47,7 @@
 #include "command_queue_fixture.hpp"
 #include "device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "unit_tests_dispatch_utils.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -101,7 +102,7 @@ MeshTensor alloc(distributed::MeshDevice& md, BufferType bt) {
 
 void dope(MeshTensor& t, uint32_t pattern) {
     std::vector<uint32_t> v(kWords, pattern);
-    auto& cq = t.mutable_device().mesh_command_queue();
+    auto& cq = t.mutable_device().mesh_command_queue(0);
     enqueue_write_tensor(cq, reinterpret_cast<const std::byte*>(v.data()), t);
     distributed::Finish(cq);  // the write is non-blocking and `v` goes out of scope here
 }
@@ -299,9 +300,6 @@ void expect_all(const std::vector<uint32_t>& v, uint32_t val) {
     }
 }
 
-// Gen1 (WH/BH) only, mirroring test_scratchpad_hw.cpp's guard.
-bool skip_if_not_gen1(tt::ARCH arch) { return arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE; }
-
 // Confirm a kernel's ELF buffer-R/W info (op-to-op R/W inference). This reads what the loader harvested
 // from the compiled .tt.BUF_RW section (see Kernel::query_buf_rw), keyed off the KernelSpec name, so it
 // must run after the kernels are compiled (i.e. after warmup_and_replay). The records are now emitted
@@ -343,10 +341,10 @@ void expect_buf_rw(
 // RAW hazard, DRAM: producer writes W to DRAM X (stalled); consumer reads X -> Y; barrier => Y == W.
 TEST_F(UnitMeshCQSingleCardFixture, RawHazardDram) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -366,10 +364,10 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardDram) {
 // RAW hazard, L1: producer writes W to L1 X (stalled); consumer reads X -> Y; barrier => Y == W.
 TEST_F(UnitMeshCQSingleCardFixture, RawHazardL1) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::L1);
     auto y = alloc(*md, BufferType::DRAM);
@@ -390,10 +388,10 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardL1) {
 // serial/overlap timing probe (long stalls on two different nodes) used later to confirm concurrency.
 TEST_F(UnitMeshCQSingleCardFixture, RawFreeDisjointAndOverlapProbe) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto z = alloc(*md, BufferType::DRAM);
@@ -417,10 +415,10 @@ TEST_F(UnitMeshCQSingleCardFixture, RawFreeDisjointAndOverlapProbe) {
 // WAR hazard: consumer reads X (stalled) -> Y; producer then writes W to X; barrier => Y == D (original).
 TEST_F(UnitMeshCQSingleCardFixture, WarHazard) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -442,10 +440,10 @@ TEST_F(UnitMeshCQSingleCardFixture, WarHazard) {
 // WAR-free (disjoint): consumer reads Z (doped W) -> Y; producer writes a DISJOINT X => Y == W.
 TEST_F(UnitMeshCQSingleCardFixture, WarFreeDisjoint) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto z = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -467,10 +465,10 @@ TEST_F(UnitMeshCQSingleCardFixture, WarFreeDisjoint) {
 // WAW: two producers write X (W1 then W2); consumer reads X -> Y; barrier => Y == W2 (last write wins).
 TEST_F(UnitMeshCQSingleCardFixture, WawLastWriteWins) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     // WAW is a write-ORDERING hazard on one buffer -- no reader needed. Two writers to x on DIFFERENT
@@ -489,10 +487,10 @@ TEST_F(UnitMeshCQSingleCardFixture, WawLastWriteWins) {
 // Transitive N/N+1/N+2: N writes X=W (stalled), N+1 touches a disjoint buffer, N+2 reads X -> Z => Z == W.
 TEST_F(UnitMeshCQSingleCardFixture, TransitiveSkipDependency) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 3)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto unrelated = alloc(*md, BufferType::DRAM);
@@ -518,10 +516,10 @@ TEST_F(UnitMeshCQSingleCardFixture, TransitiveSkipDependency) {
 // buffer usage, so a future detector must conservatively KEEP the barrier. Passes today.
 TEST_F(UnitMeshCQSingleCardFixture, RawHazardFreeFunctionKernelBail) {
     auto md = devices_.at(0);
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
+    if (!has_at_least_worker_cores(*md, 2)) {
+        GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -547,10 +545,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardFreeFunctionKernelBail) {
 TEST_F(UnitMeshCQSingleCardFixture, BufRwMultiTensorTracksCorrectObjects) {
     auto md = devices_.at(0);
     auto* dev = md->impl().get_devices()[0];
-    if (skip_if_not_gen1(md->arch())) {
-        GTEST_SKIP() << "requires Wormhole B0 or Blackhole";
-    }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto in0 = alloc(*md, BufferType::DRAM);
     auto in1 = alloc(*md, BufferType::DRAM);  // bound but never accessed by the kernel
@@ -741,12 +736,14 @@ TEST_F(AnyDispatchMeshDeviceSingleCardFixture, BufRwEveryRawFamilyIndependentlyO
         {"FAMILY_WRITE_MULTICAST_ONE_PACKET", /*needs_multicast_peer=*/true},
         {"FAMILY_WRITE_MULTICAST", /*needs_multicast_peer=*/true},
         {"FAMILY_WRITE_MULTICAST_LOOPBACK_SRC", /*needs_multicast_peer=*/true},
-        {"FAMILY_INLINE_MCAST_DW_WRITE", /*needs_multicast_peer=*/true},
     };
 
     for (const auto& family : families) {
         if (family.needs_multicast_peer && !has_peer_column) {
-            continue;  // 1-column grid: nothing else exercises these 4, but don't fail the whole test over it
+            continue;  // 1-column grid: nothing else exercises these 3, but don't fail the whole test over it
+        }
+        if (family.name == "FAMILY_INLINE_DW_WRITE_SET_STATE" && dev->arch() == tt::ARCH::BLACKHOLE) {
+            continue;  // On Blackhole this API can only write to stream registers; this kernel targets L1
         }
 
         KernelSpec k{

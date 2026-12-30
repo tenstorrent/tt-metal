@@ -17,7 +17,7 @@
 
 teams:
   models:   @mtairum           # U03PUAKE719, Miguel Tairum
-  ttnn:     @cmaryanTT.        # U08411R54Q2, Chris Maryan
+  ttnn:     @cmaryanTT         # U08411R54Q2, Chris Maryan
   runtime:  @msudumbrekar-TT   # U099A7FMKL2, Manish Sudumbrekar
   scaleout: @cfjchu            # U07D5N7QL4U, Joseph Chu
   llk:      @ndivnicTT         # U09UC143684, Nemanja Divnic
@@ -34,3 +34,5 @@ teams:
 # tests get flagged. Each entry is a Slack user ID with a "# Name" comment.
 blacklist:
   - U0883RN6CRE # William Ly
+  - U076Z1JJUQZ # Artem Yerofieiev
+  - U05ACKAJTHS # Naif Tarafdar

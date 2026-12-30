@@ -950,3 +950,20 @@ def test_binary_div(
     output_tensor = ttnn.divide(input_tensor_a, input_tensor_b, dtype=output_dtype)
     assert output_tensor.dtype == output_dtype
     assert_with_ulp(expected_result=torch_output, actual_result=ttnn.to_torch(output_tensor), ulp_threshold=0)
+
+
+def test_multiply_typecast_activation_to_uint16_clamps(device):
+    # A cast to UINT16 clamps to the range 0..65535. So -1 becomes 0 and 70000 becomes 65535.
+    torch_input_a = torch.tensor([[-1.0, 0.0, 3.0, 70000.0]], dtype=torch.float32)
+    torch_input_b = torch.ones_like(torch_input_a)
+    torch_output = torch.tensor([[0, 0, 3, 65535]], dtype=torch.uint16)
+    cast = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.UINT16.value)
+
+    input_tensor_a = ttnn.from_torch(torch_input_a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    input_tensor_b = ttnn.from_torch(torch_input_b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.multiply(input_tensor_a, input_tensor_b, activations=[cast], dtype=ttnn.uint16)
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_output)
+
+    golden_function = ttnn.get_golden_function(ttnn.multiply)
+    golden_tensor = golden_function(torch_input_a, torch_input_b, activations=[cast], dtype=ttnn.uint16)
+    assert torch.equal(golden_tensor, torch_output)

@@ -7,21 +7,23 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "llk_defs.h"
 #include "llk_math_common.h"
 #include "perf.h"
 #include "tensor_shape.h"
 
 /**
- * @brief Tiles per Dest section when a run of tile_cnt 32x32 tiles is split into full sections.
+ * @brief Tiles per Dest section when a run of tile_cnt tiles is split into full sections.
  *
  * @tparam DST_SYNC: Destination synchronization mode, values = <SyncHalf/SyncFull>
  * @tparam EN_32BIT_DEST: Whether the Dest register is in 32-bit mode
+ * @tparam TILE_SHAPE: Dest footprint of one tile of the run, a 32x32 tile unless given.
  * @param tile_cnt: Tiles in the run; a run longer than one section must be a multiple of it.
  */
-template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST>
+template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST, ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32>
 inline std::uint32_t tiles_per_dest_section(const std::uint32_t tile_cnt)
 {
-    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, ckernel::trisc::DstTileShape::Tile32x32>();
+    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, TILE_SHAPE>();
     return tile_cnt < section_tiles ? tile_cnt : section_tiles;
 }
 
@@ -70,6 +72,19 @@ inline void perf_math_clear_srca_per_face_then_srcb_once(std::uint32_t srca_per_
     _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(srca_per_face_count);
     _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(srcb_once_count);
 }
+
+namespace test_utils
+{
+/**
+ * @brief Whether a unary op runs no SFPU code: typecast_tile and typecast_tile_init skip Float16_b <-> Float32, since
+ * the 32-bit DEST and the packer do that conversion.
+ */
+inline constexpr bool is_unary_sfpu_no_op(SfpuType op, DataFormat in_format, DataFormat out_format)
+{
+    return op == SfpuType::typecast && ((in_format == DataFormat::Float16_b && out_format == DataFormat::Float32) ||
+                                        (in_format == DataFormat::Float32 && out_format == DataFormat::Float16_b));
+}
+} // namespace test_utils
 
 template <ckernel::dest_dvalid_client thread>
 inline void set_up_fpu_to_pack_dest_dvalid_chain()

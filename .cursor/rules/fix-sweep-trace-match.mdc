@@ -8,7 +8,7 @@ alwaysApply: false
 
 ## Core Principle
 
-`config_hash` is `sha256(json.dumps({"operation", "arguments", "hardware", "mesh"}))` (see `generic_ops_tracer.py` lines 448–507). The `arguments` dict includes every kwarg passed to the op AND per-tensor `tensor_placement`. The sweep must call the op with **exactly the same kwargs** as the model — no extra, no missing, no altered values.
+`config_hash` is `sha256(json.dumps({"operation", "arguments", "hardware", "mesh"}))` (see `_compute_config_hash` / `_normalize_for_hash` in `model_tracer/generic_ops_tracer.py`). The `arguments` dict includes every kwarg passed to the op AND per-tensor `tensor_placement`. The sweep must call the op with **exactly the same kwargs** as the model — no extra, no missing, no altered values.
 
 ## Workflow
 

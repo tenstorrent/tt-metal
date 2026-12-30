@@ -34,7 +34,8 @@ namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_ind
 // one cached program. Returns a new tensor with the input's spec, or prepends concat_prefix's
 // channels to the output when that optional tensor is supplied. Two call forms (identical results).
 // Optional rotary_dim/rotary_offset select a tile-aligned channel region; cos/sin width must equal
-// rotary_dim. Channels outside that region are copied unchanged:
+// rotary_dim. Channels outside that region are copied unchanged. Optional sub_core_grids keeps the program on those
+// cores (every worker core by default), e.g. one sub-device's. The call forms:
 
 // (1) Scalar form: `kv_actual_global` is a host scalar held in a common runtime arg, patched on cache
 //     hits.
@@ -51,7 +52,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim = std::nullopt,
     uint32_t rotary_offset = 0,
     const std::optional<ttnn::Tensor>& concat_prefix = std::nullopt,
-    bool row_major_output = false);
+    bool row_major_output = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 // (2) Tensor form (traceable): `kv_actual_global` is its OWN 1-element uint32 DRAM tensor that the reader
 //     reads on-device (element [0]). Off the host dispatch path, so one captured program replays across
@@ -69,7 +71,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim = std::nullopt,
     uint32_t rotary_offset = 0,
     const std::optional<ttnn::Tensor>& concat_prefix = std::nullopt,
-    bool row_major_output = false);
+    bool row_major_output = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed
 

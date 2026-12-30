@@ -7,11 +7,12 @@
 #include <algorithm>
 #include <set>
 
-#include "tt-metalium/allocator.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/mesh/allocator.hpp"
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include <internal/mesh_device.hpp>
@@ -99,12 +100,13 @@ tt::DataFormat get_interm_data_format(bool packer_l1_acc_en, bool fp32_dest_acc_
     }
 }
 
-uint32_t get_interleaved_tile_stride(uint32_t tile_size) {
+uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice& device, uint32_t tile_size) {
     // NOC_DRAM_READ_ALIGNMENT_BYTES (noc_parameters.h), which the readers use. Hal::get_read_alignment is not
     // reachable from TTNN (all_gather / concat note the same gap); Quasar is the one architecture whose NOC reads
     // at a finer grain than its DRAM allocation alignment.
     const uint32_t noc_dram_read_alignment =
-        tt::tt_metal::hal::get_arch() == tt::ARCH::QUASAR ? 1 : tt::tt_metal::hal::get_dram_alignment();
+        device.arch() == tt::ARCH::QUASAR ? 1
+                                          : tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     return tt::align(tile_size, noc_dram_read_alignment);
 }
 
@@ -372,24 +374,16 @@ tt::tt_metal::IDevice* get_device_for_dram_banks(const ttnn::Tensor& a, const tt
 }
 
 void get_max_page_size_and_num_pages(
-    const tt::tt_metal::distributed::MeshDevice& device,
+    const tt::tt_metal::distributed::MeshDevice& /*device*/,
     uint32_t num_tiles,
     uint32_t tile_size,
     uint32_t& page_size,
     uint32_t& num_pages) {
     uint64_t total_size = static_cast<uint64_t>(num_tiles) * tile_size;
 
-    // TODO(#32477): Remove hardcoding when NOC_MAX_BURST_SIZE is available from HAL
-    uint32_t noc_max_page_size;
-    if (device.arch() == tt::ARCH::WORMHOLE_B0) {
-        noc_max_page_size = 8192;
-    } else if (device.arch() == tt::ARCH::BLACKHOLE) {
-        noc_max_page_size = 16384;
-    } else {
-        TT_THROW(
-            "Unsupported architecture for DRAM sharded matmul. Only Wormhole and Blackhole are supported. Got: {}",
-            device.arch());
-    }
+    // NOC_MAX_BURST_SIZE from the architecture's noc_parameters.h, via the HAL:
+    // Wormhole = 8192, Blackhole = 16384, Quasar = 65536.
+    const uint32_t noc_max_page_size = tt::tt_metal::hal::get_noc_max_burst_size_bytes();
 
     page_size = (noc_max_page_size / tile_size) * tile_size;
     while (total_size % page_size != 0 && page_size >= tile_size) {

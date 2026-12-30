@@ -12,7 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -105,6 +106,20 @@ inline ttnn::Tensor filled_on_device_in_tiles(
         std::vector<float>(tensor_shape.volume(), value), spec, &ttml::autograd::ctx().get_device());
 }
 
+// A bf16 TILE tensor of `shape` whose padded shape is `padded_shape`, which may hold more tiles than `shape` needs:
+// the spec ttnn::tilize_with_val_padding gives its output. Its values are not set.
+inline ttnn::Tensor on_device_padded_to(const std::vector<uint32_t>& shape, const std::vector<uint32_t>& padded_shape) {
+    const ttnn::Shape tensor_shape(shape);
+    const auto layout = tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+        ttnn::DataType::BFLOAT16,
+        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+        ttnn::DRAM_MEMORY_CONFIG,
+        tensor_shape,
+        ttnn::Shape(padded_shape));
+    return ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(tensor_shape, layout), &ttml::autograd::ctx().get_device());
+}
+
 // A later launch's tensor must not share a buffer with an earlier one's, or a hit that kept the old address would pass.
 inline void expect_new_buffer(const ttnn::Tensor& earlier, const ttnn::Tensor& later, const std::string& label) {
     EXPECT_NE(later.buffer()->address(), earlier.buffer()->address()) << label;
@@ -134,12 +149,6 @@ inline void expect_cache(std::size_t entries_before, CacheExpectation expectatio
     }
 }
 
-// A later launch must not write into an earlier launch's tensors: `tensor` still holds `snapshot`.
-inline void expect_unchanged(const ttnn::Tensor& tensor, const xt::xarray<float>& snapshot, const std::string& label) {
-    EXPECT_TRUE(xt::all(xt::equal(ttml::core::to_xtensor(tensor), snapshot)))
-        << label << " changed after a later launch";
-}
-
 // Equal bits: tells -0 from 0, and a NaN equals the same NaN.
 inline bool same_bits(float a, float b) {
     return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
@@ -155,6 +164,13 @@ inline std::size_t count_bit_mismatches(const xt::xarray<float>& expected, const
         mismatches += static_cast<std::size_t>(!same_bits(expected.flat(i), actual.flat(i)));
     }
     return mismatches;
+}
+
+// A later launch must not write into an earlier launch's tensors: `tensor` still holds `snapshot`, bit for bit, so
+// memory the op never writes still compares equal when it holds a NaN.
+inline void expect_unchanged(const ttnn::Tensor& tensor, const xt::xarray<float>& snapshot, const std::string& label) {
+    EXPECT_EQ(count_bit_mismatches(snapshot, ttml::core::to_xtensor(tensor)), 0U)
+        << label << " changed after a later launch";
 }
 
 // A suite that opens the device once for all of its tests.

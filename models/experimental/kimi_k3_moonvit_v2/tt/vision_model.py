@@ -4,14 +4,15 @@
 
 """The vision model: `KimiK3VisionModel` in the reference.
 
-`TT_MoonViT_Vision_Tower` is `MoonViT3dPretrainedModel` (patch embed, 27 blocks, final norm, patch
-merger). `TT_MoonViT_Vision_Model` adds the projector (`mm_projector`), so it maps image patches to
-language-model embeddings.
+`TT_MoonViT_Vision_Tower` holds `MoonViT3dPretrainedModel`'s modules (patch embed, 27 blocks, final norm, patch
+merger) and runs the first three (`encode`). `TT_MoonViT_Vision_Model` adds the projector (`mm_projector`) and runs
+the merger and the projector after it (`merge_and_project`), so it maps image patches to language-model embeddings.
 
-One still image per call. Its patches are put in window order and padded to `config.max_patches`
-rows on the host (`host_prep.prepare_host_inputs`), written split along `sp_axis` into
-device inputs allocated once (`DeviceInput`, so a trace can replay them), run through the tower,
-merger and projector, and gathered back with the padding dropped. The merged tokens come out in the
+One still image or one video chunk (up to `pos_emb_time` frames of one size) per call. Its patches are put in
+window order and padded on the host to the rows of the shortest bucket that holds it (`config.buckets`,
+`bucket.Bucket`; the values are `tests.host_prep.prepare_host_inputs`', built fast by `host_fill`), written split along
+`sp_axis` into the bucket's device inputs, allocated once (`DeviceInput`, so a trace can replay them), run through
+the tower, merger and projector, and gathered back with the padding dropped. The merged tokens come out in the
 reference's order. Weights are replicated and activations are DRAM interleaved.
 
 Child names match the reference, so `load_torch_state_dict(reference.state_dict())` loads it, and
@@ -25,16 +26,18 @@ import torch
 
 import ttnn
 
+from . import host_fill
+from .bucket import Bucket
+from .bucket_config import OpConfigs, check_buckets, select_bucket
 from .ccl import ParallelFactor, TT_CCL, ccl_slot_for_layer
-from .device_input import DeviceInput
-from .host_prep import prepare_host_inputs
-from .model_config import MoonViTConfig, VisionParallel, check_grid, compute_kernel_config, resolve_parallel
+from .image_prep import check_pixel_values, check_pixels
+from .model_config import MoonViTConfig, VisionParallel, compute_kernel_config, resolve_parallel
 from .module import Module, ModuleList
 from .patch_embed import TT_Patch_Embed
 from .patch_merger import TT_Patch_Merger
 from .projector import TT_Projector
 from .rms_norm import RMSNorm
-from .rope import RopeTensors, TT_Rope
+from .rope import RopeTensors
 from .vision_block import TT_Vision_Block
 
 # The numpy dtypes that hold bf16 values bit for bit: their raw 16 bits, or ml_dtypes' bfloat16.
@@ -79,15 +82,16 @@ class TT_MoonViT_Encoder(Module):
             mesh_device=mesh_device,
             compute_kernel_config=compute_kernel_config,
             output_dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """`MoonViT3dEncoder.forward`: every block, then the final norm. [1, 1, rows, hidden_size] ->
         the same shape. Each block's output is freed once the next has read it; `x` is left
         allocated: the caller owns it."""
         h = x
         for block in self.blocks:
-            out = block(h, rope, logical_n)
+            out = block(h, rope, logical_n, op_configs)
             if h is not x:
                 ttnn.deallocate(h)
             h = out
@@ -108,15 +112,20 @@ class TT_MoonViT_Vision_Tower(Module):
         )
         self.merger = TT_Patch_Merger(config)
 
-    def forward(
-        self, patches: ttnn.Tensor, pos_emb: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor
+    def encode(
+        self,
+        patches: ttnn.Tensor,
+        pos_emb: ttnn.Tensor,
+        rope: RopeTensors,
+        logical_n: ttnn.Tensor,
+        op_configs: OpConfigs,
     ) -> ttnn.Tensor:
-        embedded = self.patch_embed(patches, pos_emb)
-        encoded = self.encoder(embedded, rope, logical_n)
+        """Patch embed, every block and the final norm -> bf16 [1, 1, S/sp, hidden], rows in window order. The same ops
+        for a still image and for a video chunk of any t: the rows of every frame are attended to together."""
+        embedded = self.patch_embed(patches, pos_emb, op_configs)
+        encoded = self.encoder(embedded, rope, logical_n, op_configs)
         ttnn.deallocate(embedded)
-        merged = self.merger(encoded)
-        ttnn.deallocate(encoded)
-        return merged
+        return encoded
 
 
 class TT_MoonViT_Vision_Model(Module):
@@ -129,71 +138,97 @@ class TT_MoonViT_Vision_Model(Module):
         ccl: TT_CCL | None = None,
     ) -> None:
         super().__init__()
+        check_buckets(config)
         self.config = config
         self.mesh_device = mesh_device
         self.parallel = resolve_parallel(mesh_device, sequence_parallel, ccl, config)
-        ckc = compute_kernel_config(mesh_device)
-        self.rope = TT_Rope(config, mesh_device=mesh_device, parallel=self.parallel)
+        kernel_config = compute_kernel_config(mesh_device)
         self.vision_tower = TT_MoonViT_Vision_Tower(
-            config, mesh_device=mesh_device, parallel=self.parallel, compute_kernel_config=ckc
+            config, mesh_device=mesh_device, parallel=self.parallel, compute_kernel_config=kernel_config
         )
-        self.mm_projector = TT_Projector(config, mesh_device=mesh_device, compute_kernel_config=ckc)
-        sp_axis = self.parallel.sp_axis
-        rows = config.max_patches
-        # Row major: the patch embed tiles it on device (patch_embed.py).
-        self.patches = DeviceInput(
-            (1, 1, rows, config.padded_patch_dim),
-            mesh_device=mesh_device,
-            sp_axis=sp_axis,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
+        self.mm_projector = TT_Projector(config, mesh_device=mesh_device, compute_kernel_config=kernel_config)
+        # Shortest first. Each has its own inputs, op configs and traces; the weights above are shared.
+        self.buckets = tuple(
+            Bucket(bucket_config, config, mesh_device=mesh_device, parallel=self.parallel)
+            for bucket_config in sorted(config.buckets, key=lambda bucket_config: bucket_config.padded_length)
         )
-        # fp32: added into the fp32 residual stream (patch_embed.py).
-        self.pos_emb = DeviceInput(
-            (1, 1, rows, config.hidden_size), mesh_device=mesh_device, sp_axis=sp_axis, dtype=ttnn.float32
-        )
-        self.logical_n = DeviceInput(
-            (1, 1, 1, 1), mesh_device=mesh_device, sp_axis=None, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
-        )
+        self._bucket_of_config = {bucket.bucket_config: bucket for bucket in self.buckets}
+        # read_output's host buffer for one chip's shard: (output shape, uint16 rows, host tensor that borrows them).
+        # Kept until a one-chip read of another output shape (another bucket or frame count) replaces it.
+        self._readback: tuple | None = None
 
-    def prepare_inputs(self, pixel_values: torch.Tensor, grid_thws: torch.Tensor) -> dict:
-        """Host prep (`host_prep.prepare_host_inputs`), then write it, split along `sp_axis`,
-        into the same device tensors on every call.
+    def _bucket_for(self, t: int, h: int, w: int, bucket: Bucket | None) -> Bucket:
+        """`bucket` if it holds the grid, else ValueError; without one, the shortest that does (`select_bucket`)."""
+        if bucket is None:
+            return self._bucket_of_config[select_bucket(self.config, t, h, w)]
+        if not bucket.bucket_config.holds(t, h, w):
+            raise ValueError(
+                f"grid {t}x{h}x{w} does not fit the bucket of {bucket.padded_length} rows for "
+                f"{bucket.frame_counts} frames"
+            )
+        return bucket
 
-        Returns `patches` [1, 1, S/sp, padded_patch_dim], `pos_emb` [1, 1, S/sp, hidden], `rope` and
-        `logical_n` (the unpadded length, [1, 1, 1, 1] uint32), rows in window order.
-        """
-        pos_emb_weight = self.vision_tower.patch_embed.pos_emb_weight
-        if pos_emb_weight is None:
+    def prepare_inputs(
+        self, pixel_values: torch.Tensor, grid_thws: torch.Tensor, bucket: Bucket | None = None
+    ) -> tuple[Bucket, int]:
+        """Write the inputs of one image or one video chunk of t frames into the shortest bucket that holds it, or into
+        `bucket`, split along `sp_axis`, into the same device tensors of that bucket on every call: the values of
+        `tests.host_prep.prepare_host_inputs`, built only for the grid's rows (`host_fill`) and written into the staging
+        buffers of the `DeviceInput`s, whose padding rows stay zero.
+
+        Returns the arguments of `forward`: the bucket, which now holds the inputs (`Bucket.encoder_inputs`), and t."""
+        weight = self._pos_emb_weight()
+        t, h, w = check_pixel_values(pixel_values, grid_thws, self.config)
+        bucket = self._bucket_for(t, h, w, bucket)
+        bucket.patches.fill_rows(
+            t * h * w, lambda rows: host_fill.patch_values_into(rows, pixel_values, t, h, w, self.config)
+        )
+        bucket.write_grid(t, h, w, weight)
+        return bucket, t
+
+    def prepare_image(self, pixels: np.ndarray, bucket: Bucket | None = None) -> tuple[Bucket, int]:
+        """`prepare_inputs(*image_prep.pixels_to_patches(pixels, config), bucket)` from `image_prep.resize_image`'s
+        uint8 [H, W, 3] pixels, or a video chunk of t such frames [t, H, W, 3], with the same device inputs, bit for
+        bit: the patches are normalized straight into their bf16 rows, with no float32 `pixel_values`."""
+        weight = self._pos_emb_weight()
+        t, h, w = check_pixels(pixels, self.config)
+        bucket = self._bucket_for(t, h, w, bucket)
+        bucket.patches.fill_rows(t * h * w, lambda rows: host_fill.normalized_patches_into(rows, pixels, self.config))
+        bucket.write_grid(t, h, w, weight)
+        return bucket, t
+
+    def allocate_inputs(self) -> None:
+        """Allocate the inputs of every bucket that has none yet, by writing a black image or chunk of one merge
+        window. Each bucket is named: without that, a grid this small always goes to the shortest."""
+        height, width = (k * self.config.patch_size for k in self.config.merge_kernel_size)
+        for bucket in self.buckets:
+            if not bucket.allocated:
+                self.prepare_image(np.zeros((min(bucket.frame_counts), height, width, 3), np.uint8), bucket)
+
+    def _pos_emb_weight(self) -> torch.Tensor:
+        weight = self.vision_tower.patch_embed.pos_emb_weight
+        if weight is None:
             raise RuntimeError("weights not loaded; call load_torch_state_dict or load_cached first")
-        host = prepare_host_inputs(self.config, pos_emb_weight, pixel_values, grid_thws)
-        return {
-            "patches": self.patches.write(host["patches"]),
-            "pos_emb": self.pos_emb.write(host["pos_emb"]),
-            "rope": self.rope.write(host["cos"], host["sin"]),
-            "logical_n": self.logical_n.write(torch.tensor(host["logical_n"], dtype=torch.int64)),
-        }
+        return weight
 
-    def _data_shards(self, shards: list, rows_per_chip: int, logical_n: int) -> list:
-        """The shards that hold rows 0..logical_n-1, in order: the first line of chips along `sp_axis`, cut at the
-        last chip with real rows. Without sequence parallelism, the first replica. `shards` is row-major over the
-        mesh."""
+    def _data_coords(self, rows_per_chip: int, logical_n: int) -> list:
+        """The mesh coordinates of the chips that hold rows 0..logical_n-1, in order: the first line of chips along
+        `sp_axis`, cut at the last chip with real rows; any other lines hold replicas. Without sequence parallelism,
+        the first replica."""
         sp_axis = self.parallel.sp_axis
         if sp_axis is None:
-            return shards[:1]
-        mesh_cols = self.mesh_device.shape[1]
-        # The first line of chips along `sp_axis`; any other lines hold replicas.
-        shards = shards[:mesh_cols] if sp_axis == 1 else shards[::mesh_cols]
-        return shards[: -(-logical_n // rows_per_chip)]
+            return [ttnn.MeshCoordinate(0, 0)]
+        chips = -(-logical_n // rows_per_chip)
+        return [ttnn.MeshCoordinate(*((0, k) if sp_axis == 1 else (k, 0))) for k in range(chips)]
 
     def gather_output(self, out: ttnn.Tensor, *, logical_n: int) -> torch.Tensor:
         """Concatenate the shards along `sp_axis` and drop the padding -> (logical_n, C). The merger
         keeps the reference's token order, so no reordering is needed. Without sequence parallelism the
         first replica is kept.
 
-        Each chip's shard is converted on its own and joined with `torch.cat`, which is faster than
-        `ttnn.to_torch` with a mesh composer. Chips that hold only padding are skipped."""
-        shards = ttnn.get_device_tensors(ttnn.from_device(out))  # row-major over the mesh
-        shards = self._data_shards(shards, out.shape[2], logical_n)
+        Only the chips with real rows are read, in one batch (`Tensor.cpu_shards`); each shard is converted on its
+        own and joined with `torch.cat`, which is faster than `ttnn.to_torch` with a mesh composer."""
+        shards = out.cpu_shards(self._data_coords(out.shape[2], logical_n))
         return torch.cat([ttnn.to_torch(shard)[0, 0] for shard in shards])[:logical_n]
 
     def read_output(self, out: ttnn.Tensor, rows: np.ndarray) -> None:
@@ -201,9 +236,9 @@ class TT_MoonViT_Vision_Model(Module):
 
         rows: writable, C-contiguous [logical_n, C] array that holds bf16 bits (uint16, int16 or ml_dtypes' bfloat16),
         for example the rows of a stored value in shared memory. Each chip's real rows are copied straight to their
-        place, with no tensor of the whole output and no host untilize. When one chip holds every real row only that
-        chip is read; otherwise the whole mesh is read in one call, which reads the chips in parallel and is faster
-        than reading the data chips one by one. The reads release the GIL.
+        place, with no tensor of the whole output and no host untilize. Only the chips that hold real rows are read:
+        when that is the first chip alone, into a host buffer kept across calls (`_read_first_chip`); otherwise in one
+        batch (`Tensor.cpu_shards`). Chips that hold only padding are never read. The reads release the GIL.
 
         Raises TypeError or ValueError (`check_output_rows`) for a bad `rows`, and ValueError for an `out` that is not
         forward's output or holds fewer than `logical_n` rows of width C, all before reading the chips.
@@ -219,34 +254,80 @@ class TT_MoonViT_Vision_Model(Module):
         if logical_n > capacity:
             raise ValueError(f"{logical_n} rows for an output of {capacity}")
         rows = rows.view(np.uint16)  # the same bits, whichever of BF16_HOLDERS rows is
-        if logical_n <= rows_per_chip:
-            shards = [self._data_shards(ttnn.get_device_tensors(out), rows_per_chip, logical_n)[0].cpu()]
+        coords = self._data_coords(rows_per_chip, logical_n)
+        if len(coords) == 1:
+            # The first chip holds every real row: read it into `_readback`, reused instead of allocated per read.
+            shards = [self._read_first_chip(out)]
         else:
-            shards = self._data_shards(ttnn.get_device_tensors(ttnn.from_device(out)), rows_per_chip, logical_n)
+            # Row major with no tile padding, so the padded shape is the logical one; unlike `to_torch`, it hands back
+            # the host buffer without a copy.
+            shards = [s.to_torch_with_padded_shape()[0, 0].view(torch.uint16).numpy() for s in out.cpu_shards(coords)]
+        # TODO: read straight into `rows` (copy_device_to_host_tensor into a host tensor that borrows its memory) to
+        # skip this copy, but the watcher's NOC check aborts that read.
         for i, shard in enumerate(shards):
             start = i * rows_per_chip
             n = min(rows_per_chip, logical_n - start)
-            # Row major with no tile padding, so the padded shape is the logical one; unlike `to_torch`, it hands back
-            # the host buffer without a copy. TODO: read straight into `rows` (copy_device_to_host_tensor into a host
-            # tensor that borrows its memory) to skip this copy, but the watcher's NOC check aborts that read.
-            host = shard.to_torch_with_padded_shape()[0, 0, :n]
-            np.copyto(rows[start : start + n], host.view(torch.uint16).numpy())
+            np.copyto(rows[start : start + n], shard[:n])
 
-    def forward(
-        self, patches: ttnn.Tensor, pos_emb: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor
-    ) -> ttnn.Tensor:
-        """-> bf16 [1, 1, S/(4*sp), C], row major. Untilized on the chips, since the output always goes to the host:
-        inside a trace, so `read_output` copies plain rows with no host untilize."""
-        x = self.vision_tower(patches, pos_emb, rope, logical_n)
-        out = self.mm_projector(x)
+    def _read_first_chip(self, out: ttnn.Tensor) -> np.ndarray:
+        """Read the shard of `out` on the first chip, mesh coordinate (0, 0), into `_readback` -> uint16
+        [rows per chip, C], overwritten by the next call. Saves allocating, zeroing and freeing a buffer of the whole
+        shard on every read, as `cpu_shards` does.
+
+        `from_local_host_shards` takes a host shard for every chip of `out`'s mesh, so all of them wrap this one buffer;
+        only chip (0, 0) is read, so only its shard is written. The caller's `rows` are never wrapped."""
+        shape = tuple(out.shape)
+        if self._readback is None or self._readback[0] != shape:
+            self._readback = None  # drop the old buffer first
+            rows_per_chip, width = shape[2], shape[3]
+            buffer = np.empty(rows_per_chip * width, np.uint16)
+            # Packed rows, matching `out`, which `forward` leaves in DRAM interleaved.
+            spec = ttnn.TensorSpec(
+                ttnn.Shape([1, 1, rows_per_chip, width]), out.dtype, out.layout, ttnn.DRAM_MEMORY_CONFIG
+            )
+            shard = ttnn.host_tensor_from_bytes(buffer.view(np.uint8), spec)
+            host = ttnn.from_local_host_shards(
+                {coord: shard for coord in out.device_coords()}, self.mesh_device, out.tensor_topology()
+            )
+            self._readback = (shape, buffer.reshape(rows_per_chip, width), host)
+        _, buffer, host = self._readback
+        # copy_device_to_host_tensor holds the GIL; enqueue it nonblocking and wait in synchronize_device, which
+        # releases it.
+        ttnn.copy_device_to_host_tensor(ttnn.get_device_tensors(out)[0], host, blocking=False)
+        ttnn.synchronize_device(self.mesh_device)
+        return buffer
+
+    def encode(self, bucket: Bucket) -> ttnn.Tensor:
+        """The first part of `forward` on the inputs `bucket` holds, the same for every t: patch embed, every block and
+        the final norm -> bf16 [1, 1, S/sp, hidden], S the bucket's rows, in window order. With `merge_and_project`, it
+        lets the encoder run as one trace for every grid of the bucket, and only the merger and projector as one trace
+        per t (`trace.py:ModelTraces`)."""
+        return self.vision_tower.encode(**bucket.encoder_inputs())
+
+    def merge_and_project(self, encoded: ttnn.Tensor, bucket: Bucket, frames: int) -> ttnn.Tensor:
+        """The rest of `forward`, for a grid of `frames` frames: merger, projector and the untilize -> bf16
+        [1, 1, S/(4*frames*sp), C], row major. Reads `encoded` (`encode`'s output for `bucket`) and leaves it
+        allocated: the caller owns it. `frames` is part of the op sequence: a trace serves one value of it."""
+        x = self.vision_tower.merger(encoded, frames)
+        out = self.mm_projector(x, bucket.op_configs)
         ttnn.deallocate(x)
         rows = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(out)
         return rows
 
-    def run(self, pixel_values: torch.Tensor, grid_thws: torch.Tensor) -> torch.Tensor:
-        """Host in, host out: (h*w, 3, 14, 14), [[1, h, w]] -> (h*w/4, text_hidden_size)."""
-        h, w = check_grid(grid_thws, self.config)
-        inputs = self.prepare_inputs(pixel_values, grid_thws)
-        merged_n = h * w // self.config.merge_area
-        return self.gather_output(self.forward(**inputs), logical_n=merged_n)
+    def forward(self, bucket: Bucket, frames: int) -> ttnn.Tensor:
+        """`encode` then `merge_and_project` on the inputs `bucket` holds, a grid of `frames` frames -> bf16
+        [1, 1, S/(4*frames*sp), C], row major: one token per 2x2 window, averaged over the `frames` frames. Untilized
+        on the chips, since the output always goes to the host: inside a trace, so `read_output` copies plain rows with
+        no host untilize."""
+        encoded = self.encode(bucket)
+        rows = self.merge_and_project(encoded, bucket, frames)
+        ttnn.deallocate(encoded)
+        return rows
+
+    def run(self, pixel_values: torch.Tensor, grid_thws: torch.Tensor, bucket: Bucket | None = None) -> torch.Tensor:
+        """Host in, host out: (t*h*w, 3, 14, 14), [[t, h, w]] -> (h*w/4, text_hidden_size): one token per window, the
+        t frames averaged. In the shortest bucket that holds the grid, or in `bucket`."""
+        bucket, frames = self.prepare_inputs(pixel_values, grid_thws, bucket)
+        merged_n = pixel_values.shape[0] // (frames * self.config.merge_area)
+        return self.gather_output(self.forward(bucket, frames), logical_n=merged_n)

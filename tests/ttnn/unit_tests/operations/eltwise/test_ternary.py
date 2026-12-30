@@ -287,6 +287,29 @@ def test_addcmul_with_uint32_inputs(device, in_data1_shape, in_data2_shape, in_d
     assert_equal(golden_tensor, output_tensor)
 
 
+@pytest.mark.parametrize("value", [3.0e9, -3.0e9, 2.5])
+def test_addcmul_int32_out_of_range_value_wraps(device, value):
+    # The value is truncated toward zero and wrapped modulo 2^32, as for uint32.
+    a, b, c = (torch.full((1, 1, 32, 32), v, dtype=torch.int32) for v in (10, 3, 1))
+    ta, tb, tc = (ttnn.from_torch(z, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device) for z in (a, b, c))
+
+    output_tensor = ttnn.to_torch(ttnn.addcmul(ta, tb, tc, value=value))
+
+    wrapped = (int(value) + 2**31) % 2**32 - 2**31
+    golden = (10 + wrapped * 3 * 1 + 2**31) % 2**32 - 2**31
+    assert_equal(torch.full_like(a, golden), output_tensor)
+
+
+@pytest.mark.parametrize("ttnn_dtype", [ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 1.0e19, -1.0e19])
+def test_addcmul_int_value_non_representable_raises(device, ttnn_dtype, value, expect_error):
+    a, b, c = (torch.full((1, 1, 32, 32), v, dtype=torch.int32) for v in (10, 3, 1))
+    ta, tb, tc = (ttnn.from_torch(z, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device) for z in (a, b, c))
+
+    with expect_error(RuntimeError, "cannot be represented"):
+        ttnn.addcmul(ta, tb, tc, value=value)
+
+
 @pytest.mark.parametrize(
     "torch_dtype, ttnn_dtype",
     [
@@ -331,6 +354,55 @@ def test_addcdiv(device, torch_dtype, ttnn_dtype, value, in_data1_shape, in_data
         )
 
     assert_with_ulp(expected_result=golden_tensor, actual_result=output_tensor, ulp_threshold=1, allow_nonfinite=True)
+
+
+@pytest.mark.parametrize(
+    "a_dtype, b_dtype, c_dtype",
+    [
+        (ttnn.uint32, ttnn.uint32, ttnn.uint32),
+        (ttnn.int32, ttnn.int32, ttnn.int32),
+        (ttnn.bfloat16, ttnn.uint32, ttnn.bfloat16),
+        (ttnn.float32, ttnn.float32, ttnn.int32),
+    ],
+)
+def test_addcdiv_rejects_integer_dtypes(device, expect_error, a_dtype, b_dtype, c_dtype):
+    shape = (1, 1, 32, 32)
+
+    def make(dtype):
+        return ttnn.from_torch(
+            torch.ones(shape, dtype=torch.int32), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+        )
+
+    with expect_error(RuntimeError, "ADDCDIV does not support"):
+        ttnn.addcdiv(make(a_dtype), make(b_dtype), make(c_dtype), value=1.0)
+
+
+@pytest.mark.parametrize("out_dtype, pcc", [(ttnn.bfloat8_b, 0.999), (ttnn.bfloat4_b, 0.97)], ids=["bfp8", "bfp4"])
+def test_addcmul_block_float_output(device, out_dtype, pcc):
+    torch.manual_seed(0)
+    shape = (1, 1, 64, 64)
+    in_data = [torch.empty(shape, dtype=torch.bfloat16).uniform_(-4, 4) for _ in range(3)]
+    expected = torch.addcmul(*[t.float() for t in in_data], value=0.5)
+
+    inputs = [ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in in_data]
+    output = ttnn.from_torch(torch.zeros(shape), dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn.addcmul(*inputs, value=0.5, output_tensor=output)
+
+    assert_with_pcc(expected, ttnn.to_torch(output).float(), pcc)
+
+
+def test_addcdiv_rejects_integer_output(device, expect_error):
+    shape = (1, 1, 32, 32)
+    inputs = [
+        ttnn.from_torch(torch.ones(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        for _ in range(3)
+    ]
+    output = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+
+    with expect_error(RuntimeError, "ADDCDIV does not support DataType::UINT32"):
+        ttnn.addcdiv(*inputs, value=1.0, output_tensor=output)
 
 
 _MIXED_INPUT_CASES = [

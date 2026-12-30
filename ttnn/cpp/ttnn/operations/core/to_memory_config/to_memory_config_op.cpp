@@ -8,14 +8,16 @@
 #include "ttnn/operations/data_movement/sharded/reshard/reshard.hpp"
 #include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
 #include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/device/interleaved_to_sharded_op.hpp"
+#include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/device/interleaved_to_sharded_program_factory.hpp"
 #include "ttnn/operations/data_movement/sharded/sharded_to_interleaved/device/sharded_to_interleaved_device_operation.hpp"
 #include "ttnn/operations/data_movement/sharded/reshard/device/reshard_device_operation.hpp"
 #include "ttnn/operations/data_movement/copy/device/copy_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/hal.hpp>
+#include <algorithm>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 namespace ttnn {
 
@@ -103,7 +105,7 @@ bool can_use_interleaved_to_sharded(
     MeshDevice* device = input_tensor.device();
     uint32_t src_alignment = device->allocator()->get_alignment(input_tensor.memory_config().buffer_type());
     uint32_t dst_alignment = device->allocator()->get_alignment(output_mem_config.buffer_type());
-    uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*device).dram_alignment();
 
     tt::DataFormat input_cb_df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
     tt::DataFormat output_cb_df = tt::tt_metal::datatype_to_dataformat_converter(resolved_dtype);
@@ -126,6 +128,14 @@ bool can_use_interleaved_to_sharded(
     uint32_t scratch_page_size = tt::align(input_unit_size + dram_alignment, dram_alignment);
     constexpr uint32_t num_trids = 4;
     uint32_t total_cb_size = num_trids * scratch_page_size;
+    if (input_tensor.layout() != Layout::TILE) {
+        const uint32_t rows = static_cast<uint32_t>(input_tensor.logical_volume() / input_tensor.logical_shape()[-1]);
+        const uint32_t num_cores = std::min(tt::div_up(rows, shard_spec.shape[0]), shard_spec.grid.num_cores());
+        total_cb_size =
+            ttnn::prim::interleaved_to_sharded_row_major_scratch(
+                input_tensor, input_unit_size, shard_spec.shape[0], output_mem_config.memory_layout(), num_cores)
+                .size_per_node;
+    }
 
     // Input CB: extra L1 only when dtype conversion is needed
     if (convert_df) {
@@ -286,8 +296,9 @@ Tensor to_memory_config(
     if (original_memory_config.has_value() && original_memory_config.value() == memory_config &&
         !output_tensor.has_value()) {
         if (dtype.has_value() && dtype.value() != tensor.dtype()) {
-            // The tensor is already in the requested memory config, so honour the dtype by typecasting
-            // instead of silently dropping it.
+            // The tensor is already in the requested memory config, so only the dtype changes: typecast it. The
+            // data movement ops below change dtype through the CB data format, which is not a value conversion
+            // for every dtype pair.
             // to_memory_config takes no sub_core_grids, so this cast always runs on the default grid.
             return typecast_keeping_memory_config(tensor, dtype.value(), "ttnn::to_memory_config");
         }
@@ -305,6 +316,11 @@ Tensor to_memory_config(
     TT_FATAL(
         !is_dram_block_sharded(original_memory_config) && !is_dram_block_sharded(memory_config),
         "We don't support DRAM block sharding");
+    // Sharding lays tiles out on the default tile grid, so a tensor with whole padding tiles is rebuilt on it first.
+    if (memory_config.is_sharded() && operations::data_movement::has_non_default_tile_padding(tensor)) {
+        return to_memory_config(
+            operations::data_movement::with_default_tile_padding(tensor), memory_config, dtype, output_tensor);
+    }
     std::vector<std::optional<Tensor>> optional_output_tensors;
     if (output_tensor.has_value()) {
         optional_output_tensors.push_back(output_tensor);

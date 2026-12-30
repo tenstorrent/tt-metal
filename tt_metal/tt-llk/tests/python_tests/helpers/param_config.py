@@ -14,10 +14,10 @@ from typing_extensions import deprecated
 from .constraints import (
     _quasar_effective_sfpu_format,
     _quasar_fpu_source_format,
-    _quasar_sfpu_hardware_format,
     is_valid_quasar_fpu_path,
     is_valid_quasar_packer_conversion,
     is_valid_quasar_unpack_to_dest,
+    quasar_sfpu_hardware_format,
 )
 from .data_format_inference import _dest_acc_flag, effective_dest_acc
 from .format_config import (
@@ -125,7 +125,11 @@ def max_dest_tiles(
 
 
 def quasar_dest_sync_modes(*, is_perf: bool = False) -> List[DestSync]:
-    """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full."""
+    """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full.
+
+    Non-MX ``perf_matmul_quasar`` is the exception: it also sweeps Full, but only for cases that
+    also run at Half (shapes that need a Full section are functional-only).
+    """
     return [DestSync.Half] if is_perf else [DestSync.Half, DestSync.Full]
 
 
@@ -403,7 +407,12 @@ def build_param_id(parameters, value_tuple):
     parts = []
     for param, value in zip(parameters, value_tuple):
         if isinstance(value, InputOutputFormat):
-            param_value = f"{value.input_format.name}->{value.output_format.name}"
+            # Name operand B only when it differs from A, so A == B ids keep their spelling
+            # and an A != B row cannot collide with the A == B row of the same A.
+            inputs = value.input_format.name
+            if value.input_format_B != value.input_format:
+                inputs += f"+{value.input_format_B.name}"
+            param_value = f"{inputs}->{value.output_format.name}"
         elif hasattr(value, "name"):
             param_value = value.name
         elif hasattr(value, "value"):
@@ -463,10 +472,16 @@ def parametrize(**kwargs: any):
 
     ids = [build_param_id(parameters, values) for values in parameter_values]
 
+    runtime_axes = tuple(sorted(_rt_names)) + tuple(
+        f"{name}[{index}]"
+        for name, indices in sorted(_combo_rt_indices.items())
+        for index in sorted(indices)
+    )
+
     def decorator(test_function):
         if compile_key_fn is not None:
             test_function = getattr(pytest.mark, RUNTIME_AXES_MARK)(
-                compile_key_fn=compile_key_fn
+                compile_key_fn=compile_key_fn, runtime_axes=runtime_axes
             )(test_function)
         return pytest.mark.parametrize(parameters_string, parameter_values, ids=ids)(
             test_function
@@ -523,6 +538,12 @@ def quasar_mx_smoke(
     register formats that change the math format and the per-tile MVMUL sequence, so
     they are swept wherever they apply (matmul, reduce GAPOOL).
 
+    MxFp8P is the other exception, in the matmul, eltwise binary and reduce families
+    only (@ref quasar_bfp8_analog). It is the Quasar porting analog of Bfp8_b, the
+    operand format production models run these ops on, so those sweeps carry it as a
+    regular row covering the same workload as the WH/BH Bfp8_b rows. The formats differ,
+    so compare_test_and_perf.py does not pair the rows.
+
     Parameters:
     input_format (DataFormat): MX format to feed from L1, or the L1 input paired with
         an MX output when the test's MX coverage is on the pack side.
@@ -532,6 +553,21 @@ def quasar_mx_smoke(
         input_output_formats() product.
     """
     return [InputOutputFormat(input_format, output_format)]
+
+
+def quasar_bfp8_analog() -> List[InputOutputFormat]:
+    """
+    The MxFp8P -> Float16_b row of a Quasar matmul, eltwise binary or reduce sweep.
+
+    Quasar has no Bfp8_b. MxFp8P is its porting analog, so this row stands in for the
+    production Bfp8_b math rows and covers the same workload as the WH/BH Bfp8_b rows of
+    the same op.
+    It sits beside the @ref quasar_mx_smoke pair, not in place of it.
+
+    Returns:
+    List[InputOutputFormat]: a one-element list, ready to concatenate onto a format list.
+    """
+    return [InputOutputFormat(DataFormat.MxFp8P, DataFormat.Float16_b)]
 
 
 def generate_combination(formats: List[Tuple[DataFormat]]) -> List[FormatConfig]:
@@ -592,6 +628,12 @@ class QuasarSfpuVariant:
     def uses_fpu(self) -> bool:
         return not self.unpack_to_dest
 
+    @property
+    def unpacks_fp32_into_16bit_dest(self) -> bool:
+        """fp32 unpacked straight into a 16-bit Dest: a legal pair that ttsim does not implement
+        and no kernel outside the test harness takes."""
+        return self.formats.input_format.is_32_bit() and not self.sfpu_src.is_32_bit()
+
     def apply_formats(self, formats_config: List[FormatConfig]) -> None:
         """Apply the resolved Dest-facing formats after generic inference."""
         for config in formats_config:
@@ -647,9 +689,51 @@ def _resolve_quasar_typecast_variant(
     input_format = formats.input_format
     output_format = formats.output_format
     requires_32bit_dest = input_format.is_32_bit() or output_format.is_32_bit()
+    # A UInt8 pair with a Float16_b or UInt16 endpoint also runs in a 32-bit Dest, like
+    # tt-metal's preserve_fp32_precision typecast.
+    allows_32bit_dest = requires_32bit_dest or (
+        DataFormat.UInt8 in (input_format, output_format)
+        and {input_format, output_format}
+        <= {DataFormat.UInt8, DataFormat.Float16_b, DataFormat.UInt16}
+    )
 
-    if requires_32bit_dest != (dest_acc == DestAccumulation.Yes):
+    if dest_acc == DestAccumulation.Yes and not allows_32bit_dest:
         return None
+    if dest_acc == DestAccumulation.No and requires_32bit_dest:
+        return None
+
+    if (
+        output_format in (DataFormat.Int8, DataFormat.UInt8)
+        and dest_acc == DestAccumulation.Yes
+    ):
+        # The SFPU leaves an 8-bit result as a whole word in a 32-bit Dest, and the packer narrows it.
+        # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
+        pack_src = DataFormat.Int32
+    elif output_format.is_integer():
+        pack_src = quasar_sfpu_hardware_format(output_format)
+    elif dest_acc == DestAccumulation.Yes:
+        pack_src = DataFormat.Float32
+    else:
+        pack_src = output_format
+
+    # A bf16 operand never unpacks straight to a 32-bit Dest in a real kernel
+    # (operand_fits_unpack_to_dest): copy_tile stages it through SrcA plus a datacopy, which widens
+    # it to fp32. Stage it the same way, so the SFPU reads the fp32 Dest it reads in tt-metal.
+    if input_format == DataFormat.Float16_b and dest_acc == DestAccumulation.Yes:
+        fpu_source = _quasar_fpu_source_format(input_format)
+        if not is_valid_quasar_fpu_path(
+            input_format, fpu_source, DataFormat.Float32, dest_acc
+        ):
+            return None
+        return _make_quasar_sfpu_variant(
+            formats,
+            dest_acc,
+            unpack_to_dest=False,
+            unpack_dst=fpu_source,
+            sfpu_src=input_format,
+            sfpu_dst=output_format,
+            pack_src=pack_src,
+        )
 
     unpack_dst_format = _quasar_effective_sfpu_format(input_format)
     if not is_valid_quasar_unpack_to_dest(
@@ -659,13 +743,6 @@ def _resolve_quasar_typecast_variant(
         allow_narrow_in_32bit_dest=True,
     ):
         return None
-
-    if output_format.is_integer():
-        pack_src = _quasar_sfpu_hardware_format(output_format)
-    elif dest_acc == DestAccumulation.Yes:
-        pack_src = DataFormat.Float32
-    else:
-        pack_src = output_format
 
     # SFPU consumes the narrow input representation and overwrites Dest with
     # the converted output, so widening before SFPU is not required.
@@ -737,22 +814,36 @@ def resolve_quasar_sfpu_variant(
     op: Optional[MathOperation],
     formats: InputOutputFormat,
     dest_acc: DestAccumulation,
+    *,
+    unpack_to_dest: Optional[bool] = None,
 ) -> Optional[QuasarSfpuVariant]:
-    """Resolve one exact requested external format and Dest configuration."""
+    """Resolve one exact requested external format and Dest configuration.
+
+    ``unpack_to_dest`` pins the route: None prefers Unpack-to-Dest and falls back to the FPU
+    datacopy, True and False take only that route (None when it is not valid).
+    """
     if op == MathOperation.Typecast:
-        return _resolve_quasar_typecast_variant(formats, dest_acc)
+        variant = _resolve_quasar_typecast_variant(formats, dest_acc)
+        if variant is None or unpack_to_dest is None:
+            return variant
+        # Typecast has one route per format pair; honour the pin by rejecting the other one.
+        return variant if variant.unpack_to_dest == unpack_to_dest else None
 
     # Only SFPU typecast may cross the integer/float boundary.
     if formats.input_format.is_integer() != formats.output_format.is_integer():
         return None
 
     for dest_format in _quasar_dest_candidates(formats, dest_acc):
-        variant = _resolve_quasar_direct_sfpu_variant(formats, dest_acc, dest_format)
-        if variant is not None:
-            return variant
-        variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
-        if variant is not None:
-            return variant
+        if unpack_to_dest is not False:
+            variant = _resolve_quasar_direct_sfpu_variant(
+                formats, dest_acc, dest_format
+            )
+            if variant is not None:
+                return variant
+        if unpack_to_dest is not True:
+            variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
+            if variant is not None:
+                return variant
     return None
 
 
@@ -802,6 +893,7 @@ def generate_quasar_sfpu_format_variants(
     formats_list: List[InputOutputFormat],
     *,
     full_format_route_sweep: bool = False,
+    fpu_route_input_formats: Tuple[DataFormat, ...] = (),
 ) -> List[QuasarSfpuVariant]:
     """Generate executable Quasar SFPU variants.
 
@@ -814,13 +906,31 @@ def generate_quasar_sfpu_format_variants(
         full_format_route_sweep: Include every valid input/output format
             conversion and data path (Unpack-to-Dest or FPU-to-Dest). When
             false, keep only one representative for each format seen by SFPU.
+        fpu_route_input_formats: Input formats that also keep the FPU datacopy
+            route where Unpack-to-Dest is the preferred one, as a separate
+            variant after it (``unpack_to_dest=False``). A real kernel stages
+            such an operand through SrcA when an FPU op feeds the SFPU.
+            Needs ``full_format_route_sweep``: the deduplication would drop it.
     """
+    assert (
+        full_format_route_sweep or not fpu_route_input_formats
+    ), "fpu_route_input_formats needs full_format_route_sweep=True"
     variants = []
     for formats in formats_list:
         for dest_acc in (DestAccumulation.No, DestAccumulation.Yes):
             variant = resolve_quasar_sfpu_variant(op, formats, dest_acc)
-            if variant is not None:
-                variants.append(variant)
+            if variant is None:
+                continue
+            variants.append(variant)
+            if (
+                variant.unpack_to_dest
+                and formats.input_format in fpu_route_input_formats
+            ):
+                fpu_variant = resolve_quasar_sfpu_variant(
+                    op, formats, dest_acc, unpack_to_dest=False
+                )
+                if fpu_variant is not None:
+                    variants.append(fpu_variant)
 
     if full_format_route_sweep:
         return variants
@@ -855,6 +965,69 @@ def quasar_sfpu_dest_acc_modes(
         if variant.formats == formats and variant.dest_acc not in dest_acc_modes:
             dest_acc_modes.append(variant.dest_acc)
     return dest_acc_modes
+
+
+QUASAR_SFPU_VARIANT_AXES = ("formats", "dest_acc", "unpack_to_dest")
+
+
+def quasar_sfpu_variant_fields(variant: QuasarSfpuVariant) -> Tuple:
+    """The values of QUASAR_SFPU_VARIANT_AXES that name *variant* in a test ID."""
+    return (variant.formats, variant.dest_acc, variant.unpack_to_dest)
+
+
+def select_quasar_sfpu_variant(
+    variants: List[QuasarSfpuVariant],
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    unpack_to_dest: bool,
+) -> QuasarSfpuVariant:
+    """The one variant of *variants* that the formats / dest_acc / unpack_to_dest axes name."""
+    fields = (formats, dest_acc, unpack_to_dest)
+    matches = []
+    for variant in variants:
+        if quasar_sfpu_variant_fields(variant) == fields and variant not in matches:
+            matches.append(variant)
+    assert len(matches) == 1, f"{len(matches)} Quasar SFPU variants match {fields}"
+    return matches[0]
+
+
+def quasar_sfpu_variant_axes(variants) -> dict:
+    """Split QuasarSfpuVariant values into flat formats / dest_acc / unpack_to_dest axes.
+
+    Splat the result into ``parametrize`` so each field gets its own harness name and test ID
+    part, as on Wormhole/Blackhole, and map the three values back with
+    select_quasar_sfpu_variant. *variants* is a list, or a callable over earlier axes (by
+    parameter name) that returns one. The cases are the same as one axis over the variants;
+    a variant the three fields do not tell apart fails collection.
+    """
+    source = variants if callable(variants) else (lambda: variants)
+    dependencies = tuple(inspect.signature(source).parameters)
+    last = len(QUASAR_SFPU_VARIANT_AXES) - 1
+
+    def make_axis(index: int):
+        def axis(*args):
+            dependency_values = args[: len(dependencies)]
+            prefix = tuple(args[len(dependencies) :])
+            candidates = source(*dependency_values)
+            values = []
+            for variant in candidates:
+                fields = quasar_sfpu_variant_fields(variant)
+                if fields[:index] == prefix and fields[index] not in values:
+                    values.append(fields[index])
+            if index == last:
+                for value in values:
+                    select_quasar_sfpu_variant(candidates, *prefix, value)
+            return values
+
+        axis.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in dependencies + QUASAR_SFPU_VARIANT_AXES[:index]
+            ]
+        )
+        return axis
+
+    return {name: make_axis(i) for i, name in enumerate(QUASAR_SFPU_VARIANT_AXES)}
 
 
 def generate_quasar_srcs_format_dest_acc_combinations(
@@ -1003,6 +1176,10 @@ def generate_reduced_input_dimensions(
     ]
 
 
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
+
+
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.
 DEST_DEPTH_BLOCK_COUNTS = (4, 8)
 
@@ -1078,13 +1255,15 @@ PERF_INPUT_DIMENSIONS = (
     [32, 512],
 )
 
-# One representative per HW tile MOP class. Intersect with each test's functional
+# One representative per HW tile MOP class, plus (2, 32) because production Quasar
+# models run 2 x 32 tiles. Intersect with each test's functional
 # tile-size set via ``select_perf_tile_sizes`` instead of pinning a single shape.
 PERF_TILE_SIZES = (
     (32, 32),  # 4-face standard
     (16, 16),  # 1-face
     (32, 16),  # 2-face narrow
-    (1, 32),  # tiny-tile MOP (shared with 2/4/8 x 32)
+    (1, 32),  # tiny-tile MOP (shared with 4/8 x 32)
+    (2, 32),  # tiny-tile MOP, model shape
 )
 
 

@@ -11,15 +11,15 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::rotate {
 
@@ -72,6 +72,7 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
     }
 
     const bool is_bfloat16 = input_tensor.dtype() == DataType::BFLOAT16;
+    const bool is_float32 = input_tensor.dtype() == DataType::FLOAT32;
     uint32_t fill_value_bits;
     if (is_bfloat16) {
         fill_value_bits = float_to_bfloat16(operation_attributes.fill);
@@ -211,7 +212,7 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
             .tile = output_tile,
             .face_geometry = output_face_geometry,
         }}},
-        .buffer = any_sharded ? output_tensor.buffer() : nullptr,
+        .tensor = any_sharded ? &output_tensor.mesh_tensor() : nullptr,
     });
 
     const bool fill_is_zero = (fill_value_bits == 0);
@@ -297,7 +298,9 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
         compute_desc.defines = std::move(compute_defines);
         compute_desc.config = ComputeConfigDescriptor{
             .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
-            .fp32_dest_acc_en = false,
+            .fp32_dest_acc_en = is_float32,
+            // fp32 half-sync DEST holds 4 tiles; full sync keeps 8, which the chunk and page sizes assume.
+            .dst_full_sync_en = is_float32,
             .math_approx_mode = false,
         };
         return compute_desc;
@@ -364,7 +367,7 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
         reader_desc.emplace_runtime_args(
             core,
             {
-                input_tensor.buffer(),
+                input_tensor.mesh_tensor(),
                 num_sticks,
                 start_stick_id,
                 static_cast<uint32_t>(cos_angle_q16),
@@ -378,7 +381,7 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
             writer_desc->emplace_runtime_args(
                 core,
                 {
-                    output_tensor.buffer(),
+                    output_tensor.mesh_tensor(),
                     num_sticks,
                     start_stick_id,
                 });

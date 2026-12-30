@@ -25,13 +25,14 @@ import logging
 import os
 import struct
 import traceback
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from ttnn import distributed_context_recv_bytes as _mpi_recv_bytes
 from ttnn import distributed_context_send_bytes as _mpi_send_bytes
 
 from ..distributed import exit_on_error
 from ..grpo_trainer import RolloutSampler
+from ..rollout_batch_source import encode_rollout
 from .weight_bridge import (
     TTML_RANK,
     TTT_RANK,
@@ -83,11 +84,10 @@ class MPIRolloutServer:
         atexit.register(os._exit, 1)
 
     def serve_forever(self) -> None:
-        """Block accepting requests until the peer sends ``OP_SHUTDOWN``, then close the sampler."""
+        """Block accepting requests until the peer sends ``OP_SHUTDOWN``. The caller owns the sampler and closes it."""
         with exit_on_error():
             self._serve()
         atexit.unregister(os._exit)
-        self._sampler.close()
 
     def _serve(self) -> None:
         while True:
@@ -108,13 +108,7 @@ class MPIRolloutServer:
         req = json.loads(body_bytes.decode("utf-8"))
         try:
             batch = self._sampler.generate(req["prompts"])
-            body = json.dumps(
-                {
-                    "completions": [[int(t) for t in c] for c in batch.completions],
-                    "logprobs": [batch.logprobs[r, : len(c)].tolist() for r, c in enumerate(batch.completions)],
-                    "weight_version": int(batch.weight_version),
-                }
-            ).encode("utf-8")
+            body = json.dumps(encode_rollout(batch)).encode("utf-8")
             op = OP_GENERATE
         except Exception:
             op, body = OP_ERROR, traceback.format_exc().encode("utf-8")
@@ -167,8 +161,11 @@ class MPIRolloutClient:
         self._shut_down = False
         atexit.register(self.shutdown)
 
-    def remote_generate(self, prompts: List[List[int]]) -> Tuple[List[List[int]], List[List[float]], int]:
-        """Generate on the ttt rank. Returns ``(completions, per-token log-probs, weight_version)``.
+    def remote_generate(
+        self, prompts: List[List[int]]
+    ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
+        """Generate on the ttt rank. Returns ``(completions, per-token log-probs, weight_version, per-token loss masks
+        or None)``.
 
         The ttt rank's sampler expands each prompt into its own number of completions, prompt-major.
         """
@@ -180,7 +177,7 @@ class MPIRolloutClient:
         payload = json.loads(self._recv_response().decode("utf-8"))
         completions = [[int(t) for t in c] for c in payload["completions"]]
         logprobs = [[float(x) for x in lp] for lp in payload["logprobs"]]
-        return completions, logprobs, int(payload["weight_version"])
+        return completions, logprobs, int(payload["weight_version"]), payload.get("loss_mask")
 
     def send_weights(self, hf_dict: dict[str, "ttnn.Tensor"], *, version: int) -> None:
         """Push a fresh HF-keyed weight dict to the ttt rank as weight version ``version``.

@@ -7,11 +7,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <numeric>
 #include <string>
 #include <string_view>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <vector>
 
 #include "utils/memory_utils.hpp"
@@ -32,6 +33,17 @@ struct BenchmarkIterationConfig {
 
 inline uint32_t seed_from_name(std::string_view name) {
     return static_cast<uint32_t>(std::hash<std::string_view>{}(name));
+}
+
+// A positive integer from the environment, e.g. a benchmark's warmup or iteration count; else the fallback.
+inline uint32_t env_or(const char* name, uint32_t fallback) {
+    if (const char* value = std::getenv(name)) {
+        const long parsed = std::strtol(value, nullptr, 10);
+        if (parsed > 0) {
+            return static_cast<uint32_t>(parsed);
+        }
+    }
+    return fallback;
 }
 
 // Relative change from reference (%). Positive means value increased.
@@ -59,6 +71,15 @@ inline double average(const std::vector<double>& values) {
         return 0.0;
     }
     return std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
+}
+
+inline double median(std::vector<double> values) {
+    if (values.empty()) {
+        return 0.0;
+    }
+    std::sort(values.begin(), values.end());
+    const size_t mid = values.size() / 2U;
+    return values.size() % 2U == 1U ? values[mid] : 0.5 * (values[mid - 1U] + values[mid]);
 }
 
 // Wall-clock per call with no device sync, so for device ops this is enqueue time; use

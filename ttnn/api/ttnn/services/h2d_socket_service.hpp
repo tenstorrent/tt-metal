@@ -21,13 +21,13 @@
 
 #include <map>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/services/stream_counter.hpp"
@@ -165,6 +165,9 @@ public:
     // L1 address of the data-ready GlobalSemaphore, uniform across every worker
     // core. Workers poll it; the service kernel multicasts an inc each transfer.
     DeviceAddr get_data_ready_sem_addr() const;
+
+    // True if this coord has a service core here. On a mesh that hosts share, each host serves only its own chips.
+    bool has_coord(const distributed::MeshCoordinate& coord) const;
 
     // L1 address of the consumed-counter on this coord's service core. Workers
     // atomic-inc it once per consumed iteration; the kernel polls it locally.

@@ -45,69 +45,71 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/welford.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "ttnn/operations/normalization/kernel_util/compute/memory.h"
 
 void kernel_main() {
-    // === Compile-time args (shared list with the RMSNorm kernel; LN reads a subset) ===
-    constexpr uint32_t input_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t combine_cb = get_compile_time_arg_val(2);  // stats_gathered_cb -> merged [mean, 1/std]
-    constexpr uint32_t mean_cb = get_compile_time_arg_val(1);     // stats_local_cb (idle) -> per-token mean (col 0)
-    constexpr uint32_t weight_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t invstd_cb = get_compile_time_arg_val(7);        // reduce_result_cb -> 1/std (col 0)
-    constexpr uint32_t intermediate_cb = get_compile_time_arg_val(8);  // norm / weight result (fp32)
-    constexpr uint32_t output_cb = get_compile_time_arg_val(10);
-    constexpr uint32_t xmm_cb = get_compile_time_arg_val(14);  // rotated_input_cb (idle, no RoPE) -> (x - mean)
-    constexpr uint32_t num_tile_cols = get_compile_time_arg_val(15);
-    constexpr uint32_t block_size = get_compile_time_arg_val(16);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(17);  // stats_tiles_cols (== TP shards)
-    constexpr uint32_t has_weight = get_compile_time_arg_val(18);
-    constexpr uint32_t is_tp_1 = get_compile_time_arg_val(21);
-    constexpr uint32_t stats_local_cb = get_compile_time_arg_val(22);     // local partial (mean, var) row 0
-    constexpr uint32_t stats_gathered_cb = get_compile_time_arg_val(23);  // ring partials [mean_d, var_d] row 0
-    constexpr uint32_t bias_cb = get_compile_time_arg_val(26);
-    constexpr uint32_t has_bias = get_compile_time_arg_val(27);
-    constexpr uint32_t per_token_weight = get_compile_time_arg_val(30);
-    constexpr uint32_t per_token_bias = get_compile_time_arg_val(31);
-    constexpr uint32_t eps_bits = get_compile_time_arg_val(32);
+    // === Compile-time args and DFBs (shared with the RMSNorm kernel; LN reads a subset) ===
+    constexpr uint32_t input_cb = dfb::input;
+    constexpr uint32_t combine_cb = dfb::stats_gathered;  // stats_gathered_cb -> merged [mean, 1/std]
+    constexpr uint32_t mean_cb = dfb::stats_local;        // stats_local_cb (idle) -> per-token mean (col 0)
+    constexpr uint32_t weight_cb = dfb::weight;
+    constexpr uint32_t invstd_cb = dfb::reduce_result;       // reduce_result_cb -> 1/std (col 0)
+    constexpr uint32_t intermediate_cb = dfb::intermediate;  // norm / weight result (fp32)
+    constexpr uint32_t output_cb = dfb::output;
+    constexpr uint32_t xmm_cb = dfb::rotated_input;  // rotated_input_cb (idle, no RoPE) -> (x - mean)
+    constexpr uint32_t num_tile_cols = get_arg(args::num_tile_cols);
+    constexpr uint32_t block_size = get_arg(args::block_size);
+    constexpr uint32_t ring_size = get_arg(args::stats_tiles_cols);  // stats_tiles_cols (== TP shards)
+    constexpr uint32_t has_weight = get_arg(args::has_weight);
+    constexpr uint32_t is_tp_1 = get_arg(args::is_tp_1);
+    constexpr uint32_t stats_local_cb = dfb::stats_transposed_local;        // local partial (mean, var) row 0
+    constexpr uint32_t stats_gathered_cb = dfb::stats_transposed_gathered;  // ring partials [mean_d, var_d] row 0
+    constexpr uint32_t bias_cb = dfb::bias;
+    constexpr uint32_t has_bias = get_arg(args::has_bias);
+    constexpr uint32_t per_token_weight = get_arg(args::per_token_weight);
+    constexpr uint32_t per_token_bias = get_arg(args::per_token_bias);
+    constexpr uint32_t eps_bits = get_arg(args::eps_bits);
     // Wide-shard layout: streaming_low_l1 streams the input (Welford PRE consumes
     // the reader's 1st pass block-by-block; POST consumes the 2nd pass).
     // block_major_post fuses (x-mean)*1/std*w+b per block so intermediate/output
     // CBs stay O(block_size). For wide LayerNorm the factory sets both together.
-    constexpr uint32_t streaming_low_l1 = get_compile_time_arg_val(33);
-    constexpr uint32_t block_major_post = get_compile_time_arg_val(35);
-    // Reciprocal LUT (CT 37/38): when use_recip_lut, recip_lut_cb holds reduce_width fp32
+    constexpr uint32_t streaming_low_l1 = get_arg(args::streaming_low_l1);
+    constexpr uint32_t block_major_post = get_arg(args::block_major_post);
+    // Reciprocal LUT: when use_recip_lut, recip_lut_cb holds reduce_width fp32
     // reciprocals [1/1..1/reduce_width] (reader filled it once from DRAM). The Welford LLK
     // does an array load instead of a soft-float 1/(N+1) per sample. Absent -> runtime div.
-    constexpr uint32_t recip_lut_cb = get_compile_time_arg_val(37);
-    constexpr uint32_t use_recip_lut = get_compile_time_arg_val(38);
+    constexpr uint32_t recip_lut_cb = dfb::recip_lut;
+    constexpr uint32_t use_recip_lut = get_arg(args::use_recip_lut);
     // Zeroed welford-state CB (2 tiles: mean=0, M2=0). Captured once below while the SFPU is clean,
     // reloaded per row to reset the welford accumulator; see the cold-start capture.
-    constexpr uint32_t welford_zero_cb = get_compile_time_arg_val(39);
-    // Per-batch adaLN (CT 40/41): weight/bias is [batch,1,H] — broadcast over seq (so the
+    constexpr uint32_t welford_zero_cb = dfb::welford_zero;
+    // Per-batch adaLN: weight/bias is [batch,1,H] — broadcast over seq (so the
     // bcast_rows path applies) but distinct per batch. The reader streams THIS row's batch slice
     // (batch index = global_tile_row / rows_per_batch_tiles, computed reader-side) to the front of
     // weight_cb / bias_cb per row, so compute consumes per row with NO batch offset here —
-    // identical to per-token. For a true-broadcast weight per_batch_* is 0. CT 42 is the batch.
-    constexpr uint32_t per_batch_weight = get_compile_time_arg_val(40);
-    constexpr uint32_t per_batch_bias = get_compile_time_arg_val(41);
+    // identical to per-token. For a true-broadcast weight per_batch_* is 0.
+    constexpr uint32_t per_batch_weight = get_arg(args::per_batch_weight);
+    constexpr uint32_t per_batch_bias = get_arg(args::per_batch_bias);
     // This worker's rows: derived from its static index and the common tile-row count, the same
     // split the reader and writer compute (runtime_length.hpp).
-    constexpr uint32_t num_workers = get_compile_time_arg_val(43);
+    constexpr uint32_t num_workers = get_arg(args::num_workers);
 
-    CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_mean(mean_cb);
-    CircularBuffer cb_invstd(invstd_cb);
-    CircularBuffer cb_combine(combine_cb);
-    CircularBuffer cb_weight(weight_cb);
-    CircularBuffer cb_bias(bias_cb);
-    CircularBuffer cb_output(output_cb);
-    CircularBuffer cb_xmm(xmm_cb);
-    CircularBuffer cb_stats_local(stats_local_cb);
-    CircularBuffer cb_stats_gathered(stats_gathered_cb);
-    CircularBuffer cb_recip_lut(recip_lut_cb);
-    CircularBuffer cb_welford_zero(welford_zero_cb);
+    DataflowBuffer cb_input(input_cb);
+    DataflowBuffer cb_mean(mean_cb);
+    DataflowBuffer cb_invstd(invstd_cb);
+    DataflowBuffer cb_combine(combine_cb);
+    DataflowBuffer cb_weight(weight_cb);
+    DataflowBuffer cb_bias(bias_cb);
+    DataflowBuffer cb_intermediate(intermediate_cb);
+    DataflowBuffer cb_output(output_cb);
+    DataflowBuffer cb_xmm(xmm_cb);
+    DataflowBuffer cb_stats_local(stats_local_cb);
+    DataflowBuffer cb_stats_gathered(stats_gathered_cb);
+    DataflowBuffer cb_recip_lut(recip_lut_cb);
+    DataflowBuffer cb_welford_zero(welford_zero_cb);
 
     // Welford reduces over the local shard: num_tile_cols * TILE_WIDTH features.
     constexpr uint32_t tile_width = 32u;
@@ -148,11 +150,11 @@ void kernel_main() {
     // has_bias implies has_weight (enforced in validate).
     constexpr uint32_t norm_result_cb = (has_weight != 0) ? intermediate_cb : output_cb;
     constexpr uint32_t weight_result_cb = (has_bias != 0) ? intermediate_cb : output_cb;
-    CircularBuffer cb_norm_result(norm_result_cb);
-    CircularBuffer cb_weight_result(weight_result_cb);
+    auto& cb_norm_result = (has_weight != 0) ? cb_intermediate : cb_output;
+    auto& cb_weight_result = (has_bias != 0) ? cb_intermediate : cb_output;
 
-    const uint32_t total_tile_rows = get_common_arg_val<uint32_t>(0);
-    const uint32_t worker_index = get_arg_val<uint32_t>(0);
+    const uint32_t total_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t worker_index = get_arg(args::worker_index);
     const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_tile_rows, num_workers);
     const uint32_t num_tile_rows = ttnn::runtime_length::core_end(worker_index, rows_per_worker, total_tile_rows) -
                                    ttnn::runtime_length::core_start(worker_index, rows_per_worker, total_tile_rows);

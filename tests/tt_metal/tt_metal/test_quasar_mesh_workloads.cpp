@@ -7,13 +7,13 @@
 
 #include <chrono>
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <llrt/tt_cluster.hpp>
 
@@ -176,11 +176,6 @@ distributed::MeshWorkload create_multi_node_workload(
 }  // namespace
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSingleWorkloadNonBlockingEnqueueFinish) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     const NodeCoord node{0, 0};
 
     const uint32_t base_address = MetalContext::instance().hal().get_dev_addr(
@@ -192,7 +187,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSingleWorkloadNonBlockingEnqueueFi
     std::vector<uint32_t> zeros(kWorkloadOutputCount, 0);
     slow_dispatch::WriteToL1(this->device(), node, base_address, zeros);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     distributed::MeshWorkload workload =
         create_workload(this->device(), node, dm_base_address, dm_base_value, compute_address, "k0");
 
@@ -212,11 +207,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSingleWorkloadNonBlockingEnqueueFi
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestMultipleWorkloadsNonBlockingEnqueueFinish) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     const NodeCoord node{0, 0};
 
     const uint32_t base_address = MetalContext::instance().hal().get_dev_addr(
@@ -233,7 +223,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestMultipleWorkloadsNonBlockingEnqueu
     std::vector<uint32_t> zeros(kNumWorkloads * 2 * kL1CacheLineBytes / sizeof(uint32_t), 0);
     slow_dispatch::WriteToL1(this->device(), node, base_address, zeros);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     std::vector<distributed::MeshWorkload> workloads;
     workloads.reserve(kNumWorkloads);
     for (uint32_t w = 0; w < kNumWorkloads; w++) {
@@ -265,11 +255,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestMultipleWorkloadsNonBlockingEnqueu
 }
 
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, TestInterleavedWorkloadsAcrossTwoCQs) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     const NodeCoord node{0, 0};
 
     const uint32_t base_address = MetalContext::instance().hal().get_dev_addr(
@@ -322,11 +307,6 @@ TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, TestInterleavedWorkloadsAcrossT
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestWorkloadAcrossMultipleWorkerNodes) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     const CoreCoord worker_grid = this->device().compute_with_storage_grid_size();
     const uint32_t num_nodes = worker_grid.x * worker_grid.y;
     if (num_nodes < 2) {
@@ -368,7 +348,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestWorkloadAcrossMultipleWorkerNodes)
     distributed::MeshWorkload workload =
         create_multi_node_workload(this->device(), node_range, dm_addresses_0, dm_values[0], compute_addresses_0);
     Program& program = workload.get_programs().at(device_range);
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
 
     for (uint32_t round = 0; round < kNumRounds; ++round) {
         auto [dm_addresses, compute_addresses] = addresses_for_round(round);
@@ -402,11 +382,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestWorkloadAcrossMultipleWorkerNodes)
 // on the next open kills them mid-flight, and the Tensix state they leave behind can hang or corrupt the
 // next program on the same cores.
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestMeshDeviceCloseDrainsNonBlockingWorkload) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     const NodeCoord node{0, 0};
     // Result region on `node`: the DM slots in the first cache line, the compute slots in the second.
     static_assert(kNumUserDMThreads * sizeof(uint32_t) <= kL1CacheLineBytes);
@@ -457,7 +432,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestMeshDeviceCloseDrainsNonBlockingWo
     const ChipId device_id = this->device().get_device_ids()[0];
     const CoreCoord virtual_core = this->device().worker_core_from_logical_core(CoreCoord(node.x, node.y));
 
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, false);
     const auto close_start = std::chrono::steady_clock::now();
     this->device().close();
     const auto close_ms =
@@ -481,7 +456,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestMeshDeviceCloseDrainsNonBlockingWo
     slow_dispatch::WriteToL1(this->device(), node, dm_base_address, zeros);
     distributed::MeshWorkload after_reopen =
         create_workload(this->device(), node, dm_base_address, dm_base_value, compute_address, "reopen");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), after_reopen, true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), after_reopen, true);
 
     std::vector<uint32_t> dm_output(kNumUserDMThreads, 0);
     slow_dispatch::ReadFromL1(this->device(), node, dm_base_address, kNumUserDMThreads * sizeof(uint32_t), dm_output);

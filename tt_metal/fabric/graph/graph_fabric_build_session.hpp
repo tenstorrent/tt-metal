@@ -26,9 +26,14 @@ public:
 
     // false when the fabric fell back to the stock builder
     bool uses_graph() const { return graph_.has_value(); }
+    // the rings the deadlock checks covered
+    size_t num_rings() const { return graph_ ? graph_->logical.rings.size() : 0; }
+
+    const std::vector<PerimeterPort>& perimeter() const { return perimeter_; }
 
 private:
     std::optional<PhysicalGraph> graph_;
+    std::vector<PerimeterPort> perimeter_;
 };
 
 }  // namespace tt::tt_fabric::graph

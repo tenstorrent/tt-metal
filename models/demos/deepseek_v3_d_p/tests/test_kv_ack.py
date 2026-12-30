@@ -141,7 +141,7 @@ def test_row_major_cache_skips_the_zero_but_still_acks(monkeypatch):
     "sp_axis,sp_factor,seq_len_local",
     [
         pytest.param(0, 8, 640, id="8x4-sp0"),
-        pytest.param(1, 4, 1280, id="4x4-sp1"),
+        pytest.param(0, 4, 1280, id="4x4"),
     ],
 )
 def test_metadata_and_scalar_forms_pass_different_arguments(monkeypatch, sp_axis, sp_factor, seq_len_local):

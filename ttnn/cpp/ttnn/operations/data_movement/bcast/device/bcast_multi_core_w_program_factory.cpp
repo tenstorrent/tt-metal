@@ -8,8 +8,8 @@
 #include <map>
 #include <string>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <cstdint>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/data_movement/bcast/bcast_types.hpp"
@@ -140,7 +140,7 @@ ttnn::device_operation::ProgramArtifacts BcastMultiCoreWProgramFactory::create_p
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};  // legacy ComputeConfigDescriptor{} defaults
+    ComputeHardwareConfig compute_hw = make_bcast_compute_hw_config(a, b, output, IN0, IN1);
     KernelSpec compute{
         .unique_id = COMPUTE,
         .source =

@@ -4,23 +4,23 @@
 
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
-#include <system_mesh.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/shape2d.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
 #include <algorithm>
 #include <cstddef>
 
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "mesh_coord.hpp"
-#include "shape_base.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
 #include "tt_metal/distributed/system_mesh_translation_map.hpp"
 #include "tt_metal/distributed/distributed_coordinate_translator.hpp"
 
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_metal::distributed {
 // Helper type to keep track of device ID and fabric node ID for a given mesh coordinate.

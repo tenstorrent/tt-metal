@@ -164,7 +164,8 @@ def test_mul_bw_preallocated(preallocate, device):
 
 
 @pytest.mark.parametrize("mask", [[True, False], [False, True]])
-def test_mul_bw_partial_mask_routes_to_composite(mask, device):
+def test_mul_bw_partial_mask_served_by_fused_path(mask, device):
+    # Fused device op serves partial masks directly; unused slot is returned as None.
     shape = (1, 1, 32, 32)
     mc = ttnn.DRAM_MEMORY_CONFIG
     a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, required_grad=True, seed=1)
@@ -470,7 +471,8 @@ def test_bw_broadcast_returns_operand_shape_grads(
 
 @pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE)
 @pytest.mark.parametrize("mask", [[True, False], [False, True]])
-def test_bw_partial_mask_routes_to_composite(op_name, op_fn, other_low, other_high, mask, device):
+def test_bw_partial_mask_served_by_fused_path(op_name, op_fn, other_low, other_high, mask, device):
+    # Fused device op accepts any mask; the wrapper returns None for the unrequested slot.
     shape = (1, 1, 32, 32)
     mc = ttnn.DRAM_MEMORY_CONFIG
     a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, required_grad=True, seed=1)
@@ -529,3 +531,276 @@ def test_bw_fp32_dest_acc_still_enabled_on_grad_only_kernel(op_name, op_fn, devi
     golden = ttnn.get_golden_function(op_fn)(g_pt, a_pt, b_pt)
     out = op_fn(g_tt, a_tt, b_tt, memory_config=mc)
     _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)])
+def test_bw_divergent_input_other_mc_resolves_per_slot(op_name, op_fn, other_low, other_high, device):
+    # Without explicit output mc, input_grad lands on input.mc and other_grad on other.mc;
+    # divergent per-operand memory_config is now served directly by the fused device op.
+    shape = (1, 1, 32, 32)
+    a_pt, a_tt = _pt_and_tt(
+        shape, -1.0, 1.0, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, required_grad=True, seed=1
+    )
+    b_pt, b_tt = _pt_and_tt(
+        shape, other_low, other_high, device, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG, required_grad=True, seed=2
+    )
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, seed=3)
+    golden = ttnn.get_golden_function(op_fn)(g_pt, a_pt, b_pt)
+    out = op_fn(g_tt, a_tt, b_tt)  # no memory_config kwarg — defaults per slot
+    assert (
+        out[0].memory_config() == a_tt.memory_config()
+    ), f"{op_name}: input_grad mc {out[0].memory_config()} != {a_tt.memory_config()}"
+    assert (
+        out[1].memory_config() == b_tt.memory_config()
+    ), f"{op_name}: other_grad mc {out[1].memory_config()} != {b_tt.memory_config()}"
+    _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)])
+def test_bw_divergent_mc_swapped_resolves_per_slot(op_name, op_fn, other_low, other_high, device):
+    # Swap of test_bw_divergent_input_other_mc_resolves_per_slot: input L1 / other DRAM.
+    shape = (1, 1, 32, 32)
+    a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG, required_grad=True, seed=1)
+    b_pt, b_tt = _pt_and_tt(
+        shape, other_low, other_high, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, required_grad=True, seed=2
+    )
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, seed=3)
+    golden = ttnn.get_golden_function(op_fn)(g_pt, a_pt, b_pt)
+    out = op_fn(g_tt, a_tt, b_tt)
+    assert out[0].memory_config() == a_tt.memory_config()
+    assert out[1].memory_config() == b_tt.memory_config()
+    _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("mask", [[True, False], [False, True]])
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)])
+def test_bw_partial_mask_with_divergent_mc_per_slot(op_name, op_fn, other_low, other_high, mask, device):
+    # Partial mask + divergent-mc: the requested slot must land on its own operand's mc,
+    # proving WRITE_{INPUT,OTHER}_GRAD gates key off the per-slot mc, not a single global one.
+    shape = (1, 1, 32, 32)
+    a_pt, a_tt = _pt_and_tt(
+        shape, -1.0, 1.0, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, required_grad=True, seed=1
+    )
+    b_pt, b_tt = _pt_and_tt(
+        shape, other_low, other_high, device, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG, required_grad=True, seed=2
+    )
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, seed=3)
+    golden = ttnn.get_golden_function(op_fn)(g_pt, a_pt, b_pt, are_required_outputs=mask)
+    out = op_fn(g_tt, a_tt, b_tt, are_required_outputs=mask)
+    for i, (req, operand_tt) in enumerate(zip(mask, (a_tt, b_tt))):
+        if req:
+            assert out[i] is not None
+            assert out[i].memory_config() == operand_tt.memory_config()
+        else:
+            assert out[i] is None
+    slots = [i for i, req in enumerate(mask) if req]
+    _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16, slots=slots)
+
+
+@pytest.mark.parametrize("mask", [[True, False], [False, True]])
+def test_add_bw_partial_mask_unused_slot_lands_in_dram(device, mask):
+    # Unused slot must land in DRAM so a partial mask does not double peak L1 vs both-true.
+    shape = (1, 1, 512, 512)
+    l1_mc = ttnn.L1_MEMORY_CONFIG
+    _, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, l1_mc, seed=1)
+    _, b_tt = _pt_and_tt(shape, -5.0, 5.0, device, ttnn.bfloat16, l1_mc, seed=2)
+    _, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, l1_mc, seed=3)
+
+    def _peak_l1(required):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        try:
+            ttnn.add_bw(g_tt, a_tt, b_tt, memory_config=l1_mc, are_required_outputs=required)
+        finally:
+            graph = ttnn.graph.end_graph_capture()
+        return ttnn.graph.extract_peak_L1_memory_usage(graph)
+
+    peak_both = _peak_l1([True, True])
+    peak_partial = _peak_l1(mask)
+    assert peak_partial < peak_both, (
+        f"add_bw mask={mask} peaks at {peak_partial} B of L1; both-true peaks at {peak_both} B. "
+        "Unused slot must land in DRAM so a partial mask does not keep the throwaway buffer in L1."
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_preallocated_kind",
+    ["sharded", "row_major", "mixed_dtype"],
+)
+def test_add_bw_bad_preallocated_in_masked_slot_still_fused(device, bad_preallocated_kind):
+    # A sharded / ROW_MAJOR / mixed-dtype preallocated in the masked-off slot would otherwise
+    # soft-route the call to composite or smuggle a bad spec into the fused program. Caller
+    # drops it first, so the fused path serves the requested slot and leaves the buffer alone.
+    shape = (1, 1, 32, 32)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    _, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, seed=1)
+    _, b_tt = _pt_and_tt(shape, -5.0, 5.0, device, ttnn.bfloat16, mc, seed=2)
+    _, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, mc, seed=3)
+    sentinel = 7.0
+    if bad_preallocated_kind == "sharded":
+        bad_mc = ttnn.create_sharded_memory_config(
+            shape=shape,
+            core_grid=ttnn.CoreGrid(y=1, x=1),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        preallocated_other = ttnn.full(
+            shape, sentinel, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=bad_mc
+        )
+    elif bad_preallocated_kind == "row_major":
+        preallocated_other = ttnn.full(
+            shape, sentinel, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=mc
+        )
+    else:
+        preallocated_other = ttnn.full(
+            shape, sentinel, dtype=ttnn.float32, device=device, layout=ttnn.TILE_LAYOUT, memory_config=mc
+        )
+    out = ttnn.add_bw(
+        g_tt, a_tt, b_tt, memory_config=mc, other_grad=preallocated_other, are_required_outputs=[True, False]
+    )
+    assert out[0] is not None and out[1] is None
+    assert torch.all(ttnn.to_torch(preallocated_other) == sentinel)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE)
+def test_bw_both_required_false_raises(op_name, op_fn, other_low, other_high, device, expect_error):
+    # Composite raised "at least one gradient is expected"; fused must not silently succeed.
+    shape = (1, 1, 32, 32)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    _, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, seed=1)
+    _, b_tt = _pt_and_tt(shape, other_low, other_high, device, ttnn.bfloat16, mc, seed=2)
+    _, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, mc, seed=3)
+    with expect_error(RuntimeError, "at least one"):
+        op_fn(g_tt, a_tt, b_tt, are_required_outputs=[False, False], memory_config=mc)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE)
+def test_bw_mixed_dtype_preallocated_grad_routes_to_composite(op_name, op_fn, other_low, other_high, device):
+    # fp32 preallocated grad with bf16 operands (mixed-precision training); composite's assign coerces.
+    shape = (1, 1, 32, 32)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, ttnn.bfloat16, mc, required_grad=True, seed=1)
+    b_pt, b_tt = _pt_and_tt(shape, other_low, other_high, device, ttnn.bfloat16, mc, required_grad=True, seed=2)
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, ttnn.bfloat16, mc, seed=3)
+    fp32_input_grad = ttnn.zeros(shape, dtype=ttnn.float32, device=device, layout=ttnn.TILE_LAYOUT, memory_config=mc)
+    golden = ttnn.get_golden_function(op_fn)(g_pt, a_pt, b_pt)
+    out = op_fn(g_tt, a_tt, b_tt, memory_config=mc, input_grad=fp32_input_grad)
+    assert out[0].dtype == ttnn.float32, f"{op_name}: preallocated fp32 input_grad lost its dtype on composite"
+    # ULP on the fp32 slot catches silent coercion PCC would mask; div composite uses bf16
+    # intermediates (multiply + reciprocal at input.dtype) so ULP is unreachable — PCC there.
+    if op_name == "div":
+        _assert_mul_bw_grads(out, golden, pcc=0.99, slots=[0])
+    else:
+        assert_with_ulp(
+            expected_result=golden[0].to(torch.float32), actual_result=ttnn.to_torch(out[0]), ulp_threshold=4
+        )
+    _assert_mul_bw_grads(out, golden, ulp=4, out_dtype=torch.bfloat16, slots=[1])
+
+
+def test_add_bw_non_32x32_tile_routes_to_composite(device, expect_error):
+    # Pins the soft route: fused device op defers to composite, which then fails downstream
+    # in copy_device_operation (empty_like drops the custom tile). End-to-end unsupported.
+    shape = (1, 1, 32, 32)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    tile = ttnn.Tile((16, 32))
+    mk = lambda seed: ttnn.from_torch(
+        torch.randn(shape, generator=torch.Generator().manual_seed(seed), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=tile,
+        device=device,
+        memory_config=mc,
+    )
+    a_tt, b_tt, g_tt = mk(1), mk(2), mk(3)
+    with expect_error(RuntimeError, "same tile shape"):
+        ttnn.add_bw(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+# ---------------------------------------------------------------------------
+# Program-cache + dispatch-count assertions.
+# ---------------------------------------------------------------------------
+
+# All 5 ops on the shared device-op path.
+_OP_TABLE_ALL = _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)]
+
+# Fused device op; presence proves no composite fallback (mul/add composites reuse the
+# same program twice so an entry-count check alone cannot distinguish them).
+_FUSED_DEVICE_OP = "BinaryBackwardDeviceOperation"
+
+
+def _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base=0):
+    a_pt, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, dtype, mc, required_grad=True, seed=seed_base + 1)
+    b_pt, b_tt = _pt_and_tt(shape, other_low, other_high, device, dtype, mc, required_grad=True, seed=seed_base + 2)
+    g_pt, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, dtype, mc, seed=seed_base + 3)
+    return g_pt, g_tt, a_pt, a_tt, b_pt, b_tt
+
+
+def _run_bw_once(op_fn, shape, dtype, mc, device, other_low, other_high, seed_base=0):
+    _, g_tt, _, a_tt, _, b_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base)
+    return op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+def _device_ops_in(op_fn, g_tt, a_tt, b_tt, mc):
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+    finally:
+        captured = ttnn.graph.end_graph_capture()
+    return [n for n in ttnn.graph.extract_calltrace(captured) if n.endswith("DeviceOperation")]
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_hit_on_identical_run(op_name, op_fn, other_low, other_high, device):
+    # Run two calls with distinct input sets, keep set-1 (inputs + output) alive so the second
+    # call cannot reuse their addresses. A stale-runtime-args replay would still bind to set-1
+    # buffers and produce set-1's output, mismatching set-2's golden.
+    shape, mc, dtype = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _, g1_tt, _, a1_tt, _, b1_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high, seed_base=0)
+    g2_pt, g2_tt, a2_pt, a2_tt, b2_pt, b2_tt = _make_bw_inputs(
+        shape, dtype, mc, device, other_low, other_high, seed_base=100
+    )
+    golden2 = ttnn.get_golden_function(op_fn)(g2_pt, a2_pt, b2_pt)
+    out1 = op_fn(g1_tt, a1_tt, b1_tt, memory_config=mc)  # noqa: F841 — kept alive so set-2 can't reuse set-1 addresses
+    entries_after_first = device.num_program_cache_entries()
+    assert entries_after_first >= 1, f"{op_name}: first call did not populate the program cache"
+    out2 = op_fn(g2_tt, a2_tt, b2_tt, memory_config=mc)
+    assert device.num_program_cache_entries() == entries_after_first, (
+        f"{op_name}: second identical-spec call added cache entries "
+        f"({device.num_program_cache_entries()} vs {entries_after_first}) — program hash is unstable"
+    )
+    _assert_mul_bw_grads(out2, golden2, ulp=4, out_dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_shape(op_name, op_fn, other_low, other_high, device):
+    mc, dtype = ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _run_bw_once(op_fn, (1, 1, 32, 32), dtype, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, (1, 1, 320, 384), dtype, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: different shape did not add a cache entry — shape dropped from program hash"
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_dtype(op_name, op_fn, other_low, other_high, device):
+    # dtype change toggles fp32_dest_acc_en → different kernel defines → cache miss required.
+    shape, mc = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG
+    _run_bw_once(op_fn, shape, ttnn.bfloat16, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, shape, ttnn.float32, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: dtype change did not add a cache entry — fp32_dest_acc_en missing from program hash"
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_fused_path_dispatches_single_program(op_name, op_fn, other_low, other_high, device):
+    # Entry-count alone cannot tell fused apart from composite: mul_bw's composite runs two
+    # identical ttnn::multiply calls that share one cache entry. Walk the captured graph instead.
+    shape, mc, dtype = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _, g_tt, _, a_tt, _, b_tt = _make_bw_inputs(shape, dtype, mc, device, other_low, other_high)
+    device_ops = _device_ops_in(op_fn, g_tt, a_tt, b_tt, mc)
+    assert device_ops == [_FUSED_DEVICE_OP], (
+        f"{op_name}: expected only {_FUSED_DEVICE_OP} on the fused path, got {device_ops} "
+        "(a different op in the list means silent composite fallback — see soft_fallback_reason)"
+    )

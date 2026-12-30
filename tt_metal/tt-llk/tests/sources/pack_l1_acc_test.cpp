@@ -23,6 +23,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_A.h"
 #include "llk_unpack_common.h"
 
+// Set at init: rebuilding the shape from the runtime num_faces on every tile-loop pass costs ~5 cycles a pass on Blackhole.
+std::uint8_t tilize_num_faces_r_dim = ckernel::MAX_NUM_FACES_R_DIM;
+
+// The tilize tile is always 32 wide here. A constant face-column count lets the Blackhole narrow (32x16)
+// tilize path fold away in the tile loop; a runtime one costs ~12 cycles a tile.
+inline ckernel::TensorShape tilize_tensor_shape()
+{
+    return ckernel::make_tensor_shape(FACE_R_DIM, ckernel::MAX_FACE_C_DIM, tilize_num_faces_r_dim, ckernel::MAX_NUM_FACES_C_DIM);
+}
+
 void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces, std::uint32_t block_ct_dim)
 {
     if constexpr (!tilize_en)
@@ -36,17 +46,13 @@ void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces,
     }
     else
     {
-        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, FACE_R_DIM, false /* narrow_tile */, num_faces);
+        tilize_num_faces_r_dim = num_faces / ckernel::MAX_NUM_FACES_C_DIM;
+        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape());
     }
 }
 
 void unpack_dest_bank_tiles(
-    const Operand& buffer_A,
-    const FormatConfig& formats,
-    std::uint32_t num_tiles,
-    std::uint32_t num_faces,
-    std::uint32_t block_rt_dim,
-    std::uint32_t block_ct_dim)
+    const Operand& buffer_A, const FormatConfig& formats, std::uint32_t num_tiles, std::uint32_t block_rt_dim, std::uint32_t block_ct_dim)
 {
     if constexpr (!tilize_en)
     {
@@ -64,14 +70,7 @@ void unpack_dest_bank_tiles(
             for (std::uint32_t column = 0; column < block_ct_dim; ++column)
             {
                 _llk_unpack_tilize_wrapper_(
-                    L1_ADDRESS(buffer_A[read_offset]),
-                    column,
-                    formats.unpack_A_src,
-                    formats.unpack_A_dst,
-                    block_ct_dim,
-                    FACE_R_DIM,
-                    num_faces,
-                    false /* narrow_tile */);
+                    L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape());
             }
         }
     }
@@ -99,7 +98,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         unpack_dest_bank_init(formats, num_faces, block_ct_dim);
         PROFILER_SYNC();
     }
@@ -121,14 +125,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                unpack_dest_bank_tiles(buffer_A, formats, num_tiles, num_faces, block_rt_dim, block_ct_dim);
+                unpack_dest_bank_tiles(buffer_A, formats, num_tiles, block_rt_dim, block_ct_dim);
             }
         }
         PROFILER_SYNC();
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
@@ -244,16 +248,46 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
-// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), and
-// the Blackhole tilize MOP handles one tile per invocation. Both pack one tile per call instead.
+constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
+
+// Tilize packs only 32x32 tiles. A constant face-column count lets the Blackhole Tilize pack init drop its
+// narrow-tile fallback check, as the constant tile width did before TensorShape.
+inline ckernel::TensorShape pack_tensor_shape(const std::uint32_t num_faces)
+{
+    if constexpr (tilize_en)
+    {
+        return ckernel::make_tensor_shape(FACE_R_DIM, ckernel::MAX_FACE_C_DIM, num_faces / ckernel::MAX_NUM_FACES_C_DIM, ckernel::MAX_NUM_FACES_C_DIM);
+    }
+    return ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+}
+
+// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), the
+// Blackhole tilize MOP handles one tile per invocation, and same-tile mode writes one L1 address. All
+// three pack one tile per call instead.
 inline bool pack_one_tile_per_call(std::uint32_t num_faces)
 {
-    return tilize_en || num_faces != 4;
+    return tilize_en || same_tile || num_faces != 4;
 }
 
 void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, std::uint32_t num_tiles_in_block, std::uint32_t num_faces)
 {
-    if (pack_one_tile_per_call(num_faces))
+    if constexpr (same_tile)
+    {
+        // SDPA's reduce sequence: the first tile overwrites L1 tile `block`, the rest accumulate into it.
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
+        for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+        {
+            LLK_ASSERT(
+                (dst_index + tile < ckernel::get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>()),
+                "tile exceeds max dest tiles");
+            if (tile == 1)
+            {
+                _llk_pack_reconfig_l1_acc_(1 /* enable */);
+            }
+            _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index + tile, L1_ADDRESS(buffer_Res[block]));
+        }
+    }
+    else if (pack_one_tile_per_call(num_faces))
     {
         for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
         {
@@ -267,6 +301,24 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
     else
     {
         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]));
+    }
+}
+
+// PackReconfig::L1Acc: one pass over the blocks is one conv2d K loop (pack_reconfig_l1_acc before every
+// block, reset to 0 after it). Block 0 overwrites L1, later blocks accumulate onto it when L1_ACC is set.
+inline void pack_l1_acc_block_reconfig(int block, int l1_acc)
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(block == 0 ? 0 /* enable */ : l1_acc);
+    }
+}
+
+inline void pack_l1_acc_reset()
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
     }
 }
 
@@ -290,21 +342,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false /* untilize */, tilize_en>>(
-            formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */, pack_tensor_shape(num_faces));
         _llk_pack_init_with_src_wrapper_<llk_test_pack_mode_v<false /* untilize */, tilize_en>, false /* zero_output */>(
             formats.pack_src,
             formats.pack_dst,
-            FACE_R_DIM,
-            TILE_C_DIM,
-            num_faces,
+            pack_tensor_shape(num_faces),
             false /* partial_face */,
-            false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        reconfigure_packer_l1_acc(L1_ACC);
+        _llk_pack_reconfig_l1_acc_(L1_ACC);
         PROFILER_SYNC();
     }
     {
+        static_assert(PACK_RECONFIG == PackReconfig::No || PACK_RECONFIG == PackReconfig::L1Acc, "This kernel times only the L1 accumulation reconfiguration");
+        static_assert(!(same_tile && PACK_RECONFIG == PackReconfig::L1Acc), "Same-tile mode already toggles L1 accumulation in every block");
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -315,8 +366,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
+                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
+                    if constexpr (PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                    }
                 }
+                pack_l1_acc_reset();
             }
         }
         else
@@ -326,9 +384,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
                     _llk_packer_wait_for_math_done_();
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
+                pack_l1_acc_reset();
             }
         }
         PROFILER_SYNC();

@@ -75,7 +75,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks            = params.INPUT_NUM_BLOCKS;
     const Operand& buffer_A                   = params.buffer_A;
     const Operand& buffer_B                   = params.buffer_B;
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
 #else
     constexpr std::uint8_t face_r_dim             = TEST_FACE_R_DIM;
     constexpr std::uint8_t face_c_dim             = TEST_FACE_C_DIM;
@@ -93,14 +92,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // compute_kernel_hw_startup
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            formats.unpack_A_dst,
-            formats.unpack_B_dst,
-            tensor_shape.face_r_dim,
-            tensor_shape.face_r_dim,
-            tensor_shape.total_num_faces(),
-            tensor_shape.total_num_faces());
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
 
         _llk_unpack_configure_stoch_rnd_<StochRndType::None>();
         PROFILER_SYNC();
@@ -179,7 +171,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t input_tiles_in_block  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t output_tiles_in_block = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks            = params.INPUT_NUM_BLOCKS;
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
 #else
     constexpr std::uint8_t face_r_dim             = TEST_FACE_R_DIM;
     constexpr std::uint8_t face_c_dim             = TEST_FACE_C_DIM;
@@ -295,8 +286,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint8_t face_r_dim           = static_cast<std::uint8_t>(params.TEST_FACE_R_DIM);
     const std::uint8_t face_c_dim           = static_cast<std::uint8_t>(params.TEST_FACE_C_DIM);
     const std::uint8_t num_faces_r_dim      = static_cast<std::uint8_t>(params.num_faces_r_dim_A);
-    const std::uint8_t num_faces_c_dim      = static_cast<std::uint8_t>(params.num_faces_c_dim_A);
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
+    const std::uint8_t num_faces_c_dim        = static_cast<std::uint8_t>(params.num_faces_c_dim_A);
     const std::uint32_t output_tiles_in_block = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t output_num_blocks     = params.OUTPUT_NUM_BLOCKS;
     const Operand& buffer_Res                 = params.buffer_Res;
@@ -311,18 +301,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape = {face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim};
 
     const std::uint32_t tile_size = tensor_shape.total_tensor_size();
-    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool partial_face       = tensor_shape.face_r_dim < FACE_R_DIM;
-    const bool narrow_tile        = (tensor_shape.num_faces_c_dim == 1);
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, tile_size, tensor_shape, partial_face);
 
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_dst, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, tensor_shape, partial_face);
 
-        _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape.face_r_dim, narrow_tile);
+        _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape);
         PROFILER_SYNC();
     }
     {

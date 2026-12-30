@@ -22,7 +22,8 @@ prim::QkvCausalConv1dSiluParams make_params(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     uint32_t sequence_parallel_axis,
     uint32_t input_column_offset,
-    std::optional<uint32_t> page_channels) {
+    std::optional<uint32_t> page_channels,
+    uint32_t segment_length) {
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE && input.is_allocated() && input.logical_shape().rank() == 3,
         "qkv_causal_conv1d_silu: input must be an allocated device tensor of rank 3");
@@ -35,6 +36,7 @@ prim::QkvCausalConv1dSiluParams make_params(
         .sequence_parallel_axis = sequence_parallel_axis,
         .input_column_offset = input_column_offset,
         .page_channels = page_channels,
+        .segment_length = segment_length,
         .output_mem_config = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG),
         .compute_kernel_config = init_device_compute_kernel_config(
             input.device()->arch(),
@@ -69,7 +71,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_conv1d_silu(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     uint32_t sequence_parallel_axis,
     uint32_t input_column_offset,
-    std::optional<uint32_t> page_channels) {
+    std::optional<uint32_t> page_channels,
+    uint32_t segment_length) {
     auto params = make_params(
         input,
         q_width,
@@ -80,7 +83,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_conv1d_silu(
         compute_kernel_config,
         sequence_parallel_axis,
         input_column_offset,
-        page_channels);
+        page_channels,
+        segment_length);
     auto outputs = ttnn::device_operation::launch<prim::QkvCausalConv1dSiluOperation>(
         params,
         prim::QkvCausalConv1dSiluInputs{
@@ -117,7 +121,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_co
     std::optional<uint32_t> page_channels,
     const std::optional<ttnn::Tensor>& slab_index,
     uint32_t slab_index_scale,
-    uint32_t slab_index_offset) {
+    uint32_t slab_index_offset,
+    uint32_t segment_length) {
     auto params = make_params(
         input,
         q_width,
@@ -128,7 +133,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_co
         compute_kernel_config,
         sequence_parallel_axis,
         input_column_offset,
-        page_channels);
+        page_channels,
+        segment_length);
     params.slab_index_scale = slab_index_scale;
     params.slab_index_offset = slab_index_offset;
     TT_FATAL(

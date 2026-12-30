@@ -171,9 +171,17 @@ and `router/router_receiver.hpp`.
 // role does its own part, and the ERISCs meet at the phase's end. The supported configurations are listed in
 // router/router_common.hpp; others fail to compile there.
 
+// A router runs from fabric bring-up to teardown, after the streaming profiler has stopped draining, so the
+// ERISC-KERNEL zone active_erisck.cc wraps around kernel_main would never reach a trace. Leaving it out saves 2,192 B
+// in the largest profiled router. The zone stays for every other active-ETH kernel, and for routers under the device
+// profiler.
+#define ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE
+
 #include "api/dataflow/dataflow_api.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_init.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/router/router_inter_domain.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/router/router_inter_domain_relay.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_receiver.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_sender.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_single_erisc.hpp"
@@ -198,6 +206,24 @@ FORCE_INLINE void run_loop(Downstreams& downstreams) {
 
 }  // namespace fabric_router
 
+// The router's memset (its zero-initialized state, at init only) in place of newlib's, ~0.4 KB of ERISC code space
+extern "C" __attribute__((used, optimize("Os"))) void* memset(void* dst, int value, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    const uint32_t byte = static_cast<uint8_t>(value);
+    while (size != 0 && (reinterpret_cast<uintptr_t>(p) & 3) != 0) {
+        *p++ = byte;
+        size--;
+    }
+    const uint32_t word = byte * 0x01010101u;
+    for (; size >= 4; size -= 4, p += 4) {
+        *reinterpret_cast<uint32_t*>(p) = word;
+    }
+    while (size-- != 0) {
+        *p++ = byte;
+    }
+    return dst;
+}
+
 void kernel_main() {
     using namespace fabric_router;
     init_router();
@@ -207,9 +233,13 @@ void kernel_main() {
     receiver::init_channel_streams();
     sender::init_channel_streams();
     init_context_switch_state();
-    finish_phase<Phase::STREAMS_SET>();
+    finish_phase<EriscSyncPhase::STREAMS_SET>();
 
-    // Phase: local setup.
+    // Phase: local setup. set_keepalive() runs after STREAMS_SET, so the receiver ERISC's init_txqs() has already put
+    // its TX queue in packet (keepalive) mode. The link settings follow it, so the resend timeout they may lower stays
+    // above the keepalive period (teardown restores them in the opposite order).
+    set_keepalive();
+    set_link_settings();
     RuntimeArgs args;
     read_runtime_args(args);
     if constexpr (is_sender_role) {
@@ -220,21 +250,32 @@ void kernel_main() {
     if constexpr (is_sender_role) {
         sender::set_up_channels(args.connection_semaphores);
     }
-    finish_phase<Phase::SETUP_DONE>();
+    [[maybe_unused]] relay::Target relay_target;
+    if constexpr (has_inter_domain_relay_target && is_sender_role) {
+        relay::init(relay_target, args.inter_domain_relay);
+        sender::split_target = &relay_target;
+    }
+    finish_phase<EriscSyncPhase::SETUP_DONE>();
 
     // Phase: handshakes.
+    if constexpr (is_inter_domain_router && is_teardown_master) {
+        set_inter_domain_state(InterDomainState::LOCAL_HANDSHAKE);
+    }
     run_handshakes();
-    finish_phase<Phase::HANDSHAKE_DONE>();
+    finish_phase<EriscSyncPhase::HANDSHAKE_DONE>();
 
     // Phase: downstream connections, then the forwards' command buffers.
     if constexpr (is_receiver_role) {
         receiver::open_connections(args);
     }
-    finish_phase<Phase::DOWNSTREAMS_OPEN>();
+    if constexpr (has_inter_domain_relay_target && is_sender_role) {
+        relay::open(args.inter_domain_relay);
+    }
+    finish_phase<EriscSyncPhase::DOWNSTREAMS_OPEN>();
     if constexpr (is_receiver_role) {
         receiver::preset_forward_commands(args);
     }
-    finish_phase<Phase::CMD_BUFS_SET>();
+    finish_phase<EriscSyncPhase::CMD_BUFS_SET>();
 
     // Phase: upstream connections.
     WAYPOINT("FSCW");
@@ -242,13 +283,27 @@ void kernel_main() {
         sender::wait_for_upstream_routers();
     }
     WAYPOINT("FSCD");
-    finish_phase<Phase::CONNECTED>();
+    finish_phase<EriscSyncPhase::CONNECTED>();
     if constexpr (is_teardown_master) {
         // Again: the router state reads INITIALIZING until the first round starts running.
         router_state()->state = RouterState::INITIALIZING;
     }
 
-    run_loop(downstreams);
+    if constexpr (is_inter_domain_relay) {
+        // its link is down: it relays for its lifetime and never connects
+        if constexpr (is_teardown_master) {
+            set_inter_domain_state(InterDomainState::RELAY);
+        }
+        if constexpr (is_sender_role) {
+            relay::run(relay_target);
+        } else {
+            relay::run_idle();
+        }
+    } else if constexpr (is_inter_domain_router) {
+        run_inter_domain(args, [&] { run_loop(downstreams); });
+    } else {
+        run_loop(downstreams);
+    }
     WAYPOINT("LPDN");
     teardown();
     WAYPOINT("TEDN");
