@@ -812,6 +812,48 @@ _VECTOR_MODE_FACES = {
 _DEST_TILE_ROWS = 64
 
 
+def _check_32x32(geometry: Geometry, name: str) -> None:
+    """Refuse a tile other than 32x32, as the kernels' Dest tile stride is fixed."""
+    if geometry.face_r_dim != MAX_FACE_R_DIM or geometry.num_faces != 4:
+        raise ValueError(
+            f"{name} is modelled on 32x32 tiles, got {geometry.num_faces} faces "
+            f"of {geometry.face_r_dim} rows"
+        )
+
+
+def _start_dest_tiles(
+    blocks: "DataTransferBlocks",
+    operands: Sequence[torch.Tensor],
+    dest_format: DataFormat,
+    geometry: Geometry,
+    name: str,
+    faces: Sequence[int] = _VECTOR_MODE_FACES[VectorMode.RC],
+) -> Tuple[Dst, VectorUnit, Callable[[int], torch.Tensor]]:
+    """A Dst holding operand k in Dest tile k, a booted Vector Unit with one
+    pass per two rows of `faces`, and the Dest address of each pass in a tile.
+    """
+    _check_32x32(geometry, name)
+    dst = blocks.sfpu_dst()
+    for tile, values in enumerate(operands):
+        dst.write_values(values, dest_format, row=tile * _DEST_TILE_ROWS)
+    step = torch.arange(_PASSES_PER_FACE) * _SFP_ROWS
+    rows = torch.cat([face * MAX_FACE_R_DIM + step for face in faces])
+    vu = blocks.sfpu_vector_unit(dst, rows.numel())
+    harness_boot(vu)
+
+    def addr(tile: int) -> torch.Tensor:
+        return tile * _DEST_TILE_ROWS + rows
+
+    return dst, vu, addr
+
+
+def _read_dest_tile(dst: Dst, dest_format: DataFormat, tile: int) -> torch.Tensor:
+    """Dest tile `tile`, as the packer reads it."""
+    return dst.read_values(
+        dest_format, _DEST_TILE_ROWS * Dst.COLUMNS, row=tile * _DEST_TILE_ROWS
+    )
+
+
 @dataclass(frozen=True)
 class Where:
     """``calculate_where``: out = in1 where in0 is not zero, else in2, over
@@ -846,25 +888,17 @@ class Where:
         in `dest_format`."""
         if dest_format not in _FLOAT_FORMATS | {DataFormat.Int32}:
             raise ValueError(f"where on a {dest_format} Dest is not modelled")
-        if geometry.face_r_dim != MAX_FACE_R_DIM or geometry.num_faces != 4:
-            raise ValueError(
-                f"where is modelled on 32x32 tiles, got {geometry.num_faces} faces "
-                f"of {geometry.face_r_dim} rows"
-            )
         if model == SfpuModel.Simplified:
+            _check_32x32(geometry, "where")
             return self._simplified(operands, dest_format)
-        dst = blocks.sfpu_dst()
-        for tile, values in enumerate(operands):
-            dst.write_values(values, dest_format, row=tile * _DEST_TILE_ROWS)
-        faces = _VECTOR_MODE_FACES[self.vector_mode]
-        step = torch.arange(_PASSES_PER_FACE) * _SFP_ROWS
-        rows = torch.cat([face * MAX_FACE_R_DIM + step for face in faces])
-        vu = blocks.sfpu_vector_unit(dst, rows.numel())
-        harness_boot(vu)
-
-        def addr(tile: int) -> torch.Tensor:
-            return tile * _DEST_TILE_ROWS + rows
-
+        dst, vu, addr = _start_dest_tiles(
+            blocks,
+            operands,
+            dest_format,
+            geometry,
+            "where",
+            _VECTOR_MODE_FACES[self.vector_mode],
+        )
         mode = Mod0.INT32 if dest_format == DataFormat.Int32 else Mod0.SRCB
         # The false operand loads first, as SFPLOAD follows the lane flags.
         vu.sfpload(_L1, mode, addr(2))
@@ -873,9 +907,7 @@ class Where:
         vu.sfpload(_L1, mode, addr(1))
         vu.sfpencc(0, EnccMod1(0))
         vu.sfpstore(_L1, mode, addr(self.out_tile))
-        return dst.read_values(
-            dest_format, operands[0].numel(), row=self.out_tile * _DEST_TILE_ROWS
-        )
+        return _read_dest_tile(dst, dest_format, self.out_tile)
 
     def _simplified(
         self, operands: Sequence[torch.Tensor], dest_format: DataFormat
@@ -900,14 +932,219 @@ class Where:
         return _simplified_store(result, dest_format)
 
 
+def _flush(values: torch.Tensor) -> torch.Tensor:
+    """A float below the fp32 normal range as a zero of its sign."""
+    return torch.where(values.abs() < 2.0**-126, values * 0.0, values)
+
+
+def _to_fp32(values: torch.Tensor) -> torch.Tensor:
+    """Rounded once to fp32, then flushed, as the MAD sub-unit leaves it."""
+    return _flush(values.to(torch.float32).to(torch.float64))
+
+
+def _round_to_dest(vu: VectorUnit, vd: int, dest_format: DataFormat) -> None:
+    """The SFPSTOCHRND to FP16B, to nearest even, that the ternary kernels run
+    before a store into a 16-bit Dest, which would otherwise truncate."""
+    if dest_format == DataFormat.Float16_b:
+        vu.sfpstochrnd(
+            RoundingMode.NEAREST, 0, _ZERO, vd, vd, StochRndMod1.FP32_TO_FP16B
+        )
+
+
+def _simplified_ternary_store(
+    result: torch.Tensor, dest_format: DataFormat
+) -> torch.Tensor:
+    """An fp32 result rounded to Float16_b to nearest even for a 16-bit Dest,
+    as `_round_to_dest`, and stored."""
+    if dest_format == DataFormat.Float16_b:
+        result = result.to(torch.float32).to(torch.bfloat16).to(torch.float32)
+    return _simplified_store(result, dest_format)
+
+
+@dataclass(frozen=True)
+class Lerp:
+    """``calculate_lerp``: in0 + in2 * (in1 - in0), from Dest tiles 0, 1 and
+    2 over tile 0.
+
+    The difference is one SFPADD and the rest one SFPMAD, each rounded once to
+    fp32. Into a 16-bit Dest the result rounds to Float16_b to nearest even
+    before the store.
+    """
+
+    inputs: ClassVar[int] = 3
+    out_tile: ClassVar[int] = 0
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """Tile 0, once lerp has run on Dest tiles holding `operands` in
+        `dest_format`."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(f"lerp on a {dest_format} Dest is not modelled")
+        if model == SfpuModel.Simplified:
+            _check_32x32(geometry, "lerp")
+            start, end, weight = (_flush(x.to(torch.float64)) for x in operands)
+            diff = _to_fp32(end - start)
+            return _simplified_ternary_store(
+                _to_fp32(weight * diff + start), dest_format
+            )
+        dst, vu, addr = _start_dest_tiles(
+            blocks, operands, dest_format, geometry, "lerp"
+        )
+        _config_reset(vu)
+        vu.sfpload(_L0, Mod0.SRCB, addr(0))
+        vu.sfpload(_L1, Mod0.SRCB, addr(1))
+        vu.sfpload(_L2, Mod0.SRCB, addr(2))
+        # -1.0 * in0 + in1.
+        vu.sfpadd(_ONE, _L0, _L1, _L1, MadMod1.NEGATE_VA)
+        vu.sfpmad(_L2, _L1, _L0, _L2, MadMod1(0))
+        _round_to_dest(vu, _L2, dest_format)
+        vu.sfpstore(_L2, Mod0.SRCB, addr(0))
+        return _read_dest_tile(dst, dest_format, 0)
+
+
+@dataclass(frozen=True)
+class Mac:
+    """``calculate_mac``: in0 * in1 + in2, from Dest tiles 0, 1 and 2 over
+    tile 0, as one SFPMAD rounded once to fp32.
+
+    It loads and stores in mode FP32 from a 32-bit Dest and SRCB from a
+    16-bit one, into which the result rounds to Float16_b to nearest even
+    before the store.
+    """
+
+    inputs: ClassVar[int] = 3
+    out_tile: ClassVar[int] = 0
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """Tile 0, once mac has run on Dest tiles holding `operands` in
+        `dest_format`."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(f"mac on a {dest_format} Dest is not modelled")
+        if model == SfpuModel.Simplified:
+            _check_32x32(geometry, "mac")
+            a, b, c = (_flush(x.to(torch.float64)) for x in operands)
+            return _simplified_ternary_store(_to_fp32(a * b + c), dest_format)
+        dst, vu, addr = _start_dest_tiles(
+            blocks, operands, dest_format, geometry, "mac"
+        )
+        _config_reset(vu)
+        mode = Mod0.FP32 if dest_format == DataFormat.Float32 else Mod0.SRCB
+        for vd, tile in ((_L0, 0), (_L1, 1), (_L2, 2)):
+            vu.sfpload(vd, mode, addr(tile))
+        vu.sfpmad(_L0, _L1, _L2, _L0, MadMod1(0))
+        _round_to_dest(vu, _L0, dest_format)
+        vu.sfpstore(_L0, mode, addr(0))
+        return _read_dest_tile(dst, dest_format, 0)
+
+
+class _FloatTernary:
+    """A ternary kernel written in SFPI over Dest tiles 0, 1 and 2, result
+    over tile 0, modelled on its values: each SFPU step rounded once to fp32
+    and, into a 16-bit Dest, the result rounded to Float16_b to nearest even
+    before the store."""
+
+    inputs: ClassVar[int] = 3
+    out_tile: ClassVar[int] = 0
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """Tile 0, once the kernel has run on Dest tiles holding `operands` in
+        `dest_format`. Both models compute the same values."""
+        name = type(self).__name__.lower()
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(f"{name} on a {dest_format} Dest is not modelled")
+        _check_32x32(geometry, name)
+        a, b, c = (_flush(x.to(torch.float64)) for x in operands)
+        return _simplified_ternary_store(self._values(a, b, c), dest_format)
+
+    def _values(
+        self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+
+def _reciprocal(values: torch.Tensor) -> torch.Tensor:
+    """The Newton-refined SFPU reciprocal, as the correctly rounded fp32 one.
+    The kernel's lands within a few fp32 ULP of it."""
+    return _to_fp32(1.0 / values)
+
+
+@dataclass(frozen=True)
+class Addcmul(_FloatTernary):
+    """``calculate_addcmul``: in0 + value * in1 * in2, as one multiply by the
+    scalar `value` and one SFPMAD."""
+
+    value: float
+
+    def _values(self, a, b, c):
+        return _to_fp32(_to_fp32(self.value * b) * c + a)
+
+
+@dataclass(frozen=True)
+class Addcdiv(_FloatTernary):
+    """``calculate_addcdiv``: in0 + value * in1 / in2, as one multiply by the
+    scalar `value`, the reciprocal of in2, and one SFPMAD."""
+
+    value: float
+
+    def _values(self, a, b, c):
+        return _to_fp32(_to_fp32(b * self.value) * _reciprocal(c) + a)
+
+
+@dataclass(frozen=True)
+class SnakeBeta(_FloatTernary):
+    """``calculate_snake_beta``: x + sin(alpha * x)^2 / beta, with x, alpha
+    and beta in Dest tiles 0, 1 and 2.
+
+    The sine is torch's, rounded to fp32, where the kernel runs a range
+    reduction and a minimax polynomial, and the division is the reciprocal of
+    beta and one SFPMAD.
+    """
+
+    def _values(self, a, b, c):
+        sine = _to_fp32(torch.sin(_to_fp32(b * a)))
+        return _to_fp32(_to_fp32(sine * sine) * _reciprocal(c) + a)
+
+
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Where, Add]
+SfpuOp = Union[
+    Typecast,
+    Fill,
+    Square,
+    BinopWithScalar,
+    Where,
+    Lerp,
+    Mac,
+    Addcmul,
+    Addcdiv,
+    SnakeBeta,
+    Add,
+]
 
 #: The ops `SfpuGolden` runs on SrcS, the ones it runs on one Dest tile, and
 #: the ones that read several Dest tiles.
 _SRCS_OPS = (Square, Add)
 _DEST_OPS = (Typecast, Fill, Square, BinopWithScalar)
-_MULTI_DEST_OPS = (Where,)
+_MULTI_DEST_OPS = (Where, Lerp, Mac, Addcmul, Addcdiv, SnakeBeta)
 
 
 class SfpuGolden(Golden):
@@ -1080,6 +1317,8 @@ __all__ = [
     "Add",
     "BinopWithScalar",
     "Fill",
+    "Lerp",
+    "Mac",
     "SfpuGolden",
     "SfpuOp",
     "Square",

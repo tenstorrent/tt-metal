@@ -27,6 +27,8 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     WORMHOLE,
     Add,
+    Addcdiv,
+    Addcmul,
     BinopWithScalar,
     Chain,
     DataCopyGolden,
@@ -37,6 +39,8 @@ from helpers.golden_generator.heavyweight.operations import (
     Fill,
     FoldLayout,
     In,
+    Lerp,
+    Mac,
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
@@ -50,6 +54,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReuseDestLayout,
     SfpuModel,
     SfpuSpec,
+    SnakeBeta,
     Square,
     Typecast,
     Where,
@@ -2071,6 +2076,102 @@ def test_where_is_refused_on_a_16_row_tile():
             num_faces=2,
         )
 
+
+def _ternary(op, operands, fmt, model):
+    """`operands` unpacked to Dest tiles 0, 1 and 2, `op`, and tile 0 packed."""
+    return (
+        get_golden(SfpuSpec(op), QUASAR)
+        .run(
+            list(operands),
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .flatten()
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_lerp_and_mac_fuse_into_one_rounding_on_a_float32_dest(model):
+    """(1 + 2**-12) squared is 1 + 2**-11 + 2**-24, whose last term a
+    separate fp32 rounding of the product would lose before the -1."""
+    a = torch.full((TILE,), 1 + 2.0**-12)
+    mac = _ternary(Mac(), (a, a, torch.full((TILE,), -1.0)), DataFormat.Float32, model)
+    assert mac[0].item() == 2.0**-11 + 2.0**-24
+    start = torch.full((TILE,), 1.0)
+    end = torch.full((TILE,), 3.0)
+    weight = torch.full((TILE,), 0.25)
+    lerp = _ternary(Lerp(), (start, end, weight), DataFormat.Float32, model)
+    assert lerp[0].item() == 1.5
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize("op", [Lerp(), Mac()], ids=["lerp", "mac"])
+def test_lerp_and_mac_round_to_nearest_even_into_a_float16_b_dest(op, model):
+    """1 + 2**-7 + 2**-8 is a bf16 tie above 1 + 2**-7, whose last bit is
+    odd, so it rounds up where a store would truncate it down."""
+    tie = 1 + 2.0**-7 + 2.0**-8
+    if isinstance(op, Mac):
+        operands = (torch.ones(TILE), torch.ones(TILE), torch.full((TILE,), tie - 1))
+    else:
+        operands = (torch.zeros(TILE), torch.ones(TILE), torch.full((TILE,), tie))
+    operands = [x.to(torch.bfloat16) for x in operands]
+    out = _ternary(op, operands, DataFormat.Float16_b, model)
+    assert out[0].item() == 1 + 2.0**-6
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("op", [Lerp(), Mac()], ids=["lerp", "mac"])
+def test_lerp_and_mac_models_agree(op, fmt):
+    generator = torch.Generator().manual_seed(7)
+    operands = [
+        (torch.rand(2 * TILE, generator=generator) * 16 - 8).to(format_dict[fmt])
+        for _ in range(3)
+    ]
+    granular = _ternary(op, operands, fmt, SfpuModel.Granular)
+    simplified = _ternary(op, operands, fmt, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize(
+    "op, operands, expected",
+    [
+        # 1 + 2 * 3 * 0.5
+        (Addcmul(2.0), (1.0, 3.0, 0.5), 4.0),
+        # 1 + 2 * 3 / 0.5
+        (Addcdiv(2.0), (1.0, 3.0, 0.5), 13.0),
+        # 0.5 + sin(pi * 0.5)**2 / 2, whose sine is 1 to within fp32
+        (SnakeBeta(), (0.5, torch.pi, 2.0), 1.0),
+    ],
+    ids=["addcmul", "addcdiv", "snake_beta"],
+)
+def test_addcmul_addcdiv_and_snake_beta_compute_their_formulas(
+    op, operands, expected, fmt
+):
+    operands = [torch.full((TILE,), x).to(format_dict[fmt]) for x in operands]
+    out = _ternary(op, operands, fmt, SfpuModel.Granular)
+    assert torch.all(out == expected)
+
+
+def test_addcmul_rounds_to_nearest_even_into_a_float16_b_dest():
+    """1 + 2 * 3 * 2**-9 is the bf16 tie 1 + 2**-7 + 2**-8 above an odd last
+    bit, so it rounds up where a store would truncate it down."""
+    operands = [
+        torch.full((TILE,), x, dtype=torch.bfloat16) for x in (1.0, 3 * 2.0**-9, 1.0)
+    ]
+    out = _ternary(Addcmul(2.0), operands, DataFormat.Float16_b, SfpuModel.Granular)
+    assert out[0].item() == 1 + 2.0**-6
+
+
+def test_addcdiv_is_refused_on_an_integer_dest():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="addcdiv on a Int32 Dest"
+    ):  # allow-pytest.raises: host-only test
+        Addcdiv(2.0).apply(None, [], DataFormat.Int32, None)
 
 def _on_srcs(op, operands, fmt, model=SfpuModel.Granular, out=None, trace=None):
     """`operands` unpacked to SrcS as `fmt`, the op, and the pack from SrcS."""
