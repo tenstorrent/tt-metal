@@ -16,6 +16,7 @@ from helpers.format_config import (
     REG_EXP_SATURATE_AT,
     DataFormat,
     e8m0_scale_factors,
+    l1_align,
 )
 
 from .bfp_format_utils import BFP_BLOCK
@@ -115,6 +116,53 @@ def _decode_uint8(packed, twos_complement=False):
     return np.frombuffer(packed, dtype=np.uint8)
 
 
+def _decode_int4(packed, twos_complement=False):
+    """Two datums per byte, even index in the low nibble, as pack_int4 writes them.
+
+    INT4 is sign-magnitude in hardware: bit 3 = sign, bits 2:0 = magnitude.
+    """
+    if twos_complement:
+        raise ValueError("Int4 is sign-magnitude only, it has no two's complement form")
+    raw = np.frombuffer(packed, dtype=np.uint8)
+    nibbles = np.empty(raw.size * 2, dtype=np.uint8)
+    nibbles[0::2] = raw & 0x0F
+    nibbles[1::2] = raw >> 4
+    magnitude = (nibbles & 0x07).astype(np.int8)
+    return np.where(nibbles & 0x08, -magnitude, magnitude)
+
+
+def _decode_uint4(packed, twos_complement=False):
+    """Two unsigned datums per byte (0..15), even index in the low nibble."""
+    raw = np.frombuffer(packed, dtype=np.uint8)
+    nibbles = np.empty(raw.size * 2, dtype=np.uint8)
+    nibbles[0::2] = raw & 0x0F
+    nibbles[1::2] = raw >> 4
+    return nibbles
+
+
+def _without_4bit_face_padding(
+    tile_bytes, output_format, bytes_per_tile, num_faces, face_r_dim
+):
+    """`tile_bytes` without the 16 B face alignment ``_pack_4bit_integer_datums`` adds.
+
+    A face of 4-bit datums is only 8 B at ``face_r_dim=1``. A stride without
+    that padding, such as the default 32x32 one, is returned unchanged.
+    """
+    if not output_format.is_4bit_integer():
+        return tile_bytes
+    face_bytes = face_r_dim * FACE_C_DIM // 2
+    padded_face_bytes = l1_align(face_bytes)
+    if (
+        padded_face_bytes == face_bytes
+        or bytes_per_tile != num_faces * padded_face_bytes
+    ):
+        return tile_bytes
+    faces = np.frombuffer(bytes(tile_bytes), dtype=np.uint8).reshape(
+        -1, padded_face_bytes
+    )
+    return faces[:, :face_bytes].tobytes()
+
+
 def unpack_fp16(packed_list):
     return _decode_fp16(bytes(packed_list)).tolist()
 
@@ -153,6 +201,14 @@ def unpack_int8(packed_list, twos_complement=False):
 
 def unpack_uint8(packed_list):
     return _decode_uint8(bytes(packed_list)).tolist()
+
+
+def unpack_int4(packed_list):
+    return _decode_int4(bytes(packed_list)).tolist()
+
+
+def unpack_uint4(packed_list):
+    return _decode_uint4(bytes(packed_list)).tolist()
 
 
 # ============================================================================
@@ -714,6 +770,8 @@ _ARRAY_DECODERS = {
     DataFormat.Fp8_e4m3: _decode_fp8_e4m3,
     DataFormat.Int8: _decode_int8,
     DataFormat.UInt8: _decode_uint8,
+    DataFormat.Int4: _decode_int4,
+    DataFormat.UInt4: _decode_uint4,
 }
 
 _UNPACKERS = {
@@ -727,6 +785,8 @@ _UNPACKERS = {
     DataFormat.Fp8_e4m3: unpack_fp8_e4m3,
     DataFormat.Int8: unpack_int8,
     DataFormat.UInt8: unpack_uint8,
+    DataFormat.Int4: unpack_int4,
+    DataFormat.UInt4: unpack_uint4,
 }
 
 
@@ -822,6 +882,9 @@ def _unpack_tiles_batched(
             output_dtype,
         )
 
+    tiles = _without_4bit_face_padding(
+        tiles, output_format, bytes_per_tile, num_faces, face_r_dim
+    )
     # Sign-magnitude or two's complement only matters to the signed integers.
     values = decoder(tiles, twos_complement)
     if values.dtype.kind == "f" and _has_nan(values):
@@ -909,7 +972,13 @@ def unpack_res_tiles(
     for tile in range(tile_count):
         start_idx = tile * tile_stride_bytes
         end_idx = start_idx + elements_per_tile_needed
-        tile_data = packed_list[start_idx:end_idx]
+        tile_data = _without_4bit_face_padding(
+            packed_list[start_idx:end_idx],
+            output_format,
+            elements_per_tile_needed,
+            num_faces,
+            face_r_dim,
+        )
 
         if unpack_func in (unpack_bfp8_b, unpack_bfp4_b, unpack_bfp2_b):
             unpacked_tile = unpack_func(

@@ -12,11 +12,20 @@ prefilled with a sentinel, so a tile that is never written also fails.
 
 import pytest
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import DataCopyGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    FoldLayout,
+    get_golden,
+)
 from helpers.llk_params import DataCopyType, DestAccumulation, DestSync
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -71,15 +80,29 @@ def test_bfd_back_to_back_reprogram_quasar(tiles_in_block):
         input_dimensions_B=input_dimensions,
         tile_dimensions=TILE_DIMS,
     )
-    golden_tensor = get_golden_generator(DataCopyGolden)(
-        src_A,
-        FORMATS.output_format,
-        num_faces=num_faces,
-        face_r_dim=tile_shape.face_r_dim,
-        input_dimensions=input_dimensions,
-        input_format=FORMATS.input_format,
-        tile_shape=tile_shape,
-    )
+    # What the StimuliConfig below writes to L1: the tensor, unless the golden
+    # has already packed it.
+    stimuli_A = src_A
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if should_compute_direct_golden():
+        golden = get_golden(DataCopySpec(DataCopyType.A2D), QUASAR)
+        (stimuli_A,) = golden.pack_stimuli(
+            [src_A],
+            FORMATS.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = golden.run(
+            stimuli_A,
+            FORMATS.input_format,
+            FORMATS.output_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            layout=FoldLayout(),
+        )
 
     configuration = TestConfig(
         "sources/quasar/bfd_back_to_back_reprogram_quasar_test.cpp",
@@ -102,9 +125,9 @@ def test_bfd_back_to_back_reprogram_quasar(tiles_in_block):
             ),
         ],
         variant_stimuli=SentinelStimuli(
-            src_A,
+            stimuli_A,
             FORMATS.input_format,
-            src_A,  # buffer B is unused by the kernel
+            stimuli_A,  # buffer B is unused by the kernel
             FORMATS.input_format,
             FORMATS.output_format,
             tile_count_A=tile_cnt,
