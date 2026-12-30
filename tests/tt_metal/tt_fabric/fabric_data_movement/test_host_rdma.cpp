@@ -192,8 +192,8 @@ protected:
             ASSERT_NE(dst, chips_.end());
             while (!service(*dst).landed(fence)) {
                 ASSERT_LT(std::chrono::steady_clock::now(), deadline)
-                    << "link counter " << fence.counter << " on chip " << dst->chip << " never reached " << fence.target
-                    << "\n"
+                    << "transfer counter " << fence.counter << " on chip " << dst->chip << " never reached "
+                    << fence.target << "\n"
                     << service(*dst).describe();
             }
         }
@@ -841,8 +841,8 @@ public:
         const uint32_t consumed = layout_->channels[channel].consumed;
         return consumed + static_cast<uint8_t>(layout_->header.posted[channel] - consumed);
     }
-    void set_link_counter(uint32_t counter, uint32_t value) {
-        layout_->link_completions[counter / sabi::TRANSFER_LINKS][counter % sabi::TRANSFER_LINKS] = value;
+    void set_transfer_counter(uint32_t counter, uint32_t value) {
+        layout_->transfer_completions[counter / sabi::TRANSFER_LINKS][counter % sabi::TRANSFER_LINKS] = value;
     }
     void set_transfers_begun(uint32_t value) { layout_->header.transfers_begun = value; }
     // Plays the service taking requests.
@@ -1036,11 +1036,11 @@ protected:
         auto l1 = std::make_unique<HostMemoryServiceL1>(kHostMemoryLayout);
         memory = l1.get();
         ServiceInfo info = host_memory_service(std::move(channels_toward));
-        info.link_row = row;
+        info.transfer_row = row;
         client = std::make_unique<HostRdmaClient>(std::move(l1), std::move(info));
     }
 
-    static constexpr uint32_t row = sabi::MAX_LINK_ROWS - 1;  // of the client's chip
+    static constexpr uint32_t row = sabi::MAX_TRANSFER_ROWS - 1;  // of the client's chip
     static uint32_t counter_on(uint32_t link) { return row * sabi::TRANSFER_LINKS + link; }
 
     static WriteRequest write(FabricNodeId dst, uint32_t size, uint32_t flow = 0) {
@@ -1103,7 +1103,7 @@ TEST_F(HostRdmaClientLinks, TransferBalancesBytesAndCountsPerLink) {
             const LinkFence expected{.dst = far, .counter = counter_on(link), .target = total[link]};
             EXPECT_EQ(std::count(fences.begin(), fences.end(), expected), 1) << "link " << link;
             for (const auto& r : share[link]) {
-                EXPECT_EQ(r.target.counter_addr, client->info().link_completions().addr + counter_on(link) * 4);
+                EXPECT_EQ(r.target.counter_addr, client->info().transfer_completions().addr + counter_on(link) * 4);
             }
         }
         EXPECT_TRUE(posted(3).empty());
@@ -1221,18 +1221,18 @@ TEST_F(HostRdmaClientLinks, LandedReadsThisChipsCounter) {
     const auto fence = [&](uint32_t target) {
         return LinkFence{.dst = client->info().node, .counter = 21, .target = target};
     };
-    memory->set_link_counter(21, 5);
+    memory->set_transfer_counter(21, 5);
     EXPECT_TRUE(client->landed(fence(4)));
     EXPECT_TRUE(client->landed(fence(5)));
     EXPECT_FALSE(client->landed(fence(6)));
     EXPECT_FALSE(client->landed(LinkFence{.dst = client->info().node, .counter = 20, .target = 1}));
-    memory->set_link_counter(21, 0xFFFFFFFE);
+    memory->set_transfer_counter(21, 0xFFFFFFFE);
     EXPECT_FALSE(client->landed(fence(3)));
-    memory->set_link_counter(21, 3);
+    memory->set_transfer_counter(21, 3);
     EXPECT_TRUE(client->landed(fence(0xFFFFFFFE)));
     EXPECT_ANY_THROW(client->landed(LinkFence{.dst = far, .counter = 21, .target = 1}));
     EXPECT_ANY_THROW(client->landed(
-        LinkFence{.dst = client->info().node, .counter = sabi::MAX_LINK_ROWS * sabi::TRANSFER_LINKS, .target = 1}));
+        LinkFence{.dst = client->info().node, .counter = sabi::MAX_TRANSFER_ROWS * sabi::TRANSFER_LINKS, .target = 1}));
 }
 
 // All refused before anything is posted.
@@ -1250,8 +1250,8 @@ TEST_F(HostRdmaClientLinks, TransferRefusesFlowsOtherDomainsAndChipsWithoutARow)
     }
 
     auto info = client->info();
-    for (const std::optional<uint32_t> no_row : {std::optional<uint32_t>(), std::optional(sabi::MAX_LINK_ROWS)}) {
-        info.link_row = no_row;
+    for (const std::optional<uint32_t> no_row : {std::optional<uint32_t>(), std::optional(sabi::MAX_TRANSFER_ROWS)}) {
+        info.transfer_row = no_row;
         auto l1 = std::make_unique<HostMemoryServiceL1>(kHostMemoryLayout);
         const HostMemoryServiceL1& its_memory = *l1;
         HostRdmaClient without_row(std::move(l1), info);
@@ -1305,7 +1305,7 @@ TEST_F(HostRdmaClientLinks, TimedOutTransferLeavesLaterFencesWaiting) {
     }
 }
 
-TEST(HostRdmaClient, LinkRowsAreUniqueAcrossMeshes) {
+TEST(HostRdmaClient, TransferRowsAreUniqueAcrossMeshes) {
     const MeshGraph graph(
         tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
         tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir() +
@@ -1314,15 +1314,15 @@ TEST(HostRdmaClient, LinkRowsAreUniqueAcrossMeshes) {
     uint32_t without_row = 0;
     for (const MeshId mesh : graph.get_mesh_ids()) {
         for (uint32_t chip = 0; chip < graph.get_mesh_shape(mesh).mesh_size(); ++chip) {
-            if (const auto row = tt::tt_fabric::host_rdma::link_row(graph, FabricNodeId{mesh, chip})) {
-                EXPECT_LT(*row, sabi::MAX_LINK_ROWS);
+            if (const auto row = tt::tt_fabric::host_rdma::transfer_row(graph, FabricNodeId{mesh, chip})) {
+                EXPECT_LT(*row, sabi::MAX_TRANSFER_ROWS);
                 EXPECT_TRUE(rows.insert(*row).second) << "mesh " << *mesh << " chip " << chip << " shares row " << *row;
             } else {
                 ++without_row;
             }
         }
     }
-    EXPECT_EQ(rows.size(), sabi::MAX_LINK_ROWS);
+    EXPECT_EQ(rows.size(), sabi::MAX_TRANSFER_ROWS);
     EXPECT_EQ(without_row, 128u);
 }
 
@@ -1564,7 +1564,7 @@ TEST_F(HostRdmaFabric2DFixture, OverlappingTransfersLandWhole) {
 }
 
 // Every chip of two meshes, each opened by a process of its own (tt-run), sends transfers to every other chip: they
-// land whole, and nobody else counts on a source's link counters.
+// land whole, and nobody else counts on a source's transfer counters.
 TEST_F(HostRdmaFabric2DFixture, TransfersBetweenMeshesLandWhole) {
     using tt::tt_metal::distributed::multihost::DistributedContext;
     const auto& world = DistributedContext::get_current_world();
@@ -1600,7 +1600,7 @@ TEST_F(HostRdmaFabric2DFixture, TransfersBetweenMeshesLandWhole) {
     const auto data = [&](uint32_t round, size_t src, uint32_t t) {
         return pattern(transfer_words, round * 1000 + src * transfers + t);
     };
-    std::map<std::pair<size_t, uint32_t>, uint32_t> last_targets;  // by destination and link counter
+    std::map<std::pair<size_t, uint32_t>, uint32_t> last_targets;  // by destination and transfer counter
     for (uint32_t round = 0; round < 8; ++round) {
         for (size_t c = 0; c < local; ++c) {
             reset_destination(chips_[c], all.size() * transfers * transfer_words);
@@ -1663,7 +1663,7 @@ TEST_F(HostRdmaFabric2DFixture, TransfersBetweenMeshesLandWhole) {
     for (const auto& [key, target] : last_targets) {
         const Chip& dst = chips_[key.first];
         EXPECT_FALSE(service(dst).landed(LinkFence{.dst = dst.node, .counter = key.second, .target = target + 1}))
-            << "link counter " << key.second << " of " << dst.node << " passed its last target " << target;
+            << "transfer counter " << key.second << " of " << dst.node << " passed its last target " << target;
     }
     world->barrier();
 }

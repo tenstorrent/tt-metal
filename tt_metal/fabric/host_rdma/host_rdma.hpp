@@ -47,8 +47,9 @@ enum class ServiceCore { Tensix, Dram };
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
 
-// `node`'s row in every chip's link counters: its place in the mesh graph, so all processes agree. None past the last.
-std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node);
+// `node`'s row in every chip's transfer counters: its place in the mesh graph, so all processes agree. None past the
+// last.
+std::optional<uint32_t> transfer_row(const MeshGraph& mesh_graph, FabricNodeId node);
 
 // The service on one core of a chip, with its channels; owns that core's L1 from the unreserved base. Posting goes
 // through a HostRdmaClient, its own (write, drain) or one another process attaches with info(). Not thread safe.
@@ -79,7 +80,7 @@ public:
     // See HostRdmaClient.
     std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
     bool landed(const LinkFence& fence) const { return client_->landed(fence); }
-    // Zeroes this chip's link counters. Clients count from 0, so old counts would report new transfers landed too
+    // Zeroes this chip's transfer counters. Clients count from 0, so old counts would report new transfers landed too
     // early. Clear every chip of the domain
     // - before a new client takes over from the last one,
     // - after a service has restarted, which zeroes only its own chip's counters,

@@ -61,7 +61,7 @@ def fabric_rdma_map(chips) -> dict:
                 "dram_cores": [list(core) for core in chip.dram_cores],
                 "entries": {node: list(entries) for node, entries in chip.entries.items()},
                 "sources": {str(domain): slot for domain, slot in chip.sources.items()},
-                "link_row": chip.link_row,
+                "transfer_row": chip.transfer_row,
             },
             "completions": {
                 "x": chip.completions_x,

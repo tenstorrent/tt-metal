@@ -32,10 +32,10 @@ CompletionRegion ServiceInfo::completions() const {
         .virtual_core = virtual_core, .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, completions))};
 }
 
-CompletionRegion ServiceInfo::link_completions() const {
+CompletionRegion ServiceInfo::transfer_completions() const {
     return CompletionRegion{
         .virtual_core = virtual_core,
-        .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, link_completions))};
+        .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, transfer_completions))};
 }
 
 UmdServiceL1::UmdServiceL1(tt::umd::Cluster& cluster, ChipId chip, const ServiceInfo& info) :
@@ -150,11 +150,11 @@ CompletionRegion HostRdmaClient::flow_counter(const WriteRequest& request) const
                 request.flow * static_cast<uint32_t>(sizeof(uint32_t))};
 }
 
-CompletionRegion HostRdmaClient::link_counter(const WriteRequest& write, uint32_t link) const {
+CompletionRegion HostRdmaClient::transfer_counter(const WriteRequest& write, uint32_t link) const {
     TT_FATAL(
-        info_.link_row.has_value() && *info_.link_row < sabi::MAX_LINK_ROWS,
+        info_.transfer_row.has_value() && *info_.transfer_row < sabi::MAX_TRANSFER_ROWS,
         "The chips of a domain have {} rows for its transfers, none for {}",
-        sabi::MAX_LINK_ROWS,
+        sabi::MAX_TRANSFER_ROWS,
         info_.node);
     TT_FATAL(
         write.flow == 0 && write.dst_domain.value_or(info_.domain) == info_.domain,
@@ -162,8 +162,8 @@ CompletionRegion HostRdmaClient::link_counter(const WriteRequest& write, uint32_
         info_.domain,
         write.dst_domain.value_or(info_.domain),
         write.flow);
-    CompletionRegion counter = info_.link_completions();
-    counter.addr += (*info_.link_row * sabi::TRANSFER_LINKS + link) * static_cast<uint32_t>(sizeof(uint32_t));
+    CompletionRegion counter = info_.transfer_completions();
+    counter.addr += (*info_.transfer_row * sabi::TRANSFER_LINKS + link) * static_cast<uint32_t>(sizeof(uint32_t));
     return counter;
 }
 
@@ -327,11 +327,11 @@ size_t HostRdmaClient::split(
         }
         const uint32_t entry = entries[*link];
         shares[entry].push_back(
-            encode(request, transfer == nullptr ? flow_counter(request) : link_counter(request, *link)));
+            encode(request, transfer == nullptr ? flow_counter(request) : transfer_counter(request, *link)));
         bytes[entry] += request.size;
         ++taken;
         if (transfer != nullptr) {
-            fence_on(*transfer, request.dst, *info_.link_row * sabi::TRANSFER_LINKS + *link).target++;
+            fence_on(*transfer, request.dst, *info_.transfer_row * sabi::TRANSFER_LINKS + *link).target++;
         }
     }
     return taken;
@@ -479,13 +479,15 @@ std::vector<LinkFence> HostRdmaClient::write_transfer(std::span<const WriteReque
 bool HostRdmaClient::landed(const LinkFence& fence) const {
     TT_FATAL(fence.dst == info_.node, "A fence on {} is not for the chip of {}", fence.dst, info_.node);
     TT_FATAL(
-        fence.counter < sabi::MAX_LINK_ROWS * sabi::TRANSFER_LINKS,
-        "Link counter {} is past the {} of a chip",
+        fence.counter < sabi::MAX_TRANSFER_ROWS * sabi::TRANSFER_LINKS,
+        "Transfer counter {} is past the {} of a chip",
         fence.counter,
-        sabi::MAX_LINK_ROWS * sabi::TRANSFER_LINKS);
+        sabi::MAX_TRANSFER_ROWS * sabi::TRANSFER_LINKS);
     uint32_t count = 0;
     l1_->read(
-        info_.link_completions().addr + fence.counter * static_cast<uint32_t>(sizeof(uint32_t)), &count, sizeof(count));
+        info_.transfer_completions().addr + fence.counter * static_cast<uint32_t>(sizeof(uint32_t)),
+        &count,
+        sizeof(count));
     // The counters wrap: a fence holds until 2^31 later writes have landed over its link.
     return static_cast<int32_t>(count - fence.target) >= 0;
 }

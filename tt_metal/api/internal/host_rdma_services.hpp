@@ -51,7 +51,7 @@ struct HostRdmaChipService {
     // The source domains this chip counts completions for, and the slot of each: only its own, in own_domain_slot.
     std::map<uint32_t, uint32_t> sources;
     // The chip's row in its domain's transfer counters (HostRdmaClient::write_transfer).
-    std::optional<uint32_t> link_row;
+    std::optional<uint32_t> transfer_row;
 
     // The service's completion counters (service_abi::Layout::completions): row `slot`, one per source domain (see
     // `sources`), holds a 32-bit counter per flow, at completions_addr + (slot * flows_per_slot + flow) * 4 on core

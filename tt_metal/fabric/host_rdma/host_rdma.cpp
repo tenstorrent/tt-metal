@@ -190,14 +190,14 @@ private:
 
 }  // namespace
 
-std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node) {
+std::optional<uint32_t> transfer_row(const MeshGraph& mesh_graph, FabricNodeId node) {
     uint32_t row = node.chip_id;
     for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
         if (*mesh < *node.mesh_id) {
             row += static_cast<uint32_t>(mesh_graph.get_mesh_shape(mesh).mesh_size());
         }
     }
-    return row < sabi::MAX_LINK_ROWS ? std::optional(row) : std::nullopt;
+    return row < sabi::MAX_TRANSFER_ROWS ? std::optional(row) : std::nullopt;
 }
 
 std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
@@ -327,7 +327,7 @@ HostRdmaService::HostRdmaService(
         .dram_cores = dram_cores(cluster_, chip_),
         .domains = {},
         .sources = {{domain, OWN_DOMAIN_SLOT}},
-        .link_row = link_row(context_.get_control_plane().get_mesh_graph(), node_)};
+        .transfer_row = transfer_row(context_.get_control_plane().get_mesh_graph(), node_)};
 
     auto layout = std::make_unique<sabi::Layout>();
     layout->header.staging_addr = staging_addr;
@@ -428,7 +428,7 @@ void HostRdmaService::clear_completions(uint32_t slot) {
 }
 
 void HostRdmaService::clear_transfers() {
-    zero_counters(client_->info().link_completions().addr, sizeof(sabi::Layout::link_completions));
+    zero_counters(client_->info().transfer_completions().addr, sizeof(sabi::Layout::transfer_completions));
     publish_word(layout_addr_ + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun), 0);
     client_->restart_transfers();
 }

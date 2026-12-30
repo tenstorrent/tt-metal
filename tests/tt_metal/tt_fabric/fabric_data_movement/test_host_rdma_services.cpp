@@ -74,7 +74,7 @@ ServiceInfo service_info(const HostRdmaChipService& chip) {
     for (const auto& [domain, slot] : chip.sources) {
         info.sources[domain] = slot;
     }
-    info.link_row = chip.link_row;
+    info.transfer_row = chip.transfer_row;
     return info;
 }
 
