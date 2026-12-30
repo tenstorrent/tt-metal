@@ -21,7 +21,9 @@ instead, when an on-device compare shows the rings still equal an export of them
 
 The table pairs config i with decode's config i: ``k_h0..k_h7`` and ``v_h0..v_h7`` hold the global layers at full
 depth, one strided row per (slot, layer) whose period is one chunk group; ``k_window_h0..7`` and ``v_window_h0..7``
-hold the local layers' rings as ``window``-token snapshots.
+hold the local layers' rings as ``window``-token snapshots. With the Ergo-dspark drafter, ``dflash_k_h00..07`` and
+``dflash_v_h00..07`` add its window rings, rebuilt the same way from its slabs (``drafter``), as the layers past the
+target's.
 """
 
 from collections.abc import Iterator
@@ -32,6 +34,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.runners.migration import _host_tag_int, get_num_dram_banks
+from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import dflash_config_name
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, GptOssKVCache
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.tt.runners.kv_chunk_table import _chunk_size_bytes, _make_config, _stable_config_name
@@ -294,9 +297,17 @@ def import_window_rings(
 
 
 def build_window_kv_chunk_table(
-    mesh_device: ttnn.MeshDevice, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int
+    mesh_device: ttnn.MeshDevice,
+    kv: GptOssKVCache,
+    rings: WindowRings,
+    *,
+    chunk_size: int,
+    drafter_rings: WindowRings | None = None,
 ) -> ttnn.experimental.disaggregation.KvChunkAddressTable:
-    """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head."""
+    """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head.
+
+    With ``drafter_rings``, 16 more: the drafter's window rings ``dflash_{k,v}_hNN`` as layers past the target's.
+    """
     disagg = ttnn.experimental.disaggregation
     rows, cols = tuple(mesh_device.shape)
     banks = get_num_dram_banks(mesh_device)
@@ -305,23 +316,38 @@ def build_window_kv_chunk_table(
     tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     local_blocks = chunk_size // rows // tokens
     assert local_blocks % banks == 0, f"a chunk's {local_blocks} blocks per chip must fill whole bank sweeps"
-    ring_blocks = rings.window // rows // tokens
     global_layers = [(layer, ordinal) for (layer, (sliding, ordinal, _)) in enumerate(kv.layer_map) if not sliding]
     local_layers = [(layer, ordinal) for (layer, (sliding, ordinal, _)) in enumerate(kv.layer_map) if sliding]
 
-    specs = [(f"{which}_h{h}", h, False, getattr(kv, which)) for which in ("k", "v") for h in range(cols)]
-    specs += [(f"{which}_window_h{h}", h, True, getattr(rings, which)) for which in ("k", "v") for h in range(cols)]
-    names = [_stable_config_name(i, len(specs)) for i in range(len(specs))]
+    target = [(h, getattr(kv, which), None, None) for which in ("k", "v") for h in range(cols)]
+    target += [(h, getattr(rings, which), rings.window, local_layers) for which in ("k", "v") for h in range(cols)]
+    # (name, kv head, tensor, ring window or None, ring layers, config depth)
+    specs = [(_stable_config_name(i, len(target)), *spec, kv.num_layers) for i, spec in enumerate(target)]
+    if drafter_rings is not None:
+        n = drafter_rings.k.shape[2] * rows // drafter_rings.window
+        layers = [(kv.num_layers + ordinal, ordinal) for ordinal in range(n)]
+        specs += [
+            (
+                dflash_config_name(which, h),
+                h,
+                getattr(drafter_rings, which),
+                drafter_rings.window,
+                layers,
+                kv.num_layers + n,
+            )
+            for which in ("k", "v")
+            for h in range(cols)
+        ]
     configs = {}
-    for name, (_, _, is_ring, _) in zip(names, specs):
+    for name, _, _, window, _, depth in specs:
         configs[name] = _make_config(
-            num_layers=kv.num_layers,
-            max_seq_len=rings.window if is_ring else kv.max_seq_len,
+            num_layers=depth,
+            max_seq_len=kv.max_seq_len if window is None else window,
             num_users=kv.num_users,
             chunk_size_bytes=chunk_bytes,
         )
-        configs[name].tensor_type = disagg.KvChunkTensorType.Snapshot if is_ring else disagg.KvChunkTensorType.Kv
-    table = disagg.KvChunkAddressTable(configs, {name: disagg.ChunkCompression.STRIDED_ROWS for name in names})
+        configs[name].tensor_type = disagg.KvChunkTensorType.Kv if window is None else disagg.KvChunkTensorType.Snapshot
+    table = disagg.KvChunkAddressTable(configs, {name: disagg.ChunkCompression.STRIDED_ROWS for name, *_ in specs})
 
     host_name = f"host-{_host_tag_int():08x}"
     groups = {}
@@ -334,13 +360,14 @@ def build_window_kv_chunk_table(
     def location(base: int, block: int) -> int:
         return ((block % banks) << 32) | (base + block // banks * chunk_bytes)
 
-    for config_id, (_, h, is_ring, tensor) in enumerate(specs):
+    for config_id, (_, h, tensor, window, ring_layers, _) in enumerate(specs):
         base = tensor.buffer_address()
         blocks = tensor.shape[2] // tokens
         for slot in range(kv.num_users):
-            if is_ring:
+            if window is not None:
+                ring_blocks = window // rows // tokens
                 # Ring chunk t: SP row t // ring_blocks.
-                for layer, ordinal in local_layers:
+                for layer, ordinal in ring_layers:
                     first = slot * blocks + ordinal * ring_blocks
                     table.set_strided_row(
                         layer,
@@ -369,5 +396,6 @@ def build_window_kv_chunk_table(
     logger.info(
         f"[ergo-kv-table] {len(specs)} configs ({', '.join(s[0] for s in specs)}), {len(global_layers)} global and "
         f"{len(local_layers)} local layers, {kv.num_users} slots, window {rings.window}, chunk {chunk_bytes} B"
+        + ("" if drafter_rings is None else f", drafter window {drafter_rings.window}")
     )
     return table
