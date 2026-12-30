@@ -39,6 +39,7 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -851,6 +852,52 @@ to nearest even before a store into a 16-bit Dest.
 The reciprocal is the correctly rounded fp32 one and the sine is torch's,
 where the kernels run Newton steps and a range-reduced polynomial. Both land a
 few fp32 ulps away, which the test's Float32 ulp budgets take.
+
+`Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv`, `SnakeBeta` and `BinarySfpu`
+are each a `MultiDestOp`: `inputs` Dest tiles in, `out_tile` out.
+`operand_dest_format(k, dest_format)` is the format operand k lands in, and
+`dest_format_after(dest_format)` the format the pack reads once the op has run.
+
+`BinarySfpu(mathop, src0, src1, dst, vector_mode, bcast, rounding,
+sign_magnitude, zero_point)` runs `call_binary_sfpu_operation_quasar`. Operand
+k sits in Dest tile k for every tile up to the largest index, and the op
+writes tile `dst`. The ops a few instructions long are transcribed for
+`Granular`:
+
+| Op | Instructions per pair of rows |
+|---|---|
+| float ADD, SUB, RSUB | SFPLOAD of both tiles in mode SRCB, SFPADD (negating VC for SUB and RSUB), and under `rounding=NearestEven` into a Float16_b Dest an SFPSTOCHRND to FP16B before the store, which would otherwise truncate |
+| float MUL | SFPMUL, which adds a +0.0, so x * -0.0 is +0.0 |
+| Int32 ADD, RSUB | SFPLOAD in mode INT32, SFPIADD, with SFPCASTs around ADD under `sign_magnitude` |
+| AND, OR, XOR | SFPAND, SFPOR or SFPXOR |
+| shifts | SFPSHFT behind the kernel's guard that an amount outside [0, 31] gives 0 |
+| MASK, MASK_POSINF | 0.0 or +inf where the mask in tile src0 + 1 is a zero of either sign, in place over tile src0 |
+| ADD_TOP_ROW | SFPADD of rows 0 to 3 of faces 0 and 1. The rest of the tile keeps its value |
+| COPY_DEST | SFPLOAD and SFPSTORE in the format's mode |
+
+The rest are long instruction sequences (div, pow, atan2, logaddexp,
+remainder, fmod, the integer divisions, gcd, lcm, the quant entry points) or
+select by the order of the raw word (max, min, the Int32 comparisons), so they
+run on the Dest values in torch in both models, as `Simplified` runs every op.
+The compound float ops round to Float16_b to nearest even before a store into a
+16-bit Dest, as their kernels do. Logsigmoid stores without rounding.
+The fused BF16 backward ops (`Sfpu<op>Bw`), on a Float16_b Dest only, compute
+grad * f'(x) for x in tile src0 and grad in tile src1 by autograd in float64,
+and round it to Float16_b to nearest even once.
+Nextafter, on a 32-bit Dest only, steps each fp32 word of src0 once toward
+src1 and stores a subnormal result as a zero of its sign. A bcast reads tile
+src1 with its column 0 or row 0 broadcast, for add, sub and mul.
+
+`sign_magnitude` is the kernel's SIGN_MAGNITUDE_FORMAT: with
+`twos_complement=True`, which stages each word as it is, the op reads its
+Int32 operands as sign-magnitude words and writes one back. The quant entry
+points read their raw words themselves: quant rounds A * B to nearest even and
+adds `zero_point` after, requant rounds A * B + `zero_point`, both saturating to
+the output range (an Int8 output keeps its two's complement byte), and dequant
+is (A + `zero_point`) * B, left as Float32. The int8-input entry points take
+operand A as the UInt8 byte the unpacker lands in its own Dest, unbiased with
+an XOR, and the scale from a Float32 Dest, so run them with `in_formats`
+`[UInt8, Float32]` and a Float32 `dest_format`.
 
 ### On SrcS
 
