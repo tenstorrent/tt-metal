@@ -291,7 +291,7 @@ def test_paged_update_cache_skips_position_past_page_table(variant, device):
         cache[1, 0, 0, :] = 3.0 + i
         cache[blocks_per_seq, 0, block_size - 1, :] = 3.0 + i
     for cache, cache_tt in zip(caches, caches_tt):
-        assert torch.equal(ttnn.to_torch(cache_tt).float(), cache)
+        assert torch.equal(ttnn.to_torch(cache_tt).float(), cache), f"wrong cache after positions 0 and {last}"
 
     for position in (last + 1, last + block_size + 5, 1 << 20):
         update(position, page_table)
