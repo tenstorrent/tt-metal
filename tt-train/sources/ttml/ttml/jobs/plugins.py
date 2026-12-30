@@ -42,8 +42,6 @@ from ttml.common.utils import NON_SEQ_ITERABLES
 ENTRY_POINT_GROUP = "ttml.jobs.plugins"
 ENVIRONMENT_VARIABLE = "TTML_JOBS_PLUGINS"
 
-_loaded: dict[str, str] = {}  # module spec -> where it was named
-
 
 class PluginError(ImportError):
     """A plug-in that failed to load."""
@@ -110,23 +108,25 @@ def _named(modules: Iterable[str]) -> Iterator[tuple[str, str]]:
 
 
 def load_plugins(modules: Iterable[str] = ()) -> list[str]:
-    """Import plug-in modules not loaded yet: installed packages' entry points, ``$TTML_JOBS_PLUGINS``, and *modules*.
+    """Import plug-in modules from installed packages' entry points, ``$TTML_JOBS_PLUGINS``, and *modules*.
 
     Each module registers its components on import; Python's per-module import lock handles once-per-process execution,
-    same-thread re-entrancy, and cross-thread synchronization. Returns every plug-in loaded so far. Raises
-    ``PluginError`` naming the plug-in that failed; the ones before it stay loaded (and partial side effects inside a
-    failing module are not rolled back).
+    same-thread re-entrancy, and cross-thread synchronization. Returns the deduplicated module names loaded in this
+    call. Raises ``PluginError`` naming the plug-in that failed; the ones before it stay loaded (and partial side
+    effects inside a failing module are not rolled back).
     """
+    loaded: list[str] = []
+    seen: set[str] = set()
     for spec, source in _named(modules):
-        if spec in _loaded:
+        if spec in seen:
             continue
+        seen.add(spec)
         try:
-            module = importlib.import_module(spec)
+            importlib.import_module(spec)
         except Exception as error:
             raise PluginError(f"the ttml.jobs plug-in {spec!r} ({source}) failed to load: {error}") from error
-        if not getattr(getattr(module, "__spec__", None), "_initializing", False):
-            _loaded.setdefault(spec, source)
-    return list(_loaded)
+        loaded.append(spec)
+    return loaded
 
 
 def registered_components() -> dict[str, list[str]]:

@@ -216,8 +216,8 @@ def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(tmp_pat
     failing = plugin("raise RuntimeError('mid-batch boom')\n")
     with expect_error(PluginError, rf"{failing}.*mid-batch boom"):
         load_plugins([good, failing])
-    loaded_after = load_plugins()
-    assert good in loaded_after and failing not in loaded_after
+    assert good in sys.modules and failing not in sys.modules
+    assert load_plugins([good]) == [good]
     assert "partial_good" in dataset_provider_names()
 
     dup_second = plugin(_registers("partial_good"))
@@ -360,13 +360,13 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
     assert not errors and len(results) == 2 and sys.modules[slow_plug].calls == 1
     assert all(slow_plug in r for r in results)
 
-    # Re-entrant load_plugins() followed by a later import error must not poison _loaded.
+    # Re-entrant load_plugins() followed by a later import error must leave the module unloaded and fail again.
     reentrant_fail = plugin(
         "from ttml.jobs import load_plugins\nload_plugins([__name__])\nraise RuntimeError('late boom')\n"
     )
     with expect_error(PluginError, rf"{reentrant_fail}.*late boom"):
         load_plugins([reentrant_fail])
-    assert reentrant_fail not in load_plugins()
+    assert reentrant_fail not in sys.modules
     with expect_error(PluginError, rf"{reentrant_fail}.*late boom"):
         load_plugins([reentrant_fail])
 
