@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import json
 import os
 import re
+import shutil
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -21,6 +25,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 CACHE_DICT_FILE = "cache_dict.json"
+
+# Bump when weight-prep code changes the VALUES it writes without changing any parameter's
+# shape or dtype — e.g. GemmaFeatureExtractor's D-major→layer-major column permutation.
+# Shape, dtype, layout and sharding changes need no bump: `module_signature` already sees them.
+CACHE_VERSION = 1
 
 
 class MissingCacheError(Exception):
@@ -58,6 +67,41 @@ def cache_dir_is_set() -> bool:
     return _cache_root() is not None
 
 
+def module_signature(module: Module) -> str:
+    """Hash the structure of every parameter the cache will hold.
+
+    Read off the built-but-unloaded module, so it costs no weight I/O. It covers exactly what
+    determines a tensorbin's bytes — name, shape, dtype, layout, mesh sharding — which makes it
+    the authority on weight dtype: a quant preset that only retunes compute (fidelity, SDPA
+    inputs) leaves every `Parameter.dtype` alone and so keeps its cache, while one that restores
+    a weight gets a new key. Value-only prep changes are invisible here; `CACHE_VERSION` covers
+    those.
+    """
+    parts = [
+        f"{name}|{p.total_shape}|{p.dtype}|{p.layout}|{p.mesh_axes}"
+        for name, p in sorted(_walk_parameters(module), key=lambda kv: kv[0])
+    ]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def content_key(module: Module, sources: Sequence[str | Path]) -> str:
+    """Cache-key component binding an artifact to the weights and the code that produced it.
+
+    Invalidates when the source checkpoint changes (`checkpoint_id`), when the module's weight
+    structure or dtype changes (`module_signature`), or when weight-prep code changes values
+    under a fixed structure (`CACHE_VERSION`). Every input is O(1) in the weight bytes.
+    """
+    parts = f"v{CACHE_VERSION}|src:{checkpoint_id(*map(Path, sources))}|sig:{module_signature(module)}"
+    return hashlib.sha256(parts.encode()).hexdigest()[:12]
+
+
+def _walk_parameters(module: Module, prefix: str = ""):
+    for name, child in module.named_children():
+        yield from _walk_parameters(child, f"{prefix}{name}.")
+    for name, parameter in module.named_parameters():
+        yield f"{prefix}{name}", parameter
+
+
 def load_model(
     tt_model: Module,
     *,
@@ -68,6 +112,7 @@ def load_model(
     mesh_device: ttnn.MeshDevice,
     dtype: str = "bf16",
     is_fsdp: bool = False,
+    sources: Sequence[str | Path] = (),
     get_torch_state_dict: Callable[[], dict] | None = None,
     create_cache: bool = True,
 ) -> None:
@@ -87,6 +132,10 @@ def load_model(
         `mesh_device`: Mesh device used to derive the multi-host ownership cache suffix.
         `dtype`: Data type for cached weights (default: "bf16").
         `is_fsdp`: Whether FSDP is used (default: False).
+        `sources`: Checkpoint files the weights are prepared from. Supplying them keys the cache
+            on their content (see `content_key`) and turns on manifest verification, so an
+            artifact built from other weights, other prep code or a torn write cannot be served.
+            Omitting them keeps the legacy content-blind key and its existing on-disk caches.
         `get_torch_state_dict`: Optional callable returning PyTorch state dict. Enables lazy
             evaluation - PyTorch model only loads if the cache does not exist. If `None`, cache
             must exist or `MissingCacheError` is raised.
@@ -99,6 +148,8 @@ def load_model(
     if tt_model.is_loaded():
         return
 
+    key = content_key(tt_model, sources) if sources else None
+
     cache_dir = model_cache_dir(
         model_name=model_name,
         subfolder=subfolder,
@@ -107,6 +158,7 @@ def load_model(
         mesh_device=mesh_device,
         dtype=dtype,
         is_fsdp=is_fsdp,
+        content=key,
         required=get_torch_state_dict is None,
     )
 
@@ -122,7 +174,7 @@ def load_model(
         ttnn.distributed_context_barrier()
         return
 
-    if _cache_is_complete(cache_dir):
+    if _cache_is_complete(cache_dir, tt_model, key):
         logger.info(f"loading cache at '{cache_dir}'.")
         with walltime.timed("weight_load", f"{model_name}/{subfolder}", cached=True):
             tt_model.load(cache_dir)
@@ -142,15 +194,7 @@ def load_model(
 
     if create_cache:
         logger.info(f"Writing cache to '{cache_dir}'.")
-        tt_model.save(cache_dir)
-        # Opt-in (TT_DIT_CACHE_VERIFY=1): only a cache that reads back exactly is marked complete.
-        # Without this a handful of flipped bytes on the way to disk is reused on every later run,
-        # and nothing downstream can tell a damaged weight from a real one. Off by default because
-        # it re-reads the whole cache once at creation.
-        if _verify_env_enabled() and not verify_saved_model(tt_model, cache_dir):
-            logger.error(f"cache at '{cache_dir}' did not verify; leaving it unmarked so it is rebuilt next time.")
-            return
-        _mark_cache_complete(cache_dir)
+        _publish_cache(tt_model, cache_dir, key)
 
 
 def verify_saved_model(tt_model: Module, cache_dir: str | Path, /, *, prefix: str = "") -> bool:
@@ -210,6 +254,7 @@ def model_cache_dir(
     mesh_device: ttnn.MeshDevice,
     dtype: str = "bf16",
     is_fsdp: bool = False,
+    content: str | None = None,
     required: bool = True,
 ) -> Path | None:
     cache_dir = _cache_root()
@@ -225,6 +270,11 @@ def model_cache_dir(
     key = f"{parallel_key}mesh{mesh_key}_{dtype}"
     if is_fsdp:
         key += "_FSDP"
+    # Content lives in the path, not beside it, so weights that disagree with the key land in
+    # different directories: a stale artifact misses and rebuilds instead of being read back
+    # under a key that no longer describes it.
+    if content is not None:
+        key += f"_c{content}"
 
     path = Path(cache_dir) / model_name / subfolder / key
 
@@ -233,6 +283,43 @@ def model_cache_dir(
         path = path / ownership_suffix
 
     return path
+
+
+def _cache_is_complete(cache_dir: str | Path, tt_model: Module, key: str | None) -> bool:
+    """Whether `cache_dir` holds an artifact that is safe to serve.
+
+    Without a content key the caller has opted out of verification and only the completion
+    marker is checked, which keeps every pre-existing cache loadable. With one, the manifest
+    must name that key and the size of every tensorbin the module will read — a disagreement is
+    reported as a miss so the weights are rebuilt, never quietly read back as something they are not.
+    """
+    marker = Path(cache_dir) / CACHE_DICT_FILE
+    if not marker.is_file():
+        return False
+    if key is None:
+        return True
+
+    try:
+        manifest = json.loads(marker.read_text())
+    except (OSError, ValueError) as err:
+        logger.warning(f"cache at '{cache_dir}' has an unreadable manifest ({err}); rebuilding.")
+        return False
+
+    if not isinstance(manifest, dict) or manifest.get("content_key") != key:
+        logger.warning(f"cache at '{cache_dir}' was built for another key; rebuilding.")
+        return False
+
+    sizes = manifest.get("bytes")
+    for name, _ in _walk_parameters(tt_model):
+        try:
+            complete = (Path(cache_dir) / f"{name}.tensorbin").stat().st_size == sizes[name]
+        except (OSError, KeyError, TypeError):
+            complete = False
+        if not complete:
+            logger.warning(f"cache at '{cache_dir}' is missing or truncated at '{name}'; rebuilding.")
+            return False
+
+    return True
 
 
 def _cache_ownership_suffix(mesh_device: ttnn.MeshDevice) -> str:
@@ -254,12 +341,46 @@ def _cache_ownership_suffix(mesh_device: ttnn.MeshDevice) -> str:
     return f"host_coords_r{min(rows)}-{max(rows)}_c{min(cols)}-{max(cols)}"
 
 
-def _cache_is_complete(cache_dir: str | Path) -> bool:
-    return (Path(cache_dir) / CACHE_DICT_FILE).is_file()
+def _publish_cache(tt_model: Module, cache_dir: str | Path, key: str | None) -> None:
+    """Write the cache to a scratch directory and move it into place in one step.
 
+    The tensorbins and their completion marker become visible together or not at all, so a build
+    that dies partway, or two processes racing to fill the same key, can never leave a
+    half-written directory that later reads as complete.
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    # A plain mkdir follows the umask, so other users of a shared cache root can read the result.
+    staging = cache_dir.parent / f".{cache_dir.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir()
 
-def _mark_cache_complete(cache_dir: str | Path) -> None:
-    (Path(cache_dir) / CACHE_DICT_FILE).touch()
+    try:
+        tt_model.save(staging)
+        # Verify the staged files before publishing either their bytes or their completion marker.
+        if _verify_env_enabled() and not verify_saved_model(tt_model, staging):
+            logger.error(f"cache at '{cache_dir}' did not verify; discarding the staged files.")
+            return
+
+        manifest = {}
+        if key is not None:
+            sizes = {name: (staging / f"{name}.tensorbin").stat().st_size for name, _ in _walk_parameters(tt_model)}
+            manifest = {"content_key": key, "bytes": sizes}
+        (staging / CACHE_DICT_FILE).write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+        # Serialize the completeness check and replacement. Without the lock, a writer can
+        # publish between another writer's check and rmtree, losing a complete cache mid-read.
+        # Keep the lock inode outside the replaced directory and never unlink it: existing waiters
+        # must not lock a different inode from a new publisher. Weight preparation stays parallel.
+        with (cache_dir.parent / f".{cache_dir.name}.publish.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if _cache_is_complete(cache_dir, tt_model, key):
+                logger.info(f"cache at '{cache_dir}' was published concurrently; adopting it.")
+                return
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir)
+            os.replace(staging, cache_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _distributed_world_size() -> int:
