@@ -7,8 +7,8 @@ import os
 from dataclasses import dataclass
 
 import torch
-import ttnn
 
+import ttnn
 from models.common.sampling import SamplingParams
 from models.demos.muse_glimmer_30b_qb2.tt.generator import MuseGlimmerGenerator
 from models.demos.muse_glimmer_30b_qb2.tt.model import REVISION, MuseGlimmerModel
