@@ -83,8 +83,11 @@ def test_padded_slice_cache_hit(layout, shape, slice_ends, device):
     [
         ((1, 1, 64, 32), (0, 0, 0, 0), (1, 1, 64, 32)),
         ((1, 4, 64, 64), (0, 1, 0, 0), (1, 3, 64, 64)),
+        ((1, 1, 64, 128), (0, 0, 0, 0), (1, 1, 64, 128)),
+        ((1, 1, 64, 160), (0, 0, 0, 0), (1, 1, 64, 160)),
+        ((1, 1, 64, 256), (0, 0, 0, 0), (1, 1, 64, 256)),
     ],
-    ids=["full", "rows"],
+    ids=["full", "rows", "4_tiles_wide", "5_tiles_wide", "8_tiles_wide"],
 )
 def test_padded_slice_tile_float32_is_exact(shape, slice_begins, slice_ends, device):
     """A padded_slice only moves values, so a float32 TILE input must come back bit-exact."""
