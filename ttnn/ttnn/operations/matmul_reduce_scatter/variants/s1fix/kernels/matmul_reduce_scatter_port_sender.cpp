@@ -142,6 +142,9 @@ void kernel_main() {
     constexpr bool pk_pair = (pack & 1) != 0;  // some two spans fit one packet
     constexpr bool pk_triple = (pack & 2) != 0;
     constexpr bool pk_all = (pack & 4) != 0;  // every two spans fit: the original pair selection, no span checks
+    // s1fix stream (bit 3, Linear): the landed spans as one stream cut into PK-tile packets [D0, D1?, W0, W1?]: D0 the
+    // rest of a core (it completes), D1 the next core's head or whole span; each completed core's word follows
+    constexpr bool pk_stream = (pack & 8) != 0;
     constexpr uint32_t PK = get_named_compile_time_arg_val("pk_tiles");      // data tiles per packet with 2 words
     constexpr uint32_t pk_look = get_named_compile_time_arg_val("pk_look");  // landed cores examined for a partner
     // triple packet 1 signals A by a SEMINC chunk (+1, no counter-word write) instead of A's absolute word
@@ -260,9 +263,30 @@ void kernel_main() {
     uint32_t sp_base[2][2] = {{0, 0}, {0, 0}}, sp_rem[2][2] = {{0, 0}, {0, 0}};  // [half][rows / cols]
     uint32_t sp_rot[2] = {0, 0}, sp_ncol[2] = {1, 1};
     uint32_t e_base = 0;  // staging entry of the unit's sequence un * n_c (mod R)
+    // s1fix remainder fold: a core's span ends at its last main or remainder tile (mrs::fold_span)
+    constexpr bool fold = get_named_compile_time_arg_val("fold") != 0;
     auto span_of = [&](uint32_t cw) {
         const uint32_t hf = (cw >> 16) & 0x1;
         const uint32_t vm = sp_base[hf][0] + (((cw >> 17) & 0x1F) < sp_rem[hf][0] ? 1u : 0u);
+        if constexpr (fold) {
+            const uint32_t ncol = sp_ncol[hf], q = sp_base[hf][1], e = sp_rem[hf][1];
+            uint32_t s = (vm - 1) * CN + q;
+            if (e != 0) {
+                const uint32_t ic = (cw >> 22) & 0x1F;
+                uint32_t j = 0;
+                mrs::Range g = mrs::split(ncol, e, 0);
+                while (ic >= g.off + g.n) {
+                    ++j;
+                    g = mrs::split(ncol, e, j);
+                }
+                const mrs::Range rr = mrs::split(vm, g.n, ic - g.off);
+                if (rr.n != 0) {
+                    const uint32_t r = (rr.off + rr.n - 1) * CN + q + 1;
+                    s = r > s ? r : s;
+                }
+            }
+            return s;
+        }
         uint32_t v = ((cw >> 22) & 0x1F) + sp_ncol[hf] - sp_rot[hf];
         v = v >= sp_ncol[hf] ? v - sp_ncol[hf] : v;
         const uint32_t vn = sp_base[hf][1] + (v < sp_rem[hf][1] ? 1u : 0u);
@@ -533,7 +557,95 @@ void kernel_main() {
                 ++left;
             }
         }
-        if constexpr (any_order == 2) {
+        if constexpr (pk_stream) {
+            uint32_t nd = 0, ns = 0, room = PK * tile_bytes;
+            uint32_t s_src[2] = {0, 0}, s_b[2] = {0, 0}, s_core[2] = {0, 0}, s_hf[2] = {0, 0};
+            uint64_t s_dst[2] = {0, 0};
+            auto close = [&]() {
+                const uint32_t src1 = nd == 2 ? s_src[1] : s_src[0] + s_b[0];
+                const uint32_t b1 = nd == 2 ? s_b[1] : 0;
+                const uint64_t sn = scatter_data(s_src[0], s_b[0], src1, b1);
+                const uint64_t c0 = (static_cast<uint64_t>(hi[s_core[0]]) << 32) | core_ctr;
+                if (ns == 2) {
+                    const uint64_t c1 = (static_cast<uint64_t>(hi[s_core[1]]) << 32) | core_ctr;
+                    scatter_head(
+                        sn, s_b[0], b1, woff2(s_hf[0], s_hf[1]), 2 * WORD, s_dst[0], s_dst[1], c0, c1, 4, false);
+                } else if (nd == 2) {
+                    scatter_head(sn, s_b[0], b1, s_hf[0] ? 32u : 0u, WORD, s_dst[0], s_dst[1], c0, 0, 3, false);
+                } else {
+                    scatter_head(sn, s_b[0], 0, s_hf[0] ? 32u : 0u, WORD, s_dst[0], c0, 0, 0, 2, false);
+                }
+                for (uint32_t q = 0; q < ns; ++q) {
+                    pend[n_pend++] = un * num_cores + s_core[q];
+                }
+                nd = 0;
+                ns = 0;
+                room = PK * tile_bytes;
+                after_packet();
+            };
+            while (left > 0) {
+                bool waiting = false;
+                uint32_t i = 0;
+                for (;;) {
+                    invalidate_l1_cache();
+                    uint64_t t = todo;
+                    bool found = false;
+                    while (t != 0) {
+                        const uint32_t j = __builtin_ctzll(t);
+                        t &= t - 1;
+                        if (*mbox_of(j) >= un + 1) {
+                            i = j;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        break;
+                    }
+                    if (!waiting) {  // nothing landed: send the open packet, never hold credits while waiting
+                        if (nd > 0) {
+                            close();
+                        }
+                        if (n_pend > 0) {
+                            release();
+                        }
+                        MRS_ACC_START(acc_mbox);
+                        waiting = true;
+                    }
+                }
+                if (waiting) {
+                    MRS_ACC_STOP(acc_mbox);
+                }
+                todo &= ~(uint64_t(1) << i);
+                --left;
+                const uint32_t cw = get_arg_val<uint32_t>(cores_idx + 2 * i);
+                const uint32_t hf = (cw >> 16) & 0x1;
+                const uint32_t sb = span_of(cw) * tile_bytes;
+                const uint32_t src = entry_of(i);
+                const uint64_t dst = (static_cast<uint64_t>(hi[i]) << 32) | land_of(hf, slot_word);
+                uint32_t off = 0;
+                while (off < sb) {
+                    const uint32_t n = (sb - off) < room ? (sb - off) : room;
+                    s_src[nd] = src + off;
+                    s_dst[nd] = dst + off;
+                    s_b[nd] = n;
+                    ++nd;
+                    off += n;
+                    room -= n;
+                    if (off == sb) {
+                        s_core[ns] = i;
+                        s_hf[ns] = hf;
+                        ++ns;
+                    }
+                    if (room == 0 || nd == 2) {
+                        close();
+                    }
+                }
+            }
+            if (nd > 0) {
+                close();
+            }
+        } else if constexpr (any_order == 2) {
             // the lowest-indexed core whose push has landed first: core order whenever the pushes are there (credits
             // go back in that order), never blocked behind one late core while others have landed (the pushes of a
             // unit arrive together, in no particular order)

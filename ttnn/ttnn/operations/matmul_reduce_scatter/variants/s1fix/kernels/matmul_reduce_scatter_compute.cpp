@@ -217,6 +217,12 @@ void kernel_main() {
     // first_pass_merge: pieces 0 and 1 in one K-interleaved pass (file header); needs the resident core block (one
     // subblock), the whole K of the shared operand resident and two cb_partial slots (host plan)
     constexpr bool merge = get_named_compile_time_arg_val("merge") != 0;
+    // s1fix remainder fold (K-block-outer path, h x 1 column subblocks): the core's remainder tiles at slot column vn,
+    // computed by one more sb_h x 1 subblock per K-block that covers them (rows clamped into the block)
+    constexpr bool fold = get_named_compile_time_arg_val("fold") != 0;
+    static_assert(
+        !fold || (vw && !narrow && dest_res == 0 && rem_w == 0 && sb_w == 1 && !merge && !sd_m2),
+        "fold: scatter -1 K-block-outer valid-width path with column subblocks");
     static_assert(!merge || (dest_res > 0 && NP >= 2), "first-pass merge: DEST-resident plans with >= 2 pieces");
     // the pending-finish machinery: a finish lag, or the merge's piece 1 waiting for its arrival
     constexpr bool lagged = finish_lag > 0 || merge;
@@ -607,11 +613,18 @@ void kernel_main() {
             // vw (uniform subblocks): only the subblocks that cover the valid vm x vn block (the slot keeps row stride
             // CN; the tiles past the valid block are never packed in this piece and never handed off)
             uint32_t n_sr = CM / sb_h, n_sc = CN / sb_w, k1 = CN;
+            [[maybe_unused]] uint32_t f_vn = 0, f_r0 = 0, f_nr = 0;
+            [[maybe_unused]] bool f_rshape = false;  // fold: the matmul init is the remainder shape's
             if constexpr (vw && rem_w == 0) {
-                const mrs::CoreBlock blk = mrs::core_block(0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
+                const mrs::CoreBlock blk = mrs::core_block<fold>(0, NP, chunks_m, pc, n_row, n_col, i_r, i_c);
                 n_sr = (blk.vm + sb_h - 1) / sb_h;
                 n_sc = (blk.vn + sb_w - 1) / sb_w;
                 k1 = narrow ? blk.vn : CN;
+                if constexpr (fold) {
+                    f_vn = blk.vn;
+                    f_nr = blk.rem_nr;
+                    f_r0 = blk.rem_r0;
+                }
             }
             partial.reserve_back(P);
             matmul_state(cb_in0, false);
@@ -626,11 +639,44 @@ void kernel_main() {
                             finish_front();
                         } while (pend_n > 0 && front_can_finish());
                         matmul_state(cb0, true);  // K-blocks > 0 accumulate
+                        if constexpr (fold) {
+                            f_rshape = false;
+                        }
                     }
                 }
                 cb_wait_front(cb0, CM * kb);
                 cb_wait_front(cb_in1, kb * CN);
                 if constexpr (rem_w == 0) {
+                    // s1fix fold: the remainder tiles as one f_nr x 1 subblock at column vn, its own matmul shape; the
+                    // two shapes alternate their order by K-block (main, rem | rem, main) so the MOP is reprogrammed
+                    // once per K-block. K-block 1's first pack (whichever shape) flips the packer to L1-accumulate.
+                    [[maybe_unused]] const bool f_on = fold && f_nr != 0;
+                    [[maybe_unused]] auto run_fold_rem = [&]() {
+                        if (!f_rshape) {
+                            ckernel::matmul_block_init<row_mop>(cb0, cb_in1, false, 1, f_nr, kb);
+                            f_rshape = true;
+                        }
+                        tile_regs_acquire();
+#ifndef SKIP_COMPUTE
+                        ckernel::matmul_block_k<row_mop>(cb0, cb_in1, f_r0 * kb, f_vn, 0, false, 1, f_nr, kb, kb, k1);
+#endif
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        if (b == 1 && (b & 1) == 1) {
+                            PACK((llk_pack_reconfig_l1_acc(1)));  // odd K-blocks start on the remainder
+                        }
+                        ckl::pack_subblock_row_strided(0, cb_partial, f_r0 * CN + f_vn, CN, f_nr, 1);
+                        tile_regs_release();
+                    };
+                    if constexpr (fold) {
+                        if (f_on && (b & 1) == 1) {
+                            run_fold_rem();
+                        }
+                        if (f_rshape) {
+                            ckernel::matmul_block_init<row_mop>(cb0, cb_in1, false, sb_w, sb_h, kb);
+                            f_rshape = false;
+                        }
+                    }
                     // one subblock shape (the round-start loop, verbatim)
                     for (uint32_t sr = 0; sr < n_sr; ++sr) {
                         for (uint32_t sc = 0; sc < n_sc; ++sc) {
@@ -641,11 +687,16 @@ void kernel_main() {
 #endif
                             tile_regs_commit();
                             tile_regs_wait();
-                            if (b == 1 && sr == 0 && sc == 0) {
+                            if (b == 1 && sr == 0 && sc == 0 && !(fold && f_nr != 0)) {
                                 PACK((llk_pack_reconfig_l1_acc(1)));  // K-block 0 packed plainly, the rest accumulate
                             }
                             ckl::pack_subblock_row_strided(0, cb_partial, sr * sb_h * CN + sc * sb_w, CN, sb_h, sb_w);
                             tile_regs_release();
+                        }
+                    }
+                    if constexpr (fold) {
+                        if (f_on && (b & 1) == 0) {
+                            run_fold_rem();
                         }
                     }
                 } else {

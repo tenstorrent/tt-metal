@@ -20,6 +20,7 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 from ttnn.operations.ccl import Topology
 
 from ttnn.operations.matmul_reduce_scatter.variants.s1fix import matmul_reduce_scatter_program_descriptor as pd
+from ttnn.operations.matmul_reduce_scatter.variants.s1fix import strip_descriptor as sp
 
 # Plan overrides for regime pinning and perf rounds (op_design.md, Parameters): keys "chunks", "landing" ("l1" /
 # "dram"), "res_kt", "strip" ("col" / "row"), "kb". Mutated in place by tests; part of the plan cache key.
@@ -145,9 +146,19 @@ def _uses_ring(mesh_device, cluster_axis, topology):
 
     A Ring whose wrap hop is routable but not connectable by a worker (FABRIC_1D_RING, see _wrap_hop_connectable)
     runs the line schedule: correct, both directions used, only the wrap link idle."""
-    if topology != Topology.Ring:
-        return False
     G = tuple(mesh_device.shape)[cluster_axis]
+    if topology != Topology.Ring:
+        # s1fix: a Linear call on a fabric that wraps this axis (the wrap links exist and a worker can connect to
+        # them) runs the ring schedule: same result, every chip uses all 2 x L port cores instead of the line ends'
+        # L. Off by default (production Kimi K3 TP axis has no wrap link); MRS_LINE_AS_RING=1 enables it.
+        if os.environ.get("MRS_LINE_AS_RING", "0") in ("", "0") or G < 3:
+            return False
+        if not _config_wraps(ttnn.get_fabric_config(mesh_device), cluster_axis):
+            return False
+        try:
+            return _uses_ring(mesh_device, cluster_axis, Topology.Ring)
+        except ValueError:
+            return False
     if G < 3:
         return False  # a 2-chip ring is the line
     cfg = ttnn.get_fabric_config(mesh_device)
@@ -171,6 +182,44 @@ def _uses_ring(mesh_device, cluster_axis, topology):
                 if not _wrap_hop_connectable(mesh_device, node(a), node(b), links[0]):
                     return False
     return True
+
+
+# s1fix strip path: small Ring calls (tile-MACs per chip Mt * Kt * Nt <= STRIP_MAX_WORK) run the low-latency strip
+# design (strip_descriptor.py, from Milan's solo_04): A's band resident, W in one-column strips relayed on the ring as
+# each finishes, fp32 adds on the port cores. Measured: deepseek_v3_q_a_proj 31.3 us vs 35.3 (piece path); the piece
+# path wins from kimi_k27_dflash_fc (250k tile-MACs, 92.7 vs 100.9 us) up. MRS_STRIP=0 turns it off, MRS_STRIP=1
+# ignores the size rule (measurement only).
+STRIP_MAX_WORK = 100_000
+
+
+def _strip_call(input_tensor, weight, mesh_device, *, ring, links, sd, cluster_axis, cfg, memory_config, split_width):
+    mode = os.environ.get("MRS_STRIP", "auto")
+    if mode == "0" or not ring or sd != -1 or split_width is not None or cluster_axis != 1 or links != 2:
+        return None
+    if input_tensor.dtype != ttnn.bfloat16 or weight.dtype != ttnn.bfloat8_b:
+        return None
+    if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
+        return None
+    a_shape, w_shape = list(input_tensor.shape), list(weight.shape)
+    if any(v != 1 for v in a_shape[:-2]) or len(w_shape) != 2:
+        return None
+    M, K, N = a_shape[-2], a_shape[-1], w_shape[-1]
+    if mode != "1" and (M // 32) * (K // 32) * (N // 32) > STRIP_MAX_WORK:
+        return None
+    try:
+        p = sp.plan(mesh_device, cluster_axis=cluster_axis, num_links=links, M=M, K=K, N=N)
+    except (NotImplementedError, ValueError):
+        return None
+    buffers = sp.scratch(mesh_device, p)
+    out_shape = a_shape[:-1] + [N // p["G"]]
+    output = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(out_shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    desc = sp.create_mesh_program_descriptor(
+        mesh_device, input_tensor, weight, output, p, buffers, math_fidelity=cfg.math_fidelity
+    )
+    io = [input_tensor, weight, buffers["partial"], buffers["flags"], buffers["landing"], output]
+    return ttnn.generic_op(io, desc)
 
 
 def _check_group(mesh_device, cluster_axis):
@@ -407,6 +456,20 @@ def matmul_reduce_scatter(
     )
     mesh_device = input_tensor.device()
     cfg = compute_kernel_config or _default_compute_config()
+    strip_out = _strip_call(
+        input_tensor,
+        weight,
+        mesh_device,
+        ring=ring,
+        links=links,
+        sd=sd,
+        cluster_axis=cluster_axis,
+        cfg=cfg,
+        memory_config=memory_config,
+        split_width=split_width,
+    )
+    if strip_out is not None:
+        return strip_out
     # dst_full_sync_en: the caller's half sync (the default) overlaps each subblock's fp32 pack with the next
     # subblock's math (4-tile subblocks); the plan falls back to full sync (8-tile subblocks) where the half-sync
     # subblock would be unpack-bound (pd.half_sync_ok). fp32_dest_acc_en is a precision floor (always fp32 DEST).
