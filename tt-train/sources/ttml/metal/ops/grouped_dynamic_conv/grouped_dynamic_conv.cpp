@@ -22,8 +22,9 @@ using Mode = ops::grouped_dynamic_conv::device::GroupedDynamicConvMode;
 using tt::constants::TILE_HEIGHT;
 using tt::constants::TILE_WIDTH;
 
-// Row splits for d base_kernel: the split count whose busiest core walks the fewest row tiles (each core takes up to
-// ceil(units / cores) units of rows_per_split rows), the smallest such count on a tie so there are few partials to sum.
+// Row splits for d base_kernel: the split count with the least work on the busiest cores, in tiles. The conv's walks up
+// to ceil(units / cores) units of rows_per_split row tiles; the sum's then reads row_splits partials for each of its up
+// to ceil(channel_tiles / cores) output tiles. The smallest such count on a tie.
 uint32_t grad_base_row_splits(const ttnn::Tensor& input) {
     const auto& x = input.padded_shape();
     const uint32_t row_tiles = x[0] * x[1] * x[2] / TILE_HEIGHT;
@@ -38,7 +39,8 @@ uint32_t grad_base_row_splits(const ttnn::Tensor& input) {
             continue;  // the last split would be empty: a smaller count gives the same runs
         }
         const uint64_t units = static_cast<uint64_t>(channel_tiles) * s;
-        const uint64_t load = (units + cores - 1U) / cores * per_split;
+        const uint64_t sum_load = s > 1U ? (channel_tiles + cores - 1U) / cores * s : 0U;
+        const uint64_t load = (units + cores - 1U) / cores * per_split + sum_load;
         if (load < best_load) {
             best = s;
             best_load = load;
