@@ -2174,9 +2174,9 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 }
 
 
-# Wormhole's calculate_comp_int is a different kernel. At INT32_MIN its sign-magnitude load
-# reads the word as 0, so eqz / nez / ltz / gez are wrong there; gtz / lez are right, because
-# that and a compare overflow cancel.
+# Wormhole's Int32 load is sign-magnitude and reads INT32_MIN as 0 (tt-metal #60989), so
+# eqz / nez / ltz / gez are wrong there; gtz / lez are right, because that and a compare
+# overflow cancel.
 _COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
@@ -2184,7 +2184,7 @@ _COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
     MathOperation.GreaterThanEqualZero,
 }
 _COMPARE_ZERO_INT32_WORMHOLE_REASON = (
-    "Wormhole calculate_comp_int reads INT32_MIN as 0; fix tracked in tt-metal #60989"
+    "Wormhole CompareZero reads Int32 INT32_MIN as 0; fix tracked in tt-metal #60989"
 )
 
 
