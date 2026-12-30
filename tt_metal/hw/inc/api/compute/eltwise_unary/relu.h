@@ -105,6 +105,21 @@ ALWI void relu_max_tile(uint32_t idst, uint32_t param0) {
 
 ALWI void relu_max_tile_init() { MATH(SFPU_UNARY_INIT(relu_max)); }
 
+// clang-format off
+/**
+ * Performs element-wise computation of relu max (relu(min(x, param0))) on each element of an int32 tile
+ * in DST register at index idst. The DST register buffer must be in
+ * acquired state via *tile_regs_acquire* call. This call is blocking and is only
+ * available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
+ * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | param0         | int32 bits of the upper limit                                              | uint32_t | Any                                                   | True     |
+ */
+// clang-format on
 ALWI void relu_max_tile_int32(uint32_t idst, uint32_t param0) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -116,6 +131,21 @@ ALWI void relu_max_tile_int32(uint32_t idst, uint32_t param0) {
         param0 /*threshold*/));
 }
 
+// clang-format off
+/**
+ * Performs element-wise computation of relu min (max(x, param0)) on each element of an int32 tile
+ * in DST register at index idst. The DST register buffer must be in
+ * acquired state via *tile_regs_acquire* call. This call is blocking and is only
+ * available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
+ * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | param0         | int32 bits of the lower limit                                              | uint32_t | Any                                                   | True     |
+ */
+// clang-format on
 ALWI void relu_min_tile_int32(uint32_t idst, uint32_t param0) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -127,6 +157,20 @@ ALWI void relu_min_tile_int32(uint32_t idst, uint32_t param0) {
         param0 /*threshold*/));
 }
 
+// clang-format off
+/**
+ * Performs element-wise computation of relu(x) = (0 if x is negative else x) on each element of an int32 tile
+ * in DST register at index idst. The DST register buffer must be in
+ * acquired state via *tile_regs_acquire* call. This call is blocking and is only
+ * available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
+ * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ */
+// clang-format on
 ALWI void relu_tile_int32(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
