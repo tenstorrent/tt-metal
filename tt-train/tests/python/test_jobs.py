@@ -211,19 +211,23 @@ def test_invalid_config_is_refused(cfg, pattern, expect_error):
         read_config(cfg)
 
 
-def test_config_null_defaults_and_non_hf_model_source():
-    # Non-HF provider accepts model_source=None without opening a device.
+def test_config_null_defaults_and_non_hf_model_source(registries):
+    # Registered non-HF provider accepts model_source=None without opening a device.
+    class _CustomModel:
+        Options = EmptyOptions
+
+    register_model_provider("custom_non_hf", _CustomModel)
     non_hf_cfg = job_config(model_source=None, lora=False)
     sft_block(non_hf_cfg)["model"] = {"provider": "custom_non_hf"}
-    assert read_config(non_hf_cfg).model.name is None
+    assert read_config(non_hf_cfg, has_dataset=True).model.name is None
 
     # Explicit null caps and null-as-default YAML fields fall back to defaults.
-    epochs_only = read_config(job_config(max_steps=None, num_epochs=2))
+    epochs_only = read_config(job_config(max_steps=None, num_epochs=2), has_dataset=True)
     assert epochs_only.run.max_steps is None and epochs_only.run.num_epochs == 2
-    steps_only = read_config(job_config(max_steps=3, num_epochs=None))
+    steps_only = read_config(job_config(max_steps=3, num_epochs=None), has_dataset=True)
     assert steps_only.run.max_steps == 3 and steps_only.run.num_epochs is None
-    assert read_config({**job_config(), "device_config": None}).device.mesh_shape == [1, 1]
-    assert read_config({**job_config(), "device_config": {"moe_axis": None}}).device.moe_axis == -1
+    assert read_config({**job_config(), "device_config": None}, has_dataset=True).device.mesh_shape == [1, 1]
+    assert read_config({**job_config(), "device_config": {"moe_axis": None}}, has_dataset=True).device.moe_axis == -1
 
     null_defaults = job_config(
         scheduler_type=None,
@@ -233,13 +237,14 @@ def test_config_null_defaults_and_non_hf_model_source():
         lr_schedule_steps=None,
     )
     null_defaults["transformer_config"]["max_sequence_length"] = None
-    parsed_nulls = read_config(null_defaults)
+    parsed_nulls = read_config(null_defaults, has_dataset=True)
     assert parsed_nulls.run.scheduler_type == "identity" and parsed_nulls.run.max_grad_norm == 0.0
     assert parsed_nulls.run.warmup_ratio == pytest.approx(0.1) and parsed_nulls.run.min_lr_ratio == pytest.approx(0.01)
     assert parsed_nulls.run.lr_schedule_steps == 0 and parsed_nulls.model.max_sequence_length == 128
 
     norm_dev = read_config(
-        {**job_config(), "device_config": {"mesh_shape": (1, 2), "enable_ddp": True, "device_ids": (0, 1)}}
+        {**job_config(), "device_config": {"mesh_shape": (1, 2), "enable_ddp": True, "device_ids": (0, 1)}},
+        has_dataset=True,
     ).device
     assert norm_dev.mesh_shape == [1, 2] and norm_dev.device_ids == [0, 1]
 
@@ -254,7 +259,7 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
             "sft_config": {"data": {"provider": "in_memory"}},
         }
     }
-    settings = read_config(minimal)
+    settings = read_config(minimal, has_dataset=True)
     assert (settings.run.seed, settings.data.batch_size, settings.data.validation_batch_size) == (42, 64, 64)
     assert (settings.run.eval_interval, settings.run.gradient_accumulation_steps, settings.run.max_grad_norm) == (
         200,
@@ -262,7 +267,12 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
         0.0,
     )
     assert settings.model.max_sequence_length == 128 and settings.model.runner_type is None
-    assert read_config(job_config(use_clip_grad_norm=True, clip_grad_norm_max_norm=0.5)).run.max_grad_norm == 0.5
+    assert (
+        read_config(
+            job_config(use_clip_grad_norm=True, clip_grad_norm_max_norm=0.5), has_dataset=True
+        ).run.max_grad_norm
+        == 0.5
+    )
 
     model_yaml = tmp_path / "model.yaml"
     model_yaml.write_text(
@@ -274,7 +284,7 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
     )
     from_file = job_config(model_config=str(model_yaml))
     del from_file["transformer_config"]
-    model = read_config(from_file).model
+    model = read_config(from_file, has_dataset=True).model
     assert (model.model_type, model.runner_type, model.max_sequence_length) == ("llama", "memory_efficient", 64)
 
     with expect_error(ValueError, "not both"):
@@ -343,10 +353,14 @@ def test_run_length_and_lr_lambda_use_shared_common_helpers(expect_error):
 
     # Analytical check: lr_schedule_steps=20 decays more slowly than lr_schedule_steps=0 over a 10-step run.
     sched_20 = read_config(
-        job_config(max_steps=10, scheduler_type="warmup_linear", warmup_steps=2, min_lr_ratio=0.1, lr_schedule_steps=20)
+        job_config(
+            max_steps=10, scheduler_type="warmup_linear", warmup_steps=2, min_lr_ratio=0.1, lr_schedule_steps=20
+        ),
+        has_dataset=True,
     ).run
     sched_10 = read_config(
-        job_config(max_steps=10, scheduler_type="warmup_linear", warmup_steps=2, min_lr_ratio=0.1, lr_schedule_steps=0)
+        job_config(max_steps=10, scheduler_type="warmup_linear", warmup_steps=2, min_lr_ratio=0.1, lr_schedule_steps=0),
+        has_dataset=True,
     ).run
     fn_20, fn_10 = lr_lambda(sched_20, total_steps=10), lr_lambda(sched_10, total_steps=10)
     assert fn_20(0) == pytest.approx(0.5) and fn_20(1) == pytest.approx(1.0)
@@ -360,7 +374,8 @@ def test_unsupported_parallelisms_and_cp_keys_refused_before_cpp_device_config(t
     """CP, FSDP, SP, MoE EP, multihost, and multi-device without parallelism raise ValueError before C++ DeviceConfig."""
     assert (
         read_config(
-            {**job_config(), "device_config": {"enable_cp": False, "cp_reuse_forward_kv": False}}
+            {**job_config(), "device_config": {"enable_cp": False, "cp_reuse_forward_kv": False}},
+            has_dataset=True,
         ).device.enable_cp
         is False
     )
@@ -379,22 +394,22 @@ def test_unsupported_parallelisms_and_cp_keys_refused_before_cpp_device_config(t
         ({"mesh_shape": [1, 2], "enable_ddp": True, "device_ids": []}, "expected 2"),
     ]:
         with expect_error(ValueError, pat):
-            read_config({**job_config(), "device_config": dc})
+            read_config({**job_config(), "device_config": dc}, has_dataset=True)
 
 
 def test_multi_rank_context_and_mpi_env_are_refused(monkeypatch, expect_error):
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 2)
     with expect_error(ValueError, "multi-rank distributed context"):
-        read_config(job_config())
+        read_config(job_config(), has_dataset=True)
 
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
     monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
     monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
     with expect_error(ValueError, "multi-rank distributed context"):
-        read_config(job_config())
+        read_config(job_config(), has_dataset=True)
     monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
-    assert read_config(job_config()).run.max_steps == 4
+    assert read_config(job_config(), has_dataset=True).run.max_steps == 4
 
 
 def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_splits(
@@ -466,7 +481,8 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
                 "amsgrad": np.bool_(True),
                 "param_groups": ({"modules": ("tok_emb",), "lr": np.float64(2e-4)},),
             },
-        )
+        ),
+        has_dataset=True,
     ).optimizer
     assert type(coerced["lr"]) is float and np.isclose(coerced["lr"], 1e-4)
     assert type(coerced["weight_decay"]) is float
@@ -496,18 +512,26 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda d: ("loaded", d))
     assert _hf_tokenizer(str(tok_dir)) == ("loaded", str(tok_dir))
 
-    # Unknown dataset / model / optimizer / loss fail before opening a device.
+    # Unknown dataset / model / optimizer / loss fail immediately in read_config() (zero I/O, zero device).
     cfg_bad_data = job_config(hf_dir)
     sft_block(cfg_bad_data)["data"] = {"provider": "unknown_data"}
+    with expect_error(ValueError, "no dataset provider named 'unknown_data'"):
+        read_config(cfg_bad_data)
     refused_before_device(
         cfg_bad_data, ValueError, "no dataset provider named 'unknown_data'", expect_error, dataset=None
     )
     cfg_bad_model = job_config(hf_dir)
     sft_block(cfg_bad_model)["model"] = {"provider": "unknown_model"}
+    with expect_error(ValueError, "no model provider named 'unknown_model'"):
+        read_config(cfg_bad_model, has_dataset=True)
     refused_before_device(cfg_bad_model, ValueError, "no model provider named 'unknown_model'", expect_error)
+    with expect_error(ValueError, "not an optimizer"):
+        read_config(job_config(hf_dir, optimizer={"type": "Lion", "lr": 1e-3}), has_dataset=True)
     refused_before_device(
         job_config(hf_dir, optimizer={"type": "Lion", "lr": 1e-3}), ValueError, "not an optimizer", expect_error
     )
+    with expect_error(ValueError, r"Unknown AdamW optimizer option\(s\): learning_rate"):
+        read_config(job_config(hf_dir, optimizer={"type": "AdamW", "learning_rate": 2.0e-5}), has_dataset=True)
     refused_before_device(
         job_config(hf_dir, optimizer={"type": "AdamW", "learning_rate": 2.0e-5}),
         ValueError,
@@ -516,6 +540,8 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     )
     cfg_bad_loss = job_config(hf_dir)
     sft_block(cfg_bad_loss)["loss"] = {"type": "focal"}
+    with expect_error(ValueError, "no loss named 'focal'"):
+        read_config(cfg_bad_loss, has_dataset=True)
     refused_before_device(cfg_bad_loss, ValueError, "no loss named 'focal'", expect_error)
 
     # Static placement checks reject bad embedding_placement BEFORE calling resolve_hf_dir (no Hub download).
@@ -531,10 +557,13 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     refused_before_device(cfg_qwen_place, ValueError, "only supported for 'llama' models", expect_error)
     monkeypatch.undo()
 
-    # TP head divisibility, tied-Llama auto-VocabParallel, and DP batch divisibility.
+    # TP head divisibility, tied-Llama auto-VocabParallel, and DP batch divisibility (checked at read_config()).
     bad_tp = {**job_config(hf_dir), "device_config": {"mesh_shape": [1, 4], "enable_tp": True}}
     refused_before_device(bad_tp, ValueError, "key/value heads must be divisible by TP size", expect_error)
-    tied_tp = read_config({**job_config(tied_hf_dir), "device_config": {"mesh_shape": [1, 2], "enable_tp": True}})
+    tied_tp = read_config(
+        {**job_config(tied_hf_dir), "device_config": {"mesh_shape": [1, 2], "enable_tp": True}},
+        has_dataset=True,
+    )
     from ttml.jobs.device import plan_mesh
     from ttml.jobs.model import build_model_provider
 
@@ -542,11 +571,15 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
         ttml.models.EmbeddingPlacement.VocabParallel
     )
     bad_dp = {**job_config(hf_dir, batch_size=3), "device_config": {"mesh_shape": [1, 2], "enable_ddp": True}}
+    with expect_error(ValueError, "must divide by the 2 data-parallel devices"):
+        read_config(bad_dp, has_dataset=True)
     refused_before_device(bad_dp, ValueError, "must divide by the 2 data-parallel devices", expect_error)
     bad_val_dp = {
         **job_config(hf_dir, batch_size=2, validation_batch_size=3),
         "device_config": {"mesh_shape": [1, 2], "enable_ddp": True},
     }
+    with expect_error(ValueError, "validation_batch_size.*must divide by the 2"):
+        read_config(bad_val_dp, has_dataset=True)
     refused_before_device(bad_val_dp, ValueError, "validation_batch_size.*must divide by the 2", expect_error)
     # Qwen3 refuses TP pre-device.
     qwen_tp = {**job_config(qwen3_hf_dir), "device_config": {"mesh_shape": [1, 2], "enable_tp": True}}
@@ -575,7 +608,7 @@ def test_registry_requires_strict_options_and_passes_parsed_block(hf_dir, regist
             super().__init__(settings, mesh)
 
     register_model_provider("sub_hf", _SubHf)
-    mesh = plan_mesh(read_config(job_config(hf_dir)).device)
+    mesh = plan_mesh(read_config(job_config(hf_dir), has_dataset=True).device)
     sub_default = ModelSettings(provider="sub_hf", name=str(hf_dir), max_sequence_length=32, options={})
     assert build_model_provider(sub_default, mesh).tag == "default_tag"
     sub_v1 = ModelSettings(provider="sub_hf", name=str(hf_dir), max_sequence_length=32, options={"tag": "v1"})
@@ -728,13 +761,17 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
 
     monkeypatch.setattr("ttml.trainers.SFTTrainer", _fake_sft_trainer)
 
+    import ttml.jobs as ttml_jobs
+
+    assert not hasattr(ttml_jobs, "LossContext")
+
     class _ScaleOpts(Block):
         scale: float = 2.5
 
     seen_loss_opts: list[Any] = []
     custom_fn = lambda logits, batch: None
 
-    def _scaled_loss(opts, ctx):
+    def _scaled_loss(opts):
         seen_loss_opts.append(opts)
         return custom_fn
 
@@ -754,7 +791,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
         precision={"master_dtype": "float32"},
     )
     sft_block(raw)["loss"] = {"type": "scaled"}
-    parsed = read_config(raw)
+    parsed = read_config(raw, has_dataset=True)
     built = BuiltModel(model=SimpleNamespace(), base=SimpleNamespace())
     ex = Examples(examples(4, seed=0), examples(2, seed=1), 2)
     mesh = plan_mesh(parsed.device)
@@ -773,7 +810,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     assert captured[-1]["compute_loss_func"] is None
 
     # A custom loss factory returning None raises TypeError.
-    def _returns_none(opts, ctx):
+    def _returns_none(opts):
         return None
 
     _returns_none.Options = EmptyOptions  # type: ignore[attr-defined]
@@ -1111,6 +1148,40 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         kb_train_job.train()
     kb_train_job.cleanup()
     assert alive_at_close == [(False, False)]
+
+    # Fused / specialized strategy returning PreparedRun(..., model_provider=None) skips model_provider.build().
+    seen_built: list[Any] = []
+
+    class _FusedStrategy:
+        name = "fused"
+        config_key = "fused_config"
+
+        def read_config(self, cfg):
+            return SimpleNamespace(strategy="fused")
+
+        def prepare(self, cfg, *, dataset=None):
+            from ttml.jobs import PreparedRun
+
+            return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
+
+        def build_trainer(self, prepared, built, callbacks):
+            seen_built.append(built)
+
+            class _FusedTrainer:
+                def train(_self):
+                    events.append("fused_train")
+
+            return _FusedTrainer()
+
+    register_strategy(_FusedStrategy())
+    events.clear()
+    fused_job = TrainingJob()
+    fused_job.setup({"training_config": {"fused_config": {}}})
+    assert fused_job.built is None and fused_job.model is None and fused_job.tokenizer is None
+    assert seen_built == [None]
+    fused_job.train()
+    fused_job.cleanup()
+    assert events == ["open", "fused_train", "close"]
 
 
 def test_import_ttml_jobs_stays_lightweight():

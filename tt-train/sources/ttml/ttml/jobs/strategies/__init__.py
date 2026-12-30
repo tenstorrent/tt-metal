@@ -35,7 +35,7 @@ class PreparedRun:
     config: Any
     seed: int
     mesh: "MeshPlan"
-    model_provider: Any
+    model_provider: Optional[Any] = None
     total_steps: Optional[int] = None
     state: Any = None  # strategy-owned payload passed to build_trainer (e.g. SFT Examples)
 
@@ -47,13 +47,14 @@ class JobStrategy(Protocol):
     config_key: str  # block under training_config that selects this strategy (e.g. "sft_config")
 
     def read_config(self, yaml_config: Mapping[str, Any]) -> Any:
-        """Parse and validate *yaml_config*; returned settings object must carry ``.strategy == self.name``."""
+        """Parse and run all zero-I/O, zero-device checks on *yaml_config*; returned settings must carry
+        ``.strategy == self.name``."""
         ...
 
     def prepare(self, config: Any, *, dataset: Any = None) -> PreparedRun:
         ...
 
-    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
+    def build_trainer(self, prepared: PreparedRun, built: Optional["BuiltModel"], callbacks: Sequence[Any]) -> Any:
         ...
 
 

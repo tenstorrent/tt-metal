@@ -136,7 +136,7 @@ class TrainingJob:
             self._failed_frames.clear()
             if not isinstance(config, Mapping):
                 raise ValueError(f"the config must be a mapping, got {config!r}")
-            parsed = read_config(config)
+            parsed = read_config(config, has_dataset=self._dataset is not None)
             self.config = parsed
             self._build(parsed)
         except BaseException as exception:
@@ -151,10 +151,12 @@ class TrainingJob:
         self.strategy = strategy
         prepared = strategy.prepare(config, dataset=self._dataset)
         self.strategy = prepared.strategy
-        self.tokenizer = getattr(prepared.model_provider, "tokenizer", None)
+        self.tokenizer = (
+            getattr(prepared.model_provider, "tokenizer", None) if prepared.model_provider is not None else None
+        )
         self.total_steps = prepared.total_steps
 
-        # Open the device mesh, ensure gradients are enabled, then build the model and trainer.
+        # Open the device mesh, ensure gradients are enabled, then build the model (when provided) and trainer.
         prepared.mesh.open()
         self._mesh = prepared.mesh
         self._mesh_open = True
@@ -162,7 +164,7 @@ class TrainingJob:
         self._prev_grad_mode = ctx.get_gradient_mode() if hasattr(ctx, "get_gradient_mode") else None
         ctx.set_gradient_mode(ttml.autograd.GradMode.ENABLED)
         set_seed(prepared.seed)
-        self.built = prepared.model_provider.build()
+        self.built = prepared.model_provider.build() if prepared.model_provider is not None else None
         self.trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
 
     # ── train ──

@@ -41,7 +41,7 @@ from .model import (
     register_model_provider,
 )
 from .strategies import JobStrategy, PreparedRun, register_strategy
-from .strategies.sft import LossContext, LossSettings, SFTSettings, register_loss
+from .strategies.sft import LossSettings, SFTSettings, register_loss
 
 __all__ = [
     "Block",
@@ -52,7 +52,6 @@ __all__ = [
     "InMemoryProvider",
     "JobCallback",
     "JobStrategy",
-    "LossContext",
     "LossSettings",
     "MeshPlan",
     "ModelProvider",

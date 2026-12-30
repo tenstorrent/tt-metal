@@ -161,9 +161,10 @@ class SFTSettings:
     strategy: str = "sft"
 
 
-def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
-    """The SFT run *yaml_config* describes, checked with no device: the shared blocks (``ttml.jobs.config``) and
-    ``sft_config``."""
+def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> SFTSettings:
+    """The SFT run *yaml_config* describes, fully validated with no I/O and no device: the shared blocks
+    (``ttml.jobs.config``), ``sft_config``, mesh batch divisibility, optimizer, loss, model options, and dataset
+    options (unless *check_dataset* is ``False`` for an injected ``TrainingJob(dataset=...)``)."""
     yaml_config = dict(yaml_config)
     tc = read_block(SFTTrainingBlock, training_block(yaml_config), "training_config")
     block = tc.sft_config
@@ -184,7 +185,7 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             use_rslora=block.lora.use_rslora,
             lora_dropout=block.lora.dropout,
         )
-    return SFTSettings(
+    settings = SFTSettings(
         model=ModelSettings(
             provider=block.model.provider,
             name=tc.model_source,
@@ -209,29 +210,22 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
         loss=block.loss,
         precision=dict(tc.precision) if tc.precision is not None else None,
     )
-
-
-@dataclass(frozen=True)
-class LossContext:
-    """What a loss factory gets besides its options."""
-
-    model: Any  # the model being trained, on the device
-    tokenizer: Any  # the model's tokenizer, or None
-    config: Any  # the strategy's parsed settings
+    validate_sft(settings, check_dataset=check_dataset)
+    return settings
 
 
 _LOSSES: Registry = Registry("loss", "loss.type")
 _TRAINER_DEFAULT_LOSS = object()
 
 
-def register_loss(name: str, factory: Callable[[Any, LossContext], Callable]) -> None:
-    """Provisional (see #71311): make ``loss: {type: <name>, options: {...}}`` train with
-    ``factory(options, context)``, where *options* is the parsed ``factory.Options`` block and the return value is
-    ``SFTTrainer``'s ``compute_loss_func`` ``(logits, batch) -> loss``."""
+def register_loss(name: str, factory: Callable[[Any], Callable]) -> None:
+    """Provisional (see #71311): make ``loss: {type: <name>, options: {...}}`` train with ``factory(options)``,
+    where *options* is the parsed ``factory.Options`` block and the return value is ``SFTTrainer``'s
+    ``compute_loss_func`` ``(logits, batch) -> loss``."""
     _LOSSES.register(name, factory)
 
 
-def _builtin_cross_entropy(options: EmptyOptions, context: LossContext) -> Any:
+def _builtin_cross_entropy(options: EmptyOptions) -> Any:
     """Select ``SFTTrainer``'s own default masked cross-entropy loss (no duplicate implementation)."""
     return _TRAINER_DEFAULT_LOSS
 
@@ -248,6 +242,22 @@ def check(config: SFTSettings) -> None:
     """The strategy's checks before a device opens: the loss is registered and its options match its schema."""
     if config.loss is not None:
         _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
+
+
+def validate_sft(config: SFTSettings, *, check_dataset: bool = True) -> "MeshPlan":
+    """Pure in-memory, zero-I/O, zero-device checks on a parsed :class:`SFTSettings`."""
+    mesh = plan_mesh(config.device)
+    mesh.check_batch(config.data.batch_size, "training_config.batch_size")
+    mesh.check_batch(
+        config.data.validation_batch_size,
+        "training_config.validation_batch_size (defaults to training_config.batch_size)",
+    )
+    check_optimizer(config.optimizer)
+    check(config)
+    check_model_options(config.model, f"{BLOCK}.model.options")
+    if check_dataset:
+        check_dataset_options(config.data, f"{BLOCK}.data.options")
+    return mesh
 
 
 def _pad_token_id(tokenizer: Any, *, vocab_size: Optional[int] = None) -> int:
@@ -311,8 +321,7 @@ def build_trainer(
     loss = None
     if config.loss is not None:
         parsed_loss_options = _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
-        context = LossContext(model=built.model, tokenizer=tokenizer, config=config)
-        loss = _LOSSES.get(config.loss.type)(parsed_loss_options, context)
+        loss = _LOSSES.get(config.loss.type)(parsed_loss_options)
         if loss is _TRAINER_DEFAULT_LOSS:
             loss = None
         elif not callable(loss):
@@ -347,18 +356,12 @@ class SFTStrategy:
     name = "sft"
     config_key = "sft_config"
 
-    def read_config(self, yaml_config: Mapping[str, Any]) -> SFTSettings:
-        return read_sft(yaml_config)
+    def read_config(self, yaml_config: Mapping[str, Any], *, has_dataset: bool = False) -> SFTSettings:
+        return read_sft(yaml_config, check_dataset=not has_dataset)
 
     def prepare(self, config: SFTSettings, *, dataset: Any = None) -> PreparedRun:
-        # Pure in-memory checks first so config/option typos fail before downloading checkpoints or loading data.
-        mesh = plan_mesh(config.device)
-        mesh.check_batch(config.data.batch_size, "training_config.batch_size")
-        check_optimizer(config.optimizer)
-        check(config)
-        check_model_options(config.model, f"{BLOCK}.model.options")
-        if dataset is None:
-            check_dataset_options(config.data, f"{BLOCK}.data.options")
+        # Pure in-memory checks (also run by read_config(); repeated here for direct prepare() callers).
+        mesh = validate_sft(config, check_dataset=dataset is None)
 
         # Resolve model and data (still with no device open).
         model = build_model_provider(config.model, mesh)
@@ -378,12 +381,7 @@ class SFTStrategy:
             vocab_size=vocab_size,
             max_sequence_length=config.model.max_sequence_length,
         )
-        if examples.validation is not None and len(examples.validation) > 0:
-            mesh.check_batch(
-                config.data.validation_batch_size,
-                "training_config.validation_batch_size (defaults to training_config.batch_size)",
-            )
-        elif config.run.eval_interval:
+        if not (examples.validation is not None and len(examples.validation) > 0) and config.run.eval_interval:
             logger.warning(
                 "training_config.eval_every is %d, but the data has no validation examples: the run won't validate",
                 config.run.eval_interval,
@@ -399,7 +397,9 @@ class SFTStrategy:
             state=examples,
         )
 
-    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
+    def build_trainer(self, prepared: PreparedRun, built: Optional["BuiltModel"], callbacks: Sequence[Any]) -> Any:
+        if built is None:
+            raise ValueError("SFTStrategy.build_trainer requires a built model")
         return build_trainer(
             prepared.config,
             built,

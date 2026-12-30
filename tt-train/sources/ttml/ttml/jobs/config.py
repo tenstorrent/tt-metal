@@ -499,9 +499,13 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     return device
 
 
-def read_config(yaml_config: Mapping[str, Any]) -> Any:
-    """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
-    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in)."""
+def read_config(yaml_config: Mapping[str, Any], *, has_dataset: bool = False) -> Any:
+    """The settings of the run *yaml_config* describes, fully validated with no I/O and no device (schema, mesh batch
+    divisibility, optimizer, loss, model options, and dataset options unless *has_dataset* is ``True``). Its
+    ``training_config`` selects a registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key``
+    (``sft_config`` is built in)."""
+    import inspect
+
     from .strategies import strategy_config_keys, strategy_for_block
 
     if not isinstance(yaml_config, Mapping):
@@ -513,7 +517,14 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
         raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
     strategy = strategy_for_block(block)
     if strategy is not None:
-        parsed = strategy.read_config(yaml_config)
+        if has_dataset:
+            params = inspect.signature(strategy.read_config).parameters
+            if "has_dataset" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                parsed = strategy.read_config(yaml_config, has_dataset=True)
+            else:
+                parsed = strategy.read_config(yaml_config)
+        else:
+            parsed = strategy.read_config(yaml_config)
         if getattr(parsed, "strategy", None) != strategy.name:
             raise ValueError(
                 f"strategy {strategy.name!r}.read_config() must return settings with .strategy == {strategy.name!r}, "
