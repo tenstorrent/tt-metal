@@ -313,7 +313,8 @@ case "${MODEL}" in
       GLM_CACHE="/mnt/weka/model-cache/scratch/zai-org/${CACHE}-Cache/${CACHE}-Cache-prefill"
       GLM_CACHE="${PREFILL_TTNN_CACHE:-${TT_GLM54_PREFILL_TTNN_CACHE:-${GLM_CACHE}}}"
       PP_CACHE_DIR="${GLM_CACHE}/${CACHE_KEY}_bh_16dev/4x4"
-      PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
+      # As many 1M slots as fit in the DRAM of the last stage, which also holds MTP: 42 run out of memory.
+      PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-41}
       # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
       # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
       RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
