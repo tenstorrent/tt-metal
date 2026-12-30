@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
-"""SFPU: an op on each tile in Dest, between the copy into Dest and the pack.
+"""SFPU: an op on each tile in Dest, between the copy into Dest and the pack,
+or on each tile in SrcS, between the unpack to SrcS and the pack from it.
 
 Each op is a transcription of a kernel's SFPU instructions. With
 ``SfpuModel.Granular`` it drives the Vector Unit of the data-transfer blocks
@@ -11,7 +12,7 @@ the instructions.
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -31,15 +32,19 @@ from ...data_transfer_blocks.units.sfpu import (
     Dst,
     EnccMod1,
     GtMod1,
+    IaddMod1,
     MadMod1,
     Mod0,
     MovMod1,
     NonlinearMod1,
     RoundingMode,
+    SfpuReg,
+    SrcSBank,
     StochRndMod1,
     VectorUnit,
+    to_fp16_toward_zero,
 )
-from ..chain import Chain, Dest, In, Out, Reg, Registers, Slot, Step
+from ..chain import Chain, Dest, In, Out, Reg, Registers, Slot, SrcS, Step
 from ..golden import FoldLayout, Golden, OpConfig, SfpuModel
 
 if TYPE_CHECKING:
@@ -75,11 +80,19 @@ _SFP_ROWS = 2
 _PASSES_PER_FACE = MAX_FACE_R_DIM // _SFP_ROWS
 
 # LReg numbers.
-_L0, _L1, _L2, _L3, _ZERO, _PRGM0 = 0, 1, 2, 3, 9, 12
+_L0, _L1, _L2, _L3, _ZERO, _ONE, _PRGM0 = 0, 1, 2, 3, 9, 10, 12
+
+# The SrcS pipeline's slots, by SrcsLayout in ckernel_sfpu_srcs.h. A slice of
+# a tile is 8 rows, or 4 of a 32-bit format, and one SrcS bank holds three:
+# the inputs in slots 0 and 1 and the output in slot 2.
+_SRCS_OUT = SrcS(2)
+_SRCS_SLICE_ROWS_16_BIT = 8
+_SRCS_SLICE_ROWS_32_BIT = 4
 
 # The load and store modes of the formats each has one for.
 _MEMORY_MODE = {
     DataFormat.Float32: Mod0.FP32,
+    DataFormat.Float16: Mod0.FP16,
     DataFormat.Float16_b: Mod0.BF16,
     DataFormat.Int32: Mod0.INT32,
     DataFormat.Int16: Mod0.INT16,
@@ -134,6 +147,53 @@ def _start(
     vu = blocks.sfpu_vector_unit(dst, passes)
     harness_boot(vu)
     return dst, vu, torch.arange(passes) * _SFP_ROWS
+
+
+def _srcs_slice_rows(srcs_format: DataFormat) -> int:
+    """The rows of one slice of a tile in SrcS."""
+    if srcs_format in DEST_32_BIT_FORMATS:
+        return _SRCS_SLICE_ROWS_32_BIT
+    return _SRCS_SLICE_ROWS_16_BIT
+
+
+def _start_srcs(
+    blocks: "DataTransferBlocks",
+    inputs: Sequence[torch.Tensor],
+    srcs_format: DataFormat,
+) -> Tuple[SrcSBank, VectorUnit, Callable[[SrcS], torch.Tensor]]:
+    """A SrcS holding the input tiles in their slots, a booted Vector Unit
+    with one pass per two rows of a slice, and the SrcS address of each pass
+    in a slot.
+
+    Slice s of a tile is in bank s, and its pass i is at row 2 * i of the
+    slot, as the op's loop walks one slice.
+    """
+    slice_rows = _srcs_slice_rows(srcs_format)
+    slices, remainder = divmod(inputs[0].numel(), slice_rows * SrcSBank.COLUMNS)
+    if remainder:
+        raise ValueError(
+            f"{inputs[0].numel()} datums are not whole {slice_rows}-row SrcS slices"
+        )
+    srcs = blocks.sfpu_srcs(slices, srcs_format)
+    for slot, values in enumerate(inputs):
+        srcs.write_values(values, slot * slice_rows, slice_rows)
+    passes_per_slice = slice_rows // _SFP_ROWS
+    passes = slices * passes_per_slice
+    vu = blocks.sfpu_vector_unit(blocks.sfpu_dst(), passes, srcs)
+    harness_boot(vu)
+    _config_reset(vu)
+    step = (torch.arange(passes) % passes_per_slice) * _SFP_ROWS
+
+    def addr(slot: SrcS) -> torch.Tensor:
+        return slot.slot * slice_rows + step
+
+    return srcs, vu, addr
+
+
+def _read_srcs_out(srcs: SrcSBank) -> torch.Tensor:
+    """The output slot of every slice, as one tile."""
+    slice_rows = _srcs_slice_rows(srcs.format)
+    return srcs.read_values(_SRCS_OUT.slot * slice_rows, slice_rows)
 
 
 @dataclass(frozen=True)
@@ -426,11 +486,14 @@ class Fill:
 def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
     """The values as a Dest holding `dest_format` keeps them.
 
-    A Float16_b keeps the top 16 bits of an fp32, which truncates. An integer
-    that does not fit is refused, as the kernels never store one.
+    A Float16_b keeps the top 16 bits of an fp32, which truncates, and a
+    Float16 narrows toward zero too. An integer that does not fit is refused,
+    as the kernels never store one.
     """
     if dest_format == DataFormat.Float32:
         return values.to(torch.float32)
+    if dest_format == DataFormat.Float16:
+        return to_fp16_toward_zero(values)
     if dest_format == DataFormat.Float16_b:
         bits = values.to(torch.float32).contiguous().view(torch.int32)
         return (bits & ~0xFFFF).view(torch.float32).to(torch.bfloat16)
@@ -446,11 +509,14 @@ def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Te
 
 @dataclass(frozen=True)
 class Square:
-    """``calculate_square``, x * x in place on one Dest tile.
+    """``calculate_square``, x * x in place on one Dest tile, or
+    ``op::Square`` from one SrcS slot to another.
 
-    It loads and stores in mode SRCB, in the format Dest holds, and is
-    modelled for a Float32 or Float16_b Dest.
+    On Dest it loads and stores in mode SRCB, in the format Dest holds. Either
+    way it is modelled for Float32 and Float16_b.
     """
+
+    inputs: ClassVar[int] = 1
 
     @property
     def runs_on_sfpu(self) -> bool:
@@ -484,6 +550,27 @@ class Square:
         vu.sfpstore(_L0, Mod0.SRCB, addr)
         return dst.read_values(dest_format, dest_values.numel())
 
+    def apply_srcs(
+        self,
+        blocks: "DataTransferBlocks",
+        inputs: Sequence[torch.Tensor],
+        srcs_format: DataFormat,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The square of the tile in SrcS slot 0, as the output slot holds it.
+        The loads and stores name the format SrcS holds."""
+        (values,) = inputs
+        if srcs_format not in _FLOAT_FORMATS:
+            raise ValueError(f"a square of a {srcs_format} SrcS is not modelled")
+        if model == SfpuModel.Simplified:
+            return self._simplified(values, srcs_format)
+        srcs, vu, addr = _start_srcs(blocks, inputs, srcs_format)
+        mode = _MEMORY_MODE[srcs_format]
+        vu.sfpload(_L0, mode, addr(SrcS(0)), SfpuReg.SRCS)
+        vu.sfpmul(_L0, _L0, _ZERO, _L0, MadMod1(0))
+        vu.sfpstore(_L0, mode, addr(_SRCS_OUT), SfpuReg.SRCS)
+        return _read_srcs_out(srcs)
+
     @staticmethod
     def _simplified(dest_values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
         """x * x, rounded once to fp32. A denormal input is zero, and so is a
@@ -496,13 +583,74 @@ class Square:
         return _simplified_store(product, dest_format)
 
 
+@dataclass(frozen=True)
+class Add:
+    """``op::Add<>`` on SrcS, in0 + in1: one SFPADD of two floats, or a
+    wrapping add of two Int32s.
+
+    Int32 SrcS holds sign-magnitude values, so the kernel casts each input to
+    two's complement before the add and the sum back after it. The cast back
+    has no -2**31, which it saturates to -(2**31 - 1). The default rounding
+    leaves a float sum to the store, which truncates it in a 16-bit SrcS.
+    """
+
+    inputs: ClassVar[int] = 2
+
+    def apply_srcs(
+        self,
+        blocks: "DataTransferBlocks",
+        inputs: Sequence[torch.Tensor],
+        srcs_format: DataFormat,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The sum of the tiles in SrcS slots 0 and 1, as the output slot
+        holds it."""
+        if srcs_format not in _FLOAT_FORMATS | {DataFormat.Float16, DataFormat.Int32}:
+            raise ValueError(f"an add of a {srcs_format} SrcS is not modelled")
+        if model == SfpuModel.Simplified:
+            return self._simplified(inputs, srcs_format)
+        srcs, vu, addr = _start_srcs(blocks, inputs, srcs_format)
+        mode = _MEMORY_MODE[srcs_format]
+        vu.sfpload(_L0, mode, addr(SrcS(0)), SfpuReg.SRCS)
+        vu.sfpload(_L1, mode, addr(SrcS(1)), SfpuReg.SRCS)
+        if srcs_format == DataFormat.Int32:
+            vu.sfpcast(_L0, _L0, CastMod1.SM32_TO_INT32)
+            vu.sfpcast(_L1, _L1, CastMod1.SM32_TO_INT32)
+            vu.sfpiadd(0, _L0, _L1, IaddMod1.CC_NONE)
+            vu.sfpcast(_L1, _L0, CastMod1.INT32_TO_SM32)
+        else:
+            vu.sfpadd(_ONE, _L0, _L1, _L0, MadMod1(0))
+        vu.sfpstore(_L0, mode, addr(_SRCS_OUT), SfpuReg.SRCS)
+        return _read_srcs_out(srcs)
+
+    @staticmethod
+    def _simplified(
+        inputs: Sequence[torch.Tensor], srcs_format: DataFormat
+    ) -> torch.Tensor:
+        """a + b. A float sum is rounded once to fp32, with a denormal input
+        or result taken as zero. An Int32 sum wraps, and -2**31 saturates."""
+        a, b = (values.to(torch.float64) for values in inputs)
+        if srcs_format == DataFormat.Int32:
+            total = torch.remainder(a + b + 2.0**31, 2.0**32) - 2.0**31
+            return _simplified_store(total.clamp(min=-(2**31 - 1)), srcs_format)
+        a, b = (torch.where(x.abs() < 2.0**-126, 0.0, x) for x in (a, b))
+        total = (a + b).to(torch.float32)
+        total = torch.where(total.abs() < 2.0**-126, 0.0, total)
+        return _simplified_store(total, srcs_format)
+
+
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square]
+SfpuOp = Union[Typecast, Fill, Square, Add]
+
+#: The ops `SfpuGolden` runs on SrcS, and the ones it runs on Dest.
+_SRCS_OPS = (Square, Add)
+_DEST_OPS = (Typecast, Fill, Square)
 
 
 class SfpuGolden(Golden):
-    """An SFPU op on each tile, between the copy into Dest and the pack, as
-    the SFPU test kernels run it."""
+    """An SFPU op on each tile, between the copy into Dest and the pack, or
+    between the unpack to SrcS and the pack from it, as the SFPU test kernels
+    run it."""
 
     op_name = "sfpu"
 
@@ -513,13 +661,29 @@ class SfpuGolden(Golden):
         blocks=None,
         *,
         unpack_to_dest: bool = True,
+        unpack_to_srcs: bool = False,
     ):
-        """`op` runs on every tile in Dest. `unpack_to_dest` is the harness's
-        flag: True unpacks each tile straight to Dest, and False unpacks it to
-        SrcA and MOVs it to Dest, as the kernel's A2D datacopy does."""
+        """`op` runs on every tile. `unpack_to_dest` and `unpack_to_srcs` are
+        the harness's flags. `unpack_to_srcs` unpacks each operand's tile to
+        SrcS, where the op runs and the packer reads it. Otherwise the op
+        runs on Dest, which `unpack_to_dest` unpacks each tile straight to,
+        and which False reaches through SrcA and a MOV, as the kernel's A2D
+        datacopy does."""
         super().__init__(arch, blocks)
+        modelled = _SRCS_OPS if unpack_to_srcs else _DEST_OPS
+        if not isinstance(op, modelled):
+            where = "SrcS" if unpack_to_srcs else "Dest"
+            raise ValueError(f"{type(op).__name__} on {where} is not modelled")
         self.op = op
         self.unpack_to_dest = unpack_to_dest
+        self.unpack_to_srcs = unpack_to_srcs
+
+    def operand_geometry(self, geometry: Geometry) -> Geometry:
+        """Slices for SrcS. Only an MX buffer lays them out differently from
+        tiles, and it lands in SrcS as Float16_b, so in 16-bit slices."""
+        if not self.unpack_to_srcs:
+            return geometry
+        return geometry.but(use_srcs=True, dest_acc=False)
 
     def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
@@ -533,6 +697,8 @@ class SfpuGolden(Golden):
         return super().output_tile_count(layout, operand_tiles)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
+        if self.unpack_to_srcs:
+            return self._srcs_chain(cfg)
         # The packer reads what the op leaves in Dest.
         pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
         chain = Chain()
@@ -574,5 +740,50 @@ class SfpuGolden(Golden):
             writes=(slot,),
         )
 
+    def _srcs_chain(self, cfg: OpConfig) -> Chain:
+        """Per tile, each operand unpacked to its SrcS slot, the op, and the
+        pack of the output slot."""
+        srcs_format = self.blocks.srcs_format(
+            cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS
+        )
+        chain = Chain()
+        for tile in range(cfg.output_tiles):
+            for slot in range(self.op.inputs):
+                chain.then(
+                    self.l1_to_srcS(
+                        cfg, source=In(slot, tile), into=SrcS(slot), index=slot
+                    )
+                )
+            chain.then(self.sfpu_on_srcs(cfg, srcs_format))
+            chain.then(self.srcs_to_l1(cfg, srcs_format, into=Out(tile)))
+        return chain
 
-__all__ = ["Fill", "SfpuGolden", "SfpuOp", "Square", "Typecast", "harness_boot"]
+    def sfpu_on_srcs(self, cfg: OpConfig, srcs_format: DataFormat) -> Step:
+        """The op, from the SrcS input slots to the output slot."""
+        inputs = tuple(SrcS(slot) for slot in range(self.op.inputs))
+
+        def run(regs: Registers) -> None:
+            regs[_SRCS_OUT] = self.op.apply_srcs(
+                self.blocks,
+                [regs[slot] for slot in inputs],
+                srcs_format,
+                cfg.sfpu_model,
+            )
+
+        return Step(
+            f"{type(self.op).__name__.lower()}({_SRCS_OUT})",
+            run,
+            reads=inputs,
+            writes=(_SRCS_OUT,),
+        )
+
+
+__all__ = [
+    "Add",
+    "Fill",
+    "SfpuGolden",
+    "SfpuOp",
+    "Square",
+    "Typecast",
+    "harness_boot",
+]
