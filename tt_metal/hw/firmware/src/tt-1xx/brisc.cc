@@ -123,7 +123,11 @@ uint32_t traceCount __attribute__((used));
 void enable_power_management() {
     // Mask and Hyst taken from tb_tensix math_tests
     uint32_t pm_mask = 0xFFFF;
+#ifdef ARCH_BLACKHOLE
+    uint32_t pm_hyst = 2;  // ARC firmware 19.17.2's value
+#else
     uint32_t pm_hyst = 32;
+#endif
 
 #ifdef ARCH_BLACKHOLE
     uint32_t hyst_val = pm_hyst;
@@ -148,9 +152,8 @@ void enable_power_management() {
     }
 
 #ifdef ARCH_BLACKHOLE
-    /*FIXME: need to deal with srcb ctrl bit not fitting in 16 bits. For  */
-    /*now just always turn it on */
-    *((volatile uint32_t*)RISCV_DEBUG_REG_CG_CTRL_EN) = 0x10000 | (pm_mask);
+    // Enable every Tensix clock gater, as ARC firmware 19.17.2 does at boot.
+    *((volatile uint32_t*)RISCV_DEBUG_REG_CG_CTRL_EN) = 0xFFFFFFFF;
 #else
     // core.ex_setc16(CG_CTRL_EN_Hyst_ADDR32, command_data[1] >> 16, instrn_buf[0]);
     core.ex_setc16(CG_CTRL_EN_Regblocks_ADDR32, pm_mask, instrn_buf[0]);
@@ -402,8 +405,13 @@ void device_setup() {
 
     volatile tt_reg_ptr uint32_t* cfg_regs = core.cfg_regs_base(0);
 
-    // FIXME MT: enable later
-    // enable_power_management();
+#if defined(ARCH_BLACKHOLE)
+    // ARC firmware 19.17 enables the Tensix clock gaters at boot; older bundles (seen on 19.13.1) leave them off
+    // after a reset, which costs about 18 W per idle chip. Enable them here only when firmware has not.
+    if (*((volatile uint32_t*)RISCV_DEBUG_REG_CG_CTRL_EN) == 0) {
+        enable_power_management();
+    }
+#endif
 
 #ifdef ARCH_BLACKHOLE
     // Disable DEST CG
