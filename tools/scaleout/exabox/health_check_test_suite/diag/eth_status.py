@@ -671,18 +671,36 @@ def _counter_checks(
     many_links = [l for k, l in at_threshold if k not in flapping]
     many = [f"{where(l)}: {l.retrain} since the last reset" for l in many_links]
     flap = [f"{where(now[k])}: {n}x" for k, n in sorted(flapping.items())]
-    retrain_findings = _findings(
-        FAIL,
-        [
-            f"{where(now[k])}: retrained {n}x during the check, the link is flapping"
-            for k, n in sorted(flapping.items())
-        ],
-    ) + _findings(WARN, [f"{where(l)}: {l.retrain} retrains since the last reset" for l in many_links])
+    # A reset of the other host makes its links retrain here too, so on those a retrain is only a WARN.
+    flap_outside = [k for k in sorted(flapping) if now[k].peer == OUTSIDE]
+    retrain_findings = (
+        _findings(
+            FAIL,
+            [
+                f"{where(now[k])}: retrained {n}x during the check, the link is flapping"
+                for k, n in sorted(flapping.items())
+                if k not in flap_outside
+            ],
+        )
+        + _findings(
+            WARN,
+            [
+                f"{where(now[k])}: retrained {flapping[k]}x during the check, the link leads to another host, which may "
+                "have been reset"
+                for k in flap_outside
+            ],
+        )
+        + _findings(WARN, [f"{where(l)}: {l.retrain} retrains since the last reset" for l in many_links])
+    )
     if not any(l.retrain is not None for l in now.values()):
         status, details = SKIP, "check_eth_status reported no retrain counts"
     elif flap:
-        status = FAIL
-        details = f"{len(flap)} link(s) retrained during the check, they are flapping: {_listing(flap)}"
+        status = FAIL if len(flap) > len(flap_outside) else WARN
+        details = (
+            f"{len(flap)} link(s) retrained during the check, they are flapping"
+            + (f" ({len(flap_outside)} to another host, which may have been reset: WARN)" if flap_outside else "")
+            + f": {_listing(flap)}"
+        )
     elif many:
         status = WARN
         details = f"{len(many)} link(s) with >= {RETRAIN_WARN_TOTAL} retrains since the last reset: {_listing(many)}"

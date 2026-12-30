@@ -254,6 +254,16 @@ class TestEveryPortListed(unittest.TestCase):
         self.assertEqual(c.status, WARN)
         self.assertIn("QSFP-DD port 7: link down", c.details)
 
+    def test_retrain_during_the_check_fails_only_inside_this_host(self):
+        inside, outside = (1, 5, 2), (1, 1, 8)
+        for lanes, expected in (((outside,), WARN), ((inside,), FAIL), ((inside, outside), FAIL)):
+            second = self.rows(overrides={lane: {"Retrain Count": "1"} for lane in lanes})
+            c = judge(self.rows(), second)["eth_status_retrains"]
+            self.assertEqual(c.status, expected)
+            self.assertEqual(len(c.data["findings"]), len(lanes))
+        self.assertIn("1 to another host, which may have been reset: WARN", c.details)
+        self.assertEqual([f["status"] for f in c.data["findings"]], [FAIL, WARN])
+
     def test_descriptor_that_cables_links_to_other_hosts(self):
         self.assert_all_pass(judge(self.rows(), self.rows(), cabled=CABLED_TO_OTHER_HOSTS))
         dead = self.rows(drop={(1, asic, ch) for asic, ch in UBB_ETH_PORTS["QSFP_DD", 7]})

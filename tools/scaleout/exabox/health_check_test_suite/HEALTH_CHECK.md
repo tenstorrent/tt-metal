@@ -720,7 +720,7 @@ cabled alike.
 | Uncorrected FEC codewords, per link | ≥ 10/s | ≥ 100/s: the link corrupts data |
 | Same, when only one read came back | ≥ 1,000,000 since the last reset | — |
 | CRC errors (bad frames), per link | ≥ 1/s | — |
-| Retrains | ≥ 3 since the last reset | any during the check: the link is flapping |
+| Retrains | ≥ 3 since the last reset, or any during the check on a link to another host | any during the check on a link inside this host: the link is flapping |
 | ERR_STAT | any latched bit | — |
 
 ### Not checked here
@@ -1252,7 +1252,7 @@ for how they are taken and the thresholds. Links are named
 | `eth_status_port_state` | No port reports `Unknown`, `Invalid` or `Unsupported FW` | **WARN** |
 | `eth_status_fec_uncorrected` | Uncorrected FEC codewords per link between the reads | **FAIL** ≥ 100/s, **WARN** ≥ 10/s; on one read, **WARN** ≥ 1,000,000 since the last reset |
 | `eth_status_crc_errors` | CRC errors per link between the reads | **WARN** ≥ 1/s. **SKIP** on one read. |
-| `eth_status_retrains` | No link retrained during the check | **FAIL** when one did; **WARN** at ≥ 3 since the last reset |
+| `eth_status_retrains` | No link retrained during the check | **FAIL** when one inside this host did; **WARN** when one to another host did, as a reset of that host causes it too, and at ≥ 3 since the last reset |
 | `eth_status_err_stat` | No latched ETH_CTRL error | **WARN** |
 | `eth_status_builtin_links` | All 208 built-in eth cores (board traces, cable cartridges (CC)) linked | **FAIL**, naming port and lane, and whether it is a trace or a linking board |
 | `eth_status_cable_lanes` | No QSFP port with only part of its lanes linked | **FAIL** — the cable is there and part of it is dead |
