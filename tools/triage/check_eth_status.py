@@ -24,8 +24,8 @@ Description:
     reported Down, as a warning where a link is expected. On Blackhole, a core base firmware released to metal
     reads Released instead unless a fabric router is running its main loop there, since nothing else writes the
     heartbeat on such a core.
-    A link that is down on a port expected to be up is an error, and so is an uncorrected codeword on any link that
-    is up, counted since the last reset. The other counters are reported but never flagged.
+    A link that is down on a port expected to be up is an error. A link that is up with uncorrected codewords since
+    the last reset gets a warning. The other counters are reported but never flagged.
     Cores running eth firmware older than UMD supports show raw values only, with no checks.
 
 Owner:
@@ -139,11 +139,9 @@ class EthCore(ABC):
             no_signal = row.port_status == "Down" and row.training == NO_SIGNAL_TRAINING and not link_up
             if not (link_up and trained) and not unused and not no_signal:
                 log_warning_location(self.location, "Eth link is down or not trained")
-        if link_up:
-            log_check_location(
-                self.location,
-                not row.uncorrected_codewords,
-                f"Eth link has {row.uncorrected_codewords} uncorrected codewords since the last reset",
+        if link_up and row.uncorrected_codewords:
+            log_warning_location(
+                self.location, f"Eth link has {row.uncorrected_codewords} uncorrected codewords since the last reset"
             )
 
     def get_results(self, link_expected: bool) -> EthCoreCheckData:
