@@ -4,6 +4,8 @@
 
 from .grpo_trainer import (
     ROLLOUT_BACKENDS,
+    AdapterReloadWeightSyncConfig,
+    DisaggregatedWeightSyncConfig,
     GRPOConfig,
     GRPOMonitor,
     GRPOTrainer,
@@ -24,7 +26,6 @@ from .grpo_trainer import (
     save_checkpoint,
     upload_micro_advantages,
 )
-from .peft_export import export_peft_adapter, resolve_lora_targets
 from .rollout_batch_source import (
     InProcessRolloutBatchSource,
     RolloutBatchSource,

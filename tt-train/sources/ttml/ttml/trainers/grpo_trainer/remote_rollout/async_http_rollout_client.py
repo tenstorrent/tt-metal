@@ -6,14 +6,16 @@
 
 Plugs directly into :class:`AsyncRemoteRolloutBatchSource` and
 :func:`~ttml.trainers.grpo_trainer.grpo_ttml_model.push_weights` without
-duplicating staleness filtering, sync cadence, batch validation, HTTP
-generation codecs, or pause/commit/flush/resume recovery logic:
+duplicating staleness filtering, sync cadence, batch slicing, batch validation,
+reward scoring, HTTP generation codecs, or pause/commit/flush/resume recovery
+logic:
 
-1. **Credit-gated rollout producer thread**: generates and scores batches via
-   :class:`HttpRolloutClient` into a bounded ``queue.Queue``. A semaphore of
-   size ``rollout_queue_capacity`` gates batch generation so the producer only
-   starts a batch when queue space is available (no wasted generation or
-   uncounted drops).
+1. **Credit-gated rollout producer thread**: wraps :class:`HttpRolloutClient`
+   in a thin :class:`_HttpRolloutSampler` adapter and drives
+   ``itertools.chain.from_iterable(itertools.repeat(InProcessRolloutBatchSource(...)))``
+   into a bounded ``queue.Queue``. A semaphore of size ``rollout_queue_capacity``
+   gates each batch so the producer only starts a batch when queue space is
+   available (no wasted generation or uncounted drops).
 2. **Overlapped single-slot weight streaming**:
    - The initial push (before training begins) completes synchronously before
      starting the rollout producer so the worker never generates on
@@ -23,10 +25,22 @@ generation codecs, or pause/commit/flush/resume recovery logic:
      then spawn a background thread that streams into receiver ``slot 0`` while
      the worker continues generating from its model weight buffers, followed by
      ``HttpRolloutClient._pause_commit_flush_resume(..., dst_slot=0)``.
+
+Async worker contract:
+  Because ``/generate`` requests run concurrently with background weight pushes,
+  ``min(logical_versions)`` is only a sound staleness bound when no single
+  response mixes tokens from two weight versions under the newer version tag.
+  Workers serving ``http_remote_async`` **must** either:
+  - Drain all running ``/generate`` requests to quiescence inside
+    ``POST /pause_generation`` before returning (so ``/commit_weights`` and
+    ``/flush_cache`` never overlap an active decode), **or**
+  - If weights are swapped mid-request, re-prefill the sequence and report the
+    request's **first-token** (start-of-request) ``weight_version``.
 """
 
 from __future__ import annotations
 
+import itertools
 import logging
 import queue
 import threading
@@ -36,14 +50,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ttml.common.utils import repeat_interleave
 
-from ..grpo_trainer import RolloutBatch
-from ..rollout_batch_source import (
-    ScoredRolloutBatch,
-    pad_logprobs,
-    pad_loss_mask,
-    score_rollout,
-    validate_rollout_batch,
-)
+from ..grpo_trainer import RolloutBatch, RolloutSampler
+from ..rollout_batch_source import InProcessRolloutBatchSource, ScoredRolloutBatch, pad_logprobs, pad_loss_mask
 from .http_rollout_client import HttpRolloutClient, HttpSyncStats
 
 logger = logging.getLogger(__name__)
@@ -58,6 +66,46 @@ class AsyncHttpSyncStats(HttpSyncStats):
     prev_join_s: float = 0.0
     trainer_block_s: float = 0.0
     overlapped: bool = True
+
+
+class _HttpRolloutSampler(RolloutSampler):
+    """Thin :class:`RolloutSampler` adapter over :class:`HttpRolloutClient` for async production."""
+
+    def __init__(
+        self,
+        http_client: HttpRolloutClient,
+        *,
+        num_generations: int,
+        max_completion_length: int,
+    ) -> None:
+        self._http_client = http_client
+        self._num_generations = num_generations
+        self._max_completion_length = max_completion_length
+
+    def generate(self, prompts: List[List[int]]) -> RolloutBatch:
+        completions, token_logprobs, version, loss_mask = self._http_client.remote_generate(
+            prompts,
+            check_version_match=False,
+            daemon_threads=True,
+        )
+        repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
+        padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
+        padded_mask = None if loss_mask is None else pad_loss_mask(completions, loss_mask, self._max_completion_length)
+        return RolloutBatch(
+            prompts=repeated_prompts,
+            completions=completions,
+            logprobs=padded_lps,
+            weight_version=version,
+            loss_mask=padded_mask,
+            rewards=getattr(self._http_client, "last_batch_rewards", None),
+        )
+
+    @property
+    def weight_version(self) -> int:
+        return self._http_client._last_logical_version
+
+    def update_weights(self, weights: Any, *, version: int) -> None:
+        return None
 
 
 class AsyncHttpRolloutClient:
@@ -97,13 +145,27 @@ class AsyncHttpRolloutClient:
             raise ValueError(f"max_completion_length must be an int >= 1, got {max_completion_length!r}")
 
         self._http_client = http_client
-        self._prompts = prompts
-        self._extra_columns = extra_columns
         self._batch_prompts = batch_prompts
-        self._tokenizer = tokenizer
-        self._reward_funcs = reward_funcs
         self._num_generations = num_generations
         self._max_completion_length = max_completion_length
+        self._sampler = _HttpRolloutSampler(
+            http_client,
+            num_generations=num_generations,
+            max_completion_length=max_completion_length,
+        )
+        # Drop any trailing partial batch so every wrapped epoch yields full `batch_prompts` slices.
+        full_len = (len(prompts) // batch_prompts) * batch_prompts
+        self._batch_source = InProcessRolloutBatchSource(
+            sampler=self._sampler,
+            prompts=prompts[:full_len],
+            extra_columns={k: list(v[:full_len]) for k, v in extra_columns.items()},
+            batch_prompts=batch_prompts,
+            tokenizer=tokenizer,
+            reward_funcs=reward_funcs,
+            num_generations=num_generations,
+            max_completion_length=max_completion_length,
+        )
+        self._has_prompts = full_len >= batch_prompts
 
         self._initial_pushed: bool = False
         self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=rollout_queue_capacity)
@@ -118,25 +180,6 @@ class AsyncHttpRolloutClient:
         self.sync_history: List[AsyncHttpSyncStats] = []
         self._closed = False
 
-    def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
-        completions, token_logprobs, version, token_masks = self._http_client.remote_generate(
-            prompts,
-            check_version_match=False,
-            daemon_threads=True,
-        )
-        repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
-        padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
-        padded_mask = (
-            pad_loss_mask(completions, token_masks, self._max_completion_length) if token_masks is not None else None
-        )
-        return RolloutBatch(
-            prompts=repeated_prompts,
-            completions=completions,
-            logprobs=padded_lps,
-            weight_version=version,
-            loss_mask=padded_mask,
-        )
-
     def _start_producer_if_needed(self) -> None:
         if self._producer_thread is not None or self._stop_event.is_set():
             return
@@ -148,12 +191,10 @@ class AsyncHttpRolloutClient:
         self._producer_thread.start()
 
     def _produce_loop(self) -> None:
-        n = self._batch_prompts
-        num_prompts = len(self._prompts)
-        if num_prompts < n:
+        if not self._has_prompts:
             self._queue.put(None)
             return
-        cursor = 0
+        batches = itertools.chain.from_iterable(itertools.repeat(self._batch_source))
         try:
             while not self._stop_event.is_set():
                 if not self._slots.acquire(timeout=_POLL_INTERVAL_S):
@@ -162,36 +203,10 @@ class AsyncHttpRolloutClient:
                     self._slots.release()
                     break
 
-                start = cursor
-                cursor = (cursor + n) % num_prompts
-                if start + n > num_prompts:
-                    start = 0
-                    cursor = n % num_prompts
-                prompts = [list(p) for p in self._prompts[start : start + n]]
-                extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
-
-                t0 = time.perf_counter()
-                rollout = self._generate_batch(prompts, extra)
-                generation_time_s = time.perf_counter() - t0
+                scored = next(batches)
                 if self._stop_event.is_set():
                     self._slots.release()
                     break
-
-                validate_rollout_batch(
-                    rollout,
-                    num_prompts=len(prompts),
-                    num_generations=self._num_generations,
-                    max_completion_length=self._max_completion_length,
-                )
-                scored = score_rollout(
-                    rollout,
-                    prompts,
-                    extra,
-                    tokenizer=self._tokenizer,
-                    reward_funcs=self._reward_funcs,
-                    num_generations=self._num_generations,
-                    generation_time_s=generation_time_s,
-                )
                 self._queue.put(scored)
         except BaseException as exc:  # noqa: BLE001
             if not self._stop_event.is_set():
@@ -238,6 +253,49 @@ class AsyncHttpRolloutClient:
                 return None
             self._slots.release()
             return scored
+
+    @property
+    def uses_adapter_reload(self) -> bool:
+        return self._http_client.uses_adapter_reload
+
+    def send_model_weights(self, model: Any, *, version: int) -> None:
+        """Export a LoRA adapter on the trainer thread and reload it on the HTTP worker."""
+        from .http_rollout_client import AdapterReloadWeightSync
+
+        ws = self._http_client.weight_sync
+        if not isinstance(ws, AdapterReloadWeightSync):
+            raise RuntimeError("AsyncHttpRolloutClient.send_model_weights requires AdapterReloadWeightSync")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"version must be a non-negative int, got {version!r}")
+
+        self._raise_if_background_error()
+        if not self._initial_pushed:
+            stats = self._http_client.send_model_weights(model, version=version)
+            self._initial_pushed = True
+            with self._sync_lock:
+                self.sync_history.append(stats)
+            self._start_producer_if_needed()
+            return
+
+        self._join_inflight_sync()
+        adapter_path, export_s = ws.export_adapter(model, version=version)
+
+        def _bg_reload() -> None:
+            try:
+                stats = ws.reload_exported_adapter(adapter_path, version=version, export_s=export_s)
+                self._http_client._record_committed_version(logical_version=version, wire_version=stats.wire_version)
+                with self._sync_lock:
+                    self.sync_history.append(stats)
+            except BaseException as exc:  # noqa: BLE001
+                logger.exception("[http_rollout_async] background adapter reload v=%d failed", version)
+                self._sync_error = exc
+
+        self._sync_thread = threading.Thread(
+            target=_bg_reload,
+            name=f"http-async-adapter-v{version}",
+            daemon=True,
+        )
+        self._sync_thread.start()
 
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> None:
         """Push ``hf_dict`` as logical ``version`` (synchronous for initial push, overlapped thereafter)."""
