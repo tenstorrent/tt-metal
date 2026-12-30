@@ -48,6 +48,10 @@ def test_klein_step_time(*, mesh_device: ttnn.MeshDevice, model_location_generat
     profiler = BenchmarkProfiler()
 
     def run(*, traced: bool, iteration: int) -> None:
+        with profiler("request", iteration=iteration):
+            _run(traced=traced, iteration=iteration)
+
+    def _run(*, traced: bool, iteration: int) -> None:
         pipeline(
             prompts=["A cat holding a sign that says hello world"],
             num_inference_steps=_STEPS,
@@ -100,5 +104,6 @@ def test_klein_step_time(*, mesh_device: ttnn.MeshDevice, model_location_generat
         logger.info(
             f"KLEIN_STEP {_WIDTH}x{_HEIGHT} {tuple(mesh_device.shape)} {name}: step median "
             f"{statistics.median(s):.4f} s, steps {[round(x, 4) for x in s]}, denoising "
-            f"{[round(x, 3) for x in totals(its)]}"
+            f"{[round(x, 3) for x in totals(its)]}, whole request "
+            f"{[round(profiler.get_duration('request', i), 3) for i in its]}"
         )
