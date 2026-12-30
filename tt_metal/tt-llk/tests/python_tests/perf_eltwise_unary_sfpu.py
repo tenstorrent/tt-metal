@@ -17,11 +17,13 @@ from helpers.llk_params import (
     FusedSort,
     MathOperation,
     StableSort,
+    VectorMode,
 )
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
 from test_eltwise_unary_sfpu import (
+    COMPARE_ZERO_DISPATCH,
     RAND_SWEEP,
     SCAN_SWEEP,
     UNARY_VECTOR_MODE_SWEEP,
@@ -367,6 +369,13 @@ def _comp_ops_for_format(formats):
     return _UINT_COMP_OPS
 
 
+# The comparisons against zero also run as production dispatches them, 8 iterations per face.
+def _comp_vector_modes(mathop):
+    if mathop == MathOperation.Signbit:
+        return [VectorMode.None_]
+    return COMPARE_ZERO_DISPATCH["vector_mode"]
+
+
 def _extra_slice_run(
     perf_report,
     formats,
@@ -455,8 +464,12 @@ def _integer_slice_dest_acc(formats):
     formats=input_output_formats(_COMP_FORMATS, same=True),
     mathop=_comp_ops_for_format,
     input_dimensions=_EXTRA_SLICE_DIMS,
+    vector_mode=_comp_vector_modes,
+    iterations=COMPARE_ZERO_DISPATCH["iterations"],
 )
-def test_perf_eltwise_unary_sfpu_comp(perf_report, formats, mathop, input_dimensions):
+def test_perf_eltwise_unary_sfpu_comp(
+    perf_report, formats, mathop, input_dimensions, vector_mode, iterations
+):
     dest_acc = _integer_slice_dest_acc(formats)
     _extra_slice_run(
         perf_report,
@@ -465,6 +478,8 @@ def test_perf_eltwise_unary_sfpu_comp(perf_report, formats, mathop, input_dimens
         dest_acc,
         unpacks_to_dest(formats.input_format, dest_acc),
         input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
     )
 
 
