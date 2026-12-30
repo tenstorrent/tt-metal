@@ -47,7 +47,7 @@ inline bool dfb_op_is_whole_share(const LocalDFBInterface& intf, std::uint32_t n
 template <bool IsProducer>
 inline void dfb_step_slot(const LocalDFBInterface& intf, DFBTCSlot& slot, std::uint32_t n) {
     std::uint32_t entry_idx = IsProducer ? slot.wr_entry_idx : slot.rd_entry_idx;
-    entry_idx += (n - 1u) * intf.stride_size_tiles + intf.jump;
+    entry_idx += ((n - 1u) * intf.stride_size_tiles) + intf.jump;
     if (dfb_slot_cursor_offset_units(intf, slot, entry_idx) >= slot.ring_size) {
         entry_idx = slot.base_entry_idx;
     }

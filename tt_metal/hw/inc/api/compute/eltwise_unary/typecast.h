@@ -20,8 +20,8 @@ namespace detail {
 // Float16_b <-> Float32 does not need an SFPU op. Dest already holds the value as Float32 (widen by
 // setting Dest to 32-bit; narrow by letting the packer emit Float16_b from that Float32 Dest).
 inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
-    return (src == DataFormat::Float16_b && dst == DataFormat::Float32) ||
-           (src == DataFormat::Float32 && dst == DataFormat::Float16_b);
+    return ((src == DataFormat::Float16_b) && (dst == DataFormat::Float32)) ||
+           ((src == DataFormat::Float32) && (dst == DataFormat::Float16_b));
 }
 }  // namespace detail
 #endif
@@ -105,14 +105,14 @@ ALWI void typecast_tile(uint32_t idst) {
     constexpr DataFormat effective_input_format = is_mx_format(in_format) ? DataFormat::Float16_b : in_format;
     constexpr DataFormat effective_output_format = is_mx_format(out_format) ? DataFormat::Float16_b : out_format;
     constexpr bool is_sfpu_no_op = detail::_typecast_is_sfpu_no_op_(effective_input_format, effective_output_format);
-    constexpr bool narrow_int_src = effective_input_format == DataFormat::Int8 ||
-                                    effective_input_format == DataFormat::Int16 ||
-                                    effective_input_format == DataFormat::UInt8;
+    constexpr bool narrow_int_src = (effective_input_format == DataFormat::Int8) ||
+                                    (effective_input_format == DataFormat::Int16) ||
+                                    (effective_input_format == DataFormat::UInt8);
     // Kernel-wide flag. A chain that typecasts a narrow value an earlier SFPU op already wrote
     // would trip this; no such chain is legal today, because those loads need the L1 encoding.
     static_assert(
         !narrow_int_src || UnpackToDestEn, "Quasar Int8, Int16, and UInt8 typecast sources must unpack to Dest");
-    if constexpr (effective_input_format != effective_output_format && !is_sfpu_no_op) {
+    if constexpr ((effective_input_format != effective_output_format) && !is_sfpu_no_op) {
         // Single unified Quasar typecast kernel, templated on the effective source/destination formats.
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -505,7 +505,7 @@ ALWI void typecast_tile_init() {
     constexpr DataFormat effective_input_format = is_mx_format(in_format) ? DataFormat::Float16_b : in_format;
     constexpr DataFormat effective_output_format = is_mx_format(out_format) ? DataFormat::Float16_b : out_format;
     constexpr bool is_sfpu_no_op = detail::_typecast_is_sfpu_no_op_(effective_input_format, effective_output_format);
-    if constexpr (effective_input_format != effective_output_format && !is_sfpu_no_op) {
+    if constexpr ((effective_input_format != effective_output_format) && !is_sfpu_no_op) {
         MATH(SFPU_UNARY_INIT(typecast, sfpu::init_typecast));
     }
 #else
