@@ -593,19 +593,25 @@ TEST(TensorLayoutTests, CustomAlignmentRejectsZero) {
 
 // The padded shape of an empty tensor can have zeros, which are no alignment.
 TEST(TensorLayoutTests, FromPaddedShapeAcceptsEmptyTensors) {
-    const auto padded_shape = [](const Shape& logical_shape, const Shape& legacy_padded_shape) {
+    const auto padded_shape = [](const Shape& logical_shape,
+                                 const Shape& legacy_padded_shape,
+                                 const MemoryConfig& memory_config = DefaultMemoryConfig) {
         return tt::tt_metal::experimental::tensor_layout_from_padded_shape(
-                   DataType::UINT32,
-                   PageConfig(Layout::ROW_MAJOR),
-                   DefaultMemoryConfig,
-                   logical_shape,
-                   legacy_padded_shape)
+                   DataType::UINT32, PageConfig(Layout::ROW_MAJOR), memory_config, logical_shape, legacy_padded_shape)
             .impl()
             .compute_padded_shape(logical_shape);
     };
     EXPECT_EQ(padded_shape(Shape{0, 30}, Shape{0, 32}), Shape({0, 32}));
     EXPECT_EQ(padded_shape(Shape{30, 0}, Shape{32, 0}), Shape({32, 0}));
     EXPECT_EQ(padded_shape(Shape{2, 0, 30}, Shape{2, 0, 32}), Shape({2, 0, 32}));
+
+    const CoreRangeSet grid(CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}});
+    const MemoryConfig width_sharded{
+        TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1, ShardSpec(grid, {4, 32}, ShardOrientation::ROW_MAJOR)};
+    EXPECT_EQ(padded_shape(Shape{3, 0}, Shape{4, 0}, width_sharded), Shape({4, 0}));
+
+    const MemoryConfig nd_sharded(BufferType::L1, NdShardSpec{.shard_shape = Shape{4, 32}, .grid = grid});
+    EXPECT_EQ(padded_shape(Shape{3, 0}, Shape{4, 0}, nd_sharded), Shape({4, 0}));
 }
 
 // A sharded memory config without a shard spec is rejected, not dereferenced.

@@ -107,9 +107,9 @@ Alignment legacyShapeToAlignment(
             values[alignment_size - 2] =
                 height_overpadded ? legacy_padded_shape[-2] : page_config.get_tile().get_height();
         }
+        pad_row_major_width_to_shard(values, page_config, memory_config, logical_shape[-1]);
         // An empty tensor can have a padded height or width of 0, which needs no alignment.
         std::replace(values.begin(), values.end(), 0u, 1u);
-        pad_row_major_width_to_shard(values, page_config, memory_config, logical_shape[-1]);
         Alignment result(std::move(values));
         return result;
     }
