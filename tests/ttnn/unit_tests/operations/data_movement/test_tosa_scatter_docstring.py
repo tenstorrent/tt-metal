@@ -15,6 +15,7 @@ from tests.ttnn.utils.docstring_support import (
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 _INPUT_TABLE = "Supported dtypes and layouts for input and source tensor values"
 _INDEX_TABLE = "Supported dtypes and layouts for index tensor values"
@@ -40,6 +41,42 @@ def _docstring_nan_and_signed_zero_rule(op):
     return {(getattr(ttnn.DataType, dtype), getattr(ttnn.Layout, layout)) for dtype, layout in pairs}
 
 
+# What a dtype the docstring's Quasar sentence rules out raises with on Quasar: the data format check of a dataflow
+# buffer, or the dtype check of an op tosa_scatter runs (reshape, repeat).
+_QUASAR_ERROR = "not supported on architecture quasar|Can only work with"
+
+
+def _docstring_quasar_rules():
+    """The Quasar limits in the ttnn.tosa_scatter docstring, from its sentence "On Quasar, input and source values
+    can't be ``<DTYPE>`` or ``<DTYPE>``, and index values must be ``<DTYPE>``.": the input and source dtypes it rules
+    out, and the index dtypes it allows. Fails the test if the sentence isn't there or names an unknown dtype."""
+    doc = " ".join(ttnn.tosa_scatter.__doc__.split())
+    match = re.search(r"On Quasar, input and source values can't be (.+?), and index values must be (.+?)\.", doc)
+    if not match:
+        pytest.fail('no "On Quasar, input and source values can\'t be ..." sentence in the ttnn.tosa_scatter docstring')
+    rules = []
+    for group in match.groups():
+        names = re.findall(r"``(\w+)``", group)
+        dtypes = {getattr(ttnn.DataType, name, None) for name in names}
+        if not names or not all(isinstance(dtype, ttnn.DataType) for dtype in dtypes):
+            pytest.fail(f"not a list of ttnn.DataType names in the ttnn.tosa_scatter Quasar sentence: {group!r}")
+        rules.append(dtypes)
+    return {"excluded_values": rules[0], "index": rules[1]}
+
+
+def _index_dtype(layout):
+    """``UINT32``; on Quasar, the first dtype in the docstring's index table that its Quasar sentence allows in
+    ``layout``."""
+    if not is_quasar():
+        return ttnn.uint32
+    allowed = _docstring_quasar_rules()["index"]
+    for param in docstring_dtype_layout_params(ttnn.tosa_scatter, _INDEX_TABLE):
+        dtype, index_layout = param.values
+        if index_layout == layout and dtype in allowed:
+            return dtype
+    pytest.fail(f"no index dtype in {layout} that the ttnn.tosa_scatter docstring allows on Quasar")
+
+
 def _expected(input_tensor, index, source):
     expected = ttnn.to_torch(input_tensor).double()
     rows = ttnn.to_torch(source).double()
@@ -50,12 +87,31 @@ def _expected(input_tensor, index, source):
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.tosa_scatter))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tosa_scatter, _INPUT_TABLE))
-def test_tosa_scatter_docstring_supported_inputs(dtype, layout, buffer_type, device):
+def test_tosa_scatter_docstring_supported_inputs(dtype, layout, buffer_type, device, expect_error):
     """Runs every input and source dtype and layout and every interleaved buffer type the ttnn.tosa_scatter docstring
     lists, with a UINT32 index, with values over each dtype's whole range, leaving out NaN and comparing zeros without
-    their sign where the docstring says so."""
+    their sign where the docstring says so. On Quasar, the index takes the dtype the docstring's Quasar sentence allows,
+    and input and source values in a dtype that sentence rules out must raise."""
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
+    if is_quasar() and dtype in _docstring_quasar_rules()["excluded_values"]:
+        N, K, C, W = _SHAPES[1]
+        input_tensor, source = (
+            ttnn.from_torch(
+                full_range_input(shape, dtype, nan=False),
+                dtype=dtype,
+                layout=layout,
+                device=device,
+                memory_config=memory_config,
+            )
+            for shape in ((N, K, C), (N, W, C))
+        )
+        index_tensor = ttnn.from_torch(
+            _index(N, K, W, seed=0).to(torch.int32), dtype=_index_dtype(layout), layout=layout, device=device
+        )
+        with expect_error(RuntimeError, _QUASAR_ERROR):
+            ttnn.tosa_scatter(input_tensor, index_tensor, source, memory_config=memory_config)
+        return
     exact = (dtype, layout) not in _docstring_nan_and_signed_zero_rule(ttnn.tosa_scatter)
     for case, (N, K, C, W) in enumerate(_SHAPES):
         index = _index(N, K, W, seed=case)
@@ -74,7 +130,7 @@ def test_tosa_scatter_docstring_supported_inputs(dtype, layout, buffer_type, dev
             memory_config=memory_config,
         )
         index_tensor = ttnn.from_torch(
-            index.to(torch.int32), dtype=ttnn.uint32, layout=layout, device=device, memory_config=memory_config
+            index.to(torch.int32), dtype=_index_dtype(layout), layout=layout, device=device, memory_config=memory_config
         )
 
         output = ttnn.tosa_scatter(input_tensor, index_tensor, source, memory_config=memory_config)
@@ -86,12 +142,20 @@ def test_tosa_scatter_docstring_supported_inputs(dtype, layout, buffer_type, dev
 
 
 @pytest.mark.parametrize("index_dtype, index_layout", docstring_dtype_layout_params(ttnn.tosa_scatter, _INDEX_TABLE))
-def test_tosa_scatter_docstring_supported_index_inputs(index_dtype, index_layout, device):
+def test_tosa_scatter_docstring_supported_index_inputs(index_dtype, index_layout, device, expect_error):
     """Runs every index dtype and layout the ttnn.tosa_scatter docstring lists, with a BFLOAT16 input and source in
-    both layouts, in L1 and with the default memory_config, which uses the input's."""
+    both layouts, in L1 and with the default memory_config, which uses the input's. On Quasar, an index dtype the
+    docstring's Quasar sentence doesn't allow must raise."""
     check_readable(index_dtype, index_layout)
     N, K, C, W = _SHAPES[0]
     index = _index(N, K, W, seed=0)
+    if is_quasar() and index_dtype not in _docstring_quasar_rules()["index"]:
+        input_tensor = ttnn.from_torch(torch.ones((N, K, C), dtype=torch.bfloat16), dtype=ttnn.bfloat16, device=device)
+        source = ttnn.from_torch(torch.ones((N, W, C), dtype=torch.bfloat16), dtype=ttnn.bfloat16, device=device)
+        index_tensor = ttnn.from_torch(index.to(torch.int32), dtype=index_dtype, layout=index_layout, device=device)
+        with expect_error(RuntimeError, _QUASAR_ERROR):
+            ttnn.tosa_scatter(input_tensor, index_tensor, source)
+        return
     for layout in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
         exact = (ttnn.bfloat16, layout) not in _docstring_nan_and_signed_zero_rule(ttnn.tosa_scatter)
         input_tensor = ttnn.from_torch(
@@ -144,7 +208,9 @@ def test_tosa_scatter_docstring_empty_operand_returns_input(input_shape, index_s
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    index_tensor = ttnn.from_torch(torch.zeros(index_shape, dtype=torch.int32), dtype=ttnn.uint32, device=device)
+    index_tensor = ttnn.from_torch(
+        torch.zeros(index_shape, dtype=torch.int32), dtype=_index_dtype(ttnn.ROW_MAJOR_LAYOUT), device=device
+    )
     source = ttnn.from_torch(
         torch.full((N, W, C), 2.0, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=device
     )
@@ -175,7 +241,9 @@ def test_tosa_scatter_docstring_rejects_16x32_tiles(operand, device, expect_erro
         device=device,
         tile=ttnn.Tile((16, 32) if operand == "src" else (32, 32)),
     )
-    index_tensor = ttnn.from_torch(_index(N, K, W, seed=0).to(torch.int32), dtype=ttnn.uint32, device=device)
+    index_tensor = ttnn.from_torch(
+        _index(N, K, W, seed=0).to(torch.int32), dtype=_index_dtype(ttnn.ROW_MAJOR_LAYOUT), device=device
+    )
 
     with expect_error(RuntimeError, "supports only 32x32 tiles"):
         ttnn.tosa_scatter(input_tensor, index_tensor, source)

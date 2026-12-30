@@ -63,6 +63,8 @@ void bind_tosa_scatter(nb::module_& mod) {
                 ``BFLOAT16`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``.
                 Input and source tensors in TILE layout must use 32x32 tiles.
 
+                On Quasar, input and source values can't be ``UINT32`` or ``UINT16``, and index values must be ``INT32``.
+
             Memory Support:
                 - Interleaved: DRAM and L1
         )doc";
