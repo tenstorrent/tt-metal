@@ -87,10 +87,10 @@ bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfi
 // group's per-column statistics on the SFPU in fp32 before they are packed.
 bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32_dest_acc_en, uint32_t tile_width);
 
-// Opt level for the compute kernel of the two interleaved factories. On Quasar that kernel is always
-// groupnorm.cpp (use_welford is rejected there), and at O3 its TRISC0 code overflows the 0x6000-byte region
-// (#70589). O2 fits, and on ttsim it runs within 2% of O3 where O3 fits, while Os is up to 2.1x slower.
-// Other architectures keep O3.
+// Opt level for the compute kernel of the two interleaved factories (groupnorm.cpp, or
+// welford_groupnorm_metal2.cpp with use_welford). At O3 on Quasar, groupnorm.cpp's TRISC0 code overflows the
+// 0x6000-byte region (#70589). O2 fits, and on ttsim groupnorm.cpp runs within 2% of O3 where O3 fits, while Os
+// is up to 2.1x slower. Both kernels use O2 on Quasar and O3 on WH/BH.
 tt::tt_metal::KernelBuildOptLevel groupnorm_compute_opt_level(tt::ARCH arch);
 
 // Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.

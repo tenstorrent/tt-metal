@@ -76,10 +76,9 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR: not ported. It builds legacy DataMovementKernels, which Qu"
-            "asar refuses, and its compute kernel welford_groupnorm.cpp has no Quasar fixes ("
-            "ttnn.group_norm welford runs welford_groupnorm_metal2.cpp / welford_groupnorm_sh"
-            "arded_v2.cpp). fp32_dest_acc_en=true is required (factory :188)"
+            "efault 1e-5 | QUASAR: runs the same Metal 2.0 kernels as interleaved ttnn.group_"
+            "norm welford (welford_groupnorm_metal2.cpp). Single-device cases pass on ttsim; "
+            "multi-device cases have not been run. fp32_dest_acc_en=true is required"
         ),
         "id": "00_1x1x64x32_bf16_i-dram_57a1a7",
         "kernel_key": [
@@ -152,10 +151,9 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR: not ported. It builds legacy DataMovementKernels, which Qu"
-            "asar refuses, and its compute kernel welford_groupnorm.cpp has no Quasar fixes ("
-            "ttnn.group_norm welford runs welford_groupnorm_metal2.cpp / welford_groupnorm_sh"
-            "arded_v2.cpp). fp32_dest_acc_en=true is required (factory :188)"
+            "efault 1e-5 | QUASAR: runs the same Metal 2.0 kernels as interleaved ttnn.group_"
+            "norm welford (welford_groupnorm_metal2.cpp). Single-device cases pass on ttsim; "
+            "multi-device cases have not been run. fp32_dest_acc_en=true is required"
         ),
         "id": "01_1x1x64x32_bf16_i-dram_e73741",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", False, True, True, True, True, True, False, None],
