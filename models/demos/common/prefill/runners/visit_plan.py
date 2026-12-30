@@ -74,6 +74,10 @@ class VisitPlan:
     def local(self, stage: int) -> tuple[Visit, ...]:
         return tuple(v for v in self.visits if v.stage == stage)
 
+    def stage_at(self, position: int) -> int:
+        """The stage whose first visit starts at pass ``position``."""
+        return next(v.stage for v in self.visits if v.start == position)
+
     def rank_slice(self, stage: int) -> RankSlice:
         calls = [p for v in self.local(stage) for p in self.schedule.passes[v.start : v.stop]]
         layers = sorted({layer for layer, _ in calls})
