@@ -4,6 +4,7 @@
 
 from .cb_sync import CbSync
 from .cfg_word_overlap import CfgWordOverlap
+from .hal_coverage import HalCoverage
 from .mailbox_sync import MailboxSync
 from .mmio_race import MmioRace
 from .mop_replay import MopReplay
@@ -32,6 +33,7 @@ ALL = {
         SrcRegBank,
         MailboxSync,
         MopReplay,
+        HalCoverage,
         CbSync,
         NocSync,
         NocAtomicExit,

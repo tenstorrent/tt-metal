@@ -21,7 +21,7 @@ otherwise-unguarded write is not a race candidate there).
 from __future__ import annotations
 
 from .. import registry
-from ..factbase import FactBase
+from ..factbase import FactBase, ev_name
 from .base import Check, Finding
 
 
@@ -132,11 +132,9 @@ class MmioRace(Check):
                 hint = "AUTOTTSYNC_ORDERED"
             ev = []
             if guard:
-                ev.append(f'{w["file"].split("/")[-1]}:{guard[1]}: guard {guard[0]}')
+                ev.append(f"{ev_name(w)}:{guard[1]}: guard {guard[0]}")
             if consumer_after:
-                ev.append(
-                    f'{w["file"].split("/")[-1]}:{consumer_after}: consumer after write'
-                )
+                ev.append(f"{ev_name(w)}:{consumer_after}: consumer after write")
             detail = f"{kind} write ({how})"
             if w.get("index_text"):
                 detail += f' to {w["index_text"]}'

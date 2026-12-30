@@ -10,7 +10,8 @@ function that produced a pointer, the macro that was expanded, the callee of a
 call). ALL knowledge of "get_cfg_pointer() yields a CONFIG pointer" or
 "TTI_UNPACR is a consumer" lives in the tables below. So when an LLK function is
 renamed, a macro is added, or a new cfg-pointer accessor appears, you update one
-table here — never the C++ and rarely a checker.
+table here — never the C++ and rarely a checker. What the Blackhole HAL's `hal::`
+calls issue is the same kind of table, kept in hal.py.
 ================================================================================
 
 Everything is matched case-insensitively unless noted. Where a rule is a
@@ -68,10 +69,20 @@ def thread_of_fact(fact: dict) -> str:
 # A pointer_write fact carries provenance (how its base pointer was produced).
 # Map the producer name -> the register space written. These are the UNSAFE
 # (RISC-MMIO) write producers.
+#: Producer name hal.py gives a HAL store of a field narrower than its word: a RISC
+#: load, modify and store, which keeps the sibling bits but is not atomic.
+CFG_RMW_STORE_PRODUCER = "hal_cfg_rmw_store"
 CFG_POINTER_PRODUCERS = {
     "get_cfg_pointer": "cfg32",
     "get_cfg16_pointer": "cfg16",
     "get_regfile_pointer": "regfile_gpr",
+    "state_cfg_bank": "cfg32",  # BH hal::cfg::detail::state_cfg_bank()
+    CFG_RMW_STORE_PRODUCER: "cfg_rmw",
+}
+# Pointer-to-volatile DATA MEMBERS a store goes through ("Class::member"). One that is
+# not listed is surfaced (is_unclassified_member_store), never dropped.
+CFG_MEMBER_POINTERS = {
+    "StateBank::words_": "cfg32",  # BH hal/cfg/access.h: detail::state_cfg_bank()
 }
 # MMIO writes expressed as a direct call (callee name -> write kind).
 MMIO_WRITE_CALLS = {
@@ -114,6 +125,9 @@ def classify_write(pw: dict):
             return k, "ast-provenance"
         # a producer call we don't recognize as cfg — not an MMIO cfg/gpr write
         return None, None
+    if prov == "member":
+        k = CFG_MEMBER_POINTERS.get(prod)
+        return (k, "ast-provenance") if k else (None, None)
     if prov == "cast":
         t = prod.lower()
         if "volatile" in t:
@@ -157,6 +171,12 @@ def is_cfg_looking_unrecognized(pw: dict) -> bool:
         return False  # no named producer to judge (e.g. 'unresolved' base)
     prod = (pw.get("producer", "") or "").lower()
     return any(h in prod for h in CFG_PRODUCER_NAME_HINTS)
+
+
+def is_unclassified_member_store(pw: dict) -> bool:
+    """True for a store through a pointer-to-volatile data member that
+    CFG_MEMBER_POINTERS does not list: MMIO of unknown kind."""
+    return pw.get("provenance_kind") == "member" and classify_write(pw)[0] is None
 
 
 def write_call_kind(callee: str):
@@ -348,7 +368,8 @@ def mop_slot_of(fact: dict):
     """
     if fact.get("family") != "call":
         return None, None
-    slot = MOP_SLOT_SETTERS.get(fact.get("name", ""))
+    # hal.py names the slot itself: hal::mop::loop(...) fills several in one call.
+    slot = fact.get("mop_slot") or MOP_SLOT_SETTERS.get(fact.get("name", ""))
     if not slot:
         return None, None
     return slot, fact.get("arg0", "")
@@ -373,6 +394,37 @@ def replay_op_of(fact: dict):
     if name in REPLAY_EXPAND_CALLS:
         return "expand", ""
     return None, None
+
+
+#: Operand index of (execute_while_loading, load_mode) in a raw REPLAY macro. The
+#: start index is operand 0 on every arch (ckernel_ops.h).
+_REPLAY_MODE_IDX = {"wormhole": (2, 3), "blackhole": (2, 3), "quasar": (4, 5)}
+REPLAY_MACROS = ("TTI_REPLAY", "TT_REPLAY")
+
+
+def replay_macro_op(fact: dict, arch: str):
+    """(op, exec_mode, start) of a raw TTI_REPLAY/TT_REPLAY, else (None, None, "").
+
+    `op` is "record" (Load=1), "expand" (Load=0) or "unresolved" (Load is not a
+    literal); `exec_mode` is as in replay_op_of."""
+    if fact.get("family") != "macro" or fact.get("name", "") not in REPLAY_MACROS:
+        return None, None, ""
+    args = [operand_value(a) for a in macro_args(fact.get("text", ""))]
+    ex_i, load_i = _REPLAY_MODE_IDX[arch]
+    if len(args) <= load_i:
+        return "unresolved", "UNRESOLVED", args[0] if args else ""
+    op = {"1": "record", "0": "expand"}.get(args[load_i], "unresolved")
+    if op == "expand":
+        return op, "", args[0]
+    return op, {"1": "EXEC", "0": "NOEXEC"}.get(args[ex_i], "UNRESOLVED"), args[0]
+
+
+#: Functions whose own REPLAY implements a call replay_op_of() recalls at its sites.
+_REPLAY_WRAPPER_FNS = REPLAY_RECORD_CALLS + REPLAY_EXPAND_CALLS
+
+
+def is_replay_wrapper_def(fn_name: str) -> bool:
+    return fn_name in _REPLAY_WRAPPER_FNS
 
 
 def _record_exec_mode(text: str) -> str:
@@ -657,6 +709,24 @@ def load_addr32(cfg_defines_path: str) -> dict:
     return out
 
 
+def load_thread_fields(cfg_defines_path: str) -> list:
+    """The fields of the `// Registers for THREAD` section of a cfg_defines.h: the
+    ThreadConfig ones, whose word numbers overlap Config's."""
+    out, thread = [], False
+    try:
+        with open(cfg_defines_path) as fh:
+            for ln in fh:
+                sec = re.match(r"\s*//\s*Registers for (\w+)", ln)
+                if sec:
+                    thread = sec.group(1) == "THREAD"
+                m = re.match(r"#define\s+(\w+)_ADDR32\s", ln) if thread else None
+                if m:
+                    out.append(m.group(1))
+    except OSError:
+        pass
+    return out
+
+
 def wrcfg_word_count(text: str) -> int:
     """A TTI_WRCFG(..., WRCFG_128b, ...) overwrites FOUR consecutive 32-bit config
     words (base..base+3); WRCFG_32b (and everything else) writes one. Returns the
@@ -930,6 +1000,7 @@ _DIRECT_STORE_NS = {
     "cfg32": "cfg",
     "cfg16": "cfg",
     "cfg_ptr": "cfg",
+    "cfg_rmw": "cfg",  # as a pointer_write: CFG_RMW_STORE_PRODUCER only
     "regfile_gpr": "gpr",
 }
 

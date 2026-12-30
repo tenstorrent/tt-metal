@@ -21,7 +21,8 @@
 //   functions       every function definition + its source range
 //   pointer_writes  assignments through a subscript/deref lvalue, with the
 //                   PROVENANCE of the base pointer (the name of the function or
-//                   variable that produced it) — the registry maps that name to
+//                   variable, or "Class::member" of a pointer-to-volatile data
+//                   member, that produced it) — the registry maps that name to
 //                   a write kind (cfg32/cfg16/regfile_gpr/...)
 //   pointer_reads   a volatile-pointer READ inside a loop (the hand-rolled busy-
 //                   poll of a remotely-written L1 flag) — consumed by the
@@ -29,7 +30,12 @@
 //   calls           every call: callee name, callee source text (so template
 //                   args like cfg_reg_rmw_tensix<FIELD> survive), first arg text,
 //                   arg count, and for a member call the receiver expr + its type
-//                   (recv/recv_type — the object/method CB/NoC/Semaphore API)
+//                   (recv/recv_type — the object/method CB/NoC/Semaphore API).
+//                   A call into a --detail-ns namespace (the Blackhole HAL) also
+//                   carries qual/targs/args/recv_node/value/end_off: its qualified
+//                   name and its operands as expression nodes (see Describer),
+//                   because there the operands ARE the instruction
+//   unparsed        an expression clang could not resolve (text only): a hole
 //   macros          macro expansions: every FUNCTION-LIKE macro, PLUS the
 //                   object-like instruction macros (TTI_NOP/TTI_SFPNOP/...) and
 //                   *_RMW field aliases (see MacroPass) — name + full text (args
@@ -49,8 +55,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include "clang/AST/APValue.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ExprCXX.h"
@@ -79,17 +88,31 @@ static llvm::cl::opt<std::string> PathFilter(
                    "(default: " DEFAULT_PATH_FILTER ")"),
     llvm::cl::init(DEFAULT_PATH_FILTER),
     llvm::cl::cat(ToolCat));
+#define DEFAULT_DETAIL_NS "hal"
+static llvm::cl::opt<std::string> DetailNs(
+    "detail-ns",
+    llvm::cl::desc("Emit qualified name + operand nodes for calls into a top-level namespace "
+                   "with this prefix (default: " DEFAULT_DETAIL_NS ")"),
+    llvm::cl::init(DEFAULT_DETAIL_NS),
+    llvm::cl::cat(ToolCat));
+#define DEFAULT_INLINE_NS "hal_lib"
+static llvm::cl::opt<std::string> InlineNs(
+    "inline-ns",
+    llvm::cl::desc("Describe the definition of a one-expression helper called in a top-level "
+                   "namespace with this prefix (default: " DEFAULT_INLINE_NS ")"),
+    llvm::cl::init(DEFAULT_INLINE_NS),
+    llvm::cl::cat(ToolCat));
 static llvm::cl::opt<std::string> ArchTag("arch", llvm::cl::desc("Architecture tag echoed into the JSON"), llvm::cl::init(""), llvm::cl::cat(ToolCat));
 
 namespace
 {
 
-// A raw fact. `family` distinguishes the five fact families; the remaining fields
+// A raw fact. `family` distinguishes the fact families; the remaining fields
 // are populated as relevant per family (empty otherwise). Keeping one struct
 // keeps ordering/attribution uniform.
 struct Fact
 {
-    std::string family; // "function" | "pointer_write" | "call" | "macro" | "pointer_read"
+    std::string family; // "function" | "pointer_write" | "call" | "macro" | "pointer_read" | "opcode_value" | "unparsed"
     std::string file;
     unsigned line   = 0;
     unsigned off    = 0;        // file offset of the (spelling) location
@@ -98,13 +121,14 @@ struct Fact
     std::string name;           // function name / callee ident / macro name
     std::string text;           // macro full text / callee source text
     std::string op;             // pointer_write: assignment operator ("=", "|=", ...)
-    std::string provenanceKind; // pointer_write: "call" | "var" | "cast" | "unresolved"
+    std::string provenanceKind; // pointer_write: "call" | "var" | "member" | "cast" | "unresolved"
     std::string producer;       // pointer_write: init-callee name / var name / cast text
     std::string indexText;      // pointer_write: subscript index expression
     std::string arg0;           // call: first argument source text
     int argc = -1;              // call: explicit argument count (disambiguates overloads)
     std::string recv;           // call: member-call receiver expr text (e.g. "cb_buf")
     std::string recvType;       // call: member-call receiver TYPE name (e.g. "CircularBuffer")
+    llvm::json::Object detail;  // call into --detail-ns: qual/targs/args/recv_node/value/end_off
 };
 
 struct State
@@ -255,10 +279,661 @@ static std::string recvTypeFromText(const std::string &t)
     return "";
 }
 
+// ---- Operand nodes (calls into --detail-ns only) -----------------------------
+// A wrapper library that passes instruction operands as template arguments and
+// aggregate descriptors hides them from a name/text match, so for such calls the
+// operands are described structurally. A node is a JSON object with:
+//   text    source text (shortened)
+//   type    the canonical type, when it is known
+//   val     the constant value, when clang can evaluate the expression: a number, or
+//           {member: value} for a class (static constexpr members for an empty class)
+//   ctor    {name, targs}: written template arguments of a `T<...>(...)` expression
+//   fields  {member: node} of a braced initializer that is not a constant as a whole
+//   alts    [node, node] of a conditional whose condition is not a constant
+//   call    {qual, targs, args, recv_node, def} of a nested call that is not a constant
+//   param   the name of the function or template parameter the expression is
+//   bind    {tparams, targs} of the variable template the node was expanded from
+// `def` describes a called --inline-ns helper, so that its caller's operands can be put
+// in place of its parameters: {tparams, params} ([{name, default}]) and either
+// `returns` (a node for each return statement) or `body` (the one call a void helper
+// makes, unconditionally).
+// No meaning is attached here: an expression that depends on a template parameter
+// simply has no `val`, and the Python side must treat it as unknown.
+class Describer
+{
+    State &S;
+    ASTContext &Ctx;
+    static constexpr int MAX_DEPTH = 7;
+
+    static std::string shorten(std::string t, size_t limit = 200)
+    {
+        if (t.size() > limit)
+        {
+            t.resize(limit);
+            t += "...";
+        }
+        return t;
+    }
+
+    static void baseFields(const APValue &V, const CXXRecordDecl *RD, llvm::json::Object &o, Describer &D, int depth)
+    {
+        unsigned b = 0;
+        for (const CXXBaseSpecifier &BS : RD->bases())
+        {
+            const CXXRecordDecl *BD = BS.getType()->getAsCXXRecordDecl();
+            if (BD && b < V.getStructNumBases() && V.getStructBase(b).isStruct())
+            {
+                baseFields(V.getStructBase(b), BD, o, D, depth);
+            }
+            ++b;
+        }
+        for (const FieldDecl *F : RD->fields())
+        {
+            if (F->getFieldIndex() < V.getStructNumFields() && !F->getName().empty())
+            {
+                o[F->getName()] = D.value(V.getStructField(F->getFieldIndex()), F->getType(), depth - 1);
+            }
+        }
+    }
+
+    // Value of the object an lvalue designates (a constexpr variable, no subobject path).
+    llvm::json::Value pointee(const APValue &V, int depth)
+    {
+        if (!V.isLValue() || !V.hasLValuePath() || !V.getLValuePath().empty())
+        {
+            return nullptr;
+        }
+        const auto *VD = dyn_cast_or_null<VarDecl>(V.getLValueBase().dyn_cast<const ValueDecl *>());
+        return VD ? variable(VD, depth) : llvm::json::Value(nullptr);
+    }
+
+    llvm::json::Value variable(const VarDecl *VD, int depth)
+    {
+        const Expr *Init = VD->getAnyInitializer();
+        if (!VD->isConstexpr() || !Init || Init->isValueDependent() || VD->getType()->isDependentType())
+        {
+            return nullptr;
+        }
+        const APValue *V = VD->evaluateValue();
+        return V ? value(*V, VD->getType(), depth) : llvm::json::Value(nullptr);
+    }
+
+public:
+    Describer(State &s, ASTContext &c) : S(s), Ctx(c)
+    {
+    }
+
+    llvm::json::Value value(const APValue &V, QualType T, int depth)
+    {
+        if (depth < 0)
+        {
+            return nullptr;
+        }
+        if (V.isInt())
+        {
+            return V.getInt().getExtValue();
+        }
+        if (V.isLValue())
+        {
+            return pointee(V, depth);
+        }
+        const CXXRecordDecl *RD = T.getNonReferenceType()->getAsCXXRecordDecl();
+        if (V.isStruct() && RD)
+        {
+            llvm::json::Object o;
+            baseFields(V, RD, o, *this, depth);
+            if (o.empty())
+            {
+                for (const Decl *D : RD->decls())
+                {
+                    if (const auto *VD = dyn_cast<VarDecl>(D))
+                    {
+                        auto v = variable(VD, depth - 1);
+                        if (v.kind() != llvm::json::Value::Null)
+                        {
+                            o[VD->getName()] = std::move(v);
+                        }
+                    }
+                }
+            }
+            return o;
+        }
+        return nullptr;
+    }
+
+    llvm::json::Array templateArgs(llvm::ArrayRef<TemplateArgumentLoc> Args, int depth)
+    {
+        llvm::json::Array out;
+        for (const TemplateArgumentLoc &A : Args)
+        {
+            if (A.getArgument().getKind() == TemplateArgument::Expression)
+            {
+                out.push_back(node(A.getSourceExpression(), depth - 1));
+            }
+            else
+            {
+                llvm::json::Object o;
+                o["text"] = shorten(srcText(S, A.getSourceRange()));
+                out.push_back(std::move(o));
+            }
+        }
+        return out;
+    }
+
+    // The expression as written: without the implicit nodes clang wraps it in. An
+    // explicit `T<...>(v)` is kept (IgnoreUnlessSpelledInSource drops it).
+    static const Expr *spelled(const Expr *E)
+    {
+        while (E)
+        {
+            const Expr *N = E->IgnoreParenImpCasts();
+            if (const auto *F = dyn_cast<FullExpr>(N))
+            {
+                N = F->getSubExpr();
+            }
+            else if (const auto *M = dyn_cast<MaterializeTemporaryExpr>(N))
+            {
+                N = M->getSubExpr();
+            }
+            else if (const auto *B = dyn_cast<CXXBindTemporaryExpr>(N))
+            {
+                N = B->getSubExpr();
+            }
+            else if (const auto *T = dyn_cast<SubstNonTypeTemplateParmExpr>(N))
+            {
+                N = T->getReplacement();
+            }
+            else if (const auto *P = dyn_cast<PackExpansionExpr>(N))
+            {
+                N = P->getPattern();
+            }
+            else if (const auto *C = dyn_cast<CXXConstructExpr>(N))
+            {
+                // An implicit copy or conversion.
+                if (!isa<CXXTemporaryObjectExpr>(C) && C->getNumArgs() == 1 && !C->isListInitialization())
+                {
+                    N = C->getArg(0);
+                }
+            }
+            if (N == E)
+            {
+                return E;
+            }
+            E = N;
+        }
+        return E;
+    }
+
+    // The variable template a dependent `name<...>` refers to, or null.
+    static const VarDecl *variableTemplate(const Expr *E)
+    {
+        const auto *U = dyn_cast<UnresolvedLookupExpr>(E);
+        if (!U || U->getNumDecls() != 1)
+        {
+            return nullptr;
+        }
+        const auto *VT = dyn_cast<VarTemplateDecl>((*U->decls_begin())->getUnderlyingDecl());
+        return VT ? VT->getTemplatedDecl() : nullptr;
+    }
+
+    // The template arguments WRITTEN on a callee (empty when none are).
+    llvm::ArrayRef<TemplateArgumentLoc> written(const Expr *Callee)
+    {
+        const Expr *E = Callee->IgnoreParenImpCasts();
+        if (const auto *D = dyn_cast<DeclRefExpr>(E))
+        {
+            return D->template_arguments();
+        }
+        if (const auto *D = dyn_cast<MemberExpr>(E))
+        {
+            return D->template_arguments();
+        }
+        if (const auto *D = dyn_cast<OverloadExpr>(E))
+        {
+            return D->template_arguments();
+        }
+        if (const auto *D = dyn_cast<DependentScopeDeclRefExpr>(E))
+        {
+            return D->template_arguments();
+        }
+        if (const auto *D = dyn_cast<CXXDependentScopeMemberExpr>(E))
+        {
+            return {D->getTemplateArgs(), D->getNumTemplateArgs()};
+        }
+        return {};
+    }
+
+    llvm::json::Object parameter(const NamedDecl *P, const Expr *Default, int depth)
+    {
+        llvm::json::Object o;
+        o["name"] = P->getName();
+        if (Default)
+        {
+            o["default"] = node(Default, depth - 1);
+        }
+        return o;
+    }
+
+    llvm::json::Array templateParameters(const TemplateParameterList *L, int depth)
+    {
+        llvm::json::Array out;
+        for (const NamedDecl *P : *L)
+        {
+            const auto *N = dyn_cast<NonTypeTemplateParmDecl>(P);
+            out.push_back(parameter(P, N && N->hasDefaultArgument() ? N->getDefaultArgument() : nullptr, depth));
+        }
+        return out;
+    }
+
+    static void collectReturns(const Stmt *St, std::vector<const Expr *> &out)
+    {
+        if (!St || isa<LambdaExpr>(St))
+        {
+            return;
+        }
+        if (const auto *R = dyn_cast<ReturnStmt>(St))
+        {
+            if (R->getRetValue())
+            {
+                out.push_back(R->getRetValue());
+            }
+            return;
+        }
+        for (const Stmt *C : St->children())
+        {
+            collectReturns(C, out);
+        }
+    }
+
+    // The definition of an --inline-ns helper (see `def` above), or an empty object.
+    llvm::json::Object definition(const CallExpr *CE, const std::string &qual, int depth)
+    {
+        llvm::json::Object o;
+        if (InlineNs.empty() || !llvm::StringRef(qual).starts_with(InlineNs) || depth < 1)
+        {
+            return o;
+        }
+        const FunctionDecl *FD = CE->getDirectCallee();
+        if (!FD)
+        {
+            const auto *O = dyn_cast<OverloadExpr>(CE->getCallee()->IgnoreParenImpCasts());
+            if (O && O->getNumDecls() == 1)
+            {
+                const auto *T = dyn_cast<FunctionTemplateDecl>((*O->decls_begin())->getUnderlyingDecl());
+                FD            = T ? T->getTemplatedDecl() : nullptr;
+            }
+        }
+        else if (const FunctionDecl *P = FD->getTemplateInstantiationPattern())
+        {
+            FD = P; // the operands as written, in terms of the parameters
+        }
+        const Stmt *Body = FD ? FD->getBody(FD) : nullptr;
+        if (!Body)
+        {
+            return o;
+        }
+        if (const FunctionTemplateDecl *T = FD->getDescribedFunctionTemplate())
+        {
+            o["tparams"] = templateParameters(T->getTemplateParameters(), depth);
+        }
+        llvm::json::Array params;
+        for (const ParmVarDecl *P : FD->parameters())
+        {
+            const bool dflt = P->hasDefaultArg() && !P->hasUninstantiatedDefaultArg() && !P->hasUnparsedDefaultArg();
+            params.push_back(parameter(P, dflt ? P->getDefaultArg() : nullptr, depth));
+        }
+        o["params"] = std::move(params);
+        if (!FD->getReturnType()->isVoidType())
+        {
+            std::vector<const Expr *> rets;
+            collectReturns(Body, rets);
+            llvm::json::Array returns;
+            for (const Expr *R : rets)
+            {
+                returns.push_back(node(R, depth - 1));
+            }
+            o["returns"] = std::move(returns);
+            return o;
+        }
+        const Expr *Only = nullptr;
+        for (const Stmt *C : Body->children())
+        {
+            if (isa<DeclStmt>(C) || isa<NullStmt>(C))
+            {
+                continue;
+            }
+            if (Only || !isa<Expr>(C))
+            {
+                return {};
+            }
+            Only = cast<Expr>(C);
+        }
+        const auto *Call = Only ? dyn_cast<CallExpr>(spelled(Only)) : nullptr;
+        if (!Call)
+        {
+            return {};
+        }
+        o["body"] = callParts(Call, depth - 1);
+        return o;
+    }
+
+    // Qualified name of what a call refers to. An overload set (a dependent call) is
+    // named by its first candidate: every candidate shares the qualified name.
+    static std::string qualified(const CallExpr *CE)
+    {
+        if (const FunctionDecl *FD = CE->getDirectCallee())
+        {
+            return FD->getQualifiedNameAsString();
+        }
+        const Expr *E = CE->getCallee()->IgnoreParenImpCasts();
+        if (const auto *O = dyn_cast<OverloadExpr>(E))
+        {
+            if (O->decls_begin() != O->decls_end())
+            {
+                return (*O->decls_begin())->getUnderlyingDecl()->getQualifiedNameAsString();
+            }
+        }
+        if (const auto *D = dyn_cast<DeclRefExpr>(E))
+        {
+            return D->getDecl()->getQualifiedNameAsString();
+        }
+        if (const auto *D = dyn_cast<DependentScopeDeclRefExpr>(E))
+        {
+            return printed(D);
+        }
+        return "";
+    }
+
+    static std::string printed(const DependentScopeDeclRefExpr *D)
+    {
+        std::string q;
+        llvm::raw_string_ostream os(q);
+        D->getQualifier()->print(os, PrintingPolicy(LangOptions()));
+        os << D->getDeclName();
+        return os.str();
+    }
+
+    static const Expr *receiver(const CallExpr *CE)
+    {
+        if (const auto *M = dyn_cast<CXXMemberCallExpr>(CE))
+        {
+            return M->getImplicitObjectArgument();
+        }
+        const Expr *E = CE->getCallee()->IgnoreParenImpCasts();
+        if (const auto *D = dyn_cast<CXXDependentScopeMemberExpr>(E))
+        {
+            return D->isImplicitAccess() ? nullptr : D->getBase();
+        }
+        if (const auto *U = dyn_cast<UnresolvedMemberExpr>(E))
+        {
+            return U->isImplicitAccess() ? nullptr : U->getBase();
+        }
+        return nullptr;
+    }
+
+    llvm::json::Object callParts(const CallExpr *CE, int depth)
+    {
+        llvm::json::Object o;
+        const std::string qual = qualified(CE);
+        if (llvm::json::Object def = definition(CE, qual, depth); !def.empty())
+        {
+            o["def"] = std::move(def);
+        }
+        o["qual"]  = qual;
+        o["targs"] = templateArgs(written(CE->getCallee()), depth);
+        llvm::json::Array args;
+        for (const Expr *A : CE->arguments())
+        {
+            args.push_back(node(A, depth - 1));
+        }
+        o["args"] = std::move(args);
+        if (const Expr *R = receiver(CE))
+        {
+            o["recv_node"] = node(R, depth - 1);
+        }
+        return o;
+    }
+
+    bool evaluate(const Expr *E, llvm::json::Value &out, int depth)
+    {
+        QualType T = E->getType();
+        if (E->isValueDependent() || E->isTypeDependent() || E->containsErrors() || T.isNull() || T->isVoidType())
+        {
+            return false;
+        }
+        Expr::EvalResult R;
+        if (E->isGLValue() && T->isRecordType() && E->EvaluateAsLValue(R, Ctx, true) && !R.HasSideEffects)
+        {
+            out = pointee(R.Val, depth);
+            if (out.kind() != llvm::json::Value::Null)
+            {
+                return true;
+            }
+        }
+        Expr::EvalResult V;
+        if (!T->isRecordType() && !T->isIntegralOrEnumerationType())
+        {
+            return false;
+        }
+        if (!E->EvaluateAsRValue(V, Ctx, true) || V.HasSideEffects)
+        {
+            return false;
+        }
+        out = value(V.Val, T, depth);
+        return out.kind() != llvm::json::Value::Null;
+    }
+
+    llvm::json::Object node(const Expr *E, int depth)
+    {
+        llvm::json::Object o;
+        o["text"] = shorten(srcText(S, E->getSourceRange()));
+        if (depth < 0)
+        {
+            return o;
+        }
+        if (const auto *D = dyn_cast<CXXDefaultInitExpr>(E))
+        {
+            return node(D->getExpr(), depth);
+        }
+        const Expr *X     = spelled(E);
+        const VarDecl *VT = variableTemplate(X);
+        QualType T        = VT ? VT->getType() : X->getType();
+        if (!T.isNull() && !T->isDependentType() && (T->isRecordType() || T->isEnumeralType()))
+        {
+            o["type"] = T.getCanonicalType().getUnqualifiedType().getAsString(Ctx.getPrintingPolicy());
+        }
+        // The type written in a `T<...>(...)` / `T<...> {...}` expression.
+        const TypeSourceInfo *TSI = nullptr;
+        if (const auto *C = dyn_cast<ExplicitCastExpr>(X))
+        {
+            TSI = C->getTypeInfoAsWritten();
+            X   = spelled(C->getSubExpr());
+        }
+        else if (const auto *C = dyn_cast<CXXTemporaryObjectExpr>(X))
+        {
+            TSI = C->getTypeSourceInfo();
+        }
+        else if (const auto *C = dyn_cast<CXXUnresolvedConstructExpr>(X))
+        {
+            TSI = C->getTypeSourceInfo();
+            if (C->getNumArgs() == 1)
+            {
+                X = C->getArg(0)->IgnoreParenImpCasts();
+            }
+        }
+        else if (const auto *C = dyn_cast<CXXScalarValueInitExpr>(X))
+        {
+            TSI = C->getTypeSourceInfo();
+        }
+        if (TSI)
+        {
+            llvm::json::Object c;
+            c["name"]  = shorten(srcText(S, TSI->getTypeLoc().getSourceRange()));
+            TypeLoc TL = TSI->getTypeLoc();
+            if (auto EL = TL.getAs<ElaboratedTypeLoc>())
+            {
+                TL = EL.getNamedTypeLoc();
+            }
+            if (auto TST = TL.getAs<TemplateSpecializationTypeLoc>())
+            {
+                std::vector<TemplateArgumentLoc> as;
+                for (unsigned i = 0; i < TST.getNumArgs(); ++i)
+                {
+                    as.push_back(TST.getArgLoc(i));
+                }
+                c["targs"] = templateArgs(as, depth);
+                if (const TemplateDecl *TD = TST.getTypePtr()->getTemplateName().getAsTemplateDecl())
+                {
+                    c["qual"] = TD->getQualifiedNameAsString();
+                }
+            }
+            o["ctor"] = std::move(c);
+        }
+        llvm::json::Value v = nullptr;
+        if (evaluate(E, v, depth))
+        {
+            o["val"] = std::move(v);
+            return o;
+        }
+        if (const auto *ILE = dyn_cast<InitListExpr>(X))
+        {
+            llvm::json::Object f;
+            const InitListExpr *Sem = ILE->isSemanticForm() ? ILE : ILE->getSemanticForm();
+            const CXXRecordDecl *RD = Sem && !Sem->getType().isNull() ? Sem->getType()->getAsCXXRecordDecl() : nullptr;
+            if (RD)
+            {
+                unsigned i = RD->getNumBases();
+                for (const FieldDecl *F : RD->fields())
+                {
+                    if (i < Sem->getNumInits())
+                    {
+                        f[F->getName()] = node(Sem->getInit(i), depth - 1);
+                    }
+                    ++i;
+                }
+            }
+            else
+            {
+                for (const Expr *I : ILE->inits())
+                {
+                    const auto *D = dyn_cast<DesignatedInitExpr>(I);
+                    if (D && D->size() == 1 && D->getDesignator(0)->isFieldDesignator())
+                    {
+                        f[D->getDesignator(0)->getFieldName()->getName()] = node(D->getInit(), depth - 1);
+                    }
+                }
+            }
+            o["fields"] = std::move(f);
+        }
+        else if (const auto *C = dyn_cast<ConditionalOperator>(X))
+        {
+            llvm::json::Value cond = nullptr;
+            if (evaluate(C->getCond(), cond, depth) && cond.getAsInteger())
+            {
+                return node(*cond.getAsInteger() ? C->getTrueExpr() : C->getFalseExpr(), depth);
+            }
+            llvm::json::Array alts;
+            alts.push_back(node(C->getTrueExpr(), depth - 1));
+            alts.push_back(node(C->getFalseExpr(), depth - 1));
+            o["alts"] = std::move(alts);
+        }
+        else if (const auto *CE = dyn_cast<CallExpr>(X))
+        {
+            o["call"] = callParts(CE, depth);
+        }
+        else
+        {
+            // A constexpr/const variable (or variable template) that is not a constant
+            // here because it depends on a template parameter: describe what it is
+            // initialized with. The initializer's own parameters stay unresolved.
+            const auto *D  = dyn_cast<DeclRefExpr>(X);
+            const auto *VD = D ? dyn_cast<VarDecl>(D->getDecl()) : VT;
+            if (D && (isa<ParmVarDecl>(D->getDecl()) || isa<NonTypeTemplateParmDecl>(D->getDecl())))
+            {
+                o["param"] = D->getDecl()->getName();
+                return o;
+            }
+            if (VD && VD->getType().isConstQualified() && VD->getInit())
+            {
+                llvm::json::Object init = node(VD->getInit(), depth - 1);
+                init["text"]            = shorten(srcText(S, E->getSourceRange()));
+                init["init"]            = shorten(srcText(S, VD->getInit()->getSourceRange()));
+                if (VT && !init.get("bind"))
+                {
+                    llvm::json::Object bind;
+                    bind["tparams"] = templateParameters(VT->getDescribedVarTemplate()->getTemplateParameters(), depth);
+                    bind["targs"]   = templateArgs(cast<OverloadExpr>(X)->template_arguments(), depth);
+                    init["bind"]    = std::move(bind);
+                }
+                for (const char *k : {"type", "ctor"})
+                {
+                    if (auto *V = o.get(k))
+                    {
+                        init[k] = *V;
+                    }
+                }
+                return init;
+            }
+        }
+        return o;
+    }
+
+    bool wants(const std::string &qual) const
+    {
+        return !DetailNs.empty() && llvm::StringRef(qual).starts_with(DetailNs);
+    }
+
+    // What produced the object a member call is made on, looking through the variable
+    // it is held in: "hal::mop::loop" for `auto m = hal::mop::loop(..); m.patch(..)`.
+    std::string origin(const Expr *E, int depth = 8)
+    {
+        E = depth > 0 ? spelled(E) : nullptr;
+        if (const auto *D = dyn_cast_or_null<DeclRefExpr>(E))
+        {
+            const auto *VD = dyn_cast<VarDecl>(D->getDecl());
+            return VD && VD->getInit() ? origin(VD->getInit(), depth - 1) : "";
+        }
+        if (const auto *CE = dyn_cast_or_null<CallExpr>(E))
+        {
+            std::string q = qualified(CE);
+            return wants(q) ? q : origin(receiver(CE), depth - 1);
+        }
+        return "";
+    }
+
+    void describe(const CallExpr *CE, Fact &f)
+    {
+        std::string q    = qualified(CE);
+        std::string from = q.empty() && !f.name.empty() ? origin(receiver(CE)) : "";
+        if (!wants(q) && from.empty())
+        {
+            return;
+        }
+        f.detail = callParts(CE, MAX_DEPTH);
+        if (!from.empty())
+        {
+            // The member's class is not known (its object has a dependent type).
+            f.detail["qual"] = "?" + from + "::" + f.name;
+        }
+        SourceLocation B = S.SM->getSpellingLoc(CE->getBeginLoc());
+        SourceLocation E = S.SM->getSpellingLoc(CE->getEndLoc());
+        if (E.isValid() && S.SM->getFileID(E) == S.SM->getFileID(B))
+        {
+            f.detail["end_off"] = (std::int64_t)S.SM->getFileOffset(E);
+        }
+        llvm::json::Value v = nullptr;
+        if (evaluate(CE, v, MAX_DEPTH))
+        {
+            f.detail["value"] = std::move(v);
+        }
+    }
+};
+
 // ---- AST pass: functions, pointer writes, pointer reads, calls --------------
 class Visitor : public RecursiveASTVisitor<Visitor>
 {
     State &S;
+    Describer D;
     // Lexical loop nesting depth. A volatile-pointer READ is only emitted (as a
     // pointer_read fact) when inside a loop — the hand-rolled busy-poll pattern the
     // noc-l1-invalidate check looks for. Gating on loops also keeps the fact count
@@ -296,6 +971,16 @@ class Visitor : public RecursiveASTVisitor<Visitor>
         return false;
     }
 
+    // (base, index text) of a subscript. getBase()/getIdx() tell the two apart by
+    // the integer type of the index, so for a type-dependent index they come back
+    // SWAPPED; `ptr[i]` is the only form in use, so take the left side then.
+    std::pair<const Expr *, std::string> subscript(const ArraySubscriptExpr *ASE)
+    {
+        const bool dep  = ASE->getLHS()->isTypeDependent() || ASE->getRHS()->isTypeDependent();
+        const Expr *Idx = dep ? ASE->getRHS() : ASE->getIdx();
+        return {dep ? ASE->getLHS() : ASE->getBase(), srcText(S, Idx->getSourceRange())};
+    }
+
     void provenance(const Expr *Base, std::string &kind, std::string &producer)
     {
         const Expr *E = Base->IgnoreParenImpCasts();
@@ -319,10 +1004,23 @@ class Visitor : public RecursiveASTVisitor<Visitor>
                 producer = VD->getNameAsString();
             }
         }
+        // A pointer data member of the enclosing object (`words_[i] = v`), named by its
+        // class. Restricted to a pointer-to-volatile (MMIO) member: a member array is a
+        // plain in-memory table.
+        if (const auto *ME = dyn_cast<MemberExpr>(E))
+        {
+            const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
+            if (F && isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()) && F->getType()->isPointerType() &&
+                F->getType()->getPointeeType().isVolatileQualified())
+            {
+                kind     = "member";
+                producer = F->getParent()->getNameAsString() + "::" + F->getNameAsString();
+            }
+        }
     }
 
 public:
-    explicit Visitor(State &s) : S(s)
+    Visitor(State &s, ASTContext &Ctx) : S(s), D(s, Ctx)
     {
     }
 
@@ -369,8 +1067,7 @@ public:
         std::string indexText;
         if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(lhs))
         {
-            base      = ASE->getBase();
-            indexText = srcText(S, ASE->getIdx()->getSourceRange());
+            std::tie(base, indexText) = subscript(ASE);
         }
         else if (const auto *UO = dyn_cast<UnaryOperator>(lhs))
         {
@@ -407,6 +1104,20 @@ public:
             }
         }
         S.facts.push_back(std::move(f));
+        return true;
+    }
+
+    // An expression clang could not resolve (an undeclared name, no viable overload):
+    // the call in it exists in no other fact. Kept as text so the hole is visible.
+    bool VisitRecoveryExpr(RecoveryExpr *RE)
+    {
+        Fact f;
+        if (inScope(S, RE->getBeginLoc(), f.file, f.line, f.off))
+        {
+            f.family = "unparsed";
+            f.text   = srcText(S, RE->getSourceRange()).substr(0, 300);
+            S.facts.push_back(std::move(f));
+        }
         return true;
     }
 
@@ -529,6 +1240,7 @@ public:
         {
             f.recvType = recvTypeFromText(f.recv);
         }
+        D.describe(CE, f);
         S.facts.push_back(std::move(f));
         return true;
     }
@@ -584,8 +1296,7 @@ public:
         std::string indexText;
         if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(sub))
         {
-            base      = ASE->getBase();
-            indexText = srcText(S, ASE->getIdx()->getSourceRange());
+            std::tie(base, indexText) = subscript(ASE);
         }
         else if (const auto *UO = dyn_cast<UnaryOperator>(sub))
         {
@@ -663,13 +1374,13 @@ public:
             }
         }
         llvm::json::Array arr;
-        for (const auto &f : S.facts)
+        for (auto &f : S.facts)
         {
-            llvm::json::Object o;
-            o["family"] = f.family;
-            o["file"]   = f.file;
-            o["line"]   = (std::int64_t)f.line;
-            o["off"]    = (std::int64_t)f.off;
+            llvm::json::Object o = std::move(f.detail);
+            o["family"]          = f.family;
+            o["file"]            = f.file;
+            o["line"]            = (std::int64_t)f.line;
+            o["off"]             = (std::int64_t)f.off;
             if (!f.function.empty())
             {
                 o["function"] = f.function;
@@ -750,7 +1461,7 @@ public:
 
             void HandleTranslationUnit(ASTContext &Ctx) override
             {
-                Visitor(S).TraverseDecl(Ctx.getTranslationUnitDecl());
+                Visitor(S, Ctx).TraverseDecl(Ctx.getTranslationUnitDecl());
                 Emit(S).HandleTranslationUnit(Ctx);
             }
         };

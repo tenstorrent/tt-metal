@@ -100,13 +100,14 @@ NON-SFPU file):** an unexpected parse failure there is a silent coverage hole (t
 class's writes in that file were never analyzed → its "0" is meaningless). This is
 the consuming-side half of the never-false-all-clear contract.
 
-**Blackhole is under-recalled today.** 120 of the 142 files in `tt_llk_blackhole/llk_lib`
-now issue config writes, stalls, semaphores, mailboxes, MOPs and replays through the HAL
-(`llk_lib/hal/`, `llk_lib/hal_lib/`: `hal::cfg::write<…>`, `StateBank::write`,
-`hal::sync::…`, `hal::mop::…`, `hal::replay::…`). `registry.py` has no HAL names, and the
-`TTI_*` / `cfg[…]` greps in the sub-skills do not match these call sites either, so most
-remaining BH findings sit in the older `common/inc` copies. A low BH count is not a clean
-result: enumerate the HAL calls by hand.
+**Blackhole goes through the HAL.** The files in `tt_llk_blackhole/llk_lib` issue config
+writes, stalls, semaphores, mailboxes, MOPs and replays through `llk_lib/hal/` and
+`llk_lib/hal_lib/` (`hal::cfg::write<…>`, `StateBank::write`, `hal::sync::…`,
+`hal::mop::…`, `hal::replay::…`). The tool reads these calls (`llkaudit/hal.py`) and its
+checks cover them. Two things stay manual. The `hal-coverage` findings list the HAL calls it
+could not resolve (62 today): read each for every class it touches, because the other checks
+saw it without that operand. And the `TTI_*` / `cfg[…]` greps in the sub-skills do not match
+HAL call sites, so when the tool did not run, enumerate the HAL calls by hand.
 
 **Read the envelope's `degraded` list too — it is the tool's own "I did not analyze
 this" channel.** `cli.py` records there every surface it could not analyze this run

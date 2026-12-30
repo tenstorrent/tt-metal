@@ -16,6 +16,7 @@ hunt for novel hazards.
 │
 ├─ llkaudit/   (Python) ─ classify the fact base into recall candidates
 │     registry.py         ← THE table that maps LLK names/signatures to meaning (edit this)
+│     hal.py              ← the same for the Blackhole HAL: what each hal:: call issues
 │     factbase.py         load / merge / dedup / query
 │     checks/*.py         one checker per hazard class (augmentors)
 │     cli.py              run checks, emit one advisory JSON envelope
@@ -32,6 +33,15 @@ gotten right **once**. The frequently-edited work — *which* names count as *wh
 — is data in `registry.py`. **When an LLK signature changes, you edit one table
 in `registry.py`; you rarely touch a checker and never the C++.**
 
+**Blackhole HAL.** The Blackhole LLKs call `hal::…` instead of the `TTI_*` macros, `cfg[]`
+stores and `t6_*` wrappers. `hal.py` adds, for each HAL call in LLK code, the raw facts it
+stands for (`hal::sync::wait::stall<Math, MathIdle | SrcAValid>()` → a
+`TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD)` fact), so the
+checks below need no HAL knowledge. The operands come from the extractor, which has clang
+evaluate them; one that depends on a template parameter or run-time value is not guessed.
+A call that `hal.py` does not know, or whose deciding operand did not resolve, is a
+`hal-coverage` finding: no other check saw it fully.
+
 ## Checks (this build)
 
 | Check | What it recalls | Hints |
@@ -44,6 +54,7 @@ in `registry.py`; you rarely touch a checker and never the C++.**
 | `srcreg-bank` | SrcA/SrcB data-valid handshake control points; raw `SETDVALID` on Blackhole (ISA-unsupported); both halves of the Dest→Src gate (`MOVD2A`/`MOVD2B` wait mask, and which bank the dummy publication waits on) | `RAW_SETDVALID_BH` / `DVALID_SET` / `DVALID_CLEAR` / `DEST2SRC_NO_MATH_DRAIN` / `DEST2SRC_WRONG_SRC_GATE` / `DEST2SRC_DRAIN_REARMED` / `DEST2SRC_NO_MATH_DRAIN_UNCONFIRMED` / `DEST2SRC_WAIT_UNSEEN` / `DEST2SRC_WAIT_UNRELATED` / `DUMMY_PUBLISH_SERIALIZING` / `DUMMY_PUBLISH_SETDVALID_UNSEQUENCED` / `DUMMY_PUBLISH_BOTH_BANKS_WAITLIKE` / `DUMMY_PUBLISH_PACKED_WAIT_WRONG_ARCH` |
 | `mailbox-sync` | in-tree RISC↔RISC mailbox FIFO endpoints + writer↔reader pairing by directed channel | `PAIRED_CHANNEL` / `UNPAIRED_ENDPOINT` / `UNRESOLVED_ENDPOINT` |
 | `mop-replay` | an instruction word whose execution point is its MOP/replay SLOT, not its line (slotted words + Src flips, records that capture without issuing, unresolved buffer indices); models neither expander | `MOP_SLOTTED_SRC_FLIP` / `MOP_SLOTTED_WORD` / `MOP_WORD_SLOT_UNATTRIBUTED` / `REPLAY_RECORD_NOEXEC` / `REPLAY_RECORD_EXEC_UNRESOLVED` / `REPLAY_INDEX_UNRESOLVED` |
+| `hal-coverage` | (Blackhole) not a hazard: the HAL calls the other checks could not see or fully resolve, to be read by hand | `HAL_CALL_UNMODELED` / `HAL_OPERAND_UNRESOLVED` / `HAL_CALL_UNPARSED` / `MMIO_MEMBER_UNCLASSIFIED` |
 | `cb-sync` † | circular-buffer reserve/push & wait/pop credit balance per CB (within a function) | `CB_RESERVE_PUSH_IMBALANCE` / `CB_WAIT_POP_IMBALANCE` |
 | `noc-sync` † | NoC credit signal (`noc_semaphore_inc/set_remote/mcast`) with no preceding write flush/barrier | `NOC_SIGNAL_NO_FLUSH` |
 | `noc-atomic-exit` † | non-posted NoC atomic (`noc_semaphore_inc` / remote `up`) left in flight at kernel exit (no following `noc_async_atomic_barrier` / `noc_async_full_barrier`) | `NO_ATOMIC_BARRIER_AT_EXIT` |
@@ -84,15 +95,19 @@ in the detail so you can judge ownership.
 reports only findings that TOUCH a changed LLK header — the anchor file *or* any
 evidence line (so a shared word whose partner writer is in a changed file still
 surfaces). The whole tree is still parsed for cross-file context; only output is
-scoped. Use it for a PR-scoped audit.
+scoped. Use it for a PR-scoped audit. Files are matched by path; evidence lines name a file
+whose basename is not unique by its shortest unique path tail (`hal/pack.h`,
+`cfg/pack.h`). A changed HAL header (`llk_lib/hal/`) is reported in `degraded`: its effect
+shows at its callers, which the scope leaves out.
 
-### Coverage: 8 of 9 classes have a committed checker (13 checkers — the NoC class has 4, `mmio-race` has 2, plus cross-cutting `mop-replay`)
+### Coverage: 8 of 9 classes have a committed checker (14 checkers — the NoC class has 4, `mmio-race` has 2, plus cross-cutting `mop-replay` and `hal-coverage`)
 Only `instruction-latency` has no committed checker (its surface is the SFPU files
 that don't parse under clang, and its verdict needs an out-of-tree version-pinned
 `sfpi-gcc` table → stays fully LLM-driven). The split of the other 8 by *where
 their surface lives*:
 - **In tt-llk (findings on a plain run):** `mmio-race`, `tensix-risc-order`, `cfg-word-overlap`,
-  `semaphore-handshake`, `reconfig-stall`, `srcreg-bank`, `mailbox-sync`, `mop-replay`.
+  `semaphore-handshake`, `reconfig-stall`, `srcreg-bank`, `mailbox-sync`, `mop-replay`,
+  `hal-coverage`.
   `mop-replay` is not a tenth hazard class — it is a **cross-cutting** recall
   surface (a word's execution point is its MOP/replay slot, not its line) whose
   findings feed `srcreg-bank`, `semaphore-handshake`, `mailbox-sync` and
@@ -120,7 +135,8 @@ their surface lives*:
                                    #     honestly + names the uncovered classes when the module is absent
                                    #   auto-builds the C++ extractor on first run
                                    #   (or if stale); needs Clang/LLVM >= 18 dev libs
-                                   #   and the sfpi toolchain in tests/sfpi (tests/install_sfpi.sh).
+                                   #   and the sfpi toolchain in tests/sfpi (tests/install_sfpi.sh),
+                                   #   or LLK_SFPI=<dir> for one installed elsewhere.
 ./run.sh --kernel-tier-status      # probe the kernel-tier capability ("available"/"unavailable")
 extractor/build.sh                 # optional: build the extractor manually
 python3 tests/test_checks.py       # hermetic unit tests (no clang/repo needed)
@@ -138,7 +154,11 @@ its pre-enumerated worklist.
 
 ## Updating when signatures change
 
-Open `registry.py` — it is organized by concept with an `EDIT HERE` banner:
+A new, renamed or changed `hal::` function → `hal.py` (`HANDLERS`, `_PAIRS` or
+`NO_EFFECT`; read the definition first). A new one shows up as `HAL_CALL_UNMODELED`; a
+changed body does not (`KNOWN_GAPS.md` L17).
+
+For everything else open `registry.py` — it is organized by concept with an `EDIT HERE` banner:
 - new cfg-pointer accessor → add to `CFG_POINTER_PRODUCERS`
 - new MMIO write call → `MMIO_WRITE_CALLS`
 - renamed/added instruction macro → the relevant `*_SUBSTR` list
@@ -176,15 +196,20 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    full-coverage run — writes in unparsed files are absent. Before trusting a low
    finding count, check `out/parse.log` for a NON-SFPU header that failed
    unexpectedly: that is a silent coverage hole for that class, not "no bug".
+   Headers are parsed as C++20 with sfpi-gcc's `(u)int32_t`: the real build is C++17 plus
+   the C++20 class-type template parameters the HAL needs, which clang has only in C++20.
+   Files that fail today: WH 11 of 73, BH 73 of 185, QSR 17 of 76. Many are not SFPU files:
+   an LLK header fails with the SFPU header it includes, and its own facts are still kept.
 4. **cfg-word-overlap** partitions `Config` vs `ThreadConfig` by the write
    instruction (`SETC16` → `ThreadConfig`, every other write → `Config`; THCON is
    a sub-range of `Config`, not its own file);
    fields that don't resolve to an ADDR32 are reported `UNRESOLVED`. Whether a
    shared word actually races (bit-disjoint masking, mutex/semaphore ordering,
    value-invariance) is deferred.
-5. **Blackhole** is under-recalled: its LLK library now goes through the HAL
-   (`llk_lib/hal/`, `llk_lib/hal_lib/`), which `registry.py` does not know. See
-   *Blackhole is under-recalled today* in `race-audit-all`.
+5. **Blackhole HAL** calls are lowered to the raw facts the checks read (above). What is
+   not covered: the `hal-coverage` findings (an operand that is a template parameter or a
+   run-time value, mostly inside `hal_lib` helpers and instruction-word tables), and the
+   gaps L16-L18 in `KNOWN_GAPS.md`.
 6. **Quasar** is validated. Its config-write idiom is `cfg_rmw(FIELD_RMW, …)`
    (the `_RMW` composite is captured at the preprocessor level so the field
    resolves). Its per-RISC **TTSync/AutoTTSync** HW-orders the RISC-write ->
@@ -195,10 +220,20 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
 
 ## Validated against ground truth
 
-Counts below are from a run on commit `69087d7ad08` (2026-12-30); they move with the
-tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
+Counts below are from a run on the LLK sources of commit `df72b2599d0` (2026-12-30); they
+move with the tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
 
-- `mmio-race` (`NO_LOCAL_ORDERING`/`LOCALLY_ORDERED`): WH 90 = 67/23, BH 77 = 66/11,
+- **Blackhole HAL**: the port was checked against the tree before it (`40ff5a35bc2~1`),
+  audited by the tool as it was then. Findings before the port → now, without the lowering
+  in parentheses: `mmio-race` 123 → 166 (77), `tensix-risc-order` 43 → 66 (10),
+  `cfg-word-overlap` 72 → 82 (57), `semaphore-handshake` 9 → 13 (4), `reconfig-stall`
+  10 → 12 (4), `srcreg-bank` 28 → 27 (5), `mailbox-sync` 30 → 32 (6), `mop-replay`
+  303 → 261 (22), plus `hal-coverage` 62. The 7 cross-thread words and their `safety` are
+  the same. The rest differs because `hal_lib` holds second copies of functions still in
+  `common/inc`, an address selected at run time (`cfg[upk0_reg]`) is now one finding per
+  register, and code moved between functions. Where clang could evaluate an encoder call
+  to an instruction word, `hal.py`'s reading matched it in every operand a check reads.
+- `mmio-race` (`NO_LOCAL_ORDERING`/`LOCALLY_ORDERED`): WH 90 = 67/23, BH 166 = 117/49,
   incl. WH `_llk_unpack_A_`→`LOCALLY_ORDERED` and the
   `THCON_SEC*_REG3_Base_address` writes in the unguarded WH configure fns
   (`_llk_unpack_configure_addresses_` / `_llk_unpack_configure_single_address_`)→`NO_LOCAL_ORDERING`
@@ -224,6 +259,8 @@ tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
   control points; on WH a `SETDVALID` is a plain `DVALID_SET` candidate (no BH flag). Quasar emits no
   `DVALID_SET` candidate: its LLK lib issues data-valid via the supported forms
   (`set_up_dest_dvalid` / `UNPACR_NOP(..,SET_DVALID,..)`), not a raw `SETDVALID`.
+- `mop-replay` recalls a raw `TTI_REPLAY`/`TT_REPLAY` as well as the replay wrappers: WH 180
+  findings, 56 of them replay ones (it issues only raw ones); QSR 179.
 - `mailbox-sync` (WH/BH) pairs the `MATH→UNPACK` dst_index channel (cmath write ↔
   cunpack read → `PAIRED_CHANNEL`) and marks the thread-agnostic endpoints
   `UNRESOLVED_ENDPOINT` (`ckernel_debug.h` halt/unhalt, WH `llk_fp32_dest_acc.h`; on

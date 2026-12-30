@@ -36,46 +36,25 @@ automated real-tree count assertion. A real recall regression (an extractor edit
 change, or a tt-llk header refactor dropping e.g. mmio 91→60) passes all unit tests and leaves no
 artifact to diff.
 - **Risk:** CAP-REDUCTION — a silent recall drop.
-- **Live today:** yes — the port of the Blackhole LLKs to the HAL (#68266 … #68271) dropped most BH
-  recall (e.g. `srcreg-bank` BH: 5 findings left, 4 of them in `ckernel_debug.h`) and no check failed.
+- **Live today:** no known drop. It has happened: the port of the Blackhole LLKs to the HAL
+  (#68266 … #68271) took `srcreg-bank` BH from 28 findings to 5 and no check failed. An unknown `hal::`
+  call is now reported (`hal-coverage`), but a new wrapper outside the HAL would again be silent.
 - **Fix:** commit a `ground_truth.json` (per-arch, per-checker counts + sub-buckets) and add a
   CI/test step asserting `run.sh` output equals it; treat any intended change as a manifest edit.
 
-### L4 — template-dependent cfg/mmio writes reach no checker (silent miss)
-A cfg/mmio write whose base pointer is template-dependent gets `provenance_kind="unresolved"` from the
-extractor, so `classify_write` returns `(None, None)` and ALL THREE pointer_write consumers drop it
-with no Finding: mmio-race (`if kind:`), reconfig-stall (`kind in CFG_WRITE_KINDS`), and cfg-word
-(`is_cfg_looking_unrecognized` gates on `provenance_kind in ("call","var","cast")`, excluding
-`"unresolved"`). The write stays in `facts.<arch>.jsonl` but produces no audit Finding — so to the
-skill/LLM worklist it is a SILENT miss. (Distinct from a RECOGNIZED cfg write with an unresolvable
-INDEX, e.g. `cfg[runtime_var]=`, which DOES emit a `hint=UNRESOLVED` Finding.)
+### L4 — a store whose base pointer is not named by its expression reaches no checker (silent miss)
+A write whose base the extractor cannot name (`provenance_kind="unresolved"`: a member of another
+object, an element of an array of pointers) stays in `facts.<arch>.jsonl` but `classify_write` returns
+`(None, None)` and no check reports it. (A store through a named pointer, a pointer-to-volatile member of
+the enclosing object, or with a template-dependent INDEX is classified or surfaced.)
 - **Risk:** CAP-REDUCTION (silent — no Finding emitted).
-- **Live today:** yes, on BH — the HAL's own stores: `StateBank::write`
-  (`tt_llk_blackhole/llk_lib/hal/cfg/access.h`, `words_[cfg_word_addr] = …`, every RISC cfg write of the
-  BH LLKs) and `hal::scalar::set<Access::MMIO>` (`hal/scalar.h`, `ckernel::regfile[destination.index] = …`).
-  None on WH/QSR: there every `unresolved` pointer_write is a local staging-struct write
-  (`config.val[i]=`, `tile_descriptor.val[i]=`, QSR `alu_cfg.words.val[i]=`), a RISC↔RISC mailbox-FIFO
-  write (`mailbox_base[thread][i]=`), or a QSR buffer-descriptor-table / TRISC-sync-enable write
-  (`bd_table[…].words[i]=` / `t6dbg->TENSIX_TRISC_SYNC[i]=`).
-- **Fix:** extractor template-instantiation visiting to resolve the base word; deferred as risky.
-
-### L5 — diff-scope and the degrade-guard match changed files by BASENAME
-`--changed` mode only. `cli.py`'s `scope_to_changed` and guard-3 ("changed file(s) contributed NO
-facts") both key on `os.path.basename(...)` — because every evidence line is formatted
-`basename:line …` and scope matching must anchor on that prefix. If a changed `dirA/foo.h` fails to
-parse while a *different* `dirB/foo.h` yields facts, the shared basename `foo.h` makes the
-degraded-note suppressed AND can let a `dirB/foo.h` finding surface in a scope meant for
-`dirA/foo.h` — a not-analyzed changed file reads as analyzed.
-- **Risk:** CAP-REDUCTION — a false-all-clear-adjacent path: a not-analyzed changed file reads clean.
-- **Live today:** yes, on BH — the HAL added duplicate `.h` basenames inside `llk_lib`: `move.h`
-  (`hal/`, `hal_lib/`), `pack.h` and `unpack.h` (`hal/`, `hal/cfg/`), `operation.h` (`hal/utils/`, `sfpu/`).
-  None on WH/QSR. `run.sh` restricts `--changed` to the *current* arch tree, so a cross-arch basename
-  collision cannot occur in one run.
-- **Fix:** key scoping on the full repo-relative path — which requires re-encoding every checker's
-  evidence line from `basename:line` to `path:line` (scope_to_changed anchors on that prefix).
-  Deferred: broad churn across all checkers + their tests.
-- **Fix hazard:** none of substance — a path-keyed rewrite is behavior-preserving wherever basenames
-  are unique.
+- **Live today:** none that is a config or GPR store. The `unresolved` writes are local staging structs
+  (`config.val[i]=`, `tile_descriptor.val[i]=`, QSR `alu_cfg.words.val[i]=`), compile-time tables in the BH
+  HAL (`plan.group_of[i]=`), the RISC↔RISC mailbox FIFO (`mailbox_base[thread][i]=`), and QSR
+  buffer-descriptor-table / TRISC-sync-enable writes (`bd_table[…].words[i]=` /
+  `t6dbg->TENSIX_TRISC_SYNC[i]=`).
+- **Fix:** surface an `unresolved` write whose base points to volatile, minus the mailbox FIFO.
+- **Fix hazard:** FALSE-FLAG — the QSR buffer-descriptor and TRISC-sync stores are neither.
 
 ### L6 — extractor emits no `pointer_write`/`pointer_read` for MEMBER-ACCESS writes (`ptr->field=`)
 `extractor/llk_extract.cpp` matches an assignment LHS only as `ArraySubscriptExpr` (`ptr[i]=`) or
@@ -92,7 +71,7 @@ raw `facts.<arch>.jsonl` inspection (L4's writes ARE emitted, just unrouted).
   2 further `mop_cfg->` lines are commented-out dead code) —
   all dropped. (`ckernel_unpack_template::program` uses the array form `mop_cfg[i]=` but is `#if 0`
   on QSR, so it contributes nothing either way.) WH/BH use the `mop_cfg[i]=` array form and ARE
-  captured (17 mmio-race writes in WH `ckernel_template.h`, the same in BH plus 18 in `hal/mop.h`; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
+  captured (17 mmio-race writes in WH `ckernel_template.h`, the same in BH plus 18 in `hal/mop.h` and 3 at `hal::mop::update` calls; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
   backpressure / `mop_sync()`** (Confluence "MOP CFG double buffering" 113017192; LLK `program()`
   comment "in use should block, so no mop_sync() needed"), **not** TTSync (Confluence 1340276980
   EXCEPTS `MOP_CFG` from the RQ) — so a captured candidate would be LLM-adjudicated safe exactly like
@@ -211,7 +190,7 @@ config register, so it would draw a spurious `NO_UNIT_DRAIN`.
 - **Risk:** FALSE-FLAG.
 - **Live today:** none — no `mmio_ptr` (`mop_cfg`/cast) write sits in a reconfig-named function.
   The `mop_cfg` sites are `ckernel_template::program` / `ckernel_unpack_template::program` on WH+BH and
-  `program` / `update` in BH `hal/mop.h`; QSR's `program` writes via `mop_cfg->FIELD =`, which the
+  `program` / `update` in BH `hal/mop.h` and the three callers of `hal::mop::update`; QSR's `program` writes via `mop_cfg->FIELD =`, which the
   extractor does not emit (see **L6**). None of these is a `RECONFIG_FN_SUBSTR` name, so
   `is_reconfig_fn` skips them.
 - **Fix:** give reconfig-stall its own kind set excluding `mmio_ptr` (distinguishing mop- from
@@ -268,11 +247,11 @@ expression reads as neither set nor clear.
   guessing (e.g. treating any non-`0` token as set) would FALSE-FLAG on `p_unpacr_nop::` selector
   constants that legitimately occupy other operands.
 
-### L13 — a replay record/expand `Count` is never captured, so the ISA's buffer-occupancy checks cannot run
+### L13 — a replay record/expand `Count` is not read, so the ISA's buffer-occupancy checks cannot run
 `VisitCallExpr` records only `arg0` (`f.arg0 = srcText(CE->getArg(0)...)`), so a
 `load_replay_buf(Index, Count, …)` / `lltt::record(Index, Count)` reaches the fact base with its
-start INDEX but no COUNT. (The LLKs no longer use `lltt::` (#67131, #67910): WH issues raw
-`TTI_REPLAY(…)`, which `mop-replay` does not recall at all, and BH uses `hal::replay::…`.) Two buffer-occupancy checks are therefore NOT performed by
+start INDEX but no COUNT. A raw `TTI_REPLAY(…)` (WH) and a `hal::replay::…` call (BH) do carry it, but
+`mop-replay` does not read it. Two buffer-occupancy checks are therefore NOT performed by
 `mop-replay`: a `Count` field of **0 issues a full-length replay, not nothing** — 64 on BH, 32 on
 WH, which also does not honour a `Count` above 32 (ISA `REPLAY.md`) — and the expander indexes `(Index + i) % 32`, so
 an `Index + Count` past `REPLAY_BUF_SIZE` silently wraps over another user's slots. The same one-argument limit hides `set_end_ops(a, b)`'s
@@ -306,7 +285,10 @@ call fact and the word carries no slot.
   the checker never claims a slot it did not resolve — but it means the slot inventory is
   deliberately partial, which is why the skills tell the LLM to resolve at the `run()` site.
   The unattributed hint carries some of these: `MOP_WORD_SLOT_UNATTRIBUTED` fires 32 (WH) /
-  15 (BH) / 20 (QSR).
+  34 (BH) / 20 (QSR).
+- **Blackhole HAL:** not affected. `hal::mop::loop(…)`, `if_clear`, `otherwise` and `patch` are plain calls
+  whose argument types fix the slot, so `hal.py` attributes every word passed to them. The 34 BH words are
+  constants installed elsewhere by name, and the bodies of helpers.
 - **Fix:** add a `VisitCXXConstructExpr` branch emitting a `call`-shaped fact for these types
   (name = the type, args = the ctor args), then map positional args 3/4 to `LOOP_OP0`/`LOOP_OP1`.
 - **Fix hazard:** the positional→slot mapping differs between the two template types and
@@ -329,6 +311,40 @@ guarded by `mop_sync()`); nothing owns "which program is live at this `run()`".
 - **Fix hazard:** both are genuinely interprocedural and template-instantiation sensitive; a
   same-name/one-body approximation would produce exactly the false clears L5 and the
   `noc-l1-invalidate` same-name MERGE already document. Deferred as a design item, not a patch.
+
+### L16 — a HAL operand that is a template parameter or run-time value is not resolved
+`hal.py` uses an operand only when clang evaluated it, when the caller of a one-expression `hal_lib` helper
+supplies it, or when every choice of a conditional is known. Otherwise the call is reported as
+`HAL_OPERAND_UNRESOLVED` and the checks see it without that operand: a wait condition is not credited, a bank
+release is not counted as a flip, a config write of an unresolved field is in no word.
+- **Risk:** CAP-REDUCTION, but visible (one finding per call).
+- **Live today:** 60 on BH: 29 `hal::run` of a word from a table or a class template (25 of them in the
+  compressed matmul unpackers), 14 bank releases and 13 unpacker selections that are parameters of helpers
+  or run-time values, and 4 others.
+  One loses findings the pre-HAL tool had: the WRCFG of `Unpacker[Unpacker].Cntx[Cntx].Base` in
+  `matmul_unpack_and_advance` (`llk_unpack_AB_matmul.h`) no longer appears as a writer, so
+  `tensix-risc-order` misses the `THCON_SEC1_REG3_Base_cntx1_address` stores of
+  `_llk_unpack_AB_sdpa_custom_mm_` and `_llk_unpack_configure_addresses_`.
+- **Fix:** expand helpers with more than one statement at their call sites.
+- **Fix hazard:** a write or wait then exists both in the helper and at each call, which inflates the
+  shared-word and handshake lists; that is why only instruction issue and waits are expanded today.
+
+### L17 — `hal.py` restates what each HAL function issues
+The table was written from the HAL definitions. A new function is reported (`HAL_CALL_UNMODELED`) and the enum
+values are compared with the headers by a unit test, but a changed function BODY keeps its old meaning.
+- **Risk:** CAP-REDUCTION or FALSE-FLAG, silent.
+- **Live today:** none. Encoder calls that clang evaluates are decoded from the word itself, so those cannot
+  drift; the void functions (config writes, waits, counters, mailboxes) can.
+- **Fix:** derive the meaning from the instantiated HAL body. `--changed` reports a touched `llk_lib/hal/`
+  header in `degraded` as a reminder until then.
+
+### L18 — clang does not accept all the C++ that sfpi-gcc does
+The extractor parses as C++20 with clang; two constant expressions that sfpi-gcc accepts fail there, and the
+call around them is lost.
+- **Risk:** CAP-REDUCTION, but visible: `HAL_CALL_UNPARSED`.
+- **Live today:** 2 on BH, in `generalized_moe_gate_transpose_dest_single_face_step2_configure_mop`
+  (`llk_math_generalized_moe_gate_transpose_dest_single_face.h`), one of them a `MOVD2B` span.
+- **Fix:** none known short of a clang that evaluates them.
 
 ## How to add an entry
 Append a `### <id> — <one-line title>` block with **Risk** (CAP-REDUCTION / FALSE-FLAG), **Live

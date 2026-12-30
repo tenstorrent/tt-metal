@@ -30,7 +30,7 @@ the word at its slot / at the `run()` or `replay()` site.
 
 from __future__ import annotations
 
-from .. import registry
+from .. import hal, registry
 from ..factbase import FactBase
 from .base import Check, Finding
 
@@ -47,6 +47,13 @@ _SLOT_NEIGHBOUR_NOTE = {
     "END_OP0/END_OP1": (
         "only the captured END_OP0 is reported; END_OP1 still follows it, and "
         "that word — not this one — precedes the next outer iteration's START_OP"
+    ),
+    "END_OP0 then END_OP1": (
+        "END_OP1 is installed too and issues after it when this word is not a plain NOP"
+    ),
+    "END_OP1": (
+        "it ends the outer iteration and immediately precedes the next outer "
+        "iteration's START_OP (never issued when END_OP0 is a plain NOP)"
     ),
     "LOOP0_LAST": (
         "this replaces the last inner-loop op, so any live END op issues after "
@@ -81,9 +88,12 @@ class MopReplay(Check):
         "the `ckernel_template` / `ckernel_unpack_template` CONSTRUCTOR is invisible "
         "(the extractor does not visit CXXConstructExpr, so the constructor emits no "
         "call fact) — those words surface only via the unattributed-word hint, without "
-        "a slot, and nearly every loop op is constructor-passed (KNOWN_GAPS L14). "
+        "a slot, and nearly every loop op is constructor-passed (KNOWN_GAPS L14). (The "
+        "Blackhole HAL's `hal::mop::loop` / `if_clear` / `otherwise` / `patch` are plain "
+        "calls and do name every slot; a loop-body word that is neither a Src flip, a "
+        "sync op nor a wait is not reported.) "
         "`set_end_ops(a, b)` reports only its FIRST argument (the extractor captures "
-        "arg0 only), so a flip installed as END_OP1 is missed. For the same reason a "
+        "arg0 only), so a flip installed as END_OP1 is missed. A "
         "replay record/expand reports its start INDEX but not its COUNT, so the "
         "buffer-occupancy checks — `Count == 0` issuing a full-length replay (64 on BH, "
         "32 on WH), and "
@@ -116,6 +126,8 @@ class MopReplay(Check):
             slot, word = registry.mop_slot_of(f)
             if not slot:
                 continue
+            if f.get("mop_slot"):
+                f = dict(f, name="")  # the word alone: hal.py's slot is not a setter
             flips = registry.mop_word_flips_src(word)
             if flips:
                 hint = "MOP_SLOTTED_SRC_FLIP"
@@ -146,13 +158,28 @@ class MopReplay(Check):
         return out
 
     # --- replay record / expand ----------------------------------------------
-    def _replay_calls(self, fb: FactBase) -> list[Finding]:
-        out: list[Finding] = []
+    def _replay_ops(self, fb: FactBase):
+        """(fact, op, exec mode, start index, source text) of every replay record or
+        expansion: the lltt/ckernel wrappers, and a raw REPLAY macro (which is also
+        what hal.py makes of hal::replay::record/run) outside those wrappers' own
+        definitions, where the operands are only parameters."""
         for f in fb.family("call"):
             op, exec_mode = registry.replay_op_of(f)
-            if not op:
-                continue
-            index = (f.get("arg0") or "").strip()
+            if op:
+                index = (f.get("arg0") or "").strip()
+                yield f, op, exec_mode, index, f"{f.get('text','')}({index}, …)"
+        for f in fb.family("macro"):
+            op, exec_mode, index = registry.replay_macro_op(f, fb.arch)
+            if (
+                op
+                and not registry.is_replay_wrapper_def(f.get("function", ""))
+                and not hal.HAL_IMPL_RE.search(f["file"])
+            ):
+                yield f, op, exec_mode, index, f.get("text", "")
+
+    def _replay_calls(self, fb: FactBase) -> list[Finding]:
+        out: list[Finding] = []
+        for f, op, exec_mode, index, shown in self._replay_ops(fb):
             if op == "record" and exec_mode == "NOEXEC":
                 out.append(
                     Finding(
@@ -162,15 +189,14 @@ class MopReplay(Check):
                         kind="record",
                         hint="REPLAY_RECORD_NOEXEC",
                         detail=(
-                            "record with Exec off (explicit NoExec, or the lltt/"
-                            "ckernel default): the instructions written after this "
+                            "record with Exec off: the instructions written after this "
                             "call are captured into the replay buffer and do NOT "
                             "execute here — they issue at each later replay"
                         ),
-                        evidence=[self._ev(f, f"{f.get('text','')}({index}, …)")],
+                        evidence=[self._ev(f, shown)],
                     )
                 )
-            elif op == "record" and exec_mode == "UNRESOLVED":
+            elif op != "expand" and exec_mode == "UNRESOLVED":
                 out.append(
                     Finding(
                         file=f["file"],
@@ -179,11 +205,11 @@ class MopReplay(Check):
                         kind="record",
                         hint="REPLAY_RECORD_EXEC_UNRESOLVED",
                         detail=(
-                            "record whose Exec is a dependent template argument, so "
+                            "record whose Exec (or Load) operand is not a constant, so "
                             "whether the following instructions also execute here is "
-                            "decided by the caller's instantiation"
+                            "decided by the caller's instantiation or at run time"
                         ),
-                        evidence=[self._ev(f, f"{f.get('text','')}({index}, …)")],
+                        evidence=[self._ev(f, shown)],
                     )
                 )
             if index and not _is_literal(index):
@@ -201,7 +227,7 @@ class MopReplay(Check):
                             "occupies — and whether it overlaps another user's range — "
                             "is not statically known"
                         ),
-                        evidence=[self._ev(f, f"{f.get('text','')}({index}, …)")],
+                        evidence=[self._ev(f, shown)],
                     )
                 )
         return out
@@ -219,8 +245,8 @@ class MopReplay(Check):
         out: list[Finding] = []
         for f in fb.family(registry.OPCODE_VALUE_FAMILY):
             name = f.get("name", "") or ""
-            if not registry.is_mop_word(name):
-                continue
+            if not registry.is_mop_word(name) or f.get("slotted"):
+                continue  # `slotted`: hal.py attributed it (see _slotted_words)
             text = f.get("text", "") or name
             up = name.upper()
             is_flip = registry.mop_word_flips_src(text)

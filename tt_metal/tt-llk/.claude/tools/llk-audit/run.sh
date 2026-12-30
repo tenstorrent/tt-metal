@@ -89,7 +89,9 @@ while [ $# -gt 0 ]; do
 done
 mkdir -p "$OUT"
 
-SFPI="$LLK_ROOT/tests/sfpi"
+# The sfpi toolchain (read-only: headers). LLK_SFPI points at one installed elsewhere,
+# e.g. /opt/tenstorrent/sfpi or another checkout's tests/sfpi.
+SFPI="${LLK_SFPI:-$LLK_ROOT/tests/sfpi}"
 
 # SFPU vector code (sfpi_classes.h) uses GCC vector extensions clang rejects and
 # is not where the modeled hazards live; stub it so headers that merely #include
@@ -120,8 +122,14 @@ fi
 # -ferror-limit=0: never stop after N errors (clang default ~20), which would
 # truncate a partially-parsing header mid-TU and silently drop every fact after the
 # cutoff — a partial false-all-clear. Matches kernel_tier/capture.py.
-FLAGS=(-x c++-header --target=$TGT -ferror-limit=0 -D__INT32_TYPE__=long
-  -DENV_LLK_INFRA -D$DEF -DTENSIX_FIRMWARE -DCOMPILE_FOR_TRISC -std=c++17 -nostdinc++ -nostdinc
+# -std=c++20: the real build (tests/python_tests/helpers/test_config.py, jit_build/build.cpp)
+# is sfpi-gcc `-std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval`, i.e. C++17 plus the C++20
+# class-type template parameters the HAL is built on. clang has no such switches; its C++17
+# rejects those parameters and loses the calls that use them, so C++20 is the closest match.
+# [U]INT32_TYPE: sfpi-gcc defines (u)int32_t as (unsigned) long; clang's riscv32 as int.
+FLAGS=(-x c++-header --target=$TGT -ferror-limit=0
+  "-D__INT32_TYPE__=long int" "-D__UINT32_TYPE__=long unsigned int"
+  -DENV_LLK_INFRA -D$DEF -DTENSIX_FIRMWARE -DCOMPILE_FOR_TRISC -std=c++20 -nostdinc++ -nostdinc
   -DLLK_TRISC_UNPACK -DLLK_TRISC_MATH -DLLK_TRISC_PACK -DENABLE_LLK_ASSERT -DRUNTIME_FORMATS $BOOT
   -isystem "$SFPI/compiler/lib/gcc/riscv-tt-elf/$GCC_VER/include/"
   -isystem "$SFPI/compiler/riscv-tt-elf/include"

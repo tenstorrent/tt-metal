@@ -76,8 +76,10 @@ def _clang_base(sfpi_root: str) -> list:
         "-x",
         "c++",
         "--target=riscv32-unknown-elf",
-        "-D__INT32_TYPE__=long",
-        "-std=c++17",
+        # The same language and (u)int32_t as run.sh, for the reasons given there.
+        "-D__INT32_TYPE__=long int",
+        "-D__UINT32_TYPE__=long unsigned int",
+        "-std=c++20",
         "-nostdinc++",
         "-nostdinc",
         "-w",

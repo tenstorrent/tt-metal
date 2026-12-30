@@ -34,7 +34,7 @@ import json
 import os
 import sys
 
-from . import registry
+from . import hal, registry
 from .checks import ALL
 from .factbase import FactBase
 
@@ -50,20 +50,36 @@ def _find_metal_root(start: str) -> str | None:
         d = parent
 
 
-def scope_to_changed(findings: list, changed_files: list) -> list:
+def _is_path(fact_file: str, changed: str) -> bool:
+    """True if the (absolute) path of a fact is the repo-relative `changed`."""
+    return os.path.normpath(fact_file).endswith("/" + changed) or fact_file == changed
+
+
+def scope_to_changed(findings: list, changed_files: list, labels=None) -> list:
     """Diff-scoped filter: keep only findings that TOUCH a changed file — either
     the anchor file, or any evidence line (so a cross-thread shared word whose
     partner writer is in a changed file surfaces even when anchored elsewhere).
     The fact base is still built over the whole tree; only OUTPUT is scoped.
-    Empty `changed_files` = no scoping (return all)."""
+    Empty `changed_files` = no scoping (return all).
+
+    `labels` ({path: evidence name}, FactBase.labels) makes the match exact: two files
+    with one basename have different names in evidence lines, and the anchor is compared
+    by path. A changed file the fact base has no fact of matches nothing (the caller
+    reports it); without `labels` files are matched by basename."""
     if not changed_files:
         return findings
-    base = {os.path.basename(c) for c in changed_files}
+    if labels is None:
+        base = {os.path.basename(c) for c in changed_files}
+        anchored = lambda file: os.path.basename(file) in base
+    else:
+        paths = {p for p in labels if any(_is_path(p, c) for c in changed_files)}
+        base = {labels[p] for p in paths}
+        anchored = lambda file: file in paths
 
     def touches(fd: dict) -> bool:
-        if os.path.basename(fd.get("file", "")) in base:
+        if anchored(fd.get("file", "")):
             return True
-        # Every evidence line starts with "basename:line…", so anchor to that
+        # Every evidence line starts with "name:line…", so anchor to that
         # PREFIX (startswith), not a bare substring — otherwise scoping to
         # `params.h` would leak a finding whose evidence is `..._sfpu_params.h:12`
         # (its basename ends with, but isn't, `params.h`).
@@ -194,8 +210,9 @@ def main(argv=None) -> int:
     # result can mean the changed file was never analyzed (a .cpp/test/build file, or
     # a header the extractor emitted nothing for) — NOT that it is race-free.
     if changed:
-        fact_files = {os.path.basename(f.get("file", "")) for f in fb.facts}
-        missing = sorted({os.path.basename(c) for c in changed} - fact_files)
+        missing = sorted(
+            c for c in set(changed) if not any(_is_path(p, c) for p in fb.labels)
+        )
         if missing:
             print(
                 "llk-audit: WARNING changed file(s) contributed NO facts: "
@@ -207,6 +224,18 @@ def main(argv=None) -> int:
                 "diff-scoped: changed file(s) with 0 facts (verify they parsed): "
                 + ", ".join(missing)
             )
+
+        # A HAL header holds no findings of its own to scope to: what a change in it
+        # means is decided at its call sites, through hal.py's reading of the old body.
+        impl = sorted(c for c in changed if hal.HAL_IMPL_RE.search("/" + c))
+        if impl:
+            note = (
+                f"diff-scoped: HAL implementation changed ({', '.join(impl)}) — check "
+                "llkaudit/hal.py still describes it, and audit its callers with an "
+                "unscoped run"
+            )
+            print(f"llk-audit: WARNING {note}", file=sys.stderr)
+            degraded.append(note)
 
     # (4) EXTERNAL degradation notes — coverage this process can't see from the merged
     # fact base (e.g. the kernel-tier capture reporting per-kernel parse/extract
@@ -237,6 +266,10 @@ def main(argv=None) -> int:
         print(f"llk-audit: WARNING {note}", file=sys.stderr)
         degraded.append(note)
 
+    # HAL calls -> the raw facts they stand for (Blackhole; see hal.py). After the
+    # guards above: it adds names to fb.addr32, which guard (2) tests for emptiness.
+    hal.lower(fb, root)
+
     out = {
         "tool": "llk-audit",
         "arch": args.arch,
@@ -248,10 +281,12 @@ def main(argv=None) -> int:
     if degraded:
         out["degraded"] = degraded
     if changed:
-        out["changed_files"] = sorted({os.path.basename(c) for c in changed})
+        out["changed_files"] = sorted(set(changed))
     for name in selected:
         chk = ALL[name]()
-        findings = scope_to_changed([f.to_dict() for f in chk.run(fb)], changed)
+        findings = scope_to_changed(
+            [f.to_dict() for f in chk.run(fb)], changed, fb.labels
+        )
         out["checks"][name] = {
             "description": chk.description,
             "blind_spots": chk.blind_spots,
