@@ -24,7 +24,6 @@
 #include "llrt/tt_cluster.hpp"
 #include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
-#include <tt-umd/tt_device/tt_device_error.hpp>
 #include <tt-umd/types/arch.hpp>
 
 using namespace tt::tt_metal;
@@ -152,15 +151,12 @@ const Cluster& open_cluster_with_tdp_limit(const std::optional<std::string>& val
     return MetalContext::instance().get_cluster();
 }
 
-// Whether the chips of `cluster` have firmware that can be asked for a TDP limit. UMD has no query for this: it
-// throws UninitializedDeviceError when the device has no firmware info provider.
+// Whether the chips of `cluster` have firmware that can be asked for a TDP limit.
 bool has_firmware_info(const Cluster& cluster) {
-    try {
-        for (const ChipId chip_id : cluster.mmio_chip_ids()) {
-            cluster.get_driver()->get_chip(chip_id)->get_tt_device()->get_firmware_info_provider();
+    for (const ChipId chip_id : cluster.mmio_chip_ids()) {
+        if (cluster.get_driver()->get_chip(chip_id)->get_tt_device()->get_firmware_info_provider() == nullptr) {
+            return false;
         }
-    } catch (const umd::error::UmdException<umd::error::UninitializedDeviceError>&) {
-        return false;
     }
     return true;
 }

@@ -5,6 +5,7 @@
 
 #include "binary.hpp"
 #include <variant>
+#include <enchantum/enchantum.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -107,18 +108,22 @@
             sub_device_id);                                                                                   \
     }
 
-#define TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                       \
-    Tensor NAME(                                                                                                    \
-        float lhs,                                                                                                  \
-        const Tensor& rhs,                                                                                          \
-        const std::optional<const DataType>& dtype,                                                                 \
-        const std::optional<MemoryConfig>& memory_config,                                                           \
-        const std::optional<Tensor>& output) {                                                                      \
-        const std::optional<Tensor> rhs_cast =                                                                      \
-            rhs.dtype() == DataType::UINT8 ? ttnn::typecast(rhs, DataType::UINT16) : std::optional<Tensor>{};       \
-        const Tensor& b = rhs_cast.has_value() ? *rhs_cast : rhs;                                                   \
-        return operations::experimental::quasar::binary::relational_binary<                                         \
-            operations::experimental::quasar::binary::BinaryOpType::OP_TYPE>(lhs, b, dtype, memory_config, output); \
+// Scalar-first compares use the unary integer kernels, which accept INT32 and UINT32 only.
+// Tensor-tensor and tensor-scalar uint8 compares still cast to uint16 and run through binary_ng.
+#define TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                         \
+    Tensor NAME(                                                                                                      \
+        operations::unary::ScalarVariant lhs,                                                                         \
+        const Tensor& rhs,                                                                                            \
+        const std::optional<const DataType>& dtype,                                                                   \
+        const std::optional<MemoryConfig>& memory_config,                                                             \
+        const std::optional<Tensor>& output) {                                                                        \
+        TT_FATAL(                                                                                                     \
+            rhs.dtype() != DataType::UINT8 && rhs.dtype() != DataType::UINT16,                                        \
+            "Scalar-first {} does not support {}; integer tensors must be INT32 or UINT32.",                          \
+            #NAME,                                                                                                    \
+            enchantum::to_string(rhs.dtype()));                                                                       \
+        return operations::experimental::quasar::binary::relational_binary<                                           \
+            operations::experimental::quasar::binary::BinaryOpType::OP_TYPE>(lhs, rhs, dtype, memory_config, output); \
     }
 
 #define TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(NAME, OP_TYPE)                                 \
@@ -405,23 +410,24 @@ inline Tensor binary_impl(
     return output_tensor;
 }
 
-// Scalar - Tensor
+// Scalar - Tensor. Flip to the tensor-scalar compare so an integer subtract cannot wrap.
+// s >= t is t <= s, s <= t is t >= s, and s == t is t == s.
 inline Tensor binary_impl(
     operations::experimental::quasar::binary::BinaryOpType binary_op_type,
-    const float lhs,
+    const unary::ScalarVariant lhs,
     const ttnn::Tensor& rhs,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output = std::nullopt) {
     if (binary_op_type == BinaryOpType::GE) {
-        return ttnn::gez(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
+        return ttnn::le_unary(rhs, lhs, memory_config, output);
     }
     if (binary_op_type == BinaryOpType::LE) {
-        return ttnn::lez(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
+        return ttnn::ge_unary(rhs, lhs, memory_config, output);
     }
     if (binary_op_type == BinaryOpType::EQ) {
-        return ttnn::eqz(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
+        return ttnn::eq_unary(rhs, lhs, memory_config, output);
     }
-    // s > t is t < s: reuse the tensor-scalar compare instead of subtracting.
+    // s > t is t < s.
     if (binary_op_type == BinaryOpType::GT) {
         return ttnn::lt_unary(rhs, lhs, memory_config, output);
     }
@@ -722,7 +728,7 @@ Tensor relational_binary(
 // scalar - tensor combination not available on Pytorch for this op
 template <BinaryOpType binary_op_type>
 Tensor relational_binary(
-    const float lhs,
+    const unary::ScalarVariant lhs,
     const ttnn::Tensor& rhs,
     const std::optional<const DataType>& /*dtype*/,
     const std::optional<ttnn::MemoryConfig>& memory_config,

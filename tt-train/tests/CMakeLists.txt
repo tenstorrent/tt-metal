@@ -96,6 +96,7 @@ set(SOURCES
     ops/swiglu_op_test.cpp
     ops/swiglu_packed_op_test.cpp
     ops/swigluoai_op_test.cpp
+    ops/chunk_gated_delta_rule_bw_op_test.cpp
     ops/moe_ffn_swiglu_op_test.cpp
     ops/moe_group_op_test.cpp
     ops/moe_ungroup_op_test.cpp
@@ -197,6 +198,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(sdpa_fw_benchmark ttml_pch)
+
+add_executable(sdpa_bw_benchmark benchmark/sdpa_bw_benchmark.cpp)
+target_link_libraries(
+    sdpa_bw_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(sdpa_bw_benchmark ttml_pch)
 
 add_executable(swiglu_packed_benchmark benchmark/swiglu_packed_benchmark.cpp)
 target_link_libraries(

@@ -4,35 +4,18 @@
 
 import ttnn
 
+from models.experimental.swin_s.tt.common import linear
 
-program_configs = {
-    "linear_config_1": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=3,
-        per_core_M=2,
-        per_core_N=6,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    ),
-    "linear_config_2": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=3,
-        per_core_M=4,
-        per_core_N=12,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-}
+
+# Input channels of the reduction linear that runs height-sharded (stages 1 and 2); the last merge leaves the
+# program config to ttnn.
+HEIGHT_SHARDED_CHANNELS = {384, 768}
 
 
 class TtPatchMerging:
-    def __init__(self, device, parameters, dim):
+    def __init__(self, device, parameters, dim, memory_config=ttnn.L1_MEMORY_CONFIG):
         self.dim = dim
+        self.memory_config = memory_config
         self.device = device
         self.parameters = parameters
 
@@ -44,73 +27,25 @@ class TtPatchMerging:
         input_tensor_2 = input_tensor[..., 0::2, 1::2, :]  # ... H/2 W/2 C
         input_tensor_3 = input_tensor[..., 1::2, 1::2, :]  # ... H/2 W/2 C
         output_tensor = ttnn.concat(
-            [input_tensor_0, input_tensor_1, input_tensor_2, input_tensor_3], -1, memory_config=ttnn.L1_MEMORY_CONFIG
+            [input_tensor_0, input_tensor_1, input_tensor_2, input_tensor_3], -1, memory_config=self.memory_config
         )
-        output_tensor = ttnn.to_layout(output_tensor, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        output_tensor = ttnn.to_layout(output_tensor, layout=ttnn.TILE_LAYOUT, memory_config=self.memory_config)
         output_tensor = ttnn.layer_norm(
             output_tensor,
             weight=self.parameters.norm["weight"],
             bias=self.parameters.norm["bias"],
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=self.memory_config,
         )
         ttnn.deallocate(input_tensor_0)
         ttnn.deallocate(input_tensor_1)
         ttnn.deallocate(input_tensor_2)
         ttnn.deallocate(input_tensor_3)
-        if output_tensor.shape[-1] == 384:
-            output_tensor = ttnn.to_memory_config(
-                output_tensor,
-                memory_config=ttnn.create_sharded_memory_config(
-                    output_tensor.shape,
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    strategy=ttnn.ShardStrategy.HEIGHT,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat16,
-            )
-
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters.reduction["weight"],
-                memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                program_config=program_configs["linear_config_1"],
-            )
-        elif output_tensor.shape[-1] == 768:
-            output_tensor = ttnn.to_memory_config(
-                output_tensor,
-                memory_config=ttnn.create_sharded_memory_config(
-                    output_tensor.shape,
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    strategy=ttnn.ShardStrategy.BLOCK,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat16,
-            )
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters.reduction["weight"],
-                memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                program_config=program_configs["linear_config_2"],
-            )
-        else:
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters.reduction["weight"],
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                core_grid=ttnn.CoreGrid(y=8, x=8),
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
-
-        output_tensor = ttnn.to_memory_config(output_tensor, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat16)
+        output_tensor = linear(
+            self.device,
+            output_tensor,
+            self.parameters.reduction["weight"],
+            height_sharded=output_tensor.shape[-1] in HEIGHT_SHARDED_CHANNELS,
+            memory_config=self.memory_config,
+        )
+        output_tensor = ttnn.to_memory_config(output_tensor, self.memory_config, dtype=ttnn.bfloat16)
         return output_tensor

@@ -20,6 +20,7 @@ from helpers.golden_generators import (
     ReduceGapoolGolden,
     ReduceGolden,
     get_golden_generator,
+    truncate_to_bfloat16,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -36,6 +37,7 @@ from helpers.param_config import (
     input_output_formats,
     max_dest_tiles,
     parametrize,
+    quasar_bfp8_analog,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
     runtime,
@@ -44,7 +46,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DENSE_TILES,
     DEST_SYNC,
@@ -61,7 +63,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape, reduce_dense_output_tile_dims
 from helpers.utils import passed_test, result_tensor
 
@@ -77,6 +83,11 @@ POOL_TYPES = [ReducePool.Max, ReducePool.Sum, ReducePool.Average]
 # Per-tile SrcA scales: distinct magnitudes make a re-read SrcA tile miss the golden
 DISTINCT_TILE_SCALES = torch.tensor([1.0, 1.25, 1.5, 1.75])
 
+# The MxFp8P default stimuli are signed with std ~22, so Sum lanes cancel to small totals from
+# large face partials, and the partials' bf16 rounding (golden vs Dest) exceeds the tolerance.
+# MX inputs take the positive range the other float rows get by default.
+MX_REDUCE_SPEC = StimuliSpec.uniform(low=0.1, high=1.1)
+
 # Int8 data accumulates in an Int32 Dest. An Int8 output only holds a max without overflow.
 INT_REDUCE_FORMATS = [
     InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
@@ -91,6 +102,7 @@ REDUCE_FORMATS = (
         InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
     ]
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+    + quasar_bfp8_analog()
     + INT_REDUCE_FORMATS
 )
 
@@ -225,6 +237,7 @@ def test_reduce_quasar(
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=tile_dimensions,
+        spec_A=MX_REDUCE_SPEC if formats.input_format.is_mx_format() else None,
         tile_dimensions=tile_dimensions,
     )
     assert (
@@ -261,8 +274,15 @@ def test_reduce_quasar(
     if not is_perf:
         if pool_type == ReducePool.Max:
             generate_golden = get_golden_generator(ReduceGolden)
+            golden_src_A = src_A
+            if (
+                formats.input_format == DataFormat.Float32
+                and dest_acc == DestAccumulation.No
+            ):
+                # A 16-bit Dest truncates the Float32 datum; the golden would round it.
+                golden_src_A = truncate_to_bfloat16(src_A)
             golden_tensor = generate_golden(
-                src_A,
+                golden_src_A,
                 reduce_dim,
                 pool_type,
                 formats.output_format,
@@ -664,3 +684,29 @@ def test_reduce_mxfp4_2x_gapool_quasar(
     )
 
     assert test_passed, "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+    reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
+    pool_type=POOL_TYPES,
+)
+def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
+    """Functional-only regression for the Nx16 Dest tile stride: a 2x2 grid of
+    one-face tiles, so tiles after the first land in later 8-row Dest slots."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.No,
+        reduce_dim,
+        pool_type,
+        MathFidelity.LoFi,
+        is_reduce_to_one=False,
+        dest_sync=DEST_SYNC().dest_sync,  # DestSync.Half
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        distinct_tile_magnitudes=True,
+        dense_tiles=False,
+    )

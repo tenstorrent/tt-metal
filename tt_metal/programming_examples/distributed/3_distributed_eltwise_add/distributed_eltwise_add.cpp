@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Hardware: needs a 2x4 mesh (8 devices, for example a T3K). On other systems it exits with code 77 (skipped).
+
+#include "hardware_requirements.hpp"
 #include <functional>
 #include <vector>
 
@@ -109,7 +112,9 @@ Program CreateEltwiseAddProgram(
 // distributed tensors; see "Distributing Tensor to MeshDevice" in
 // tech_reports/Programming_Mesh_of_Devices/Programming_Mesh_of_Devices_with_TT-NN.md.
 int main() {
-    auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
+    const MeshShape mesh_shape(2, 4);
+    examples::require_hardware(mesh_shape);
+    auto mesh_device = MeshDevice::create(MeshDeviceConfig(mesh_shape));
 
     // Each device holds one 32x32 tile of each input and of the output.
     auto num_tiles = 1;

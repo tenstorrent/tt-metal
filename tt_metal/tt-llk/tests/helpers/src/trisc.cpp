@@ -13,8 +13,15 @@
 #include "ckernel_helper.h" // Only for WH/BH
 #endif
 #include "boot.h"
+#if defined(ARCH_BLACKHOLE) && defined(LLK_TRISC_UNPACK)
+#include "llk_unpack_boot.h"
+#endif
 #include "counters.h"
 #include "profiler.h"
+
+#if defined(ARCH_QUASAR) && (defined(LLK_TRISC_MATH) || defined(LLK_TRISC_ISOLATE_SFPU))
+#include "ckernel_gpr_map.h"
+#endif
 
 #ifdef LLK_PROFILER
 
@@ -60,11 +67,12 @@ void copy_runtimes_from_L1(struct RuntimeParams* temp_args)
 
 int main(void)
 {
-#if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
+#if defined(ARCH_QUASAR)
+    // Enable TTSync (as tt-metal's trisck.cc does)
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
     // Raise the memory-access timeout from the 65536-cycle reset value: a long wait (big MOP, long unpack) would otherwise
     // fire it, the queued stores and Tensix pushes are dropped and the kernel computes with missing instructions. Match
-    // trisck.cc's intent with the full range (#63869). ttsim rejects values other than 0x100000 today and does not model
-    // the timeout at all, so skip it there.
+    // trisck.cc's intent with the full range (#63869).
     constexpr std::uint16_t CSR_TIMEOUT_COUNT = 0xBD0;
     ckernel::csr_write<CSR_TIMEOUT_COUNT, false /*fence*/>(0xFFFFFFFFu);
 #endif
@@ -93,11 +101,20 @@ int main(void)
     struct RuntimeParams temp_args;
     copy_runtimes_from_L1(&temp_args);
 
+#if defined(ARCH_QUASAR) && (defined(LLK_TRISC_MATH) || defined(LLK_TRISC_ISOLATE_SFPU))
+    // rand keeps its seed and launch counter in these two GPRs across kernel launches.
+    std::fill(ckernel::regfile, ckernel::regfile + ckernel::p_gpr_math::RNG_SEED, 0);
+    std::fill(ckernel::regfile + ckernel::p_gpr_math::RNG_LAUNCH_COUNTER + 1, ckernel::regfile + 64, 0);
+#else
     std::fill(ckernel::regfile, ckernel::regfile + 64, 0);
+#endif
 
 #ifndef ARCH_QUASAR
     ckernel::reset_cfg_state_id();
     ckernel::reset_dest_offset_id();
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(LLK_TRISC_UNPACK)
+    _llk_unpack_boot_warm_up_srcb_unpacker_(); // as tt-metal's trisc.cc does at boot
 #endif
 
 #if defined(LLK_PROFILER)

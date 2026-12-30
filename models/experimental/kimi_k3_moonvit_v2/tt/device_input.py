@@ -25,9 +25,10 @@ import torch
 
 import ttnn
 
+from .bucket_config import TILE_SIZE
+
 # Element type of the staging buffer per device dtype. uint32 is held as int32: the same bits for the values used.
 _STORAGE_DTYPES = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32, ttnn.uint32: torch.int32}
-TILE = 32
 FACE = 16
 
 
@@ -43,14 +44,14 @@ def sp_mesh_mapper(mesh_device: ttnn.MeshDevice, sp_axis: int | None):
 def tiles_view(flat: torch.Tensor, width: int) -> torch.Tensor:
     """A flat buffer in ttnn's TILE layout -> view [tile rows, tile cols, 2, 2, 16, 16]: 32x32 tiles in row-major
     order, each four 16x16 faces in row-major order, each face row major."""
-    return flat.view(-1, width // TILE, 2, 2, FACE, FACE)
+    return flat.view(-1, width // TILE_SIZE, 2, 2, FACE, FACE)
 
 
 def tilize_into(dst: torch.Tensor, rows: torch.Tensor) -> None:
     """Write `rows` [m, width], m a multiple of 32, into the tiles view `dst` (`tiles_view`) of m / 32 tile rows,
     converting to dst's dtype."""
     m, width = rows.shape
-    dst.copy_(rows.view(m // TILE, 2, FACE, width // TILE, 2, FACE).permute(0, 3, 1, 4, 2, 5))
+    dst.copy_(rows.view(m // TILE_SIZE, 2, FACE, width // TILE_SIZE, 2, FACE).permute(0, 3, 1, 4, 2, 5))
 
 
 def untilize(flat: torch.Tensor, width: int) -> torch.Tensor:
@@ -84,7 +85,7 @@ class DeviceInput:
         self.dtype = dtype
         self.layout = layout
         self.tiled = layout == ttnn.TILE_LAYOUT
-        if self.tiled and (self.rows % TILE or self.width % TILE):
+        if self.tiled and (self.rows % TILE_SIZE or self.width % TILE_SIZE):
             raise ValueError(f"a TILE input needs whole tiles, got {self.shape}")
         self.storage_dtype = _STORAGE_DTYPES[dtype]
         self.tensor: ttnn.Tensor | None = None
@@ -116,14 +117,14 @@ class DeviceInput:
         if not self.tiled:
             self._staging.view(self.rows, self.width)[:n].copy_(rows)
             return self._finish(n)
-        whole = n - n % TILE
+        whole = n - n % TILE_SIZE
         tiles = tiles_view(self._staging, self.width)
         if whole:
-            tilize_into(tiles[: whole // TILE], rows[:whole])
+            tilize_into(tiles[: whole // TILE_SIZE], rows[:whole])
         if whole < n:
-            last = torch.zeros(TILE, self.width, dtype=rows.dtype)
+            last = torch.zeros(TILE_SIZE, self.width, dtype=rows.dtype)
             last[: n - whole] = rows[whole:]
-            tilize_into(tiles[whole // TILE : whole // TILE + 1], last)
+            tilize_into(tiles[whole // TILE_SIZE : whole // TILE_SIZE + 1], last)
         return self._finish(n)
 
     def fill_rows(self, n: int, fill: Callable[[torch.Tensor], None]) -> ttnn.Tensor:
@@ -139,7 +140,7 @@ class DeviceInput:
 
     def _whole_rows(self, n: int) -> int:
         """Staging rows that n logical rows occupy: whole tile rows for TILE."""
-        return -(-n // TILE) * TILE if self.tiled else n
+        return -(-n // TILE_SIZE) * TILE_SIZE if self.tiled else n
 
     def _finish(self, n: int) -> ttnn.Tensor:
         """Zero the stale rows after the first n, then upload."""
@@ -171,10 +172,10 @@ class DeviceInput:
         """A host tensor over the staging buffer, with no copy: one shard per chip under the device tensor's topology,
         or, replicated, one tensor that the copy writes to every chip. The uint8 view is the same bytes, not a cast.
 
-        It uses the device tensor's own per-chip spec, so the staging bytes must be exactly that spec's host bytes. They
-        are for DRAM interleaved, which `_upload` allocates. A row-major tensor sharded with uneven shard widths pads its
-        rows, so the staging bytes no longer match: `host_tensor_from_bytes` rejects them, where a copy from a spec
-        built by hand would land the rows in the wrong place without an error."""
+        It uses the device tensor's own per-chip spec, so the staging bytes must be exactly that spec's host bytes.
+        They are for DRAM interleaved, which `_upload` allocates. A row-major tensor sharded with uneven shard widths
+        pads its rows, so the staging bytes no longer match: `host_tensor_from_bytes` rejects them, where a copy from
+        a spec built by hand would land the rows in the wrong place without an error."""
         raw = self._staging.view(torch.uint8).numpy()
         spec = self.tensor.spec  # per chip: [1, 1, rows / sp, width], or the whole shape when replicated
         if self.sp_axis is None:

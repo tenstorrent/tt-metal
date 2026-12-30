@@ -8,12 +8,41 @@
 
 #include "ckernel.h"
 #include "ckernel_trisc_common.h"
+#include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Clamp math policy, out = min(max(x, min_val), max_val), two SFPSWAPs per row; shared by Dest and SrcS. */
+struct ClampMath {
+    using value_type = sfpi::vFloat;
+
+    // The bounds, kept in registers across the rows.
+    struct Setup {
+        sfpi::vFloat min_val;
+        sfpi::vFloat max_val;
+    };
+
+    // min_val / max_val: the bounds as fp32 bit patterns.
+    sfpi_inline static Setup setup(const std::uint32_t min_val, const std::uint32_t max_val) {
+        return {Converter::as_float(min_val), Converter::as_float(max_val)};
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        return sfpi::clamp(v, setup.min_val, setup.max_val);
+    }
+};
+
+/** @brief Math of op::Clamp on Dest and SrcS; values: min_val, max_val as fp32 bit patterns. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Clamp, LAYOUT> {
+    using type = ClampMath;
+};
 
 /**
  * @brief Element-wise clamp: out = min(max(x, min_val), max_val).
@@ -36,12 +65,8 @@ inline void calculate_clamp(std::uint32_t min_val, std::uint32_t max_val) {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
 
-        v_if (val < min_bound) {
-            val = min_bound;
-        }
-        v_elseif (val >= max_bound) {
-            val = max_bound;
-        }
+        v_if(val < min_bound) { val = min_bound; }
+        v_elseif(val >= max_bound) { val = max_bound; }
         v_endif
 
         sfpi::dst_reg[0] = val;

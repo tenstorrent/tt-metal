@@ -5,13 +5,13 @@
 """Patch embedding: `MoonVision3dPatchEmbed` in the reference.
 
 The reference is a Conv2d whose kernel equals its stride over patches the processor has already
-cut, which makes it a matmul over each flattened 3x14x14 patch (`host_prep.patches_to_rows`).
+cut, which makes it a matmul over each flattened 3x14x14 patch (`tests.host_prep.patches_to_rows`).
 So `proj` is a Linear and `_prepare_torch_state` flattens the conv weight into it, zero-padding
 its input width from 588 to `config.padded_patch_dim` (608) to match the padded patch rows
-(`host_prep.patch_rows`). See `padded_patch_dim` for why, and when the padding could go.
+(`tests.host_prep.patch_rows`). See `padded_patch_dim` for why, and when the padding could go.
 
 The 64x64 position table stays on the host. It is interpolated to the image's grid there
-(`host_prep.pos_embeds`) and uploaded with the patches, so `forward` only adds it.
+(`host_fill.pos_embeds`) and uploaded with the patches, so `forward` only adds it.
 """
 
 from __future__ import annotations
@@ -23,8 +23,9 @@ import torch.nn.functional as F
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .linear import Linear
-from .model_config import PATCH_EMBED_BLOCKS, MoonViTConfig
+from .model_config import MoonViTConfig
 from .module import LoadingError, Module
 
 
@@ -40,7 +41,6 @@ class TT_Patch_Embed(Module):
             compute_kernel_config=compute_kernel_config,
             # fp32 out: the start of the encoder's fp32 residual stream (vision_block.py).
             output_dtype=ttnn.float32,
-            blocks=PATCH_EMBED_BLOCKS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.pos_emb_weight: torch.Tensor | None = None
@@ -64,7 +64,7 @@ class TT_Patch_Embed(Module):
         super().load(directory, prefix=prefix)
         self.pos_emb_weight = torch.load(Path(directory) / f"{prefix}pos_emb.weight.pt")
 
-    def forward(self, patches: ttnn.Tensor, pos_emb: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, patches: ttnn.Tensor, pos_emb: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """patches [1, 1, S/sp, padded_patch_dim] bf16 row major, pos_emb [1, 1, S/sp, hidden] fp32 ->
         [1, 1, S/sp, hidden] fp32, the encoder's fp32 residual stream.
 
@@ -74,7 +74,7 @@ class TT_Patch_Embed(Module):
         if patches.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise ValueError(f"patches must be row major, got {patches.layout}")
         tiled = ttnn.to_layout(patches, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        x = self.proj(tiled)
+        x = self.proj(tiled, op_configs.patch_embed)
         ttnn.deallocate(tiled)
         out = ttnn.add(x, pos_emb, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(x)

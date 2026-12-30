@@ -53,7 +53,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(UNPACK_FMT, UNPACK_FMT, UNPACK_FMT, UNPACK_FMT, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            UNPACK_FMT,
+            UNPACK_FMT,
+            UNPACK_FMT,
+            UNPACK_FMT,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BROADCAST_TYPE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES, UNPACK_TRANSPOSE_WITHIN_FACE, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), UNPACK_FMT, UNPACK_FMT);
         PROFILER_SYNC();
@@ -222,7 +228,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(PACK_FMT, PACK_FMT, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(PACK_FMT, FACE_R_DIM, TILE_C_DIM, num_faces);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(PACK_FMT, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }

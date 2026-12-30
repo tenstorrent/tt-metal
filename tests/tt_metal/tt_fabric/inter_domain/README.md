@@ -63,15 +63,19 @@ one mesh. The MGD for each domain must describe that shape. `MGD A` defaults to 
 
 `--hosts` names one host per world rank: domain A's ranks, then domain B's, each in mesh then host-rank order. Device
 ids are local to each rank's host, and `TT_METAL_HOME` and the MGDs must be at the same path on every host. The CI
-invocations are in `tests/pipeline_reorg/fabric_tests.yaml` (`BH fabric inter-domain sanity`).
+invocations are in `tests/pipeline_reorg/fabric_tests.yaml`, run by the TM-Fabric workflow: `BH fabric inter-domain
+sanity` on a P300 QuietBox, and `BH galaxy fabric inter-domain tests` through the Galaxy runner (see On a Galaxy).
 
 Before launching, check that the device ids exist and are linked as the MGD says (`tt-smi -ls`), and that no other job
 holds them.
 
 ### Test cases
 
-Set `TEST` to a pattern under `InterDomain.` (default `Sanity`). `RelayingPlanes` skips unless one of its knobs below
-is set. `SplitCreditOrder` needs `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` or `TT_INTER_DOMAIN_AS_FOUND=1` and skips
+Set `TEST` to a pattern under `InterDomain.` (default `Sanity`). `RelayingPlanes` skips unless one of its
+knobs below is set, and where the host's wiring can't show the scenario the knob asks for: the two ends of a cable
+number their planes differently (a cross-wired P300 QuietBox under `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES`), no
+domain has a router on the down planes, or no side builds aux routers. The skip says which; the launcher counts it as
+a pass. `SplitCreditOrder` needs `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` or `TT_INTER_DOMAIN_AS_FOUND=1` and skips
 unless an owner and its aux have live cables into the peer domain and the receiving mesh has an even and an odd chip.
 
 | Case | What it checks |
@@ -131,6 +135,27 @@ meshes are more than one inter-mesh hop apart (the quad descriptors). With pass-
 from each mesh over every cable of its inter-mesh component, not only its own mesh's and its neighbours'.
 
 CI also sets `TIMEOUT=150 TT_METAL_OPERATION_TIMEOUT_SECONDS=60` so a hang ends inside the CI job timeout with logs.
+
+### On a Galaxy
+
+```bash
+./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_galaxy.sh [split] [relaying] [passthrough]
+```
+
+runs suites of launcher cases on one Blackhole Galaxy, two domains of half the Galaxy each, a long-edge tray pair
+apiece (all three suites without arguments, about a minute a case):
+
+| Suite | Cases |
+| --- | --- |
+| `split` | `dual_2x4` domains: equal packets, mismatched both ways and fused, uneven pieces, `AllAtOnce` with routes checked, and pieces smaller than the header within the peer's VC2 receiver slots. |
+| `relaying` | `RelayingPlanes` on `dual_2x4`: the Galaxy's own 4-link sides build aux routers (scenario 3, `TT_INTER_DOMAIN_AS_FOUND=1`), and plane 1's links down (scenarios 1 and 2), each with split packets and a short final piece. |
+| `passthrough` | VC1 pass-through: `quad_1x4` and `mixed_2x4_1x4_1x4`, `Sanity`, `AllPairs` and `AllAtOnce`, on long-edge domains and then on short-edge ones (the other tray pairing, which puts the A8-A8 pair inside each domain). |
+
+It reads the Galaxy's links with `build/tools/umd/topology`, and `galaxy_layout.py` picks each layout's device lists
+for the Galaxy's revision and orientation (the tray pairs on the long edge differ between Rev A/B and Rev C, and the
+short edge pairs the others) and checks that every mesh and connection is linked as its descriptor needs. Each case's logs are in `OUT/<case>` and `OUT/summary.txt` has a line
+per case. A failed bring-up leaves ethernet cores stuck until the Galaxy is reset, so it stops at the first failure.
+`TIMEOUT` (default 600) applies to each case.
 
 ### On a Slurm cluster
 

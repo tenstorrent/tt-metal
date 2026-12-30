@@ -99,6 +99,32 @@ def test_flat_weight_regions_places_every_tile(units):
     assert sorted(nz.tolist()) == sorted(want.tolist())
 
 
+@pytest.mark.parametrize("units", [False, True], ids=["pairs", "units"])
+def test_flat_weight_regions_moves_whole_faces(units):
+    """tile = 2 (one value a 16 x 16 face, flat_gather's face map) packs as the full tiles do: every packed face is one
+    source face with its values in order, the one the small packing names - no transposed or split face."""
+    E, H, I, banks = 2, 256, 1024 if not units else 1536, 8
+    lay = _layout(E, H, I, banks, nd=4, np_=0 if units else 1, nu=3 if units else 0)
+    faces, base = [], 1  # (0: padding)
+    for r, c in [(H, I), (H, I), (I, H)] * E:
+        n = (r // 16) * (c // 16)
+        faces.append(torch.arange(base, base + n).reshape(r // 16, c // 16))
+        base += n
+    place = torch.arange(256).reshape(16, 16)
+
+    def values(f):  # face id f -> its 16 x 16 values f * 256 + position (padding: zeros)
+        full = f.repeat_interleave(16, -2).repeat_interleave(16, -1)
+        return torch.where(full > 0, full * 256 + place.repeat(*f.shape[-2:]), 0)
+
+    by_expert = lambda l: [tuple(l[3 * e : 3 * e + 3]) for e in range(E)]  # noqa: E731
+    small = weights_py.flat_weight_regions(by_expert(faces), lay, tile=2)
+    full = weights_py.flat_weight_regions(by_expert([values(f) for f in faces]), lay)
+    for s_regions, f_regions in zip(small, full):
+        assert len(s_regions) == len(f_regions)
+        s_host, f_host = (weights_py.bank_host_tensor(r, banks) for r in (s_regions, f_regions))
+        assert torch.equal(values(s_host), f_host)
+
+
 # Synthetic down layouts (8 banks; H 256: 8 tile columns), as (patterns, region bases, regions per bank): rotation over
 # all banks, one-bank cores, cores split over two banks (contiguous or interleaved entries), cores stacked in one bank,
 # and split cores whose region bases leave gaps. Block k of a core reads from the bank in its pattern's entry k % 8.

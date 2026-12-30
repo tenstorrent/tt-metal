@@ -60,6 +60,7 @@ DB_SCHEMA = [
     # flags
     Column("dest_acc", "string", True, "flags"),
     Column("speed_of_light", "bool", True, "flags"),
+    Column("accounting_version", "int64", True, "flags"),
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
@@ -119,6 +120,8 @@ DB_SCHEMA = [
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
     Column("mathop", "string", True, "configuration"),
+    Column("matmul_tile_mode", "bool", True, "configuration"),
+    Column("narrow_row", "bool", True, "configuration"),
     Column("num_blocks", "int64", True, "configuration"),
     Column("num_chunks", "int64", True, "configuration"),
     Column("num_faces", "int64", True, "configuration"),

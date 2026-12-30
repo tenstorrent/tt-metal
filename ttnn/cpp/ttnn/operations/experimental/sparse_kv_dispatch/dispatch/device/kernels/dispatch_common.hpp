@@ -43,7 +43,8 @@ struct DispatchRuntimeArgs {
         plan_table,
         rank_table,
         replay_buffer,
-        replay_generation
+        replay_generation,
+        workspace
     };
 };
 

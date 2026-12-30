@@ -63,10 +63,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            test_face_r_dim,
-            test_face_r_dim,
-            test_num_faces,
-            test_num_faces);
+            ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces),
+            ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces));
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
         LLK_ASSERT(!IS_BFP_FORMAT(formats.unpack_A_src), "The unpack below steps SrcA tiles as a non block float format");
         PROFILER_SYNC();
@@ -269,9 +267,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, test_face_r_dim * FACE_C_DIM * test_num_faces /* tile_size */, test_face_r_dim, TILE_C_DIM, test_num_faces);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, test_face_r_dim, TILE_C_DIM, test_num_faces);
-        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>(test_face_r_dim);
+            formats.pack_src,
+            formats.pack_dst,
+            test_face_r_dim * FACE_C_DIM * test_num_faces /* tile_size */,
+            ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces));
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
+            formats.pack_dst, ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces));
+        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>(
+            ckernel::tensor_shape_from_num_faces(test_face_r_dim, test_num_faces));
         PROFILER_SYNC();
     }
     {

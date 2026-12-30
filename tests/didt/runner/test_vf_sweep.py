@@ -92,13 +92,61 @@ def _name(dev: int) -> str:
     return f"device {dev} ({CHIPS[dev].bdf})"
 
 
-def _run(tmp_path, only, cfg=WEEKLY, snap=None, **fake):
+def _run(tmp_path, only, cfg=WEEKLY, snap=None, shell_class=None, **fake):
     run_dir = tmp_path / "LOG_2026_11_29_04_00_host_abcdef12345"
     run_dir.mkdir()
-    shell = FakeShell(run_dir, **fake)
+    shell = (shell_class or FakeShell)(run_dir, **fake)
     rc = run(cfg, run_dir, CHIPS, set(only), set(), False, shell=shell, snap=snap, shell_all=shell.all)
     doc = json.loads((run_dir / "status.json").read_text())
     return rc, {s["key"]: s for s in doc["steps"]}, shell
+
+
+class GtestShell(FakeShell):
+    """FakeShell plus the gtest binaries: the listing of the filter's test, and per attempt dir (log text, exit code)
+    or (log text, exit code, JSON report or None). Without a report in the outcome, one from the exit code: 0 passes,
+    1 fails with the log's "devices non-deterministic" line, any other code (a wedge exit, a kill) leaves none."""
+
+    def __call__(self, cmd, log, env, cwd, timeout):
+        test = re.search(r"--gtest_filter=(\S+)", cmd)
+        if "--gtest_list_tests" in cmd:
+            self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+            log.parent.mkdir(parents=True, exist_ok=True)
+            suite, name = test[1].split(".", 1)
+            log.write_text(f"Running main() from gtest_main.cc\n{suite}.\n  {name}\n")
+            return 0
+        report = re.search(r"--gtest_output=json:(\S+)", cmd)
+        if not report:
+            return super().__call__(cmd, log, env, cwd, timeout)
+        self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+        log.parent.mkdir(parents=True, exist_ok=True)
+        outcome = self.outcomes.get(str(log.parent.relative_to(self.run_dir)), ("", 0))
+        text, rc = outcome[:2]
+        name = test[1].split(".", 1)[1]
+        if len(outcome) > 2:
+            doc = outcome[2]
+        elif rc == 0:
+            doc = {"testsuites": [{"testsuite": [{"name": name, "result": "COMPLETED"}]}]}
+        elif rc == 1:
+            why = next((l for l in text.splitlines() if "devices non-deterministic" in l), "failed")
+            doc = {"testsuites": [{"testsuite": [{"name": name, "failures": [{"failure": why}]}]}]}
+        else:
+            doc = None
+        log.write_text(text)
+        if doc is not None:
+            Path(report[1]).write_text(json.dumps(doc))
+        return rc
+
+
+def _run_gtest_steps(tmp_path, monkeypatch, only, cfg=WEEKLY, **fake):
+    """_run with every gtest binary of cfg built (empty files in a repo of its own) and GtestShell"""
+    repo = tmp_path / "repo"
+    for s in cfg.steps:
+        for i in s.ids if s.runner == "gtest" else []:
+            binary = repo / i.split("::", 1)[0]
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("")
+    monkeypatch.setattr(steps_mod, "REPO", repo)
+    return _run(tmp_path, only, cfg, shell_class=GtestShell, **fake)
 
 
 def test_sweep_points_from_real_log():
@@ -313,26 +361,26 @@ def test_nd_after_a_hang_is_swept_under_the_throttle_env(tmp_path):
 
 
 def test_a_chip_is_swept_once_per_run(tmp_path):
-    out = {"nd/minimal": "fail", "nd/ff1": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], outcomes=out)
-    skipped = steps["nd:ff1"]["fallbacks"]
+    out = {"nd/minimal": "fail", "nd/lm-head": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], outcomes=out)
+    skipped = steps["nd:lm-head"]["fallbacks"]
     assert [(f["status"], f["target"]["dev"], f["swept_in"]) for f in skipped] == [
         ("SKIP", 19, "nd:minimal"),
         ("SKIP", 26, "nd:minimal"),
     ]
     assert skipped[0]["reason"] == f"{_name(19)} already swept in nd:minimal"
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
 
 
 def test_no_sweep_starts_once_the_budget_is_spent(tmp_path, monkeypatch):
-    ff1_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
-    out = {"nd/minimal": "fail", "nd/ff1": ff1_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    lm_head_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
+    out = {"nd/minimal": "fail", "nd/lm-head": lm_head_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
     monkeypatch.setattr(steps_mod, "MIN_SWEEP_PASS_S", 0)  # the sweep pass starts, then the budget is spent
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], cfg=_cfg(budget_s=1e-9), outcomes=out)
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], cfg=_cfg(budget_s=1e-9), outcomes=out)
     assert [f["status"] for f in steps["nd:minimal"]["fallbacks"]] != ["SKIP", "SKIP"]
-    (skip,) = steps["nd:ff1"]["fallbacks"]
+    (skip,) = steps["nd:lm-head"]["fallbacks"]
     assert skip["status"] == "SKIP" and skip["budget"] and skip["reason"].startswith("sweep budget spent:")
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
     # the budget is spent by the sweep pass: no margin pass starts, the chip has no margin verdict
     sw19 = steps["nd:minimal"]["fallbacks"][0]
     assert sw19["margin_skipped"] == "sweep budget spent (1e-09 s)" and sw19["verdict"] == "INCOMPLETE"
