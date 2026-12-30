@@ -243,7 +243,7 @@ void append_unit_words(
             unit.step_end <= unit_field_max(kUnitStepBits) && unit.slot <= unit_field_max(kUnitSlotBits) &&
             merger_noc_x <= unit_field_max(kUnitNocBits) && merger_noc_y <= unit_field_max(kUnitNocBits),
         "work unit does not fit its words");
-    WorkUnitFields fields = unit;
+    WorkUnitFields fields = static_cast<const WorkUnitFields&>(unit);  // merger_core is not encoded
     fields.merger_x = merger_noc_x;
     fields.merger_y = merger_noc_y;
     const UnitWords w = encode_unit(fields);
