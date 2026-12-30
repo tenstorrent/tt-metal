@@ -66,22 +66,42 @@ struct PieceKernelIndex {
 PieceKernelIndex piece_kernel_index(const planner::Plan& plan);
 
 // ---------------------------------------------------------------------------------------------------- piece path
-// One program per mesh coordinate (the schedule tables differ per chip).
+// The program of one mesh coordinate (the schedule tables differ per chip); the mesh workload factory below asks
+// merge_per_device_program_descriptors to run a range's programs as one.
 struct PieceProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const MatmulReduceScatterParams& attrs,
         const MatmulReduceScatterInputs& t,
         MatmulReduceScatterOutputs& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+};
 
-    // Writes the tensor addresses (A, W, out, out hi) into the common args of every reader / writer; the key pins
-    // every per-core arg, the piece tables and the per-mesh addresses.
+// The piece path's mesh workload: per range, the coordinates' create_descriptor programs merged into one program with
+// per-device runtime args (one program per coordinate when they do not merge). A hit writes the tensor addresses
+// (streamed operand, shared operand, out, out hi) into the common args of every reader / writer, which hold the same
+// address on every chip and so stay outside every per-device field; the key pins every per-core arg, the piece tables
+// and the per-mesh addresses.
+struct PieceMeshWorkloadFactory {
+    using descriptor_factory_t = PieceProgramFactory;
+    struct shared_variables_t {
+        // Cache the argument objects, not their data(): dispatch may relocate the payload.
+        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> readers;
+        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> writers;
+        bool stream_is_weight = false;  // plan.sd == -1: W streams, A is shared
+    };
+    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
+
+    static cached_mesh_workload_t create_mesh_workload(
+        const MatmulReduceScatterParams& attrs,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords,
+        const MatmulReduceScatterInputs& t,
+        MatmulReduceScatterOutputs& outputs);
+
     static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+        cached_mesh_workload_t& cached,
         const MatmulReduceScatterParams& attrs,
         const MatmulReduceScatterInputs& t,
-        MatmulReduceScatterOutputs& outputs,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        MatmulReduceScatterOutputs& outputs);
 };
 
 // ---------------------------------------------------------------------------------------------------- strip path
@@ -91,14 +111,30 @@ struct StripProgramFactory {
         const MatmulReduceScatterInputs& t,
         MatmulReduceScatterOutputs& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+};
 
-    // Writes A (mm reader common), W (mm writer common) and the output (final writer common).
+// The strip path's mesh workload, merged as the piece path's. A hit writes A (mm reader common), W (mm writer common)
+// and the output (final writer common).
+struct StripMeshWorkloadFactory {
+    using descriptor_factory_t = StripProgramFactory;
+    struct shared_variables_t {
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> mm_reader;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> mm_writer;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> final_writer;
+    };
+    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
+
+    static cached_mesh_workload_t create_mesh_workload(
+        const MatmulReduceScatterParams& attrs,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords,
+        const MatmulReduceScatterInputs& t,
+        MatmulReduceScatterOutputs& outputs);
+
     static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+        cached_mesh_workload_t& cached,
         const MatmulReduceScatterParams& attrs,
         const MatmulReduceScatterInputs& t,
-        MatmulReduceScatterOutputs& outputs,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        MatmulReduceScatterOutputs& outputs);
 };
 
 }  // namespace ttnn::operations::matmul_reduce_scatter

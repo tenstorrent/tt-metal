@@ -25,7 +25,7 @@ struct MatmulReduceScatterDeviceOperation {
     using tensor_args_t = MatmulReduceScatterInputs;
     using spec_return_value_t = MatmulReduceScatterSpecs;
     using tensor_return_value_t = MatmulReduceScatterOutputs;
-    using program_factory_t = std::variant<PieceProgramFactory, StripProgramFactory>;
+    using program_factory_t = std::variant<PieceMeshWorkloadFactory, StripMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

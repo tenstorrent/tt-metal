@@ -6,8 +6,8 @@
 #include <algorithm>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,10 +20,12 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "kernels/matmul_reduce_scatter_args.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
+#include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -483,26 +485,36 @@ PieceKernelIndex piece_kernel_index(const planner::Plan& plan) {
 
 namespace {
 
-// The hit hook's kernel indices, kept per memoized plan (a plan is immutable, so its index never changes): a hit
-// looks them up instead of re-walking the NoC-mode groups. Holds the plan so the key cannot be reused.
-using PieceIndexEntry = std::pair<std::shared_ptr<const planner::Plan>, std::shared_ptr<const PieceKernelIndex>>;
-
-std::shared_ptr<const PieceKernelIndex> memoized_piece_kernel_index(const std::shared_ptr<const planner::Plan>& plan) {
-    constexpr size_t kMaxEntries = 64;
-    static ttsl::Indestructible<std::mutex> mutex;
-    static ttsl::Indestructible<std::vector<PieceIndexEntry>> memo;
-    const std::lock_guard lock(mutex.get());
-    auto& entries = memo.get();
-    for (const auto& [key, idx] : entries) {
-        if (key == plan) {
-            return idx;
+// Builds every coordinate's program from `create` and, per range, asks merge_per_device_program_descriptors whether
+// they run as one program (per-device runtime args for the words that differ by chip); one program per coordinate
+// when it returns nullopt. `add` records the program's shared variables and adds it to the workload.
+template <typename CreateFn, typename AddFn>
+void mrs_build_merged_workload(
+    MeshDevice& mesh,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const ttnn::ProgramMergeOptions& options,
+    tt::tt_metal::distributed::MeshWorkload& workload,
+    const CreateFn& create,
+    const AddFn& add) {
+    for (const auto& range : tensor_coords.ranges()) {
+        std::vector<ProgramDescriptor> descriptors;
+        descriptors.reserve(range.shape().mesh_size());
+        for (const auto& coord : range) {
+            descriptors.push_back(create(coord));
+        }
+        auto merged = descriptors.size() > 1 && tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(mesh, range)
+                          ? ttnn::merge_per_device_program_descriptors(descriptors, options)
+                          : std::nullopt;
+        if (merged.has_value()) {
+            add(range, Program{mesh, merged->descriptor});
+            ttnn::apply_per_device_runtime_args(workload, range, merged->per_device_runtime_args);
+            continue;
+        }
+        size_t i = 0;
+        for (const auto& coord : range) {
+            add(ttnn::MeshCoordinateRange(coord), Program{mesh, descriptors[i++]});
         }
     }
-    if (entries.size() >= kMaxEntries) {
-        entries.erase(entries.begin());
-    }
-    entries.emplace_back(plan, std::make_shared<const PieceKernelIndex>(piece_kernel_index(*plan)));
-    return entries.back().second;
 }
 
 }  // namespace
@@ -1120,30 +1132,70 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
     return desc;
 }
 
-void PieceProgramFactory::override_runtime_arguments(
-    Program& program,
+PieceMeshWorkloadFactory::cached_mesh_workload_t PieceMeshWorkloadFactory::create_mesh_workload(
+    const MatmulReduceScatterParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const MatmulReduceScatterInputs& t,
+    MatmulReduceScatterOutputs& outputs) {
+    const auto plan = plan_of(attrs, t);
+    // kernel indices depend on the plan only, so they are the same in every chip's program and in a merged one
+    const PieceKernelIndex idx = piece_kernel_index(*plan);
+    MeshDevice& mesh = *t.input_tensor.device();
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    auto add = [&](const ttnn::MeshCoordinateRange& range, Program program) {
+        shared_variables_t sv;
+        sv.stream_is_weight = plan->sd == -1;
+        for (uint32_t h = 0; h < 2; ++h) {
+            for (const uint32_t k : idx.readers[h]) {
+                sv.readers.emplace_back(GetCommonRuntimeArgs(program, k));
+            }
+            for (const uint32_t k : idx.writers[h]) {
+                sv.writers.emplace_back(GetCommonRuntimeArgs(program, k));
+            }
+        }
+        workload.add_program(range, std::move(program));
+        shared.emplace(range, std::move(sv));
+    };
+    // The chips' programs differ in runtime-arg values: the piece tables (common args after the fixed address slots,
+    // which hold the same address on every chip) and the port senders' per-core lists, whose lengths follow each
+    // chip's core and unit counts (the kernel reads only what N_CORES / N_UNITS describe, so zero padding is safe).
+    // Every kernel runs on the same cores on every chip (the plan's rectangles and port cells), so none needs to idle.
+    ttnn::ProgramMergeOptions options;
+    options.pad_runtime_args = true;
+    mrs_build_merged_workload(
+        mesh,
+        tensor_coords,
+        options,
+        workload,
+        [&](const ttnn::MeshCoordinate& coord) {
+            return PieceProgramFactory::create_descriptor(attrs, t, outputs, coord);
+        },
+        add);
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void PieceMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached,
     const MatmulReduceScatterParams& attrs,
     const MatmulReduceScatterInputs& t,
-    MatmulReduceScatterOutputs& outputs,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    MatmulReduceScatterOutputs& outputs) {
     // The key pins every per-core arg, the piece tables and the per-mesh addresses (mailbox, scratch, semaphores);
-    // a hit writes the tensor addresses only.
-    const auto plan = plan_of(attrs, t);
-    const auto idx_ptr = memoized_piece_kernel_index(plan);
-    const PieceKernelIndex& idx = *idx_ptr;
-    const Tensor& shared_t = plan->sd == -1 ? t.input_tensor : t.weight;
-    const Tensor& stream_t = plan->sd == -1 ? t.weight : t.input_tensor;
+    // a hit writes the tensor addresses only, computed once for every program.
+    const bool stream_is_weight = cached.shared_variables.begin()->second.stream_is_weight;
+    const Tensor& shared_t = stream_is_weight ? t.input_tensor : t.weight;
+    const Tensor& stream_t = stream_is_weight ? t.weight : t.input_tensor;
     const auto stream_addr = static_cast<uint32_t>(stream_t.buffer()->address());
     const auto shared_addr = static_cast<uint32_t>(shared_t.buffer()->address());
     const auto out_addr = static_cast<uint32_t>(outputs.at(0).buffer()->address());
     const auto out_hi_addr =
         static_cast<uint32_t>((attrs.split_width.has_value() ? outputs.at(1) : outputs.at(0)).buffer()->address());
-    for (uint32_t h = 0; h < 2; ++h) {
-        for (const uint32_t k : idx.readers[h]) {
-            GetCommonRuntimeArgs(program, k)[mrs_args::reader_common::STREAM_ADDR] = stream_addr;
+    for (const auto& [range, sv] : cached.shared_variables) {
+        for (const auto& reader : sv.readers) {
+            reader.get()[mrs_args::reader_common::STREAM_ADDR] = stream_addr;
         }
-        for (const uint32_t k : idx.writers[h]) {
-            auto& args = GetCommonRuntimeArgs(program, k);
+        for (const auto& writer : sv.writers) {
+            auto& args = writer.get();
             args[mrs_args::writer_common::SHARED_ADDR] = shared_addr;
             args[mrs_args::writer_common::OUT_ADDR] = out_addr;
             args[mrs_args::writer_common::OUT_HI_ADDR] = out_hi_addr;
@@ -1583,21 +1635,54 @@ ProgramDescriptor StripProgramFactory::create_descriptor(
     return desc;
 }
 
-void StripProgramFactory::override_runtime_arguments(
-    Program& program,
+StripMeshWorkloadFactory::cached_mesh_workload_t StripMeshWorkloadFactory::create_mesh_workload(
+    const MatmulReduceScatterParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const MatmulReduceScatterInputs& t,
+    MatmulReduceScatterOutputs& outputs) {
+    namespace sk = mrs_args::strip_kernel;
+    MeshDevice& mesh = *t.input_tensor.device();
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    auto add = [&](const ttnn::MeshCoordinateRange& range, Program program) {
+        const shared_variables_t sv{
+            .mm_reader = GetCommonRuntimeArgs(program, sk::MM_READER),
+            .mm_writer = GetCommonRuntimeArgs(program, sk::MM_WRITER),
+            .final_writer = GetCommonRuntimeArgs(program, sk::FINAL_WRITER),
+        };
+        workload.add_program(range, std::move(program));
+        shared.emplace(range, sv);
+    };
+    // Each chip places its port and final cores by its own links, so the port kernels and the strip CBs can run on
+    // other cores per chip; none of them can idle, so such programs stay one per chip (the merge returns nullopt).
+    const ttnn::ProgramMergeOptions options;
+    mrs_build_merged_workload(
+        mesh,
+        tensor_coords,
+        options,
+        workload,
+        [&](const ttnn::MeshCoordinate& coord) {
+            return StripProgramFactory::create_descriptor(attrs, t, outputs, coord);
+        },
+        add);
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void StripMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached,
     const MatmulReduceScatterParams& /*attrs*/,
     const MatmulReduceScatterInputs& t,
-    MatmulReduceScatterOutputs& outputs,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    MatmulReduceScatterOutputs& outputs) {
     // The key pins every per-core arg and the per-mesh addresses (partial, flags, landing, semaphores); a hit
-    // writes A, W and the output.
-    namespace sk = mrs_args::strip_kernel;
-    GetCommonRuntimeArgs(program, sk::MM_READER)[mrs_args::strip_mm_reader_common::A_ADDR] =
-        static_cast<uint32_t>(t.input_tensor.buffer()->address());
-    GetCommonRuntimeArgs(program, sk::MM_WRITER)[mrs_args::strip_mm_writer_common::W_ADDR] =
-        static_cast<uint32_t>(t.weight.buffer()->address());
-    GetCommonRuntimeArgs(program, sk::FINAL_WRITER)[mrs_args::strip_final_writer_common::OUT_ADDR] =
-        static_cast<uint32_t>(outputs.at(0).buffer()->address());
+    // writes A, W and the output, computed once for every program.
+    const auto a_addr = static_cast<uint32_t>(t.input_tensor.buffer()->address());
+    const auto w_addr = static_cast<uint32_t>(t.weight.buffer()->address());
+    const auto out_addr = static_cast<uint32_t>(outputs.at(0).buffer()->address());
+    for (const auto& [range, sv] : cached.shared_variables) {
+        sv.mm_reader.get()[mrs_args::strip_mm_reader_common::A_ADDR] = a_addr;
+        sv.mm_writer.get()[mrs_args::strip_mm_writer_common::W_ADDR] = w_addr;
+        sv.final_writer.get()[mrs_args::strip_final_writer_common::OUT_ADDR] = out_addr;
+    }
 }
 
 }  // namespace ttnn::operations::matmul_reduce_scatter
