@@ -349,7 +349,7 @@ inline void _llk_pack_untilize_init_(
     _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, narrow_row, dense, unpack_to_dest>(tensor_shape, pace_rows);
 
     // Set CH0 Zstride = 64 * y_stride, .z_src = {.incr = 1} steps to the next tile in Dest
-    const std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
+    const std::uint32_t x_stride = ckernel::packer::packer_src_datum_size_in_bytes(pack_src_format);
     const std::uint32_t y_stride = FACE_C_DIM * x_stride;
     const std::uint32_t z_stride = TILE_NUM_FACES * FACE_R_DIM * y_stride;
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg0].Zstride, hal::cfg::Sec::S0>(z_stride);
@@ -490,7 +490,7 @@ inline void _llk_pack_untilize_(
 inline void _llk_pack_untilize_uninit_(const std::uint32_t pack_src_format)
 {
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
-    const std::uint32_t z_stride = SCALE_DATUM_SIZE(pack_src_format, FACE_R_DIM * FACE_C_DIM);
+    const std::uint32_t z_stride = FACE_R_DIM * FACE_C_DIM * ckernel::packer::packer_src_datum_size_in_bytes(pack_src_format);
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg0].Zstride, hal::cfg::Sec::S0>(z_stride);
     constexpr auto Ch1 = hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg1];
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, Ch1.Ystride, hal::cfg::Sec::S0>(0);
