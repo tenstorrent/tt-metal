@@ -43,6 +43,9 @@ class Reg(Enum):
     SRC_A = "srcA"
     SRC_B = "srcB"
     SRC_S = "srcS"
+    DEST = "dest"
+    SEED = "seed"
+    OUT = "out"
 
     def __str__(self) -> str:
         return self.value
@@ -50,7 +53,11 @@ class Reg(Enum):
 
 @dataclass(frozen=True)
 class In:
-    """One tile of one operand's L1 buffer, `tile` in L1 order."""
+    """An input slot: one operand's L1 buffer for one tile of a block.
+
+    The one slot name a chain computes rather than spells. Tile 0 keeps the
+    plain name, so an op that does not accumulate reads ``in0``/``in1``.
+    """
 
     operand: int
     tile: int = 0
@@ -61,28 +68,8 @@ class In:
         return f"in{self.operand}_t{self.tile}"
 
 
-@dataclass(frozen=True)
-class Dest:
-    """One Dest tile, indexed by the output tile it accumulates."""
-
-    tile: int = 0
-
-    def __str__(self) -> str:
-        return "dest" if self.tile == 0 else f"dest_t{self.tile}"
-
-
-@dataclass(frozen=True)
-class Out:
-    """One packed output tile in L1, in output order."""
-
-    tile: int = 0
-
-    def __str__(self) -> str:
-        return "out" if self.tile == 0 else f"out_t{self.tile}"
-
-
 #: Anything that names a register slot.
-Slot = Union[Reg, In, Dest, Out]
+Slot = Union[Reg, In]
 
 
 class Registers:
@@ -148,10 +135,14 @@ class StageRecord:
     name: str
     writes: Sequence[Slot]
     summary: str
+    #: Which block of a blocked run this step came from. The index restarts
+    #: each block, so without this two blocks read as one repeating chain.
+    block: Optional[int] = None
 
     def __str__(self) -> str:
         wrote = ",".join(str(w) for w in self.writes) or "-"
-        return f"{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
+        where = "    " if self.block is None else f"b{self.block:<3}"
+        return f"{where}{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
 
 
 def summarise(value: Any) -> str:
@@ -199,11 +190,13 @@ class Chain:
         *,
         result: Optional[Slot] = None,
         trace: Optional[List[StageRecord]] = None,
+        block: Optional[int] = None,
     ) -> Any:
         """Run every step in order.
 
         Returns the whole :class:`Registers` namespace, or one slot when
-        `result` names it. Pass a list as `trace` to collect a per-step record.
+        `result` names it. Pass a list as `trace` to collect a per-step record,
+        and `block` to tag those records with the block they came from.
         """
         regs = registers if registers is not None else Registers()
         for index, step in enumerate(self.steps):
@@ -216,6 +209,7 @@ class Chain:
                         tuple(step.writes),
                         " | ".join(summarise(regs.get(w)) for w in step.writes)
                         or summarise(None),
+                        block,
                     )
                 )
         return regs[result] if result is not None else regs

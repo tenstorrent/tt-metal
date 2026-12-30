@@ -146,18 +146,15 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
         attrs.semaphores.size());
     const ttnn::CoreCoord device_grid = x.device()->compute_with_storage_grid_size();
     const ttnn::CoreRange all_cores({0, 0}, {device_grid.x - 1, device_grid.y - 1});
-    const auto check_semaphore = [&](const ttnn::GlobalSemaphore& sem, const char* name) {
-        TT_FATAL(sem.device() == x.device(), "{}: {} must belong to the input mesh device", kOp, name);
-        TT_FATAL(
-            std::get<0>(sem.attribute_values()).contains(all_cores),
-            "{}: {} must be created on the whole compute grid {}",
-            kOp,
-            name,
-            all_cores.str());
-    };
     for (size_t i = 0; i < attrs.semaphores.size(); ++i) {
         const auto& sem = attrs.semaphores[i];
-        check_semaphore(sem, "multi_device_global_semaphore");
+        TT_FATAL(
+            sem.device() == x.device(), "{}: multi_device_global_semaphore must belong to the input mesh device", kOp);
+        TT_FATAL(
+            std::get<0>(sem.attribute_values()).contains(all_cores),
+            "{}: multi_device_global_semaphore must be created on the whole compute grid {}",
+            kOp,
+            all_cores.str());
         // One counter per stripe: a semaphore listed twice would let one stripe's chunks satisfy another's wait.
         for (size_t j = 0; j < i; ++j) {
             TT_FATAL(
@@ -166,15 +163,6 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
                 kOp,
                 j,
                 i);
-        }
-    }
-    if (attrs.barrier_semaphore.has_value()) {
-        check_semaphore(*attrs.barrier_semaphore, "barrier_semaphore");
-        for (const auto& sem : attrs.semaphores) {
-            TT_FATAL(
-                sem.address() != attrs.barrier_semaphore->address(),
-                "{}: barrier_semaphore must not be one of multi_device_global_semaphore",
-                kOp);
         }
     }
     const auto& mesh_shape = x.device()->shape();
@@ -348,8 +336,7 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
     uint32_t num_links,
     bool transpose_b,
     bool gather_in0,
-    bool copy_local_stripe,
-    const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore) {
+    bool copy_local_stripe) {
     using OperationType =
         ttml::metal::ops::all_gather_minimal_matmul_outer_dim_async::AllGatherMinimalMatmulOuterDimAsyncDeviceOperation;
     // The ring size below comes from the input's mesh, before validation runs.
@@ -383,8 +370,7 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
             .semaphores = multi_device_global_semaphore,
             .transpose_b = transpose_b,
             .gather_in0 = gather_in0,
-            .copy_local_stripe = copy_local_stripe,
-            .barrier_semaphore = barrier_semaphore},
+            .copy_local_stripe = copy_local_stripe},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .gathered_tensor = gathered_tensor,

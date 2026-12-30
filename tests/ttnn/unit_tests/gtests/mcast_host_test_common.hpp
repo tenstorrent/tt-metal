@@ -151,8 +151,7 @@ inline DecodedCompileTime decode_emitted_ct(const std::vector<uint32_t>& ct, uin
         if (m.mcast.flags & 1u) {
             result.semaphores[1] = next();
         }
-        // Chain relays and rotating (bit 19) Flag (no bit 1) senders carry a signal source.
-        if (((m.mcast.flags >> 3) & 3u) || ((control & (1u << 19)) && !(m.mcast.flags & 2u))) {
+        if ((m.mcast.flags >> 3) & 3u) {
             result.semaphores[2] = next();
         }
     }

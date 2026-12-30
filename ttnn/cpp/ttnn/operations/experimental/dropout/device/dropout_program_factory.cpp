@@ -55,6 +55,25 @@ uint32_t per_device_seed(
                             : device->id());
 }
 
+uint32_t fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return h;
+}
+
+// Every core's SFPU PRNG starts from its own seed, so cores sharing a seed would emit identical masks.
+// Hashed rather than strided: Quasar's init_prng_seed seeds lane i with seed + i * 0x9E3779B9, so a linear
+// per-core stride would make one core's lanes shifted copies of another's. All-ones is the XNOR-LFSR lock-up
+// state and dropout_init passes the seed to init_prng_seed unfiltered.
+// Shared by the cache-miss build and override_runtime_arguments, which must agree bit-for-bit.
+uint32_t per_core_seed(uint32_t seed, uint32_t tile_offset) {
+    const uint32_t core_seed = fmix32(seed ^ fmix32(tile_offset + 0x632BE5ABu));
+    return core_seed == 0xFFFFFFFFu ? 0xFFFFFFFEu : core_seed;
+}
+
 }  // namespace
 
 using namespace tt::constants;
@@ -184,7 +203,7 @@ inline tt::tt_metal::KernelSpec create_compute_kernel(
                 },
             },
         .compile_time_args = std::move(compile_time_args),
-        .runtime_arg_schema = {.runtime_arg_names = {"start_tile"}, .common_runtime_arg_names = {"seed"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"seed"}},
         .hw_config =
             ComputeHardwareConfig{
                 .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
@@ -230,7 +249,9 @@ struct DropoutCoreWork {
     bool in_group_1 = false;  // otherwise in core_group_2
 };
 
-// Walks the cores in the order the input's tiles are split over them.
+// Walks the cores in the exact order create_program_artifacts emits runtime args for them. Shared with
+// override_runtime_arguments so the per-core layout the cache-hit patch writes cannot drift from the
+// one the cache-miss build baked.
 template <typename Fn>
 void for_each_dropout_core(const DropoutCoreSplit& split, const Fn& fn) {
     for (uint32_t i = 0, num_tiles_written = 0; i < split.num_cores; i++) {
@@ -256,21 +277,14 @@ void for_each_dropout_core(const DropoutCoreSplit& split, const Fn& fn) {
 inline void assign_per_core_runtime_args(DropoutKernelRunArgs& run_args, const DropoutCoreSplit& split, uint32_t seed) {
     using namespace tt::tt_metal;
 
-    run_args.compute_group_1.common_runtime_arg_values = {{"seed", seed}};
-    if (run_args.compute_group_2.has_value()) {
-        run_args.compute_group_2->common_runtime_arg_values = {{"seed", seed}};
-    }
-
     for_each_dropout_core(split, [&](const DropoutCoreWork& work) {
-        // Compute kernel: (start_tile). Every core keys the same stream, so a tile's mask depends only on the seed
-        // and the tile's index, not on the work split.
+        // Compute kernel: (seed)
+        const uint32_t core_seed = per_core_seed(seed, work.tile_offset);
         if (work.in_group_1) {
-            AddRuntimeArgsForNode(
-                run_args.compute_group_1.runtime_arg_values, work.core, {{"start_tile", work.tile_offset}});
+            AddRuntimeArgsForNode(run_args.compute_group_1.runtime_arg_values, work.core, {{"seed", core_seed}});
         } else {
             TT_FATAL(run_args.compute_group_2.has_value(), "Core group 2 descriptor should be present");
-            AddRuntimeArgsForNode(
-                run_args.compute_group_2->runtime_arg_values, work.core, {{"start_tile", work.tile_offset}});
+            AddRuntimeArgsForNode(run_args.compute_group_2->runtime_arg_values, work.core, {{"seed", core_seed}});
         }
 
         // Reader kernel: (number_of_tiles, offset_in_tiles).  src/dst reach the kernels as the input /
@@ -295,28 +309,32 @@ inline void assign_per_core_runtime_args(DropoutKernelRunArgs& run_args, const D
     });
 }
 
-// The compute kernels' seed: the only run arg in which the devices of a mesh, or two dispatches, differ.
-tt::tt_metal::ProgramRunArgs seed_run_args(bool has_compute_group_2, uint32_t seed) {
+// The compute kernels' per-core seeds for `seed`: the run args in which the devices of a mesh differ.
+tt::tt_metal::ProgramRunArgs per_core_seed_run_args(const DropoutCoreSplit& split, uint32_t seed) {
     using namespace tt::tt_metal;
 
+    KernelRunArgs compute_group_1{.kernel = kComputeGroup1};
+    KernelRunArgs compute_group_2{.kernel = kComputeGroup2};
+    for_each_dropout_core(split, [&](const DropoutCoreWork& work) {
+        auto& compute = work.in_group_1 ? compute_group_1 : compute_group_2;
+        AddRuntimeArgsForNode(compute.runtime_arg_values, work.core, {{"seed", per_core_seed(seed, work.tile_offset)}});
+    });
     ProgramRunArgs run_args;
-    run_args.kernel_run_args.push_back(
-        KernelRunArgs{.kernel = kComputeGroup1, .common_runtime_arg_values = {{"seed", seed}}});
-    if (has_compute_group_2) {
-        run_args.kernel_run_args.push_back(
-            KernelRunArgs{.kernel = kComputeGroup2, .common_runtime_arg_values = {{"seed", seed}}});
+    run_args.kernel_run_args.push_back(std::move(compute_group_1));
+    if (!split.core_group_2.ranges().empty()) {
+        run_args.kernel_run_args.push_back(std::move(compute_group_2));
     }
     return run_args;
 }
 
-// Every device of `range` with its seed.
+// Every device of `range` with its per-core seeds.
 std::vector<ttnn::device_operation::DeviceRunArgs> per_device_seed_run_args(
     const DropoutParams& args, const Tensor& input, const ttnn::MeshCoordinateRange& range) {
-    const bool has_compute_group_2 = !dropout_core_split(input).core_group_2.ranges().empty();
+    const DropoutCoreSplit split = dropout_core_split(input);
     std::vector<ttnn::device_operation::DeviceRunArgs> per_device;
     for (const auto& coord : range) {
         per_device.push_back(
-            {.device = coord, .values = seed_run_args(has_compute_group_2, per_device_seed(args, coord, input))});
+            {.device = coord, .values = per_core_seed_run_args(split, per_device_seed(args, coord, input))});
     }
     return per_device;
 }
@@ -337,7 +355,7 @@ ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_a
     uint32_t single_tile_size_in = tt::tile_size(data_fmt_in);
     uint32_t single_tile_size_out = tt::tile_size(data_fmt_out);
 
-    // Kept whole so it can be handed to for_each_dropout_core.
+    // Kept whole so it can be handed to for_each_dropout_core, the walk shared with the cache-hit patch.
     const auto split = dropout_core_split(input);
     const auto& core_group_1 = split.core_group_1;
     const auto& core_group_2 = split.core_group_2;
@@ -366,7 +384,6 @@ ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_a
     uint32_t uscale = std::bit_cast<uint32_t>(args.scale);
 
     // Convert probability (args.prob) to integer representation
-    // An element drops when its 31-bit draw is below prob_int; dropout_keyed_tile takes INT_MAX as probability 1.
     uint32_t prob_int = static_cast<uint32_t>(static_cast<double>(INT_MAX) * args.prob);
 
     // Group 1 compile-time arguments
@@ -496,15 +513,54 @@ tt::tt_metal::ProgramRunArgs DropoutProgramFactory::override_runtime_arguments(
                               ? per_device_seed(operation_attributes, mesh_dispatch_coordinate, input)
                               : operation_attributes.seed;
 
-    // The per-core tile counts and offsets derive from the input spec and the compute grid, both fixed on a cache
-    // hit, so the program keeps them. Both DFBs are program-local, so there is no DFB address to re-point either.
-    ProgramRunArgs run_args = seed_run_args(!dropout_core_split(input).core_group_2.ranges().empty(), seed);
-
     // override_runtime_arguments supersedes the framework's tensor-binding refresh, so both tensor
     // bindings are ours to re-supply. Each comes from its own tensor, which is what makes the in-place
     // case (input == output, so both bindings name the same tensor) correct.
+    ProgramRunArgs run_args;
     run_args.tensor_args.emplace(kInputTensor, input.mesh_tensor());
     run_args.tensor_args.emplace(kOutputTensor, tensor_return_value.mesh_tensor());
+
+    // Everything else the build emitted (tile counts/offsets) derives from the input spec and the
+    // compute grid, both fixed on a cache hit; rewritten anyway since the shared walk already has them.
+    // Both DFBs are program-local (not borrowed from a tensor), so there is no DFB address to re-point.
+    const DropoutCoreSplit split = dropout_core_split(input);
+    const bool has_compute_group_2 = !split.core_group_2.ranges().empty();
+    KernelRunArgs reader_run_args{.kernel = kReader};
+    KernelRunArgs writer_run_args{.kernel = kWriter};
+    KernelRunArgs compute_group_1_run_args{.kernel = kComputeGroup1};
+    KernelRunArgs compute_group_2_run_args{.kernel = kComputeGroup2};
+
+    for_each_dropout_core(split, [&](const DropoutCoreWork& work) {
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            work.core,
+            {
+                {"num_tiles", work.num_tiles},
+                {"start_id", work.tile_offset},
+            });
+
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            work.core,
+            {
+                {"num_tiles", work.num_tiles},
+                {"start_id", work.tile_offset},
+            });
+
+        TT_FATAL(work.in_group_1 || has_compute_group_2, "Core group 2 kernel should be present");
+        auto& compute_run_args = work.in_group_1 ? compute_group_1_run_args : compute_group_2_run_args;
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, work.core, {{"seed", per_core_seed(seed, work.tile_offset)}});
+    });
+
+    run_args.kernel_run_args = {
+        std::move(reader_run_args),
+        std::move(writer_run_args),
+        std::move(compute_group_1_run_args),
+    };
+    if (has_compute_group_2) {
+        run_args.kernel_run_args.push_back(std::move(compute_group_2_run_args));
+    }
     return run_args;
 }
 

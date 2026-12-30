@@ -16,7 +16,6 @@ from pathlib import Path
 
 from .common import emit_result, emit_running, log, resolve_optional_tool, run_with_timeout, write_command_log
 from .external import normalize_external_check
-from .galaxy import rev_labels
 from .model import FAIL, PASS, SKIP, Check, Phase
 
 # `tt-bh-glx-cluster-debug` ships as a .deb built with PyInstaller, so it is one
@@ -35,7 +34,7 @@ QSFP_COLLECT_ARGS = ["collect", "--parallelize"]
 
 # A backstop, not the expected duration: the cage sweep self-bounds at the
 # tool's own 600 s --qsfp-budget and a full run measures ~7 min. It has to stay
-# well inside run_health_check.py's whole-run --timeout-minutes (30 to 180 by tier),
+# well inside run_health_check.py's whole-run --timeout-minutes (30 for most tiers),
 # because that one kills the process group and takes the report with it, while
 # overrunning this one only costs this phase.
 QSFP_TIMEOUT_S = 1200
@@ -83,7 +82,6 @@ def resolve_qsfp_tool(override: str | None) -> tuple[str | None, str]:
 QSFP_REV_EQUIVALENT = {
     "RevA/B": "BH_GALAXY_REV_AB",
     "RevC": "BH_GALAXY_REV_C",
-    "UBB-rev4": "BH_GALAXY_REV_C",
 }
 
 # The ingest check this cross-check reads its half of the comparison from, after
@@ -132,8 +130,7 @@ def qsfp_rev_crosscheck(checks: list[Check], detected_rev: str | None, gating: b
             "ip": "board",
         }
     else:
-        # A mixed galaxy (0x473 beside 0x474) agrees when every one of its revisions maps to the dump's.
-        expected = "/".join(sorted({QSFP_REV_EQUIVALENT[r] for r in rev_labels(detected_rev)}))
+        expected = QSFP_REV_EQUIVALENT.get(detected_rev)
         agrees = expected == dump_rev
         payload = {
             "name": "board_rev_agrees",

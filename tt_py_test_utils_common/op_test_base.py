@@ -344,8 +344,7 @@ class OpTestBase:
             self.nd_layout_changes.append((iteration, layout["signature"]))
             logger.info(f"ND layout from iteration {iteration}: {layout['signature']}")
 
-    @staticmethod
-    def _map_cores(ref, out, layout):
+    def _map_cores(self, ref, out, layout):
         """({(x, y): mismatching elements}, {(x, y): (by, bx) block} or {}, elements no core owns)."""
         if layout["kind"] == "block":
             ox, oy = layout["origin"]

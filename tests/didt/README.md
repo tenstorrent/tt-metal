@@ -52,8 +52,8 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step; last the NOC data integrity steps `nd:noc-from-*` (all five in the C++ tool `tools/diagnostics/noc_integrity`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
+| `weekly` | every step | exabox health check `weekly` and `full`; the default |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
 
 ### Results
 
@@ -110,7 +110,7 @@ Gap: `throttle` on a pytest step gives one verdict for the whole mesh; only the 
 
 #### weekly and install: throttle and VF-sweep fallbacks
 
-weekly and install (the same file; the NOC integrity screens have `vf_sweep` only) run every pytest step on the full galaxy, the load that causes droop, and every
+weekly and install (the same file) run every pytest step on the full galaxy, the load that causes droop, and every
 fallback keeps that load: a chip alone often does not reproduce what it did in the mesh. daily keeps `throttle` +
 `pin_core`.
 
@@ -160,30 +160,15 @@ has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTIL
 It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
 triage hook does not fire: a hang ends as `timeout after 1200 s` (FAIL), not HANG.
 
-`nd:mla-soak` (weekly and install) runs gwdt's `mla-soak`: Kimi K3 MLA chunked prefill of one 5k chunk after a 200k
+`nd:mla-soak` (weekly and install) runs gwdt's `mla-soak`: Kimi K2.7 MLA chunked prefill of one 5k chunk after a 200k
 prefix on the full 8x4 torus (`test_mla_chunked_prefill[...-deep-200k+5k-func-torus-xy-8x4]`, random weights), the
 forward repeated `--mla-determinism-reps=2500` times and compared on device against the first run, then 10 trace
 replays. Check `mla_determinism`: it passes only on the test's pass line with those 2500 eager runs; a failure names
 each device whose output differed in `devices[]` (`differs`: eager runs, replays, traced vs eager), from the device ids
 the test prints. A run that differs once and then matches again shows in the marker but not in the per-element diff,
 which compares only the last run: syncing after every run to keep each diff would change the load. It is a
-gate step: on failure, `ND localize` lines name the first differing op and, for plain matmuls, its cores. No sweep or
-rerun, and a hang is reported as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
-
-The NOC steps are named `nd:noc-from-<eth|tensix|host>-<unicast|multicast>`: who sends, unicast or multicast. The two
-unicast steps run every transaction type at burst 1 and then at burst 8 (how many writes are in flight before the
-acks), their failure lines naming the burst. In `nd:noc-from-tensix-unicast`, 20 Tensix cores, two in every row on two
-diagonals, write to every destination, and every other core to every Ethernet core and the next core in its row; with
-the Ethernet step that exercises every router path that every Tensix core writing to every destination would, which
-the tool's `NocSchedule` tests check on a model of Blackhole's NOC routing. `nd:noc-from-tensix-multicast`
-adds launches in which one core per row, column or two-row band multicasts to it, so every router splits a multicast,
-and both multicast steps run each pass one at a time and then again back to back (several in flight, one barrier per
-chain); their failure lines say when a pair failed in one round only.
-All five run one binary, `build/tools/diagnostics/noc_integrity/noc_integrity` (`tools/diagnostics/noc_integrity`, gtest runner,
-check `nd_report`), one gtest per step (`NocIntegrity.FromEthUnicast` and so on). Every tt-metal build makes it, with
-or without `--build-metal-tests`. It takes the `--didt-*` flags OpTestBase takes and prints the `Chip map` and
-`ND summary` lines OpTestBase prints, so the runner treats its steps as it treats a pytest screen, `vf_sweep` included;
-a wedged chip ends the run with its hang lines.
+gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
+as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
 
 ### Env knobs
 
@@ -208,14 +193,11 @@ every step that reads it. A step that needs a mesh graph descriptor sets it in i
 No device needed:
 
 ```bash
-python -m pytest -q --noconftest -p no:cacheprovider -p tests.perf.unit.expect tests/didt/runner \
-  tests/didt/test_didt_chip.py tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py \
-  tests/didt/test_nd_core_map.py
-./build/tools/diagnostics/noc_integrity/noc_integrity --gtest_filter='NocSchedule.*'
+python -m pytest -q --noconftest -p no:cacheprovider tests/didt/runner tests/didt/test_didt_chip.py \
+  tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py tests/didt/test_nd_core_map.py
 ```
 
-Expected: every test passes, none skipped. `-p tests.perf.unit.expect` provides the repository's `expect_error`
-fixture, which `--noconftest` leaves out.
+Expected: every test passes, none skipped.
 
 ### Changing the runner
 

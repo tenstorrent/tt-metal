@@ -49,8 +49,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            ckernel::DEFAULT_TENSOR_SHAPE,
-            ckernel::DEFAULT_TENSOR_SHAPE);
+            FACE_R_DIM,
+            FACE_R_DIM,
+            4 /* num_faces */,
+            4 /* num_faces */);
         _llk_unpack_bcastA_B_init_();
         PROFILER_SYNC();
     }

@@ -26,14 +26,9 @@ struct Config {
         std::filesystem::path tmp_dir = "/tmp/ttnn";
         bool enable_model_cache = false;
         bool enable_fast_runtime_mode = true;
-        // Re-validate Metal 2.0 program args on the cache-hit fast path (Program::update_tensor_args /
-        // Program::update_program_run_args). The cache-miss build path always validates.
-        // On by default when DEBUG is defined (Debug and RelWithDebInfo), off otherwise (Release).
-#if defined(DEBUG)
-        bool validate_program_args = true;
-#else
+        // Re-validate Metal 2.0 program args on the cache-hit fast path (Update{Tensor,ProgramRun}Args).
+        // The cache-miss build path always validates. Off by default; CI turns it on.
         bool validate_program_args = false;
-#endif
         bool throw_exception_on_fallback = false;
         bool enable_logging = false;
         bool enable_graph_report = false;
@@ -64,6 +59,11 @@ struct Config {
         // handle keeps the legacy default.
         bool matmul_model_config = false;
         std::filesystem::path matmul_model_path;
+        // When false, eltwise programs choose nothing from the number of pages each core gets: unary ops keep the
+        // default DRAM read path instead of a read flow, and typecast keys its core set on nothing. Then one program
+        // serves every row count of a tensor, which models that serve any size without compiling need. Programs
+        // built either way stay apart in the cache, since the flow and the key are part of the hash.
+        bool size_dependent_eltwise_programs = true;
     };
 
 private:

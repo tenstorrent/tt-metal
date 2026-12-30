@@ -39,7 +39,6 @@ from regression_compare import (  # noqa: E402
     MODULE_COL,
     _medians,
     _module_thresholds,
-    _naming_history,
     _params,
     _read_frames,
     _run_type_of,
@@ -68,12 +67,7 @@ def _config_key(module, run_type, pairs):
 
 
 def read_window_map(paths):
-    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files.
-
-    A column the catalog marks as derived is left out, as it is in a point's key: with it the key of a module
-    that has one matches no candidate, and every regression of that module reads as not re-measured.
-    """
-    derived = _naming_history()[3]
+    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files."""
     out = {}
     for path in paths:
         frame = pd.read_csv(path, low_memory=False)
@@ -87,11 +81,10 @@ def read_window_map(paths):
             and c != "nodeid"
         ]
         for rec in frame.to_dict("records"):
-            module = _module_of_node(rec["nodeid"])
             key = _config_key(
-                module,
+                _module_of_node(rec["nodeid"]),
                 rec["window_run_type"],
-                ((c, rec[c]) for c in config if c not in derived.get(module, ())),
+                ((c, rec[c]) for c in config),
             )
             entry = out.setdefault(key, {"nodeid": rec["nodeid"]})
             entry[rec["window_thread"]] = rec["window_hash"]

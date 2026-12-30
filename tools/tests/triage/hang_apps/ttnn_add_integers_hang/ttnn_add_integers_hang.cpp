@@ -19,7 +19,6 @@
 #include <tt-metalium/execution/distributed.hpp>
 
 #include "add_integers_hang_op.hpp"
-#include "launch_marker.hpp"
 #include "stop_simulation_on_termination.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -59,7 +58,6 @@ int main() {
         ttnn::global_semaphore::create_global_semaphore(mesh_device.get(), ttnn::CoreRange({0, 0}, {0, 0}), 5);
 
     try {
-        tt::tt_metal::triage_hang_apps::print_launch_marker();
         ttnn::Tensor result = triage_hang_apps::add_integers_hang(
             a, b, static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(incremented_semaphore)));
         // Force the dispatch to actually complete (which it won't — the kernel hangs).

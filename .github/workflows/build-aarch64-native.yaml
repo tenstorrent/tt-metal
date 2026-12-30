@@ -64,7 +64,6 @@ jobs:
             wget \
             curl \
             xxd \
-            file \
             lsb-release \
             software-properties-common \
             gnupg \

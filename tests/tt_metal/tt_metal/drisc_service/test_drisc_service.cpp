@@ -30,7 +30,7 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd/system_memory/system_memory_buffer.hpp>
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd-workload/cluster.hpp>
 
@@ -174,7 +174,7 @@ public:
 
 private:
     uint64_t device_addr_ = 0;
-    std::unique_ptr<tt::umd::SystemMemoryBuffer> buffer_;
+    std::unique_ptr<tt::umd::SysmemBuffer> buffer_;
 };
 
 // Issues verified copies through one Client, each command in its own DRAM and host slots. Its DRAM lives in region

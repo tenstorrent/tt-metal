@@ -169,8 +169,7 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         const bool express = options.express_axis.contains(port.node.mesh_id);
         const auto queries = express ? ring_queries(port.node) : ProtectedRingQueries{};
         const NonExpressInjectionPolicy non_express_policy(options.topology, facing);
-        const ExpressInjectionPolicy express_policy(
-            queries, caps, z_role_of(caps), *port.direction, port.capability, options.vc_config.intermesh_vc_disabled);
+        const ExpressInjectionPolicy express_policy(queries, caps, z_role_of(caps), *port.direction, port.capability);
         const InjectionPolicy& policy = express ? static_cast<const InjectionPolicy&>(express_policy)
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
@@ -183,15 +182,12 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
             const auto& ch = g.channels[c];
             // a relay comes off a perimeter router, never a ring
-            if (is_relay_sender(g, ch)) {
-                continue;
-            }
-            const auto producer =
-                ch.injection ? std::nullopt : std::optional{builder::routing_direction_to_eth_direction(**ch.from)};
-            cg.enters_ring[c] = enters_ring(ch.vc, producer);
-            cg.logical.channels[c].on_no_route =
-                express && producer && express_policy.participates(ch.vc) &&
-                express_policy.producer_effect(ch.vc, *producer) == ProtectedDomainEffect::NON_CANONICAL;
+            cg.enters_ring[c] =
+                !is_relay_sender(g, ch) &&
+                enters_ring(
+                    ch.vc,
+                    ch.injection ? std::nullopt
+                                 : std::optional{builder::routing_direction_to_eth_direction(**ch.from)});
         }
         // a legacy slot takes the producer stock names for it
         const builder::RouterProducerSlots stock_slots(facing, producer_counts_of(cg, r));

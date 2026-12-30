@@ -5,7 +5,6 @@
 #include "typecast_program_factory.hpp"
 #include "typecast_kernel_format.hpp"
 
-#include <algorithm>
 #include <string>
 
 #include <tt-metalium/utils/work_split.hpp>
@@ -15,6 +14,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/config.hpp"
 
 namespace ttnn::prim {
 
@@ -22,6 +22,16 @@ using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace {
+
+// The cores of the interleaved program. split_work_to_cores gives each of its cores at least one page, so with fewer
+// pages than cores the core set follows the page count. With size-dependent programs turned off the program runs on
+// the whole grid instead, and the cores past the last page get none.
+CoreRangeSet interleaved_cores(const CoreCoord& grid, const CoreRangeSet& split_cores) {
+    if (ttnn::CONFIG.get<"size_dependent_eltwise_programs">()) {
+        return split_cores;
+    }
+    return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid.x - 1, grid.y - 1}));
+}
 
 // Kernel sources shared by both factories in this file. The two interleaved dataflow kernels are the
 // shared eltwise/unary Metal 2.0 forks, so their binding names (dfb::in / dfb::out, tensor::src /
@@ -80,7 +90,80 @@ ComputeHardwareConfig make_compute_config(
     };
 }
 
+// Returns the interleaved factory's run args: each core's page count and start page, and the
+// tensors.
+ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
+    const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
+    const uint32_t num_pages = input.mesh_buffer().num_pages();
+    const CoreCoord grid = input.device()->compute_with_storage_grid_size();
+    auto [num_cores, all_cores, core_group_1, core_group_2, num_items_per_core_group_1, num_items_per_core_group_2] =
+        tt::tt_metal::split_work_to_cores(grid, num_pages, is_row_major);
+    (void)num_cores;
+
+    // Use row_wise=true for row-major layout to match row distribution, false for tile layout
+    const auto cores_vec = corerange_to_cores(interleaved_cores(grid, all_cores), std::nullopt, is_row_major);
+
+    KernelRunArgs reader_run_args{.kernel = KernelSpecName{"reader"}};
+    KernelRunArgs writer_run_args{.kernel = KernelSpecName{"writer"}};
+    KernelRunArgs compute_run_args{.kernel = KernelSpecName{"compute"}};
+    uint32_t num_items_written = 0;
+    for (const auto& core : cores_vec) {
+        uint32_t num_items_per_core = 0;
+        if (core_group_1.contains(core)) {
+            num_items_per_core = num_items_per_core_group_1;
+        } else if (core_group_2.contains(core)) {
+            num_items_per_core = num_items_per_core_group_2;
+        } else if (!all_cores.contains(core)) {
+            num_items_per_core = 0;  // a core of the whole grid past the last page (interleaved_cores)
+        } else {
+            TT_THROW("Core not in specified core ranges");
+        }
+
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", num_items_per_core}});
+        num_items_written += num_items_per_core;
+    }
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args = {
+        {TensorParamName{"input"}, input.mesh_tensor()}, {TensorParamName{"output"}, output.mesh_tensor()}};
+    return run_args;
+}
+
 }  // namespace
+
+bool typecast_tile_is_shape_free(const TypecastParams& args, const TypecastInputs& tensor_args) {
+    const auto& input = tensor_args.input;
+    // An interleaved tensor without tile padding has the same page for every shape,
+    // so only the page counts change. A padded tensor keeps the full hash.
+    return args.runtime_rows && input.layout() == Layout::TILE && !input.is_sharded() &&
+           !args.sub_core_grids.has_value() && !args.output_memory_config.is_sharded() &&
+           !tensor_args.preallocated_output.has_value() && input.logical_volume() != 0 &&
+           input.logical_shape() == input.padded_shape();
+}
+
+ProgramRunArgs TypecastProgramFactory::override_runtime_arguments(
+    const TypecastParams& args,
+    const TypecastInputs& tensor_args,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    if (!typecast_tile_is_shape_free(args, tensor_args)) {
+        // The hash includes the full shapes, so only the tensors change.
+        ProgramRunArgs run_args;
+        run_args.tensor_args.insert({TensorParamName{"input"}, tensor_args.input.mesh_tensor()});
+        run_args.tensor_args.insert({TensorParamName{"output"}, output.mesh_tensor()});
+        return run_args;
+    }
+    return interleaved_run_args(tensor_args.input, output);
+}
 
 ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_artifacts(
     const TypecastParams& args, const TypecastInputs& tensor_args, Tensor& output) {
@@ -97,14 +180,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     const auto* device = input.device();
 
-    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout). A TILE output can drop the input's
-    // trailing whole padding tiles (compute_output_specs), so only its pages are copied: the rest are padding. The
-    // output's tiles come from its shape, not its buffer, which for a view is the whole backing allocation.
-    const uint32_t num_pages =
-        is_row_major ? input.mesh_buffer().num_pages()
-                     : std::min(
-                           input.mesh_buffer().num_pages(),
-                           static_cast<uint32_t>(output.physical_volume() / tt::constants::TILE_HW));
+    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout)
+    const uint32_t num_pages = input.mesh_buffer().num_pages();
 
     // Each DFB entry holds one tile, because the compute kernel unpacks and packs whole tiles.
     // A ROW_MAJOR page can be shorter or longer than a tile, so it takes as many entries as it needs.
@@ -156,8 +233,11 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .data_format_metadata = cb_data_format_output,
     };
 
-    const TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec()};
-    const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec()};
+    TensorSpecRelaxations relaxations;
+    relaxations.dynamic_tensor_shape = typecast_tile_is_shape_free(args, tensor_args);
+    relaxations.match_page_size = relaxations.dynamic_tensor_shape;
+    const TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec(), .relaxations = relaxations};
+    const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = relaxations};
 
     const KernelSpec reader{
         .unique_id = READER,
@@ -213,37 +293,10 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     Group<KernelSpec> kernels = {reader, writer, compute};
     Group<WorkUnitSpec> work_units = {
-        WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
-
-    // Convert CoreRangeSet to vector of cores in the correct order
-    // Use row_wise=true for row-major layout to match row distribution, false for tile layout
-    auto cores_vec = corerange_to_cores(all_cores, std::nullopt, is_row_major);
-
-    KernelRunArgs reader_run_args{.kernel = READER};
-    KernelRunArgs writer_run_args{.kernel = WRITER};
-    KernelRunArgs compute_run_args{.kernel = COMPUTE};
-    uint32_t num_items_written = 0;
-    for (const auto& core : cores_vec) {
-        uint32_t num_items_per_core = 0;
-        if (core_group_1.contains(core)) {
-            num_items_per_core = num_items_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            num_items_per_core = num_items_per_core_group_2;
-        } else {
-            TT_THROW("Core not in specified core ranges");
-        }
-
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
-        AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            core,
-            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
-        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", num_items_per_core}});
-        num_items_written += num_items_per_core;
-    }
+        WorkUnitSpec{
+            .name = "typecast",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = interleaved_cores(compute_with_storage_grid_size, all_cores)}};
 
     ProgramSpec spec{
         .name = "typecast",
@@ -253,11 +306,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .work_units = std::move(work_units),
     };
 
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
-    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
-
-    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec), .run_params = interleaved_run_args(input, output)};
 }
 
 // For sub_core_grids
@@ -278,8 +328,7 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
 
     const auto* device = input.device();
 
-    // Bounded by the output, which can drop the input's trailing whole padding tiles.
-    uint32_t ntiles = std::min(input.physical_volume(), output.physical_volume()) / tt::constants::TILE_HW;
+    uint32_t ntiles = input.physical_volume() / tt::constants::TILE_HW;
     uint32_t ncores = sub_core_grids->num_cores();
 
     TT_FATAL(ncores != 0, "number of cores cannot be 0");

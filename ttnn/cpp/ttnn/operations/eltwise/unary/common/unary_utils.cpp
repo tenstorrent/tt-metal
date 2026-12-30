@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
+#include "ttnn/config.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
@@ -535,6 +536,11 @@ DramReadPlan get_dram_read_plan(
     const Tensor& input,
     const tt::tt_metal::TensorSpec& output_spec,
     const tt::tt_metal::CoreRangeSet& worker_grid) {
+    // The flow follows the pages per core, so with size-dependent programs turned off every op keeps the default
+    // path, whose program serves every row count.
+    if (!ttnn::CONFIG.get<"size_dependent_eltwise_programs">()) {
+        return {};
+    }
     const auto* device = input.device();
     // The work queue relies on how Wormhole and Blackhole dataflow buffers map to L1; the flows were measured there.
     if (device->arch() != tt::ARCH::WORMHOLE_B0 && device->arch() != tt::ARCH::BLACKHOLE) {
@@ -682,12 +688,6 @@ tt::tt_metal::CoreRangeSet get_worker_grid(
     const std::optional<Tensor>& output_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
-    // Runs before the device op validates; device() below is null for host/unallocated input.
-    TT_FATAL(
-        input_tensor.storage_type() == StorageType::DEVICE,
-        "Unary: input tensor must be on device, got storage type: {}",
-        input_tensor.storage_type());
-    TT_FATAL(input_tensor.is_allocated(), "Unary: input tensor is not allocated");
     if (sub_core_grids.has_value()) {
         log_debug(tt::LogOp, "Unary: Using provided sub_core_grids for worker grid {}", sub_core_grids->str());
         return sub_core_grids.value();

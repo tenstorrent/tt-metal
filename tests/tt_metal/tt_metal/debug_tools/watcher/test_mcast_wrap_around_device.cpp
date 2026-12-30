@@ -145,9 +145,6 @@ bool RunDeviceMcastWrapAroundTest(
 
 // Test Y-dimension wrap-around with noc0 (single column)
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc0_SingleCol) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -171,9 +168,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc0_SingleCol) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc0_MultiCol_S4) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -202,9 +196,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc0_MultiCol_S4) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc1_MultiCol_S8) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -233,9 +224,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc1_MultiCol_S8) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc1_SingleCol) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -259,9 +247,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundY_Down_Noc1_SingleCol) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundX_Right_Noc0) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -285,9 +270,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundX_Right_Noc0) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundX_Right_Noc1) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }
@@ -311,9 +293,6 @@ TEST_F(MeshWatcherFixture, DeviceMcastWrapAroundX_Right_Noc1) {
 }
 
 TEST_F(MeshWatcherFixture, DeviceMcastMixedWrap_XWrapYNormal_Noc0) {
-    if (MetalContext::instance().hal().get_noc_topology() != NoCTopologyType::TORUS) {
-        GTEST_SKIP() << "Wrap-around multicast needs a torus NoC";
-    }
     if (!this->IsSlowDispatch()) {
         GTEST_SKIP() << "Wrap-around multicast device tests require Slow Dispatch mode";
     }

@@ -21,13 +21,14 @@
 //   * CLOBBER_OP    - op run between init and reinit that overwrites the reduce
 //                     MOP/addrmods: 0 = none, 1 = eltwise binary init (reprograms
 //                     ALL addrmods + MOP, as matmul / sub_exp do in the SDPA inner
-//                     loop), 2 = scramble ADDR_MOD_3 only (negative control),
-//                     3 = scramble ADDR_MOD_1/2/3 (preserving the MOP and
-//                     replay buffer, the escape the addrmod-only reinits expect).
+//                     loop), 2 = scramble ADDR_MOD_1/2/6 only (preserving ADDR_MOD_3
+//                     + MOP, the narrow escape reinit_minimal expects), 3 = scramble
+//                     ADDR_MOD_1/2/3/6 (preserving the MOP and replay buffer, the escape
+//                     the addrmod-only reinit expects).
 //   * REINIT_MODE   - re-arm the reduce config after the clobber, matching the SDPA
 //                     inner-loop reinit paths: 0 = none, 1 = reinit_short (reprogram
-//                     MOP + addrmods), 2 = reinit_minimal (ADDR_MOD_1/2/3 only),
-//                     3 = reinit (ADDR_MOD_1/2/3 only; runtime only).
+//                     MOP + addrmods), 2 = reinit_minimal (ADDR_MOD_1/2/6 only),
+//                     3 = reinit (all four addrmods; runtime only).
 //   * RESPECT_TRIGGER   - split the block reduce into two half-width unpack MOP runs
 //                     separated by a HW semaphore wait; the PACK thread plays the
 //                     producer and posts the tokens. Requires an even BLOCK_CT_DIM.
@@ -108,8 +109,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            tensor_shape,
-            tensor_shape,
+            FACE_R_DIM,
+            FACE_R_DIM,
+            tensor_shape.total_num_faces(),
+            tensor_shape.total_num_faces(),
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
 
@@ -192,10 +195,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 //   0 = none.
 //   1 = eltwise binary (ELWADD) init: reprograms ALL of ADDR_MOD_0..3 + the MOP — the
 //       full escape that reinit_short (reprogram MOP + reconfigure all addrmods) restores.
-//   2 = scramble ADDR_MOD_3 only, for the negative control.
+//   2 = scramble ONLY ADDR_MOD_1/2, preserving ADDR_MOD_3 + the MOP — the narrow escape
+//       reinit_minimal expects (it restores 1/2 and relies on 3 + MOP being intact, as
+//       the real SDPA predecessors matmul / sub_exp / copy_tile_custom leave them).
 //   3 = scramble ADDR_MOD_1/2/3 (every addrmod the reduce consumes), but preserve the MOP
-//       and the replay buffer, as the no-MOP matmul leaves them: the escape the addrmod-only
-//       reinits (modes 2 and 3) expect.
+//       and the replay buffer, which is the escape the addrmod-only reinit (mode 3) expects.
+//       Unlike clobber 2 this also destroys ADDR_MOD_3.
 static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
 {
     // Plainly wrong (zeroed) addrmod: no counter advances at all, so a reduce that runs
@@ -213,7 +218,11 @@ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorS
     }
     else if constexpr (CLOBBER_OP == 2)
     {
-        zeroed.set(ckernel::ADDR_MOD_3);
+        // Overwrite ADDR_MOD_1/2; leave ADDR_MOD_3 and the reduce MOP intact, matching
+        // reinit_minimal's contract. reinit_minimal must then restore 1/2 for the reduce
+        // to produce the correct row-max.
+        zeroed.set(ckernel::ADDR_MOD_1);
+        zeroed.set(ckernel::ADDR_MOD_2);
     }
     else if constexpr (CLOBBER_OP == 3)
     {
@@ -242,14 +251,14 @@ inline void init_block_max_reduce(const ckernel::TensorShape& tensor_shape)
 #ifdef ARCH_BLACKHOLE
         else if constexpr (REINIT_MODE == 2)
         {
-            // reduce_block_max_row_reinit_minimal_runtime: restore ADDR_MOD_1/2/3 only (Blackhole-only lib fn).
+            // reduce_block_max_row_reinit_minimal_runtime: restore ADDR_MOD_1/2/6 only (Blackhole-only lib fn).
             _llk_math_reduce_block_max_row_reinit_minimal_runtime_();
         }
 #endif
         else if constexpr (REINIT_MODE == 3)
         {
-            // reduce_block_max_row_reinit_runtime: restore the addrmods the reduce consumes
-            // (ADDR_MOD_1/2/3) and nothing else. Paired with CLOBBER_OP 3 (addrmod-only scramble).
+            // reduce_block_max_row_reinit_runtime: restore all four addrmods the reduce consumes
+            // (ADDR_MOD_1/2/3/6) and nothing else. Paired with CLOBBER_OP 3 (addrmod-only scramble).
             _llk_math_reduce_block_max_row_reinit_runtime_();
         }
     }
@@ -270,7 +279,7 @@ inline void init_block_max_reduce(const ckernel::TensorShape& tensor_shape)
         }
         else if constexpr (REINIT_MODE == 2)
         {
-            // reduce_block_max_row_reinit_minimal: restore ADDR_MOD_1/2/3 only (Blackhole-only lib fn).
+            // reduce_block_max_row_reinit_minimal: restore ADDR_MOD_1/2/6 only (Blackhole-only lib fn).
             reduce_max_row_configure_addrmod_reinit_minimal();
         }
 #endif

@@ -17,55 +17,69 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/dataflow_buffer.h"
-#include "api/dataflow/global_semaphore.h"
+#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/buffer_types.hpp"
 #include <cstdint>
 #include "api/tensor/noc_traits.h"
-#include "experimental/kernel_args.h"
+
+using address_t = uint32_t;
 
 // Compile-time args
-constexpr bool is_padding_zeros = get_arg(args::is_padding_zeros);
-constexpr uint32_t stick_size = get_arg(args::stick_size);
+constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
+constexpr bool is_padding_zeros = get_compile_time_arg_val(1);
+constexpr uint32_t stick_size = get_compile_time_arg_val(2);
+// Output TensorAccessorArgs start at index 3 (variable length)
+constexpr auto dst_args = TensorAccessorArgs<3>();
+constexpr uint32_t ct_after_dst = dst_args.next_compile_time_args_offset();
+// Input TensorAccessorArgs (for Phase 1 interior rows)
+constexpr auto src_args = TensorAccessorArgs<ct_after_dst>();
 
-template <uint32_t stick_size_bytes, typename OutDfb>
-inline void zeroPad(Noc& noc, OutDfb& cb) {
+template <uint32_t stick_size_bytes>
+inline void zeroPad(Noc& noc, CircularBuffer& cb) {
     noc.async_write_zeros(cb, stick_size_bytes);
     noc.write_zeros_l1_barrier();
 }
 
 void kernel_main() {
-    GlobalSemaphore barrier_sem(global_sem::barrier_sem);
-    GlobalSemaphore w_neighbor_sem(global_sem::neighbor_sem);
+    // Common runtime args (uniform across all W cores)
+    const address_t output_tensor_address = get_common_arg_val<address_t>(0);
+    const uint32_t barrier_sem_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t w_neighbor_sem_addr = get_common_arg_val<uint32_t>(2);
+    const address_t input_tensor_address = get_common_arg_val<address_t>(3);
 
-    // Common runtime args
-    const uint32_t barrier_count = get_arg(args::barrier_count);        // num_h_fabric_cores only
-    const uint32_t output_row_width = get_arg(args::output_row_width);  // W' = pad2_left + W_in + pad2_right
-    const uint32_t pad2_left = get_arg(args::pad2_left);
-    const uint32_t num_interior_sticks = get_arg(args::num_interior_sticks);  // W_in
-    const uint32_t h_pad_top = get_arg(args::h_pad_top);
-    const uint32_t h_in = get_arg(args::h_in);
-    const uint32_t h_pad_bot = get_arg(args::h_pad_bot);
-    const uint32_t t_front_pad = get_arg(args::t_front_pad);
-    const uint32_t logical_h = get_arg(args::logical_h);              // 0 = no masking
-    const uint32_t device_h_offset = get_arg(args::device_h_offset);  // device_index * h_in
-
-    // Per-core runtime args: work split and direction
-    const uint32_t t_count = get_arg(args::t_count);  // T batches for this link
-    const uint32_t t_start = get_arg(args::t_start);  // starting T batch (incl. t_front_pad)
-    const uint32_t padding = get_arg(args::padding);  // W pad amount (left or right)
-    const bool is_first_chip = get_arg(args::is_first_chip);
-    const bool is_last_chip = get_arg(args::is_last_chip);
-    const bool direction = get_arg(args::direction);
+    // Per-core runtime args
+    uint32_t arg_idx = 0;
+    const uint32_t t_count = get_arg_val<uint32_t>(arg_idx++);       // T batches for this link
+    const uint32_t t_start = get_arg_val<uint32_t>(arg_idx++);       // starting T batch (incl. t_front_pad)
+    const uint32_t padding = get_arg_val<uint32_t>(arg_idx++);       // W pad amount (left or right)
+    const uint32_t barrier_count = get_arg_val<uint32_t>(arg_idx++); // num_h_fabric_cores only
+    const uint32_t output_row_width = get_arg_val<uint32_t>(arg_idx++);  // W' = pad2_left + W_in + pad2_right
+    const uint32_t pad2_left = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t num_interior_sticks = get_arg_val<uint32_t>(arg_idx++);  // W_in
+    const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
+    const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
+    const bool direction = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t h_pad_top = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t h_in = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t h_pad_bot = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t t_front_pad = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t logical_h = get_arg_val<uint32_t>(arg_idx++);        // 0 = no masking
+    const uint32_t device_h_offset = get_arg_val<uint32_t>(arg_idx++);  // device_index * h_in
+    const uint32_t logical_w = get_arg_val<uint32_t>(arg_idx++);        // 0 = no masking
+    const uint32_t device_w_offset = get_arg_val<uint32_t>(arg_idx++);  // w_device_index * num_interior_sticks
 
     const uint32_t h_out = h_pad_top + h_in + h_pad_bot;
     const bool do_h_masking = (logical_h > 0);
+    const bool do_w_masking = (logical_w > 0);
+    // Columns at a global index >= logical_w are zeros, as in the local_copy_writer.
+    auto w_masked = [&](uint32_t input_col) { return do_w_masking && (device_w_offset + input_col >= logical_w); };
 
-    const auto dst_accessor = TensorAccessor(tensor::output);
-    const auto src_accessor = TensorAccessor(tensor::input);
+    const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address);
+    const auto src_accessor = TensorAccessor(src_args, input_tensor_address);
 
     Noc noc_obj;
-    DataflowBuffer cb_output(dfb::out);
+    CircularBuffer cb_output(cb_output_id);
 
     // =========================================================================
     // Phase 1: interior rows from INPUT DRAM (no barrier wait)
@@ -88,13 +102,13 @@ void kernel_main() {
 
             if (is_first_chip) {
                 cb_output.reserve_back(1);
-                if (is_t_front || h_masked || is_padding_zeros) {
+                // direction=0: replicate leftmost input col; direction=1: rightmost
+                const uint32_t edge_col = direction ? (num_interior_sticks - 1) : 0;
+                if (is_t_front || h_masked || is_padding_zeros || w_masked(edge_col)) {
                     zeroPad<stick_size>(noc_obj, cb_output);
                     noc_obj.async_read_barrier();
                 } else {
-                    // direction=0: replicate leftmost input col; direction=1: rightmost
-                    uint32_t input_col = direction ? (num_interior_sticks - 1) : 0;
-                    uint32_t src_stick = input_row_base + input_col;
+                    uint32_t src_stick = input_row_base + edge_col;
                     noc_obj.async_read(src_accessor, cb_output, stick_size, {.page_id = src_stick}, {});
                     noc_obj.async_read_barrier();
                 }
@@ -107,13 +121,13 @@ void kernel_main() {
                 // (is_first_chip branch above), never inter-device boundaries.
                 for (uint32_t pad_id = padding; pad_id > 0; pad_id--) {
                     cb_output.reserve_back(1);
-                    if (is_t_front || h_masked) {
+                    // direction=0: send rightmost boundary cols (W_in - pad_id)
+                    // direction=1: send leftmost boundary cols (padding - pad_id)
+                    const uint32_t input_col = direction ? (padding - pad_id) : (num_interior_sticks - pad_id);
+                    if (is_t_front || h_masked || w_masked(input_col)) {
                         zeroPad<stick_size>(noc_obj, cb_output);
                         noc_obj.async_read_barrier();
                     } else {
-                        // direction=0: send rightmost boundary cols (W_in - pad_id)
-                        // direction=1: send leftmost boundary cols (padding - pad_id)
-                        uint32_t input_col = direction ? (padding - pad_id) : (num_interior_sticks - pad_id);
                         uint32_t src_stick = input_row_base + input_col;
                         noc_obj.async_read(src_accessor, cb_output, stick_size, {.page_id = src_stick}, {});
                         noc_obj.async_read_barrier();
@@ -128,8 +142,8 @@ void kernel_main() {
     // Phase 2: H-pad rows (corners) from OUTPUT DRAM (after H halo received)
     // =========================================================================
     if (barrier_count > 0) {
-        barrier_sem.wait_min(barrier_count);
-        barrier_sem.set(0);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
     }
 
     for (uint32_t t = 0; t < t_count; ++t) {
@@ -217,8 +231,10 @@ void kernel_main() {
     // Phase 3: wait for all incoming W sticks from neighbor
     // =========================================================================
     if (!is_first_chip) {
+        volatile tt_l1_ptr uint32_t* w_neighbor_sem_ptr =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_neighbor_sem_addr);
         // Wait for t_count * h_out increments (one per row sent by our W neighbor)
-        w_neighbor_sem.wait_min(t_count * h_out);
-        w_neighbor_sem.set(0);
+        noc_semaphore_wait_min(w_neighbor_sem_ptr, t_count * h_out);
+        noc_semaphore_set(w_neighbor_sem_ptr, 0);
     }
 }

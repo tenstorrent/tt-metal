@@ -29,7 +29,7 @@ namespace hal::cfg::detail
  */
 inline volatile std::uint32_t tt_reg_ptr* state_cfg_bank()
 {
-    if (__builtin_expect(ckernel::cfg_state_id == 0, 1))
+    if (ckernel::cfg_state_id == 0)
     {
         return reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE);
     }

@@ -24,7 +24,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -34,7 +33,6 @@ FORCE_INLINE SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
@@ -42,7 +40,6 @@ FORCE_INLINE SenderPipeImpl<
     noc_(noc),
     data_ready_(detail::make_mcast_semaphore<DataReadyBinding{}>()),
     consumer_ready_(detail::make_mcast_semaphore<ConsumerReadyBinding{}>()),
-    signal_source_(detail::make_mcast_semaphore<SignalSourceBinding{}>()),
     args_(runtime_args) {
     ASSERT(noc_.get_noc_id() == NOC_ID);
     ASSERT(args_.num_rectangles >= 1 && args_.num_rectangles <= MAX_RECTS);
@@ -53,14 +50,8 @@ FORCE_INLINE SenderPipeImpl<
         ASSERT((rectangle.sender_mcast_mode == SenderMcastMode::LocalCopy) == (rectangle.remote_count == 0));
         loopback_ |= rectangle.sender_mcast_mode == SenderMcastMode::LocalCopy ||
                      rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
-        include_source_rectangle_ |= rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
     }
-    // Never initialize data-ready or consumer-ready cells: receivers may already have acknowledged readiness.
-    // The signal source is local, owned by this channel and never written remotely.
-    if constexpr (USES_SIGNAL_SOURCE) {
-        signal_source_.set(VALID);
-        value_landed(signal_source_.value());  // the NoC reads the cell as the multicast source
-    }
+    // Never initialize sender cells: receivers may already have acknowledged readiness.
 }
 
 template <
@@ -68,7 +59,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -79,13 +69,12 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
     MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     ASSERT(value >= VALID);
-    if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter || USES_SIGNAL_SOURCE) {
+    if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         ASSERT(value == VALID);
     }
     if constexpr (PRE_HANDSHAKE) {
@@ -112,7 +101,7 @@ FORCE_INLINE void SenderPipeImpl<
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1);
-    settle_own_flag_(value, include_source_() && src_l1 != dst_l1);
+    settle_own_flag_(value);
 }
 
 template <
@@ -120,7 +109,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -131,7 +119,6 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
@@ -168,7 +155,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -179,14 +165,10 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
     MAX_RECTS>::send_signal(uint32_t value) {
-    if constexpr (USES_SIGNAL_SOURCE) {
-        ASSERT(value == VALID);
-    }
     if constexpr (PRE_HANDSHAKE) {
         consumer_ready_.wait(args_.ack_count);
         consumer_ready_.set(0);
@@ -223,7 +205,7 @@ FORCE_INLINE void SenderPipeImpl<
     }
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(false);
-    settle_own_flag_(value, false);
+    settle_own_flag_(value);
 }
 
 template <
@@ -231,7 +213,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -241,7 +222,6 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
@@ -278,7 +258,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -288,7 +267,6 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
@@ -298,17 +276,6 @@ FORCE_INLINE void SenderPipeImpl<
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         data_ready_.inc_multicast(noc_, r.sx, r.sy, r.ex, r.ey, /*value=*/1, rectangle.remote_count);  // monotone +1
     } else {
-        if constexpr (USES_SIGNAL_SOURCE) {
-            // Relay from the immutable source: a late NoC read still sees VALID, so nothing waits for it.
-            if (loopback) {
-                signal_source_.template relay_multicast<NocOptions::MCAST_INCL_SRC>(
-                    noc_, data_ready_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
-            } else {
-                signal_source_.template relay_multicast<NocOptions::DEFAULT>(
-                    noc_, data_ready_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
-            }
-            return;
-        }
         // set_multicast broadcasts this core's own cell as the source, so write this round's value
         // first. A core that also receives on this cell leaves it INVALID after a receive, and a
         // once-only set would go stale and stall the receivers. Rewriting VALID is a redundant no-op
@@ -330,7 +297,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -340,16 +306,12 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::settle_own_flag_(uint32_t value, bool self_delivered) {
-    if constexpr (USES_SIGNAL_SOURCE) {
-        // fence_() waited for the loopback write to land.
-        if (self_delivered) {
-            data_ready_.set(INVALID);
-        }
+    MAX_RECTS>::settle_own_flag_(uint32_t value) {
+    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(INVALID);
     } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
         data_ready_.set(value);  // this core's own flag, for observe_signal()
     }
@@ -360,7 +322,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -371,7 +332,6 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
@@ -382,8 +342,10 @@ FORCE_INLINE void SenderPipeImpl<
         // The sender never calls receive() on itself, so it has no data-ready wait that proves its
         // destination arrived before a same-core consumer observes the caller's publication.
         noc_.async_write_barrier();
-    } else if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
-        // Guard waits until the remote-only payload source has been read.
+    } else if constexpr (
+        SOURCE_GUARD == SourceL1Guard::Guard || (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag)) {
+        // Guard waits until the remote-only payload source has been read. A rotating Flag sender also
+        // needs this wait before send() resets the local semaphore cell used as the signal source.
         wait_write_sources_read(noc_);
     }
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
@@ -398,7 +360,6 @@ template <
     typename DataReadyBinding,
     bool PRE_HANDSHAKE,
     typename ConsumerReadyBinding,
-    typename SignalSourceBinding,
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
@@ -408,7 +369,6 @@ FORCE_INLINE void SenderPipeImpl<
     DataReadyBinding,
     PRE_HANDSHAKE,
     ConsumerReadyBinding,
-    SignalSourceBinding,
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,

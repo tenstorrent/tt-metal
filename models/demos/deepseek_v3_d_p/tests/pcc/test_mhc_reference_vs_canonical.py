@@ -11,7 +11,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig, DeepseekV4HyperConnection
+from models.demos.deepseek_v3_d_p.reference.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig, MHCWrap, parametrize
 
 
@@ -23,7 +24,7 @@ def _pcc(a, b):
 @pytest.mark.parametrize("H, D, scale_val", [(4, 64, 1.0), (4, 128, 0.01)], ids=["H4D64s1.0", "H4D128s0.01"])
 def test_reference_matches_canonical(H, D, scale_val):
     cfg = MHCConfig(dim=D, n=H)
-    dcfg = AttentionConfig(
+    dcfg = DeepseekV4Config(
         hidden_size=D, hc_mult=H, hc_sinkhorn_iters=cfg.sinkhorn_iters, hc_eps=cfg.eps, rms_norm_eps=cfg.norm_eps
     )
     hc = DeepseekV4HyperConnection(dcfg).eval()

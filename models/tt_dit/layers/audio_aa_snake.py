@@ -14,7 +14,6 @@ import ttnn
 
 from ..parallel.config import ParallelFactor
 from ..parallel.manager import CCLManager
-from ..utils.generic_op import accessor_args, cb_descriptor, compute_config, core_grid, kernel_descriptor
 from .audio_ops import _make_kaiser_sinc_kernel_1d, _t_neighbor_pad
 from .module import Module, Parameter
 
@@ -120,8 +119,9 @@ class FusedActivation1d(Module):
         C, R = self.channels, self.rows_per_tile
         stick = C * 4
         page = pack * stick
-        grid_x, grid_y, grid = core_grid(self.mesh_device)
-        cores = [(cx, cy) for cy in range(grid_y) for cx in range(grid_x)]
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+        cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
         per_batch = len(cores) // batch
         assert per_batch >= 1, f"batch {batch} exceeds the {len(cores)}-core grid"
         tiles = -(-t_sticks // R)
@@ -149,32 +149,43 @@ class FusedActivation1d(Module):
             t_sticks // pack,
             nb_extra,
         ]  # fmt: skip
-        reader_ct = list(ct) + accessor_args(x, self.ab.data, self._flags_tensor())
-        writer_ct = list(ct) + accessor_args(out)
+        reader_ct = list(ct)
+        for t in (x, self.ab.data, self._flags_tensor()):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = list(ct) + ttnn.TensorAccessorArgs(out).get_compile_time_args()
 
-        def cb(index, pages, page_size=_TILE, dtype=ttnn.float32):
-            return cb_descriptor(index, pages, grid, page_size, dtype)
+        def cb(index, page_bytes, pages, fmt=ttnn.float32):
+            fmt_desc = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page_bytes)
+            return ttnn.CBDescriptor(
+                total_size=page_bytes * pages, core_ranges=core_grid, format_descriptors=[fmt_desc]
+            )
 
         def align64(n):
             return -(-n // _DRAM_READ_ALIGN) * _DRAM_READ_ALIGN
 
         stage_bytes = align64((max_blocks * R + 6) * stick + 2 * page)
         cbs = [
-            cb(CB_X, 1, stage_bytes),
-            cb(CB_UP, 14),
-            cb(CB_AB, 2),
-            cb(CB_E, max_blocks),
-            cb(CB_O, max_blocks),
-            cb(CB_DN, 24),
-            cb(CB_FL, 1, 64, ttnn.int32),
-            cb(CB_OUT, 2),
+            cb(CB_X, stage_bytes, 1),
+            cb(CB_UP, _TILE, 14),
+            cb(CB_AB, _TILE, 2),
+            cb(CB_E, _TILE, max_blocks),
+            cb(CB_O, _TILE, max_blocks),
+            cb(CB_DN, _TILE, 24),
+            cb(CB_FL, 64, 1, ttnn.int32),
+            cb(CB_OUT, _TILE, 2),
         ]
 
-        compute_cfg = compute_config(full_sync=True, unpack_to_dest_fp32=(CB_UP, CB_AB, CB_DN))
+        compute_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (CB_UP, CB_AB, CB_DN):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_cfg.unpack_to_dest_mode = modes
 
         taps = [_f32_bits(2.0 * t) for t in self._up_taps] + [_f32_bits(t) for t in self._down_taps]
         return dict(
-            core_grid=grid,
+            core_grid=core_grid,
             rt=rt,
             reader_ct=reader_ct,
             writer_ct=writer_ct,
@@ -188,7 +199,7 @@ class FusedActivation1d(Module):
             | (batch << 32)
             | (t_sticks << 12)
             | (halo << 6)
-            | ((grid_x * grid_y) & 0xF),
+            | ((grid.x * grid.y) & 0xF),
         )
 
     def _descriptor(self, batch, t_sticks, pack, halo, x, out) -> ttnn.ProgramDescriptor:
@@ -197,30 +208,34 @@ class FusedActivation1d(Module):
         if built is None:
             built = self._build(batch, t_sticks, pack, halo, x, out)
             self._programs[key] = built
-        grid, rt = built["core_grid"], built["rt"]
-        reader = kernel_descriptor(
-            f"{KERNEL_DIR}/aa_snake_reader.cpp",
-            grid,
-            built["reader_ct"],
-            [x.buffer_address(), self.ab.data.buffer_address(), self._flags_tensor().buffer_address()],
-            ttnn.ReaderConfigDescriptor(),
-            runtime_args=rt,
+        common = dict(core_ranges=built["core_grid"], runtime_args=built["rt"])
+        reader = ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/aa_snake_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            compile_time_args=built["reader_ct"],
+            common_runtime_args=[
+                x.buffer_address(),
+                self.ab.data.buffer_address(),
+                self._flags_tensor().buffer_address(),
+            ],
+            config=ttnn.ReaderConfigDescriptor(),
+            **common,
         )
-        writer = kernel_descriptor(
-            f"{KERNEL_DIR}/aa_snake_writer.cpp",
-            grid,
-            built["writer_ct"],
-            [out.buffer_address()],
-            ttnn.WriterConfigDescriptor(),
-            runtime_args=rt,
+        writer = ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/aa_snake_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            compile_time_args=built["writer_ct"],
+            common_runtime_args=[out.buffer_address()],
+            config=ttnn.WriterConfigDescriptor(),
+            **common,
         )
-        compute = kernel_descriptor(
-            f"{KERNEL_DIR}/aa_snake_compute.cpp",
-            grid,
-            built["compute_ct"],
-            built["taps"],
-            built["compute_cfg"],
-            runtime_args=rt,
+        compute = ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/aa_snake_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            compile_time_args=built["compute_ct"],
+            common_runtime_args=list(built["taps"]),
+            config=built["compute_cfg"],
+            **common,
         )
         program = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=built["cbs"])
         program.custom_program_hash = built["hash"]

@@ -71,9 +71,10 @@ from callbacks import (
 )
 from checkpointing import (
     build_checkpoint_io,
+    find_latest_checkpoint,
     load_for_inference,
+    peek_checkpoint,
     prefixed,
-    resolve_resume,
 )
 from cli import parse_args
 
@@ -488,11 +489,19 @@ def run_training(
     # Build everything (printing phase progress for the slow steps), then emit the header block.
     data_path = _resolve_data_path(training_cfg)
 
-    resume_path = resume_step = None
+    resume_path = None
     if not args.fresh:
-        resume_path, resume_step, resume_cfg = resolve_resume(args.resume, args.checkpoint_dir, args.checkpoint_prefix)
-        if resume_path:
-            model_cfg = resume_cfg
+        if args.resume:
+            resume_path = args.resume
+        elif args.checkpoint_dir:
+            resume_path = find_latest_checkpoint(args.checkpoint_dir, args.checkpoint_prefix)
+
+    resume_step: int | None = None
+    if resume_path:
+        try:
+            resume_step, model_cfg = peek_checkpoint(resume_path)
+        except Exception:
+            resume_path = None
     if device_cfg.enable_cp:
         init_context_parallel(device_cfg, model_cfg.model_type)
 

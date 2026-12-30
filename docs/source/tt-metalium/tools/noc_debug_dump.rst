@@ -21,14 +21,11 @@ Enabling
 --------
 
 This feature is enabled by setting the environment variable ``TT_METAL_NOC_DEBUG_DUMP=1`` before running your application.
-It requires a build with ``ENABLE_TRACY=ON`` (the default); otherwise the variable is ignored with a warning.
 
 No kernel changes are needed to enable this feature. Trace collection is instrumented automatically.
 
 .. note::
-    Watcher or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.
-    The NOC debug dump enables the profiler itself and cannot be combined with ``TT_METAL_TRACE_PROFILER`` or
-    ``TT_METAL_PROFILER_ACCUMULATE``.
+    Watcher, Profiler, or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.
 
 Example
 -------

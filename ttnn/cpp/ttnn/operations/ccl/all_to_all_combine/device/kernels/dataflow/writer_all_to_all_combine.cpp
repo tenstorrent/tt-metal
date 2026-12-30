@@ -4,13 +4,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/dataflow_buffer.h"
-#include "api/dataflow/global_semaphore.h"
+#include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
-#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
-#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 
 using tt::tt_fabric::NocUnicastAtomicIncCommandHeader;
@@ -106,20 +103,25 @@ inline void send_completion_credits(
 }  // namespace detail
 
 void kernel_main() {
-    constexpr uint32_t batch_size = get_arg(args::batch_size);
-    constexpr uint32_t seq_size = get_arg(args::seq_size);
-    constexpr uint32_t selected_experts_k = get_arg(args::selected_experts_k);
-    constexpr uint32_t num_local_experts = get_arg(args::num_local_experts);
-    constexpr uint32_t num_devices = get_arg(args::num_devices);
-    constexpr uint32_t src_chip_id = get_arg(args::src_chip_id);
-    constexpr uint32_t data_size_bytes = get_arg(args::data_size_bytes);  // hidden dim * datum size
-    constexpr uint32_t alignment = get_arg(args::alignment);
-    constexpr uint32_t mesh_rows = get_arg(args::mesh_rows);
-    constexpr uint32_t mesh_cols = get_arg(args::mesh_cols);  // ew_dim
-    constexpr uint32_t fabric_max_packet_size_bytes = get_arg(args::fabric_max_packet_size_bytes);
-    constexpr uint32_t linearized_mesh_coord = get_arg(args::linearized_mesh_coord);
-    constexpr tt::tt_fabric::Topology topology = tt::tt_fabric::Topology(get_arg(args::topology));
-    constexpr uint32_t locally_reduced = get_arg(args::locally_reduced);
+    constexpr uint32_t metadata_cb_id = get_compile_time_arg_val(0);
+    constexpr uint32_t local_experts_cb_id = get_compile_time_arg_val(1);
+    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(2);
+    constexpr uint32_t data_cb_id = get_compile_time_arg_val(3);
+    constexpr uint32_t batch_size = get_compile_time_arg_val(4);
+    constexpr uint32_t seq_size = get_compile_time_arg_val(5);
+    constexpr uint32_t selected_experts_k = get_compile_time_arg_val(6);
+    constexpr uint32_t num_local_experts = get_compile_time_arg_val(7);
+    constexpr uint32_t num_devices = get_compile_time_arg_val(8);
+    constexpr uint32_t src_chip_id = get_compile_time_arg_val(9);
+    constexpr uint32_t data_size_bytes = get_compile_time_arg_val(10);  // hidden dim * datum size
+    constexpr uint32_t alignment = get_compile_time_arg_val(11);
+    constexpr uint32_t mesh_rows = get_compile_time_arg_val(12);
+    constexpr uint32_t mesh_cols = get_compile_time_arg_val(13);  // ew_dim
+    constexpr uint32_t fabric_max_packet_size_bytes = get_compile_time_arg_val(14);
+    constexpr uint32_t linearized_mesh_coord = get_compile_time_arg_val(15);
+    constexpr tt::tt_fabric::Topology topology = tt::tt_fabric::Topology(get_compile_time_arg_val(16));
+    constexpr uint32_t locally_reduced = get_compile_time_arg_val(17);
+    constexpr auto output_args = TensorAccessorArgs<18>();
 
 #ifdef REPLICATE_GROUP_AXIS
     constexpr ReplicateGroup replicate_axis = ReplicateGroup(REPLICATE_GROUP_AXIS);
@@ -154,29 +156,37 @@ void kernel_main() {
     constexpr uint8_t dest_mesh_ids[num_devices] = DEST_MESH_ID;
     const std::array<bool, Num_Directions> directions = DIRECTIONS;
 
-    GlobalSemaphore global_semaphore(global_sem::cross_device);
-    GlobalSemaphore init_semaphore(global_sem::init);
-    const uint32_t token_start_idx = get_arg(args::token_start_idx);
-    const uint32_t token_end_idx = get_arg(args::token_end_idx);
+    size_t rt_arg_count = 0;
+    const auto output_base_addr = get_arg_val<uint32_t>(rt_arg_count++);
+    const auto global_semaphore_addr = get_arg_val<uint32_t>(rt_arg_count++);
+    const auto init_semaphore_addr = get_arg_val<uint32_t>(rt_arg_count++);
+    const uint32_t token_start_idx = get_arg_val<uint32_t>(rt_arg_count++);
+    const uint32_t token_end_idx = get_arg_val<uint32_t>(rt_arg_count++);
 
     std::array<WorkerToFabricEdmSender, Num_Directions> fabric_connections;
-    open_direction_connections_async(directions, fabric_connections, fabric::routes);
+    open_direction_connections_async(directions, fabric_connections, rt_arg_count);
 
-    const auto output_addrgen = TensorAccessor(tensor::output);
+    const auto output_addrgen = TensorAccessor(output_args, output_base_addr);
 
     Noc noc;
-    DataflowBuffer cb_metadata(dfb::metadata);
-    DataflowBuffer cb_local_experts(dfb::local_experts);
-    DataflowBuffer cb_data(dfb::data);
+    CircularBuffer cb_metadata(metadata_cb_id);
+    CircularBuffer cb_local_experts(local_experts_cb_id);
+    CircularBuffer cb_packet_header(packet_header_cb_id);
+    CircularBuffer cb_data(data_cb_id);
 
     // 3 distinct header buffers: the bidirectional completion send fills packet_headers[1] and [2]
-    // back-to-back with non-draining fabric sends, so they must not alias.
+    // back-to-back with non-draining fabric sends, so they must not alias. get_read_ptr stays pinned
+    // (nothing pops this scratch CB), so take the base once and offset each by sizeof(PACKET_HEADER_TYPE).
     volatile PACKET_HEADER_TYPE* packet_headers[3];
+    cb_packet_header.reserve_back(3);
+    const uint32_t packet_header_base = cb_packet_header.get_read_ptr();
     for (uint8_t i = 0; i < 3; ++i) {
-        packet_headers[i] = PacketHeaderPool::allocate_header();
+        packet_headers[i] =
+            reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_base + i * sizeof(PACKET_HEADER_TYPE));
     }
-    // Device 2.0 migration: legacy primitive retained: the fabric packet takes the semaphore's NoC address.
-    const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore.address());
+    cb_packet_header.push_back(3);
+    // Device 2.0 migration: legacy primitive retained: init_semaphore_addr is a GlobalSemaphore address.
+    const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_addr);
 
     open_direction_connections_barrier(directions, fabric_connections);
     send_init_semaphore_to_configured_targets<
@@ -191,8 +201,8 @@ void kernel_main() {
     cb_local_experts.wait_front(1);
     auto local_experts_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_local_experts.get_read_ptr());
     bool needs_barrier = false;
-    init_semaphore.wait(replicate_group_devices - 1);
-    init_semaphore.set(0);
+    noc_semaphore_wait((uint32_t*)init_semaphore_addr, replicate_group_devices - 1);
+    noc_semaphore_set((uint32_t*)init_semaphore_addr, 0);
 
     for (uint32_t t = token_start_idx; t < token_end_idx; ++t) {
         cb_metadata.wait_front(1);
@@ -221,7 +231,12 @@ void kernel_main() {
                 const auto& dest_chip_id = dest_chip_ids[dest_device_idx];
 
                 if (dest_device_idx == linearized_mesh_coord) {
-                    noc.async_write(cb_data, output_addrgen, data_size_bytes, {}, {.page_id = output_page_idx});
+                    noc.async_write(
+                        use<CircularBuffer::AddrSelector::READ_PTR>(cb_data),
+                        output_addrgen,
+                        data_size_bytes,
+                        {},
+                        {.page_id = output_page_idx});
                     needs_barrier = true;
                     noc.async_writes_flushed();
                 } else {
@@ -272,8 +287,8 @@ void kernel_main() {
     if (needs_barrier) {
         noc.async_write_barrier();
     }
-    // Device 2.0 migration: legacy primitive retained: the fabric packet takes the semaphore's NoC address.
-    const uint64_t global_noc_semaphore_addr = get_noc_addr(global_semaphore.address());
+    // Device 2.0 migration: legacy primitive retained: global_semaphore_addr is a GlobalSemaphore address.
+    const uint64_t global_noc_semaphore_addr = get_noc_addr(global_semaphore_addr);
     // Signal completion to the other devices in the replicate group (see send_completion_credits).
     detail::send_completion_credits<
         linearized_mesh_coord,
@@ -295,10 +310,11 @@ void kernel_main() {
 
     close_direction_connections(directions, fabric_connections);
 
+    auto semaphore_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(global_semaphore_addr);
     // Credits expected: Ring = replicate_group_devices (antipodal doubled); Linear = replicate_group_devices - 1;
     // 2D unicast = 1 self-inc + (replicate_group_devices - 1) remotes = replicate_group_devices.
     constexpr uint32_t expected_credits =
         (topology == tt::tt_fabric::Topology::Linear) ? (replicate_group_devices - 1) : replicate_group_devices;
-    global_semaphore.wait(expected_credits);
-    global_semaphore.set(0);
+    noc_semaphore_wait(semaphore_ptr, expected_credits);
+    noc_semaphore_set(semaphore_ptr, 0);
 }

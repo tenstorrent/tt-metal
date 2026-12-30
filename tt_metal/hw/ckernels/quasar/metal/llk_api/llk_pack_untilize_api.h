@@ -38,14 +38,19 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
 
+    // PACR_STRIDE cannot pack MX output formats.
+    LLK_ASSERT(
+        !_llk_pack_untilize_is_strided_(tensor_shape) ||
+            !is_mx_format(static_cast<DataFormat>(pack_dst_format[output_id])),
+        "Strided pack untilize does not support MX output formats");
+
     // Strided pack untilize (every tile shape but 32x32) needs a buffer descriptor that indexes L1 rows.
     if (_llk_pack_untilize_is_strided_(tensor_shape)) {
         llk_pack_program_bfd<ckernel::trisc::L1AccessMode::Strided>(output_id);
     } else {
         llk_pack_program_bfd(output_id);
     }
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(
-        ckernel::trisc::BFD_ID_PACK0, tensor_shape, static_cast<DataFormat>(pack_dst_format[output_id]));
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
 }
 
 /**
@@ -94,7 +99,6 @@ inline void llk_pack_untilize(
         SCALE_DATUM_SIZE(pack_dst_format[output_id], ckernel::trisc::FACE_C_DIM) >> 4;
     const std::uint32_t l1_index_per_entry =  // l1_index steps per entry
         entry_size_16B / (face_row_16B * tensor_shape.num_faces_c_dim);
-    dfb_require_page_order(local_dfb_interface);
     const std::uint32_t base_l1 =
         local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx * l1_index_per_entry;
 

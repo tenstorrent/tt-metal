@@ -39,26 +39,6 @@ ttml::metal::VariableMatmulConfig make_var_mm_config(ttnn::distributed::MeshDevi
     };
 }
 
-// h = act(gate, up) over the whole tensors: ttnn's multiply with SiLU fused on gate, or the swigluoai op.
-ttnn::Tensor glu_forward(
-    const ttnn::Tensor& gate, const ttnn::Tensor& up, const ttml::metal::GluActivation& activation) {
-    if (activation.kind == ttml::metal::GluActivationKind::SwigluOai) {
-        return ttml::metal::swigluoai_elemwise_fw(gate, up, activation.alpha, activation.limit);
-    }
-    using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
-    const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
-    const ttsl::Span<const EltwiseUnary> no_acts;
-    const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
-    return ttnn::multiply(
-        gate,
-        up,
-        /*output_dtype=*/std::nullopt,
-        /*memory_config=*/std::nullopt,
-        /*output_tensor=*/std::nullopt,
-        /*post_op_activations=*/no_acts,
-        /*input_a_activations=*/silu_lhs);
-}
-
 }  // namespace
 
 autograd::TensorPtr moe_ffn_swiglu_fw(
@@ -66,8 +46,7 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
     const ttnn::Tensor& offsets,
     const std::vector<autograd::TensorPtr>& w_gate,
     const std::vector<autograd::TensorPtr>& w_up,
-    const std::vector<autograd::TensorPtr>& w_down,
-    const metal::GluActivation& activation) {
+    const std::vector<autograd::TensorPtr>& w_down) {
     const auto& grouped_value = grouped->get_value();
     const auto& grouped_shape = grouped_value.logical_shape();
     const uint32_t token_capacity = grouped_shape[-2];
@@ -105,6 +84,10 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
     // [offsets[e]:offsets[e+1]) slice via OffsetsRole::InputAndOutputRow. Eliminates the
     // upper_M_tiles ceiling (so pathological skews don't truncate) and halves persistent fwd→bwd
     // memory (E×upper×I → 1×T_cap×I per intermediate; upper×E ≈ 2·T_cap, so 2×T_cap → T_cap).
+    using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
+    const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
+    const ttsl::Span<const EltwiseUnary> no_acts;
+    const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
 
     // y must be pre-zeroed because the caller can read trailing slack rows
     // [offsets.back(), T_cap) which no expert's down_proj writes — those would be allocator
@@ -157,9 +140,16 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
             /*transpose_a=*/false,
             /*transpose_b=*/true);
     }
-    // Bulk activation over the full shared tensors — pad rows compute act(0, 0) = 0 for both activations, so
-    // the wasted work is cheap and leaves the result's pad rows zero.
-    auto activated = glu_forward(gate_proj, up_proj, activation);
+    // Bulk silu·multiply over the full shared tensors — pad rows compute silu(0)·0=0 so the
+    // wasted work is cheap and leaves the result's pad rows zero.
+    auto activated = ttnn::multiply(
+        gate_proj,
+        up_proj,
+        /*output_dtype=*/std::nullopt,
+        /*memory_config=*/std::nullopt,
+        /*output_tensor=*/std::nullopt,
+        /*post_op_activations=*/no_acts,
+        /*input_a_activations=*/silu_lhs);
 
     // down_proj: read activated[offsets[e]:offsets[e+1]], write y[offsets[e]:offsets[e+1]].
     for (uint32_t e = 0; e < num_experts; ++e) {
@@ -188,8 +178,7 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
                                    gate_proj = std::move(gate_proj),
                                    up_proj = std::move(up_proj),
                                    num_experts,
-                                   per_expert_M_tiles,
-                                   activation]() mutable {
+                                   per_expert_M_tiles]() mutable {
         const auto dY = out->get_grad();
         const auto& grouped_value = grouped->get_value();
         const auto& grouped_shape = grouped_value.logical_shape();
@@ -217,6 +206,11 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
         auto dX_via_gate = zeros_device(grouped_shape);
         auto dX_via_up = zeros_device(grouped_shape);
 
+        using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
+        const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
+        const ttsl::Span<const EltwiseUnary> no_acts;
+        const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
+
         // d_activated[offsets[e]:offsets[e+1]] = dY[offsets[e]:offsets[e+1]] @ w_down_e.
         for (uint32_t e = 0; e < num_experts; ++e) {
             const auto& w_down_e = w_down[e]->get_value();
@@ -232,8 +226,9 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
                 /*transpose_b=*/false);
         }
 
-        // Bulk activated = act(gate_proj, up_proj) — needed for dW_down's K-reduce.
-        auto activated = glu_forward(gate_proj, up_proj, activation);
+        // Bulk activated = silu(gate_proj) * up_proj — needed for dW_down's K-reduce.
+        auto activated =
+            ttnn::multiply(gate_proj, up_proj, std::nullopt, std::nullopt, std::nullopt, no_acts, silu_lhs);
         for (uint32_t e = 0; e < num_experts; ++e) {
             // dW_down_e = dY^T @ activated — K-slice BOTH (matmul-K is the T_cap row axis on both
             // operands), reducing only over the expert's row range offsets[e..e+1].
@@ -249,11 +244,9 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
         }
         activated.deallocate();
 
-        // Bulk activation backward — operates over the full shared tensors. Pad rows are zero in/zero out: with
-        // swigluoai that needs d_activated's pad rows to be zero, which they are when dY's are.
-        // d_gate_proj aliases gate_proj (swiglu_bw writes in place).
-        auto [d_gate_proj, d_up_proj] =
-            ttml::metal::swiglu_elemwise_bw(gate_proj, up_proj, d_activated, activation, gate_proj);
+        // Bulk swiglu·multiply backward — operates over the full shared tensors. Pad rows are
+        // zero in/zero out. d_gate_proj aliases gate_proj (swiglu_bw writes in place).
+        auto [d_gate_proj, d_up_proj] = ttml::metal::swiglu_elemwise_bw(gate_proj, up_proj, d_activated, gate_proj);
         up_proj.deallocate();
         d_activated.deallocate();
 

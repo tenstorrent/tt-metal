@@ -511,8 +511,7 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                                                           uint8_t pipe,
                                                           const std::optional<LLKMetadata>& llk,
                                                           uint8_t pap,
-                                                          uint8_t cap,
-                                                          uint8_t /*trisc_roles*/) {
+                                                          uint8_t cap) {
                 kd.bindings.dfb.push_back(
                     DfbBinding{name, id, is_relay, pipe, llk ? serialize_llk_metadata(*llk, arch) : "", pap, cap});
             });

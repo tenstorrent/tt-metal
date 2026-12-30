@@ -15,9 +15,8 @@
  *************************************************************************/
 
 // Both operands must agree on 2x-ness, as llk_math_matmul_init also requires.
-// 2x-ness is re-derived per call rather than cached at init (the MOP path keeps it implicitly in its MOP
-// config, which the no-MOP path has given up). The replay window, in contrast, comes from init: see
-// _llk_math_matmul_block_no_mop_.
+// Re-derived per call rather than cached at init so the execute path stays stateless (the MOP path
+// keeps this implicitly in its MOP config, which the no-MOP path has by definition given up).
 inline bool operands_use_2x_format(const std::uint32_t operand0, const std::uint32_t operand1) {
     const DataFormat format0 = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operand0)));
     const DataFormat format1 = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operand1)));

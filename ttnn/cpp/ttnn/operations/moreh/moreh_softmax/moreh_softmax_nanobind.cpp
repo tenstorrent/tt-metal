@@ -11,47 +11,9 @@
 
 #include "moreh_softmax.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
-#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 
 namespace ttnn::operations::moreh::moreh_softmax {
-namespace {
-Tensor moreh_softmax_with_warning(
-    const Tensor& input_tensor,
-    uint32_t dim,
-    const std::optional<Tensor>& output_tensor,
-    MorehSoftmaxOp op,
-    MorehSoftmaxOpParallelizationStrategy strategy,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    ttnn::warn_deprecated("ttnn.moreh_softmax", "ttnn.softmax");
-    return ttnn::moreh_softmax(input_tensor, dim, output_tensor, op, strategy, memory_config, compute_kernel_config);
-}
-
-Tensor moreh_softmin_with_warning(
-    const Tensor& input_tensor,
-    uint32_t dim,
-    const std::optional<Tensor>& output_tensor,
-    MorehSoftmaxOp op,
-    MorehSoftmaxOpParallelizationStrategy strategy,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    ttnn::warn_deprecated("ttnn.moreh_softmin", "ttnn.softmax of the negated input");
-    return ttnn::moreh_softmin(input_tensor, dim, output_tensor, op, strategy, memory_config, compute_kernel_config);
-}
-
-Tensor moreh_logsoftmax_with_warning(
-    const Tensor& input_tensor,
-    uint32_t dim,
-    const std::optional<Tensor>& output_tensor,
-    MorehSoftmaxOp op,
-    MorehSoftmaxOpParallelizationStrategy strategy,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    ttnn::warn_deprecated("ttnn.moreh_logsoftmax", "ttml.ops.unary.log_softmax from tt-train");
-    return ttnn::moreh_logsoftmax(input_tensor, dim, output_tensor, op, strategy, memory_config, compute_kernel_config);
-}
-}  // namespace
 
 void bind_moreh_softmax_operation(nb::module_& mod) {
     export_enum<MorehSoftmaxOp>(mod, "MorehSoftmaxOp");
@@ -62,9 +24,6 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
         Moreh Softmax Operation
 
         Computes softmax along the specified dimension.
-
-        .. deprecated:: 0.86
-           Use ``ttnn.softmax`` instead.
 
         Args:
             input_tensor (ttnn.Tensor): The input tensor.
@@ -84,7 +43,7 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
     ttnn::bind_function<"moreh_softmax">(
         mod,
         moreh_softmax_doc,
-        &moreh_softmax_with_warning,
+        &ttnn::moreh_softmax,
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim").noconvert(),
         nb::kw_only(),
@@ -99,9 +58,6 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
         Moreh Softmin Operation
 
         Computes softmin along the specified dimension.
-
-        .. deprecated:: 0.86
-           Use ``ttnn.softmax`` of the negated input instead.
 
         Args:
             input_tensor (ttnn.Tensor): The input tensor.
@@ -121,7 +77,7 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
     ttnn::bind_function<"moreh_softmin">(
         mod,
         moreh_softmin_doc,
-        &moreh_softmin_with_warning,
+        &ttnn::moreh_softmin,
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim").noconvert(),
         nb::kw_only(),
@@ -136,10 +92,6 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
         Moreh LogSoftmax Operation
 
         Computes log-softmax along the specified dimension.
-
-        .. deprecated:: 0.86
-           For tt-train autograd tensors, use ``ttml.ops.unary.log_softmax``.
-           There is no drop-in replacement for ``ttnn.Tensor`` inputs.
 
         Args:
             input_tensor (ttnn.Tensor): The input tensor.
@@ -159,7 +111,7 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
     ttnn::bind_function<"moreh_logsoftmax">(
         mod,
         moreh_logsoftmax_doc,
-        &moreh_logsoftmax_with_warning,
+        &ttnn::moreh_logsoftmax,
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim").noconvert(),
         nb::kw_only(),

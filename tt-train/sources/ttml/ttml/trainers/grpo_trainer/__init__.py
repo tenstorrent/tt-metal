@@ -7,7 +7,6 @@ from .grpo_trainer import (
     GRPOConfig,
     GRPOMonitor,
     GRPOTrainer,
-    MultiTurnConfig,
     RemoteRolloutConfig,
     RolloutBackend,
     RolloutBatch,

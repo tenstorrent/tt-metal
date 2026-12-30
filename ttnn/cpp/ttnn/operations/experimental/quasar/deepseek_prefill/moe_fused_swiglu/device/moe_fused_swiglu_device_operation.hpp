@@ -5,7 +5,6 @@
 
 #include <limits>
 #include <cstdint>
-#include <variant>
 #include "moe_fused_swiglu_program_factory.hpp"
 #include "moe_fused_swiglu_types.hpp"
 #include "ttnn/device_operation.hpp"
@@ -25,7 +24,10 @@ struct MoeFusedSwiGluDeviceOperation {
         const operation_attributes_t& operation_arguments, const tensor_args_t& tensor_arguments);
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_arguments, const tensor_args_t& tensor_arguments);
-    using program_factory_t = std::variant<MoeFusedSwiGluProgramFactory>;
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t& operation_arguments,
+        const tensor_args_t& tensor_arguments,
+        tensor_return_value_t& output);
 };
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu
