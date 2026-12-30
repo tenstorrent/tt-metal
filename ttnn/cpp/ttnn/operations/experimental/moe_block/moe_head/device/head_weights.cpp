@@ -81,18 +81,30 @@ HeadDeviceWeights prepare_head_weights(
     std::vector<Tensor> shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
         const uint32_t mesh_column = chip_index % model.mesh_columns;
+        if (chip_index >= model.mesh_columns) {  // (the stream depends on the mesh column only)
+            shards.push_back(shards[mesh_column]);
+            continue;
+        }
+        // A tile of W^T [K, W columns]: its column c is the 32 consecutive values at first + c * stride.
+        struct TileSource {
+            const float* first;
+            size_t stride;
+        };
         // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
         // [H, latent / TP] - its position's rows of the latent down, transposed)
-        auto gate_up_value = [&](uint32_t k_row, uint32_t w_column) {
-            const uint32_t pair_index = w_column / 64, odd = (w_column / 32) % 2, lane = w_column % 32;
-            const uint32_t row = mesh_column * intermediate_per_chip + pair_index * 32 + lane;
-            return (odd ? up : gate)[size_t(row) * hidden_dim + k_row];
+        auto gate_up_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
+            const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / 2) * 32;
+            return {(w_tile % 2 ? up : gate).data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
         };
-        auto down_value = [&](uint32_t k_row, uint32_t w_column) {
-            return down[size_t(w_column) * intermediate + mesh_column * intermediate_per_chip + k_row];
+        auto down_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
+            return {
+                down.data() + size_t(w_tile) * 32 * intermediate + size_t(mesh_column) * intermediate_per_chip +
+                    size_t(k_tile) * 32,
+                intermediate};
         };
-        auto latent_value = [&](uint32_t k_row, uint32_t w_column) {
-            return latent_down[size_t(mesh_column * latent / tp_size + w_column) * hidden_dim + k_row];
+        auto latent_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
+            const size_t row = size_t(mesh_column) * latent / tp_size + size_t(w_tile) * 32;
+            return {latent_down.data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
         };
         std::vector<float> host(size_t(bank_pages) * 32 * host_columns);
         // Blocks in each column are dealt round-robin to the rows. Write each block directly
@@ -100,7 +112,7 @@ HeadDeviceWeights prepare_head_weights(
         auto pages = model.weight_region_offsets;
         for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
             uint32_t block = 0;
-            auto pack_pass = [&](const auto& value,
+            auto pack_pass = [&](const auto& source_tile,
                                  uint32_t steps,
                                  uint32_t k_tiles,
                                  uint32_t first,
@@ -114,12 +126,14 @@ HeadDeviceWeights prepare_head_weights(
                     for (uint32_t k = 0; k < k_tiles; ++k) {
                         for (uint32_t w = 0; w < width + latent_width; ++w, ++page) {
                             const bool is_latent = w >= width;
-                            const uint32_t column = (is_latent ? latent_first + (w - width) : first + w) * 32;
-                            for (uint32_t r = 0; r < 32; ++r) {
-                                const uint32_t row = (step * k_tiles + k) * 32 + r;
-                                auto* dst = host.data() + (size_t(page) * 32 + r) * host_columns + bank * 32;
-                                for (uint32_t c = 0; c < 32; ++c) {
-                                    dst[c] = is_latent ? latent_value(row, column + c) : value(row, column + c);
+                            const uint32_t k_tile = step * k_tiles + k;
+                            const auto [values, stride] = is_latent ? latent_tile(k_tile, latent_first + (w - width))
+                                                                    : source_tile(k_tile, first + w);
+                            float* dst = host.data() + size_t(page) * 32 * host_columns + bank * 32;
+                            for (uint32_t c = 0; c < 32; ++c) {
+                                const float* column = values + c * stride;
+                                for (uint32_t r = 0; r < 32; ++r) {
+                                    dst[size_t(r) * host_columns + c] = column[r];
                                 }
                             }
                         }
@@ -137,7 +151,7 @@ HeadDeviceWeights prepare_head_weights(
                 // A padding pass repeats the first pair. Latent tiles always follow the live pairs.
                 const bool padding = pair_column + pair_width > end_pair;
                 pack_pass(
-                    gate_up_value,
+                    gate_up_tile,
                     sizing.num_k_steps,
                     sizing.k_step_tiles,
                     padding ? first_pair : pair_column,
@@ -150,7 +164,7 @@ HeadDeviceWeights prepare_head_weights(
                 latent_column += latent_width;
             }
             for (const auto& pass : model.reduce_scatter->column_passes(mesh_column, x)) {
-                pack_pass(down_value, sizing.down_k_steps, sizing.down_k_step_tiles, pass.first_column, pass.width);
+                pack_pass(down_tile, sizing.down_k_steps, sizing.down_k_step_tiles, pass.first_column, pass.width);
             }
         }
         shards.push_back(Tensor::from_vector(std::move(host), spec));
@@ -162,6 +176,10 @@ HeadDeviceWeights prepare_head_weights(
     std::vector<Tensor> router_shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
         const uint32_t mesh_column = chip_index % model.mesh_columns;
+        if (chip_index >= model.mesh_columns) {  // (the same H slice in every mesh row)
+            router_shards.push_back(router_shards[mesh_column]);
+            continue;
+        }
         std::vector<float> router_values(size_t(router_candidates) * hidden_per_chip);
         for (uint32_t expert = 0; expert < router_candidates; ++expert) {
             std::copy_n(

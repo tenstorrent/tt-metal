@@ -6,7 +6,11 @@ from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import (
+    parametrize,
+    quasar_sfpu_variant_axes,
+    select_quasar_sfpu_variant,
+)
 from quasar.test_sfpu_binop_scalar_quasar import (
     _FLOAT_OPS,
     _FLOAT_ROUTES,
@@ -27,7 +31,7 @@ PERF_INPUT_DIMENSIONS = _INPUT_DIMENSIONS[-1]
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_FLOAT_ROUTES,
+    **quasar_sfpu_variant_axes(_FLOAT_ROUTES),
     mathop=_FLOAT_OPS,
     input_dimensions=[PERF_INPUT_DIMENSIONS],
     run_types=PERF_RUN_TYPES_QUASAR,
@@ -36,7 +40,9 @@ PERF_INPUT_DIMENSIONS = _INPUT_DIMENSIONS[-1]
 )
 def test_perf_sfpu_binop_scalar_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     mathop,
     input_dimensions,
     run_types,
@@ -45,7 +51,7 @@ def test_perf_sfpu_binop_scalar_quasar(
 ):
     """add/sub/mul/div/rsub_unary_tile on every producer route the functional sweep runs."""
     _run_sfpu_binop_scalar_quasar(
-        format_variant,
+        select_quasar_sfpu_variant(_FLOAT_ROUTES, formats, dest_acc, unpack_to_dest),
         mathop,
         _SCALAR,
         input_dimensions=input_dimensions,
@@ -59,7 +65,7 @@ def test_perf_sfpu_binop_scalar_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_INT32_VARIANTS,
+    **quasar_sfpu_variant_axes(_INT32_VARIANTS),
     mathop=_INT32_OPS,
     scalar=_INT32_SCALARS[:1],
     input_dimensions=[PERF_INPUT_DIMENSIONS],
@@ -69,7 +75,9 @@ def test_perf_sfpu_binop_scalar_quasar(
 )
 def test_perf_sfpu_binop_scalar_int32_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     mathop,
     scalar,
     input_dimensions,
@@ -79,7 +87,7 @@ def test_perf_sfpu_binop_scalar_int32_quasar(
 ):
     """add/sub_unary_tile_int32. The scalar does not change the instruction stream."""
     _run_sfpu_binop_scalar_quasar(
-        format_variant,
+        select_quasar_sfpu_variant(_INT32_VARIANTS, formats, dest_acc, unpack_to_dest),
         mathop,
         scalar,
         input_dimensions=input_dimensions,
