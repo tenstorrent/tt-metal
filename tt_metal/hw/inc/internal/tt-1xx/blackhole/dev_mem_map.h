@@ -286,6 +286,7 @@
 
 /////////////
 // Idle ERISC memory map
+// TODO: reduce this when watcher and launch message sizes are core type aware
 // TODO: also, move into gap above in the reserved area
 #define MEM_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
 #define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
