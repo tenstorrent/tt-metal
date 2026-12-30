@@ -3331,7 +3331,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_pack_quasar": "perf_pack_quasar"},
     },
     "perf_pack_untilize_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3350,6 +3350,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "loop_factor",
             "marker",
+            "narrow_row",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3362,6 +3363,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpacker_engine_sel",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "column_defaults": {"narrow_row": False},
         "test_name_aliases": {"perf_pack_untilize_quasar": "perf_pack_untilize_quasar"},
     },
     "perf_reduce_quasar": {
