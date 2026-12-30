@@ -454,7 +454,7 @@ class GlmStage:
 
     def close(self):
         self.model.release_sub_device_managers()
-        for t in self.metadata:
+        for t in self.metadata.scalars:
             ttnn.deallocate(t)
 
 
@@ -647,7 +647,7 @@ class KimiLayer:
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import release
 
         release(self.model, self.caches)
-        for t in self.metadata:
+        for t in self.metadata.scalars:
             ttnn.deallocate(t)
         if isinstance(self.model.embed, HiddenStub):
             ttnn.deallocate(self.model.embed.rows)
