@@ -458,7 +458,7 @@ void HostRdmaService::ensure_channels_toward(FabricNodeId dst) {
         return;
     }
     TT_FATAL(dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
-    // All of them at once: a flow picks among them, so one opened later would move flows to another router.
+    // All at once: one opened later would move flows to another router.
     open_channels_toward(std::span<const FabricNodeId>(&dst, 1));
     TT_FATAL(client_->info().channels_toward.contains(dst), "No router on {} forwards toward {}", node_, dst);
 }

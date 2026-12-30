@@ -50,7 +50,7 @@ struct HostRdmaChipService {
     std::map<std::string, std::vector<uint32_t>> entries;
     // The source domains this chip counts completions for, and the slot of each: only its own, in own_domain_slot.
     std::map<uint32_t, uint32_t> sources;
-    // The row that counts the chip's transfers on every chip of its domain, for HostRdmaClient::write_transfer.
+    // The chip's row in its domain's transfer counters (HostRdmaClient::write_transfer).
     std::optional<uint32_t> link_row;
 
     // The service's completion counters (service_abi::Layout::completions): row `slot`, one per source domain (see
@@ -89,11 +89,8 @@ public:
     // Every chip's counters for the writes from `source` (a domain it counts, see HostRdmaChipService::sources), one
     // per flow, in chips() order.
     std::vector<std::array<uint32_t, HostRdmaChipService::FLOWS>> read_completions(uint32_t source) const;
-    // Zeroes every local chip's counters for transfers (HostRdmaClient::write_transfer). Clients count their transfers
-    // from 0, and old counts would report new ones landed too early. So call this in every process of the domain, with
-    // no transfer on its way, before a client takes over from another and after any process has restarted its services
-    // or a client's write_transfer has timed out. Clients that go on must restart theirs. See
-    // host_rdma::HostRdmaService::clear_transfers.
+    // Zeroes every local chip's transfer counters. host_rdma::HostRdmaService::clear_transfers says when this is
+    // needed, and then every process of the domain must do it.
     void clear_transfers();
     // Stops every service; idempotent. Does not wait for posted requests.
     void stop();

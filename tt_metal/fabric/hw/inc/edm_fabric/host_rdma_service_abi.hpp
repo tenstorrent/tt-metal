@@ -13,7 +13,7 @@ inline constexpr uint32_t MAX_CHANNELS = 8;
 // Source domains a chip counts completions for, its own included.
 inline constexpr uint32_t MAX_DOMAINS = 36;
 inline constexpr uint32_t FLOWS_PER_DOMAIN = 32;
-// Chips of a domain whose transfers a chip counts, and the links toward one chip that a transfer uses.
+// Source chips a chip counts transfers for, and the links a transfer uses toward one chip.
 inline constexpr uint32_t MAX_LINK_ROWS = 256;
 inline constexpr uint32_t TRANSFER_LINKS = 2;
 inline constexpr uint32_t QUEUE_DEPTH = 64;
@@ -80,7 +80,7 @@ struct Header {
     // a single byte: other posters write the bytes beside it. (Not with noc_inline_dw_write, which on Blackhole always
     // writes four bytes to L1.)
     uint8_t posted[MAX_CHANNELS];
-    uint32_t transfers_begun;  // for hosts: 1 once a client has posted transfers, until the counters are cleared
+    uint32_t transfers_begun;  // for hosts: a client has posted transfers since the counters were cleared
     uint32_t pad[3];
 };
 static_assert(QUEUE_DEPTH < 256, "a posted byte tells every number of outstanding requests apart");
@@ -117,8 +117,7 @@ static_assert(sizeof(Header) % LAYOUT_ALIGNMENT == 0 && sizeof(ChannelEntry) % L
 
 // One row per source domain, one counter per flow: what Target::counter_addr points at.
 using CompletionRow = uint32_t[FLOWS_PER_DOMAIN];
-// One row per source chip of the service's domain, one 32-bit counter per link from it: the writes of its transfers
-// that have landed over that link.
+// One row per source chip of the domain, one counter per link: the transfer writes that have landed over it.
 using LinkRow = uint32_t[TRANSFER_LINKS];
 
 struct Layout {

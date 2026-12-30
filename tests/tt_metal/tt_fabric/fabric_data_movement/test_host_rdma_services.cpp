@@ -152,7 +152,7 @@ protected:
                << expected << "\n  " << services_->describe();
     }
 
-    // A client of `chip_id`'s service, over the caller's own cluster, from what the services publish.
+    // A client of `chip_id`'s service, from what the services publish.
     HostRdmaClient attach(tt::umd::Cluster& umd, ChipId chip_id) const {
         const HostRdmaChipService& published = services_->chips().at(index_of(chip_id));
         const auto& ids = umd.get_cluster_description()->get_chip_unique_ids();
@@ -286,8 +286,7 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
     }
 }
 
-// A client that takes over from another counts its transfers from 0 again. Once the counters are cleared, nothing it is
-// about to post counts as landed, and what it posts is counted.
+// After a clear, a new client's transfers don't count as landed before it posts them.
 TEST_F(HostRdmaServicesFixture, NewClientTransfersAfterClear) {
     if (devices_map_.size() < 2) {
         GTEST_SKIP() << "Requires multiple devices";

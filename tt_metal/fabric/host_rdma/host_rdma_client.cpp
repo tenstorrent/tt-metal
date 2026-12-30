@@ -237,8 +237,8 @@ sabi::Request HostRdmaClient::encode(const WriteRequest& request, const Completi
 
 namespace {
 
-// Counts each run of consecutive writes to one chip and counter once, with its last. `requests` share a channel, so
-// they arrive in order, and the flushed increment waits for all of them.
+// Counts each run of consecutive writes to one chip and counter once, with its last. They share a channel, so they
+// arrive in order, and the flushed increment waits for all of them.
 void count_runs_once(std::span<sabi::Request> requests) {
     const auto same_counter = [](const sabi::Request& a, const sabi::Request& b) {
         return a.target.node == b.target.node && a.target.counter_core == b.target.counter_core &&
@@ -255,7 +255,7 @@ void count_runs_once(std::span<sabi::Request> requests) {
     }
 }
 
-// The fence on `counter` of chip `dst`, added with target 0 if there is none.
+// The fence on `counter` of `dst`, added if missing.
 LinkFence& fence_on(std::vector<LinkFence>& fences, FabricNodeId dst, uint32_t counter) {
     const auto it = std::find_if(fences.begin(), fences.end(), [&](const LinkFence& fence) {
         return fence.dst == dst && fence.counter == counter;
@@ -293,7 +293,7 @@ void HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
 size_t HostRdmaClient::split(
     std::span<const WriteRequest> requests, bool only_with_room, Shares& shares, std::vector<LinkFence>* transfer) {
     std::array<uint64_t, sabi::MAX_CHANNELS> bytes{};
-    // Asking the service what it has taken costs a PCIe read, so a queue gets one per call.
+    // At most one PCIe read per queue and call.
     std::array<bool, sabi::MAX_CHANNELS> asked{};
     const auto has_room = [&](uint32_t entry) {
         if (!only_with_room) {
@@ -306,7 +306,7 @@ size_t HostRdmaClient::split(
         }
         return shares[entry].size() < ch.room();
     };
-    // Looked up when the destination changes, which within a batch it rarely does.
+    // Looked up when the destination changes.
     const std::vector<uint32_t>* toward = nullptr;
     uint32_t* next_link = nullptr;
     size_t taken = 0;
@@ -369,7 +369,7 @@ void HostRdmaClient::post(uint32_t entry, std::span<const sabi::Request> request
 void HostRdmaClient::post(Shares& shares) {
     for (uint32_t entry = 0; entry < shares.size(); ++entry) {
         if (!shares[entry].empty()) {
-            // Within what this call posts, so that a caller that stops part way leaves no write uncounted.
+            // Per call, so that a caller that stops part way leaves no write uncounted.
             count_runs_once(shares[entry]);
             post(entry, shares[entry]);
         }
@@ -429,7 +429,7 @@ void HostRdmaClient::add_to_fences(std::span<const LinkFence> posting, std::vect
         return;
     }
     if (transfer_writes_.empty()) {
-        // The first since this client counts from 0: so must the counters.
+        // This client counts from 0, so the counters must too.
         const uint32_t begun_addr =
             info_.layout_addr + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun);
         uint32_t begun = 0;
@@ -462,7 +462,7 @@ std::vector<LinkFence> HostRdmaClient::write_transfer(std::span<const WriteReque
     Shares shares;
     std::vector<LinkFence> posting;
     split(writes, /*only_with_room=*/false, shares, &posting);
-    // Counted before they are posted: if posting stops part way, later fences wait too long rather than too short.
+    // Counted first: if posting throws, later fences wait too long, not too short.
     std::vector<LinkFence> fences;
     add_to_fences(posting, fences);
     post_all(shares);

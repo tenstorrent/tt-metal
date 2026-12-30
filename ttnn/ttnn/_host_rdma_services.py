@@ -131,9 +131,9 @@ class HostRdmaServices:
         return [list(row) for row in self._handle.read_completions(source)] if self._handle is not None else []
 
     def clear_transfers(self) -> None:
-        """Zeroes every local chip's transfer counters. Do this on every rank, with no transfer on its way, before a
-        client takes over from another, and after any rank has restarted its services or a client's transfer has timed
-        out. Otherwise old counts report new transfers landed too early."""
+        """Zeroes every local chip's transfer counters. Do this on every rank, with no transfer on its way, before
+        another client posts transfers and after a service restart or a transfer timeout: old counts would report new
+        transfers landed too early."""
         if self._handle is not None:
             self._handle.clear_transfers()
 
