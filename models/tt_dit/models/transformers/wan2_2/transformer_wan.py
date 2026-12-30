@@ -913,7 +913,7 @@ class WanTransformer3DModel(Module):
         )
 
         if self.parallel_config.tensor_parallel.factor > 1:
-            spatial_norm_1BND = self.ccl_manager.all_gather_persistent_buffer(
+            spatial_norm_1BND = self._gather(
                 spatial_norm_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
             )
 
@@ -922,9 +922,7 @@ class WanTransformer3DModel(Module):
         )
 
         if gather_output:
-            spatial_1BNI = self.ccl_manager.all_gather_persistent_buffer(
-                spatial_1BNI, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis
-            )
+            spatial_1BNI = self._gather(spatial_1BNI, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis)
 
         return spatial_1BNI
 
