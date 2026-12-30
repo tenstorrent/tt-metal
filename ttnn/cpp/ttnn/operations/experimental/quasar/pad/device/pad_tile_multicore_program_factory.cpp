@@ -7,19 +7,19 @@
 #include <algorithm>
 #include <filesystem>
 #include <vector>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
 using ttnn::operations::data_movement::get_num_pages;
@@ -43,7 +43,7 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     const PadParams& operation_attributes, const PadInputs& tensor_args, Tensor& output) {
     // Metal 2.0 named resource handles (locals to avoid unity-build name collisions).
     const DFBSpecName CB_IN0{"cb_in0"};  // legacy c_0: input stream (reader produces, writer consumes)
-    const DFBSpecName CB_PAD{"cb_pad"};  // legacy c_2: pad-value scratchpad (writer self-loop)
+    const ScratchpadSpecName PAD{"pad"};  // legacy c_2: the pad page, writer-private
     // (legacy c_1 output CB was unused by the kernels and is dropped.)
 
     const TensorParamName INPUT_TENSOR{"input"};
@@ -76,10 +76,10 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     auto cores_in_order = corerange_to_cores(all_cores, num_cores, true);
 
     tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
-    uint32_t page_size = output.buffer()->page_size();
+    uint32_t page_size = output.mesh_buffer().page_size();
     uint32_t multi_buffering_size = 2;
 
-    TT_ASSERT(output.buffer() != nullptr, "Output buffer should be allocated on device!");
+    TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
     uint32_t packed_pad_value;
     bfloat16 bfloat_pad_value = bfloat16(pad_value);
@@ -95,6 +95,18 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
                  ttnn::operations::data_movement::float_to_uint16(pad_value)});
             break;
         case DataType::FLOAT32: packed_pad_value = std::bit_cast<uint32_t>(pad_value); break;
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2:
+            // Validated to be 0: a zero-filled page is the MX zero tile.
+            TT_FATAL(pad_value == 0.0f, "MX pad tiles can only be zero-filled");
+            packed_pad_value = 0;
+            break;
         default:
             packed_pad_value = 0;
             TT_ASSERT(
@@ -106,7 +118,9 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     const uint32_t num_dims = static_cast<uint32_t>(output_padded_shape.rank());
 
     // ------------------------------------------------------------------------
-    // DataflowBufferSpecs. cb_in0 = reader->writer FIFO; cb_pad = writer self-loop pad scratchpad.
+    // cb_in0 = reader->writer FIFO. The writer fills the pad page and copies it out by address, with no
+    // FIFO ops, so it is a writer-private scratchpad: Gen2 rejects a data-movement kernel that binds a DFB
+    // as both producer and consumer.
     // ------------------------------------------------------------------------
     DataflowBufferSpec cb_in0_spec{
         .unique_id = CB_IN0,
@@ -114,12 +128,7 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
         .num_entries = multi_buffering_size,
         .data_format_metadata = cb_data_format,
     };
-    DataflowBufferSpec cb_pad_spec{
-        .unique_id = CB_PAD,
-        .entry_size = page_size,
-        .num_entries = 1,
-        .data_format_metadata = cb_data_format,
-    };
+    ScratchpadSpec pad_spec{.unique_id = PAD, .size_per_node = page_size};
 
     TensorParameter input_param{.unique_id = INPUT_TENSOR, .spec = a.tensor_spec()};
     TensorParameter output_param{.unique_id = OUTPUT_TENSOR, .spec = output.tensor_spec()};
@@ -139,19 +148,19 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     reader_spec.advanced_options.num_runtime_varargs = 4 * num_dims;
 
     // ------------------------------------------------------------------------
-    // Writer KernelSpec: cb_in0 CONSUMER, cb_pad self-loop, Case-1 output.
+    // Writer KernelSpec: cb_in0 CONSUMER, scratchpad pad, Case-1 output.
     // ------------------------------------------------------------------------
     KernelSpec writer_spec{
         .unique_id = WRITER_KERNEL,
         .source = std::filesystem::path{WRITER_PATH},
-        .dfb_bindings =
-            {ConsumerOf(CB_IN0, "cb_input"), ProducerOf(CB_PAD, "cb_pad_val"), ConsumerOf(CB_PAD, "cb_pad_val")},
+        .dfb_bindings = {ConsumerOf(CB_IN0, "cb_input")},
+        .scratchpad_bindings = {KernelSpec::ScratchpadBinding{.scratchpad_spec_name = PAD, .accessor_name = "pad"}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "dst"}},
         .compile_time_args =
             {{"num_dims", num_dims},
              {"page_size", page_size},
              {"pad_value", packed_pad_value},
-             {"element_size", static_cast<uint32_t>(output.element_size())}},
+             {"element_size", tt::tt_metal::is_mx(output.dtype()) ? 1u : static_cast<uint32_t>(output.element_size())}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages_to_write", "start_offset"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -255,7 +264,8 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     ProgramSpec spec{
         .name = "pad_tile_multicore",
         .kernels = {reader_spec, writer_spec},
-        .dataflow_buffers = {cb_in0_spec, cb_pad_spec},
+        .dataflow_buffers = {cb_in0_spec},
+        .scratchpads = {pad_spec},
         .tensor_parameters = {input_param, output_param},
         .work_units = {wu},
     };

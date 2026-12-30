@@ -9,8 +9,11 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_instr_params.h"
+#include "ckernel_template.h"
 #include "cpack_common.h"
 #include "llk_defs.h"
+#include "tensor_shape.h"
+#include "tensor_shape_coverage_pack.h"
 
 using namespace ckernel;
 using namespace ckernel::packer;
@@ -89,15 +92,17 @@ inline void _llk_pack_dest_section_done_()
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @tparam diagonal: True to lay out dest offsets for diagonal (per-packer split) packing.
- * @param face_r_dim: Number of rows per face.
- * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.
+ * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  */
 template <DstSync Dst, PackMode pack_mode = PackMode::Default, bool diagonal = false>
-inline void _llk_init_packer_dest_offset_registers_(const std::uint32_t face_r_dim = FACE_R_DIM, const bool narrow_tile = false)
+inline void _llk_init_packer_dest_offset_registers_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize,
         "Wormhole B0 pack dest offset setup supports only PackMode::Default and PackMode::Untilize");
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_init_packer_dest_offset_registers_", tensor_shape);
+    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+    const bool narrow_tile         = (tensor_shape.num_faces_c_dim == 1);
     TTI_STALLWAIT(p_stall::STALL_TDMA | p_stall::STALL_THCON, p_stall::PACK); // wait for pack to finish
     if constexpr (pack_mode == PackMode::Untilize)
     {
@@ -166,17 +171,17 @@ inline void _llk_init_packer_dest_offset_registers_(const std::uint32_t face_r_d
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
- * @param face_r_dim: Number of rows per face.
- * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.
+ * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
 template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
-inline void _llk_pack_dest_init_(const std::uint32_t face_r_dim = FACE_R_DIM, const bool narrow_tile = false)
+inline void _llk_pack_dest_init_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize, "Wormhole B0 pack dest init supports only PackMode::Default and PackMode::Untilize");
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_dest_init_", tensor_shape);
     reset_dest_offset_id();
-    _llk_init_packer_dest_offset_registers_<Dst, pack_mode>(face_r_dim, narrow_tile);
+    _llk_init_packer_dest_offset_registers_<Dst, pack_mode>(tensor_shape);
     packer_addr_counter_init();
     pack_sync_tile_dst_ptr = 0;
 }
@@ -228,6 +233,25 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
     reconfigure_packer_l1_acc(enable);
 }
 
+namespace llk_pack_internal
+{
+static std::uint32_t configured_zero_output = 0;
+static bool configured_partial_face_bfp     = false;
+
+/**
+ * @brief Program the MOP that packs a partial-face BFP tile through packer 0, one PACR per face.
+ */
+inline void program_partial_face_bfp_mop()
+{
+    constexpr std::uint32_t MEGAROW = 1;
+    ckernel::ckernel_template tmp(1, 1, TT_OP_PACR(ADDR_MOD_1, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 1));
+    tmp.set_start_op(TT_OP_PACR(ADDR_MOD_0, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 0)); // Don't close the tile, point to the next face
+    tmp.set_loop_op0(TT_OP_INCADCXY(p_setadc::PAC, 0, 0, 1, 0));                                     // Inc ch0_y+=1 (addr_mod_0 will increment by 15)
+    tmp.set_loop_op1(TT_OP_PACR(ADDR_MOD_1, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 1)); // Close the tile
+    tmp.program();
+}
+} // namespace llk_pack_internal
+
 /**
  * @brief Configure the packer edge-offset masks and tile-row-set mapping for a reduce output.
  *
@@ -237,11 +261,13 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
  *
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
+ * @param tensor_shape: Output face dimensions and face grid.
  * @note Pairs with @ref _llk_math_reduce_ on the math thread, whose reduced output these masks gate.
+ * @note For partial-face BFP outputs, call @ref _llk_pack_init_ for the output before this function.
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
  */
 template <ReduceDim dim, PackMode pack_mode = PackMode::Default>
-inline void _llk_pack_reduce_mask_config_(const std::uint32_t face_r_dim = FACE_R_DIM)
+inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize,
@@ -257,20 +283,22 @@ inline void _llk_pack_reduce_mask_config_(const std::uint32_t face_r_dim = FACE_
     {
         // PCK_EDGE_OFFSET_SEC1 mask will clear out all the datums in the row except the first one
 
-        // All packers use TILE_ROW_SET_MAPPING_1 to support both narrow tiles (packers 0,1)
-        // and wide tiles (packers 0,2)
+        // Tiled packing uses one packer per face in row-major order. Keep only the left
+        // face of each face-row; the other packers use the all-zero row table.
         pack_edge_offset.f.tile_row_set_select_pack0 = 1;
-        pack_edge_offset.f.tile_row_set_select_pack1 = 1;
-        pack_edge_offset.f.tile_row_set_select_pack2 = 1;
-        pack_edge_offset.f.tile_row_set_select_pack3 = 1;
 
         edge_offset_sec1_mask = 0x0001;
         if constexpr (pack_mode == PackMode::Untilize)
         {
-            row_set_mapping_1 = 0x11111111; // each packer packs 1x32 row
+            pack_edge_offset.f.tile_row_set_select_pack1 = 1;
+            pack_edge_offset.f.tile_row_set_select_pack2 = 1;
+            pack_edge_offset.f.tile_row_set_select_pack3 = 1;
+            row_set_mapping_1                            = 0x11111111; // each packer packs 1x32 row
         }
         else
         {
+            pack_edge_offset.f.tile_row_set_select_pack1 = tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 1;
+            pack_edge_offset.f.tile_row_set_select_pack2 = tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 2;
             // TILE_ROW_SET_MAPPING_1 configuration sets all rows to use PCK_EDGE_OFFSET_SEC1 mask
             row_set_mapping_1 = 0x55555555; // each packer packs 1x16 row
         }
@@ -280,17 +308,17 @@ inline void _llk_pack_reduce_mask_config_(const std::uint32_t face_r_dim = FACE_
         // PCK_EDGE_OFFSET_SEC1 mask will pass through all the datums in the row as they are
         edge_offset_sec1_mask = 0xffff;
 
-        // Packer 0 and 1 will use TILE_ROW_SET_MAPPING_1, while packer 2 and 3 will keep using
-        // TILE_ROW_SET_MAPPING_0 configuration which is the default one
+        // Only faces in the first face-row contribute to a column reduction.
         pack_edge_offset.f.tile_row_set_select_pack0 = 1;
-        pack_edge_offset.f.tile_row_set_select_pack1 = 1;
 
         if constexpr (pack_mode == PackMode::Untilize)
         {
-            row_set_mapping_1 = 0x00000005; // each packer packs 1x32 row
+            pack_edge_offset.f.tile_row_set_select_pack1 = 1;
+            row_set_mapping_1                            = 0x00000005; // each packer packs 1x32 row
         }
         else
         {
+            pack_edge_offset.f.tile_row_set_select_pack1 = tensor_shape.num_faces_c_dim == 2;
             // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
             row_set_mapping_1 = 0x00000001; // each packer packs 1x16 row
         }
@@ -308,21 +336,50 @@ inline void _llk_pack_reduce_mask_config_(const std::uint32_t face_r_dim = FACE_
     }
 
     // Initialize TMP registers with values we need to write in CFG registers
-    TTI_SETDMAREG(0, LOWER_HALFWORD(pack_edge_offset.val), 0, LO_16(p_gpr_pack::TMP0));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
+    // The lower-half mask is always zero; only tiled row/column selectors depend on the runtime tile geometry.
+    TTI_SETDMAREG(0, 0, 0, LO_16(p_gpr_pack::TMP0));
+    if constexpr (pack_mode == PackMode::Untilize || dim == ReduceDim::REDUCE_SCALAR)
+    {
+        TTI_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
+    }
+    else
+    {
+        TT_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
+    }
     TTI_SETDMAREG(0, LOWER_HALFWORD(edge_offset_sec1_mask), 0, LO_16(p_gpr_pack::TMP_LO));
-    TTI_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    // Partial faces pack BFP through packer 0 alone, one PACR per face. Counting both faces' rows in one XY plane
+    // puts face 1's rows after face 0's in the row table, so ROW and SCALAR leave them on the all-zero mask.
+    const bool single_packer_faces = pack_mode == PackMode::Default && dim != ReduceDim::REDUCE_COL && tensor_shape.face_r_dim < FACE_R_DIM &&
+                                     tensor_shape.num_faces_c_dim == 2 && llk_pack_internal::configured_partial_face_bfp;
+    const std::uint32_t reads_per_xy_plane =
+        single_packer_faces ? tensor_shape.num_faces_c_dim * tensor_shape.face_r_dim : tensor_shape.face_r_dim;
+    if constexpr (pack_mode == PackMode::Default && dim == ReduceDim::REDUCE_ROW)
+    {
+        if (single_packer_faces)
+        {
+            // Each row takes a ROW_SET_MAPPING_BITS-wide entry in TILE_ROW_SET_MAPPING; keep only face 0's rows.
+            constexpr std::uint32_t ROW_SET_MAPPING_BITS = 2;
+            row_set_mapping_1 &= (1u << (ROW_SET_MAPPING_BITS * tensor_shape.face_r_dim)) - 1;
+        }
+        TT_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
+        TT_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    }
+    else
+    {
+        TTI_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
+        TTI_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    }
 
     // Wait for packer to finish to avoid breaking its current configuration
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
 
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC1_pack_reads_per_xy_plane_RMW>(face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC2_pack_reads_per_xy_plane_RMW>(face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC3_pack_reads_per_xy_plane_RMW>(face_r_dim);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC1_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC2_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC3_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
 
     // Configure packer
+    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);

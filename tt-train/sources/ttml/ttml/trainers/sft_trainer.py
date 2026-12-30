@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 import sys
+import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -23,8 +23,10 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 import ttml
+from ttml import checkpointing
 from ttml.common.profiler_utils import profiler_marker
-from ttml.common.utils import no_grad
+from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
+from ttml.common.utils import apply_precision, no_grad, resolve_str_path
 from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
 
@@ -47,8 +49,10 @@ class SFTConfig:
         seed: Optional RNG seed for reproducibility.
         max_seq_len: Maximum sequence length (currently unused; kept for
             backward compatibility).
-        learning_rate: Peak learning rate, also used to initialise the default
-            AdamW optimizer when no explicit optimizer is provided.
+        learning_rate: Used only when ``optimizer`` is ``None``: the lr of the
+            default AdamW the trainer creates. With an explicit optimizer, its own
+            ``lr`` (per param group) is the peak LR and this field is ignored,
+            because the schedule multiplies the optimizer's initial LRs.
         warmup_steps: Linear warmup steps for the default schedule.
         max_grad_norm: Maximum gradient norm for clipping (0 to disable).
         log_interval: Update the progress bar / fire ``on_step_end``
@@ -56,6 +60,18 @@ class SFTConfig:
         gradient_checkpointing: Enable activation recomputation to reduce
             memory usage at the cost of ~30 % extra compute.  Sets the
             model's ``runner_type`` to ``MemoryEfficient``.
+        eval_on_start: Also validate before the first step, after
+            ``on_train_begin``, when ``self.step == 0`` (a resumed run at
+            ``step > 0`` does not). Without an eval dataloader it does nothing,
+            as ``eval_interval`` does.
+        eval_on_end: Also validate after the last training step, before
+            ``on_train_end``, unless the run already validated at that step via
+            ``eval_interval``. Without an eval dataloader (or when 0 steps run)
+            it does nothing.
+        save_on_end: Also save after the last training step, after its
+            validation and before ``on_train_end``, unless the run already
+            saved at that step via ``save_interval``. When 0 steps run, it
+            does nothing.
     """
 
     # ---- loop ----
@@ -76,6 +92,10 @@ class SFTConfig:
     gradient_checkpointing: bool = False
     # If True, tqdm progress bar (and its loss/lr postfix) is suppressed.
     disable_progress_bar: bool = False
+    # ---- start and end of the run (off by default) ----
+    eval_on_start: bool = False
+    eval_on_end: bool = False
+    save_on_end: bool = False
 
 
 class SFTTrainer:
@@ -122,8 +142,11 @@ class SFTTrainer:
         compute_loss_func: Optional[Callable] = None,
         loss_composer: Any = None,
         attention_mask: Any = None,
-        checkpoint_saver: Optional[Callable[["SFTTrainer", str], None]] = None,
+        checkpoint_saver: Optional[Callable[["SFTTrainer", str], Optional[str | os.PathLike[str]]]] = None,
         checkpoint_loader: Optional[Callable[["SFTTrainer", str], int]] = None,
+        *,
+        lr_lambda: Optional[Callable[[int], float]] = None,
+        precision: Optional[dict] = None,
     ) -> None:
         """
         Args:
@@ -140,7 +163,9 @@ class SFTTrainer:
             peft_config: Optional PEFT configuration (e.g. :class:`LoraConfig`).
                 When provided the model is automatically wrapped with the
                 appropriate adapter (currently :class:`LoraModel`).
-            lr_schedule: Optional callable ``step -> lr``.
+            lr_schedule: Deprecated, use ``lr_lambda``. Callable ``step -> LR``:
+                the first param group's LR, with the other groups keeping their
+                ratio to it (like the deprecated ``optimizer.set_lr``).
             callbacks: Optional list of :class:`TrainerCallback` instances.
             compute_loss_func: Optional callable ``(model_output, batch) -> loss``
                 that replaces the default masked cross-entropy.  Must return a
@@ -156,20 +181,42 @@ class SFTTrainer:
             attention_mask: Optional attention mask passed as the second
                 argument to ``model(input_ids, mask)``.  ``None`` (default)
                 lets the model generate a causal mask on the fly.
-            checkpoint_saver: Optional ``(trainer, path) -> None`` that
-                replaces the default thin save (which stores only
-                ``{step, model_state}``).  Caller is free to serialise
-                tokenizer, configs, RNG, etc.
+            checkpoint_saver: Optional ``(trainer, path) -> str | os.PathLike | None``
+                that replaces the default thin save (which stores only the
+                model parameters and the step).  Caller is free to serialise
+                tokenizer, configs, RNG, etc.  If it returns a ``str`` or
+                ``os.PathLike`` path, ``on_save`` reports that path as a ``str``.
             checkpoint_loader: Optional ``(trainer, path) -> int`` that
                 restores ``model.parameters()`` from ``path`` and returns
                 the step the checkpoint was taken at.  Called by
                 :meth:`load_checkpoint` to support resume.
+            lr_lambda: Optional callable ``step -> factor``. Every step, each
+                param group's LR is set to ``factor`` times that group's initial
+                LR (PyTorch's ``LambdaLR``), so param groups keep their ratios.
+                ``None`` (default) -- linear warmup over
+                ``config.warmup_steps``, then a constant factor of 1.
+            precision: The YAML's ``training_config.precision`` block as a
+                dict (e.g. ``{"master_dtype": "float32", "reduce_dtype":
+                "float32"}``), applied with
+                ``ttml.common.utils.apply_precision`` after the LoRA wrapping
+                and before the optimizer is built from a dict or the default.
+                ``None`` (default) means no block, as in ``create_optimizer``:
+                the parameters keep their dtype and no reduce dtype is stored.
+                With a ready optimizer instance nothing is applied, and passing
+                a block raises ``ValueError``: that optimizer's state is
+                already sized for the parameters' dtype.
 
         Note:
             When ``config.gradient_checkpointing`` is ``True`` the model's
             ``runner_type`` is switched to ``MemoryEfficient``, which
             recomputes activations during backward instead of caching them.
         """
+        if config.save_interval > 0 or config.save_on_end:
+            if config.checkpoint_dir is None or not resolve_str_path(config.checkpoint_dir, "checkpoint_dir").strip():
+                raise ValueError(
+                    "checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True"
+                )
+
         if config.seed is not None:
             ttml.autograd.AutoContext.get_instance().set_seed(config.seed)
 
@@ -186,20 +233,30 @@ class SFTTrainer:
         self.eval_dataloader = eval_dataloader
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
-        # Axes to all-reduce gradients across each step; empty (single-device / TP-only) = no-op.
-        self._grad_sync_axes = self._resolve_grad_sync_axes()
-        self._validate_clip_grad_norm()
 
-        self._optimizer = self._build_optimizer(optimizer)
-        self._lr_schedule = lr_schedule if lr_schedule is not None else self._build_lr_schedule()
+        self._optimizer = self._build_optimizer(optimizer, precision)
+        self._warn_about_fp32_frozen_parameters()
+        if lr_schedule is not None:
+            if lr_lambda is not None:
+                raise ValueError("pass lr_lambda or the deprecated lr_schedule, not both")
+            warnings.warn(
+                "SFTTrainer(lr_schedule=...) is deprecated; pass lr_lambda (step -> factor of each param group's "
+                "initial LR) instead",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            initial_lr = self._optimizer.get_initial_lr()
+            if initial_lr == 0.0:
+                raise ValueError("lr_schedule needs a non-zero initial LR to scale from; pass lr_lambda instead")
+            lr_lambda = lambda step: lr_schedule(step) / initial_lr
+        self._lr_lambda = lr_lambda if lr_lambda is not None else linear_warmup_lambda(config.warmup_steps)
         self._attention_mask = attention_mask
-        self._loss_fn = self._build_loss_fn()
         self._callbacks = callbacks or []
         self._compute_loss_override = compute_loss_func
         self._loss_composer = self._build_loss_composer(loss_composer)
         self._checkpoint_saver = checkpoint_saver
         self._checkpoint_loader = checkpoint_loader
-        self._mask_validated = False
+        self._validated_masks: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -209,18 +266,31 @@ class SFTTrainer:
     def optimizer(self):
         return self._optimizer
 
+    @property
+    def epoch(self) -> Optional[int]:
+        """The 0-based epoch of the training data the last step trained on, as the train dataloader counts it
+        (``InMemoryDataloader.epoch``); None for a dataloader that counts no epochs. A step whose micro-batches run
+        past the end of an epoch is in the next one."""
+        return getattr(self.train_dataloader, "epoch", None)
+
     def train(self) -> None:
         """Run the full training loop.
 
         The dataloader is cycled automatically: when one epoch ends the
         iterator is reset so that ``max_steps`` is always reached regardless
         of dataset size.
+
+        ``config.eval_on_start``, ``eval_on_end`` and ``save_on_end`` add a
+        validation before the first step and a validation and a save after
+        the last.
         """
         self.model.train()
         for cb in list(self._callbacks):
             cb.on_train_begin(self)
-        data_iter = iter(self.train_dataloader)
         cfg = self.config
+        if cfg.eval_on_start and self.step == 0 and self.eval_dataloader is not None:
+            self._eval()
+        data_iter = iter(self.train_dataloader)
 
         def _next_batch() -> Batch:
             nonlocal data_iter
@@ -233,12 +303,17 @@ class SFTTrainer:
         # Compilation finishes after the first iteration of THIS run; track the starting step so the
         # marker fires on resume too, not only when self.step happens to equal 1.
         start_step = self.step
+        # self.step (restored by load_checkpoint) is the step count of record, so the scheduler is not checkpointed:
+        # it is built on the first step, offset to start at self.step. lr_lambda gets the 0-based step index.
+        scheduler = None
         bar = tqdm(range(self.step, cfg.max_steps), desc="SFTTrainer", disable=cfg.disable_progress_bar)
         for _ in bar:
-            # self.step is 0-based so external lr_schedule callables (e.g.
-            # SpeedrunScheduler.lr_at) receive the expected step index.
-            lr = self._lr_schedule(self.step)
-            self._optimizer.set_lr(lr)
+            # LR for the step about to run: applied when the scheduler is built, then by each step().
+            if scheduler is None:
+                scheduler = LambdaScheduler(self._optimizer, lambda step: self._lr_lambda(start_step + step))
+            else:
+                scheduler.step()
+            lr = scheduler.get_last_lrs()[0]  # logged, like HF's ``lr_scheduler.get_last_lr()[0]``
             self._optimizer.zero_grad()
 
             micro_losses = []
@@ -261,12 +336,13 @@ class SFTTrainer:
                     cb.on_after_backward(self, batch)
                 ttml.autograd.AutoContext.get_instance().reset_graph()
 
-            if self._grad_sync_axes:
-                ttml.sync_gradients(self.model.parameters(), axis_names=self._grad_sync_axes)
+            ttml.sync_gradients(self.model.parameters())
 
             for cb in list(self._callbacks):
                 cb.on_before_optimizer_step(self)
 
+            # After the sync: the norm adds up a sharded gradient's pieces over its sharded axes and counts a
+            # replicated one once, so replicated copies must already match (DDP mean, partial gradients summed).
             if cfg.max_grad_norm > 0:
                 ttml.core.clip_grad_norm(self.model.parameters(), cfg.max_grad_norm, 2.0, False)
 
@@ -283,25 +359,26 @@ class SFTTrainer:
             for cb in list(self._callbacks):
                 cb.on_step_end(self, self.step, step_loss, lr)
 
-            if cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0:
-                if self.eval_dataloader is not None:
-                    val_loss = self._eval()
-                    bar.set_postfix(
-                        {
-                            "loss": f"{step_loss:.4f}",
-                            "val_loss": f"{val_loss:.4f}",
-                            "lr": f"{lr:.2e}",
-                        },
-                        refresh=False,
-                    )
-                    for cb in list(self._callbacks):
-                        cb.on_eval_end(self, self.step, val_loss)
+            is_last = self.step == cfg.max_steps
+            should_eval = self.eval_dataloader is not None and (
+                (cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0) or (is_last and cfg.eval_on_end)
+            )
+            if should_eval:
+                val_loss = self._eval()
+                bar.set_postfix(
+                    {
+                        "loss": f"{step_loss:.4f}",
+                        "val_loss": f"{val_loss:.4f}",
+                        "lr": f"{lr:.2e}",
+                    },
+                    refresh=False,
+                )
 
-            if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
-                self._save_checkpoint()
-                save_path = self._checkpoint_path()
-                for cb in list(self._callbacks):
-                    cb.on_save(self, self.step, save_path)
+            should_save = (cfg.save_interval > 0 and self.step % cfg.save_interval == 0) or (
+                is_last and cfg.save_on_end
+            )
+            if should_save:
+                self._save()
 
             profiler_marker(None, f"iteration_{self.step}", dump_results=True)
             if self.step == start_step + 1:
@@ -334,7 +411,7 @@ class SFTTrainer:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _compute_loss(self, batch: Batch):
+    def _compute_loss(self, batch: Batch, *, split: str = "train"):
         """Forward pass + loss computation.
 
         If *compute_loss_func* was provided it is called instead of the
@@ -347,10 +424,10 @@ class SFTTrainer:
         # Validate loss_mask normalisation: for a standard SFT collate the mask
         # should sum to B*T (one entry per token position).  A large deviation
         # usually indicates a custom collate that forgot to normalise.
-        # Checked once on the first batch — repeating it would force a
+        # Checked once on the first batch per split — repeating it would force a
         # device→host sync every step.
-        if batch.loss_mask is not None and not self._mask_validated:
-            self._mask_validated = True
+        if batch.loss_mask is not None and split not in self._validated_masks:
+            self._validated_masks.add(split)
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
@@ -365,29 +442,44 @@ class SFTTrainer:
                     int(expected),
                 )
 
-        loss = self._loss_fn(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
+        loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
         loss = loss * batch.loss_mask  # zero out prompt + padding
         return ttml.ops.unary.mean(loss)
 
     def _eval(self) -> float:
-        """Run one pass over the eval dataloader and return mean loss."""
+        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss."""
         self.model.eval()
         losses = []
         with no_grad():
             for batch in self.eval_dataloader:
-                loss = self._compute_loss(batch)
+                loss = self._compute_loss(batch, split="eval")
                 losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
                 ttml.autograd.AutoContext.get_instance().reset_graph()
         self.model.train()
-        return float(np.mean(losses))
+        val_loss = float(np.mean(losses))
+        for cb in list(self._callbacks):
+            cb.on_eval_end(self, self.step, val_loss)
+        return val_loss
 
-    def _save_checkpoint(self) -> None:
-        """Persist a checkpoint via ``checkpoint_saver`` (or the default).
+    def _save(self) -> None:
+        """Save the current step through :meth:`_save_checkpoint` and fire ``on_save(step, path)``."""
+        save_path = self._save_checkpoint()
+        for cb in list(self._callbacks):
+            cb.on_save(self, self.step, save_path)
 
-        The default saver stores ``{step, model_state}`` (model parameters as
-        FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
+    def _save_checkpoint(self) -> str:
+        """Persist a checkpoint via ``checkpoint_saver`` (or the default); returns where it was written.
+
+        The default saver is :func:`ttml.checkpointing.save_checkpoint` with the
+        model parameters and ``{"step": step}`` as the header.  When
+        ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
-        tokenizers, configs, RNG state, etc.
+        tokenizers, configs, RNG state, etc. A saver that writes somewhere other
+        than the path it is given (a directory, say) returns that path (a ``str``
+        or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
+        that returns ``None`` wrote to the given path.
+        ``ttml.trainers.DcpCheckpointing`` saves and loads full resumable checkpoints
+        across meshes (bit-exact on the same mesh).
 
         .. note::
             When a ``peft_config`` is used and the model is wrapped in
@@ -403,39 +495,20 @@ class SFTTrainer:
         path = self._checkpoint_path()
 
         if self._checkpoint_saver is not None:
-            self._checkpoint_saver(self, path)
-            return
+            written = self._checkpoint_saver(self, path)
+            if written is None:
+                return path
+            return resolve_str_path(written, "checkpoint_saver return value")
 
-        state = {}
-        for name, param in self.model.parameters().items():
-            tensor = param.tensor if hasattr(param, "tensor") else param
-            # In multi-device (DDP) setups parameter tensors are distributed across
-            # the mesh, so the underlying host storage carries the full mesh shape
-            # (e.g. [1, 64]) and ``to_numpy()`` without a composer trips the
-            # single-buffer assertion in ``host_buffer::get_host_buffer``.
-            # ``ttnn.get_device_tensors(device_tensor)[0]`` does not help: the
-            # returned tensor still references the parent mesh storage and hits
-            # the same error once moved to host.
-            #
-            # Aggregate via the loss composer (concat along tensor dim 0). Since
-            # DDP replicates weights, every device holds an identical copy, so
-            # the first ``per_replica_dim0`` rows of the concatenated array are
-            # exactly one replica.
-            # TODO: support TP / sharded parameters with a model-aware composer.
-            param_np = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
-            per_replica_dim0 = tensor.shape()[0]
-            state[name] = param_np[:per_replica_dim0]
-
-        with open(path, "wb") as f:
-            pickle.dump({"step": self.step, "model_state": state}, f)
+        checkpointing.save_checkpoint(path, header={"step": self.step}, model_params=self.model.parameters())
+        return path
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.
 
-        Delegates to ``checkpoint_loader`` if one was supplied; otherwise reads
-        the default ``{step, model_state}`` format and loads parameters with
-        ``ttml.autograd.assign_numpy``, in the dtype each is stored in.  Returns
-        the step the checkpoint was taken at.
+        Delegates to ``checkpoint_loader`` if one was supplied; otherwise restores
+        the model parameters with :func:`ttml.checkpointing.load_checkpoint`.
+        Returns the step the checkpoint was taken at.
         Call before :meth:`train` — the loop iterates from ``self.step`` to
         ``cfg.max_steps`` so resume picks up exactly where the run stopped.
         """
@@ -444,29 +517,31 @@ class SFTTrainer:
             self.step = step
             return step
 
-        with open(path, "rb") as f:
-            ckpt = pickle.load(f)
-        step = int(ckpt["step"])
-        model_state = ckpt["model_state"]
-
-        params = self.model.parameters()
-        for name, arr in model_state.items():
-            if name not in params:
-                continue
-            ttml.autograd.assign_numpy(params[name], arr)
+        header = checkpointing.load_checkpoint(path, model_params=self.model.parameters())
+        step = int(header["step"])
 
         self.step = step
         return step
 
-    def _build_optimizer(self, optimizer: Any):
+    def _build_optimizer(self, optimizer: Any, precision: Optional[dict] = None):
         """Resolve the *optimizer* argument into an ``OptimizerBase``.
 
-        * ``OptimizerBase`` instance -- returned as-is.
+        * ``OptimizerBase`` instance -- returned as-is; *precision* must be ``None``.
         * ``dict`` -- forwarded to ``ttml.optimizers.create_optimizer``.
         * ``None`` -- a default AdamW is created with ``learning_rate=config.learning_rate``.
+
+        For a dict or the default, *precision* is applied to the model first.
         """
         if isinstance(optimizer, ttml.optimizers.OptimizerBase):
+            if precision is not None:
+                raise ValueError(
+                    "SFTTrainer: precision is applied before the optimizer is created, but this optimizer already "
+                    "exists with its state sized for the current parameters. Apply the block when you create it "
+                    "(ttml.common.utils.create_optimizer with the whole config), or pass the optimizer as a dict."
+                )
             return optimizer
+
+        apply_precision(self.model, precision)
 
         if isinstance(optimizer, dict):
             return ttml.optimizers.create_optimizer(optimizer, self.model.parameters())
@@ -477,17 +552,22 @@ class SFTTrainer:
             self.model.parameters(),
         )
 
-    def _build_lr_schedule(self):
-        """Return a callable ``step -> lr`` implementing linear warmup then constant."""
-        peak_lr = self.config.learning_rate
-        warmup = max(0, self.config.warmup_steps)
-
-        def schedule(step: int) -> float:
-            if warmup > 0 and step < warmup:
-                return peak_lr * (step + 1) / warmup
-            return peak_lr
-
-        return schedule
+    def _warn_about_fp32_frozen_parameters(self) -> None:
+        """A frozen parameter stored in fp32, such as a LoRA base converted before it was wrapped, takes 4 bytes plus
+        its 2-byte bf16 view while training only reads the view: warn once, naming one of them."""
+        frozen_fp32 = [
+            name
+            for name, tensor in self.model.parameters().items()
+            if not tensor.get_requires_grad() and tensor.dtype() == ttnn.DataType.FLOAT32
+        ]
+        if frozen_fp32:
+            logger.warning(
+                "SFTTrainer: %d frozen parameter(s), such as %s, are stored in fp32. Training doesn't update them, "
+                "so they cost 6 bytes per element instead of 2; apply the precision block after freezing (for LoRA, "
+                "pass it as precision=) rather than before.",
+                len(frozen_fp32),
+                frozen_fp32[0],
+            )
 
     def _build_loss_composer(self, loss_composer: Optional[Any] = None):
         """Create a mesh composer for aggregating loss across devices."""
@@ -495,42 +575,6 @@ class SFTTrainer:
             return loss_composer
         device = ttml.autograd.AutoContext.get_instance().get_device()
         return ttml.core.distributed.concat_mesh_to_tensor_composer(device, 0)
-
-    def _build_loss_fn(self):
-        """Pick the cross-entropy variant matching the LM head's logit sharding.
-
-        When the active mesh has a TP axis with size > 1 the conventional
-        SFTTrainer model shape (Llama with ``use_tp=True`` or
-        ``models.distributed.{llama,gpt2}``) emits vocab-sharded logits via
-        ``ColumnParallelLinear(gather_output=False)``.  Plain
-        ``cross_entropy_loss`` would compute its softmax denominator over each
-        TP shard instead of the full vocab — wrong by construction — so we
-        route through ``vocab_parallel_cross_entropy_loss`` with
-        ``cluster_axis`` bound to the TP axis.
-
-        The wrapper preserves the ``(logits, labels, reduce)`` signature of
-        ``cross_entropy_loss`` so the masked-CE flow in ``_compute_loss``
-        (``ReduceType.NONE`` per-token loss → ``* loss_mask`` → ``mean``) is
-        unchanged: the per-token shape ``[B, 1, T, 1]`` matches between the
-        two ops, and the upstream-grad broadcast in vocab-parallel CE handles
-        the ``loss_mask`` weighting in backward.
-
-        Pipeline-parallel models whose last stage gathers logits to the full
-        vocab fall outside this auto-detect rule (mesh has TP axis but the
-        loss should stay full-vocab CE); for those, pass ``compute_loss_func``
-        when constructing the trainer.
-        """
-        mesh = ttml.mesh()
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            tp_cluster_axis = mesh.axis_index("tp")
-
-            def vocab_parallel_loss(logits, labels, reduce):
-                return ttml.ops.distributed.vocab_parallel_cross_entropy_loss(
-                    logits, labels, cluster_axis=tp_cluster_axis, reduce=reduce
-                )
-
-            return vocab_parallel_loss
-        return ttml.ops.loss.cross_entropy_loss
 
     @staticmethod
     def _enable_gradient_checkpointing(model: Any) -> None:
@@ -544,29 +588,3 @@ class SFTTrainer:
         if cfg is None or not hasattr(cfg, "runner_type"):
             return
         target.config = replace(cfg, runner_type=ttml.models.RunnerType.MemoryEfficient)
-
-    def _validate_clip_grad_norm(self) -> None:
-        """clip_grad_norm computes a per-device norm with no cross-mesh reduction, so it is only correct
-        when every parameter is replicated. Reject sharded (FSDP/TP) params up front rather than silently
-        clipping by a wrong per-shard norm."""
-        if self.config.max_grad_norm <= 0:
-            return
-        if any(not ttml.Sharding.from_tensor(p).is_fully_replicated for _, p in self.model.parameters().items()):
-            raise ValueError(
-                "clip_grad_norm is not supported with sharded parameters (FSDP/TP): each device holds "
-                "only a shard, so the per-shard norm is wrong"
-            )
-
-    @staticmethod
-    def _resolve_grad_sync_axes() -> tuple[str, ...]:
-        """Mesh axes to all-reduce gradients across each step.
-
-        The subset of ``("dp", "fsdp")`` present on the active mesh with size > 1; empty otherwise
-        (single device / TP-only). FSDP-sharded params are skipped per-axis by ``ttml.sync_gradients``
-        (``fully_shard``'s backward hooks already reduce-scattered them), so this covers DDP, the dp axis
-        of HSDP, and non-sharded params on the fsdp axis.
-        """
-        mesh = ttml.maybe_mesh()
-        if mesh is None:
-            return ()
-        return tuple(name for name in ("dp", "fsdp") if mesh.has_axis(name) and mesh.axis_size(name) > 1)

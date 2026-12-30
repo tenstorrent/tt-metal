@@ -9,43 +9,44 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);     // Source address in dram
-    const uint32_t NCHt = get_arg_val<uint32_t>(1);         // Number of NCH tiles
-    const uint32_t Wt = get_arg_val<uint32_t>(2);           // Width in tiles
-    const uint32_t tile_offset = get_arg_val<uint32_t>(3);  // Tile offset for this core
+    const uint32_t NCHt = get_arg(args::NCHt);                // Number of NCH tiles
+    const uint32_t Wt = get_arg(args::Wt);                    // Width in tiles
+    const uint32_t tile_offset = get_arg(args::tile_offset);  // Tile offset for this core
 
-    constexpr uint32_t cb_inp = tt::CBIndex::c_0;
-    constexpr uint32_t cb_reduce = tt::CBIndex::c_1;
+    const Noc noc;
+    DataflowBuffer dfb_inp(dfb::inp);
 
-    const uint32_t src0_tile_bytes = get_tile_size(cb_inp);
+    const uint32_t src0_tile_bytes = dfb_inp.get_tile_size();
 
-    constexpr uint32_t input_block_size = get_compile_time_arg_val(0);
-    constexpr auto src_args = TensorAccessorArgs<1>();
-    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-        cb_reduce,
-        ckernel::PoolType::SUM,
-        ckernel::ReduceDim::REDUCE_ROW,
-        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
+    constexpr uint32_t input_block_size = get_arg(args::input_block_size);
 
-    const auto src_a = TensorAccessor(src_args, src_addr);
+    const auto src_a = TensorAccessor(tensor::src);
 
     uint32_t inp_tile_idx = tile_offset;
 
     for (uint32_t ncht = 0; ncht < NCHt; ncht++) {
         for (uint32_t wt = 0; wt < Wt; wt += input_block_size) {
-            cb_reserve_back(cb_inp, input_block_size);
-            uint32_t inp_wr_ptr = get_write_ptr(cb_inp);
+            dfb_inp.reserve_back(input_block_size);
+            uint32_t inp_wr_offset = 0;
             for (uint32_t r = 0; r < input_block_size && wt + r < Wt; r++) {
-                noc_async_read_page(inp_tile_idx, src_a, inp_wr_ptr);
-                inp_wr_ptr += src0_tile_bytes;
+                noc.async_read(
+                    src_a,
+                    dfb_inp,
+                    src_a.get_aligned_page_size(),
+                    {.page_id = inp_tile_idx},
+                    {.offset_bytes = inp_wr_offset});
+                inp_wr_offset += src0_tile_bytes;
                 inp_tile_idx++;
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_inp, input_block_size);
+            noc.async_read_barrier();
+            dfb_inp.push_back(input_block_size);
         }
     }
 }

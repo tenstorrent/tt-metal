@@ -7,11 +7,13 @@
 Enabled with ``DS_PREFILL_REUSE_MODEL=1``. The ``mesh_device`` fixture in this directory's conftest
 then hands every test the same open device while its parametrized ``device_params`` stay the same,
 and the chunked-transformer run functions fetch an already built model through
-``acquire_transformer`` instead of loading the weights again. Everything is released at session end,
-when ``device_params`` change, or after any failed test, so a test that leaves the device in an
-unknown state is followed by a fresh open and a fresh build.
+``acquire_transformer`` instead of loading the weights again; ``acquire_module`` does the same for any
+other device module. Everything is released at session end, when ``device_params`` change, or after
+any failed test, so a test that leaves the device in an unknown state is followed by a fresh open and
+a fresh build. Host weights from ``cached_host`` hold no device state and stay for the whole session.
 """
 
+import gc
 import json
 import os
 
@@ -41,13 +43,24 @@ def _config_fingerprint(config) -> str:
     return json.dumps(data, sort_keys=True, default=str)
 
 
+def _memory_usage(mesh_device) -> dict:
+    """Allocated bytes a bank in each buffer type."""
+    import ttnn
+
+    types = (ttnn.BufferType.DRAM, ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL, ttnn.BufferType.TRACE)
+    return {t.name: ttnn.get_memory_view(mesh_device, t).total_bytes_allocated_per_bank for t in types}
+
+
 class _Registry:
     def __init__(self):
         self.device = None
         self.device_gen = None
         self.device_key = None
         self.models = {}
+        self.modules = {}
+        self.host = {}
         self.dirty = False
+        self.open_usage = None  # _memory_usage right after the open
 
     def get_device(self, request, silicon_arch_name, device_params):
         from conftest import mesh_device as root_mesh_device
@@ -63,7 +76,20 @@ class _Registry:
         self.device = next(gen)
         self.device_gen = gen
         self.device_key = key
+        self.open_usage = _memory_usage(self.device)
         return self.device
+
+    def reset_device(self, mesh_device, release=None):
+        if self.dirty or self.device is not mesh_device:
+            return
+        if release is not None:
+            release(mesh_device)
+        gc.collect()
+        mesh_device.clear_program_cache()
+        usage = _memory_usage(mesh_device)
+        if usage != self.open_usage:
+            logger.warning(f"device memory left allocated, reopening the mesh: {self.open_usage} -> {usage}")
+            self.dirty = True
 
     def acquire_transformer(self, transformer_cls, mesh_device, variant, config, **ctor_kwargs):
         # Switched on the built model, so it is not part of the cache key.
@@ -87,6 +113,24 @@ class _Registry:
         transformer.set_tp_shard_kv(tp_shard_kv)
         return transformer
 
+    def acquire_module(self, mesh_device, key, build, release):
+        key = (id(mesh_device), _freeze(key))
+        entry = self.modules.get(key)
+        if entry is not None:
+            logger.info(f"reusing {type(entry[0]).__name__}")
+            return entry[0]
+        module = build()
+        self.modules[key] = (module, release)
+        return module
+
+    def cached_host(self, key, build):
+        key = _freeze(key)
+        if key not in self.host:
+            self.host[key] = build()
+        else:
+            logger.info(f"reusing host weights {key}")
+        return self.host[key]
+
     def release_models(self):
         for transformer in self.models.values():
             try:
@@ -95,11 +139,19 @@ class _Registry:
             except Exception as e:
                 logger.warning(f"releasing a cached transformer failed: {e}")
         self.models.clear()
+        for module, release in self.modules.values():
+            try:
+                if release is not None:
+                    release(module)
+            except Exception as e:
+                logger.warning(f"releasing a cached {type(module).__name__} failed: {e}")
+        self.modules.clear()
 
     def close_all(self):
         self.dirty = False
         if self.device is None:
             self.models.clear()
+            self.modules.clear()
             return
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import clear_tt_ccl_cache
 
@@ -116,11 +168,42 @@ def get_device(request, silicon_arch_name, device_params):
     return _REGISTRY.get_device(request, silicon_arch_name, device_params)
 
 
+def reset_device(mesh_device, release=None):
+    """Return a reused mesh to its state after the open, for tests that keep nothing on it.
+
+    ``release(mesh_device)`` drops the caller's cached device objects, then the program cache is cleared. If any
+    device memory is still allocated, the mesh is dropped and the next test opens a fresh one.
+    """
+    if reuse_enabled():
+        _REGISTRY.reset_device(mesh_device, release)
+
+
 def acquire_transformer(transformer_cls, mesh_device, variant, config, **ctor_kwargs):
     """Build the model, or return the one already built with the same arguments on this device."""
     if not reuse_enabled():
         return transformer_cls(mesh_device=mesh_device, config=config, **ctor_kwargs)
     return _REGISTRY.acquire_transformer(transformer_cls, mesh_device, variant, config, **ctor_kwargs)
+
+
+def acquire_module(mesh_device, key, build, release=None):
+    """``build()``, or the module an earlier test built under the same ``key`` on this device.
+
+    ``key`` must name every argument ``build`` depends on. ``release(module)`` runs before the device
+    closes. A reused module must hold no per-call state: the next test sees it as the last one left it.
+    """
+    if not reuse_enabled():
+        return build()
+    return _REGISTRY.acquire_module(mesh_device, key, build, release)
+
+
+def cached_host(key, build):
+    """``build()``, or the host-only result an earlier test built under the same ``key``.
+
+    The result must not be mutated by its users, since every later test receives the same object.
+    """
+    if not reuse_enabled():
+        return build()
+    return _REGISTRY.cached_host(key, build)
 
 
 def finish_transformer(transformer):

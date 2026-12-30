@@ -46,10 +46,11 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -579,7 +580,7 @@ std::optional<std::map<Role, FabricNodeId>> find_scenario_nodes(const ChannelTri
             if (scenario.last_hop_on_ring_axis) {
                 const auto last_hop_direction = control_plane.get_forwarding_direction(transit_node, dst_node);
                 if (!last_hop_direction.has_value() ||
-                    !fabric_context.need_deadlock_avoidance_support(
+                    !fabric_context.axis_has_protected_ring(
                         control_plane,
                         transit_node,
                         control_plane.routing_direction_to_eth_direction(*last_hop_direction))) {
@@ -708,7 +709,10 @@ protected:
         const FabricNodeId dst = nodes_.at(Role::Dst);
         const auto direction = control_plane.get_forwarding_direction(transit, dst);
         ASSERT_TRUE(direction.has_value());
-        const auto links = get_forwarding_link_indices(transit, dst);
+        const auto links = get_forwarding_link_indices(
+            *BaseFabricFixture::devices_map_.at(control_plane.get_physical_chip_id_from_fabric_node_id(transit)),
+            transit,
+            dst);
         ASSERT_FALSE(links.empty());
         const chan_id_t transit_chan =
             control_plane.get_active_fabric_eth_channels_in_direction(transit, *direction)[links[0]];

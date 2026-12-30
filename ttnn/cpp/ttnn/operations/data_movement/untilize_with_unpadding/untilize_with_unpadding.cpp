@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
 #include "untilize_with_unpadding.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -77,17 +81,72 @@ Tensor untilize_with_unpadding(
     const std::optional<MemoryConfig>& memory_config,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    bool fp32_dest_acc_en = input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
-                            input_tensor.dtype() == DataType::FLOAT32;
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
+    // UInt8 needs 32-bit Dest on WH/BH.
+    bool fp32_dest_acc_en = operations::data_movement::requires_32bit_dest(input_tensor.dtype());
 
     ttsl::SmallVector<uint32_t> output_end_vector;
     ttnn::Shape output_end;
     const auto& input_shape = input_tensor.logical_shape();
+
+    // output_tensor_end holds inclusive end indices: dimension i of the output has output_tensor_end[i] + 1 entries,
+    // and 2**32 - 1 asks for none. The output is sized from the ends alone, so on a non-empty input an end at or past
+    // the input's padded extent would read beyond the input and return a larger tensor. Checked here, on the caller's
+    // ends and shape, before ranks above 4 are folded into 4D; an empty input's ends are checked on the empty path
+    // below. A rank-1 input's padded shape has one more dimension, so the input's dimensions line up with the last
+    // ones of its padded shape.
+    constexpr uint32_t empty_end = std::numeric_limits<uint32_t>::max();
+    const bool input_is_empty = input_tensor.logical_volume() == 0;
+    const auto& input_padded_shape = input_tensor.padded_shape();
+    const size_t padded_rank_offset = input_padded_shape.rank() - input_shape.rank();
+    bool output_is_empty = false;
+    for (size_t index = 0; index < input_shape.rank(); ++index) {
+        const uint32_t end = output_tensor_end[index];
+        const uint32_t padded_extent = input_padded_shape[index + padded_rank_offset];
+        TT_FATAL(
+            input_is_empty || end == empty_end || end < padded_extent,
+            "untilize_with_unpadding: output_tensor_end[{}] = {} is past the input, whose padded extent in that "
+            "dimension is {} (input shape {}); each end is the inclusive last index to keep",
+            index,
+            end,
+            padded_extent,
+            input_shape);
+        output_is_empty = output_is_empty || end == empty_end;
+    }
+
     for (auto index = 0; index < input_shape.rank(); ++index) {
         output_end_vector.push_back(output_tensor_end[index]);
     }
 
     if (input_shape.rank() > 4) {
+        // Ranks > 4 are run as 4D with dims 0..rank-4 collapsed into one. A crop of those dims maps to a
+        // prefix of the collapsed dim only if every collapsed dim outside the innermost cropped one ends
+        // at 0; anything else would silently select the wrong slabs. An empty input or output selects no
+        // slabs at all and goes through the empty path below, so it is not checked here.
+        // The check assumes every end is within the input, which the bound above guarantees: a dim whose end + 1
+        // exceeded the input extent would not be seen as cropped here, and squeeze_vector_shape would then fold it
+        // into a larger prefix.
+        const bool empty =
+            input_tensor.logical_volume() == 0 ||
+            std::any_of(output_end_vector.begin(), output_end_vector.end(), [](uint32_t end) { return end + 1 == 0; });
+        const int extra_rank = static_cast<int>(input_shape.rank()) - 4;
+        int innermost_cropped = -1;
+        for (int i = 0; i <= extra_rank; ++i) {
+            if (output_end_vector[i] + 1 < input_shape[i]) {
+                innermost_cropped = i;
+            }
+        }
+        for (int i = 0; !empty && i < innermost_cropped; ++i) {
+            TT_FATAL(
+                output_end_vector[i] == 0,
+                "untilize_with_unpadding: for rank {} input, cropping leading dim {} requires every outer leading "
+                "dim to end at 0, but output_tensor_end[{}] = {} (input shape {})",
+                input_shape.rank(),
+                innermost_cropped,
+                i,
+                output_end_vector[i],
+                input_shape);
+        }
         output_end = squeeze_vector_shape(ttnn::Shape(std::move(output_end_vector)));
     } else {
         output_end = ttnn::Shape(std::move(output_end_vector));
@@ -106,8 +165,10 @@ Tensor untilize_with_unpadding(
     // so no WorkUnitSpec is emitted while the dataflow buffers are already declared, and
     // CollectSpecData rejects the spec ("DFB has no producer"). The device operation's validation
     // and output spec are both fine on an empty input, so run them and allocate the result - the
-    // only thing skipped is the program, which cannot be built with no work to do.
-    if (input_tensor.logical_volume() == 0) {
+    // only thing skipped is the program, which cannot be built with no work to do. A non-empty input
+    // with a 2**32 - 1 end has nothing to write either, and its kernels never finish, so it takes this
+    // path too.
+    if (input_is_empty || output_is_empty) {
         // create_device_tensor dereferences the device, which is null for a host tensor.
         TT_FATAL(
             input_tensor.device() != nullptr, "untilize_with_unpadding: input tensor must be allocated on a device");
@@ -165,8 +226,8 @@ Tensor untilize_with_unpadding(
             input_tensor.tensor_topology());
     }
 
-    auto input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    auto output_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(output_dtype);
+    auto input_cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    auto output_cb_data_format = tt::tt_metal::cb_dataformat_for(output_dtype);
     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 

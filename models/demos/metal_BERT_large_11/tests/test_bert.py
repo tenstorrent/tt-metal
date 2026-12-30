@@ -5,12 +5,12 @@
 import pytest
 import torch
 from loguru import logger
-from transformers import BertForQuestionAnswering, BertTokenizer
+from transformers import BertTokenizer
 
 import ttnn
 from models.common.utility_functions import comp_allclose, comp_pcc
 from models.demos.metal_BERT_large_11.tt.bert_model import TtBertBatchDram
-from models.demos.metal_BERT_large_11.tt.model_config import get_model_config, get_tt_cache_path
+from models.demos.metal_BERT_large_11.tt.model_config import get_model_config, get_tt_cache_path, load_reference_model
 from models.demos.utils.qa_pipeline_compat import QuestionAnsweringPipeline
 
 
@@ -33,7 +33,7 @@ def run_bert_question_and_answering_inference(
     model_name = str(model_location_generator(model_version, model_subdir="Bert"))
     tokenizer_name = str(model_location_generator(model_version, model_subdir="Bert"))
 
-    hugging_face_reference_model = BertForQuestionAnswering.from_pretrained(model_name)
+    hugging_face_reference_model = load_reference_model(model_name)
     hugging_face_reference_model.eval()
     tt_bert_model = TtBertBatchDram(
         hugging_face_reference_model.config,
@@ -106,7 +106,7 @@ def run_bert_question_and_answering_inference(
     tt_embedding = tt_bert_model.model_embedding(**tt_embedding_inputs)
     tt_out = tt_bert_model(tt_embedding, tt_attention_mask).cpu()
 
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
 
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)

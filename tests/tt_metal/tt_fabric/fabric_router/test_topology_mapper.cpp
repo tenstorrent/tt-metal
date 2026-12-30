@@ -4,18 +4,19 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "impl/context/metal_context.hpp"
+#include <algorithm>
 #include <memory>
 #include <unordered_set>
 
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "t3k_mesh_descriptor_chip_mappings.hpp"
 #include "utils.hpp"
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 
 namespace tt::tt_fabric {
 
@@ -48,21 +49,25 @@ bool contains(const std::vector<tt::tt_metal::AsicID>& asic_ids, const tt::tt_me
 }
 
 TEST_F(TopologyMapperTest, T3kMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::T3K, t3k_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {MeshId{0}};
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    const MeshId bound_mesh_id = MeshId{0};
+    const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
     // Test that TopologyMapper can be constructed with valid parameters
     // This is a basic smoke test
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Fabric Node ID layout:
     // 0 1 2 3
@@ -103,24 +108,30 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, DualGalaxyBigMeshTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path dual_galaxy_big_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::GALAXY, dual_galaxy_big_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Physical System Descriptor: 8x8
     //  0  1  2  3  4  5  6  7
@@ -166,19 +177,23 @@ TEST_F(TopologyMapperTest, DualGalaxyBigMeshTest) {
 }
 
 TEST_F(TopologyMapperTest, N300MeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300);
     const std::filesystem::path n300_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/n300_mesh_graph_descriptor.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::N300, n300_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {MeshId{0}};
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    const MeshId bound_mesh_id = MeshId{0};
+    const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Physical System Descriptor: 1x2
     // 0 1
@@ -207,19 +222,26 @@ TEST_F(TopologyMapperTest, N300MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, P100MeshGraphTest) {
+    // The 1x1 mesh fits any single-chip cluster.
+    if (get_cluster().number_of_devices() != 1) {
+        GTEST_SKIP() << "Needs a single-chip cluster";
+    }
     const std::filesystem::path p100_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/p100_mesh_graph_descriptor.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::P100, p100_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {MeshId{0}};
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    const MeshId bound_mesh_id = MeshId{0};
+    const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Single-chip mesh: 1x1 with chip id 0
     const MeshId mesh_id{0};
@@ -252,30 +274,36 @@ TEST_F(TopologyMapperTest, P100MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4MeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/bh_qb_4x4_mesh_graph_descriptor.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, bh_qb_4x4_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else if (*get_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     } else if (*get_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{2};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{2};
     } else if (*get_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{3};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{3};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Physical System Descriptor: 4x4 Blackhole mesh
     // 0  1  | 2  3
@@ -339,6 +367,7 @@ TEST_F(TopologyMapperTest, BHQB4x4MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4StrictReducedMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_strict_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_qb_4x4_strict_reduced_mesh_graph_descriptor.textproto";
@@ -346,24 +375,29 @@ TEST_F(TopologyMapperTest, BHQB4x4StrictReducedMeshGraphTest) {
     auto mesh_graph =
         MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, bh_qb_4x4_strict_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else if (*get_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     } else if (*get_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{2};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{2};
     } else if (*get_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{3};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{3};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Physical System Descriptor: 4x4 Blackhole mesh
     // 0  1  | 2  3
@@ -403,6 +437,7 @@ TEST_F(TopologyMapperTest, BHQB4x4StrictReducedMeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4RelaxedMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_relaxed_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_qb_4x4_relaxed_mesh_graph_descriptor.textproto";
@@ -410,24 +445,29 @@ TEST_F(TopologyMapperTest, BHQB4x4RelaxedMeshGraphTest) {
     auto mesh_graph =
         MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, bh_qb_4x4_relaxed_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else if (*get_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     } else if (*get_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{2};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{2};
     } else if (*get_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{3};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{3};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Physical System Descriptor: 4x4 Blackhole mesh
     // 0  1  | 2  3
@@ -474,20 +514,20 @@ TEST_F(TopologyMapperTest, BHQB4x4StrictInvalidMeshGraphTest) {
     auto mesh_graph =
         MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, bh_qb_4x4_strict_invalid_mesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else if (*get_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     } else if (*get_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{2};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{2};
     } else if (*get_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{3};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{3};
     }
 
     EXPECT_THROW(
@@ -496,7 +536,8 @@ TEST_F(TopologyMapperTest, BHQB4x4StrictInvalidMeshGraphTest) {
             get_distributed_context(),
             mesh_graph,
             *physical_system_descriptor_,
-            local_mesh_binding,
+            bound_mesh_id,
+            bound_host_rank,
             std::chrono::duration<float>(10.0f)),
         std::exception);
 }
@@ -511,36 +552,47 @@ TEST_F(TopologyMapperTest, T3kMultiMeshTest) {
 
     auto mesh_graph = MeshGraph(get_cluster(), t3k_multimesh_graph_desc_path.string());
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {MeshId{0}, MeshId{1}, MeshId{2}};
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    // One process binds a single mesh; multi-mesh-per-host is unsupported (see the skip above).
+    const MeshId bound_mesh_id = MeshId{0};
+    const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 }
 
 TEST_F(TopologyMapperTest, ClosetBox3PodTTSwitchHostnameAPIs) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_3pod_ttswitch_mgd.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::GALAXY, mesh_graph_desc_path.string());
 
-    // Create local mesh binding (for testing, bind all meshes including switch)
-    LocalMeshBinding local_mesh_binding;
+    // Bind each rank to its own mesh.
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
+        bound_mesh_id = MeshId{0};
     } else if (*get_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{1}};
+        bound_mesh_id = MeshId{1};
     } else if (*get_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{2}};
+        bound_mesh_id = MeshId{2};
     } else if (*get_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{3}};
+        bound_mesh_id = MeshId{3};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Get the current hostname from the physical system descriptor
     const auto& current_hostname = physical_system_descriptor_->my_host_name();
@@ -650,6 +702,7 @@ TEST_F(TopologyMapperTest, ClosetBox3PodTTSwitchHostnameAPIs) {
 }
 
 TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
@@ -657,13 +710,14 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::GALAXY, galaxy_mesh_graph_desc_path.string());
 
     // Local mesh binding for single-host
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     }
 
     // Choose a real ASIC on this host and pin its (tray, location) to logical node (mesh 0, chip 0)
@@ -675,7 +729,13 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) 
     };
 
     TopologyMapper topology_mapper_with_pins(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding, pins);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank,
+        pins);
 
     tt::tt_metal::AsicID mapped_asic;
     for (const auto& asics : physical_system_descriptor_->get_asics_connected_to_host(my_host)) {
@@ -693,6 +753,7 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) 
 }
 
 TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_2pins) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
@@ -700,13 +761,14 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_2pins)
     auto mesh_graph = MeshGraph(get_cluster(), galaxy_mesh_graph_desc_path.string());
 
     // Local mesh binding for single-host
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     }
 
     // Choose a real ASIC on this host and pin its (tray, location) to logical node (mesh 0, chip 0)
@@ -719,7 +781,13 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_2pins)
     };
 
     TopologyMapper topology_mapper_with_pins(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding, pins);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank,
+        pins);
 
     // Check that the potential mapped ASICs are correctly for the pinned ASICs
     std::vector<tt::tt_metal::AsicID> potential_mapped_asics;
@@ -749,13 +817,14 @@ TEST_F(TopologyMapperTest, PinningThrowsOnBadAsicPositionGalaxyMesh) {
 
     auto mesh_graph = MeshGraph(get_cluster(), galaxy_mesh_graph_desc_path.string());
 
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*get_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{0};
     } else {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{1};
+        bound_mesh_id = MeshId{0};
+        bound_host_rank = MeshHostRankId{1};
     }
 
     // Use an ASIC position that does not exist in this environment
@@ -770,7 +839,8 @@ TEST_F(TopologyMapperTest, PinningThrowsOnBadAsicPositionGalaxyMesh) {
             get_distributed_context(),
             mesh_graph,
             *physical_system_descriptor_,
-            local_mesh_binding,
+            bound_mesh_id,
+            bound_host_rank,
             pins_missing,
             std::chrono::duration<float>(10.0f)),
         std::exception);
@@ -782,6 +852,7 @@ class T3kTopologyMapperWithCustomMappingFixture
       public testing::WithParamInterface<std::tuple<std::string, std::vector<std::vector<EthCoord>>>> {};
 
 TEST_P(T3kTopologyMapperWithCustomMappingFixture, T3kMeshGraphWithCustomMapping) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     auto [mesh_graph_desc_path, mesh_graph_eth_coords] = GetParam();
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) / mesh_graph_desc_path;
@@ -798,15 +869,9 @@ TEST_P(T3kTopologyMapperWithCustomMappingFixture, T3kMeshGraphWithCustomMapping)
         mesh_ids_in_mapping.insert(fabric_node_id.mesh_id);
     }
 
-    // Create local mesh binding - use the first mesh ID found, or all meshes if multi-mesh
-    LocalMeshBinding local_mesh_binding;
-    if (mesh_ids_in_mapping.size() == 1) {
-        local_mesh_binding.mesh_ids = {*mesh_ids_in_mapping.begin()};
-    } else {
-        // For multi-mesh cases, bind to all meshes
-        local_mesh_binding.mesh_ids.assign(mesh_ids_in_mapping.begin(), mesh_ids_in_mapping.end());
-    }
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    // Bind to the lowest mesh ID in the mapping; the provided mapping covers every mesh.
+    MeshId bound_mesh_id = *std::min_element(mesh_ids_in_mapping.begin(), mesh_ids_in_mapping.end());
+    MeshHostRankId bound_host_rank{0};
 
     // Create TopologyMapper using the new constructor that skips discovery
     auto topology_mapper_with_mapping = TopologyMapper(
@@ -814,7 +879,8 @@ TEST_P(T3kTopologyMapperWithCustomMappingFixture, T3kMeshGraphWithCustomMapping)
         get_distributed_context(),
         mesh_graph,
         *physical_system_descriptor_,
-        local_mesh_binding,
+        bound_mesh_id,
+        bound_host_rank,
         logical_mesh_chip_id_to_physical_chip_id_mapping);
 
     // Verify that the mapper correctly uses the provided mapping for each mesh
@@ -899,9 +965,10 @@ INSTANTIATE_TEST_SUITE_P(
 
 // CPU-only host test: verifies mesh host rank correctness when using manual logical-to-physical
 // pinnings. The topology mapper must correctly use mesh graph host ranks for get_host_rank_for_chip
-// (preserving coordinate ranges) while get_local_host_rank returns local_mesh_binding.host_rank for
+// (preserving coordinate ranges) while get_local_host_rank returns the bound host rank for
 // the current host.
 TEST_F(TopologyMapperTest, T3kMeshGraphTestHostRankWithManualPinning) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_2x2_mesh_graph_descriptor.textproto";
@@ -920,16 +987,16 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestHostRankWithManualPinning) {
     auto logical_mesh_chip_id_to_physical_chip_id_mapping =
         fabric_router_tests::get_physical_chip_mapping_from_eth_coords_mapping(mesh_graph_eth_coords);
 
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {MeshId{0}};
-    local_mesh_binding.host_rank = MESH_HOST_RANK_UNSET;
+    const MeshId bound_mesh_id = MeshId{0};
+    const MeshHostRankId bound_host_rank = MESH_HOST_RANK_UNSET;
 
     auto topology_mapper = TopologyMapper(
         get_cluster(),
         get_distributed_context(),
         mesh_graph,
         *physical_system_descriptor_,
-        local_mesh_binding,
+        bound_mesh_id,
+        bound_host_rank,
         logical_mesh_chip_id_to_physical_chip_id_mapping);
 
     const MeshId mesh_id{0};
@@ -959,6 +1026,7 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestHostRankWithManualPinning) {
 }
 
 TEST_F(TopologyMapperTest, T3kMeshGraphTestFromPhysicalSystemDescriptor) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     // Test that TopologyMapper::generate_mesh_graph_from_physical_system_descriptor finds a valid
     // mesh shape that can be mapped to the physical topology
     FabricConfig fabric_config = FabricConfig::FABRIC_2D;
@@ -989,15 +1057,19 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestFromPhysicalSystemDescriptor) {
     }
 
     // Verify that the mesh graph can be used with TopologyMapper
-    LocalMeshBinding local_mesh_binding;
-    local_mesh_binding.mesh_ids = {mesh_id};
-    local_mesh_binding.host_rank = MeshHostRankId{0};
+    const MeshId bound_mesh_id = mesh_id;
+    const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
     // This should work without throwing since the mesh graph was generated
     // to match the physical topology
     EXPECT_NO_THROW({
         TopologyMapper topology_mapper(
-            get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+            get_cluster(),
+            get_distributed_context(),
+            mesh_graph,
+            *physical_system_descriptor_,
+            bound_mesh_id,
+            bound_host_rank);
         // Verify that mappings exist
         for (const auto& chip_id : chip_ids.values()) {
             FabricNodeId fabric_node_id(mesh_id, chip_id);
@@ -1026,25 +1098,31 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestFromPhysicalSystemDescriptor) {
 }
 
 TEST_F(TopologyMapperTest, ClosetBoxSuperpodRelaxedPolicyTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_superpod_mgd_relaxed_test.textproto";
 
     auto mesh_graph = MeshGraph(tt::tt_metal::ClusterType::GALAXY, galaxy_mesh_graph_desc_path.string());
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
+        bound_mesh_id = MeshId{0};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{1}};
+        bound_mesh_id = MeshId{1};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{2}};
+        bound_mesh_id = MeshId{2};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{3}};
+        bound_mesh_id = MeshId{3};
     }
 
     auto topology_mapper = TopologyMapper(
-        get_cluster(), get_distributed_context(), mesh_graph, *physical_system_descriptor_, local_mesh_binding);
+        get_cluster(),
+        get_distributed_context(),
+        mesh_graph,
+        *physical_system_descriptor_,
+        bound_mesh_id,
+        bound_host_rank);
 
     // Verify that the topology mapper was created successfully
     auto current_rank = *tt::tt_metal::MetalContext::instance().global_distributed_context().rank();
@@ -1105,16 +1183,16 @@ TEST_F(TopologyMapperTest, ClosetBoxSuperpodStrictInvalidPolicyTest) {
     EXPECT_FALSE(mesh_graph.is_inter_mesh_policy_relaxed())
         << "MeshGraph should correctly read STRICT policy from graph_topology";
 
-    // Create a local mesh binding for testing
-    LocalMeshBinding local_mesh_binding;
+    MeshId bound_mesh_id{0};
+    MeshHostRankId bound_host_rank{0};
     if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 0) {
-        local_mesh_binding.mesh_ids = {MeshId{0}};
+        bound_mesh_id = MeshId{0};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 1) {
-        local_mesh_binding.mesh_ids = {MeshId{1}};
+        bound_mesh_id = MeshId{1};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 2) {
-        local_mesh_binding.mesh_ids = {MeshId{2}};
+        bound_mesh_id = MeshId{2};
     } else if (*tt::tt_metal::MetalContext::instance().global_distributed_context().rank() == 3) {
-        local_mesh_binding.mesh_ids = {MeshId{3}};
+        bound_mesh_id = MeshId{3};
     }
 
     auto current_rank = *tt::tt_metal::MetalContext::instance().global_distributed_context().rank();
@@ -1141,7 +1219,8 @@ TEST_F(TopologyMapperTest, ClosetBoxSuperpodStrictInvalidPolicyTest) {
             get_distributed_context(),
             mesh_graph,
             *physical_system_descriptor_,
-            local_mesh_binding,
+            bound_mesh_id,
+            bound_host_rank,
             std::chrono::duration<float>(10.0f)),
         std::exception)
         << "TopologyMapper should throw with STRICT policy when mapping conditions are invalid (e.g., insufficient "

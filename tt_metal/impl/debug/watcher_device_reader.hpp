@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -13,8 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include <umd/device/soc_descriptor.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "debug_helpers.hpp"
 #include "impl/context/metal_env_impl.hpp"
 
@@ -63,6 +62,8 @@ private:
     std::map<HalProgrammableCoreType, EnableSymbolsInfo> symbols_info_cache_;
     // Consecutive polls that saw a partially written NOC sanitize record, per (core, noc).
     mutable std::map<std::pair<CoreCoord, int>, uint32_t> partial_sanitize_polls_;
+    // Consecutive polls that saw an assert record reported OK with non-sentinel fields, per core.
+    mutable std::map<CoreCoord, uint32_t> partial_assert_polls_;
 };
 
 }  // namespace tt::tt_metal

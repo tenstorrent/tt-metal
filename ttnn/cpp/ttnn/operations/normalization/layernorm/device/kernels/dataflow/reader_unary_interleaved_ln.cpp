@@ -40,6 +40,49 @@
 namespace generic = norm::kernel_util::generic;
 namespace layernorm_dataflow_utils = norm::layernorm::device::kernels::dataflow;
 
+#ifdef LN_PIPELINED_ROW_READ
+// RMSNorm on up to 8 Quasar cores: reads one row of Wt tiles into a buffer that holds the whole row. With more than
+// one block in the row, up to `depth` blocks are in flight: each block's reads carry their own transaction id and the
+// block is pushed once those land, so there is no DRAM round trip per block and no wait on the tile's other NoC
+// traffic. A one-block row reads as before.
+template <uint32_t block_size, bool pipelined, typename T, typename DFB>
+FORCE_INLINE void read_row(Noc& noc, DFB& dfb, const T& src, uint32_t tile_bytes, uint32_t first_page, uint32_t Wt) {
+    if constexpr (!pipelined) {
+        for (auto block : generic::blocks(Wt, block_size)) {
+            layernorm_dataflow_utils::read_block_to_dfb(noc, dfb, src, tile_bytes, first_page + block.start(), block);
+        }
+        return;
+    }
+    constexpr uint32_t depth = 4;
+    constexpr uint32_t trid_base = 1;
+    const uint32_t num_blocks = (Wt + block_size - 1) / block_size;
+    dfb.reserve_back(static_cast<uint16_t>(num_blocks * block_size));
+    uint32_t pushed_tiles = 0;
+    for (uint32_t b = 0; b < num_blocks + depth; ++b) {
+        if (b >= depth) {
+            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid_base + ((b - depth) % depth)});
+            dfb.push_back(static_cast<uint16_t>(block_size));
+            pushed_tiles += block_size;
+        }
+        if (b < num_blocks) {
+            const uint32_t trid = trid_base + (b % depth);
+            const uint32_t start = b * block_size;
+            const uint32_t end = start + block_size < Wt ? start + block_size : Wt;
+            for (uint32_t i = start; i < end; ++i) {
+                noc.async_read<NocOptions::TXN_ID>(
+                    src,
+                    dfb,
+                    tile_bytes,
+                    {.page_id = first_page + i},
+                    {.offset_bytes = (i - pushed_tiles) * tile_bytes},
+                    {.trid = trid});
+            }
+        }
+    }
+    noc_async_read_set_trid(0, noc.get_noc_id());
+}
+#endif
+
 void kernel_main() {
     const uint32_t NCHt = get_arg(args::NCHt);
     const uint32_t Wt = get_arg(args::Wt);
@@ -76,6 +119,9 @@ void kernel_main() {
 
     constexpr uint32_t TILE_H = tt::constants::TILE_HEIGHT;
     constexpr uint32_t TILE_W = tt::constants::TILE_WIDTH;
+#ifdef LN_PIPELINED_ROW_READ
+    constexpr bool pipelined_rows = W > block_size * TILE_W;
+#endif
 
 #ifdef TILIZE_IN
     // ROW_MAJOR path: input a is a row-major tensor.
@@ -108,6 +154,9 @@ void kernel_main() {
 
     // Generate constant tiles for layernorm compute
 #ifndef USE_WELFORD
+    // Kernel-scope object: on Quasar a DataflowBuffer drains when it goes out of scope, and compute
+    // pops the scaler only at the end of the kernel, so a helper-owned one would deadlock here.
+    DataflowBuffer dfb_scaler(dfb::scaler);
     {
         constexpr uint32_t partial_last_tile_cols = W % tt::constants::TILE_WIDTH;
         // Push count shared with the compute kernel's dfb_scaler pop count (issue #48487).
@@ -117,14 +166,14 @@ void kernel_main() {
             dfb::scaler,
             ckernel::PoolType::SUM,
             ckernel::ReduceDim::REDUCE_ROW,
-            dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
+            dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scaler);
 
         if constexpr (num_scaler_tiles == 2) {
             dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                 dfb::scaler,
                 ckernel::PoolType::SUM,
                 ckernel::ReduceDim::REDUCE_ROW,
-                dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(partial_last_tile_cols);
+                dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scaler, partial_last_tile_cols);
         }
     }
 #endif
@@ -151,6 +200,9 @@ void kernel_main() {
 #endif
 #else
         // TILE: read input a and b (if present) interleaved per block.
+#ifdef LN_PIPELINED_ROW_READ
+        read_row<block_size, pipelined_rows>(noc, dfb_in0, src_a, src0_page_bytes, curr_tile_row * Wt, Wt);
+#else
         for (auto block : generic::blocks(Wt, block_size)) {
             const uint32_t flat_offset = (curr_tile_row * Wt) + block.start();
             layernorm_dataflow_utils::read_block_to_dfb(noc, dfb_in0, src_a, src0_page_bytes, flat_offset, block);
@@ -163,16 +215,25 @@ void kernel_main() {
             // for welford reads. Absent when no alias is active; the duplicate push would then
             // double-count dfb_in0's semaphore.
 #ifdef WELFORD_FP32_ALIAS
-            dfb_x_welford.reserve_back(block.full_block_size());
-            dfb_x_welford.push_back(block.full_block_size());
+            dfb_x_welford.reserve_back(static_cast<uint16_t>(block.full_block_size()));
+            dfb_x_welford.push_back(static_cast<uint16_t>(block.full_block_size()));
 #endif
 #endif
         }
+#endif
 #endif
 
         // --- Gamma / beta (shared): read once at ncht == 0 ---
 #if defined FUSE_GAMMA || defined FUSE_BETA
         if (ncht == 0) {
+#ifdef LN_PIPELINED_ROW_READ
+#ifdef FUSE_GAMMA
+            read_row<block_size, pipelined_rows>(noc, dfb_gamma, addrg, gamma_tile_bytes, 0, Wt);
+#endif
+#ifdef FUSE_BETA
+            read_row<block_size, pipelined_rows>(noc, dfb_beta, addrb, beta_tile_bytes, 0, Wt);
+#endif
+#else
             for (auto block : generic::blocks(Wt, block_size)) {
 #ifdef FUSE_GAMMA
                 layernorm_dataflow_utils::read_block_to_dfb(
@@ -183,6 +244,7 @@ void kernel_main() {
                     noc, dfb_beta, addrb, beta_tile_bytes, block.start(), block);
 #endif
             }  // wt loop
+#endif
         }
 #endif
     }  // ncht loop

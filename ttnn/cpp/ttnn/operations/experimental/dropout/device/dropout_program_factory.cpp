@@ -8,11 +8,12 @@
 
 #include "dropout_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <internal/mesh_device.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
@@ -27,16 +28,16 @@ constexpr auto kComputeKernelPath =
 
 // Spec names. The kernels reach the DFBs as dfb::in0 / dfb::out and the tensors as
 // tensor::input / tensor::output.
-const tt::tt_metal::experimental::KernelSpecName kReader{"reader"};
-const tt::tt_metal::experimental::KernelSpecName kWriter{"writer"};
-const tt::tt_metal::experimental::KernelSpecName kComputeGroup1{"compute_g1"};
-const tt::tt_metal::experimental::KernelSpecName kComputeGroup2{"compute_g2"};
+const tt::tt_metal::KernelSpecName kReader{"reader"};
+const tt::tt_metal::KernelSpecName kWriter{"writer"};
+const tt::tt_metal::KernelSpecName kComputeGroup1{"compute_g1"};
+const tt::tt_metal::KernelSpecName kComputeGroup2{"compute_g2"};
 
-const tt::tt_metal::experimental::DFBSpecName kSrc0Dfb{"in0"};
-const tt::tt_metal::experimental::DFBSpecName kOutputDfb{"out"};
+const tt::tt_metal::DFBSpecName kSrc0Dfb{"in0"};
+const tt::tt_metal::DFBSpecName kOutputDfb{"out"};
 
-const tt::tt_metal::experimental::TensorParamName kInputTensor{"input"};
-const tt::tt_metal::experimental::TensorParamName kOutputTensor{"output"};
+const tt::tt_metal::TensorParamName kInputTensor{"input"};
+const tt::tt_metal::TensorParamName kOutputTensor{"output"};
 
 constexpr uint32_t kNumInputTiles = 2;
 constexpr uint32_t kNumOutputTiles = 2;
@@ -49,8 +50,9 @@ uint32_t per_device_seed(
     const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate,
     const ttnn::Tensor& input_tensor) {
     auto* device = input_tensor.device();
-    return args.seed +
-           (mesh_dispatch_coordinate.has_value() ? device->get_device(*mesh_dispatch_coordinate)->id() : device->id());
+    return args.seed + (mesh_dispatch_coordinate.has_value()
+                            ? tt::tt_metal::internal::get_device(*device, *mesh_dispatch_coordinate)->id()
+                            : device->id());
 }
 
 }  // namespace
@@ -62,31 +64,31 @@ using namespace tt::constants;
  *        used during runtime argument setup.
  */
 struct DropoutKernels {
-    tt::tt_metal::experimental::KernelSpec reader;
-    tt::tt_metal::experimental::KernelSpec writer;
-    tt::tt_metal::experimental::KernelSpec compute_group_1;
-    std::optional<tt::tt_metal::experimental::KernelSpec> compute_group_2;
+    tt::tt_metal::KernelSpec reader;
+    tt::tt_metal::KernelSpec writer;
+    tt::tt_metal::KernelSpec compute_group_1;
+    std::optional<tt::tt_metal::KernelSpec> compute_group_2;
 };
 
 /**
  *   Helper struct to hold the runtime arguments of every kernel in DropoutKernels.
  */
 struct DropoutKernelRunArgs {
-    tt::tt_metal::experimental::KernelRunArgs reader{.kernel = kReader};
-    tt::tt_metal::experimental::KernelRunArgs writer{.kernel = kWriter};
-    tt::tt_metal::experimental::KernelRunArgs compute_group_1{.kernel = kComputeGroup1};
-    std::optional<tt::tt_metal::experimental::KernelRunArgs> compute_group_2;
+    tt::tt_metal::KernelRunArgs reader{.kernel = kReader};
+    tt::tt_metal::KernelRunArgs writer{.kernel = kWriter};
+    tt::tt_metal::KernelRunArgs compute_group_1{.kernel = kComputeGroup1};
+    std::optional<tt::tt_metal::KernelRunArgs> compute_group_2;
 };
 
 /**
  *   Create and configure a dataflow buffer spec.
  */
-inline tt::tt_metal::experimental::DataflowBufferSpec create_dataflow_buffer(
-    const tt::tt_metal::experimental::DFBSpecName& dfb_name,
+inline tt::tt_metal::DataflowBufferSpec create_dataflow_buffer(
+    const tt::tt_metal::DFBSpecName& dfb_name,
     tt::DataFormat data_format,
     uint32_t single_tile_size,
     uint32_t num_tiles) {
-    using namespace tt::tt_metal::experimental;
+    using namespace tt::tt_metal;
 
     return DataflowBufferSpec{
         .unique_id = dfb_name,
@@ -99,8 +101,8 @@ inline tt::tt_metal::experimental::DataflowBufferSpec create_dataflow_buffer(
 /**
  *   Create a reader kernel spec.
  */
-inline tt::tt_metal::experimental::KernelSpec create_reader_kernel(std::string_view kernel_path) {
-    using namespace tt::tt_metal::experimental;
+inline tt::tt_metal::KernelSpec create_reader_kernel(std::string_view kernel_path) {
+    using namespace tt::tt_metal;
 
     return KernelSpec{
         .unique_id = kReader,
@@ -128,8 +130,8 @@ inline tt::tt_metal::experimental::KernelSpec create_reader_kernel(std::string_v
 /**
  *   Create a writer kernel spec.
  */
-inline tt::tt_metal::experimental::KernelSpec create_writer_kernel(std::string_view kernel_path) {
-    using namespace tt::tt_metal::experimental;
+inline tt::tt_metal::KernelSpec create_writer_kernel(std::string_view kernel_path) {
+    using namespace tt::tt_metal;
 
     return KernelSpec{
         .unique_id = kWriter,
@@ -157,12 +159,12 @@ inline tt::tt_metal::experimental::KernelSpec create_writer_kernel(std::string_v
 /**
  * Create a compute kernel spec (for dropout) with the given compile-time arguments.
  */
-inline tt::tt_metal::experimental::KernelSpec create_compute_kernel(
-    const tt::tt_metal::experimental::KernelSpecName& unique_id,
-    tt::tt_metal::experimental::KernelSpec::CompileTimeArgs&& compile_time_args,
+inline tt::tt_metal::KernelSpec create_compute_kernel(
+    const tt::tt_metal::KernelSpecName& unique_id,
+    tt::tt_metal::KernelSpec::CompileTimeArgs&& compile_time_args,
     std::string_view kernel_path,
     bool math_approx_mode) {
-    using namespace tt::tt_metal::experimental;
+    using namespace tt::tt_metal;
 
     return KernelSpec{
         .unique_id = unique_id,
@@ -182,7 +184,7 @@ inline tt::tt_metal::experimental::KernelSpec create_compute_kernel(
                 },
             },
         .compile_time_args = std::move(compile_time_args),
-        .runtime_arg_schema = {.runtime_arg_names = {"seed"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_tile"}, .common_runtime_arg_names = {"seed"}},
         .hw_config =
             ComputeHardwareConfig{
                 .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
@@ -228,9 +230,7 @@ struct DropoutCoreWork {
     bool in_group_1 = false;  // otherwise in core_group_2
 };
 
-// Walks the cores in the exact order create_program_artifacts emits runtime args for them. Shared with
-// override_runtime_arguments so the per-core layout the cache-hit patch writes cannot drift from the
-// one the cache-miss build baked.
+// Walks the cores in the order the input's tiles are split over them.
 template <typename Fn>
 void for_each_dropout_core(const DropoutCoreSplit& split, const Fn& fn) {
     for (uint32_t i = 0, num_tiles_written = 0; i < split.num_cores; i++) {
@@ -254,15 +254,23 @@ void for_each_dropout_core(const DropoutCoreSplit& split, const Fn& fn) {
  *        for each core in the grid.
  */
 inline void assign_per_core_runtime_args(DropoutKernelRunArgs& run_args, const DropoutCoreSplit& split, uint32_t seed) {
-    using namespace tt::tt_metal::experimental;
+    using namespace tt::tt_metal;
+
+    run_args.compute_group_1.common_runtime_arg_values = {{"seed", seed}};
+    if (run_args.compute_group_2.has_value()) {
+        run_args.compute_group_2->common_runtime_arg_values = {{"seed", seed}};
+    }
 
     for_each_dropout_core(split, [&](const DropoutCoreWork& work) {
-        // Compute kernel: (seed)
+        // Compute kernel: (start_tile). Every core keys the same stream, so a tile's mask depends only on the seed
+        // and the tile's index, not on the work split.
         if (work.in_group_1) {
-            AddRuntimeArgsForNode(run_args.compute_group_1.runtime_arg_values, work.core, {{"seed", seed}});
+            AddRuntimeArgsForNode(
+                run_args.compute_group_1.runtime_arg_values, work.core, {{"start_tile", work.tile_offset}});
         } else {
             TT_FATAL(run_args.compute_group_2.has_value(), "Core group 2 descriptor should be present");
-            AddRuntimeArgsForNode(run_args.compute_group_2->runtime_arg_values, work.core, {{"seed", seed}});
+            AddRuntimeArgsForNode(
+                run_args.compute_group_2->runtime_arg_values, work.core, {{"start_tile", work.tile_offset}});
         }
 
         // Reader kernel: (number_of_tiles, offset_in_tiles).  src/dst reach the kernels as the input /
@@ -287,11 +295,36 @@ inline void assign_per_core_runtime_args(DropoutKernelRunArgs& run_args, const D
     });
 }
 
+// The compute kernels' seed: the only run arg in which the devices of a mesh, or two dispatches, differ.
+tt::tt_metal::ProgramRunArgs seed_run_args(bool has_compute_group_2, uint32_t seed) {
+    using namespace tt::tt_metal;
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(
+        KernelRunArgs{.kernel = kComputeGroup1, .common_runtime_arg_values = {{"seed", seed}}});
+    if (has_compute_group_2) {
+        run_args.kernel_run_args.push_back(
+            KernelRunArgs{.kernel = kComputeGroup2, .common_runtime_arg_values = {{"seed", seed}}});
+    }
+    return run_args;
+}
+
+// Every device of `range` with its seed.
+std::vector<ttnn::device_operation::DeviceRunArgs> per_device_seed_run_args(
+    const DropoutParams& args, const Tensor& input, const ttnn::MeshCoordinateRange& range) {
+    const bool has_compute_group_2 = !dropout_core_split(input).core_group_2.ranges().empty();
+    std::vector<ttnn::device_operation::DeviceRunArgs> per_device;
+    for (const auto& coord : range) {
+        per_device.push_back(
+            {.device = coord, .values = seed_run_args(has_compute_group_2, per_device_seed(args, coord, input))});
+    }
+    return per_device;
+}
+
 ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_artifacts(
     const DropoutParams& args, const DropoutInputs& tensor_args, Tensor& output) {
     using namespace tt;
     using namespace tt::tt_metal;
-    using namespace tt::tt_metal::experimental;
 
     // -------------------------------------------------------------------------
     // 1) Setup device, data formats, tile sizes, and compute split
@@ -304,7 +337,7 @@ ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_a
     uint32_t single_tile_size_in = tt::tile_size(data_fmt_in);
     uint32_t single_tile_size_out = tt::tile_size(data_fmt_out);
 
-    // Kept whole so it can be handed to for_each_dropout_core, the walk shared with the cache-hit patch.
+    // Kept whole so it can be handed to for_each_dropout_core.
     const auto split = dropout_core_split(input);
     const auto& core_group_1 = split.core_group_1;
     const auto& core_group_2 = split.core_group_2;
@@ -333,6 +366,7 @@ ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_a
     uint32_t uscale = std::bit_cast<uint32_t>(args.scale);
 
     // Convert probability (args.prob) to integer representation
+    // An element drops when its 31-bit draw is below prob_int; dropout_keyed_tile takes INT_MAX as probability 1.
     uint32_t prob_int = static_cast<uint32_t>(static_cast<double>(INT_MAX) * args.prob);
 
     // Group 1 compile-time arguments
@@ -431,27 +465,27 @@ ttnn::device_operation::MeshWorkloadArtifacts DropoutMeshWorkloadFactory::create
     Tensor& output,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     TT_ASSERT(args.use_per_device_seed, "DropoutMeshWorkloadFactory should only be used if per-device seed is used.");
-    // One program per coordinate: each device's program has its own seed.
     ttnn::device_operation::MeshWorkloadArtifacts artifacts;
-    for (const auto& coord : tensor_coords.coords()) {
+    for (const auto& range : tensor_coords.ranges()) {
         DropoutParams effective_args = args;
-        effective_args.seed = per_device_seed(args, coord, tensor_args.input);
-        auto per_coord = DropoutProgramFactory::create_program_artifacts(effective_args, tensor_args, output);
+        effective_args.seed = per_device_seed(args, range.start_coord(), tensor_args.input);
+        auto program = DropoutProgramFactory::create_program_artifacts(effective_args, tensor_args, output);
         artifacts.programs.push_back({
-            .range = ttnn::MeshCoordinateRange(coord),
-            .spec = std::move(per_coord.spec),
-            .run_params = std::move(per_coord.run_params),
+            .range = range,
+            .spec = std::move(program.spec),
+            .run_params = std::move(program.run_params),
+            .per_device_run_params = per_device_seed_run_args(args, tensor_args.input, range),
         });
     }
     return artifacts;
 }
 
-tt::tt_metal::experimental::ProgramRunArgs DropoutProgramFactory::override_runtime_arguments(
+tt::tt_metal::ProgramRunArgs DropoutProgramFactory::override_runtime_arguments(
     const DropoutParams& operation_attributes,
     const DropoutInputs& tensor_args,
     Tensor& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    using namespace tt::tt_metal::experimental;
+    using namespace tt::tt_metal;
 
     const auto& input = tensor_args.input;
 
@@ -462,63 +496,28 @@ tt::tt_metal::experimental::ProgramRunArgs DropoutProgramFactory::override_runti
                               ? per_device_seed(operation_attributes, mesh_dispatch_coordinate, input)
                               : operation_attributes.seed;
 
+    // The per-core tile counts and offsets derive from the input spec and the compute grid, both fixed on a cache
+    // hit, so the program keeps them. Both DFBs are program-local, so there is no DFB address to re-point either.
+    ProgramRunArgs run_args = seed_run_args(!dropout_core_split(input).core_group_2.ranges().empty(), seed);
+
     // override_runtime_arguments supersedes the framework's tensor-binding refresh, so both tensor
     // bindings are ours to re-supply. Each comes from its own tensor, which is what makes the in-place
     // case (input == output, so both bindings name the same tensor) correct.
-    ProgramRunArgs run_args;
     run_args.tensor_args.emplace(kInputTensor, input.mesh_tensor());
     run_args.tensor_args.emplace(kOutputTensor, tensor_return_value.mesh_tensor());
-
-    // Everything else the build emitted (tile counts/offsets) derives from the input spec and the
-    // compute grid, both fixed on a cache hit; rewritten anyway since the shared walk already has them.
-    // Both DFBs are program-local (not borrowed from a tensor), so there is no DFB address to re-point.
-    const DropoutCoreSplit split = dropout_core_split(input);
-    const bool has_compute_group_2 = !split.core_group_2.ranges().empty();
-    KernelRunArgs reader_run_args{.kernel = kReader};
-    KernelRunArgs writer_run_args{.kernel = kWriter};
-    KernelRunArgs compute_group_1_run_args{.kernel = kComputeGroup1};
-    KernelRunArgs compute_group_2_run_args{.kernel = kComputeGroup2};
-
-    for_each_dropout_core(split, [&](const DropoutCoreWork& work) {
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            work.core,
-            {
-                {"num_tiles", work.num_tiles},
-                {"start_id", work.tile_offset},
-            });
-
-        AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            work.core,
-            {
-                {"num_tiles", work.num_tiles},
-                {"start_id", work.tile_offset},
-            });
-
-        TT_FATAL(work.in_group_1 || has_compute_group_2, "Core group 2 kernel should be present");
-        auto& compute_run_args = work.in_group_1 ? compute_group_1_run_args : compute_group_2_run_args;
-        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, work.core, {{"seed", seed}});
-    });
-
-    run_args.kernel_run_args = {
-        std::move(reader_run_args),
-        std::move(writer_run_args),
-        std::move(compute_group_1_run_args),
-    };
-    if (has_compute_group_2) {
-        run_args.kernel_run_args.push_back(std::move(compute_group_2_run_args));
-    }
     return run_args;
 }
 
-tt::tt_metal::experimental::ProgramRunArgs DropoutMeshWorkloadFactory::override_runtime_arguments(
+ttnn::device_operation::RangeRunArgs DropoutMeshWorkloadFactory::override_runtime_arguments(
     const DropoutParams& operation_attributes,
     const DropoutInputs& tensor_args,
     Tensor& tensor_return_value,
     const ttnn::MeshCoordinateRange& range) {
-    return DropoutProgramFactory::override_runtime_arguments(
-        operation_attributes, tensor_args, tensor_return_value, range.start_coord());
+    return {
+        .base = DropoutProgramFactory::override_runtime_arguments(
+            operation_attributes, tensor_args, tensor_return_value, range.start_coord()),
+        .per_device = per_device_seed_run_args(operation_attributes, tensor_args.input, range),
+    };
 }
 
 }  // namespace ttnn::experimental::prim

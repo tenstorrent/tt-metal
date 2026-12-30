@@ -68,18 +68,32 @@ def test_group_norm_stable_stats_translation_stability(device, base, amplitude):
     assert pcc > 0.9995
 
 
+# (H*W, grid_y, grid_x, num_groups); grid_y == 1 is height-sharded, otherwise block-sharded. The multi-core
+# cases split H*W across grid_x cores, so the receiver kernels merge per-core statistics.
+FP32_LARGE_OFFSET_SHARDED_CASES = [
+    pytest.param(256, 1, 1, 1, id="1x1-G1"),
+    pytest.param(256, 1, 1, 16, id="1x1-G16"),
+    # 1x8 height-sharded takes at most 16 groups per core.
+    pytest.param(1024, 1, 8, 16, id="1x8-G16"),
+    pytest.param(1024, 4, 4, 32, id="4x4-G32"),
+    pytest.param(1024, 8, 8, 32, id="8x8-G32"),
+]
+
+
 @pytest.mark.parametrize("has_affine", [False, True], ids=["plain", "affine"])
-@pytest.mark.parametrize("num_groups", [1, 16])
+@pytest.mark.parametrize("HW, grid_y, grid_x, num_groups", FP32_LARGE_OFFSET_SHARDED_CASES)
 @pytest.mark.parametrize(
     "constant",
     [None, 1e38, -1e38, 1e-37, -1e-37],
     ids=["offset", "large_positive", "large_negative", "small_positive", "small_negative"],
 )
-def test_group_norm_sharded_fp32_large_offset(device, has_affine, num_groups, constant):
+def test_group_norm_sharded_fp32_large_offset(device, HW, grid_y, grid_x, num_groups, has_affine, constant):
     """Sharded FP32 normalization must retain low-order input variation."""
+    if device.core_grid.y < grid_y or device.core_grid.x < grid_x:
+        pytest.skip(f"device grid too small for {grid_y}x{grid_x}")
     torch.manual_seed(7)
-    N, C, H, W = 1, 256, 1, 256
-    grid = ttnn.CoreGrid(y=1, x=1)
+    N, C, H, W = 1, 256, 1, HW
+    grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
     x = 1_000_000.0 + 128.0 * (torch.rand((N, C, H, W), dtype=torch.float32) - 0.5)
     if constant is not None:
         x.fill_(constant)
@@ -91,9 +105,15 @@ def test_group_norm_sharded_fp32_large_offset(device, has_affine, num_groups, co
         bias = bias.to(torch.bfloat16).to(torch.float32)
     if constant is None:
         reference = (
-            torch.nn.functional.group_norm(x, num_groups, weight=weight, bias=bias)
+            torch.nn.functional.group_norm(
+                x.double(),
+                num_groups,
+                weight=weight.double() if has_affine else None,
+                bias=bias.double() if has_affine else None,
+            )
             .permute(0, 2, 3, 1)
             .reshape(N, 1, H * W, C)
+            .float()
         )
     else:
         # The analytical result avoids overflow in the CPU reference too.
@@ -133,10 +153,10 @@ def test_group_norm_sharded_fp32_large_offset(device, has_affine, num_groups, co
         )
     else:
         gamma = beta = None
-    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
-    shard_spec = ttnn.ShardSpec(shard_grid, (H * W, C), ttnn.ShardOrientation.COL_MAJOR)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (H * W // grid.x, C // grid.y), ttnn.ShardOrientation.COL_MAJOR)
     memory_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED if grid.y == 1 else ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.BufferType.L1,
         shard_spec,
     )

@@ -24,6 +24,7 @@ _M_SIZES = [pytest.param((1, 1, seq, U.INTERMEDIATE), id=f"prefill-seq{seq}") fo
 ]
 
 
+@U.xfail_on_quasar("ttnn.mul has no Quasar port yet; prototype_ops/test_mul.py covers the Quasar copy")
 @U.with_default_mesh()
 @pytest.mark.parametrize("shape", _M_SIZES)
 def test_mul_silu_gate(ttnn_mesh_device, reset_seeds, shape):

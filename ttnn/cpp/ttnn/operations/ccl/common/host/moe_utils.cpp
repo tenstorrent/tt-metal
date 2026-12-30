@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 
 namespace ttnn::operations::ccl::common {
 
@@ -94,6 +97,37 @@ uint32_t get_linearized_index(const ttnn::MeshCoordinate& mesh_coordinate, const
     return (mesh_coordinate[0] * mesh_view.num_cols()) + mesh_coordinate[1];
 }
 
+tt::tt_metal::experimental::FabricTargets get_fabric_targets(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    const std::vector<tt::tt_fabric::FabricNodeId>& peers) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets(peers);
+    }
+    tt::tt_metal::experimental::Fabric1DTargets directions;
+    directions.reserve(peers.size());
+    for (const auto& peer : peers) {
+        std::optional<RoutingDirection> found;
+        for (const auto direction :
+             {RoutingDirection::N,
+              RoutingDirection::S,
+              RoutingDirection::E,
+              RoutingDirection::W,
+              RoutingDirection::Z}) {
+            const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+            const auto it = neighbours.find(*peer.mesh_id);
+            if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+                found = direction;
+                break;
+            }
+        }
+        TT_FATAL(found.has_value(), "Could not find any forwarding direction from {} to {}", self, peer);
+        directions.push_back(*found);
+    }
+    return directions;
+}
+
 size_t get_num_links(const tt::tt_metal::distributed::MeshDevice& mesh_device, std::optional<size_t> cluster_axis) {
     const auto mesh_shape = mesh_device.get_view().shape();
 
@@ -119,7 +153,11 @@ size_t get_num_links(const tt::tt_metal::distributed::MeshDevice& mesh_device, s
     }
 
     if (!num_links.has_value()) {
-        log_warning(tt::LogOp, "Failed to discover available ethernet links; falling back to 1 link");
+        // This runs on every op invocation, so warn once per process to keep serving logs readable.
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            log_warning(tt::LogOp, "Failed to discover available ethernet links; falling back to 1 link");
+        });
         return 1;
     }
     log_debug(tt::LogOp, "num_links: {}", *num_links);

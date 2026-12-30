@@ -33,6 +33,7 @@ import pytest
 from fixture_paths import (
     FIXTURE_ROOT,
     cpp_source,
+    harness_python_root,
     helpers_tree,
     llk_python_tests,
     shadowed_include_dirs,
@@ -111,6 +112,11 @@ CONTRACT_SURFACES = {
             "wormhole_only",
         }
     ),
+}
+CONTRACT_SURFACES[(1, 1)] = CONTRACT_SURFACES[(1, 0)] | {
+    "ApproximationMode",
+    "MathOperation",
+    "StimuliSpec",
 }
 
 
@@ -412,7 +418,7 @@ def test_helpers_resolves_to_the_harness_not_a_local_shadow():
     import helpers
     import helpers.golden_generators as goldens_mod
 
-    assert Path(helpers.__file__).resolve().is_relative_to(llk_python_tests())
+    assert Path(helpers.__file__).resolve().is_relative_to(harness_python_root())
     assert goldens_mod.golden_registry is golden_registry
 
 
@@ -444,7 +450,7 @@ def test_register_golden_is_the_harness_decorator():
     assert (
         Path(register_golden.__code__.co_filename)
         .resolve()
-        .is_relative_to(llk_python_tests() / "helpers")
+        .is_relative_to(harness_python_root() / "helpers")
     )
     assert goldens.DataCopyGolden in golden_registry, "in-tree goldens still resolve"
 
@@ -513,6 +519,10 @@ def test_out_of_tree_driver_compiles():
     Under ``--compile-producer`` the harness compiles and then skips, which is
     what makes this runnable in CI with no silicon attached.
     """
+    if not (Path(__file__).resolve().parents[4] / "hw" / "inc").is_dir():
+        pytest.skip(
+            "tt-metal hw/inc is absent; the driver includes ckernel.h from that tree"
+        )
     configuration = _compilable_variant()
 
     # The compile is the assertion, so this calls ``prepare()`` rather than

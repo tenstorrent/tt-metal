@@ -119,7 +119,6 @@ def test_sdpa_decode(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, single
     "b, nh, nkv, s, d, grid_size, cur_pos_tensor",
     ([2, 20, 20, 512, 64, (8, 8), True],),  # Whisper-large (nh not multiple of 32; grid must give num_cores/b <= nkv)
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_non_tile_aligned_heads(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, cur_pos_tensor):
     """Regression test for models with num_heads not a multiple of 32 (e.g. Whisper-large with 20 heads).
 
@@ -132,6 +131,39 @@ def test_sdpa_decode_non_tile_aligned_heads(device, b, nh, nkv, s, d, dtype, gri
     run_test_sdpa_decode_single_iter(
         device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, cur_pos_tensor, sharded_in=False, sharded_out=False
     )
+
+
+def test_sdpa_decode_default_scale_unaligned_head_dim(device):
+    torch.manual_seed(0)
+    b, nh, nkv, s, d, cur_pos = 1, 8, 1, 256, 80, 200
+    Q = torch.randn(1, b, nh, d) * 2
+    K = torch.randn(b, nkv, s, d) * 2
+    V = torch.randn(b, nkv, s, d)
+    K_slice = K[:, :, : cur_pos + 1].repeat_interleave(nh // nkv, dim=1)
+    V_slice = V[:, :, : cur_pos + 1].repeat_interleave(nh // nkv, dim=1)
+    expected = torch.nn.functional.scaled_dot_product_attention(Q.permute(1, 2, 0, 3), K_slice, V_slice)
+    expected = expected.permute(2, 0, 1, 3)
+
+    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=(8, 8), q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False
+    )
+    tt_out = ttnn.transformer.scaled_dot_product_attention_decode(
+        to_tt(Q), to_tt(K), to_tt(V), cur_pos=[cur_pos] * b, is_causal=True, program_config=program_config
+    )
+    actual = ttnn.to_torch(tt_out)[:, :, :nh, :d]
+    tt_out_explicit = ttnn.transformer.scaled_dot_product_attention_decode(
+        to_tt(Q),
+        to_tt(K),
+        to_tt(V),
+        cur_pos=[cur_pos] * b,
+        is_causal=True,
+        scale=1 / math.sqrt(d),
+        program_config=program_config,
+    )
+
+    assert torch.equal(actual, ttnn.to_torch(tt_out_explicit)[:, :, :nh, :d])
+    assert_with_pcc(expected, actual, 0.999)
 
 
 @pytest.mark.parametrize(
@@ -286,7 +318,6 @@ def test_sdpa_decode_paged_attention(
     ],
     ids=["blackhole_b32_nkv8"],
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_kv_head_core_divisibility(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype):
     """Regression test for github.com/tenstorrent/tt-metal/issues/40978.
 
@@ -476,7 +507,6 @@ def test_sdpa_decode_program_cache(device, b, nh, nkv, s, d, dtype, reset_seeds)
     ],
 )
 @pytest.mark.parametrize("cur_pos_tensor", [True], ids=["cur_pos_tensor"])
-@pytest.mark.timeout(120)
 def test_sdpa_decode_sliding_window(
     device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sliding_window_size, cur_pos_tensor
 ):
@@ -550,34 +580,21 @@ def test_sdpa_decode_broadcast_mask_batch(device, b, nh, nkv, s, d, dtype, grid_
     )
 
 
-def test_sdpa_decode_default_scale_unaligned_head_dim(device):
-    torch.manual_seed(0)
-    b, nh, nkv, s, d, cur_pos = 1, 8, 1, 256, 80, 200
-    Q = torch.randn(1, b, nh, d) * 2
-    K = torch.randn(b, nkv, s, d) * 2
-    V = torch.randn(b, nkv, s, d)
-    K_slice = K[:, :, : cur_pos + 1].repeat_interleave(nh // nkv, dim=1)
-    V_slice = V[:, :, : cur_pos + 1].repeat_interleave(nh // nkv, dim=1)
-    expected = torch.nn.functional.scaled_dot_product_attention(Q.permute(1, 2, 0, 3), K_slice, V_slice)
-    expected = expected.permute(2, 0, 1, 3)
-
-    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=(8, 8), q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False
+@pytest.mark.parametrize("d", [384], ids=["d384"])
+def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
+    # head_dim / 32 = 12 tiles is not a multiple of the 8-tile half-sync dest, exercising the output subblock split.
+    run_test_sdpa_decode_single_iter(
+        device,
+        1,
+        8,
+        1,
+        2048,
+        d,
+        ttnn.bfloat8_b,
+        (8, 4),
+        ttnn.bfloat16,
+        cur_pos_tensor=False,
+        sharded_in=False,
+        sharded_out=False,
+        override_k_chunk_size=128,
     )
-    tt_out = ttnn.transformer.scaled_dot_product_attention_decode(
-        to_tt(Q), to_tt(K), to_tt(V), cur_pos=[cur_pos] * b, is_causal=True, program_config=program_config
-    )
-    actual = ttnn.to_torch(tt_out)[:, :, :nh, :d]
-    tt_out_explicit = ttnn.transformer.scaled_dot_product_attention_decode(
-        to_tt(Q),
-        to_tt(K),
-        to_tt(V),
-        cur_pos=[cur_pos] * b,
-        is_causal=True,
-        scale=1 / math.sqrt(d),
-        program_config=program_config,
-    )
-
-    assert torch.equal(actual, ttnn.to_torch(tt_out_explicit)[:, :, :nh, :d])
-    assert_with_pcc(expected, actual, 0.999)

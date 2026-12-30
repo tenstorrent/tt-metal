@@ -2,138 +2,75 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Experimental extensions of the command list API (tt-metalium/execution/command_list.hpp).
+
 #pragma once
 
-#include <cstdint>
-#include <memory>
+#include <functional>
+#include <string>
+#include <vector>
 
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-
-// Experimental and subject to change: this header carries no API-stability guarantee.
+#include <tt-metalium/experimental/metal2_host_api/advanced_options.hpp>
+#include <tt-metalium/experimental/metal2_host_api/prefetcher_pipe_parameter.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/utils/table.hpp>
+#include <tt_stl/strong_type.hpp>
 
 namespace tt::tt_metal::experimental {
 
-using distributed::MeshCommandQueue;
-using distributed::MeshDevice;
-using distributed::MeshWorkload;
-
-class CommandList;
-namespace detail {
-class CommandListBuilderImpl;
-}
+using CmdListPrefetcherPipeArgName = ttsl::StrongType<std::string, struct CmdListPrefetcherPipeArgNameTag>;
 
 /**
- * @brief Records MeshWorkloads for later replay.
- * Only one active builder may exist per MeshDevice.
+ * @brief Links a command list PrefetcherPipe parameter to a PrefetcherPipeParameter of a recorded program.
+ * The parameter must be bound by Program::set_program_run_args() before the workload is recorded.
  */
-class CommandListBuilder {
-public:
-    /**
-     * @brief Captures the active sub-device manager.
-     * add() and build() require that manager to be active.
-     *
-     * @param device Mesh device to record workloads on.
-     */
-    explicit CommandListBuilder(MeshDevice& device);
-
-    CommandListBuilder(const CommandListBuilder&) = delete;
-    CommandListBuilder& operator=(const CommandListBuilder&) = delete;
-    CommandListBuilder(CommandListBuilder&&) noexcept;
-    CommandListBuilder& operator=(CommandListBuilder&&) noexcept;
-    ~CommandListBuilder();
-
-    /**
-     * @brief Records one workload without launching it.
-     * Compiles the workload and uploads any required kernel binaries through the current thread's command queue.
-     *
-     * @param workload Workload to record.
-     */
-    void add(MeshWorkload& workload);
-
-    /**
-     * @brief Builds an independent command list bound to @p cq.
-     * User allocations are not retained. Replay uses the raw device addresses encoded in the recorded commands.
-     *
-     * @param cq Command queue the resulting list is bound to.
-     * @return Move-only handle to the recorded command list.
-     */
-    CommandList build(MeshCommandQueue& cq) const;
-
-    /**
-     * @brief Mesh device this builder records on.
-     */
-    MeshDevice& device() const;
-
-    /**
-     * @brief Clears all recorded workloads.
-     */
-    void clear();
-
-    /**
-     * @brief Releases the active-builder reservation and invalidates the builder.
-     * Repeated calls have no effect.
-     */
-    void deallocate();
-
-private:
-    std::unique_ptr<detail::CommandListBuilderImpl> impl_;
+struct CmdListPrefetcherPipeArgInfo {
+    // Program in the workload passed to CommandListBuilder::add(). Only needs to outlive that call.
+    std::reference_wrapper<const Program> program;
+    // PrefetcherPipeParameter of program whose pipe addresses are patched.
+    PrefetcherPipeParamName param_name;
 };
 
 /**
- * @brief Move-only handle to a replayable command list stored in device DRAM.
- * Destruction releases its device resources.
+ * @brief Experimental fields of CmdListParameters.
  */
-class CommandList {
-public:
-    CommandList(const CommandList&) = delete;
-    CommandList& operator=(const CommandList&) = delete;
-    CommandList(CommandList&&) noexcept;
-    CommandList& operator=(CommandList&&) noexcept;
-    ~CommandList();
-
-    /**
-     * @brief Mesh device this command list was built for.
-     */
-    MeshDevice& device() const;
-
-    /**
-     * @brief Command-queue id this list is bound to.
-     */
-    uint8_t cq_id() const;
-
-    /**
-     * @brief Releases device resources and invalidates the handle.
-     * Repeated calls have no effect.
-     */
-    void deallocate();
-
-private:
-    friend class detail::CommandListBuilderImpl;
-    friend void EnqueueCommandList(MeshCommandQueue& cq, CommandList& command_list, bool blocking);
-
-    /**
-     * @brief Replays on the command queue used by build().
-     * Use EnqueueCommandList() to replay a command list.
-     * The recorded sub-device manager must be active.
-     *
-     * @param blocking If true, waits for completion.
-     */
-    void replay(bool blocking) const;
-
-    class Impl;
-    explicit CommandList(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+struct CmdListAdvancedParameters {
+    Table<CmdListPrefetcherPipeArgName, std::vector<CmdListPrefetcherPipeArgInfo>> prefetcher_pipe_parameters;
 };
 
 /**
- * @brief Replays @p command_list on @p cq.
- * @p cq must match the device and queue used to build the list.
+ * @brief Experimental fields of CmdListArgPatch.
  *
- * @param cq Command queue to replay on.
- * @param command_list Command list to replay.
- * @param blocking If true, waits for completion.
+ * CommandList::update_args() moves each named PrefetcherPipe parameter to the given pipe. A rejected call throws and
+ * leaves the list on its pipes.
+ *
+ * What moves:
+ * - Only the named parameters. Every other recorded program stays on its pipe, by design.
+ * - The recorded Tensor prefetcher requests on a moved parameter's pipe. They have no parameter of their own.
+ *
+ * Checks, all in update_args():
+ * 1. The new pipe has the recorded pipe's sender, receivers, ring size, entry size and credit lanes.
+ * 2. Pipes that share an address in a recorded program (one space or relay DFB) are all command-list parameters and
+ *    move in the same call, to pipes that share that address too.
+ * 3. No pipe is left with one side only. For each recorded sender (a program or a Tensor prefetcher request): if the
+ *    pipe it was on before the call had a receiver in this list, the pipe it is on after the call must have a
+ *    receiver in this list. The same holds for each recorded receiver and a sender. Any sender or receiver in this
+ *    list satisfies this, not only the one it was recorded with. Without this check the replay would hang. It covers
+ *    every recorded program, command-list parameter or not.
+ *
+ * Check 3 does NOT require a sender and a receiver to stay together. Example: a list records sender A and receiver B
+ * on pipe P, and sender C and receiver D on pipe Q.
+ * - Rejected: move only A to P2. B stays on P with no sender, and A is on P2 with no receiver.
+ * - Accepted: move A and B to P2.
+ * - Accepted: move A and D to P2, and C and B to Q2. The pairs changed, and every pipe still has both sides.
+ *
+ * Allowed:
+ * - Rerouting, as in the last example. Check 1 still applies to each new pipe.
+ * - A list that holds one side of a pipe, with the other side run outside it. Check 3 does not apply to that side:
+ *   the list cannot see the other one, so the caller keeps the two on the same pipe.
  */
-void EnqueueCommandList(MeshCommandQueue& cq, CommandList& command_list, bool blocking);
+struct CmdListAdvancedArgPatch {
+    Table<CmdListPrefetcherPipeArgName, PrefetcherPipeArgument> prefetcher_pipe_args;
+};
 
 }  // namespace tt::tt_metal::experimental

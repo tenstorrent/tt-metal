@@ -26,8 +26,7 @@ x 4 tile-cols (16 tiles); [1,2,1,128] = 2 (N*C) batch/channel slabs x one (padde
 
 Run on the Quasar simulator:
     unset TT_METAL_DISABLE_SFPLOADMACRO
-    TT_METAL_SIMULATOR=<path>/libttsim.so TT_SIMULATOR_LOCALHOST=1 ARCH_NAME=quasar CHIP_ARCH=quasar \
-        TT_METAL_SLOW_DISPATCH_MODE=1 \
+    TT_METAL_SIMULATOR=<path>/libttsim.so TT_SIMULATOR_LOCALHOST=1 TT_METAL_SLOW_DISPATCH_MODE=1 \
         pytest tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_binary_ng_bcast.py
 """
 import pytest
@@ -38,6 +37,11 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _height_sharded_config,
     _width_sharded_config,
 )
+
+# Every test in this module takes the function-scoped `device` fixture without
+# parametrizing device_params, so the device is opened once per module rather than
+# once per test.
+pytestmark = pytest.mark.use_module_device
 
 
 # a is the full [H,W]; the other operand broadcasts. ROW_B: b has one (logical) row. ROW_A: a has one.
@@ -172,10 +176,12 @@ def test_bcast_several_calls_per_core(device, op_name, a_shape, b_shape):
 
 
 # --- Layout generality: the broadcast operand may be sharded, and a/b/out may mix independently --------
-# (per-operand independence). borrow_shards in the DFB factory (binary_ng_metal_v2_factory.cpp) is
-# ALL-OR-NOTHING across a/b/out: is_native_L1_sharding (binary_ng_utils.cpp) returns false immediately
-# unless the OUTPUT is L1-sharded, and the factory additionally requires a/b/out to EACH be genuinely
-# `.is_sharded()` before setting a_borrowed/b_borrowed/c_borrowed -- so num_tiles_per_cycle only exceeds 1
+# (per-operand independence). On Quasar the native factory runs these cases and borrows each operand where it
+# sits. On Wormhole, Blackhole and with TTNN_QSR_NATIVE=0 (the Metal 2.0 factory): borrow_shards in the DFB
+# factory (binary_ng_metal_v2_factory.cpp) is ALL-OR-NOTHING across a/b/out: is_native_L1_sharding
+# (binary_ng_utils.cpp) returns false immediately unless the OUTPUT is L1-sharded, and the factory additionally
+# requires a/b/out to EACH be genuinely `.is_sharded()` before setting a_borrowed/b_borrowed/c_borrowed -- so
+# num_tiles_per_cycle only exceeds 1
 # (which would trip the bcast branch's TT_FATAL(num_tiles_per_cycle == 1)) when EVERY operand is
 # co-resident L1-sharded on one matching grid. Every case below keeps at least one operand interleaved,
 # which guarantees borrow_shards stays false: a (possibly sharded) broadcast operand is instead read
@@ -295,18 +301,11 @@ def test_bcast_mixed_layout(device, op_name, a_shape, b_shape, bcast, a_mem, b_m
 # All on `multiply` (the SFPU compute kernel -- the bf16-FPU add/subtract path has no activation-fusion
 # concern beyond what the no-bcast suite already covers), bf16, DRAM-interleaved.
 #
-# RELU is the load-bearing case here: `create_no_bcast_artifacts` in binary_ng_metal_v2_factory.cpp (the
-# Metal 2.0 DFB factory function that -- despite its "no_bcast" name -- also builds the ROW/COL/SCALAR
-# subtile-broadcast program artifacts, dispatching kernel sources per type via select_dfb_kernel_sources)
-# disables the PACK_RELU packer-config fast path whenever its local is_subtile_broadcast flag is true.
-# Broadcasting a subtile (ROW/COL/SCALAR) routes the broadcast operand through an intermediate
-# llk_post_lhs/llk_post_rhs DFB pack + pack_reconfig (the unary_bcast fill itself), which clears the
-# packer's ZERO_RELU state; if PACK_RELU stayed enabled under broadcast, that reconfig would silently drop
-# the RELU clip on the FINAL output pack. Under broadcast, RELU instead expands to the generic
-# PROCESS_POST_ACTIVATIONS SFPU chain like any other activation (add_activation_defines(..., "POST", ...),
-# not the PACK_RELU branch). The (bcast, position=post, act=RELU) cases below exercise exactly that guard:
-# a dropped clip would leak negative values through and show up as a PCC failure against the
-# torch.relu(...) golden.
+# RELU is the load-bearing case here: both factories keep PACK_RELU off under a subtile broadcast. The
+# broadcast operand is packed into an intermediate ring, and a packer RELU set for the final output would
+# clamp that pack too. Under broadcast, RELU instead expands to the generic PROCESS_POST_ACTIVATIONS SFPU
+# chain like any other activation (add_activation_defines(..., "POST", ...), not the PACK_RELU branch). The
+# (bcast, position=post, act=RELU) cases below check that guard against the torch.relu(...) golden.
 _BCAST_ACT_SHAPES = [
     pytest.param([2, 1, 64, 128], [1, 2, 1, 128], "ROW_B", id="ROW_B"),
     pytest.param([1, 2, 64, 1], [2, 1, 64, 128], "COL_A", id="COL_A"),

@@ -10,7 +10,7 @@
 #include <optional>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -26,6 +26,8 @@ struct HighBwAllGatherParams {
     // With no public cluster_axis, linearize the complete 2D mesh into a
     // direct-neighbor snake ring. cluster_axis is ignored in this mode.
     bool linearized_mesh_ring = false;
+    // Full-mesh mode only: mesh axis outermost in the gathered (stripe) order; 0 = row-major.
+    uint32_t full_mesh_outer_axis = 0;
 
     // Fabric setup info
     tt::tt_fabric::FabricConfig fabric_config = tt::tt_fabric::FabricConfig::DISABLED;
@@ -33,12 +35,9 @@ struct HighBwAllGatherParams {
     std::array<uint32_t, 2> axis_num_devices{};
     uint32_t num_devices = 0;           // number of devices participating in the collective
     std::optional<uint32_t> num_links;  // Requested count; nullopt discovers available links on a miss.
-    uint32_t mesh_rows = 0;
-    uint32_t mesh_cols = 0;
     size_t packet_size = 0;
     // Worker-core selection.
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id;
-    std::optional<CoreRangeSet> sub_core_grid;
     tt::tt_metal::SubDeviceManagerId subdevice_manager_id;
     CoreRangeSet resolved_worker_core_grid;
 
@@ -48,9 +47,9 @@ struct HighBwAllGatherParams {
     std::optional<GlobalSemaphore> ready_semaphore;
     std::optional<GlobalSemaphore> data_valid_semaphore;
 
-    // Optional runtime controls for gathering one slot of a persistent cache into a maximum-capacity
-    // output buffer. `gathered_dim_size` is the global (post-gather) valid extent along dim; each rank's
-    // local prefix occupies that rank's fixed worst-case output slot, and the allocation remains full size.
+    // Optional runtime controls for gathering one slot of a persistent cache. `gathered_dim_size` is the
+    // global (post-gather) valid extent along dim, at most the output's; each rank's local prefix occupies
+    // that rank's equal share of the output, which may be smaller than the rank's input extent.
     // Their values are hash-excluded and patch only indexed kernel runtime arguments, so slots/prefixes
     // reuse one cached program.
     std::optional<uint32_t> input_batch_index;

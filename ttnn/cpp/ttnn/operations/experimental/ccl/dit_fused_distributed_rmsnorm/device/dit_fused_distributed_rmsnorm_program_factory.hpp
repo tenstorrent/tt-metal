@@ -4,8 +4,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <vector>
-#include <tt-metalium/runtime_args_data.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -14,18 +15,10 @@
 
 namespace ttnn::experimental::prim {
 
-struct DitFusedDistributedRmsnormSharedVariables {
-    // Kernel-owned objects remain stable across Program moves. Dispatch assembly
-    // redirects their data(), so cache these objects rather than raw payload pointers.
-    tt::tt_metal::RuntimeArgsData* reader_common_args = nullptr;
-    tt::tt_metal::RuntimeArgsData* writer_common_args = nullptr;
-    // Empty on the local-normalization path; each forwarder uses slots 0 and 1
-    // for the stats scratch and ping-pong semaphore addresses.
-    std::vector<tt::tt_metal::RuntimeArgsData*> forwarder_runtime_args;
-};
-
+// One program per range. On the all-gather path the chips differ in the forwarder's ring index, fabric routes and
+// fabric connections, which are per-device run args; where those are not supported, each chip has its own program.
 struct DitFusedDistributedRmsnormMeshWorkloadFactory {
-    using shared_variables_t = DitFusedDistributedRmsnormSharedVariables;
+    struct shared_variables_t {};
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
 
     static cached_mesh_workload_t create_mesh_workload(
@@ -34,18 +27,12 @@ struct DitFusedDistributedRmsnormMeshWorkloadFactory {
         const DitFusedDistributedRmsnormInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value);
 
+    // Re-applies what DitFusedDistributedRmsnormDeviceOperation::compute_program_hash excludes from the key (the live
+    // tile-row count and the caller's GlobalSemaphore) and every tensor by name (two tensor arguments may share a
+    // buffer, e.g. weight and bias, or rope_cos and rope_sin). The per-device run args keep their values.
     static void override_runtime_arguments(
         cached_mesh_workload_t& cached_workload,
         const DitFusedDistributedRmsnormParams& operation_attributes,
-        const DitFusedDistributedRmsnormInputs& tensor_args,
-        std::vector<Tensor>& tensor_return_value);
-
-private:
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-    static cached_program_t create_at(
-        const DitFusedDistributedRmsnormParams& args,
-        const ttnn::MeshCoordinate& mesh_coordinate,
         const DitFusedDistributedRmsnormInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value);
 };

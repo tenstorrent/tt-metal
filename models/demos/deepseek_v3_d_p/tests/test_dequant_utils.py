@@ -197,14 +197,14 @@ def test_convert_state_dict_rejects_quantized_payload_without_quantization_confi
 
 # --- per-tensor fp8 -------------------------------------------------------------------------------
 # The third dequant branch, beside block-wise fp8 and the INT4 pack-quant path above. This is what the
-# whole Mistral Small 4 checkpoint load depends on, and both of its shape cases fail silently rather
+# per-tensor checkpoint load depends on, and both of its shape cases fail silently rather
 # than loudly: a wrong broadcast produces plausible weights, not an error.
 
 
 @pytest.mark.parametrize(
     "quantization_config, expected",
     [
-        ({"quant_method": "fp8", "weight_block_size": None}, True),  # Mistral ships null
+        ({"quant_method": "fp8", "weight_block_size": None}, True),  # explicit null
         ({"quant_method": "fp8"}, True),  # key absent entirely
         ({"quant_method": "fp8", "weight_block_size": []}, True),  # empty is not a block shape
         ({"quant_method": "fp8", "weight_block_size": [128, 128]}, False),  # block-wise

@@ -13,8 +13,8 @@
 #include "ckernel_sfpu_sqrt_custom.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_log1p.h"
-#include "sfpu/ckernel_sfpu_log.h"
-#include "sfpu/ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_log.h"
+#include "ckernel_sfpu_polyval.h"
 #include "sfpi.h"
 
 using namespace sfpi;
@@ -145,6 +145,7 @@ inline void calculate_tangent() {
         // j = round(v / (PI/2))
         // j = v * (2/PI) + 1.5*2**23 shifts the mantissa bits to give round-to-nearest.
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
         sfpi::vFloat j =
             __builtin_rvtt_sfpmad(v.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
@@ -203,6 +204,7 @@ inline void calculate_sine() {
         sfpi::vFloat v = sfpi::dst_reg[0];
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
@@ -625,8 +627,22 @@ inline void acos_init() {
     asin_acos_init<is_fp32_dest_acc_en>();
 }
 
+}  // namespace ckernel::sfpu
+
+#include "ckernel_sfpu_acos_bf16.h"
+
+namespace ckernel::sfpu {
+
+// Whether BF16 DEST runs the generated acos kernel as one call over the whole tile.
+inline constexpr bool acos_bf16_whole_tile = true;
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_acos() {
+    if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
+        if (bf16_dest_acos()) {
+            calculate_acos_bf16<ITERATIONS>();
+            return;
+        }
+    }
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
@@ -692,13 +708,13 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
     return y;
 }
 
-// t = exp(a); cosh(a) = 0.5 * (t + 1/t)
+// t = exp(|x|); cosh(x) = 0.5 * (t + 1/t)
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat a = sfpi::setsgn(x, 0);
-        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(a);
+        // _sfpu_quarter_exp_abs_ takes |x| itself; no setsgn needed here.
+        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x);
         sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
         sfpi::vFloat y = q + q;
         r *= 0.125f;
@@ -1010,6 +1026,14 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
     return a;
 }
 
+}  // namespace ckernel::sfpu
+
+#include "ckernel_sfpu_acosh_bf16.h"
+
+namespace ckernel::sfpu {
+
+// Whether BF16 DEST runs the generated acosh kernel as one call over the whole tile.
+inline constexpr bool acosh_bf16_whole_tile = true;
 // acosh(x) = log(x + sqrt(x^2 - 1)), reformulated through log1p to remove the
 // absorption error at x -> 1+ and the x^2 overflow at large x. Three regions:
 //   x < 1            -> NaN
@@ -1022,6 +1046,12 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
 // that makes the classic form return +inf for x >= ~1.84e19.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_acosh() {
+    if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
+        if (bf16_dest_acosh()) {
+            calculate_acosh_bf16<ITERATIONS>();
+            return;
+        }
+    }
     constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
     constexpr float LN2 = 0.6931471805599453f;
     // SFPU microcode
@@ -1065,6 +1095,14 @@ inline void calculate_acosh() {
     }
 }
 
+}  // namespace ckernel::sfpu
+
+#include "ckernel_sfpu_asinh_bf16.h"
+
+namespace ckernel::sfpu {
+
+// Whether BF16 DEST runs the generated asinh kernel as one call over the whole tile.
+inline constexpr bool asinh_bf16_whole_tile = true;
 // asinh(x) = sign(x) * log(|x| + sqrt(x^2 + 1)), reformulated to remove the
 // cancellation at x -> 0 and the x^2 overflow at large |x|. Regions in a = |x|:
 //   a < 0.75          -> a * P(a^2), degree-6 minimax polynomial (<=1 ulp)
@@ -1078,44 +1116,48 @@ inline void calculate_acosh() {
 // overflows (the old x^2 + 1 produced +inf at ~1.84e19).
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_asinh() {
+    if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
+        if (bf16_dest_asinh()) {
+            calculate_asinh_bf16<ITERATIONS>();
+            return;
+        }
+    }
     constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
     constexpr float LN2 = 0.6931471805599453f;
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
-        // Keep only the original input live across the body (matching calculate_acosh,
-        // which compiles within the SFPU reload budget). a = |x| and x2 = x*x are
-        // recomputed inline rather than held in their own long-lived registers:
-        // hoisting them into vFloats pushes the SFPU register allocator past its
-        // reload budget and the kernel fails to compile (internal compiler error:
-        // maximum number of generated reload insns), so the recompute is deliberate.
-        // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
-        // safe value, materialise to DST, run the shared log1p, then overwrite the
-        // |x| < 0.75 lanes with the direct polynomial. Sign is restored from inp.
+        // |x| is held up to log1p and recomputed after it, and x*x is recomputed at each use.
+        // log1p uses seven of the eight LRegs, so only inp can stay live across it.
+        // Build the log1p argument over |x|, materialise it to DST, run the shared log1p,
+        // then overwrite the |x| < 0.75 lanes with the direct polynomial. Sign is restored
+        // from inp.
         sfpi::vFloat inp = sfpi::dst_reg[0];
+        sfpi::vFloat a = sfpi::abs(inp);
 
         // Mid/large region (|x| >= 0.75): asinh(|x|) = log1p(arg). The large
         // sub-region drops the x^2 term (LN2 + log1p(|x| - 1)) to dodge fp32
         // overflow. For the safe sub-region use the cancellation-free identity
         //   |x| + sqrt(1+x^2) - 1 = |x| + x^2 / (1 + sqrt(1+x^2))
         // which avoids the subtract-1 cancellation that otherwise costs ~3-4 ulp
-        // near the crossover. Lanes below 0.75 are clamped here and overwritten by
-        // the polynomial after log1p.
-        sfpi::vFloat arg = 0.0f;
-        v_if(sfpi::abs(inp) >= LOG1P_LARGE) { arg = sfpi::abs(inp) - 1.0f; }
-        v_elseif(sfpi::abs(inp) >= 0.75f) {
+        // near the crossover. Lanes below 0.75 also take the mid formula, which stays
+        // finite there, and are overwritten by the polynomial after log1p.
+        sfpi::vFloat arg = a - 1.0f;
+        v_if(a < LOG1P_LARGE) {
             sfpi::vFloat root = _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>(inp * inp + 1.0f);
-            arg = sfpi::abs(inp) + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
+            arg = a + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
         }
         v_endif;
         sfpi::dst_reg[0] = arg;
 
         sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
-        v_if(sfpi::abs(inp) >= LOG1P_LARGE) { res = res + LN2; }
+        // Recompute |x| rather than hold it across log1p, which leaves no LReg free.
+        a = sfpi::abs(inp);
+        v_if(a >= LOG1P_LARGE) { res = res + LN2; }
         v_endif;
 
         // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2), a degree-6 (in x^2)
         // minimax fit (<=1 ulp on [0, 0.75]). No sqrt/reciprocal/log1p here.
-        v_if(sfpi::abs(inp) < 0.75f) {
+        v_if(a < 0.75f) {
             sfpi::vFloat s = inp * inp;
             sfpi::vFloat p = 4.375355784e-03f;
             p = p * s + -1.484858524e-02f;
@@ -1124,7 +1166,7 @@ inline void calculate_asinh() {
             p = p * s + 7.495806366e-02f;
             p = p * s + -1.666652262e-01f;
             p = p * s + 1.000000000e+00f;
-            res = sfpi::abs(inp) * p;
+            res = a * p;
         }
         v_endif;
 

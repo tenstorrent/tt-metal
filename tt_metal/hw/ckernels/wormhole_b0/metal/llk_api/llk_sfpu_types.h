@@ -130,6 +130,7 @@ enum class SfpuType {
     unused,
     reshuffle_rows,
     cumsum,
+    cumprod,
     fill,
     alt_complex_rotate90,
     round,
@@ -176,4 +177,6 @@ enum class SfpuType {
     sqrt_custom,
     tanh_derivative_lut,
     expm1_cw,
+    // Only the LLK test harness dispatches on it; rand_tile_init seeds under SfpuType::unused.
+    rand,
 };

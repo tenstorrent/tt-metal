@@ -95,12 +95,62 @@ inline uint8_t get_router_direction(uint32_t eth_channel) {
 // The packet carries widened action-byte maps instead of a hop program plus branch offsets:
 // route_buffer[0..Y) holds the Y map, route_buffer[Y..Y+X) the X map.
 
+// A unicast route map encoded once and copied into many packet headers, for a sender that sends to one destination many
+// times. It holds only route_buffer, for a chip in this mesh: the caller writes each packet's dst_start_node_id, and
+// for another mesh asks for the exit chip's map, as fabric_set_unicast_route does. Valid while the routing table is.
+struct PreparedUnicastMap {
+    static constexpr uint32_t WORDS = sizeof(HybridMeshPacketHeader::route_buffer) / sizeof(uint32_t);
+    static_assert(WORDS * sizeof(uint32_t) == sizeof(HybridMeshPacketHeader::route_buffer));
+    uint32_t words[WORDS];
+
+    // Prepares a header to take maps: no multicast, default routing fields and an empty route_buffer.
+    static void init_header(volatile tt_l1_ptr HybridMeshPacketHeader* header) {
+        header->mcast_params_64 = 0;
+        header->routing_fields.value = 0;
+        auto* route_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->route_buffer);
+        for (uint32_t i = 0; i < WORDS; ++i) {
+            route_words[i] = 0;
+        }
+    }
+
+    // Encodes the map to `chip`, through a scratch header in this core's private memory.
+    void prepare(uint16_t chip, const tt_l1_ptr routing_l1_info_t* routing_table) {
+        HybridMeshPacketHeader scratch{};
+        widen_2d_route_to_chip(
+            reinterpret_cast<volatile tt_l1_ptr HybridMeshPacketHeader*>(&scratch),
+            routing_table->route_table_2d.action_vectors,
+            chip,
+            routing_table->mesh_y_size,
+            routing_table->mesh_x_size);
+        const auto* route_words = reinterpret_cast<const volatile uint32_t*>(scratch.route_buffer);
+        for (uint32_t i = 0; i < WORDS; ++i) {
+            words[i] = route_words[i];
+        }
+    }
+
+    // The words a map of this routing table's mesh occupies.
+    static FORCE_INLINE uint32_t active_words(const tt_l1_ptr routing_l1_info_t* routing_table) {
+        return (routing_table->mesh_y_size + routing_table->mesh_x_size + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+    }
+
+    // Copies the first `count` words (active_words) into the header's route_buffer. The decoder ignores the padding.
+    FORCE_INLINE void install(volatile tt_l1_ptr HybridMeshPacketHeader* header, uint32_t count) const {
+        ASSERT(count > 0 && count <= WORDS);
+        auto* route_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->route_buffer);
+        for (uint32_t i = 0; i < count; ++i) {
+            route_words[i] = words[i];
+        }
+    }
+};
+
 // Unicast setup retains the final destination in packet metadata, then expands one destination-major
 // table entry into the packet's [Y | X] map. A remote destination temporarily expands the local exit
 // chip instead; the destination-mesh landing later rebuilds the final map.
 inline bool fabric_set_unicast_route(
-    volatile tt_l1_ptr HybridMeshPacketHeader* packet_header, uint16_t dst_dev_id, uint16_t dst_mesh_id) {
-    tt_l1_ptr routing_l1_info_t* routing_table = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+    volatile tt_l1_ptr HybridMeshPacketHeader* packet_header,
+    uint16_t dst_dev_id,
+    uint16_t dst_mesh_id,
+    const tt_l1_ptr routing_l1_info_t* routing_table) {
     const uint8_t mesh_y_size = routing_table->mesh_y_size;
     const uint8_t mesh_x_size = routing_table->mesh_x_size;
     ASSERT(mesh_y_size > 0 && mesh_x_size > 0);
@@ -112,13 +162,22 @@ inline bool fabric_set_unicast_route(
 
     if (dst_mesh_id < MAX_NUM_MESHES && routing_table->my_mesh_id != dst_mesh_id) {
         // Remote final mesh: route to this mesh's exit chip, where the maps decode to LOCAL_DELIVER.
-        auto exit_node_table = reinterpret_cast<tt_l1_ptr uint8_t*>(EXIT_NODE_TABLE_BASE);
-        dst_dev_id = exit_node_table[dst_mesh_id];
+        dst_dev_id = routing_table->exit_node_table[dst_mesh_id];
     }
 
     widen_2d_route_to_chip(
         packet_header, routing_table->route_table_2d.action_vectors, dst_dev_id, mesh_y_size, mesh_x_size);
     return true;
+}
+
+// The same, from this core's own routing table.
+inline bool fabric_set_unicast_route(
+    volatile tt_l1_ptr HybridMeshPacketHeader* packet_header, uint16_t dst_dev_id, uint16_t dst_mesh_id) {
+    return fabric_set_unicast_route(
+        packet_header,
+        dst_dev_id,
+        dst_mesh_id,
+        reinterpret_cast<const tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE));
 }
 
 // Multicast producer. Encodes the maps for a rectangle given as N/S/E/W extents around an anchor,
@@ -193,6 +252,41 @@ inline std::uint8_t fabric_set_2d_mcast_route(
     return maps.bytes()[root_y];
 }
 
+// The destination landing of a multicast packet (fabric_set_2d_intermesh_landing_route below): the tree rebuilt
+// rooted at this chip. Out of line and cold (GCC: optimized for size, placed apart), so the full multicast encoder is
+// not inlined into the router's receive path; unicast and intermediate landings stay inline.
+__attribute__((noinline, cold)) inline void fabric_set_2d_intermesh_landing_mcast_route(
+    volatile tt_l1_ptr HybridMeshPacketHeader* packet_header,
+    const routing_l1_info_t& routing_table,
+    uint8_t mesh_y_size,
+    uint8_t mesh_x_size) {
+    // Destination landing, multicast: rebuild the tree rooted at this chip, with the rectangle still
+    // measured from the retained anchor in dst_start_node_id. A multi-output root needs no special
+    // handling here, since a landing is already an RX fanout point.
+    const uint16_t anchor_dev_id = packet_header->dst_start_chip_id;
+    ASSERT(anchor_dev_id < (uint32_t)mesh_y_size * mesh_x_size);
+
+    // Reuse the worker encoder, but root its X tree at this landing column. Local staging avoids
+    // volatile updates while pruning; only the completed map is copied over the source-mesh map.
+    constexpr uint32_t route_buffer_bytes = sizeof(HybridMeshPacketHeader::route_buffer);
+    const uint32_t map_bytes = (uint32_t)mesh_y_size + mesh_x_size;
+    route_2d_detail::Route2DMapStaging<route_buffer_bytes> maps(map_bytes);
+    encode_2d_mcast_maps<route_2d_detail::AlignedMcastTreeEdgeReader>(
+        maps.bytes(),
+        routing_table.route_table_2d.mcast_trees,
+        mesh_y_size,
+        mesh_x_size,
+        anchor_dev_id / mesh_x_size,
+        anchor_dev_id % mesh_x_size,
+        routing_table.my_mesh_coord_x,
+        packet_header->mcast_params[eth_chan_directions::NORTH],
+        packet_header->mcast_params[eth_chan_directions::SOUTH],
+        packet_header->mcast_params[eth_chan_directions::EAST],
+        packet_header->mcast_params[eth_chan_directions::WEST]);
+
+    route_2d_detail::copy_2d_map_to_l1(packet_header->route_buffer, maps.word_data(), map_bytes);
+}
+
 // Intermesh landing encode. Runs on the boundary-facing router before ordinary decode, replacing the
 // incoming source-mesh maps with ones built from this mesh's destination-major route table:
 //
@@ -231,35 +325,11 @@ inline void fabric_set_2d_intermesh_landing_route(
         return;
     }
 
-    // Destination landing, multicast: rebuild the tree rooted at this chip, with the rectangle still
-    // measured from the retained anchor in dst_start_node_id. A multi-output root needs no special
-    // handling here, since a landing is already an RX fanout point.
-    const uint16_t anchor_dev_id = packet_header->dst_start_chip_id;
-    ASSERT(anchor_dev_id < (uint32_t)mesh_y_size * mesh_x_size);
-
-    // Reuse the worker encoder, but root its X tree at this landing column. Local staging avoids
-    // volatile updates while pruning; only the completed map is copied over the source-mesh map.
-    constexpr uint32_t route_buffer_bytes = sizeof(HybridMeshPacketHeader::route_buffer);
-    const uint32_t map_bytes = (uint32_t)mesh_y_size + mesh_x_size;
-    route_2d_detail::Route2DMapStaging<route_buffer_bytes> maps(map_bytes);
-    encode_2d_mcast_maps<route_2d_detail::AlignedMcastTreeEdgeReader>(
-        maps.bytes(),
-        routing_table.route_table_2d.mcast_trees,
-        mesh_y_size,
-        mesh_x_size,
-        anchor_dev_id / mesh_x_size,
-        anchor_dev_id % mesh_x_size,
-        routing_table.my_mesh_coord_x,
-        packet_header->mcast_params[eth_chan_directions::NORTH],
-        packet_header->mcast_params[eth_chan_directions::SOUTH],
-        packet_header->mcast_params[eth_chan_directions::EAST],
-        packet_header->mcast_params[eth_chan_directions::WEST]);
-
-    route_2d_detail::copy_2d_map_to_l1(packet_header->route_buffer, maps.word_data(), map_bytes);
+    fabric_set_2d_intermesh_landing_mcast_route(packet_header, routing_table, mesh_y_size, mesh_x_size);
 }
 
 // Single-hop poke: the destination is exactly one fabric hop away, so this writes LOCAL_DELIVER at
-// the destination's map slot on the hop's axis. Z uses the Y-axis slot.
+// the destination's map slot. Z uses the express axis's slot.
 inline void fabric_set_single_hop_unicast_route_from_direction(
     volatile tt_l1_ptr HybridMeshPacketHeader* packet_header,
     eth_chan_directions next_hop_direction,
@@ -281,12 +351,21 @@ inline void fabric_set_single_hop_unicast_route_from_direction(
     const uint32_t dst_y = dst_dev_id / mesh_x_size;
     const uint32_t dst_x = dst_dev_id % mesh_x_size;
 
-    // The receiving router's decode axis matches the hop axis: N/S/Z hops read the Y byte, E/W hops
-    // the X byte. Other map slots are intentionally left untouched under the one-hop contract.
+    // The receiving router's decode axis matches the hop axis: N/S hops read the Y byte, E/W hops the
+    // X byte, and Z hops whichever byte a Z-facing router decodes (Fabric2DRoutingConfig::decode_action).
+    // Other map slots are intentionally left untouched under the one-hop contract.
     switch (next_hop_direction) {
         case eth_chan_directions::NORTH:
         case eth_chan_directions::SOUTH:
-        case eth_chan_directions::Z: packet_header->route_buffer[dst_y] = Routing2DCodec::ACTION_LOCAL_DELIVER; break;
+            packet_header->route_buffer[dst_y] = Routing2DCodec::ACTION_LOCAL_DELIVER;
+            break;
+        case eth_chan_directions::Z:
+            if (Fabric2DRoutingConfig::express_on(Fabric2DAxis::X)) {
+                packet_header->route_buffer[mesh_y_size + dst_x] = Routing2DCodec::ACTION_LOCAL_DELIVER;
+            } else {
+                packet_header->route_buffer[dst_y] = Routing2DCodec::ACTION_LOCAL_DELIVER;
+            }
+            break;
         case eth_chan_directions::EAST:
         case eth_chan_directions::WEST:
             packet_header->route_buffer[mesh_y_size + dst_x] = Routing2DCodec::ACTION_LOCAL_DELIVER;

@@ -22,6 +22,7 @@ from .strategies.structured import ulp_sweep_value_count
 from .utils import (
     _clamp_mx_tensors,
     _get_dtype_for_format,
+    _get_integer_bounds,
     calculate_tile_and_face_counts,
     calculate_tile_and_face_counts_w_tile_dimensions,
 )
@@ -117,6 +118,29 @@ def _run_face_loop(
     """
     elements_per_face = face_r_dim * FACE_C_DIM
     faces_needed = math.ceil(num_elements / elements_per_face)
+
+    if (
+        faces_needed > 1
+        and not spec.face_specs
+        and not spec.masked_faces
+        and not spec.intervals
+        and (generator is not None or spec.seed is None)
+        and spec.distribution
+        in (
+            DistributionKind.UNIFORM,
+            DistributionKind.GAUSSIAN,
+            DistributionKind.LOG_UNIFORM,
+            DistributionKind.CONSTANT,
+        )
+    ):
+        strategy = lookup_strategy(spec.distribution)
+        return strategy.generate_face(
+            spec,
+            stimuli_format,
+            face_r_dim,
+            faces_needed * elements_per_face,
+            generator,
+        )[:num_elements]
 
     face_tensors: list[torch.Tensor] = []
     for face_idx in range(faces_needed):
@@ -232,7 +256,8 @@ def default_spec_for_format(stimuli_format: DataFormat) -> StimuliSpec:
     """Return the built-in default StimuliSpec for a given data format.
 
     Defaults are chosen to give reasonable value ranges and avoid overflows
-    (e.g. positive ranges for floats, half-range for integers).
+    (e.g. positive ranges for floats, half-range for integers, full range
+    for 4-bit integers).
     """
     if stimuli_format == DataFormat.MxFp8R:
         return StimuliSpec.gaussian(
@@ -248,6 +273,9 @@ def default_spec_for_format(stimuli_format: DataFormat) -> StimuliSpec:
         return StimuliSpec(distribution=_default_bfp4b_face)
     if stimuli_format == DataFormat.Bfp2_b:
         return StimuliSpec(distribution=_default_bfp2b_face)
+    if stimuli_format.is_4bit_integer():
+        int_min, int_max = _get_integer_bounds(stimuli_format)
+        return StimuliSpec.uniform(low=float(int_min), high=float(int_max))
     if stimuli_format.is_integer():
         if stimuli_format == DataFormat.UInt32:
             return StimuliSpec.uniform(low=0.0, high=float(2**32 - 2))
@@ -270,6 +298,7 @@ def generate_stimuli(
     spec_A: Optional[StimuliSpec] = None,
     spec_B: Optional[StimuliSpec] = None,
     tile_dimensions: Optional[list] = None,
+    tile_dimensions_B: Optional[list] = None,
     face_r_dim: int = MAX_FACE_R_DIM,
     num_faces: int = MAX_NUM_FACES,
     output_format: Optional[DataFormat] = None,
@@ -287,6 +316,8 @@ def generate_stimuli(
         spec_A: Generation spec for operand A (default: format-aware built-in spec).
         spec_B: Generation spec for operand B (default: format-aware built-in spec).
         tile_dimensions: [rows, cols] tile size for dense mode (default None = standard path).
+        tile_dimensions_B: [rows, cols] tile size for operand B in dense mode
+        (default None = same as tile_dimensions). Needs tile_dimensions.
         face_r_dim: Rows per face, 1-16 (ignored in dense mode, default 16).
         num_faces: Faces per tile for partial-face case (ignored in dense mode, default 4).
         output_format: Clamp outputs for mixed MX-format pairs when set.
@@ -343,17 +374,32 @@ def generate_stimuli(
                 f"automatically.  Got tile_dimensions={tile_dimensions}, "
                 f"num_faces={num_faces}."
             )
-        # Dense mode: derive face layout from tile_dimensions
+        # Dense mode: derive each operand's face layout from its own tile shape.
+        if tile_dimensions_B is None:
+            tile_dimensions_B = tile_dimensions
         face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
         num_faces = num_faces_r_dim * num_faces_c_dim
-        tile_cnt_A, tile_cnt_B, _ = calculate_tile_and_face_counts_w_tile_dimensions(
+        face_r_dim_B, num_faces_r_dim_B, num_faces_c_dim_B = get_tile_params(
+            tile_dimensions_B
+        )
+        tile_cnt_A, _, _ = calculate_tile_and_face_counts_w_tile_dimensions(
             input_dimensions_A,
-            input_dimensions_B,
+            input_dimensions_A,
             face_r_dim,
             num_faces,
             tile_dimensions,
         )
+        _, tile_cnt_B, _ = calculate_tile_and_face_counts_w_tile_dimensions(
+            input_dimensions_B,
+            input_dimensions_B,
+            face_r_dim_B,
+            num_faces_r_dim_B * num_faces_c_dim_B,
+            tile_dimensions_B,
+        )
     else:
+        if tile_dimensions_B is not None:
+            raise ValueError("tile_dimensions_B needs tile_dimensions (dense mode).")
+        face_r_dim_B = face_r_dim
         # Standard 32×32 tile path
         tile_cnt_A, tile_cnt_B, _ = calculate_tile_and_face_counts(
             input_dimensions_A, input_dimensions_B, face_r_dim, num_faces
@@ -372,7 +418,7 @@ def generate_stimuli(
     srcB_tensor = _generate_source_tensor(
         stimuli_format=stimuli_format_B,
         num_elements=num_elements_B,
-        face_r_dim=face_r_dim,
+        face_r_dim=face_r_dim_B,
         spec=spec_B,
         input_dimensions=input_dimensions_B,
     )

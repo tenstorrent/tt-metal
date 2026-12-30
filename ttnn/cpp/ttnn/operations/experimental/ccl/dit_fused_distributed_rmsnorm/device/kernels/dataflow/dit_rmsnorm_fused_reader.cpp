@@ -11,10 +11,12 @@
  * the first chunk while the reader continues filling.
  *
  * Differences from the existing post-allgather reader:
- *   - We do NOT read stats from DRAM; stats come from the compute kernel's
- *     own pre phase via stats_local_cb, are forwarded by the AG kernel, and
- *     are delivered to compute via stats_gathered_cb.
- *   - We generate TWO reduce scalars: SUM (for pre phase) and AVG (for post).
+ *   - We do NOT read stats from DRAM: compute writes the local stats to stats_local_cb, the AG
+ *     kernel forwards them, and compute reads the gathered stats from stats_gathered_cb.
+ *   - We generate TWO reduce scalars: SUM for PRE and AVG for POST.
+ *
+ * PRE and POST are the compute kernel's two passes over a row: PRE produces the local stats,
+ * POST normalizes and applies weight, bias and RoPE.
  *   - Optional weight / RoPE / trans_mat loading is preserved verbatim.
  */
 
@@ -22,38 +24,45 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
-#include <tt-metalium/constants.hpp>
+#include "experimental/kernel_args.h"
+#ifdef AFFINE_TILE_ROW_MAP
+#include "api/scratchpad.h"
+#endif
+#include "api/tile_constants.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 void kernel_main() {
-    constexpr uint32_t input_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t weight_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t rope_cos_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t rope_sin_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t num_tile_cols = get_compile_time_arg_val(4);
-    constexpr uint32_t block_size = get_compile_time_arg_val(5);
-    constexpr uint32_t has_weight = get_compile_time_arg_val(6);
-    constexpr uint32_t fuse_rope = get_compile_time_arg_val(7);
-    constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(8);
+    constexpr uint32_t input_cb = dfb::input;
+    constexpr uint32_t weight_cb = dfb::weight;
+    constexpr uint32_t rope_cos_cb = dfb::rope_cos;
+    constexpr uint32_t rope_sin_cb = dfb::rope_sin;
+    constexpr uint32_t num_tile_cols = get_arg(args::num_tile_cols);
+    constexpr uint32_t block_size = get_arg(args::block_size);
+    constexpr uint32_t has_weight = get_arg(args::has_weight);
+    constexpr uint32_t fuse_rope = get_arg(args::fuse_rope);
+    constexpr uint32_t head_dim_tiles = get_arg(args::head_dim_tiles);
     constexpr uint32_t chunk_size_rows = 1u;  // chunk size is always 1 (no CT arg)
-    constexpr uint32_t per_head_rope = get_compile_time_arg_val(9);
-    constexpr uint32_t rope_seqlen_tiles = get_compile_time_arg_val(10);
-    constexpr uint32_t bias_cb = get_compile_time_arg_val(11);
-    constexpr uint32_t has_bias = get_compile_time_arg_val(12);
+    constexpr uint32_t per_head_rope = get_arg(args::per_head_rope);
+    // Worker count of the program; this core's tile-row range is derived from its index and the
+    // common tile-row count (runtime_length.hpp), the same way on every kernel of the program.
+    constexpr uint32_t num_workers = get_arg(args::num_workers);
+    constexpr uint32_t bias_cb = dfb::bias;
+    constexpr uint32_t has_bias = get_arg(args::has_bias);
     // Per-token weight/bias: shape [N, H] (vs broadcast [1, H]). Read pattern
     // is per-row (after each row's input is pushed) using a full-page
     // noc.async_read for full 4 KB/tile (vs face_row_bytes for the broadcast
     // case). Compute uses mul_tiles / add_tiles directly (no _bcast_rows).
-    constexpr uint32_t per_token_weight = get_compile_time_arg_val(13);
-    constexpr uint32_t per_token_bias = get_compile_time_arg_val(14);
+    constexpr uint32_t per_token_weight = get_arg(args::per_token_weight);
+    constexpr uint32_t per_token_bias = get_arg(args::per_token_bias);
     // Streaming low-L1: input_cb is block-sized, so the row is read in two
     // passes (PRE sum-of-squares, then a POST re-read for x*(1/rms)) in
     // block_size-tile pushes that compute pops as it consumes. The resident
     // fast path reads the whole row once. See program_factory.
-    constexpr uint32_t streaming_low_l1 = get_compile_time_arg_val(15);
+    constexpr uint32_t streaming_low_l1 = get_arg(args::streaming_low_l1);
     // input_schedule: WHERE the streaming input passes are read relative to the
     // resident weight/bias/cos pushes. The block-major POST consumes weight/bias/cos
     // mid-(POST pass), so they must be pushed BEFORE the POST pass — but PRE needs the
@@ -68,65 +77,51 @@ void kernel_main() {
     //   2 SPLIT: read the PRE pass at the top (stats produced ASAP -> ring gather starts),
     //     push side inputs, then read the POST pass (weight now resident). The AG
     //     (ring>1) block-major path: avoids the deadlock without delaying the gather.
-    constexpr uint32_t input_schedule = get_compile_time_arg_val(16);
+    constexpr uint32_t input_schedule = get_arg(args::input_schedule);
     constexpr uint32_t SCHED_INPUT_FIRST = 0u;
     constexpr uint32_t SCHED_DEFER_ALL = 1u;
     constexpr uint32_t SCHED_SPLIT = 2u;
     // Welford reciprocal LUT (LayerNorm). When use_recip_lut, read the reciprocals DRAM
     // tensor once into recip_lut_cb at the top so compute reads it as the LLK's
     // reciprocal_lut (array load vs soft-float 1/(N+1) per sample). recip accessor is the
-    // last TensorAccessorArgs; recip DRAM addr is reader RT arg 7.
-    constexpr uint32_t use_recip_lut = get_compile_time_arg_val(17);
-    constexpr uint32_t recip_lut_cb = get_compile_time_arg_val(18);
+    // reciprocals tensor binding.
+    constexpr uint32_t use_recip_lut = get_arg(args::use_recip_lut);
+    constexpr uint32_t recip_lut_cb = dfb::recip_lut;
     // Broadcast affine read count (CT 19/20): num_tile_cols — only TRUE broadcast [1,1,H]
     // weight/bias uses the one-shot resident face-row read. per-batch adaLN streams per row.
-    constexpr uint32_t weight_bcast_tiles = get_compile_time_arg_val(19);
-    constexpr uint32_t bias_bcast_tiles = get_compile_time_arg_val(20);
-    // Batched RoPE (CT 21): per-batch stride into cos/sin, in tiles (== one batch's whole cos/sin
-    // block). 0 -> broadcast the same cos/sin to every input batch. The reader always indexes
-    // cos/sin by the WITHIN-batch seq row (global_row % rope_seqlen_tiles) and adds
-    // (global_row / rope_seqlen_tiles) * rope_batch_stride_tiles; at batch=1 both terms collapse
-    // to the original single-batch indexing.
-    constexpr uint32_t rope_batch_stride_tiles = get_compile_time_arg_val(21);
+    constexpr uint32_t weight_bcast_tiles = get_arg(args::weight_bcast_tiles);
+    constexpr uint32_t bias_bcast_tiles = get_arg(args::bias_bcast_tiles);
+    // Batched RoPE (CT 21): 1 -> one cos/sin block per input batch, 0 -> the same block for every
+    // batch. cos/sin is indexed by the within-batch seq row plus the batch's block offset.
+    constexpr uint32_t rope_per_batch = get_arg(args::rope_per_batch);
     // Per-batch adaLN weight/bias (CT 22/23/24): [batch,1,H] — broadcast over seq but distinct per
     // batch. Streamed like per-token (per-row push + compute pops per row), but the read is the
     // face-row broadcast read at wbatch*num_tile_cols, wbatch = tile_row / rows_per_batch_tiles.
-    constexpr uint32_t per_batch_weight = get_compile_time_arg_val(22);
-    constexpr uint32_t per_batch_bias = get_compile_time_arg_val(23);
-    constexpr uint32_t rows_per_batch_tiles = get_compile_time_arg_val(24);
+    constexpr uint32_t per_batch_weight = get_arg(args::per_batch_weight);
+    constexpr uint32_t per_batch_bias = get_arg(args::per_batch_bias);
+    constexpr uint32_t batch = get_arg(args::batch);
     // The WRITER always populates the reduce_scalar_* / epsilon / trans_mat CBs,
     // so the reader's first NoC op is the input read (starts streaming ASAP).
-    constexpr auto input_args = TensorAccessorArgs<25>();
-    constexpr auto weight_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-    constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
-    constexpr auto rope_cos_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
-    constexpr auto rope_sin_args = TensorAccessorArgs<rope_cos_args.next_compile_time_args_offset()>();
-    constexpr auto recip_args = TensorAccessorArgs<rope_sin_args.next_compile_time_args_offset()>();
-#ifdef AFFINE_TILE_ROW_MAP
-    constexpr uint32_t tile_row_map_cb = get_compile_time_arg_val(recip_args.next_compile_time_args_offset());
-    constexpr auto tile_row_map_args = TensorAccessorArgs<recip_args.next_compile_time_args_offset() + 1>();
-#endif
 
-    uint32_t arg_idx = 0;
-    const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t rope_cos_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t rope_sin_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t tile_row_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t tile_row_end = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t recip_addr = get_common_arg_val<uint32_t>(5);
-#ifdef AFFINE_TILE_ROW_MAP
-    const uint32_t tile_row_map_addr = get_common_arg_val<uint32_t>(6);
-#endif
+    const uint32_t total_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t worker_index = get_arg(args::worker_index);
+    const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_tile_rows, num_workers);
+    const uint32_t tile_row_start = ttnn::runtime_length::core_start(worker_index, rows_per_worker, total_tile_rows);
+    const uint32_t tile_row_end = ttnn::runtime_length::core_end(worker_index, rows_per_worker, total_tile_rows);
+    const uint32_t rows_per_batch_tiles = total_tile_rows / batch;
+    const uint32_t rope_seqlen_tiles = rows_per_batch_tiles;
+    constexpr uint32_t rope_num_heads_dim = (per_head_rope != 0) ? (num_tile_cols / head_dim_tiles) : 1u;
+    const uint32_t rope_batch_stride_tiles =
+        (rope_per_batch != 0) ? (rope_num_heads_dim * rope_seqlen_tiles * head_dim_tiles) : 0u;
 
     Noc noc;
 
-    CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_weight(weight_cb);
-    CircularBuffer cb_bias(bias_cb);
-    CircularBuffer cb_rope_cos(rope_cos_cb);
-    CircularBuffer cb_rope_sin(rope_sin_cb);
+    DataflowBuffer cb_input(input_cb);
+    DataflowBuffer cb_weight(weight_cb);
+    DataflowBuffer cb_bias(bias_cb);
+    DataflowBuffer cb_rope_cos(rope_cos_cb);
+    DataflowBuffer cb_rope_sin(rope_sin_cb);
+    DataflowBuffer cb_recip_lut(recip_lut_cb);
 
     const uint32_t input_tile_bytes = cb_input.get_tile_size();
     const uint32_t weight_tile_bytes = cb_weight.get_tile_size();
@@ -134,11 +129,12 @@ void kernel_main() {
     const uint32_t rope_cos_tile_bytes = cb_rope_cos.get_tile_size();
     const uint32_t rope_sin_tile_bytes = cb_rope_sin.get_tile_size();
 
-    const auto input_accessor = TensorAccessor(input_args, input_addr);
-    const auto weight_accessor = TensorAccessor(weight_args, weight_addr);
-    const auto bias_accessor = TensorAccessor(bias_args, bias_addr);
-    const auto rope_cos_accessor = TensorAccessor(rope_cos_args, rope_cos_addr);
-    const auto rope_sin_accessor = TensorAccessor(rope_sin_args, rope_sin_addr);
+    // Absent weight / bias / cos / sin bind the input tensor in their place (never read).
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto weight_accessor = TensorAccessor(tensor::weight);
+    const auto bias_accessor = TensorAccessor(tensor::bias);
+    const auto rope_cos_accessor = TensorAccessor(tensor::rope_cos);
+    const auto rope_sin_accessor = TensorAccessor(tensor::rope_sin);
 
     // Full-page read sizes. The face-row reads further down deliberately do NOT use
     // these — they read a fraction of a page.
@@ -153,8 +149,7 @@ void kernel_main() {
     // ONCE, before any row work, so compute's first welford_update has it. Compute reads
     // it as std::array<uint32_t, reduce_width>; absent -> compute uses runtime division.
     if constexpr (use_recip_lut) {
-        const auto recip_accessor = TensorAccessor(recip_args, recip_addr);
-        CircularBuffer cb_recip_lut(recip_lut_cb);
+        const auto recip_accessor = TensorAccessor(tensor::reciprocals);
         constexpr uint32_t recip_bytes = num_tile_cols * 128u;  // reduce_width * sizeof(float)
         cb_recip_lut.reserve_back(1);
         // Size is recip_bytes, not the accessor's page size: the LUT is one DRAM page but
@@ -165,14 +160,13 @@ void kernel_main() {
     }
 
 #ifdef AFFINE_TILE_ROW_MAP
-    const auto tile_row_map_accessor = TensorAccessor(tile_row_map_args, tile_row_map_addr);
-    CircularBuffer cb_tile_row_map(tile_row_map_cb);
+    const auto tile_row_map_accessor = TensorAccessor(tensor::affine_tile_row_map);
+    Scratchpad<uint32_t> tile_row_map_scratch(scratch::tile_row_map);
     if (tile_row_start < tile_row_end) {
-        noc.async_read(
-            tile_row_map_accessor, cb_tile_row_map, tile_row_map_accessor.get_aligned_page_size(), {.page_id = 0}, {});
+        // The map may be longer than the input; read only the live entries (16 B rounded).
+        const uint32_t map_bytes = (total_tile_rows * sizeof(uint32_t) + 15u) & ~15u;
+        noc.async_read(tile_row_map_accessor, tile_row_map_scratch.local_mem(), map_bytes, {.page_id = 0}, {});
     }
-    volatile tt_l1_ptr uint32_t* tile_row_map =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_tile_row_map.get_write_ptr());
 #endif
 
     // Row-broadcast weight / bias live in a TILE-layout [1, H] tensor where
@@ -189,11 +183,9 @@ void kernel_main() {
     const uint32_t bias_face_row_bytes = tt::constants::FACE_WIDTH * bias_datum_bytes;
     const uint32_t bias_face_bytes = tt::constants::FACE_HW * bias_datum_bytes;
 
-    // Weight + bias are consumed in the POST phase (sub-phases 2 / 2.5) which
-    // only start after chunk 0's AG completes. So both reads can be deferred
-    // until chunk 0's input rows are all pushed — the latency then hides
-    // behind chunk 0's pre compute + fabric mcast + fabric wait. Issued in
-    // `block_size`-sized pushes so the compute kernel can consume cumulatively.
+    // Weight and bias are first consumed by POST, which starts only after chunk 0's AG completes, so
+    // both reads are deferred until chunk 0's input rows are pushed; their latency then hides behind
+    // PRE and the fabric exchange. Issued in block_size pushes so compute can consume cumulatively.
     bool weight_pushed = (has_weight == 0);
     bool bias_pushed = (has_bias == 0);
 
@@ -229,10 +221,8 @@ void kernel_main() {
         // rows, an integer multiple of num_tile_cols, so a row's reservation never
         // wraps the ring (wr_ptr stays contiguous). Compute consumes cumulatively,
         // so the coarser push granularity is transparent to it.
-        // Order: issue + push the INPUT row FIRST, barriered alone, so compute's PRE
-        // sum-of-squares starts as soon as input lands; cos/sin are issued AFTER (see
-        // below) so their DRAM read latency overlaps PRE — they aren't consumed until
-        // the POST RoPE phase.
+        // The input row is issued and pushed first, barriered alone, so PRE starts as soon as it lands;
+        // cos/sin are issued after it (below) because only POST consumes them.
         const uint32_t input_tile_idx = tile_row * num_tile_cols;
         // Input read placement is schedule-driven (see input_schedule above):
         //   INPUT_FIRST: read everything HERE so PRE starts ASAP — streaming = both
@@ -252,9 +242,6 @@ void kernel_main() {
             read_input_pass(input_tile_idx);  // PRE pass only; POST pass deferred below
         }
 
-        // (cos/sin moved BELOW the weight/bias reads — compute consumes weight
-        // (POST sub-phase 2) before rope (sub-phase 3), so weight is read first.)
-
         // Per-token weight / bias: push this row's slice now, in block_size
         // tiles. Full-tile reads since per-token data isn't face-row sparse.
         // Compute kernel pops these per-row.
@@ -262,7 +249,9 @@ void kernel_main() {
         if (tile_row == tile_row_start) {
             noc.async_read_barrier();
         }
-        [[maybe_unused]] const uint32_t affine_tile_row = tile_row_map[tile_row];
+        // The lock drops any stale cached copy of the entry the NoC wrote (Quasar DM cores).
+        const auto tile_row_map_lock = tile_row_map_scratch.scoped_lock(tile_row, 1);
+        [[maybe_unused]] const uint32_t affine_tile_row = tile_row_map_scratch[tile_row];
 #else
         [[maybe_unused]] const uint32_t affine_tile_row = tile_row;
 #endif
@@ -308,8 +297,7 @@ void kernel_main() {
         // wbatch*num_tile_cols where wbatch = tile_row / rows_per_batch_tiles. Streamed (not
         // all-batches-resident), so weight_cb stays 1 row and a wide per-batch shard fits L1.
         if constexpr (per_batch_weight != 0) {
-            const uint32_t w_base =
-                ((rows_per_batch_tiles != 0) ? (tile_row / rows_per_batch_tiles) : 0u) * num_tile_cols;
+            const uint32_t w_base = (tile_row / rows_per_batch_tiles) * num_tile_cols;
             for (uint32_t col_tile = 0; col_tile < num_tile_cols; col_tile += block_size) {
                 const uint32_t tiles_in_block =
                     ((num_tile_cols - col_tile) >= block_size) ? block_size : (num_tile_cols - col_tile);
@@ -337,8 +325,7 @@ void kernel_main() {
             }
         }
         if constexpr (per_batch_bias != 0) {
-            const uint32_t b_base =
-                ((rows_per_batch_tiles != 0) ? (tile_row / rows_per_batch_tiles) : 0u) * num_tile_cols;
+            const uint32_t b_base = (tile_row / rows_per_batch_tiles) * num_tile_cols;
             for (uint32_t col_tile = 0; col_tile < num_tile_cols; col_tile += block_size) {
                 const uint32_t tiles_in_block =
                     ((num_tile_cols - col_tile) >= block_size) ? block_size : (num_tile_cols - col_tile);
@@ -435,42 +422,24 @@ void kernel_main() {
             }
         }
 
-        // cos/sin for the WHOLE chunk, read AFTER the chunk's input rows AND the
-        // weight/bias reads (compute's POST consumes weight in sub-phase 2 and
-        // rope in sub-phase 3, so weight is read first; matches the compute loop
-        // order). Keeping these reads out from between the input rows lets the
-        // input flow uninterrupted on the NoC. cos/sin aren't consumed until the
-        // post-AG RoPE phase, so reading them here leaves them ready in time and
-        // overlaps the AG wait + POST. Still pushed per row so POST can start as
-        // each row lands.
+        // cos/sin for the whole chunk are read after the chunk's input rows and after weight/bias (POST
+        // applies weight before RoPE), so the input flows uninterrupted and the tiles are ready for POST.
         if constexpr (fuse_rope) {
             const uint32_t pos_in_chunk = (tile_row - tile_row_start) % chunk_size_rows;
             const bool chunk_input_done = (pos_in_chunk + 1 == chunk_size_rows) || (tile_row + 1 == tile_row_end);
             if (chunk_input_done) {
                 const uint32_t chunk_first = tile_row - pos_in_chunk;
                 for (uint32_t r = chunk_first; r <= tile_row; r++) {
-                    // Batched RoPE: fold the global row r into (batch b, within-batch seq row
-                    // r_seq) so each input batch reuses cos/sin at seq row r_seq. b selects the
-                    // per-batch cos/sin block via rope_batch_stride_tiles (0 => broadcast, all
-                    // batches share block 0). At batch=1: r_seq==r, rope_batch_off==0 (unchanged).
-                    const uint32_t r_seq = (rope_seqlen_tiles != 0) ? (r % rope_seqlen_tiles) : r;
+                    // Global row r -> (batch b, within-batch row r_seq); rope_batch_stride_tiles is 0 when
+                    // every batch shares cos/sin block 0.
+                    const uint32_t r_seq = (batch > 1) ? (r % rope_seqlen_tiles) : r;
                     const uint32_t rope_batch_off =
-                        (rope_seqlen_tiles != 0) ? ((r / rope_seqlen_tiles) * rope_batch_stride_tiles) : 0u;
-                    // Per-head RoPE: cos/sin shape [B, num_heads, N, head_dim] — all
-                    // heads' head_dim_tiles tiles for row r_seq, idx (+ per-batch offset)
-                    // h*rope_seqlen_tiles*head_dim_tiles + r_seq*head_dim_tiles + c.
-                    // Broadcast (per_head_rope=0): [B,1,N,head_dim], idx r_seq*head_dim_tiles+c.
-                    // This row's cos/sin tiles, laid out contiguously in the CB as
-                    // [head0: head_dim_tiles, head1: ...] for per-head RoPE (total
-                    // num_tile_cols), or head_dim_tiles for broadcast. Read them in
-                    // block_size-tile groups — the SAME granularity P_ROPE consumes
-                    // them at — barriering + pushing each group, instead of issuing
-                    // the whole row (2*num_tile_cols reads) under a single barrier.
-                    // This caps outstanding rope reads at 2*block_size (cos+sin) so the
-                    // deep reader can't oversubscribe the NoC read-response queue under
-                    // many chunks (the selfattn_qk_s2 traced hang: ~2300 reads issued
-                    // but unreturned). Compute's cumulative wait_front absorbs the
-                    // block-wise pushes (same pattern as the input read above).
+                        (batch > 1) ? ((r / rope_seqlen_tiles) * rope_batch_stride_tiles) : 0u;
+                    // cos/sin tile index for this row: per-head RoPE ([B, num_heads, N, head_dim]) is
+                    // h * rope_seqlen_tiles * head_dim_tiles + r_seq * head_dim_tiles + c, broadcast
+                    // ([B, 1, N, head_dim]) is r_seq * head_dim_tiles + c. The row's tiles are read in
+                    // block_size groups, each barriered and pushed, so at most 2 * block_size RoPE reads
+                    // are in flight (one barrier over a whole row oversubscribed the NoC read-response queue).
                     const uint32_t rope_tiles_this_row = (per_head_rope != 0) ? num_tile_cols : head_dim_tiles;
                     for (uint32_t t0 = 0; t0 < rope_tiles_this_row; t0 += block_size) {
                         const uint32_t grp =

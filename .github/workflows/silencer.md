@@ -74,6 +74,10 @@ tools:
   repo-memory: true
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   create-pull-request:
     # Draft *at creation*, and only at creation: nothing is validated at this point.
@@ -127,7 +131,7 @@ safe-outputs:
     # single hardcoded list of workflows Silencer tracks — *Scan procedure* step 2 scans
     # exactly this same list, so there is only one place to update when a tracked
     # workflow is added or removed. Entries are bare filename stems, no extension
-    # (`pr-gate` resolves `.github/workflows/pr-gate.yaml`). All 34 are confirmed to
+    # (`pr-gate` resolves `.github/workflows/pr-gate.yaml`). All 33 are confirmed to
     # declare a `workflow_dispatch` trigger, which this safe-output requires.
     workflows:
       - sanity-tests
@@ -138,7 +142,6 @@ safe-outputs:
       - models-t1-device-perf-tests
       - galaxy-stress-tests
       - t3000-tests
-      - t3000-dispatch-tests
       - t3000-profiler-tests
       - single-card-profiler-tests
       - pipeline-select-profiler

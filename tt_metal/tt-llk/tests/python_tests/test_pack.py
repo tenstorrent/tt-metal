@@ -3,7 +3,7 @@
 """Test pack operation with various configurations.
 
 Tests the LLK pack kernel with:
-- Different data formats (Float16_b, Float16, Float32, Int32, Bfp8_b)
+- Different data formats (Float16_b, Float32, Int32, Bfp8_b, Int8, UInt8)
 - Destination accumulation modes
 - Variable tile dimensions
 - ReLU activation
@@ -17,8 +17,8 @@ from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_dest_indices,
 )
-from helpers.data_format_inference import infer_data_formats
-from helpers.format_config import DataFormat
+from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     FACES_PER_TILE,
     TILE_DIMENSIONS,
@@ -30,8 +30,8 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     PackerReluType,
+    PackReconfig,
     PerfRunType,
-    format_dict,
 )
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
@@ -40,7 +40,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -48,22 +48,47 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PACK_RECONFIG,
     RELU_CONFIG,
+    RELU_TYPE,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
 )
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 PACK_FORMATS = input_output_formats(
     [
         DataFormat.Float16_b,
-        DataFormat.Float16,
         DataFormat.Float32,
         DataFormat.Int32,
         DataFormat.Bfp8_b,
     ]
-)
+) + [
+    # 8-bit integers pack only to themselves.
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.UInt8, DataFormat.UInt8),
+]
+
+
+def get_valid_pack_dest_acc(formats):
+    """8-bit integers do not unpack to Dest, so they reach it through the FPU datacopy, and FPU
+    math on Int8/UInt8/Int32 needs a 32-bit Dest on Wormhole and Blackhole (the Int8 math
+    LLK_ASSERTs in llk_math_common.h; INT_FPU_REQUIRES_DEST_ACC in fuser/validator.py).
+    """
+    if formats.input_format.needs_int8_math_config():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
+# Full-range 8-bit stimuli reach negatives, the sign bit and the 8-bit limits. Int8 skips -128,
+# which sign-magnitude Int8 cannot represent.
+PACK_8BIT_STIMULI = {
+    DataFormat.Int8: StimuliSpec.uniform(low=-127, high=127),
+    DataFormat.UInt8: StimuliSpec.uniform(low=0, high=255),
+}
+
+
 PACK_RELU_TYPES = [
     PackerReluType.NoRelu,
     PackerReluType.ZeroRelu,
@@ -76,7 +101,7 @@ PACK_RELU_TYPES = [
 # is not a sweep axis and would fail dependency resolution if passed directly.
 PACK_SWEEP = dict(
     formats=PACK_FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_pack_dest_acc,
     input_dimensions=[[32, 32], [64, 64], [32, 64], [64, 32]],
     relu_type=PACK_RELU_TYPES,
     dest_sync=[DestSync.Half, DestSync.Full],
@@ -99,6 +124,7 @@ def test_pack(
     perf_report=None,
     run_types=None,
     loop_factor: int = 1,
+    pack_reconfig: PackReconfig = PackReconfig.No,
 ):
     if (formats.input_format == DataFormat.Int32) ^ (
         formats.output_format == DataFormat.Int32
@@ -107,11 +133,14 @@ def test_pack(
             "Pack does not support mixing Int32 with other formats. Check format conversions in packer for more information."
         )
 
+    spec = PACK_8BIT_STIMULI.get(formats.input_format)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        spec_A=spec,
+        spec_B=spec,
     )
 
     # Generate golden output
@@ -122,9 +151,7 @@ def test_pack(
         input_dimensions=input_dimensions,
     )
 
-    unpack_to_dest = (
-        formats.input_format.is_32_bit() and dest_acc == DestAccumulation.Yes
-    )
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     # To come as close as possible to actual hardware behavior, we infer data formats here
     # and use the inferred pack_src format for ReLU operations.
     data_formats = infer_data_formats(
@@ -201,9 +228,12 @@ def test_pack(
         "test_name": "sources/pack_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(),
             DEST_SYNC(dest_sync),
+            RELU_TYPE(relu_type),
+            PACK_RECONFIG(pack_reconfig),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -212,7 +242,6 @@ def test_pack(
             NUM_FACES(num_faces=FACES_PER_TILE),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -239,12 +268,7 @@ def test_pack(
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     test_passed = passed_test(
         golden_tensor, res_tensor, formats.output_format, print_errors=False

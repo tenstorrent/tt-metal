@@ -4,7 +4,7 @@
 """
 Training log comparison and visualization script.
 
-This script parses log files from tt-train's main training binary (e.g., nano_gpt)
+This script parses log files from tt-train's training script (train.py)
 and generates comparison plots for:
   - Training loss curves
   - Loss differences between runs (relative to a baseline)
@@ -18,7 +18,7 @@ Usage:
         --labels baseline optimized fused --output-dir ./plots
 
 Expected log format:
-    Step lines from nano_gpt (C++) or train.py (Python), e.g.:
+    Step lines from train.py, e.g.:
         "Step: 1, Loss: 11.0234375, Time: 703.14 ms, ..."
 """
 

@@ -18,7 +18,6 @@
 #include "internal/risc_attribs.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
-#include "fabric_static_channels_ct_args.hpp"
 #include "edm_fabric_flow_control_helpers.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
@@ -28,6 +27,20 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 
 namespace tt::tt_fabric {
+
+// Zeroes the first header_words words of each of `count` slots, `stride` bytes apart from `base`, with volatile 32-bit
+// stores in slot order. Out of line and never cloned, so every channel of a router lane shares one copy of the loop
+// instead of inlining its own (about 50 B per channel). Startup only.
+__attribute__((noinline, noclone)) inline void zero_slot_headers(
+    size_t base, uint32_t count, size_t stride, uint32_t header_words) {
+    for (uint32_t i = 0; i < count; i++) {
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < header_words; j++) {
+            reinterpret_cast<volatile uint32_t*>(base)[j] = 0;
+        }
+        base += stride;
+    }
+}
 /* Ethernet channel structure is as follows (for both sender and receiver):
               &header->  |----------------|\  <-  channel_base_address
                          |    header      | \
@@ -101,16 +114,12 @@ public:
         this->slot_addresses.init(channel_base_address, max_eth_payload_size_in_bytes);
         // A channel too deep to tabulate stores no per-slot address, so walk a cursor to zero
         // every header rather than reading one back.
-        size_t slot_addr = channel_base_address;
-        for (uint8_t i = 0; i < NUM_BUFFERS; i++) {
-// need to avoid unrolling to keep code size within limits
-#pragma GCC unroll 1
-            for (size_t j = 0; j < sizeof(HEADER_TYPE) / sizeof(uint32_t); j++) {
-                reinterpret_cast<volatile uint32_t*>(slot_addr)[j] = 0;
-            }
-            slot_addr += max_eth_payload_size_in_bytes;
-        }
         if constexpr (NUM_BUFFERS) {
+            zero_slot_headers(
+                channel_base_address,
+                NUM_BUFFERS,
+                max_eth_payload_size_in_bytes,
+                sizeof(HEADER_TYPE) / sizeof(uint32_t));
             cached_next_buffer_slot_addr = this->slot_addresses.base();
         }
     }
@@ -214,17 +223,12 @@ public:
         this->slot_addresses.init(channel_base_address, this->max_eth_payload_size_in_bytes);
         // A channel too deep to tabulate stores no per-slot address, so walk a cursor to zero
         // every header rather than reading one back.
-        size_t slot_addr = channel_base_address;
-        for (uint8_t i = 0; i < NUM_BUFFERS; i++) {
-// need to avoid unrolling to keep code size within limits
-#pragma GCC unroll 1
-            for (size_t j = 0; j < sizeof(HEADER_TYPE) / sizeof(uint32_t); j++) {
-                reinterpret_cast<volatile uint32_t*>(slot_addr)[j] = 0;
-            }
-            slot_addr += this->max_eth_payload_size_in_bytes;
-        }
-
         if constexpr (NUM_BUFFERS) {
+            zero_slot_headers(
+                channel_base_address,
+                NUM_BUFFERS,
+                this->max_eth_payload_size_in_bytes,
+                sizeof(HEADER_TYPE) / sizeof(uint32_t));
             set_cached_next_buffer_slot_addr_impl(this->slot_addresses.base());
         }
     }
@@ -434,15 +438,65 @@ using ReceiverChannelBuffersFromAllocs =
 template <typename HEADER_TYPE, auto& ChannelBuffers>
 using SenderEthChannelBuffers = StaticSizedSenderEthChannelBuffers<HEADER_TYPE, ChannelBuffers>;
 
+// A sender channel's connection to its producer, whatever the channel's slot count: the producer's location info, the
+// connection semaphore, the producer's credit address (cached when it connects) and the command buffer of its credits.
+// One type for every channel, so code that only opens and closes connections exists once. An aggregate: the derived
+// interfaces initialize it in place.
+template <uint8_t WORKER_HANDSHAKE_NOC>
+struct EdmChannelWorkerConnection {
+    [[nodiscard]] FORCE_INLINE uint32_t get_worker_semaphore_address() const {
+        return cached_worker_semaphore_address & 0xFFFFFFFF;
+    }
+
+    template <bool RISC_CPU_DATA_CACHE_ENABLED, uint8_t MY_ETH_CHANNEL = USE_DYNAMIC_CREDIT_ADDR>
+    FORCE_INLINE void cache_producer_noc_addr() {
+        router_invalidate_l1_cache<RISC_CPU_DATA_CACHE_ENABLED>();
+        const auto& worker_info = *worker_location_info_ptr;
+        uint64_t worker_semaphore_address;
+        worker_semaphore_address = get_noc_addr(
+            (uint32_t)worker_info.worker_xy.x, (uint32_t)worker_info.worker_xy.y, worker_info.worker_semaphore_address);
+        this->cached_worker_semaphore_address = worker_semaphore_address;
+    }
+
+    [[nodiscard]] FORCE_INLINE bool has_worker_teardown_request() const {
+        return *connection_live_semaphore == tt::tt_fabric::connection_interface::close_connection_request_value;
+    }
+
+    // Closes the connection: the semaphore back to unused, `read_counter` (the credits returned so far) into the
+    // producer's location info, and +1 on the producer's teardown semaphore.
+    template <bool posted = false, bool RISC_CPU_DATA_CACHE_ENABLED>
+    FORCE_INLINE void close_connection(uint32_t read_counter) const {
+        router_invalidate_l1_cache<RISC_CPU_DATA_CACHE_ENABLED>();
+        const auto& worker_info = *worker_location_info_ptr;
+        uint64_t worker_semaphore_address = get_noc_addr(
+            (uint32_t)worker_info.worker_xy.x,
+            (uint32_t)worker_info.worker_xy.y,
+            worker_info.worker_teardown_semaphore_address);
+
+        *this->connection_live_semaphore = tt::tt_fabric::connection_interface::unused_connection_value;
+
+        worker_location_info_ptr->edm_read_counter = read_counter;
+
+        noc_semaphore_inc<posted>(worker_semaphore_address, 1, WORKER_HANDSHAKE_NOC);
+    }
+
+    volatile tt_l1_ptr EDMChannelWorkerLocationInfo* worker_location_info_ptr = nullptr;
+    uint64_t cached_worker_semaphore_address = 0;
+    volatile tt_l1_ptr uint32_t* const connection_live_semaphore = nullptr;
+    uint8_t sender_sync_noc_cmd_buf = write_at_cmd_buf;
+};
+
 // Base class for channel worker interfaces
 // Derived classes implement specific counter management strategies.
 template <uint8_t WORKER_HANDSHAKE_NOC, typename DERIVED>
-struct EdmChannelWorkerInterface {
-    EdmChannelWorkerInterface() :
-        worker_location_info_ptr(nullptr),
-        cached_worker_semaphore_address(0),
-        connection_live_semaphore(nullptr),
-        sender_sync_noc_cmd_buf(write_at_cmd_buf) {}
+struct EdmChannelWorkerInterface : EdmChannelWorkerConnection<WORKER_HANDSHAKE_NOC> {
+    using Connection = EdmChannelWorkerConnection<WORKER_HANDSHAKE_NOC>;
+    using Connection::cached_worker_semaphore_address;
+    using Connection::connection_live_semaphore;
+    using Connection::sender_sync_noc_cmd_buf;
+    using Connection::worker_location_info_ptr;
+
+    EdmChannelWorkerInterface() : Connection{nullptr, 0, nullptr, write_at_cmd_buf} {}
 
     EdmChannelWorkerInterface(
         // TODO: PERF: See if we can make this non-volatile and then only
@@ -456,10 +510,7 @@ struct EdmChannelWorkerInterface {
         volatile tt_l1_ptr uint32_t* const connection_live_semaphore,
         uint8_t sender_sync_noc_cmd_buf,
         uint8_t edm_read_counter_initial_value) :
-        worker_location_info_ptr(worker_location_info_ptr),
-        cached_worker_semaphore_address(0),
-        connection_live_semaphore(connection_live_semaphore),
-        sender_sync_noc_cmd_buf(sender_sync_noc_cmd_buf) {
+        Connection{worker_location_info_ptr, 0, connection_live_semaphore, sender_sync_noc_cmd_buf} {
         *reinterpret_cast<volatile uint32_t*>(&(worker_location_info_ptr->edm_read_counter)) = edm_read_counter_initial_value;
         static_cast<DERIVED*>(this)->reset_counters();
     }
@@ -468,10 +519,6 @@ struct EdmChannelWorkerInterface {
     //
     // local_wrptr trails from_remote_wrptr
     // we have new data if they aren't equal
-
-    [[nodiscard]] FORCE_INLINE uint32_t get_worker_semaphore_address() const {
-        return cached_worker_semaphore_address & 0xFFFFFFFF;
-    }
 
     // Only used for persistent connections (i.e. upstream is EDM)
     template <bool enable_deadlock_avoidance>
@@ -511,26 +558,6 @@ struct EdmChannelWorkerInterface {
 
         noc_semaphore_inc<posted>(worker_semaphore_address, 1, WORKER_HANDSHAKE_NOC);
     }
-
-    template <bool RISC_CPU_DATA_CACHE_ENABLED, uint8_t MY_ETH_CHANNEL = USE_DYNAMIC_CREDIT_ADDR>
-    FORCE_INLINE void cache_producer_noc_addr() {
-        router_invalidate_l1_cache<RISC_CPU_DATA_CACHE_ENABLED>();
-        const auto& worker_info = *worker_location_info_ptr;
-        uint64_t worker_semaphore_address;
-        worker_semaphore_address = get_noc_addr(
-            (uint32_t)worker_info.worker_xy.x, (uint32_t)worker_info.worker_xy.y, worker_info.worker_semaphore_address);
-        this->cached_worker_semaphore_address = worker_semaphore_address;
-    }
-
-    [[nodiscard]] FORCE_INLINE bool has_worker_teardown_request() const {
-        return *connection_live_semaphore == tt::tt_fabric::connection_interface::close_connection_request_value;
-    }
-
-
-    volatile tt_l1_ptr EDMChannelWorkerLocationInfo* worker_location_info_ptr;
-    uint64_t cached_worker_semaphore_address = 0;
-    volatile tt_l1_ptr uint32_t* const connection_live_semaphore;
-    uint8_t sender_sync_noc_cmd_buf;
 };
 
 // Derived class for static-sized sender channels with fixed number of buffer slots.

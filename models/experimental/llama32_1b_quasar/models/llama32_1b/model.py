@@ -86,6 +86,11 @@ class TransformerBlock1DConfig:
     activation_dtype: ttnn.DataType | None = None
 
 
+# Share of each Quasar core's 4 MB L1 the two live [rows, dim] residual tensors of a prefill layer may take; the
+# rest stays free for the circular buffers of the ops in between.
+QUASAR_PREFILL_RESIDUAL_L1_BYTES_PER_CORE = 1024 * 1024
+
+
 class TransformerBlock1D(LightweightModule):
     def __init__(
         self,
@@ -165,9 +170,10 @@ class TransformerBlock1D(LightweightModule):
             chunk_start_idx=chunk_start_idx,
             batch_size=batch_size,
         )
-        attn_out = ttnn.to_memory_config(attn_out, self.prefill_residual_memcfg)
+        attn_out = ttnn.to_memory_config(attn_out, ttnn.DRAM_MEMORY_CONFIG)
 
-        hidden_states = ttnn.add(residual, attn_out, memory_config=self.prefill_residual_memcfg)
+        residual_memcfg = self._prefill_residual_memcfg(x)
+        hidden_states = ttnn.add(residual, attn_out, memory_config=residual_memcfg)
         residual = hidden_states
         x.deallocate(True)
 
@@ -179,10 +185,20 @@ class TransformerBlock1D(LightweightModule):
         out = ttnn.add(
             residual,
             hidden_states,
-            memory_config=self.prefill_residual_memcfg,
+            memory_config=residual_memcfg,
             dtype=self.activation_dtype or ttnn.bfloat16,
         )
         return out
+
+    def _prefill_residual_memcfg(self, x: ttnn.Tensor) -> ttnn.MemoryConfig:
+        """The configured prefill residual placement; DRAM when it is L1 and the residual and the add output do not
+        fit the per-core L1 budget."""
+        if self.prefill_residual_memcfg.buffer_type != ttnn.BufferType.L1:
+            return self.prefill_residual_memcfg
+        grid = self.attention.config.mesh_device.compute_with_storage_grid_size()
+        live_bytes = 2 * math.prod(x.shape) * x.element_size()
+        fits = live_bytes <= grid.x * grid.y * QUASAR_PREFILL_RESIDUAL_L1_BYTES_PER_CORE
+        return self.prefill_residual_memcfg if fits else ttnn.DRAM_MEMORY_CONFIG
 
     def forward(
         self,
@@ -563,11 +579,13 @@ def _build_decoder_layer(
             # mcast does not post receiver DFB credits; repro: test_quasar_sharded_rmsnorm_mcast_fault.py).
             # decode_in_sharded=False + decode_out_sharded=False -> RMSNorm1D._decode_local_interleaved
             # (program_config=None, no mcast). Safe here because the decode residual is already
-            # DRAM-interleaved (decode_residual_memcfg=DRAM) and _all_gather_rmsnorm_tensor is a no-op on
+            # L1-interleaved (decode_residual_memcfg=L1) and _all_gather_rmsnorm_tensor is a no-op on
             # 1 device. The (unused) sharded program/memory configs are dropped.
             extra = {k: v for k, v in extra.items() if k not in ("decode_program_config", "decode_memory_config")}
             extra["decode_in_sharded"] = False
             extra["decode_out_sharded"] = False
+            # The prefill residual may be in L1; keep the norm output, the attention / MLP input, in DRAM.
+            extra["prefill_memory_config"] = ttnn.DRAM_MEMORY_CONFIG
         return RMSNorm1D.from_config(
             RMSNorm1DConfig(
                 weight=lw,
@@ -593,7 +611,9 @@ def _build_decoder_layer(
         ff_norm=ff_norm,
         feed_forward=mlp,
         decode_residual_memcfg=decode_residual_memcfg,
-        prefill_residual_memcfg=ttnn.DRAM_MEMORY_CONFIG,
+        # Quasar: keep the prefill residual stream in L1 when it fits, so the residual adds and the norms do not
+        # read and write it in DRAM.
+        prefill_residual_memcfg=ttnn.L1_MEMORY_CONFIG if is_quasar() else ttnn.DRAM_MEMORY_CONFIG,
         activation_dtype=None,
     )
 
@@ -618,16 +638,24 @@ def _build_lm_head(
     lm_head_core_grid = _dram_shard_core_grid(mcfg.dim)
     tile = ttnn.TILE_SIZE
     tile_padded_batch_rows = tile * math.ceil(mcfg.max_batch_size / tile)
-    lm_prog_configs = [
-        _dram_matmul_config(tile_padded_batch_rows, mcfg.dim, ss, lm_head_core_grid.num_cores) for ss in lm_split_sizes
-    ]
-    lm_input_memcfg = ttnn.create_sharded_memory_config(
-        (tile_padded_batch_rows, _nearest_32(mcfg.dim // lm_head_core_grid.num_cores)),
-        lm_head_core_grid,
-        ttnn.ShardStrategy.WIDTH,
-        ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
-    )
+    # Quasar runs the LM head matmuls with no program config (the unified matmul), so neither they nor the
+    # width-sharded input the DRAM-sharded matmul takes are built there: the input stays interleaved. The splits and
+    # the concatenated logits go to DRAM there: 16 x 512 KB of splits exceed the 2-node emulator's L1.
+    if is_quasar():
+        lm_prog_configs, lm_input_memcfg, lm_output_memcfg = None, None, ttnn.DRAM_MEMORY_CONFIG
+    else:
+        lm_output_memcfg = None
+        lm_prog_configs = [
+            _dram_matmul_config(tile_padded_batch_rows, mcfg.dim, ss, lm_head_core_grid.num_cores)
+            for ss in lm_split_sizes
+        ]
+        lm_input_memcfg = ttnn.create_sharded_memory_config(
+            (tile_padded_batch_rows, _nearest_32(mcfg.dim // lm_head_core_grid.num_cores)),
+            lm_head_core_grid,
+            ttnn.ShardStrategy.WIDTH,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
     return LMHead1D.from_config(
         LMHead1DConfig(
             output_weights=lm_splits,
@@ -638,6 +666,7 @@ def _build_lm_head(
             program_configs=lm_prog_configs,
             compute_kernel_config=None,
             input_memcfg=lm_input_memcfg,
+            output_memcfg=lm_output_memcfg,
             weights_memcfgs=lm_weights_memcfgs,
         )
     )
@@ -840,6 +869,8 @@ class Llama32_1BTransformer1D(LightweightModule):
         )
 
         wh = _resolve_llama32_1b_wh_tuning(num_dev=num_dev, max_batch_size=max_batch_size, mesh_device=mesh_device)
+        # Quasar: keep the decode residual stream in L1, so the residual adds do not read and write DRAM.
+        decode_residual_memcfg = ttnn.L1_MEMORY_CONFIG if wh.is_quasar else ttnn.DRAM_MEMORY_CONFIG
 
         layers: list[TransformerBlock1D] = [
             _build_decoder_layer(
@@ -857,7 +888,7 @@ class Llama32_1BTransformer1D(LightweightModule):
                 paged_max_blocks=max_num_blocks,
                 cache_path=cache_path,
                 wh=wh,
-                decode_residual_memcfg=ttnn.DRAM_MEMORY_CONFIG,
+                decode_residual_memcfg=decode_residual_memcfg,
             )
             for idx in range(n_layers)
         ]
@@ -876,7 +907,16 @@ class Llama32_1BTransformer1D(LightweightModule):
                 tt_ccl=tt_ccl,
                 # Quasar interleaved-decode: route the final RMSNorm off the sharded mcast path too
                 # (see _build_norm above / test_quasar_sharded_rmsnorm_mcast_fault.py).
-                **({"decode_in_sharded": False, "decode_out_sharded": False} if is_quasar() else {}),
+                # Prefill: the LM head input stays in DRAM when the residual is in L1.
+                **(
+                    {
+                        "decode_in_sharded": False,
+                        "decode_out_sharded": False,
+                        "prefill_memory_config": ttnn.DRAM_MEMORY_CONFIG,
+                    }
+                    if is_quasar()
+                    else {}
+                ),
             )
         )
 
@@ -891,6 +931,7 @@ class Llama32_1BTransformer1D(LightweightModule):
         del hf
 
         model = cls(mcfg, embedding, rope_setup, layers, final_norm, lm, mesh_device)
+        model.decode_residual_memcfg = decode_residual_memcfg
         if executor_mode:
             model.model_args = Llama32_1BExecutorRuntimeConfig(
                 n_layers=n_layers,
@@ -934,6 +975,8 @@ class Llama32_1BTransformer1D(LightweightModule):
             x = layer.decode_forward(x, current_pos, rot_mats, page_table)
             x = pcc_log.log_op(f"layer{i}.decode", x, self.mesh_device)
 
+        # Quasar: the LM head matmul rounds differently for an L1 input; keep the final norm input in DRAM.
+        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
         x = _all_gather_rmsnorm_tensor(self.norm, x, memory_config=self.norm.config.decode_memory_config)
         x = self.norm.decode_forward(x)
         x = pcc_log.log_op("norm.decode", x, self.mesh_device)

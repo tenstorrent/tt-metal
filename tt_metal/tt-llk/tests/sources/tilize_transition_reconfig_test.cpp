@@ -75,29 +75,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t g1_tile_size  = g1_face_r_dim * FACE_C_DIM * g1_num_faces;
 
     // ---- Run 0: real tilize "polluter" (output discarded) ----
-    const std::uint32_t g0_block_ct  = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
-    const std::uint32_t g0_tilize_nf = g0_num_faces;
+    const std::uint32_t g0_block_ct = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
+    // G0 is 32x32 (4 faces) or a tiny face_r_dim x 32 tile (2 faces).
+    const ckernel::TensorShape g0_tensor_shape = ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces);
 
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats_array[0].unpack_A_src,
         formats_array[0].unpack_B_src,
         formats_array[0].unpack_A_dst,
         formats_array[0].unpack_B_dst,
-        g0_face_r_dim,
-        g0_face_r_dim,
-        g0_num_faces,
-        g0_num_faces);
-    _llk_unpack_tilize_init_wrapper_(
-        formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, 1 /* ct_dim */, g0_face_r_dim, false /* narrow_tile */, g0_tilize_nf);
+        ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces),
+        ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces));
+    _llk_unpack_tilize_init_wrapper_(formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, 1 /*ct_dim*/, g0_tensor_shape);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_A[0]),
-        0 /* tile_index */,
-        formats_array[0].unpack_A_src,
-        formats_array[0].unpack_A_dst,
-        g0_block_ct,
-        g0_face_r_dim,
-        g0_tilize_nf,
-        false /* narrow_tile */);
+        L1_ADDRESS(params.buffer_A[0]), 0 /*tile_index*/, formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, g0_block_ct, g0_tensor_shape);
 
     // Wait until the run-0 packer has drained before touching unpacker state.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);
@@ -108,13 +99,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         // Tear down the tilize-mutated SrcA baseline at the G0 geometry. The reconfig below rewrites
         // every register read back afterwards, so the uninit's own restore is not observed here.
-        _llk_unpack_tilize_uninit_wrapper_(formats_array[0].unpack_A_dst, g0_num_faces, g0_face_r_dim);
+        _llk_unpack_tilize_uninit_wrapper_(formats_array[0].unpack_A_dst, g0_tensor_shape);
         // The FACE_ROW_MAJOR reconfig re-commits the canonical SrcA Y/Z-stride AND
         // retargets the geometry to G1 (Tile_x_dim_cntx0 from g1_face_r_dim, descriptor
         // Z-dim from g1_num_faces). Same format both runs, so this is purely the
         // geometry/stride retarget (no data-format change).
         _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, p_dim_stride_target::FACE_ROW_MAJOR, false>(
-            formats_array[1].unpack_A_src, formats_array[1].unpack_A_dst, g1_tile_size, g1_face_r_dim, g1_num_faces);
+            formats_array[1].unpack_A_src, formats_array[1].unpack_A_dst, g1_tile_size, ckernel::make_tensor_shape_from_legacy(g1_face_r_dim, g1_num_faces));
     }
 
     // ---- Read back the SrcA baseline and compare against the canonical G1 state ----
@@ -181,19 +172,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t res_dst_idx  = 0;
 
     // ---- Run 0: datacopy consuming the polluter tilize ----
-    static constexpr bool TILIZE = true;
+    static constexpr bool TILIZE            = true;
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(params.TEST_FACE_R_DIM, g0_num_faces);
     _llk_math_eltwise_unary_datacopy_init_wrapper_<
         DataCopyType::A2D,
         is_fp32_dest_acc_en,
         BroadcastType::NONE,
         is_int_fpu_en,
-        llk_test_pack_mode_v<false, TILIZE>>(g0_num_faces, formats_array[0].math);
+        llk_test_pack_mode_v<false, TILIZE>>(tensor_shape, formats_array[0].math);
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats_array[0].math, formats_array[0].math);
 
     _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
     _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-        res_dst_idx, formats_array[0].math, formats_array[0].math, g0_num_faces);
+        res_dst_idx, formats_array[0].math, formats_array[0].math, tensor_shape);
     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
 }
 
@@ -221,11 +213,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[0].pack_src,
         formats_array[0].pack_dst,
         g0_face_r_dim * params.TEST_FACE_C_DIM * g0_num_faces /* tile_size */,
-        g0_face_r_dim,
-        TILE_C_DIM,
-        g0_num_faces);
+        ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces));
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[0].pack_dst, g0_face_r_dim, TILE_C_DIM, g0_num_faces);
+        formats_array[0].pack_dst, ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces));
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
 
     _llk_packer_wait_for_math_done_();

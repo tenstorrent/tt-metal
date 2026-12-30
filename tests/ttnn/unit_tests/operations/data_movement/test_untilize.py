@@ -8,6 +8,13 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.utils.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
 from tests.ttnn.unit_tests.base_functionality.test_narrow import assert_quality
 
 
@@ -532,6 +539,178 @@ def test_untilize_multi_core_interleaved_to_interleaved(device, dtype, tensor_sh
     ttnn_output_tensor = ttnn.untilize(input_ttnn_tensor, memory_config=output_memory_config, use_multicore=True)
 
     assert_quality(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor), dtype)
+
+
+# The two helpers below copy C++ heuristics and must stay in sync with them, or the shapes the tests pick stop
+# being the ones that used to fall back to a single core (the tests would still pass, but no longer fail on the
+# old code):
+#   - _untilize_block_size: compute_ncores_wh / closest_square_larger_than_b in work_split_tilize.hpp.
+#   - _untilize_falls_back_to_single_core: the threshold_row_block check in
+#     UntilizeDeviceOperation::select_program_factory and compute_ncores in work_split_tilize.hpp.
+def _untilize_block_size(grid_area, nblocks, width_tiles, height_tiles):
+    """The unconstrained block size compute_ncores_wh picks, in tiles per side."""
+    nblocks_per_core = math.ceil(nblocks / grid_area)
+    num_blocks = lambda size: math.ceil(width_tiles / size) * math.ceil(height_tiles / size)
+    size = math.isqrt(nblocks_per_core)
+    if size * size != nblocks_per_core or num_blocks(size) >= grid_area:
+        size = next((c for c in range(size + 1, width_tiles * height_tiles + 1) if num_blocks(c) < grid_area), 1)
+    return size
+
+
+def _untilize_falls_back_to_single_core(grid_area, height_tiles, width_tiles, batch=1):
+    # `height_tiles` is the physical tile-row count (batch included), which is what num_tiles_per_col and
+    # compute_ncores use; the block count for compute_ncores_wh only covers the last two dims, so it leaves the
+    # batch out.
+    def ncores(nblocks):
+        return math.ceil(nblocks / math.ceil(nblocks / grid_area))
+
+    def ncores_wh(nblocks):
+        size = _untilize_block_size(grid_area, nblocks, width_tiles, height_tiles)
+        return math.ceil(width_tiles / size) * math.ceil(height_tiles / size)
+
+    if width_tiles > 32 and (height_tiles > 32 or width_tiles > height_tiles):
+        if ncores(height_tiles) < ncores_wh(width_tiles * (height_tiles // batch)):
+            return False
+    return height_tiles > 1
+
+
+# Widths whose rows don't fit in a CB, so untilize falls back to a single core.
+# `batch` > 1 makes the input rank 3, which also covers the block factory's third_dim loop.
+@pytest.mark.parametrize(
+    "dtype, width, batch",
+    [
+        (ttnn.bfloat16, 7168, 1),
+        (ttnn.float32, 4096, 1),
+        (ttnn.bfloat8_b, 12288, 1),
+        (ttnn.int32, 4096, 1),
+        (ttnn.bfloat16, 8192, 3),
+    ],
+)
+def test_untilize_multi_core_interleaved_wide_rows(device, dtype, width, batch):
+    # The single-core fallback only happens when a whole row of tiles doesn't fit in a CB (get_pf_type:
+    # half of L1 split over one input and one output CB, minus the allocator base). The bound below uses
+    # the worker L1 size, which is not the same L1 size get_pf_type uses, and ignores the base, so it can
+    # overestimate the capacity. It is only used to skip when the row clearly fits, e.g. on Quasar, whose
+    # larger L1 takes the default multi-core factory here instead.
+    tile_bytes = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.int32: 4096, ttnn.bfloat8_b: 1088}[dtype]
+    max_tiles_per_cb = ttnn._ttnn.reports.get_device_info(device).worker_l1_size // 2 // (2 * tile_bytes)
+    if width // 32 <= max_tiles_per_cb:
+        pytest.skip(f"a row of {width // 32} tiles fits in L1 on this device, so there is no single-core fallback")
+
+    grid = device.compute_with_storage_grid_size()
+    heights = range(1024 if batch > 1 else 2048, 8192 + 1, 64)
+    fallback = [
+        h for h in heights if _untilize_falls_back_to_single_core(grid.x * grid.y, batch * h // 32, width // 32, batch)
+    ]
+    block = [h for h in heights if h not in fallback]
+    assert fallback, f"no row count in {heights} falls back to a single core on a {grid.x}x{grid.y} grid"
+
+    torch_dtype = {ttnn.float32: torch.float32, ttnn.int32: torch.int32}.get(dtype, torch.bfloat16)
+    # fallback[0] - 7 has a partial last tile row. ttnn.untilize sends a padded interleaved input to
+    # untilize_with_unpadding instead of this prim, so it is only checked for a bit-exact tail.
+    for height in fallback[:3] + block[:1] + [fallback[0] - 7]:
+        shape = [batch, height, width] if batch > 1 else [height, width]
+        if dtype == ttnn.int32:
+            input_torch_tensor = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch_dtype)
+        else:
+            input_torch_tensor = torch.randn(shape, dtype=torch_dtype)
+        input_ttnn_tensor = ttnn.from_torch(
+            input_torch_tensor,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        # Pin the native prim so the codegen routing can't mask the factory choice, and check the
+        # factory it picks: the old single-core fallback also gives bit-exact output.
+        if height % 32 == 0:
+            factories = _untilize_native_factories(input_ttnn_tensor)
+            assert factories == [
+                "ttnn::prim::UntilizeMultiCoreBlockProgramFactory"
+            ], f"{shape} selected {factories}, expected the block factory"
+
+        ttnn_output_tensor = ttnn.untilize(input_ttnn_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)
+        if dtype == ttnn.bfloat8_b:
+            # bfloat8_b is lossy and untilize emits bfloat16 for it.
+            assert_quality(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor), dtype)
+        else:
+            assert_equal(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor))
+
+
+def _untilize_native_factories(input_tensor):
+    # try/finally so a failing captured call can't leave capture active for the rest of the session.
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+    try:
+        ttnn._ttnn.operations.data_movement.untilize_force_native(
+            input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True
+        )
+    finally:
+        captured_graph = ttnn.graph.end_graph_capture()
+    return [
+        node["params"]["program_factory_type"]
+        for node in captured_graph
+        if node.get("node_type") == "function_start" and "program_factory_type" in node.get("params", {})
+    ]
+
+
+def test_untilize_multi_core_interleaved_wide_rows_program_cache(device):
+    """A formerly single-core shape now takes the block factory, whose split depends on the L1 free at
+    dispatch. Repeating the call must hit the cache, and shrinking free L1 until the block no longer fits must
+    miss it (a stale hit would replay a plan sized for the old L1)."""
+    dtype, width = ttnn.bfloat16, 7168
+    tile_bytes = 2048
+    info = ttnn._ttnn.reports.get_device_info(device)
+    if width // 32 <= info.worker_l1_size // 2 // (2 * tile_bytes):
+        pytest.skip(f"a row of {width // 32} tiles fits in L1 on this device, so there is no single-core fallback")
+
+    grid = device.compute_with_storage_grid_size()
+    grid_area = grid.x * grid.y
+    height = next(
+        (h for h in range(2048, 8192 + 1, 64) if _untilize_falls_back_to_single_core(grid_area, h // 32, width // 32)),
+        None,
+    )
+    assert height is not None, f"no row count falls back to a single core on a {grid.x}x{grid.y} grid"
+
+    device.enable_program_cache()
+    device.clear_program_cache()
+    native = ttnn._ttnn.operations.data_movement.untilize_force_native
+    torch_input = torch.randn([height, width], dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    assert _untilize_native_factories(input_tensor) == ["ttnn::prim::UntilizeMultiCoreBlockProgramFactory"]
+
+    outputs = [native(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)]
+    entries = device.num_program_cache_entries()
+    outputs.append(native(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True))
+    assert device.num_program_cache_entries() == entries, "the same shape and free L1 must hit the cache"
+
+    # Fill L1 from the top until the block-size limit (free L1 over one input and one output tile, as in
+    # block_split_inputs / available_program_l1_capacity) is half the block the split wants, so the plan
+    # switches to the L1-limited sub-block split.
+    block_size = _untilize_block_size(grid_area, width // 32 * height // 32, width // 32, height // 32)
+    lowest_occupied = device.lowest_occupied_compute_l1_address() or info.worker_l1_size
+    free_l1 = min(lowest_occupied - info.address_at_first_l1_cb_buffer, info.l1_bank_size)
+    target_free_l1 = (block_size // 2) * 2 * tile_bytes
+    assert free_l1 > target_free_l1, f"free L1 {free_l1} is already at or below {target_free_l1}"
+    tiles_per_bank = math.ceil((free_l1 - target_free_l1) / tile_bytes)
+    l1_filler = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([32, 32 * tiles_per_bank * info.l1_num_banks]),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        device,
+        ttnn.L1_MEMORY_CONFIG,
+    )
+    try:
+        assert _untilize_native_factories(input_tensor) == ["ttnn::prim::UntilizeMultiCoreBlockProgramFactory"]
+        outputs.append(native(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True))
+        assert device.num_program_cache_entries() == entries + 1, "a different L1 fit must miss the cache"
+    finally:
+        l1_filler.deallocate()
+
+    for output in outputs:
+        assert_equal(torch_input, ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16])
@@ -2932,6 +3111,61 @@ def test_untilize_nd_shard_to_same_shard_spec_uneven_input_shard_spec(
     assert_equal(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor))
 
 
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize(
+    "tensor_shape, shard_shape, shard_core_grid",
+    [
+        # Even: two shards per core. The shard spans 2 batches, so it has no 2D shard-spec equivalent.
+        (
+            [4, 128, 256],
+            ttnn.Shape([2, 64, 128]),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))}),
+        ),
+        # Uneven: several shards per core, unequal across cores, partial edge shards.
+        (
+            [3, 192, 160],
+            ttnn.Shape([2, 64, 64]),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 2))}),
+        ),
+    ],
+)
+def test_untilize_nd_shard_to_same_shard_spec_32bit_dest(device, dtype, tensor_shape, shard_shape, shard_core_grid):
+    # 32-bit input dtypes turn on fp32_dest_acc_en, which unpacks the input straight to Dest.
+    # The second run is a program-cache hit on new allocations: both borrowed DFBs must rebind to them.
+    torch.manual_seed(0)
+    tensor_spec = ttnn.TensorSpec(
+        shape=tensor_shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, buffer_type=ttnn.BufferType.L1
+    ).sharded(shard_shape, shard_core_grid, orientation=ttnn.ShardOrientation.ROW_MAJOR)
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+
+    keep_alive = []  # keeps the first run's tensors allocated so the second run gets new addresses
+    entries = None
+    for i in range(2):
+        if dtype == ttnn.float32:
+            input_torch_tensor = torch.randn(tensor_shape, dtype=torch.float32)
+        else:
+            input_torch_tensor = torch.randint(0, 1 << 20, tensor_shape, dtype=torch.int32)
+        input_ttnn_tensor = ttnn.from_torch(input_torch_tensor, spec=tensor_spec, device=device)
+
+        ttnn_output_tensor = ttnn.untilize(input_ttnn_tensor)
+
+        assert ttnn_output_tensor.memory_config() == input_ttnn_tensor.memory_config()
+        assert_equal(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor).to(input_torch_tensor.dtype))
+
+        if i == 0:
+            entries = device.num_program_cache_entries()
+            assert entries >= 1, "the first invocation should have populated the program cache"
+        else:
+            assert device.num_program_cache_entries() == entries, "untilize must reuse the cached program"
+            assert input_ttnn_tensor.buffer_address() != keep_alive[0].buffer_address()
+            assert ttnn_output_tensor.buffer_address() != keep_alive[1].buffer_address()
+        keep_alive += [input_ttnn_tensor, ttnn_output_tensor]
+
+    device.disable_and_clear_program_cache()
+
+
 # --- Codegen-path coverage ---
 #
 # ttnn.untilize routes gate-supported cases to codegen and the rest to native, and offers no way to
@@ -3477,3 +3711,278 @@ def test_untilize_block_per_node_cb_size(device, tensor_shape, dtype):
             ), "untilize must reuse the cached program on a cache hit"
 
     device.disable_and_clear_program_cache()
+
+
+# UINT8 regression: untilize compute copies tiles through Dest; 16-bit Dest zeroed UINT8.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [2, 2, 128, 128]])
+def test_untilize_dtype_uint8(device, tensor_shape):
+    torch.manual_seed(0)
+    x = torch.randint(0, 256, tensor_shape, dtype=torch.uint8)
+    t = ttnn.from_torch(x, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+    got = ttnn.to_torch(ttnn.untilize(t))
+    assert torch.equal(got, x)
+
+
+# INT8 regression: untilize moves the bytes as UInt8; the Int8 format turned -128 into 0.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [1, 2, 45, 70]], ids=["aligned", "padded"])
+def test_untilize_dtype_int8_min_value(device, tensor_shape):
+    x = torch.randint(-128, 128, tensor_shape, generator=torch.Generator().manual_seed(0), dtype=torch.int8)
+    x.view(-1)[::3] = -128
+    t = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    assert torch.equal(ttnn.to_torch(ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)), x)
+
+
+def _h3_untilize_rows():
+    # Full packed sequence lengths of the MiniMax-H3 DiT on 4x8 (8 chips x 74..470 tile rows), 148 as the warm point.
+    return [rows * 32 * 8 for rows in (148, 74, 287, 427, 470)]
+
+
+# These drive the native multi-core prim directly (what ttnn.embedding calls for a TILE table); the
+# routed ttnn.untilize may take the codegen prim, which hashes the full shape. `runtime_rows` opts in.
+@pytest.mark.parametrize("width", [96, 32])
+def test_untilize_multi_core_dynamic_rows_flat_cache(device, width):
+    """The H3 output select untilizes [pad_to, 96] / [pad_to, 32] tables: one program over every served length."""
+    torch.manual_seed(0)
+    from tests.ttnn.utils_for_testing import assert_program_cache_flat
+
+    def run(rows):
+        torch_input = torch.randn((rows, width), dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_output = _force_native(
+            tt_input, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True, runtime_rows=True
+        )
+        assert tt_output.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    # ... down to one tile row, where every core but the first returns before its compute start-up.
+    assert_program_cache_flat(device, run, _h3_untilize_rows() + [32])
+    assert device.num_program_cache_entries() == 1
+
+
+@pytest.mark.parametrize("width", [96, 32])
+def test_untilize_multi_core_default_rows_miss_bit_exact(device, width):
+    """Without the flag the row count stays in the hash (main's program and split): every new height
+    misses, down to a one-tile-row input, and the output is bit-exact."""
+    torch.manual_seed(0)
+    from tests.ttnn.utils_for_testing import assert_program_cache_flat
+
+    def run(rows):
+        torch_input = torch.randn((rows, width), dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_output = _force_native(tt_input, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)
+        assert tt_output.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+    rows = _h3_untilize_rows()[:3] + [32]
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    assert_program_cache_flat(device, run, rows, miss_indices=tuple(range(1, len(rows))))
+    assert device.num_program_cache_entries() == len(rows)
+
+
+def test_untilize_multi_core_width_or_dtype_change_misses(device):
+    """Only the row count is runtime: a new width, dtype or memory config needs its own program."""
+    torch.manual_seed(0)
+    from tests.ttnn.utils_for_testing import assert_program_cache_flat
+
+    def run(variant):
+        rows, width, dtype, out_mem = variant
+        torch_input = torch.randn((2, rows, width), dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_output = _force_native(tt_input, memory_config=out_mem, use_multicore=True, runtime_rows=True)
+        assert_quality(ttnn.to_torch(tt_input), ttnn.to_torch(tt_output), dtype)
+
+    variants = [
+        (256, 128, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
+        (32, 128, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
+        (4096, 128, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
+        (256, 256, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),  # width: new program
+        (256, 128, ttnn.bfloat8_b, ttnn.DRAM_MEMORY_CONFIG),  # dtype: new program
+        (256, 128, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG),  # output memory config: new program
+    ]
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    assert_program_cache_flat(device, run, variants, miss_indices=(3, 4, 5))
+
+
+# ND-sharded DRAM input: the kernels run on the DRAM-bank worker cores, which are not the cores of the shard grid.
+# The per-core block count must follow the shards each worker processes, otherwise the device never finishes.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [2, 1, 96, 128]])
+@pytest.mark.parametrize("output_kind", ["interleaved_dram", "nd_dram", "interleaved_l1"])
+@pytest.mark.parametrize(
+    "distribution_strategy",
+    [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D],
+    ids=["round_robin_1d", "contiguous_1d"],
+)
+def test_untilize_multicore_nd_shard_dram_input(device, tensor_shape, output_kind, distribution_strategy):
+    torch.manual_seed(0)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    shard_shape = ttnn.Shape([1, 1, 32, 32])
+    nd_shard_spec = ttnn.NdShardSpec(shard_shape, grid, ttnn.ShardOrientation.ROW_MAJOR, distribution_strategy)
+    nd_dram_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard_spec)
+
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=nd_dram_config
+    )
+    output_memory_config = {
+        "interleaved_dram": ttnn.DRAM_MEMORY_CONFIG,
+        "nd_dram": nd_dram_config,
+        "interleaved_l1": ttnn.L1_MEMORY_CONFIG,
+    }[output_kind]
+
+    output_tensor = ttnn.untilize(input_tensor, memory_config=output_memory_config)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+# Row-major binary op on an ND-sharded DRAM operand converts to TILE and back with ttnn.untilize, so it reaches the
+# ND-sharded DRAM input path above.
+def test_subtract_scalar_row_major_nd_sharded_dram(device):
+    torch.manual_seed(0)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    )
+    nd_dram_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard_spec)
+    # multiples of 1/8 are exact in bfloat16
+    torch_input = (torch.randint(-16, 17, (1, 1, 64, 64)) / 8).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=nd_dram_config
+    )
+    output_tensor = ttnn.subtract(input_tensor, 1.0, memory_config=nd_dram_config)
+    assert_equal(torch_input - 1, ttnn.to_torch(output_tensor))
+
+
+# ND-sharded L1 input whose height is not a multiple of the tile height. The output keeps the input's tile padding, so a
+# 2D output shard spec covers the padded height per plane.
+@pytest.mark.parametrize("height", [127, 129])
+@pytest.mark.parametrize(
+    "output_kind, output_shard_height",
+    [
+        ("interleaved", None),
+        ("height", "exact"),
+        ("height", 160),
+        ("width", None),
+        ("block", "exact"),
+    ],
+)
+def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, height, output_kind, output_shard_height):
+    torch.manual_seed(0)
+    tensor_shape = [4, height, 128]
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    square = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        shard_shape=ttnn.Shape([3, 96, 96]), grid=column, orientation=ttnn.ShardOrientation.ROW_MAJOR
+    )
+    tensor_spec = ttnn.TensorSpec(
+        shape=tensor_shape,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        nd_shard_spec=nd_shard_spec,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    # distinct, bfloat16-exact values that differ between neighbouring rows
+    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
+    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, spec=tensor_spec, device=device)
+
+    padded_height = (height + 31) // 32 * 32
+    if output_kind == "interleaved":
+        output_memory_config = ttnn.L1_MEMORY_CONFIG
+    elif output_kind == "height":
+        shard_height = padded_height if output_shard_height == "exact" else output_shard_height
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(column, (shard_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+    elif output_kind == "width":
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(column, (4 * padded_height, 32), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+    else:
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(square, (2 * padded_height, 64), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    output_tensor = ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+# A height-sharded input and output with the same shard spec take the factory that copies whole shards. The output keeps
+# the input's tile padding, so the padding row of each plane stays out of the next plane's rows.
+@pytest.mark.parametrize("height", [127, 129])
+def test_untilize_identical_height_shards_unaligned_height(device, height):
+    padded_height = (height + 31) // 32 * 32
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(column, (padded_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    # distinct, bfloat16-exact values that differ between neighbouring rows
+    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
+    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output_tensor = ttnn.untilize(input_tensor, memory_config=memory_config, use_multicore=True)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+# The output keeps the input's tile padding, so 2D shards sized for the logical height don't fit it. The error says so.
+def test_untilize_legacy_shard_for_logical_height_explains_tile_padding(device, expect_error):
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        shard_shape=ttnn.Shape([3, 96, 96]), grid=column, orientation=ttnn.ShardOrientation.ROW_MAJOR
+    )
+    tensor_spec = ttnn.TensorSpec(
+        shape=[4, 127, 128],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        nd_shard_spec=nd_shard_spec,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    input_tensor = ttnn.from_torch(torch.ones(4, 127, 128, dtype=torch.bfloat16), spec=tensor_spec, device=device)
+    output_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(column, (4 * 127, 32), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    with expect_error(RuntimeError, "untilize keeps the input's tile padding"):
+        ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.untilize))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.untilize))
+@pytest.mark.parametrize("shape", [(2, 3, 64, 96), (2, 3, 50, 70), (1, 1, 32, 2048)], ids=["aligned", "padded", "wide"])
+def test_untilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.untilize docstring lists, on a tile-aligned
+    shape, a shape with tile padding and a single wide tile row.
+
+    BFLOAT16 inputs leave out NaN, as the docstring requires, and compare zeros by value. A BFLOAT8_B input is compared
+    with its own block-float values, which its BFLOAT16 output holds exactly.
+    """
+    check_readable(dtype, layout, buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype, nan=dtype != ttnn.bfloat16),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.untilize(input_tensor)
+
+    assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert output.dtype == (ttnn.bfloat16 if dtype == ttnn.bfloat8_b else dtype)
+    assert output.memory_config() == memory_config
+    assert list(output.shape) == list(shape)
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)

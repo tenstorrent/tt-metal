@@ -31,7 +31,7 @@ namespace ckernel::coverage
 {
 
 // Named shapes referenced by the TRISC coverage tables. Keep this list limited
-// to shapes that appear in tensor_shape_coverage_{math,unpack}.h; add a new
+// to shapes that appear in tensor_shape_coverage_{math,unpack,pack}.h; add a new
 // entry only when a harvested shape needs a named constant.
 constexpr TensorShape TENSOR_SHAPE_FR1_NF1x1  = {1, MAX_FACE_C_DIM, 1, 1};  ///<  1x16
 constexpr TensorShape TENSOR_SHAPE_FR1_NF1x2  = {1, MAX_FACE_C_DIM, 1, 2};  ///<  1x32
@@ -46,15 +46,37 @@ constexpr TensorShape TENSOR_SHAPE_FR16_NF1x2 = {16, MAX_FACE_C_DIM, 1, 2}; ///<
 constexpr TensorShape TENSOR_SHAPE_FR16_NF2x1 = {16, MAX_FACE_C_DIM, 2, 1}; ///< 32x16
 constexpr TensorShape TENSOR_SHAPE_FR16_NF2x2 = DEFAULT_TENSOR_SHAPE;       ///< 32x32
 
+// Short-face dest geometry: pack dest init sets offsets on a full 2x2 face grid,
+// so a tile shorter than 32 rows yields face_r_dim < 16 with num_faces_r_dim == 2.
+constexpr TensorShape TENSOR_SHAPE_FR1_NF2x2 = {1, MAX_FACE_C_DIM, 2, 2}; ///<  2x32
+constexpr TensorShape TENSOR_SHAPE_FR2_NF2x2 = {2, MAX_FACE_C_DIM, 2, 2}; ///<  4x32
+constexpr TensorShape TENSOR_SHAPE_FR4_NF2x2 = {4, MAX_FACE_C_DIM, 2, 2}; ///<  8x32
+constexpr TensorShape TENSOR_SHAPE_FR8_NF2x2 = {8, MAX_FACE_C_DIM, 2, 2}; ///< 16x32
+
 constexpr bool tensor_shape_eq(const TensorShape& lhs, const TensorShape& rhs)
 {
-    return lhs.face_r_dim == rhs.face_r_dim && lhs.face_c_dim == rhs.face_c_dim && lhs.num_faces_r_dim == rhs.num_faces_r_dim &&
-           lhs.num_faces_c_dim == rhs.num_faces_c_dim;
+    return lhs == rhs;
 }
 
 __attribute__((noinline, cold)) inline void assert_tensor_shape_coverage_unobserved_()
 {
     LLK_ASSERT(false, "TensorShape not observed before, please add it to the coverage table.");
+}
+
+// Walks a coverage table out of line, so it is emitted once per ELF instead of at every call site with a runtime
+// shape. Kernel text counts against the kernel config buffer, and asserts must not grow it per call site.
+template <bool (*Checker)(const TensorShape&)>
+__attribute__((noinline)) bool is_tensor_shape_covered_outlined_(const TensorShape tensor_shape)
+{
+    return Checker(tensor_shape);
+}
+
+// For tables that list DEFAULT_TENSOR_SHAPE (math, unpack, pack): accept it inline, so a call site with a compile-time
+// default shape compiles to nothing and the common 32x32 path skips the call.
+template <bool (*Checker)(const TensorShape&)>
+inline bool is_tensor_shape_covered_default_inline_(const TensorShape& tensor_shape)
+{
+    return tensor_shape_eq(tensor_shape, DEFAULT_TENSOR_SHAPE) || is_tensor_shape_covered_outlined_<Checker>(tensor_shape);
 }
 
 } // namespace ckernel::coverage
@@ -83,19 +105,27 @@ __attribute__((noinline, cold)) inline void assert_tensor_shape_coverage_unobser
 #define LLK_VALIDATE_TENSOR_SHAPE_EMIT_(fn_name, ts) ((void)0)
 #endif
 
-#define LLK_VALIDATE_TENSOR_SHAPE_WITH_CHECKER(checker, fn_name, ts)         \
+#define LLK_VALIDATE_TENSOR_SHAPE_WITH_PREDICATE_(covered, fn_name, ts)      \
     do                                                                       \
     {                                                                        \
-        if (!checker(ts))                                                    \
+        if (!(covered))                                                      \
         {                                                                    \
             LLK_VALIDATE_TENSOR_SHAPE_EMIT_(fn_name, ts);                    \
             ::ckernel::coverage::assert_tensor_shape_coverage_unobserved_(); \
         }                                                                    \
     } while (0)
 
-#define LLK_VALIDATE_TENSOR_SHAPE_UNPACK(fn_name, ts) LLK_VALIDATE_TENSOR_SHAPE_WITH_CHECKER(::ckernel::coverage::is_unpack_tensor_shape_covered, fn_name, ts)
-#define LLK_VALIDATE_TENSOR_SHAPE_MATH(fn_name, ts)   LLK_VALIDATE_TENSOR_SHAPE_WITH_CHECKER(::ckernel::coverage::is_math_tensor_shape_covered, fn_name, ts)
-#define LLK_VALIDATE_TENSOR_SHAPE_PACK(fn_name, ts)   LLK_VALIDATE_TENSOR_SHAPE_WITH_CHECKER(::ckernel::coverage::is_pack_tensor_shape_covered, fn_name, ts)
+#define LLK_VALIDATE_TENSOR_SHAPE_WITH_CHECKER(checker, fn_name, ts) \
+    LLK_VALIDATE_TENSOR_SHAPE_WITH_PREDICATE_(::ckernel::coverage::is_tensor_shape_covered_outlined_<checker>(ts), fn_name, ts)
+#define LLK_VALIDATE_TENSOR_SHAPE_WITH_DEFAULT_CHECKER_(checker, fn_name, ts) \
+    LLK_VALIDATE_TENSOR_SHAPE_WITH_PREDICATE_(::ckernel::coverage::is_tensor_shape_covered_default_inline_<checker>(ts), fn_name, ts)
+
+#define LLK_VALIDATE_TENSOR_SHAPE_UNPACK(fn_name, ts) \
+    LLK_VALIDATE_TENSOR_SHAPE_WITH_DEFAULT_CHECKER_(::ckernel::coverage::is_unpack_tensor_shape_covered, fn_name, ts)
+#define LLK_VALIDATE_TENSOR_SHAPE_MATH(fn_name, ts) \
+    LLK_VALIDATE_TENSOR_SHAPE_WITH_DEFAULT_CHECKER_(::ckernel::coverage::is_math_tensor_shape_covered, fn_name, ts)
+#define LLK_VALIDATE_TENSOR_SHAPE_PACK(fn_name, ts) \
+    LLK_VALIDATE_TENSOR_SHAPE_WITH_DEFAULT_CHECKER_(::ckernel::coverage::is_pack_tensor_shape_covered, fn_name, ts)
 
 #else
 

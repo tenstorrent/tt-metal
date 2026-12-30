@@ -22,9 +22,10 @@ import ml_dtypes
 import ttnn
 import ttml
 from ttml.modules import AbstractModuleBase, ModuleList, Parameter, RunMode
-from ttml.common.utils import round_up_to_tile, get_tt_metal_runtime_root, create_optimizer, build_causal_mask
+from ttml.common.utils import round_up_to_tile, get_tt_metal_runtime_root, create_optimizer
 from ttml.common.config import load_config, TrainingConfig as BaseTrainingConfig
 from ttml.common.data import CharTokenizer
+from ttml.common.schedulers import LambdaScheduler
 
 # Module-level cache for AutoContext singleton (initialized on first use)
 _autograd_ctx = None
@@ -385,7 +386,7 @@ def read_file_to_str(file_path: str) -> str:
         return f.read()
 
 
-def create_warmup_linear_scheduler(optimizer, total_steps: int):
+def create_warmup_linear_scheduler(optimizer, total_steps: int, start_step: int = 0):
     warmup_factor = 0.1
     warmup_steps = int(total_steps * warmup_factor)
     linear_decay_steps = total_steps - warmup_steps
@@ -396,7 +397,9 @@ def create_warmup_linear_scheduler(optimizer, total_steps: int):
         decay_step = step - warmup_steps
         return 1.0 - (0.99 * float(decay_step) / float(linear_decay_steps))
 
-    return scheduler_fn, warmup_steps, linear_decay_steps
+    # The scheduler holds the base LR of every param group and writes base_lr * factor after each step.
+    scheduler = LambdaScheduler(optimizer, lambda step: scheduler_fn(start_step + step))
+    return scheduler, warmup_steps, linear_decay_steps
 
 
 def create_dataset_from_text(
@@ -424,11 +427,6 @@ def create_dataset_from_text(
             dataset.append((seq, target))
 
     return dataset, tokenizer
-
-
-def create_causal_mask_tensor(sequence_length: int) -> ttml.autograd.Tensor:
-    mask_np = build_causal_mask(sequence_length)
-    return ttml.autograd.Tensor.from_numpy(mask_np, layout=ttnn.Layout.TILE, new_type=ttnn.DataType.BFLOAT16)
 
 
 def collate_fn(
@@ -460,11 +458,10 @@ def get_loss_value(loss: ttml.autograd.Tensor) -> float:
 def train_step(
     model: PrimitiveNanoGPT,
     optimizer: ttml.optimizers.OptimizerBase,
-    scheduler_fn: Optional[callable],
-    scheduler_step: int,
+    scheduler: Optional[LambdaScheduler],
     input_tokens: ttml.autograd.Tensor,
     target_tokens: ttml.autograd.Tensor,
-    mask: ttml.autograd.Tensor,
+    mask: Optional[ttml.autograd.Tensor],
     gradient_accumulator: GradientAccumulator,
     use_clip_grad_norm: bool,
     clip_grad_norm_max_norm: float,
@@ -505,8 +502,8 @@ def train_step(
                 False,
             )
         optimizer.step()
-        if scheduler_fn is not None:
-            scheduler_fn(scheduler_step)
+        if scheduler is not None:
+            scheduler.step()
 
     step_time = (time.time() - start_time) * 1000
     return loss_float, step_time, should_step
@@ -538,7 +535,7 @@ def sample_greedy(
     prompt: str,
     max_new_tokens: int,
     sequence_length: int,
-    mask: ttml.autograd.Tensor,
+    mask: Optional[ttml.autograd.Tensor],
     temperature: float = 1.0,
     top_k: int = 0,
 ) -> str:
@@ -575,7 +572,7 @@ def sample_greedy(
         inp = np.array(running[-sequence_length:], dtype=np.uint32).reshape(1, 1, 1, sequence_length)
         input_tensor = ttml.autograd.Tensor.from_numpy(inp, layout=ttnn.Layout.ROW_MAJOR, new_type=ttnn.DataType.UINT32)
         # Clone mask before each use to avoid TTNN memory reuse corrupting the original
-        mask_for_model = ttml.autograd.Tensor(ttnn.clone(mask.get_value()), False)
+        mask_for_model = None if mask is None else ttml.autograd.Tensor(ttnn.clone(mask.get_value()), False)
         logits = model(input_tensor, mask_for_model)
         logits_np = logits.to_numpy(ttnn.DataType.FLOAT32)
         logits_shape = logits_np.shape
@@ -1033,20 +1030,20 @@ def main():
 
     if args.prompt:
         optimizer = None
-        scheduler_fn = None
+        scheduler = None
         print("\n3. Inference mode - skipping optimizer setup")
     else:
         print("\n3. Setting up optimizer...")
         instance.set_seed(training_config.seed)
         optimizer = create_optimizer(model, yaml_config)
         print(f"   - Optimizer: {optimizer.get_name()}")
-        print(f"   - Learning rate: {optimizer.get_lr()}")
+        print(f"   - Learning rate: {optimizer.get_group_lrs()}")
 
         print("\n4. Setting up learning rate scheduler...")
-        scheduler_fn = None
+        scheduler = None
         if training_config.scheduler_type == "warmup_linear":
-            scheduler_fn, warmup_steps, decay_steps = create_warmup_linear_scheduler(
-                optimizer, training_config.max_steps
+            scheduler, warmup_steps, decay_steps = create_warmup_linear_scheduler(
+                optimizer, training_config.max_steps, start_step
             )
             print(f"   - Scheduler: warmup_linear")
             print(f"   - Warmup steps: {warmup_steps}")
@@ -1054,11 +1051,8 @@ def main():
         else:
             print(f"   - Scheduler: identity (constant LR)")
 
-    if inference_only:
-        print("\n2. Creating attention mask...")
-    else:
-        print("\n5. Creating attention mask...")
-    mask = create_causal_mask_tensor(sequence_length)
+    # No mask: the fused SDPA applies the causal mask itself (query and key lengths are equal here).
+    mask = None
 
     if args.prompt:
         print("\n6. Inference mode - skipping training")
@@ -1087,6 +1081,8 @@ def main():
 
         start_time = time.time()
         for epoch in range(training_config.num_epochs):
+            if global_step >= training_config.max_steps:
+                break
             np.random.shuffle(dataset)
             dataset_len = len(dataset)
             for batch_start in range(0, dataset_len, batch_size):
@@ -1103,8 +1099,7 @@ def main():
                 loss_float, step_time, should_step = train_step(
                     model,
                     optimizer,
-                    scheduler_fn,
-                    global_step,
+                    scheduler,
                     input_tokens,
                     target_tokens,
                     mask,
@@ -1115,6 +1110,7 @@ def main():
                 )
 
                 if should_step:
+                    global_step += 1
                     avg_loss = gradient_accumulator.average_loss()
                     loss_meter.update(avg_loss)
                     print(f"Step: {global_step}, Loss: {avg_loss:.6f}, Time: {step_time:.2f} ms")
@@ -1136,10 +1132,6 @@ def main():
                         break
 
                     gradient_accumulator.reset()
-                    global_step += 1
-
-            if global_step >= training_config.max_steps:
-                break
 
         if checkpoint_save_path:
             final_checkpoint_path = f"{checkpoint_save_path}_final.pkl"

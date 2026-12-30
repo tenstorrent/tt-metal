@@ -8,6 +8,16 @@ For multi-node cluster setup, hostfiles, rankfiles, and validation, see [tools/s
 
 ---
 
+The launcher starts `tt-run-rank` on each rank host and `tt-run-guard` on the launch host.
+Use `tt-run --stop-grace SECONDS` to set the shutdown grace (default 120 seconds).
+The launcher passes the resolved grace intervals as command arguments. See the
+[native launcher tools guide](../../../tools/scaleout/README_tt_run_rank.md) for direct invocation.
+
+The CLI in [ttrun.py](ttrun.py) builds the two launch phases. Each phase uses
+[launcher.py](tt_run/launcher.py) to start one job, supervise its processes and signals, and collect its exit status.
+[guard.py](tt_run/guard.py) exchanges reports with the native guard. Python callers can continue importing
+`run_launcher` and `LaunchedJob` from `ttnn.distributed.ttrun`.
+
 ## Auto allocation mode (Mesh Graph Descriptor)
 
 In auto allocation mode (new mode), you provide **exactly one** mesh-graph input:
@@ -195,6 +205,20 @@ rank 3=hostname3 slot=0
 
 ---
 
+## Processes Started Without tt-run
+
+TT-Metal initializes MPI only when the process is a rank of an MPI job: when `mpirun`/`tt-run` (`OMPI_COMM_WORLD_SIZE`) or another PMIx launcher such as `srun --mpi=pmix` (`PMIX_RANK`) started it, or when something else in the process already called `MPI_Init`. Otherwise it uses a single-host distributed context of size 1, so plain single-process runs do not leave OpenMPI files in `/dev/shm` and `/tmp`.
+
+Set `TT_METAL_MPI_INIT` to override the detection:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Detect the launcher as described above |
+| `always` | Initialize MPI, as an OpenMPI singleton when there is no launcher |
+| `never` | Use the single-host context even under a launcher; every rank sees a world of size 1 |
+
+---
+
 ## Multi-Node Clusters
 
 For multi-node setup, MPI host assignment, hostfiles, and cluster validation:
@@ -220,7 +244,7 @@ Both modes support:
 
 - `--dry-run` – Print the MPI command without executing
 - `--verbose` / `-v` – Show path resolution and diagnostics
-- `--mpi-args` – Extra MPI arguments (e.g., `--bind-to core`)
+- `--mpi-args` – Extra MPI arguments (e.g., `--mca btl self,tcp`)
 - `--tcp-interface` – NIC for MPI TCP (e.g., `cnx1`)
 - `--bare` – Disable default multi-host MPI settings
 - `--mock-cluster-rank-binding` – Mock cluster descriptor mapping file (rank → descriptor path). When used with auto allocation mode, `--hosts` is not required; processes run locally with one rank per mapping entry, each rank getting its corresponding descriptor via `TT_METAL_MOCK_CLUSTER_DESC_PATH`.
@@ -228,3 +252,61 @@ Both modes support:
 - `--factory-system-descriptor` – Path to a Factory System Descriptor (FSD) textproto describing the as-built/expected topology. tt-run exports it to every rank via `TT_METAL_FACTORY_SYSTEM_DESCRIPTOR_PATH`, so both `generate_rank_bindings` (Phase 1) and the workload (Phase 2) read it through RTOptions. The FSD content is also folded into the Phase 1 cache fingerprint. When provided, it also lets Fabric 2.0 statically reroute traffic around broken links. When omitted, tt-run uses live PSD discovery. See [issue #52859](https://github.com/tenstorrent/tt-metal/issues/52859) for the design and rollout.
 
 Run `tt-run --help` for the full list.
+
+## Without tt-run
+
+tt-run starts each rank under `tt-run-rank`. When a rank fails, a surviving workload with a SIGUSR1 handler
+receives the peer's exit details. A wrapper that cannot notify its workload requests job-wide STOP. A workload
+can also request STOP during recovery. Ctrl-C or SIGTERM at tt-run always starts graceful shutdown.
+
+A plain mpirun can launch the same wrapper with `mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <cmd>`.
+Ctrl-C at mpirun uses PRRTE's shutdown behavior. For the peer-event protocol and ULFM parameters see
+[tools/scaleout/README_tt_run_rank.md](../../../tools/scaleout/README_tt_run_rank.md).
+
+## Per-rank CPU binding
+
+tt-metal pins each device worker thread to one CPU the process may run on, taking the lowest ones first. Ranks that
+share a host with the same CPU mask therefore pin their workers onto the same cores: four ranks of eight devices each
+put 32 slow-dispatch write threads on CPUs 0-7.
+
+With `--mesh-graph-descriptor`, Phase 1 gives each rank its own cores in the rankfile it writes, and Open MPI binds
+the rank to them in Phase 2. Every Phase 1 process reports the cores it may use on its host; each host's cores are
+split into one equal, contiguous run per rank on that host, so a rank's threads stay together:
+
+```
+rank 0=host-a slot=0-7
+rank 1=host-a slot=8-15
+```
+
+A host with one rank gets all its cores. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI
+rankfiles use.
+
+tt-run cannot bind every rank when:
+- a host has fewer than two usable cores per rank (the Phase 1 log names the host), as in mock runs that put many
+  ranks on one machine;
+- `--mpi-args` overrides the binding: `--bind-to`, `--oversubscribe` (which turns it off), `--map-by`, `--rankfile`,
+  `--cpu-set`, or the same as MCA settings, also through `OMPI_MCA_*` / `PRTE_MCA_*` in the environment;
+- `TT_METAL_NUMA_BASED_AFFINITY=1`, which binds device worker threads across every host CPU.
+
+`--rank-cpu-binding` decides what happens then:
+- `auto` (default): warn, saying why, and run the ranks unbound.
+- `cores`: fail before any rank starts.
+- `none`: always run the ranks unbound.
+
+Phase 1 itself always runs unbound, whatever `--mpi-args` binds Phase 2 to, so it sees every core of its host.
+
+- `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
+  host, for example cores a storage client keeps busy. Takes a Linux CPU list (`1,2`, `0-3`). Naming a CPU a host
+  does not have is an error, as is combining it with `--rank-cpu-binding none`.
+
+Each host's usable cores are the ones its cgroup allows, not the CPU affinity tt-run was launched with. The Phase 1
+cache key does not include them, so if a host's cgroup changes, for example in a new Slurm job, pass
+`--force-rediscovery`.
+
+`--rank-binding` runs have no Phase 1 to give each rank its cores, so tt-run leaves their binding as it was; only
+`--rank-cpu-binding none` applies there.
+
+## Launcher Selection and Exit Codes
+
+tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Some installations provide `mpirun-ulfm` as a script that injects `--with-ft ulfm`. With wrapped ob1 ranks,
+tt-run passes `--mca mpi_ft_enable 1` unless already specified. Detector tuning remains an explicit MPI argument. The wrapper reports the original failing workload's exit code even if survivors recover.

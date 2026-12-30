@@ -152,9 +152,8 @@ constexpr uint32_t downstream_cb_end = downstream_cb_base + downstream_cb_size;
 constexpr uint32_t programmable_core_type_idx = static_cast<uint32_t>(programmable_core_type);
 
 constexpr bool dispatch_s_enabled = dispatch_d_shutdown_sem_id != 0;
-#ifdef ARCH_QUASAR
-constexpr bool publish_noc_count = false;
-#else
+// Quasar's NoC barriers don't use the software counters, so there is no write count to hand over to dispatch_s.
+#ifndef ARCH_QUASAR
 constexpr bool publish_noc_count = !distributed_dispatcher && dispatch_s_enabled;
 #endif
 
@@ -302,6 +301,11 @@ void notify_host_of_completion_queue_write_pointer() {
         cq_write_interface.completion_fifo_wr_ptr | (cq_write_interface.completion_fifo_wr_toggle << 31);
     volatile tt_l1_ptr uint32_t* completion_wr_ptr_addr = get_cq_completion_write_ptr();
     completion_wr_ptr_addr[0] = completion_wr_ptr_and_toggle;
+#if defined(ARCH_QUASAR)
+    // The NOC write below reads this word from L1, and on Quasar nothing orders a RoCC-issued NOC command after an
+    // earlier store. Without the fence it can send the previous write pointer, and the host waits for data forever.
+    asm volatile("fence" ::: "memory");
+#endif
 #if defined(FABRIC_RELAY)
 #if defined(IS_CQ_DRAM_BACKED) && IS_CQ_DRAM_BACKED == 1
     uint64_t pcie_noc_xy = get_noc_addr_from_bank_id<true>(DRAM_BACKED_CQ_BANK_ID, 0);
@@ -353,8 +357,7 @@ void process_write_host_h() {
         last_event = reinterpret_cast<volatile uint32_t tt_l1_ptr*>(data_ptr + sizeof(CQDispatchCmd))[0];
     }
     while (wlength != 0) {
-        uint32_t length = (wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(wlength);
-        wlength -= length;
+        transfer_length_t length = take_transfer_length(wlength, max_batch_size);
         while (length != 0) {
             // Get a page if needed
             uint32_t available_data = dispatch_cb_reader.wait_for_available_data_and_release_old_pages(data_ptr);
@@ -377,8 +380,8 @@ void process_write_host_h() {
                 cq_noc_async_write_with_state_any_len(
                     static_cast<uint32_t>(data_ptr), completion_queue_write_addr, last_chunk_size);
                 uint32_t num_noc_packets_written = div_up(last_chunk_size, NOC_MAX_BURST_SIZE);
-                noc_nonposted_writes_num_issued[noc_index] += num_noc_packets_written;
-                noc_nonposted_writes_acked[noc_index] += num_noc_packets_written;
+                noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
+                noc_increment_nonposted_writes_acked(noc_index, num_noc_packets_written);
 #endif
                 completion_queue_write_addr = completion_queue_base_addr;
                 data_ptr += last_chunk_size;
@@ -396,8 +399,8 @@ void process_write_host_h() {
             // completion_queue_push_back below will do a write to host, so we add 1 to the number of data packets
             // written
             uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE) + 1;
-            noc_nonposted_writes_num_issued[noc_index] += num_noc_packets_written;
-            noc_nonposted_writes_acked[noc_index] += num_noc_packets_written;
+            noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
+            noc_increment_nonposted_writes_acked(noc_index, num_noc_packets_written);
 #endif
 
             // This will update the write ptr on device and host
@@ -452,8 +455,7 @@ void relay_to_next_cb(uintptr_t data_ptr, uint64_t wlength) {
 
     constexpr uint32_t max_batch_size = ~(dispatch_cb_page_size - 1);
     while (wlength != 0) {
-        uint32_t length = (wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(wlength);
-        wlength -= length;
+        transfer_length_t length = take_transfer_length(wlength, max_batch_size);
         while (length > 0) {
             ASSERT(downstream_cb_end > downstream_cb_data_ptr);
 
@@ -585,8 +587,8 @@ void process_write_linear(uint32_t num_mcast_dests) {
             /*set_ret_mid=*/true>(static_cast<uint32_t>(data_ptr), dst_addr, xfer_size, num_mcast_dests, noc_index);
         // Increment counters based on the number of packets that were written
         uint32_t num_noc_packets_written = div_up(xfer_size, NOC_MAX_BURST_SIZE);
-        noc_nonposted_writes_num_issued[noc_index] += num_noc_packets_written;
-        noc_nonposted_writes_acked[noc_index] += num_mcast_dests * num_noc_packets_written;
+        noc_increment_nonposted_writes_issued(noc_index, num_noc_packets_written);
+        noc_increment_nonposted_writes_acked(noc_index, num_mcast_dests * num_noc_packets_written);
         length -= xfer_size;
         data_ptr += xfer_size;
         dst_addr += xfer_size;
@@ -758,8 +760,8 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
         if (!mcast) {
             return;
         }
-        noc_nonposted_writes_num_issued[noc_index] += writes;
-        noc_nonposted_writes_acked[noc_index] += mcasts;
+        noc_increment_nonposted_writes_issued(noc_index, writes);
+        noc_increment_nonposted_writes_acked(noc_index, mcasts);
         writes = 0;
         mcasts = 0;
         // Workaround mcast path reservation hangs by always waiting for a write
@@ -797,8 +799,8 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
                         data_ptr += orphan_size;
                     }
                 }
-                noc_nonposted_writes_num_issued[noc_index] += writes;
-                noc_nonposted_writes_acked[noc_index] += mcasts;
+                noc_increment_nonposted_writes_issued(noc_index, writes);
+                noc_increment_nonposted_writes_acked(noc_index, mcasts);
                 writes = 0;
                 mcasts = 0;
             });
@@ -835,8 +837,8 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
         data_ptr += stride;
     }
 
-    noc_nonposted_writes_num_issued[noc_index] += writes;
-    noc_nonposted_writes_acked[noc_index] += mcasts;
+    noc_increment_nonposted_writes_issued(noc_index, writes);
+    noc_increment_nonposted_writes_acked(noc_index, mcasts);
 
     cmd_ptr = data_ptr;
 }
@@ -873,7 +875,8 @@ void process_write_packed_large(uint32_t* l1_cache) {
         l1_cache);
 
     uint32_t writes = 0;
-    uint32_t mcasts = noc_nonposted_writes_acked[noc_index];
+    // Acks for writes already counted as issued but not yet added to the acked counter.
+    uint32_t mcasts = 0;
     CQDispatchWritePackedLargeSubCmd* sub_cmd_ptr = (CQDispatchWritePackedLargeSubCmd*)l1_cache;
 
     bool init_state = true;
@@ -890,10 +893,9 @@ void process_write_packed_large(uint32_t* l1_cache) {
             if (!must_barrier) {
                 return;
             }
-            noc_nonposted_writes_num_issued[noc_index] += writes;
-
-            mcasts += num_dests * writes;
-            noc_nonposted_writes_acked[noc_index] = mcasts;
+            noc_increment_nonposted_writes_issued(noc_index, writes);
+            noc_increment_nonposted_writes_acked(noc_index, mcasts + num_dests * writes);
+            mcasts = 0;
             writes = 0;
             // Workaround mcast path reservation hangs by always waiting for a write
             // barrier before doing an mcast that isn't linked to a previous mcast.
@@ -920,7 +922,7 @@ void process_write_packed_large(uint32_t* l1_cache) {
             if (dispatch_cb_reader.available_bytes(data_ptr) == 0) {
                 dispatch_cb_reader.get_cb_page_and_release_pages(data_ptr, [&](bool /*will_wrap*/) {
                     // Block completion - account for all writes issued for this block before moving to next
-                    noc_nonposted_writes_num_issued[noc_index] += writes;
+                    noc_increment_nonposted_writes_issued(noc_index, writes);
                     mcasts += num_dests * writes;
                     writes = 0;
                 });
@@ -964,7 +966,7 @@ void process_write_packed_large(uint32_t* l1_cache) {
 
         init_state = unlink;
 
-        noc_nonposted_writes_num_issued[noc_index] += writes;
+        noc_increment_nonposted_writes_issued(noc_index, writes);
         mcasts += num_dests * writes;
         writes = 0;
 
@@ -981,7 +983,7 @@ void process_write_packed_large(uint32_t* l1_cache) {
 
         count--;
     }
-    noc_nonposted_writes_acked[noc_index] = mcasts;
+    noc_increment_nonposted_writes_acked(noc_index, mcasts);
 
     cmd_ptr = data_ptr;
 }
@@ -1218,6 +1220,11 @@ void process_go_signal_mcast_cmd() {
         // Ensure the offset with respect to L1_ALIGNMENT is the same for the source and destination.
         uint32_t storage_offset = (go_addr % L1_ALIGNMENT) / sizeof(uint32_t);
         aligned_go_signal_storage_uncached[storage_offset] = go_signal_value;
+#if defined(ARCH_QUASAR)
+        // The NOC write below reads this word from L1, and on Quasar nothing orders a RoCC-issued NOC command after an
+        // earlier store. Without the fence it can multicast the previous go signal, and the workers never start.
+        asm volatile("fence" ::: "memory");
+#endif
 
         cq_noc_async_write_init_state<CQ_NOC_SNDL, true>(
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&aligned_go_signal_storage[storage_offset])),
@@ -1225,13 +1232,13 @@ void process_go_signal_mcast_cmd() {
             sizeof(uint32_t),
             num_dests,
             noc_index);
-        noc_nonposted_writes_acked[noc_index] += num_dests;
+        noc_increment_nonposted_writes_acked(noc_index, num_dests);
 
         WAYPOINT("WCW");
         wait_worker_completion(stream, wait_count);
         WAYPOINT("WCD");
         cq_noc_async_write_with_state<CQ_NOC_sndl, CQ_NOC_wait>(0, 0, 0, num_dests);
-        noc_nonposted_writes_num_issued[noc_index] += 1;
+        noc_increment_nonposted_writes_issued(noc_index, 1);
     } else {
         WAYPOINT("WCW");
         wait_worker_completion(stream, wait_count);
@@ -1532,6 +1539,7 @@ static inline bool process_cmd_h(uintptr_t& cmd_ptr) {
     return done;
 }
 
+#ifndef ARCH_QUASAR
 struct NocCounterSnapshot {
     uint32_t reads_num_issued;
     uint32_t nonposted_writes_num_issued;
@@ -1584,6 +1592,7 @@ void publish_dispatch_d_noc_count(const NocCounterSnapshot& snapshot) {
 
     Semaphore<programmable_core_type>(dispatch_d_shutdown_sem_id).set(1);
 }
+#endif
 
 void kernel_main() {
 #if defined(NOC_ATT_ENABLED)
@@ -1608,10 +1617,12 @@ void kernel_main() {
         noc_local_state_init(upstream_noc_index);
     }
 
+#ifndef ARCH_QUASAR
     [[maybe_unused]] NocCounterSnapshot dispatch_d_noc_counter_start = {};
     if constexpr (publish_noc_count) {
         dispatch_d_noc_counter_start = snapshot_dispatch_d_noc_counters<upstream_noc_index>();
     }
+#endif
 
     for (size_t i = 0; i < max_num_worker_sems; i++) {
         const uint32_t index = i + first_stream_used;
@@ -1626,7 +1637,7 @@ void kernel_main() {
 #endif
     }
 
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Reset RT profiler mailbox fields on every dispatch core startup.
     // L1 is not guaranteed to be zero-initialized, and stale values here can
@@ -1710,9 +1721,11 @@ void kernel_main() {
 
     noc_async_full_barrier();
 
+#ifndef ARCH_QUASAR
     if constexpr (publish_noc_count) {
         publish_dispatch_d_noc_count(dispatch_d_noc_counter_start);
     }
+#endif
 
     if (is_h_variant && !is_d_variant) {
         relay_client.template teardown<upstream_noc_index, upstream_noc_xy, upstream_dispatch_cb_sem_id>();

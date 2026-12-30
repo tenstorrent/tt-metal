@@ -7,8 +7,15 @@ from loguru import logger
 
 import ttnn
 from models.common.sampling.generator import SamplingGenerator
+from models.demos.common.prefill.packed_activations import (
+    PackedLayout,
+    activation_prefix,
+    pad_activation,
+    tile_aligned_chunks,
+)
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.tt.weight_cache import CACHE_DUMP_MODE
+from models.demos.minimax_m3.utils.checkpoint import check_supported_config
 from models.demos.minimax_m3.utils.general_utils import get_cache_file_name
 from models.demos.minimax_m3.utils.substate import substate
 from models.tt_transformers.tt.common import rope_scaling_model_factory
@@ -59,7 +66,7 @@ def create_rope_setup(
     Returns:
         RotarySetup: Configured rotary setup instance with cos/sin matrices
     """
-    max_seq_len = getattr(hf_config, "max_position_embeddings", 131072)
+    max_seq_len = hf_config.max_position_embeddings
     # MiniMax-M3 has no rope_scaling; rope_scaling_model_factory requires a dict,
     # so only build it when params are present, else pass None (plain RoPE).
     rope_scaling_params = getattr(hf_config, "rope_scaling", None)
@@ -70,14 +77,12 @@ def create_rope_setup(
     # 128-wide head is rotated. Build the cos/sin matrices at rotary_dim width;
     # the attention layer rotates [..., :rotary_dim] and passes [..., rotary_dim:]
     # through unchanged (see attention/operations.py:apply_rope).
-    rotary_dim = getattr(hf_config, "rotary_dim", hf_config.head_dim)
-
     rope_setup = RotarySetup(
         device=mesh_device,
         batch_size=batch_size,
-        head_dim=rotary_dim,
+        head_dim=hf_config.rotary_dim,
         max_seq_len=max_seq_len,
-        rope_theta=getattr(hf_config, "rope_theta", 150000.0),
+        rope_theta=hf_config.rope_theta,
         rope_scaling=rope_scaling,
         datatype=datatype,
         shard_batch_to_mesh_dim=shard_batch_to_mesh_dim,
@@ -94,9 +99,11 @@ class Model:
     It supports both prefill and decode modes.
 
     Key Features:
-    - MoE (Mixture of Experts): sigmoid+bias router (top-8), SiLU-SwiGLU experts
-    - Full causal GQA attention (no sliding window, no sinks) with partial RoPE + QK-norm
+    - MoE (Mixture of Experts): sigmoid(+bias) router (top-k), clamped-swigluoai experts + shared expert
+    - GQA attention, dense or MSA block-sparse per layer (sparse_attention_freq), partial RoPE + QK-norm
     - Compatible with tt_transformers generator interface
+
+    Every dimension, the layer pattern and RoPE come from ``hf_config`` (checked by check_supported_config).
     """
 
     def __init__(
@@ -143,6 +150,7 @@ class Model:
                 only its layer slice and forwards the hidden state. Both True (default) => a single-rank
                 instance builds the whole model unchanged.
         """
+        check_supported_config(hf_config)
         self.mesh_device = mesh_device
         self.vocab_size = hf_config.vocab_size
         self.hf_config = hf_config
@@ -372,12 +380,23 @@ class Model:
             rope_mats: RoPE rotation matrices [cos, sin]
             current_pos: Current position (for decode) or None (for prefill)
             kv_cache: Externally-owned MiniMaxKVCache (packed K/V/index_k), shared across layers.
-            chunks: the forward's PrefillChunks (tt/prefill_chunk.py); None = one chunk in slot 0 at position 0.
+            chunks: the forward's PrefillChunks (common/prefill/prefill_chunk.py); None = one chunk in slot 0 at position 0.
 
         Returns:
             logits: Output logits
         """
-        # Process through decoder layers
+        # Keep the original chunks for the fixed-size expert dispatch plan. Only the
+        # live prefix travels through attention, norms, dense layers and residuals.
+        count = None
+        if chunks and len(chunks) > 1 and skip_lm_head and get_last_token == -1:
+            capacity = hidden_states.shape[2]
+            layout = PackedLayout.for_forward(
+                len(chunks), chunks=chunks, compact=tile_aligned_chunks(capacity, len(chunks))
+            )
+            if layout.compact:
+                count = layout.retained
+                hidden_states = activation_prefix(hidden_states, count * (capacity // len(chunks)), consume=True)
+
         for i, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
                 hidden_states,
@@ -386,6 +405,7 @@ class Model:
                 kv_cache=kv_cache,
                 indexed_rope=indexed_rope,
                 chunks=chunks,
+                residual_chunks=count,
             )
             # Per-layer migration seam (no-op unless a pipeline supplies a callback).
             if on_layer_complete is not None:
@@ -393,7 +413,7 @@ class Model:
 
         # Non-last rank: hand the hidden state to the next rank (the norm/lm_head tail is last-rank only).
         if not self.is_last_rank:
-            return hidden_states
+            return pad_activation(hidden_states, capacity) if count is not None else hidden_states
 
         logits = hidden_states
 
@@ -441,7 +461,7 @@ class Model:
     ):
         """Prefill forward pass - processes full sequences.
 
-        chunks: the forward's PrefillChunks (tt/prefill_chunk.py), one equal block of rows each, or None for
+        chunks: the forward's PrefillChunks (common/prefill/prefill_chunk.py), one equal block of rows each, or None for
         one full chunk in slot 0 at position 0. Attention runs per chunk against its slot_id; the MoE layers
         mask the chunks' pad rows (tt/topk.py).
         """

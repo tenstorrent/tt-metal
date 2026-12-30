@@ -213,11 +213,11 @@ def _golden_function_ema(input_tensor, alpha, *_, **__):
     import torch
 
     # Exponential moving average along the last (sequence) axis: out[t] = alpha*out[t-1] + (1-alpha)*in[t].
+    # The device op starts the recurrence from out[-1] = 0, so out[0] = (1-alpha)*in[0].
     sequence_length = input_tensor.shape[-1]
     output = torch.empty_like(input_tensor)
-    previous = input_tensor[..., 0].clone()
-    output[..., 0] = previous
-    for t in range(1, sequence_length):
+    previous = torch.zeros_like(input_tensor[..., 0])
+    for t in range(sequence_length):
         previous = previous * alpha + (1 - alpha) * input_tensor[..., t]
         output[..., t] = previous
     return output
@@ -231,14 +231,7 @@ def _hw_statistic_golden(input_tensor, take_sqrt):
 
     import torch
 
-    height, width = input_tensor.shape[-2:]
-    padded_height = -(-height // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-    padded_width = -(-width // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-    # The device sums squared deviations over the logical elements but divides by the tile-padded H * W,
-    # so non-tile-aligned inputs get a variance scaled by logical / padded area.
-    variance = torch.var(input_tensor.float(), dim=(-2, -1), keepdim=True, correction=0) * (
-        (height * width) / (padded_height * padded_width)
-    )
+    variance = torch.var(input_tensor.float(), dim=(-2, -1), keepdim=True, correction=0)
     output_tensor = (torch.sqrt(variance) if take_sqrt else variance).to(input_tensor.dtype)
     # A single-plane statistic is one value, so PCC is undefined and the default allclose tolerance is
     # finer than one bfloat16 ULP; padding leaks would still shift the value by far more than a few ULP.

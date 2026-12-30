@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import struct
 from dataclasses import dataclass
 
 import pytest
@@ -20,6 +19,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
+    flat_axes,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
@@ -35,12 +35,14 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    RAND_NO_INIT,
     RAND_RANGE,
     RAND_SEED,
     TEST_FACE_DIMS,
     TILE_COUNT,
     TYPECAST_FORMATS,
     UNPACKER_ENGINE_SEL,
+    fp32_bits,
 )
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
@@ -48,6 +50,7 @@ from helpers.tile_constants import (
     FACE_C_DIM,
     MAX_NUM_FACES,
 )
+from helpers.utils import result_tensor
 
 
 # rand has no element-wise golden, so these check its properties: range, uniformity, per-lane and
@@ -63,20 +66,18 @@ class RandCase:
         return self.name
 
 
-_RAND_FLOAT_FORMATS = (DataFormat.Float16, DataFormat.Float32, DataFormat.Float16_b)
+_RAND_FLOAT_FORMATS = (DataFormat.Float32, DataFormat.Float16_b)
 
 # Exponent <= 31 cannot absorb the 2^-31 normalization, forcing the per-row SFPMULI body.
 _RAND_PER_ROW_NORMALIZE_SCALE = 2.0**-96
 
+_RAND_PASS_ELEMENTS = 32  # one SFPU pass: two face rows, one value per lane
+
 RAND_CASES = (
     RandCase("unit", 1.0, 2.0, _RAND_FLOAT_FORMATS),
     RandCase("signed", -4.0, 8.0, _RAND_FLOAT_FORMATS),
-    # Float16 cannot represent 2^-96.
     RandCase(
-        "per_row_normalize",
-        0.0,
-        _RAND_PER_ROW_NORMALIZE_SCALE,
-        (DataFormat.Float32, DataFormat.Float16_b),
+        "per_row_normalize", 0.0, _RAND_PER_ROW_NORMALIZE_SCALE, _RAND_FLOAT_FORMATS
     ),
     RandCase("zero_scale", 1.5, 0.0, _RAND_FLOAT_FORMATS),
 )
@@ -104,10 +105,6 @@ _RAND_COL_MIN_DISTINCT_DIVISOR = 4
 _RAND_CORR_MAX_ROW_OFFSET = 8
 _RAND_CORR_MAX_COL_OFFSET = 4
 _RAND_MAX_OFFSET_CORRELATION = 0.08
-
-
-def _fp32_bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
 def generate_rand_combinations():
@@ -208,7 +205,17 @@ def _check_rand_properties(values: torch.Tensor, case: RandCase, output_format):
         distinct >= min_distinct
     ), f"only {distinct} distinct values in {n} draws (need >= {min_distinct})"
 
-    # One PRNG step covers a row pair (32 lanes = 2 face rows x FACE_C_DIM).
+    if output_format == DataFormat.Float32:
+        # Two lanes with the same index would repeat in every pass; a chance repeat among 32 FP32 values is ~3e-5.
+        passes = values.reshape(-1, _RAND_PASS_ELEMENTS)
+        repeating = sum(
+            int(torch.unique(p).numel() < _RAND_PASS_ELEMENTS) for p in passes
+        )
+        assert (
+            repeating <= 1
+        ), f"{repeating} of {len(passes)} SFPU passes repeat a value: two lanes share an index"
+
+    # One SFPU pass covers a row pair (32 lanes = 2 face rows x FACE_C_DIM); the index steps by 64 per pass.
     face_rows = values.reshape(-1, FACE_C_DIM)
     row_distinct = torch.tensor([torch.unique(r).numel() for r in face_rows])
     row_min = FACE_C_DIM // _RAND_ROW_MIN_DISTINCT_DIVISOR
@@ -219,7 +226,7 @@ def _check_rand_properties(values: torch.Tensor, case: RandCase, output_format):
     col_distinct = torch.tensor([torch.unique(c).numel() for c in face_rows.T])
     col_min = face_rows.shape[0] // _RAND_COL_MIN_DISTINCT_DIVISOR
     assert torch.all(col_distinct >= col_min), (
-        f"the PRNG does not advance per row pair: a face column holds only "
+        f"the index does not advance per pass: a face column holds only "
         f"{int(col_distinct.min())} distinct values over {face_rows.shape[0]} rows"
     )
     distinct_rows = torch.unique(face_rows, dim=0).shape[0]
@@ -240,6 +247,7 @@ def _rand_config(
     dest_sync: DestSync,
     input_dimensions,
     seed: int = _RAND_DEFAULT_SEED,
+    init: bool = True,
 ):
     formats = format_variant.formats
     input_torch_format = format_dict[formats.input_format]
@@ -258,6 +266,7 @@ def _rand_config(
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Rand),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -269,17 +278,17 @@ def _rand_config(
                 DEST_SYNC(dest_sync),
                 TYPECAST_FORMATS(),
                 RAND_RANGE(
-                    rand_from_bits=_fp32_bits(case.from_value),
-                    rand_scale_bits=_fp32_bits(case.scale),
+                    rand_from_bits=fp32_bits(case.from_value),
+                    rand_scale_bits=fp32_bits(case.scale),
                 ),
                 RAND_SEED(rand_seed=seed),
+                *([] if init else [RAND_NO_INIT()]),
             ],
             "runtimes": [
                 TILE_COUNT(tile_count),
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -302,19 +311,21 @@ def _rand_config(
 
 def _run_rand(configuration, format_variant: QuasarSfpuVariant, element_count: int):
     res_from_L1 = configuration.run().result
-    values = torch.tensor(
-        res_from_L1, dtype=format_dict[format_variant.formats.output_format]
-    ).to(torch.float64)
+    values = result_tensor(res_from_L1, format_variant.formats.output_format).to(
+        torch.float64
+    )
     assert (
         values.numel() == element_count
     ), f"result has {values.numel()} elements, expected {element_count}"
     return values
 
 
+RAND_FLAT_NAMES = ("case", "format_variant", "dest_sync", "input_dimensions")
+
+
 @pytest.mark.quasar
-@parametrize(rand_case_formats_sync_dims=generate_rand_combinations())
-def test_rand_quasar(rand_case_formats_sync_dims):
-    case, format_variant, dest_sync, input_dimensions = rand_case_formats_sync_dims[0]
+@parametrize(**flat_axes(RAND_FLAT_NAMES, generate_rand_combinations()))
+def test_rand_quasar(case, format_variant, dest_sync, input_dimensions):
     configuration = _rand_config(case, format_variant, dest_sync, input_dimensions)
     values = _run_rand(
         configuration, format_variant, input_dimensions[0] * input_dimensions[1]
@@ -323,13 +334,11 @@ def test_rand_quasar(rand_case_formats_sync_dims):
 
 
 _RAND_OTHER_SEED = 0x9E3779B9
-_RAND_LOCKUP_SEED = 0xFFFFFFFF  # XNOR LFSR lock-up state, repaired by init_rand
-_RAND_LOCKUP_REPAIR_SEED = 0xFFFFFFFE
 _RAND_MIN_DIFFERENT_FRACTION = 0.9
 
 
 def _rand_seed_variant() -> QuasarSfpuVariant:
-    """Float32 end to end, so every PRNG bit the kernel keeps reaches L1."""
+    """Float32 end to end, so every hash bit the kernel keeps reaches L1."""
     return next(
         v
         for v in generate_quasar_sfpu_format_variants(
@@ -347,8 +356,6 @@ def test_rand_seed_quasar():
     seeds = (
         _RAND_DEFAULT_SEED,
         _RAND_OTHER_SEED,
-        _RAND_LOCKUP_SEED,
-        _RAND_LOCKUP_REPAIR_SEED,
     )
     configs = {
         seed: _rand_config(case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, seed)
@@ -358,14 +365,12 @@ def test_rand_seed_quasar():
     for configuration in configs.values():
         configuration.prepare()
 
-    # Another seed runs in between, so an unseeded PRNG would not repeat run one.
+    # Another seed runs in between, so state left over from the previous run would not repeat run one.
     first = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)
     other = _run_rand(configs[_RAND_OTHER_SEED], format_variant, element_count)
     again = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)
-    lockup = _run_rand(configs[_RAND_LOCKUP_SEED], format_variant, element_count)
-    repair = _run_rand(configs[_RAND_LOCKUP_REPAIR_SEED], format_variant, element_count)
 
-    for values in (first, other, lockup):
+    for values in (first, other):
         _check_rand_properties(values, case, format_variant.formats.output_format)
 
     mismatched = (first != again).nonzero().flatten()
@@ -378,7 +383,41 @@ def test_rand_seed_quasar():
         f"seeds {_RAND_DEFAULT_SEED:#x} and {_RAND_OTHER_SEED:#x} agree on "
         f"{element_count - different} of {element_count} elements"
     )
-    assert torch.equal(lockup, repair), (
-        f"seed {_RAND_LOCKUP_SEED:#x} must be repaired to {_RAND_LOCKUP_REPAIR_SEED:#x}, "
-        f"but their tiles differ in {int((lockup != repair).sum())} elements"
+
+
+@pytest.mark.quasar
+def test_rand_persistent_seed_quasar():
+    """rand without init_rand continues the GPR stream that init_rand (ttnn.manual_seed) set."""
+    case = RAND_CASES[0]
+    format_variant = _rand_seed_variant()
+    element_count = _RAND_DIMS[0] * _RAND_DIMS[1]
+    seeded_config = _rand_config(
+        case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, _RAND_DEFAULT_SEED
     )
+    unseeded_config = _rand_config(
+        case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, init=False
+    )
+    # compile-producer skips on run(), so prepare every ELF first.
+    seeded_config.prepare()
+    unseeded_config.prepare()
+
+    seeded = _run_rand(seeded_config, format_variant, element_count)  # manual_seed
+    first = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # unseeded launch 1
+    second = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # unseeded launch 2
+    _run_rand(seeded_config, format_variant, element_count)  # manual_seed again
+    again = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # must repeat launch 1
+
+    _check_rand_properties(first, case, format_variant.formats.output_format)
+    assert torch.equal(
+        first, again
+    ), "the same manual_seed must repeat the unseeded stream"
+    assert not torch.equal(first, second), "successive unseeded launches must differ"
+    assert not torch.equal(
+        first, seeded
+    ), "an unseeded launch must not repeat the seeded one"

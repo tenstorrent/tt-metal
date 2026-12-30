@@ -1,4 +1,5 @@
 import io
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 
@@ -7,6 +8,10 @@ import pytest
 from runner_failure_common import (
     LOG_SCAN_CHUNK_SIZE,
     RecentJob,
+    WorkflowJobFilter,
+    WorkflowTarget,
+    gh_api_json,
+    list_recent_jobs,
     fetch_github_job_log,
     extract_fabric_missing_links,
     job_from_dict,
@@ -71,6 +76,62 @@ def test_eth_heartbeat_timeout_signature() -> None:
     )
 
     assert "ETH heartbeat timeout" in matching_signature_labels(log_text)
+
+
+@pytest.mark.parametrize(("lock_id", "device_id"), [(20, 16), (0, 0), (255, 1024)])
+def test_leftover_process_signature_matches_any_lock_and_device(lock_id, device_id) -> None:
+    log_text = (
+        f"Waiting for KMD lock {lock_id} on /dev/tenstorrent/{device_id}, " "which is currently held by another handle"
+    )
+
+    assert matching_signature_labels(log_text) == ["Leftover process"]
+
+
+def test_leftover_process_signature_handles_formatting_and_chunk_boundaries(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("runner_failure_common.LOG_SCAN_CHUNK_SIZE", 128)
+    log_text = "x" * 120 + (
+        "\n\x1b[33mWaiting for KMD lock 20\x1b[0m on /dev/tenstorrent/16,\n"
+        "which is currently held by another handle\n"
+        "Failed to allocate TLB window.\n"
+    )
+    path = tmp_path / "job.log"
+    path.write_text(log_text)
+
+    assert scan_log_file(path) == (["TLB error", "Leftover process"], "")
+
+
+@pytest.mark.parametrize(
+    "log_text",
+    [
+        "Waiting for KMD lock 20 on /dev/tenstorrent/16",
+        "Waiting for KMD lock 20 on /tmp/file, which is currently held by another handle",
+        "Waiting for KMD lock 20 on /dev/tenstorrent/16, which is not held by another handle",
+        "Waiting for lock 20 on /dev/tenstorrent/16, which is currently held by another handle",
+    ],
+)
+def test_leftover_process_signature_ignores_incomplete_or_unrelated_messages(log_text) -> None:
+    assert matching_signature_labels(log_text) == []
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "success", "cancelled", "skipped", ""])
+def test_leftover_process_signature_requires_a_failed_job(monkeypatch, conclusion) -> None:
+    def download(command, **kwargs):
+        kwargs["stdout"].write(
+            b"Waiting for KMD lock 20 on /dev/tenstorrent/16, which is currently held by another handle\n"
+            b"Failed to allocate TLB window.\n"
+        )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("runner_failure_common.subprocess.run", download)
+    monkeypatch.setattr("runner_failure_common.gh_api_json", lambda *_args, **_kwargs: {})
+    job = job_from_dict({"job_id": "1", "status": "completed", "conclusion": conclusion})
+
+    result = scan_job(job, timeout=120)
+
+    assert result.log_checked
+    assert ("Leftover process" in result.signature_labels) is (conclusion in {"failure", "timed_out"})
+    assert "TLB error" in result.signature_labels
+    assert scan_result_from_dict(result_to_dict(result)) == result
 
 
 @pytest.mark.parametrize("requested_shape", ["[4, 8]", "[8, 4]"])
@@ -398,3 +459,95 @@ def test_annotation_lookup_preserves_setup_and_log_signatures(monkeypatch, annot
         expected_labels += ("Runner disconnected",)
     assert result.signature_labels == expected_labels
     assert ("could not fetch failure annotations" in capsys.readouterr().err) is annotations_fail
+
+
+def fake_gh_api(outcomes: list[tuple[int, str]], calls: list[list[str]]):
+    """subprocess.run stand-in: each call pops (returncode, stdout-or-stderr)."""
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        returncode, text = outcomes.pop(0)
+        if returncode == 0:
+            return subprocess.CompletedProcess(command, 0, stdout=text, stderr="")
+        return subprocess.CompletedProcess(command, returncode, stdout="", stderr=text)
+
+    return run
+
+
+def test_gh_api_retries_transient_errors(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+    outcomes = [
+        (1, "gh: Server Error (HTTP 502)"),
+        (1, "stream error: stream ID 1; CANCEL; received from peer"),
+        (0, '{"ok": true}'),
+    ]
+    monkeypatch.setattr("runner_failure_common.subprocess.run", fake_gh_api(outcomes, calls))
+    monkeypatch.setattr("runner_failure_common.time.sleep", sleeps.append)
+
+    assert gh_api_json("repos/o/r/actions/runs/1/jobs") == {"ok": True}
+    assert len(calls) == 3
+    assert sleeps == [5, 15]
+
+
+def test_gh_api_raises_after_last_transient_attempt(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    outcomes = [(1, "gh: Server Error (HTTP 502)")] * 3
+    monkeypatch.setattr("runner_failure_common.subprocess.run", fake_gh_api(outcomes, calls))
+    monkeypatch.setattr("runner_failure_common.time.sleep", lambda _seconds: None)
+
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        gh_api_json("repos/o/r/actions/runs/1/jobs")
+    assert len(calls) == 3
+
+
+def test_gh_api_does_not_retry_client_errors(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    outcomes = [(1, "gh: Not Found (HTTP 404)")]
+    monkeypatch.setattr("runner_failure_common.subprocess.run", fake_gh_api(outcomes, calls))
+    monkeypatch.setattr("runner_failure_common.time.sleep", lambda _seconds: pytest.fail("should not sleep"))
+
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        gh_api_json("repos/o/r/actions/runs/1/jobs")
+    assert len(calls) == 1
+
+
+def test_list_recent_jobs_skips_runs_whose_jobs_cannot_be_listed(monkeypatch, capsys) -> None:
+    endpoints: list[str] = []
+
+    def fake_api(endpoint, **_kwargs):
+        endpoints.append(endpoint)
+        if "/workflows/" in endpoint:
+            return [{"workflow_runs": [{"id": 1}, {"id": 2}]}]
+        if "/runs/1/jobs" in endpoint:
+            raise RuntimeError("gh api failed for runs/1/jobs: gh: Server Error (HTTP 502)")
+        return [
+            {
+                "jobs": [
+                    {
+                        "id": 20,
+                        "name": "job",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-12-04T00:00:00Z",
+                    }
+                ]
+            }
+        ]
+
+    monkeypatch.setattr("runner_failure_common.gh_api_json", fake_api)
+    workflow = WorkflowTarget(
+        owner_repo="o/r",
+        workflow_id="w.yaml",
+        name="w",
+        source="w.yaml",
+        job_filter=WorkflowJobFilter(),
+    )
+
+    jobs = list_recent_jobs([workflow], datetime(2026, 12, 3, tzinfo=timezone.utc), gh_timeout=30)
+
+    assert [job.job_id for job in jobs] == ["20"]
+    assert all("per_page=50" in endpoint for endpoint in endpoints if "/jobs?" in endpoint)
+    out = capsys.readouterr().out
+    assert "::warning" in out and "run 1" in out
+    assert "Skipped 1 run(s) for w" in out

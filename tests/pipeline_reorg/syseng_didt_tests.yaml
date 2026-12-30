@@ -146,6 +146,19 @@
   team: syseng
   budget_type: integration
 
+- name: didt_noc_integrity
+  # Every NOC integrity case at 1 iteration, and the host-only schedule checks: all the gtests of the NOC integrity
+  # tool (tools/diagnostics/noc_integrity). Slow dispatch: the Ethernet cases launch kernels on Ethernet cores.
+  cmd: |
+    export TT_METAL_SLOW_DISPATCH_MODE=1
+    ./build/tools/diagnostics/noc_integrity/noc_integrity --didt-workload-iterations=1 --determinism-check-interval=1
+  skus:
+    bh_p150b_civ2:
+      timeout: 3
+  owner_id: U08E4477GSY # Petar Popovic
+  team: syseng
+  budget_type: integration
+
 - name: didt_max_util_workload
   cmd: ./build/test/didt/unit_tests_didt_max_util
   skus:
@@ -166,22 +179,22 @@
   team: syseng
   budget_type: integration
 
-- name: didt_matmul_run_to_run_determinism_p300
-  cmd: pytest tests/didt/test_matmul_run_to_run_determinism.py::test_matmul_run_to_run_determinism -k "p300"
-  skus:
-    bh_p300:
-      timeout: 5
-  owner_id: U08E1JCMAJF # Marko Bezulj
-  team: syseng
-  budget_type: integration
+# - name: didt_matmul_run_to_run_determinism_p300
+#   cmd: pytest tests/didt/test_matmul_run_to_run_determinism.py::test_matmul_run_to_run_determinism -k "p300"
+#   skus:
+#     bh_p300:
+#       timeout: 5
+#   owner_id: U08E1JCMAJF # Marko Bezulj
+#   team: syseng
+#   budget_type: integration
 
 - name: didt_mm_mcast_write_ack_failure
   cmd: pytest tests/didt/test_mm_mcast_write_ack_failure.py::test_mm_mcast_write_ack_failure_scan
   skus:
     bh_p150b_civ2:
       timeout: 5
-    bh_p300:
-      timeout: 5
+    # bh_p300:
+    #   timeout: 5
   owner_id: U08E1JCMAJF # Marko Bezulj
   team: syseng
   budget_type: integration

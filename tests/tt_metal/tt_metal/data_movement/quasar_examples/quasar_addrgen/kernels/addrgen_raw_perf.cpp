@@ -45,6 +45,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "internal/tensor/transfer_noc_addr.h"
 #include "experimental/kernel_args.h"
 #include "internal/tt-2xx/quasar/overlay/addrgen_api.hpp"
 #include "internal/tt-2xx/quasar/overlay/rocc_instructions.hpp"
@@ -100,7 +101,8 @@ void kernel_main() {
     const uint32_t num_pages = pad.size_in_bytes() / page_size;  // the scratchpad holds one slot per page
     // Raw address: the push path programs the command buffer's destination register directly.
     const uint32_t pad_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(pad.local_mem()));
-    const uint32_t bank_base = ta.get_bank_base_address();
+    // Raw: the addrgen walk is programmed with the bank base directly.
+    const uint32_t bank_base = tensor_accessor::detail::TransferAccess::bank_base(ta);
 
     uint64_t elapsed[kNumSections];
     uint64_t sink = 0;
@@ -242,6 +244,9 @@ void kernel_main() {
         cmdbuf_wr(
             TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET, noc_v3_local_operand(pad_base + i * page_size));
         ADDRGEN_PUSH_SRC_POP_X(1, 0);  // command buffer 1 as an immediate (the macro encodes it in the opcode)
+        // AIHWE-6506: the push is inline asm, which the compiler does not see: separate it from the next instruction
+        // to address generator 1.
+        overlay::rocc_nop();
         __builtin_riscv_ttrocc_cmdbuf_issue_trans(kRdCmdBuf);
         noc_reads_num_issued[noc_index] += 1;
     }

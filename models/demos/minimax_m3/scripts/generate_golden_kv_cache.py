@@ -13,10 +13,11 @@ is a vision-language package (model_type=minimax_m3_vl) that ships no modeling c
 AutoModelForCausalLM cannot load it. The reference rebuilds just the text tower from the raw
 language_model.* weights, with math composed from the team's PCC-validated unit-test references.
 
-The reference uses the real attention schedule: dense causal attention for layers 0-2 and MSA
-sparse attention for layers 3-59. Pass --dense-only to force full causal attention on every layer
-(identical to the default at <=2048 tokens; above 2048 it will NOT match the real sparse model —
-pipeline testing only, while MSA prefill is not yet device-tested).
+The reference uses the real attention schedule from the checkpoint config (sparse_attention_freq):
+dense causal attention where it is 0 (MiniMax-M3: layers 0-2; MiniMax-M3.1: none) and MSA sparse attention where
+it is 1. Pass --dense-only to force full causal attention on every layer (identical to the default up to the MSA
+top-k window, sparse_topk_blocks * sparse_block_size = 2048 tokens; above it will NOT match the real sparse model —
+pipeline testing only).
 
 Memory-efficient approach for 500GB RAM machines:
 - Streams language_model.* weights per layer via mmap (never fully resident)
@@ -34,8 +35,9 @@ Output format:
             layer_N.safetensors   post-RoPE shared index key); dense layers / --dense-only store K/V only.
 
 Usage:
-    # From tt-metal root
-    export HF_MODEL=/path/to/MiniMax-M3-dequantized
+    # From tt-metal root. The checkpoint is --model-path > $HF_MODEL > the M3_MODEL_VARIANT default dir
+    # (utils/model_variant.py); a golden belongs to the checkpoint it was generated from.
+    export HF_MODEL=/path/to/MiniMax-M3
     python3 models/demos/minimax_m3/scripts/generate_golden_kv_cache.py \\
         --prompt-json prompt.json \\
         --out /mnt/models/minimax-m3-cache/golden/longbook_full \\
@@ -45,9 +47,17 @@ Usage:
     python3 models/demos/minimax_m3/scripts/generate_golden_kv_cache.py \\
         --prompt "The capital of France is" \\
         --out /tmp/minimax_m3_golden
+
+    # With an image: its vision tokens from a tests/golden_hf_vision.py golden, inserted before token --image-at
+    G=/mnt/weka/model-cache/scratch/minimax/MiniMax-M3-cache/prefill/golden
+    python3 models/demos/minimax_m3/scripts/generate_golden_kv_cache.py \\
+        --token-ids-from $G/longbook_56320 --max-tokens 4096 \\
+        --image-rows /mnt/weka/model-weights/llm/minimax/MiniMax-M3/golden/vision/pasta.safetensors --image-at 2048 \\
+        --out $G/longbook_pasta_4674
 """
 
 import argparse
+import hashlib
 import json
 import os
 import resource
@@ -56,13 +66,15 @@ import time
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
 # Make `models.demos.minimax_m3...` importable when run as a script (sys.path[0] is the script dir).
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START  # noqa: E402
 from models.demos.minimax_m3.reference.model import load_text_model  # noqa: E402
+from models.demos.minimax_m3.utils.model_variant import select_variant  # noqa: E402
 
 
 def _raise_cpu_time_limit():
@@ -104,6 +116,11 @@ def parse_args():
         type=str,
         help="Direct prompt text",
     )
+    prompt_group.add_argument(
+        "--token-ids-from",
+        type=Path,
+        help="A golden directory: reuse its prompt's token ids (cut to --max-tokens), e.g. to add an image to it",
+    )
 
     # Output
     ap.add_argument(
@@ -118,8 +135,8 @@ def parse_args():
         "--model-path",
         type=str,
         default=None,
-        help="HF model directory (default: $HF_MODEL env var). "
-        "Works with official MiniMaxAI/MiniMax-M3 weights downloaded from HuggingFace.",
+        help="HF model directory (default: $HF_MODEL, else the M3_MODEL_VARIANT default checkpoint dir). "
+        "A MiniMax-M3 or MiniMax-M3.1 checkpoint (bf16 or MXFP8/NVFP4).",
     )
 
     # Processing options
@@ -148,9 +165,21 @@ def parse_args():
         "--dense-only",
         action="store_true",
         help="Force full causal attention on ALL layers, skipping the MSA sparse path. Default is "
-        "the real schedule (dense layers 0-2 + MSA sparse 3-59). At <=2048 tokens dense-only is "
-        "identical to the default; above 2048 it does NOT match the real sparse model — use it "
-        "to exercise the larger-sequence pipeline while MSA prefill is not yet device-tested.",
+        "the real schedule from sparse_attention_freq. Up to the MSA top-k window (2048 tokens) dense-only is "
+        "identical to the default; above it does NOT match the real sparse model (pipeline testing only).",
+    )
+    ap.add_argument(
+        "--image-rows",
+        type=Path,
+        default=None,
+        help="A tests/golden_hf_vision.py golden: its vision tokens ('final') go in as one image, expanded as the "
+        "media module does (start token, one image token per row, end token). Saved in bf16 as image_rows.safetensors.",
+    )
+    ap.add_argument(
+        "--image-at",
+        type=int,
+        default=None,
+        help="Token index (after --max-tokens) the image goes in front of (default: the middle of the prompt).",
     )
 
     return ap.parse_args()
@@ -181,6 +210,7 @@ def tokenize_prompt(tokenizer, prompt: str, max_tokens: int, use_chat_template: 
             [{"role": "user", "content": prompt}],
             add_generation_prompt=True,
             tokenize=True,
+            return_dict=False,
         )
     else:
         ids = tokenizer(prompt)["input_ids"]
@@ -192,15 +222,24 @@ def tokenize_prompt(tokenizer, prompt: str, max_tokens: int, use_chat_template: 
     return ids, len(ids)
 
 
+def insert_image(model_path, token_ids: list[int], rows_path: Path, at: int | None):
+    """``token_ids`` with the image of ``rows_path`` expanded in front of token ``at``, its first row's position and
+    its rows in bf16."""
+    rows = load_file(str(rows_path))["final"].to(torch.bfloat16)
+    image_token = json.loads((Path(model_path) / "config.json").read_text())["image_token_index"]
+    at = len(token_ids) // 2 if at is None else at
+    assert 0 <= at <= len(token_ids), f"--image-at {at}: the prompt has {len(token_ids)} tokens"
+    return token_ids[:at] + [IMAGE_START] + [image_token] * len(rows) + [IMAGE_END] + token_ids[at:], at + 1, rows
+
+
 def main():
     args = parse_args()
     _raise_cpu_time_limit()  # fp32 CPU golden burns CPU-time × nthreads; avoid SIGXCPU mid-run (see fn)
 
     # Setup
-    model_path = args.model_path or os.environ.get("HF_MODEL")
-    if not model_path:
-        print("ERROR: Must provide --model-path or set $HF_MODEL", file=sys.stderr)
-        return 1
+    variant = select_variant(args.model_path)
+    model_path = args.model_path or os.environ.get("HF_MODEL") or variant.weights_dir
+    print(f"[load] model variant {variant.name}, checkpoint {model_path}", flush=True)
 
     dtype_map = {
         "bfloat16": torch.bfloat16,
@@ -209,24 +248,41 @@ def main():
     }
     dtype = dtype_map[args.dtype]
 
+    if args.token_ids_from:
+        source = json.loads((args.token_ids_from / "metadata.json").read_text())
+        if source.get("images"):
+            raise ValueError(f"{args.token_ids_from} has images: its token ids alone would drop their rows")
+        prompt, prompt_length_chars = source["prompt"], source["prompt_length_chars"]
+        use_chat_template = source["chat_template"]
+        token_ids = source["token_ids"][: args.max_tokens]
+        seq_len = len(token_ids)
+        print(f"[load] {seq_len} token ids from {args.token_ids_from}", flush=True)
+    else:
+        print(f"[load] reading prompt...", flush=True)
+        prompt = load_prompt(args)
+        prompt_length_chars = len(prompt)
+        print(f"[load] prompt length: {prompt_length_chars} characters", flush=True)
+        print(f"[load] loading tokenizer from {model_path}...", flush=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        use_chat_template = not args.no_chat_template
+        token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
+        print(f"[load] tokenized to {seq_len} tokens", flush=True)
+
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     kv_cache_dir = out_dir / "kv_cache"
     kv_cache_dir.mkdir(exist_ok=True)
 
-    # Load prompt
-    print(f"[load] reading prompt...", flush=True)
-    prompt = load_prompt(args)
-    print(f"[load] prompt length: {len(prompt)} characters", flush=True)
-
-    # Load tokenizer
-    print(f"[load] loading tokenizer from {model_path}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-
-    # Tokenize
-    use_chat_template = not args.no_chat_template
-    token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
-    print(f"[load] tokenized to {seq_len} tokens", flush=True)
+    images = []
+    if args.image_rows:
+        token_ids, image_start, rows = insert_image(model_path, token_ids, args.image_rows, args.image_at)
+        seq_len = len(token_ids)
+        rows_path = out_dir / "image_rows.safetensors"
+        save_file({"rows": rows.contiguous()}, str(rows_path))
+        digest = hashlib.sha256(rows_path.read_bytes()).hexdigest()
+        (out_dir / "image_rows.safetensors.sha256").write_text(f"{digest}  image_rows.safetensors\n")
+        images.append({"start_pos": image_start, "num_tokens": len(rows), "source": str(args.image_rows)})
+        print(f"[load] image of {len(rows)} tokens at {image_start}: {seq_len} tokens", flush=True)
 
     # Build the self-contained torch reference (streams language_model.* weights via mmap).
     print(f"\n{'='*70}", flush=True)
@@ -253,14 +309,15 @@ def main():
     print(f"[forward] Running prefill forward pass for {seq_len} tokens", flush=True)
     if args.dense_only:
         print(f"[forward] --dense-only: full causal attention on ALL layers (MSA path skipped)", flush=True)
-        if seq_len > 2048:
+        if seq_len > model.cfg.dense_equiv_tokens:
             print(
-                f"[forward] WARNING: seq_len={seq_len} > 2048 with --dense-only — output will NOT "
+                f"[forward] WARNING: seq_len={seq_len} > {model.cfg.dense_equiv_tokens} with --dense-only — output will NOT "
                 f"match the real MSA sparse model (pipeline testing only).",
                 flush=True,
             )
     else:
-        print(f"[forward] real schedule: dense attn (layers 0-2) + MSA sparse attn (layers 3-59)", flush=True)
+        msa = [i for i in range(num_layers) if model.cfg.is_sparse_attn_layer(i)]
+        print(f"[forward] real schedule: MSA sparse attn on {len(msa)}/{num_layers} layers {msa}", flush=True)
     print(f"[forward] WARNING: CPU inference is SLOW - can take 10-60+ minutes!", flush=True)
     print(f"{'='*70}\n", flush=True)
 
@@ -295,7 +352,10 @@ def main():
         progress.update(1)
 
     with torch.no_grad():
-        model.prefill(input_ids, dense_only=args.dense_only, kv_callback=save_layer)
+        x = model.w.get("model.embed_tokens.weight")[input_ids[0]].to(torch.float32)
+        if images:
+            x[image_start : image_start + len(rows)] = rows.float()
+        model.forward_hidden(x[None], dense_only=args.dense_only, kv_callback=save_layer)
 
     progress.close()
     forward_time = time.time() - t0
@@ -307,14 +367,18 @@ def main():
     # Save metadata
     metadata = {
         "model_path": str(model_path),
+        "model_variant": variant.name,
+        "rope_theta": model.cfg.rope_theta,
         "reference": "models.demos.minimax_m3.reference.model (dense+MSA torch golden, fp32 compute)",
         "dense_only": args.dense_only,
-        # default (dense+MSA) matches the real model at any length; dense_only matches only <=2048.
-        "attention_matches_real_model": (not args.dense_only) or seq_len <= 2048,
-        "prompt_source": str(args.prompt_json) if args.prompt_json else "direct",
+        # default (dense+MSA) matches the real model at any length; dense_only only up to the MSA top-k window.
+        "attention_matches_real_model": (not args.dense_only) or seq_len <= model.cfg.dense_equiv_tokens,
+        "prompt_source": str(args.prompt_json or args.token_ids_from or "direct"),
         "prompt": prompt[:500] + "..." if len(prompt) > 500 else prompt,  # Truncate for readability
-        "prompt_length_chars": len(prompt),
+        "prompt_length_chars": prompt_length_chars,
         "token_ids": token_ids,
+        # Image positions take the rows of image_rows.safetensors instead of their token embeddings.
+        "images": images,
         "n_tokens": seq_len,
         "num_layers": num_layers,
         "num_kv_heads": num_kv_heads,

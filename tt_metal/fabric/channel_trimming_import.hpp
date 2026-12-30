@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <umd/device/types/cluster_descriptor_types.hpp>  // ChipId
+#include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <hostdevcommon/fabric_common.h>                   // chan_id_t
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
@@ -20,8 +20,11 @@
 namespace tt::tt_fabric {
 
 // Reuse the capture data structure for import overrides so export and import are consistent.
-using ChannelTrimmingOverrides =
-    FabricDatapathUsageL1Results<true, builder_config::MAX_NUM_VCS, builder_config::num_max_sender_channels>;
+// Sized by the routers' MAX_NUM_SENDER_CHANNELS without a forwarding VC2 (trimming isn't supported with one).
+using ChannelTrimmingOverrides = FabricDatapathUsageL1Results<
+    true,
+    builder_config::MAX_NUM_VCS,
+    builder_config::num_max_sender_channels_without_vc2_forwarding>;
 static_assert(
     builder_config::num_max_sender_channels <= sizeof(uint16_t) * 8,
     "Channel trimming sender masks must cover every flattened sender channel");
@@ -105,6 +108,9 @@ std::optional<Vc0TrimFastPathInfo> try_derive_vc0_trim_fast_path_info(
     const ChannelTrimmingOverrides& entry,
     std::size_t actual_sender_channels_vc0,
     const ChannelTrimmingGlobalOverrides& global_overrides);
+
+// Deadlock avoidance after trimming: VC0's terminal/source-only trim drops it only where VC1 doesn't forward too.
+bool deadlock_avoidance_after_trim(bool deadlock_avoidance, bool vc0_terminal_or_source_only, bool vc1_forwards);
 
 // Whether VC0 can use the speedy path after trimming has been resolved.
 bool vc0_speedy_path_enabled(
