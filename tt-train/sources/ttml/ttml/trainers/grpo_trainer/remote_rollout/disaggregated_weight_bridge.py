@@ -152,6 +152,11 @@ class DisaggregatedWeightSender:
         self.allow_sharded = bool(allow_sharded)
         self.allow_row_major = bool(allow_row_major)
         self._pack_fn = pack_fn
+        self._session_id: int = int(time.time_ns())
+        self._seq: int = 0
+        self._seq_lock = threading.Lock()
+        self._active_migrations: set[int] = set()
+        self._unsettled_migrations: set[int] = set()
 
         if manifest is not None:
             self.manifest = [dict(e) for e in manifest]
@@ -184,10 +189,6 @@ class DisaggregatedWeightSender:
             self.close()
             raise
 
-        self._session_id: int = int(time.time_ns())
-        self._seq: int = 0
-        self._seq_lock = threading.Lock()
-        self._unsettled_migration_id: Optional[int] = None
         logger.info(
             "DisaggregatedWeightSender initialized: %d tensors, %d chunks (%.2f MiB) -> %s",
             self.summary.num_tensors,
@@ -196,13 +197,28 @@ class DisaggregatedWeightSender:
             pb_path,
         )
 
+    @property
+    def _unsettled_migration_id(self) -> Optional[int]:
+        with self._seq_lock:
+            return min(self._unsettled_migrations) if self._unsettled_migrations else None
+
+    @_unsettled_migration_id.setter
+    def _unsettled_migration_id(self, value: Optional[int]) -> None:
+        with self._seq_lock:
+            self._unsettled_migrations.clear()
+            if value is not None:
+                self._unsettled_migrations.add(int(value))
+
     def close(self) -> None:
         """Deallocate the staging DRAM pads unless a migration may still be reading them."""
-        if self._unsettled_migration_id is not None:
+        with self._seq_lock:
+            pending = self._active_migrations | self._unsettled_migrations
+            pending_id = min(pending) if pending else None
+        if pending_id is not None:
             logger.error(
                 "DisaggregatedWeightSender.close(): migration %d has not settled; "
                 "retaining staging DRAM pads so an active transfer is not freed out from under the device.",
-                self._unsettled_migration_id,
+                pending_id,
             )
             return
         for pad in self.send_pads.values():
@@ -215,6 +231,14 @@ class DisaggregatedWeightSender:
     def _copy_to_pads(self, weights: Mapping[str, Any]) -> float:
         if not self.send_pads:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
+        with self._seq_lock:
+            pending = self._active_migrations | self._unsettled_migrations
+            pending_id = min(pending) if pending else None
+        if pending_id is not None:
+            raise RuntimeError(
+                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                f"{pending_id} is unsettled"
+            )
 
         t0 = time.perf_counter()
         if self._pack_fn is not None:
@@ -267,15 +291,18 @@ class DisaggregatedWeightSender:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
         if isinstance(dst_slot, bool) or not isinstance(dst_slot, int) or dst_slot < 0:
             raise ValueError(f"dst_slot must be a non-negative int, got {dst_slot!r}")
-        if self._unsettled_migration_id is not None:
-            raise RuntimeError(
-                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
-                f"{self._unsettled_migration_id} is unsettled"
-            )
 
         with self._seq_lock:
+            if self._unsettled_migrations:
+                pending_id = min(self._unsettled_migrations)
+                raise RuntimeError(
+                    f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                    f"{pending_id} is unsettled"
+                )
             self._seq += 1
             cmd_id = self._session_id + self._seq
+            self._active_migrations.add(cmd_id)
+
         # Every tier uses KvChunkTensorType.Snapshot, so [0, 1) expands to each
         # tier's full [0, max_sequence_length) extent in one RPC.
         payload: Dict[str, Any] = {
@@ -297,36 +324,43 @@ class DisaggregatedWeightSender:
         if target_receiver:
             payload["receiver"] = target_receiver
 
-        self._unsettled_migration_id = cmd_id
+        settled = False
         t_mig = time.perf_counter()
         try:
-            resp_json = http_json(
-                f"{self.transfer_url}/migrate",
-                payload,
-                method="POST",
-                timeout_s=self.http_timeout_s,
-                expected_status=200,
-                strict_json=True,
-            )
-        except RuntimeError as exc:
-            cause = exc.__cause__
-            # Transport/timeout errors leave transfer settlement unknown; keep pad fenced.
-            if isinstance(cause, urllib.error.HTTPError):
-                msg_compact = str(exc).replace(" ", "")
-                if '"settled":false' not in msg_compact:
-                    self._unsettled_migration_id = None
-            elif cause is None or not isinstance(
-                cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
-            ):
-                # Unexpected HTTP status or invalid/non-object JSON came from an HTTP response.
-                self._unsettled_migration_id = None
-            raise
+            try:
+                resp_json = http_json(
+                    f"{self.transfer_url}/migrate",
+                    payload,
+                    method="POST",
+                    timeout_s=self.http_timeout_s,
+                    expected_status=200,
+                    strict_json=True,
+                )
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                # Transport/timeout errors leave transfer settlement unknown; keep pad fenced.
+                if isinstance(cause, urllib.error.HTTPError):
+                    msg_compact = str(exc).replace(" ", "")
+                    if '"settled":false' not in msg_compact:
+                        settled = True
+                elif cause is None or not isinstance(
+                    cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
+                ):
+                    # Unexpected HTTP status or invalid/non-object JSON came from an HTTP response.
+                    settled = True
+                raise
+            if resp_json.get("settled") is False:
+                raise RuntimeError(f"Weight migration {cmd_id} reported settled=False: {resp_json}")
+            settled = True
+        finally:
+            with self._seq_lock:
+                self._active_migrations.discard(cmd_id)
+                if not settled:
+                    self._unsettled_migrations.add(cmd_id)
+
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = pad_copy_s + migrate_rpc_s
 
-        if resp_json.get("settled") is False:
-            raise RuntimeError(f"Weight migration {cmd_id} reported settled=False: {resp_json}")
-        self._unsettled_migration_id = None
         if resp_json.get("status") != "SUCCESSFUL":
             raise RuntimeError(f"Weight migration {cmd_id} failed at {self.transfer_url}: {resp_json}")
         for id_key in ("migrationId", "migration_id"):
