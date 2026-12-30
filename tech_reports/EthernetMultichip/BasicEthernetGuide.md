@@ -518,14 +518,17 @@ if (is_master_in_handshake) {
 
 ## Ethernet Kernel Teardown
 
-In this example, the ERISC kernel is using the built in `ERISC_info->channels` for flow control over the ethernet link. For a number of these channels, the ERISC kernel is acting as a sender. This code excerpt is intended to be run at the end of the kernel.
+In this example, the ERISC kernel is using the built in `erisc_info->channels` for flow control over the ethernet link. For a number of these channels, the ERISC kernel is acting as a sender. This code excerpt is intended to be run at the end of the kernel.
 
 ```c++
 for (std::size_t i = sender_channels_start;
      i < sender_channels_start + num_sender_channels;
      i++
 ) {
-    while(not eth_is_receiver_channel_done(i)) {
+    while(not eth_is_receiver_channel_send_done(i)) {
+        // Re-read bytes_sent from L1 on the next check (needed on Blackhole,
+        // where ERISC L1 reads are cached)
+        invalidate_l1_cache();
         // For better performance, don’t call this every iteration. Instead,
         // consider calling after after a large number of idle loop iterations
         // are completed, due to large performance overhead of the run_routing()

@@ -68,7 +68,7 @@ private:
     // Wait for fabric router handshake on all devices.
     void wait_for_fabric_router_sync(uint32_t timeout_ms) const;
 
-    // Compute the fabric router sync timeout from runtime options.
+    // Return the fixed device-side fabric router handshake timeout.
     uint32_t get_fabric_router_sync_timeout_ms() const;
 
     // Drop all per-device state and mark this initializer as torn down.

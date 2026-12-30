@@ -76,10 +76,9 @@ def test_kv_a_proj_is_bfloat16_for_this_model_only(tmp_path):
     from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
-    from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
 
     assert ttMLA.kv_a_proj_dtype(CONFIG) == ttnn.bfloat16
-    others = (glm_5_3_hf_config, kimi_k3_1_hf_config, kimi_k3_hf_config, mistral4_hf_config, deepseek_v32_hf_config)
+    others = (glm_5_3_hf_config, kimi_k3_1_hf_config, kimi_k3_hf_config, deepseek_v32_hf_config)
     for build in others:
         config = build()
         assert ttMLA.kv_a_proj_dtype(config) == ttnn.bfloat8_b, build.__name__

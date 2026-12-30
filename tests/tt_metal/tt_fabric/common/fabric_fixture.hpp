@@ -20,9 +20,37 @@
 #include "impl/program/program_impl.hpp"
 #include "test_host_kernel_common.hpp"
 
+#include <algorithm>
+#include <initializer_list>
 #include <unordered_map>
 
 namespace tt::tt_fabric::fabric_router_tests {
+
+inline bool cluster_type_is_one_of(std::initializer_list<tt::tt_metal::ClusterType> types) {
+    const auto cluster_type = tt::tt_metal::MetalContext::instance().get_cluster().get_cluster_type();
+    return std::find(types.begin(), types.end(), cluster_type) != types.end();
+}
+
+// Skips the current test unless the cluster is one of the given ClusterType values. For tests that load one
+// machine's mesh graph descriptor: on any other machine they can only fail. A mock cluster descriptor
+// (TT_METAL_MOCK_CLUSTER_DESC_PATH) of the right machine counts as that machine.
+#define SKIP_UNLESS_CLUSTER_TYPE(...)                                                       \
+    do {                                                                                    \
+        using ClusterType = ::tt::tt_metal::ClusterType;                                    \
+        if (!::tt::tt_fabric::fabric_router_tests::cluster_type_is_one_of({__VA_ARGS__})) { \
+            GTEST_SKIP() << "Needs " #__VA_ARGS__                                           \
+                            ", or TT_METAL_MOCK_CLUSTER_DESC_PATH set to a matching "       \
+                            "cluster descriptor";                                           \
+        }                                                                                   \
+    } while (0)
+
+// Skips the current test unless it runs as exactly `n` ranks (tests that split one machine across ranks under tt-run).
+#define SKIP_UNLESS_WORLD_SIZE(n)                                                                       \
+    do {                                                                                                \
+        if (*::tt::tt_metal::MetalContext::instance().full_world_distributed_context().size() != (n)) { \
+            GTEST_SKIP() << "Needs " #n " ranks (run under tt-run)";                                    \
+        }                                                                                               \
+    } while (0)
 
 class ControlPlaneFixture : public ::testing::Test {
    protected:
@@ -90,7 +118,8 @@ public:
         std::optional<uint8_t> num_routing_planes = std::nullopt,
         tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
         tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
-        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE) {
+        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE,
+        const tt_fabric::FabricRouterConfig& router_config = {}) {
         slow_dispatch_ = getenv("TT_METAL_SLOW_DISPATCH_MODE");
         if (slow_dispatch_) {
             log_info(tt::LogTest, "Running fabric api tests with slow dispatch");
@@ -125,7 +154,13 @@ public:
             ids.push_back(id);
         }
         tt::tt_fabric::SetFabricConfig(
-            fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_udm_mode);
+            fabric_config,
+            reliability_mode,
+            num_routing_planes,
+            fabric_tensix_config,
+            fabric_udm_mode,
+            tt_fabric::FabricManagerMode::DEFAULT,
+            router_config);
         const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
             ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, worker_l1_size);

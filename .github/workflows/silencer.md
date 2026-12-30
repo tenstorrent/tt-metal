@@ -74,6 +74,10 @@ tools:
   repo-memory: true
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   create-pull-request:
     # Draft *at creation*, and only at creation: nothing is validated at this point.

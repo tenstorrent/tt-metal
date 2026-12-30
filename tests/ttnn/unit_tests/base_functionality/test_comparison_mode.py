@@ -499,19 +499,21 @@ def test_typecast_golden_prefers_explicit_bfloat16_metadata():
 
     input_tensor = torch.tensor([1.7], dtype=torch.bfloat16)
 
+    # On Wormhole and Blackhole both source dtypes now truncate (1.7 -> 1), so use Quasar,
+    # where bfloat16 rounds and bfloat8_b truncates: its golden still shows which input dtype was used.
     captured_dtype_result = _typecast_golden_function(
         input_tensor,
         output_dtype=ttnn.uint16,
         input_dtype=ttnn.bfloat8_b,
         _ttnn_input_dtype=ttnn.bfloat16,
-        _ttnn_arch_name="wormhole_b0",
+        _ttnn_arch_name="quasar",
     )
     explicit_dtype_result = _typecast_golden_function(
         input_tensor,
         ttnn.bfloat8_b,
         ttnn.uint16,
         input_dtype=ttnn.bfloat16,
-        _ttnn_arch_name="wormhole_b0",
+        _ttnn_arch_name="quasar",
     )
 
     assert captured_dtype_result.item() == 2
@@ -600,7 +602,7 @@ def test_ema_golden_matches_recurrence():
 
     output = ttnn.get_golden_function(ttnn.ema)(input_tensor, 0.5)
 
-    torch.testing.assert_close(output, torch.tensor([[1.0, 1.5, 2.25, 3.125]]))
+    torch.testing.assert_close(output, torch.tensor([[0.5, 1.25, 2.125, 3.0625]]))
 
 
 def test_var_hw_and_std_hw_goldens_use_biased_correction():

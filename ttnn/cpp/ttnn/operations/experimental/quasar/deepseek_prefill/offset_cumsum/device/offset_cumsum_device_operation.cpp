@@ -35,7 +35,6 @@ OffsetCumsumDeviceOperation::spec_return_value_t OffsetCumsumDeviceOperation::co
     const operation_attributes_t& /*args*/, const tensor_args_t& input_tensor) {
     const auto& logical_shape = input_tensor.logical_shape();
     uint32_t W = logical_shape[-1];
-    uint32_t H = logical_shape[-2];
 
     auto layout = tt::tt_metal::TensorLayout(
         tt::tt_metal::DataType::UINT32,
@@ -45,14 +44,12 @@ OffsetCumsumDeviceOperation::spec_return_value_t OffsetCumsumDeviceOperation::co
     auto offsets_spec = tt::tt_metal::TensorSpec(ttnn::Shape({1, W}), layout);
     auto totals_spec = tt::tt_metal::TensorSpec(ttnn::Shape({1, W}), layout);
     auto expert_region_spec = tt::tt_metal::TensorSpec(ttnn::Shape({1, W}), layout);
-    auto all_offsets_spec = tt::tt_metal::TensorSpec(ttnn::Shape({H, W}), layout);
-    return {offsets_spec, totals_spec, expert_region_spec, all_offsets_spec};
+    return {offsets_spec, totals_spec, expert_region_spec};
 }
 
 OffsetCumsumDeviceOperation::topology_return_value_t OffsetCumsumDeviceOperation::compute_output_topologies(
-    const operation_attributes_t& args, const tensor_args_t& input_tensor) {
+    const operation_attributes_t&, const tensor_args_t& input_tensor) {
     using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
-    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
 
     const auto& input_topology = input_tensor.tensor_topology();
     const auto& dist_shape = input_topology.distribution_shape();
@@ -70,13 +67,7 @@ OffsetCumsumDeviceOperation::topology_return_value_t OffsetCumsumDeviceOperation
     auto totals_topology = tt::tt_metal::TensorTopology(dist_shape, placements, input_topology.mesh_coords());
     auto expert_region_topology = tt::tt_metal::TensorTopology(dist_shape, placements, input_topology.mesh_coords());
 
-    // all_offsets holds every row of the prefix sum, so unlike `offsets` it is the same tensor on
-    // every device along cluster_axis, and is declared as such: a consumer reads the whole table.
-    ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> all_placements = placements;
-    all_placements[args.cluster_axis] = Replicate{};
-    auto all_offsets_topology = tt::tt_metal::TensorTopology(dist_shape, all_placements, input_topology.mesh_coords());
-
-    return {offsets_topology, totals_topology, expert_region_topology, all_offsets_topology};
+    return {offsets_topology, totals_topology, expert_region_topology};
 }
 
 OffsetCumsumDeviceOperation::tensor_return_value_t OffsetCumsumDeviceOperation::create_output_tensors(
@@ -85,15 +76,14 @@ OffsetCumsumDeviceOperation::tensor_return_value_t OffsetCumsumDeviceOperation::
     auto offsets_tensor = create_device_tensor(output_specs[0], input_tensor.device());
     auto totals_tensor = create_device_tensor(output_specs[1], input_tensor.device());
     auto expert_region_tensor = create_device_tensor(output_specs[2], input_tensor.device());
-    auto all_offsets_tensor = create_device_tensor(output_specs[3], input_tensor.device());
-    return {offsets_tensor, totals_tensor, expert_region_tensor, all_offsets_tensor};
+    return {offsets_tensor, totals_tensor, expert_region_tensor};
 }
 
 }  // namespace ttnn::experimental::prim::qsr
 
 namespace ttnn::prim::qsr {
 
-std::array<Tensor, 4> offset_cumsum(const Tensor& input_tensor, uint32_t cluster_axis, uint32_t experts_per_chip) {
+std::array<Tensor, 3> offset_cumsum(const Tensor& input_tensor, uint32_t cluster_axis, uint32_t experts_per_chip) {
     using OperationType = ttnn::experimental::prim::qsr::OffsetCumsumDeviceOperation;
     auto operation_attributes = OperationType::operation_attributes_t{cluster_axis, experts_per_chip};
     return ttnn::device_operation::launch<OperationType>(operation_attributes, input_tensor);

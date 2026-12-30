@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/program_utils.hpp"
 #include "metal/common/sdpa_work_split.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
@@ -22,7 +23,8 @@ struct SDPAForwardShape {
     uint32_t batch;
     uint32_t q_heads;
     uint32_t kv_heads;
-    uint32_t St;   // sequence tiles
+    uint32_t St;   // query sequence tiles
+    uint32_t Kt;   // key/value sequence tiles; equals St when the mask is causal
     uint32_t qWt;  // Q/K inner-dim tiles
     uint32_t vWt;  // V inner-dim tiles
     AttentionMaskType mask_type;
@@ -98,15 +100,9 @@ struct SDPAForwardCbTiles {
 
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks);
 
-// One circular buffer as the program creates it. cb_plan is the one place that says which CBs are bf16
-// and which fp32: the factory creates the CBs from it and l1_bytes sums it, so the fit check cannot drift
-// from the program.
-struct SDPAForwardCb {
-    tt::CBIndex index;
-    tt::DataFormat format;
-    uint32_t tiles;
-};
-std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& tiles);
+// cb_plan is the one place that says which CBs are bf16 and which fp32: the factory pushes the CBs from it and
+// l1_bytes sums it (program_utils.hpp's push_cbs and l1_bytes), so the fit check cannot drift from the program.
+std::array<ttml::metal::CbPlanEntry, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& tiles);
 uint64_t l1_bytes(const SDPAForwardCbTiles& tiles);
 
 // Work item = one Q chunk of one head stack, see kernels/sdpa_fw_work_list.hpp. Each core gets a list
@@ -129,7 +125,8 @@ uint32_t num_work_units(const SDPAForwardShape& shape, const SDPAForwardChunks& 
 std::vector<CoreItemRuns> split_work(
     const SDPAForwardShape& shape, const SDPAForwardChunks& chunks, uint32_t num_cores, uint32_t num_available_cores);
 
-// Cheap knob checks for validate: each set knob must divide its axis, and the config must fit l1_budget_bytes
+// Cheap knob checks for validate: each set knob must divide its axis (q_chunk_size the query length,
+// k_chunk_size the key length), and the config must fit l1_budget_bytes
 // with every unset knob at its floor of one (the smallest config the pick can reach). Throws otherwise.
 void check_chunks(const SDPAForwardProgramConfig& config, const SDPAForwardShape& shape, uint64_t l1_budget_bytes);
 

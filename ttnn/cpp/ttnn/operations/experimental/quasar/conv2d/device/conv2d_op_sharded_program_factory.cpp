@@ -656,7 +656,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     const tt::DataFormat tilized_act_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
 
-    const auto& fp32_dest_acc_en = compute_kernel_config.fp32_dest_acc_en;
     const auto& packer_l1_acc = compute_kernel_config.packer_l1_acc;
     auto& dst_full_sync_en = compute_kernel_config.dst_full_sync_en;
 
@@ -812,33 +811,17 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // Per resolution #3 the sanctioned fallback is single-DM-fill: the reader fills the entire ACT block
     // and the writer does weights/bias only.  We therefore force split_reader off here.  When the caller
     // explicitly forces it on we reject with a clear message (deferred optimization).
-    const bool split_reader_would_enable =
-        is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles) &&
-        force_split_reader.value_or(is_split_reader_viable(
-            a.memory_config().memory_layout(),
-            act_block_h_ntiles,
-            input_channels_padded,
-            filter_w,
-            device->arch(),
-            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
-            a.dtype(),
-            parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
-            dilation_w,
-            per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles,
-            act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output.dtype(),
-            enable_activation_reuse));
+    // Only a caller-forced split reader needs rejecting, so the timing check (is_split_reader_viable) is
+    // never run: its tilize-cycle table has no entries for MX output dtypes and throws on them.
     TT_FATAL(
-        !force_split_reader.value_or(false) || !split_reader_would_enable,
+        !(force_split_reader.value_or(false) &&
+          is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles)),
         "conv2d Metal 2.0 sharded factory: split reader is deferred (single-DM-fill ACT only). The legacy "
         "split reader shares the borrowed ACT_SHARDED / READER_INDICES address-source CBs between the reader "
         "and writer kernels on the same node, which violates the Quasar per-node SPSC DFB invariant. Disable "
         "force_split_reader (and enable_activation_reuse, which requires it).");
     // Force single-DM-fill: the reader fills the whole ACT block; the writer does weights/bias only.
     const bool enable_split_reader = false;
-    (void)split_reader_would_enable;
     log_debug(
         tt::LogOp,
         "force_split_reader: {}, enable_split_reader (forced single-DM-fill): {}, num_blocks_act_h: {}, "
@@ -926,6 +909,18 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                                           ? (coalesce_1d_depthwise_kw_reads ? 1 : filter_h * filter_w)
                                           : (slice_inner_dim ? filter_h : 1);
     const uint32_t num_blocks_weight_w = weight_matrix_width_ntiles / weight_block_w_ntiles;
+    // A height-sharded conv that does not slice by kernel row has the reader gather the whole window per output
+    // stick, so the ACT block must be at least that wide. A narrower block overruns the ACT buffer and leaves the
+    // compute kernel waiting for tiles the reader never pushes.
+    TT_FATAL(
+        !height_sharded || slice_inner_dim || enable_activation_reuse || is_conv_1d_depthwise_conv ||
+            act_block_w_ntiles * tt::constants::TILE_WIDTH >= input_channels_padded * filter_h * filter_w,
+        "conv2d (Quasar copy): full_inner_dim on a height-sharded conv needs act_block_w to cover the whole window "
+        "({} x {} x {} channels) but it is {} tiles",
+        filter_h,
+        filter_w,
+        input_channels_padded,
+        act_block_w_ntiles);
 
     // act block info
     uint32_t act_block_h_datums = act_matrix_height / num_blocks_act_h;
@@ -1091,19 +1086,21 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // Program-A plumbing below (folded into split_program_tilize_only); differs only in the compute kernel,
     // an extra reduce-scalar (srcB) DFB, and REDUCE_OP/REDUCE_DIM compute defines.
     const bool split_program_unpack_tilize = (std::getenv("TT_METAL_QSR_CONV_UNPACK_TILIZE") != nullptr) &&
-                                             height_sharded && !is_conv_1d_depthwise_conv && !enable_split_reader &&
-                                             !enable_activation_reuse && (in0_num_blocks_w == 1) &&
-                                             (num_blocks_weight_w_per_core == 1);
+                                             height_sharded && full_inner_dim && !is_conv_1d_depthwise_conv &&
+                                             !enable_split_reader && !enable_activation_reuse &&
+                                             (in0_num_blocks_w == 1) && (num_blocks_weight_w_per_core == 1);
 
     // "Standalone Program A" plumbing flag — TRUE for BOTH the tilize-only kernel (TT_METAL_QSR_CONV_SPLIT_PROGRAM)
     // AND the unpack-tilize probe (above): reader gather + tilize into a PLAIN ACT_TILIZED, no matmul / weights /
     // writer, borrowed OUT kept only to satisfy TP_OUTPUT. They differ only where split_program_unpack_tilize is
     // consulted (compute kernel selection, scalar DFB, compute defines, compute bindings).
     // [#48552 Stage2] block_sharded also eligible for the tilize-only Program A (split path). Must stay aligned
-    // with conv2d.cpp's split_program_active gate or Program A tilizes but Program B never runs (RBFAIL).
+    // with conv2d.cpp's split_program_active gate and the device op's output spec, or Program A tilizes but
+    // Program B never runs (RBFAIL). A height-sharded 1x1 conv without full_inner_dim also has one K-block, so
+    // full_inner_dim is checked directly rather than through in0_num_blocks_w.
     const bool split_program_tilize_only =
         ((std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr) || split_program_unpack_tilize) &&
-        (height_sharded || block_sharded) && !is_conv_1d_depthwise_conv && !enable_split_reader &&
+        ((height_sharded && full_inner_dim) || block_sharded) && !is_conv_1d_depthwise_conv && !enable_split_reader &&
         !enable_activation_reuse && (in0_num_blocks_w == 1) && (num_blocks_weight_w_per_core == 1);
 
     // Program A (tilize-only) EXPERIMENT: the pure tilize (conv_tilize_only_metal2.cpp) faults with ERROR_TRISC1
@@ -1268,7 +1265,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // size changes -- the factory computes the weight-reader CTA (weight_block_num_tiles, below) independently.
     // Non-depthwise only (the get_cb_info depthwise divisor is num_blocks_act_w computed internally; depthwise
     // weights are tiny and off the resnet path).
-    if (height_sharded && !enable_activation_reuse && !is_conv_1d_depthwise_conv && num_blocks_act_h > 1 &&
+    // The inflation in get_cb_info() is keyed on the PER-CORE height-block count, so the undo must use the same
+    // count. The all-core count (num_blocks_act_h) is > 1 whenever the conv spans several cores, and undoing an
+    // inflation that never happened leaves the WEIGHTS DFB smaller than one weight block: the writer then waits
+    // forever in reserve_back and the compute kernel in wait_front on the weights.
+    if (height_sharded && !enable_activation_reuse && !is_conv_1d_depthwise_conv && num_blocks_act_h_per_core > 1 &&
         filter_h > 1 && num_blocks_act_w == 1) {
         CBInfo& weights_cb = access_cb_info_by_name(cb_info, Conv2dCb::WEIGHTS);
         const uint32_t base_num_tiles = weights_cb.num_pages / filter_h;

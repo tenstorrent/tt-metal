@@ -96,6 +96,7 @@ def missing_trunk_categories(
     kv_only_last_layer: bool,
     hf_config=None,
     tp_factor: int = 1,
+    moe_impl: str | None = None,
 ) -> dict[str, list[int]]:
     """``{category: [global layer idx, ...]}`` for every trunk cache piece this rank is missing.
 
@@ -105,6 +106,7 @@ def missing_trunk_categories(
     from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill, gate_bias_centered
     from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
     from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
     from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
     from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
     from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
@@ -158,15 +160,17 @@ def missing_trunk_categories(
             if not (exists and TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn")):
                 miss(DENSE_FFN, layer_idx)
             continue
-        if not (
-            exists
-            and TtMoEGatePrefill.check_cache_complete(
-                cache_path, f"{prefix}.gate", bias_centered=gate_bias_centered(model_cfg)
-            )
-        ):
-            miss(MOE_GATE, layer_idx)
-        if not (exists and TtSharedExpert.check_cache_complete(cache_path, f"{prefix}.shared_expert")):
-            miss(SHARED_EXPERTS, layer_idx)
+        use_moe_block = moe_block_enabled(model_cfg, moe_impl)
+        if not use_moe_block:
+            if not (
+                exists
+                and TtMoEGatePrefill.check_cache_complete(
+                    cache_path, f"{prefix}.gate", bias_centered=gate_bias_centered(model_cfg)
+                )
+            ):
+                miss(MOE_GATE, layer_idx)
+            if not (exists and TtSharedExpert.check_cache_complete(cache_path, f"{prefix}.shared_expert")):
+                miss(SHARED_EXPERTS, layer_idx)
         if not (
             exists
             and TtRoutedExpert.check_cache_complete(
