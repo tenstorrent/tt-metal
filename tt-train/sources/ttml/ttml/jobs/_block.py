@@ -6,14 +6,29 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Mapping, Optional, TypeVar
 
+import ml_dtypes
+import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt, ValidationError, model_validator
 from pydantic_core import PydanticUndefined
 
 from ttml.common.utils import validate_finite_float, validate_non_empty_str
 
 B = TypeVar("B", bound=BaseModel)
+
+
+def check_finite_values(value: Any, path: str) -> None:
+    """Recursively reject NaN/Inf floats (including NumPy and bfloat16 scalars) inside mappings and collections."""
+    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)) and not math.isfinite(float(value)):
+        raise ValueError(f"{path} must be finite, got {value!r}")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            check_finite_values(v, f"{path}.{k}")
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for idx, item in enumerate(value):
+            check_finite_values(item, f"{path}[{idx}]")
 
 
 def _non_empty_str(value: Any) -> str:
@@ -92,5 +107,6 @@ __all__ = [
     "OptionalNonEmptyStr",
     "StrictBool",
     "StrictInt",
+    "check_finite_values",
     "read_block",
 ]

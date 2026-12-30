@@ -1,4 +1,4 @@
-# A training preset (ttml.jobs.presets): the device, limits, and components it was verified at.
+# Training preset (ttml.jobs.presets) for p300: schema-tested in unit tests, pending dedicated p300 hardware e2e leg.
 # A job lays its data, hyperparameters and run over it: python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p300-lora-1k job.yaml
 preset:
   name: llama-3.1-8b-instruct/sft-p300-lora-1k

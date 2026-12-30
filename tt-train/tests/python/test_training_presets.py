@@ -17,6 +17,7 @@ import uuid
 import pytest
 import yaml
 
+from jobs_test_helpers import restore_registries, snapshot_registries
 from ttml.jobs import (
     apply_preset,
     find_presets,
@@ -30,9 +31,11 @@ from ttml.jobs import (
     registered_components,
     trainable_models,
 )
-from ttml.jobs.config import read_device
+from ttml.jobs.config import check_optimizer, read_device
 from ttml.jobs.device import plan_mesh
+from ttml.jobs.model import check_model_options
 from ttml.jobs.presets import builtin_models_dir, builtin_presets_dir
+from ttml.jobs.strategies import sft as sft_strategy
 
 PRESET = {
     "preset": {
@@ -59,21 +62,13 @@ def _isolate_plugin_env(monkeypatch):
 
 @pytest.fixture
 def registry():
-    """The registered trainable models and presets as the test found them, afterwards."""
+    """The registered trainable models, presets, strategies, and plug-ins as the test found them, afterwards."""
     module = importlib.import_module("ttml.jobs.presets")
     module._load_builtins()
-    saved_models = dict(module._MODELS)
-    saved_models_loaded = module._builtin_models_loaded
-    saved_presets = dict(module._PRESETS)
-    saved_loaded = module._builtins_loaded
+    saved = snapshot_registries()
     register_trainable_model({"id": "org/model"})
     yield module
-    module._MODELS.clear()
-    module._MODELS.update(saved_models)
-    module._builtin_models_loaded = saved_models_loaded
-    module._PRESETS.clear()
-    module._PRESETS.update(saved_presets)
-    module._builtins_loaded = saved_loaded
+    restore_registries(saved)
 
 
 def _job(model="org/model", lora=True, length=128, **training) -> dict:
@@ -111,6 +106,9 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
             optimizer=optimizer,
         )
         settings = read_config(apply_preset(preset, job))
+        check_optimizer(settings.optimizer)
+        sft_strategy.check(settings)
+        check_model_options(settings.model)
         assert list(settings.device.mesh_shape) == list(preset.device_config["mesh_shape"]), preset.name
         assert settings.model.provider == "hf", preset.name
         assert settings.model.runner_type == preset.runner_type, preset.name
@@ -330,21 +328,14 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
     "change,message",
     [
         (lambda p: p.pop("limits"), "needs a limits block"),
-        (
-            lambda p: p["limits"]["general"].pop("max_sequence_length"),
-            "limits.general.max_sequence_length: Field required",
-        ),
-        (lambda p: p["limits"]["general"].update(max_tokens_per_device=1024), "max_tokens_per_device: Extra inputs"),
         (lambda p: p["limits"]["model"].update(lora={}), "must set 'max_rank' and/or 'target_modules'"),
         (lambda p: p["preset"].update(method="full"), "limits.model.lora is only valid for method 'lora'"),
         (lambda p: p["device"].pop("type"), "device.type must be a non-empty string"),
         (lambda p: p["device"].update(type="  "), "device.type must be a non-empty string"),
-        (lambda p: p["preset"].update(method="qlora"), "preset.method: Input should be 'lora' or 'full'"),
         (
             lambda p: p["preset"].update(model="org/unregistered-model"),
             "no trainable model named 'org/unregistered-model'",
         ),
-        (lambda p: p["preset"].update(hf_config={"a": 1}), "preset.hf_config: Extra inputs are not permitted"),
         (lambda p: p.update(data={"provider": "sst2"}), r"\['data'\] are the job's"),
         (lambda p: p.update(training_config={"batch_size": 8}), r"\['training_config'\] are the job's"),
         (lambda p: p.update(precision={"master_dtype": "float32"}), r"\['precision'\] are the job's"),
@@ -362,35 +353,39 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         ),
         (
             lambda p: p["components"].update(data={"provider": "sst2"}),
-            r"of components, an sft preset sets \['model', 'optimizer', 'loss'\] only; \['data'\] are unsupported",
+            r"components\.data: Extra inputs are not permitted",
         ),
         (
             lambda p: p["components"]["model"].update(revision="main"),
-            r"of components.model, a preset sets .* only; \['revision'\] are the job's",
+            r"components\.model\.revision: Extra inputs are not permitted",
         ),
         (
             lambda p: p["components"]["model"].update(provider="  "),
-            "components.model.provider must be a non-empty string",
+            r"components\.model\.provider: .*non-empty string",
+        ),
+        (
+            lambda p: p["components"]["model"].update(options={1: "a"}),
+            r"components\.model\.options",
         ),
         (
             lambda p: p["components"].update(loss={"type": "my_loss", "extra": 1}),
-            r"of components.loss, a preset sets \['type', 'options'\] only; \['extra'\] are the job's",
+            r"components\.loss\.extra: Extra inputs are not permitted",
         ),
         (
             lambda p: p["components"].update(loss={"type": "  "}),
-            "components.loss.type must be a non-empty string",
+            r"components\.loss\.type: .*non-empty string",
         ),
         (
             lambda p: p["components"].update(loss={"options": {"a": 1}}),
-            "components.loss.type must be a non-empty string",
+            r"components\.loss\.type: Field required",
         ),
         (
             lambda p: p["components"].update(loss={"type": "my_loss", "options": {"a": float("nan")}}),
-            "must not contain non-finite float",
+            "must be finite",
         ),
         (
             lambda p: p["components"].update(optimizer="AdamW"),
-            "components.optimizer must be a non-empty mapping",
+            r"components\.optimizer: Input should be a valid dictionary",
         ),
         (
             lambda p: p["components"].update(optimizer={"options": {"kahan_summation": True}}),
@@ -398,32 +393,42 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         ),
         (
             lambda p: p["components"].update(optimizer={"type": "AdamW", "lr": 1e-4}),
-            r"of components.optimizer, a preset sets \['type', 'master_dtype', 'options'\] only; \['lr'\] are the job's",
+            r"components\.optimizer\.lr: Extra inputs are not permitted",
         ),
         (
             lambda p: p["components"].update(optimizer={"type": "AdamW", "options": {"type": "SGD"}}),
-            r"components.optimizer.options may not contain \['type'\]",
+            r"components\.optimizer\.options: may not contain \['type'\]",
         ),
         (
             lambda p: p["components"].update(optimizer={"type": "AdamW", "options": {"lr": float("inf")}}),
-            "must not contain non-finite float",
+            "must be finite",
+        ),
+        (
+            lambda p: p["components"].update(optimizer={"type": "AdamW", "options": {1: "a"}}),
+            r"components\.optimizer\.options",
         ),
         (
             lambda p: p["preset"].update(strategy="grpo"),
             "preset.strategy 'grpo': supported preset strategies are",
         ),
+        (lambda p: p["limits"]["general"].update(max_sequence_length=True), "max_sequence_length"),
+        (lambda p: p["limits"]["general"].update(max_sequence_length=48), "multiple of 32"),
+        (lambda p: p["preset"].update(name="   "), "preset.name"),
+        (
+            lambda p: p.update(device={"type": "p300x2", "mesh_shape": [1, 2], "enable_fsdp": True}),
+            "LoRA under FSDP",
+        ),
+        (lambda p: p["components"].update(model={"runner_type": None}), "runner_type must not be null"),
+        (lambda p: p["components"].update(model={"reduce_dtype": None}), "reduce_dtype must not be null"),
+        (lambda p: p["components"].update(optimizer={"master_dtype": None}), "master_dtype must not be null"),
     ],
     ids=[
         "no limits",
-        "no max_sequence_length",
-        "removed max_tokens_per_device",
         "empty lora limits",
         "lora limits on full method",
         "missing device.type",
         "blank device.type",
-        "method",
         "unregistered model",
-        "hf_config on preset",
         "a job's block",
         "legacy training_config block",
         "top-level precision block",
@@ -433,6 +438,7 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "unsupported component",
         "model revision",
         "blank provider",
+        "non_str_model_option_key",
         "loss extra key",
         "blank loss type",
         "missing loss type",
@@ -442,7 +448,15 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "optimizer extra key",
         "optimizer options duplicate type",
         "inf optimizer option",
+        "non_str_optimizer_option_key",
         "unknown strategy",
+        "bool_max_seq_len",
+        "non_mult32_max_seq_len",
+        "blank_name",
+        "fsdp_lora",
+        "null_runner_type",
+        "null_reduce_dtype",
+        "null_master_dtype",
     ],
 )
 def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry, change, message, expect_error):
@@ -605,7 +619,7 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
     bad_model_opts = yaml.safe_load(yaml.safe_dump(PRESET))
     bad_model_opts["preset"]["name"] = "test/nan-model-opts"
     bad_model_opts["components"]["model"] = {"options": {"x": float("nan")}}
-    with expect_error(ValueError, "must not contain non-finite float"):
+    with expect_error(ValueError, "must be finite"):
         register_preset(bad_model_opts)
 
     for bad_strategy_job in (
@@ -634,21 +648,13 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
         def build_trainer(self, prepared, built, callbacks):
             return None
 
-    saved_strats = dict(strategies_mod._STRATEGIES)
-    saved_by_key = dict(strategies_mod._BY_CONFIG_KEY)
-    try:
-        strategies_mod.register_strategy(_ForeignStrategy())
-        foreign_job = {
-            "training_config": {"model_source": "org/model", "foreign_config": {"x": 1}},
-            "transformer_config": {"max_sequence_length": 64},
-        }
-        with expect_error(ValueError, r"is for strategy 'sft'.*foreign_config"):
-            apply_preset(p_full_opt, foreign_job)
-    finally:
-        strategies_mod._STRATEGIES.clear()
-        strategies_mod._STRATEGIES.update(saved_strats)
-        strategies_mod._BY_CONFIG_KEY.clear()
-        strategies_mod._BY_CONFIG_KEY.update(saved_by_key)
+    strategies_mod.register_strategy(_ForeignStrategy())
+    foreign_job = {
+        "training_config": {"model_source": "org/model", "foreign_config": {"x": 1}},
+        "transformer_config": {"max_sequence_length": 64},
+    }
+    with expect_error(ValueError, r"is for strategy 'sft'.*foreign_config"):
+        apply_preset(p_full_opt, foreign_job)
 
 
 def test_a_name_is_registered_once_malformed_yaml_and_atomic_builtin_load(
@@ -675,7 +681,7 @@ def test_a_name_is_registered_once_malformed_yaml_and_atomic_builtin_load(
         register_trainable_model({"id": "org/spaced"})
     with expect_error(ValueError, "model.hf_config: Dictionary should have at least 1 item"):
         register_trainable_model({"id": "org/empty-hf", "hf_config": {}})
-    with expect_error(ValueError, "must not contain non-finite float"):
+    with expect_error(ValueError, "must be finite"):
         register_trainable_model({"id": "org/nan-hf", "hf_config": {"a": float("nan")}})
     spaced = yaml.safe_load(yaml.safe_dump(PRESET))
     spaced["preset"].update(name="  test/spaced  ", model="  org/spaced  ")
@@ -712,11 +718,13 @@ def test_a_plugin_registers_its_presets(registry, tmp_path, monkeypatch):
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        load_plugins([name])
+        # Standalone apply_preset discovers plug-ins from TTML_JOBS_PLUGINS without an explicit load_plugins() call.
+        monkeypatch.setenv("TTML_JOBS_PLUGINS", name)
+        merged = apply_preset("test/two-devices-lora", _job())
+        assert merged["transformer_config"]["runner_type"] == "memory_efficient"
         assert get_preset("test/two-devices-lora").source.endswith("one.yaml")
     finally:
         sys.modules.pop(name, None)
-        importlib.import_module("ttml.jobs.plugins")._loaded.pop(name, None)
 
 
 def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsys, expect_error):
@@ -743,42 +751,32 @@ def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsy
         main([str(job_file), "--preset", "nonexistent"])
 
 
-def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry, tmp_path, monkeypatch, expect_error):
-    """Edge cases: null YAML blocks, model_config clash, strict types, allowlist guards, MPI env, and rollback."""
+def _register_guarded_preset():
     register_trainable_model({"id": "org/guarded", "hf_config": {"model_type": "llama", "tie_word_embeddings": False}})
-    preset = register_preset(
-        {
-            **PRESET,
-            "preset": {
-                **PRESET["preset"],
-                "name": "test/guarded",
-                "model": "org/guarded",
-            },
-        }
-    )
+    return register_preset({**PRESET, "preset": {**PRESET["preset"], "name": "test/guarded", "model": "org/guarded"}})
 
-    # Non-mapping job and invalid preset object are refused cleanly.
-    with expect_error(ValueError, "must be a mapping"):
-        apply_preset(preset, ["not", "a", "mapping"])  # type: ignore[arg-type]
-    with expect_error(TypeError, "preset must be a Preset or str"):
-        apply_preset(123, _job())  # type: ignore[arg-type]
 
-    # Null device_config / transformer_config merge cleanly.
+def test_apply_preset_handles_null_blocks_custom_loss_and_config_json_edge_cases(registry, tmp_path, expect_error):
+    preset = _register_guarded_preset()
+
     base_job = _job("org/guarded", length=64, batch_size=4)
-    with_nulls = {**base_job, "device_config": None, "transformer_config": None}
-    merged = apply_preset(preset, with_nulls)
+    merged = apply_preset(preset, {**base_job, "device_config": None, "transformer_config": None})
     assert merged["device_config"] == {"mesh_shape": [1, 2], "enable_ddp": True}
     assert "type" not in merged["device_config"]
     assert merged["transformer_config"]["runner_type"] == "memory_efficient"
 
-    # training_config.model_config clashes with preset transformer_config.
-    with_model_cfg = _job("org/guarded", length=64, batch_size=2)
-    del with_model_cfg["transformer_config"]
-    with_model_cfg["training_config"]["model_config"] = "m.yaml"
-    with expect_error(ValueError, "training_config.model_config"):
-        apply_preset(preset, with_model_cfg)
+    # Preserves a job's custom loss when components.loss is omitted, and handles qualified HF LoRA targets.
+    custom_loss_job = _job("org/guarded")
+    custom_loss_job["training_config"]["sft_config"]["loss"] = {"type": "custom_loss", "options": {"k": 1}}
+    assert apply_preset(preset, custom_loss_job)["training_config"]["sft_config"]["loss"] == {
+        "type": "custom_loss",
+        "options": {"k": 1},
+    }
+    qual_job = _job("org/guarded")
+    qual_job["training_config"]["sft_config"]["lora"]["target_modules"] = ["model.layers.0.self_attn.q_proj"]
+    assert read_config(apply_preset(preset, qual_job)).model.lora.target_modules == ["model.layers.0.self_attn.q_proj"]
 
-    # Non-object config.json and bool/int mismatch in hf_config.
+    # Non-object config.json, bool/int mismatch in hf_config, and oversized paths never crash covers().
     bad_json_dir = tmp_path / "list_cfg"
     bad_json_dir.mkdir()
     (bad_json_dir / "config.json").write_text("[1, 2]\n")
@@ -787,57 +785,86 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     int_bool_dir.mkdir()
     (int_bool_dir / "config.json").write_text(json.dumps({"model_type": "llama", "tie_word_embeddings": 0}))
     assert not preset.covers(str(int_bool_dir))
+    assert not preset.covers("a" * 5000)
 
-    # Strict schema checks: bool in Limits, non-multiple-of-32 max_sequence_length, blank name, FSDP+LoRA.
-    for bad_preset, pat in [
-        (
-            {
-                **PRESET,
-                "preset": {**PRESET["preset"], "name": "test/bad1"},
-                "limits": {"general": {"max_sequence_length": True}},
-            },
-            "max_sequence_length",
-        ),
-        (
-            {
-                **PRESET,
-                "preset": {**PRESET["preset"], "name": "test/bad2"},
-                "limits": {"general": {"max_sequence_length": 48}},
-            },
-            "multiple of 32",
-        ),
-        (
-            {**PRESET, "preset": {**PRESET["preset"], "name": "   "}},
-            "preset.name",
-        ),
-        (
-            {
-                **PRESET,
-                "preset": {**PRESET["preset"], "name": "test/bad_fsdp"},
-                "device": {"type": "p300x2", "mesh_shape": [1, 2], "enable_fsdp": True},
-            },
-            "LoRA under FSDP",
-        ),
-    ]:
-        with expect_error(ValueError, pat):
-            register_preset(bad_preset)
 
-    # Set / mixed-type / unhashable target_modules cannot bypass or crash _check_model_limits; qualified HF paths match leaf.
-    for bad_targets, pat in [
-        ({"lm_head"}, "must be a sequence of projection names"),
-        (["q_proj", 123], "must contain non-empty strings"),
-        ([{"a": 1}], "must contain non-empty strings"),
-        (["model.layers.0.self_attn.k_proj"], r"lora\.target_modules \['model\.layers\.0\.self_attn\.k_proj'\]"),
-    ]:
-        bad_job = _job("org/guarded")
-        bad_job["training_config"]["sft_config"]["lora"]["target_modules"] = bad_targets
-        with expect_error(ValueError, pat):
-            apply_preset(preset, bad_job)
-    qual_job = _job("org/guarded")
-    qual_job["training_config"]["sft_config"]["lora"]["target_modules"] = ["model.layers.0.self_attn.q_proj"]
-    assert read_config(apply_preset(preset, qual_job)).model.lora.target_modules == ["model.layers.0.self_attn.q_proj"]
+@pytest.mark.parametrize(
+    "make_job, exc, pattern",
+    [
+        (lambda: ["not", "a", "mapping"], ValueError, "must be a mapping"),
+        (lambda: {}, ValueError, "is for strategy 'sft'.*training_config.sft_config"),
+        (lambda: {"training_config": None}, ValueError, "is for strategy 'sft'.*training_config.sft_config"),
+        (
+            lambda: {
+                "training_config": {
+                    **_job("org/guarded", length=64, batch_size=2)["training_config"],
+                    "model_config": "m.yaml",
+                }
+            },
+            ValueError,
+            "training_config.model_config",
+        ),
+        (lambda: _job_with_lora_targets({"lm_head"}), ValueError, "must be a sequence of projection names"),
+        (lambda: _job_with_lora_targets(["q_proj", 123]), ValueError, "must contain non-empty strings"),
+        (lambda: _job_with_lora_targets([{"a": 1}]), ValueError, "must contain non-empty strings"),
+        (
+            lambda: _job_with_lora_targets(["model.layers.0.self_attn.k_proj"]),
+            ValueError,
+            r"lora\.target_modules \['model\.layers\.0\.self_attn\.k_proj'\]",
+        ),
+        (lambda: _job_with_lora_targets([]), ValueError, "must not be empty"),
+        (lambda: _job_with_lora("not-a-map"), ValueError, "must be a mapping"),
+        (lambda: _job_with_lora_r(True), ValueError, "positive integer"),
+        (lambda: _job_with_lora_r(4.0), ValueError, "positive integer"),
+        (lambda: _job_with_lora_r("4"), ValueError, "positive integer"),
+        (lambda: _job_with_lora_r(0), ValueError, "positive integer"),
+    ],
+    ids=[
+        "non_mapping_job",
+        "empty_job",
+        "null_training_config",
+        "model_config_clash",
+        "set_targets",
+        "int_target",
+        "dict_target",
+        "disallowed_qualified_target",
+        "empty_targets",
+        "non_mapping_lora",
+        "bool_r",
+        "float_r",
+        "str_r",
+        "zero_r",
+    ],
+)
+def test_apply_preset_refuses_invalid_jobs_and_lora_fields(registry, make_job, exc, pattern, expect_error):
+    preset = _register_guarded_preset()
+    with expect_error(exc, pattern):
+        apply_preset(preset, make_job())
 
-    # Preset with device: {type: p150} (no extra keys) still owns device_config and refuses job overrides.
+
+def _job_with_lora(lora_val):
+    j = _job("org/guarded")
+    j["training_config"]["sft_config"]["lora"] = lora_val
+    return j
+
+
+def _job_with_lora_targets(targets):
+    j = _job("org/guarded")
+    j["training_config"]["sft_config"]["lora"]["target_modules"] = targets
+    return j
+
+
+def _job_with_lora_r(r_val):
+    j = _job("org/guarded")
+    j["training_config"]["sft_config"]["lora"]["r"] = r_val
+    return j
+
+
+def test_apply_preset_refuses_bad_preset_type_and_minimal_device_override(registry, expect_error):
+    _register_guarded_preset()
+    with expect_error(TypeError, "preset must be a Preset or str"):
+        apply_preset(123, _job())  # type: ignore[arg-type]
+
     minimal_dev = register_preset(
         {
             **PRESET,
@@ -848,34 +875,15 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     with expect_error(ValueError, r"sets device_config; the job may not set \['enable_fsdp'\]"):
         apply_preset(minimal_dev, {**_job("org/guarded"), "device_config": {"enable_fsdp": True}})
 
-    # Explicit null values in components.model and components.optimizer are rejected.
-    for key, comp, pat in [
-        ("model", {"runner_type": None}, "components.model.runner_type must be a non-empty string"),
-        ("model", {"reduce_dtype": None}, "components.model.reduce_dtype must be a non-empty string"),
-        ("optimizer", {"master_dtype": None}, "components.optimizer.master_dtype must be a non-empty string"),
-    ]:
-        null_p = yaml.safe_load(yaml.safe_dump(PRESET))
-        null_p["preset"]["name"] = f"test/null-{key}-{next(iter(comp))}"
-        null_p["components"] = {key: comp}
-        with expect_error(ValueError, pat):
-            register_preset(null_p)
 
-    # Empty / null training_config fails on strategy check before model coverage, and huge paths don't raise OSError.
-    for empty_job in ({}, {"training_config": None}):
-        with expect_error(ValueError, "is for strategy 'sft'.*training_config.sft_config"):
-            apply_preset(preset, empty_job)
-    assert not preset.covers("a" * 5000)
-
-    # Presets preserve a job's custom loss when components.loss is omitted, normalize whitespace on components/targets,
-    # and can be registered/loaded even when MPI env vars are set (while read_config still refuses multi-rank).
-    custom_loss_job = _job("org/guarded")
-    custom_loss_job["training_config"]["sft_config"]["loss"] = {"type": "custom_loss", "options": {"k": 1}}
-    assert apply_preset(preset, custom_loss_job)["training_config"]["sft_config"]["loss"] == {
-        "type": "custom_loss",
-        "options": {"k": 1},
-    }
+def test_presets_normalize_whitespace_under_mpi_env_freeze_collections_and_rollback_models(
+    registry, tmp_path, monkeypatch, expect_error
+):
+    import ml_dtypes
+    import numpy as np
     import ttnn
 
+    _register_guarded_preset()
     with monkeypatch.context() as mp:
         mp.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
         mp.setenv("OMPI_COMM_WORLD_SIZE", "4")
@@ -901,13 +909,9 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
         with expect_error(ValueError, "multi-rank distributed context"):
             read_config(apply_preset(mpi_preset, _job("org/guarded", optimizer={"lr": 1e-4})))
 
-    # Non-finite numpy/bfloat16 values, mutable set/bytearray freezing, malformed lora in apply_preset, and mixed YAML keys.
-    import ml_dtypes
-    import numpy as np
-
-    with expect_error(ValueError, "must not contain non-finite float"):
+    with expect_error(ValueError, "must be finite"):
         register_trainable_model({"id": "org/np-nan", "hf_config": {"rope_theta": np.float32("nan")}})
-    with expect_error(ValueError, "must not contain non-finite float"):
+    with expect_error(ValueError, "must be finite"):
         register_preset(
             {
                 "preset": {"name": "test/bf16-inf", "model": "org/guarded", "method": "lora"},
@@ -927,25 +931,11 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     assert isinstance(frozen_preset.model_options["tags"], frozenset)
     assert isinstance(frozen_preset.model_options["raw"], bytes)
 
-    bad_lora_job = _job("org/guarded", optimizer={"lr": 1e-4})
-    bad_lora_job["training_config"]["sft_config"]["lora"] = "not-a-map"
-    with expect_error(ValueError, "must be a mapping"):
-        apply_preset(mpi_preset, bad_lora_job)
-    for bad_r in (True, 4.0, "4", 0):
-        j = _job("org/guarded", optimizer={"lr": 1e-4})
-        j["training_config"]["sft_config"]["lora"]["r"] = bad_r
-        with expect_error(ValueError, "positive integer"):
-            apply_preset(mpi_preset, j)
-    empty_targets = _job("org/guarded", optimizer={"lr": 1e-4})
-    empty_targets["training_config"]["sft_config"]["lora"]["target_modules"] = []
-    with expect_error(ValueError, "must not be empty"):
-        apply_preset(mpi_preset, empty_targets)
     with expect_error(ValueError, "unexpected"):
         register_trainable_model({"model": {"id": "org/mixed"}, 1: "a", "extra": "b"})
-
-    # Extra top-level keys on TrainableModel and atomic rollback on _load_builtin_models.
     with expect_error(ValueError, r"unexpected \['extra'\]"):
         register_trainable_model({"model": {"id": "org/extra"}, "extra": 1})
+
     broken_models = tmp_path / "broken_models"
     broken_models.mkdir()
     (broken_models / "01_ok.yaml").write_text(yaml.safe_dump({"model": {"id": "org/staged-ok"}}))

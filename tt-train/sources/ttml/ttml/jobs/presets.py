@@ -39,6 +39,9 @@ Under ``components``, the general trainer uses ``model``, ``loss``, and ``optimi
 ttml, built-in or external). Each component owns its own validator and applier so future specialized trainers
 (``components.trainer``) can reuse the exact same contract for whichever components remain composable (e.g.
 ``optimizer`` when only forward and loss are fused).
+
+Note: ``register_trainable_model``, ``register_preset``, and the preset schema here are provisional while the
+generalized job config (#71314) and strategy-rules registration contract (#71316) are finalized.
 """
 
 from __future__ import annotations
@@ -46,7 +49,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import math
 import os
 import threading
 from collections.abc import Sequence
@@ -55,25 +57,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional
 
-import ml_dtypes
-import numpy as np
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from ttml.common.utils import NON_SEQ_ITERABLES
 
-from ._block import Block, NonEmptyStr, StrictInt, read_block
+from ._block import Block, NonEmptyStr, StrictInt, check_finite_values, read_block
 
 logger = logging.getLogger(__name__)
 
 # Top-level blocks a preset YAML may contain alongside `preset`.
 PRESET_BLOCKS = ("device", "limits", "components")
 
-# Component keys allowed by the built-in `sft` preset strategy.
-_SFT_COMPONENTS = ("model", "optimizer", "loss")
-_MODEL_KEYS = ("provider", "model_type", "runner_type", "embedding_placement", "reduce_dtype", "options")
+# Transformer-level keys inside `components.model`.
 _MODEL_TRANSFORMER_KEYS = ("model_type", "runner_type", "embedding_placement")
-_OPTIMIZER_KEYS = ("type", "master_dtype", "options")
-_LOSS_KEYS = ("type", "options")
 
 
 @dataclass(frozen=True)
@@ -96,17 +92,6 @@ def _strict_equal(a: Any, b: Any) -> bool:
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
     return a == b
-
-
-def _check_finite_values(value: Any, path: str) -> None:
-    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)) and not math.isfinite(float(value)):
-        raise ValueError(f"{path} must not contain non-finite float {value!r}")
-    if isinstance(value, Mapping):
-        for k, v in value.items():
-            _check_finite_values(v, f"{path}.{k}")
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for idx, item in enumerate(value):
-            _check_finite_values(item, f"{path}[{idx}]")
 
 
 def _freeze(value: Any) -> Any:
@@ -204,7 +189,7 @@ class TrainableModel:
             raise ValueError(f"{source}: {error}") from None
         if header.hf_config is not None:
             try:
-                _check_finite_values(header.hf_config, "model.hf_config")
+                check_finite_values(header.hf_config, "model.hf_config")
             except ValueError as error:
                 raise ValueError(f"{source}: {error}") from None
         return cls(
@@ -622,7 +607,9 @@ def _load_builtins() -> None:
 
 def register_trainable_model(source: str | os.PathLike | Mapping[str, Any]) -> TrainableModel:
     """Register the trainable model in the YAML file or mapping *source*, and return it. Each model id is registered
-    once: registering it again raises ``ValueError``."""
+    once: registering it again raises ``ValueError``.
+
+    Provisional while the generalized job config (#71314) and trainer-registration contract (#71316) are finalized."""
     with _lock:
         _load_builtin_models()
         entry = _parse_model_source(source)
@@ -654,7 +641,9 @@ def get_trainable_model(model_id: str) -> TrainableModel:
 
 def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
     """Register the preset in the YAML file *source*, or in the mapping *source*, and return it. Its ``preset.model``
-    must already be registered via ``register_trainable_model``. A preset name is registered once."""
+    must already be registered via ``register_trainable_model``. A preset name is registered once.
+
+    Provisional while the generalized job config (#71314) and strategy-rules contract (#71316) are finalized."""
     with _lock:
         _load_builtins()
         preset = _parse_preset_source(source)
@@ -708,143 +697,159 @@ def method_of(config: Mapping[str, Any]) -> str:
 # ── Shared component validators & appliers (reusable across general and future specialized trainers) ──
 
 
-def _validate_model_component(model: Any, device: Any, source: str) -> dict[str, Any]:
-    """Validate ``components.model``: built-in or external provider, runner/placement, ``reduce_dtype``, and options."""
-    from ttml.common.utils import validate_precision
+class _NonNullBlock(_FrozenBlock):
+    """Frozen Pydantic block that rejects explicit YAML ``null`` on any provided key."""
 
-    from .config import read_transformer
-
-    if not isinstance(model, Mapping) or not model:
-        raise ValueError(f"{source}: components.model must be a non-empty mapping")
-    if extra := sorted(set(model) - set(_MODEL_KEYS), key=str):
-        raise ValueError(
-            f"{source}: of components.model, a preset sets {list(_MODEL_KEYS)} only; {extra} are the job's"
-        )
-    normalized: dict[str, Any] = {}
-    if "provider" in model:
-        if not isinstance(model["provider"], str) or not model["provider"].strip():
-            raise ValueError(f"{source}: components.model.provider must be a non-empty string")
-        normalized["provider"] = model["provider"].strip()
-    if "options" in model:
-        if not isinstance(model["options"], Mapping):
-            raise ValueError(f"{source}: components.model.options must be a mapping")
-        try:
-            _check_finite_values(model["options"], "components.model.options")
-        except ValueError as error:
-            raise ValueError(f"{source}: {error}") from None
-        normalized["options"] = model["options"]
-    tf_fields: dict[str, Any] = {}
-    for key in _MODEL_TRANSFORMER_KEYS:
-        if key in model:
-            val = model[key]
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError(f"{source}: components.model.{key} must be a non-empty string")
-            tf_fields[key] = val.strip()
-    if tf_fields:
-        try:
-            transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
-        except (TypeError, ValueError, RuntimeError) as error:
-            raise ValueError(f"{source}: {error}") from None
-        if transformer.embedding_placement not in (None, "replicated") and not device.enable_tp:
-            raise ValueError(
-                f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "
-                "requires device.enable_tp: true"
-            )
-        normalized.update(tf_fields)
-        if transformer.embedding_placement is not None:
-            normalized["embedding_placement"] = transformer.embedding_placement
-    if "reduce_dtype" in model:
-        raw_reduce = model["reduce_dtype"]
-        if not isinstance(raw_reduce, str) or not raw_reduce.strip():
-            raise ValueError(f"{source}: components.model.reduce_dtype must be a non-empty string")
-        reduce_dtype = raw_reduce.strip()
-        try:
-            validate_precision({"reduce_dtype": reduce_dtype})
-        except (TypeError, ValueError, RuntimeError) as error:
-            raise ValueError(f"{source}: components.model.reduce_dtype: {error}") from None
-        normalized["reduce_dtype"] = reduce_dtype
-    return normalized
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_values(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            for key, value in data.items():
+                if value is None and key in cls.model_fields:
+                    raise ValueError(f"{key} must not be null")
+        return data
 
 
-def _validate_optimizer_component(opt: Any, source: str) -> dict[str, Any]:
-    """Validate ``components.optimizer``: built-in or external ``type``, ``master_dtype``, and ``options``."""
-    from ttml.common.utils import validate_precision
+class ModelComponentBlock(_NonNullBlock):
+    """``components.model`` schema: provider, transformer overrides, ``reduce_dtype``, and finite options."""
 
-    if not isinstance(opt, Mapping) or not opt:
-        raise ValueError(f"{source}: components.optimizer must be a non-empty mapping")
-    if extra := sorted(set(opt) - set(_OPTIMIZER_KEYS), key=str):
-        raise ValueError(
-            f"{source}: of components.optimizer, a preset sets {list(_OPTIMIZER_KEYS)} only; {extra} are the job's"
-        )
-    normalized: dict[str, Any] = {}
-    if "type" in opt:
-        if not isinstance(opt["type"], str) or not opt["type"].strip():
-            raise ValueError(f"{source}: components.optimizer.type must be a non-empty string")
-        normalized["type"] = opt["type"].strip()
-    if "master_dtype" in opt:
-        raw_master = opt["master_dtype"]
-        if not isinstance(raw_master, str) or not raw_master.strip():
-            raise ValueError(f"{source}: components.optimizer.master_dtype must be a non-empty string")
-        master_dtype = raw_master.strip()
-        try:
-            validate_precision({"master_dtype": master_dtype})
-        except (TypeError, ValueError, RuntimeError) as error:
-            raise ValueError(f"{source}: components.optimizer.master_dtype: {error}") from None
-        normalized["master_dtype"] = master_dtype
-    if "options" in opt:
-        if "type" not in opt:
-            raise ValueError(f"{source}: components.optimizer.options requires components.optimizer.type")
-        if not isinstance(opt["options"], Mapping):
-            raise ValueError(f"{source}: components.optimizer.options must be a mapping")
-        if forbidden := sorted(set(opt["options"]) & {"type", "master_dtype"}):
-            raise ValueError(
-                f"{source}: components.optimizer.options may not contain {forbidden} "
-                "(set them directly on components.optimizer)"
-            )
-        try:
-            _check_finite_values(opt["options"], "components.optimizer.options")
-        except ValueError as error:
-            raise ValueError(f"{source}: {error}") from None
-        normalized["options"] = opt["options"]
-    if "type" not in opt and "master_dtype" not in opt:
-        raise ValueError(f"{source}: components.optimizer must set 'type' and/or 'master_dtype'")
-    return normalized
+    provider: Optional[NonEmptyStr] = None
+    model_type: Optional[NonEmptyStr] = None
+    runner_type: Optional[NonEmptyStr] = None
+    embedding_placement: Optional[NonEmptyStr] = None
+    reduce_dtype: Optional[NonEmptyStr] = None
+    options: Optional[dict[str, Any]] = None
+
+    @field_validator("options")
+    @classmethod
+    def _finite_options(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is not None:
+            check_finite_values(value, "options")
+        return value
+
+    @field_validator("provider", "model_type", "runner_type", "embedding_placement", "reduce_dtype")
+    @classmethod
+    def _strip_str(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value is not None else None
+
+    @field_validator("reduce_dtype")
+    @classmethod
+    def _valid_reduce_dtype(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            from ttml.common.utils import validate_precision
+
+            try:
+                validate_precision({"reduce_dtype": value})
+            except (TypeError, ValueError, RuntimeError) as error:
+                raise ValueError(str(error)) from None
+        return value
+
+    @model_validator(mode="after")
+    def _non_empty(self) -> "ModelComponentBlock":
+        if not self.model_fields_set:
+            raise ValueError("components.model must be a non-empty mapping")
+        return self
 
 
-def _validate_loss_component(loss: Any, source: str) -> dict[str, Any]:
-    """Validate ``components.loss``: built-in or external ``type`` and optional ``options``."""
-    if not isinstance(loss, Mapping):
-        raise ValueError(f"{source}: components.loss must be a mapping")
-    if extra := sorted(set(loss) - set(_LOSS_KEYS), key=str):
-        raise ValueError(f"{source}: of components.loss, a preset sets {list(_LOSS_KEYS)} only; {extra} are the job's")
-    loss_type = loss.get("type")
-    if not isinstance(loss_type, str) or not loss_type.strip():
-        raise ValueError(f"{source}: components.loss.type must be a non-empty string")
-    normalized: dict[str, Any] = {"type": loss_type.strip()}
-    if "options" in loss:
-        if not isinstance(loss["options"], Mapping):
-            raise ValueError(f"{source}: components.loss.options must be a mapping")
-        try:
-            _check_finite_values(loss["options"], "components.loss.options")
-        except ValueError as error:
-            raise ValueError(f"{source}: {error}") from None
-        normalized["options"] = loss["options"]
-    return normalized
+class OptimizerComponentBlock(_NonNullBlock):
+    """``components.optimizer`` schema: optimizer ``type``, ``master_dtype``, and finite options."""
+
+    type: Optional[NonEmptyStr] = None
+    master_dtype: Optional[NonEmptyStr] = None
+    options: Optional[dict[str, Any]] = None
+
+    @field_validator("type", "master_dtype")
+    @classmethod
+    def _strip_str(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value is not None else None
+
+    @field_validator("master_dtype")
+    @classmethod
+    def _valid_master_dtype(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            from ttml.common.utils import validate_precision
+
+            try:
+                validate_precision({"master_dtype": value})
+            except (TypeError, ValueError, RuntimeError) as error:
+                raise ValueError(str(error)) from None
+        return value
+
+    @field_validator("options")
+    @classmethod
+    def _valid_options(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is not None:
+            if forbidden := sorted(set(value) & {"type", "master_dtype"}):
+                raise ValueError(f"may not contain {forbidden} (set them directly on components.optimizer)")
+            check_finite_values(value, "options")
+        return value
+
+    @model_validator(mode="after")
+    def _check_fields(self) -> "OptimizerComponentBlock":
+        if self.options is not None and self.type is None:
+            raise ValueError("components.optimizer.options requires components.optimizer.type")
+        if self.type is None and self.master_dtype is None:
+            raise ValueError("components.optimizer must set 'type' and/or 'master_dtype'")
+        return self
+
+
+class LossComponentBlock(_NonNullBlock):
+    """``components.loss`` schema: loss ``type`` and optional finite options."""
+
+    type: NonEmptyStr
+    options: Optional[dict[str, Any]] = None
+
+    @field_validator("type")
+    @classmethod
+    def _strip_type(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("options")
+    @classmethod
+    def _finite_options(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is not None:
+            check_finite_values(value, "options")
+        return value
+
+
+class SFTComponentsBlock(_NonNullBlock):
+    """``components`` schema for the built-in ``sft`` preset strategy."""
+
+    model: Optional[ModelComponentBlock] = None
+    optimizer: Optional[OptimizerComponentBlock] = None
+    loss: Optional[LossComponentBlock] = None
 
 
 def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> dict[str, Any]:
-    """Validate ``components`` for the built-in ``sft`` preset strategy: ``model``, ``optimizer``, and ``loss``."""
-    if extra := sorted(set(components) - set(_SFT_COMPONENTS), key=str):
-        raise ValueError(
-            f"{source}: of components, an sft preset sets {list(_SFT_COMPONENTS)} only; {extra} are unsupported"
-        )
+    """Validate ``components`` for the built-in ``sft`` preset strategy via strict Pydantic ``Block`` schemas."""
+    from .config import read_transformer
+
+    try:
+        parsed = read_block(SFTComponentsBlock, components, "components")
+    except ValueError as error:
+        raise ValueError(f"{source}: {error}") from None
+
     normalized: dict[str, Any] = {}
-    if "model" in components:
-        normalized["model"] = _validate_model_component(components["model"], device, source)
-    if "optimizer" in components:
-        normalized["optimizer"] = _validate_optimizer_component(components["optimizer"], source)
-    if "loss" in components:
-        normalized["loss"] = _validate_loss_component(components["loss"], source)
+    if parsed.model is not None:
+        model_out = parsed.model.model_dump(exclude_unset=True)
+        tf_fields = {k: model_out[k] for k in _MODEL_TRANSFORMER_KEYS if k in model_out}
+        if tf_fields:
+            try:
+                transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
+            except (TypeError, ValueError, RuntimeError) as error:
+                raise ValueError(f"{source}: {error}") from None
+            if transformer.embedding_placement not in (None, "replicated") and not device.enable_tp:
+                raise ValueError(
+                    f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "
+                    "requires device.enable_tp: true"
+                )
+            if transformer.embedding_placement is not None:
+                model_out["embedding_placement"] = transformer.embedding_placement
+        normalized["model"] = model_out
+    if parsed.optimizer is not None:
+        normalized["optimizer"] = parsed.optimizer.model_dump(exclude_unset=True)
+    if parsed.loss is not None:
+        normalized["loss"] = parsed.loss.model_dump(exclude_unset=True)
     return normalized
 
 
@@ -944,7 +949,7 @@ _DEFAULT_SFT_LOSS = MappingProxyType({"type": "cross_entropy"})
 
 
 def _apply_loss_component(preset: Preset, config: dict[str, Any], *, strategy_key: str) -> None:
-    pinned_loss = {k: preset.loss_component[k] for k in _LOSS_KEYS if k in preset.loss_component}
+    pinned_loss = {k: preset.loss_component[k] for k in LossComponentBlock.model_fields if k in preset.loss_component}
     training = _ensure_mapping(config, "training_config", "training_config")
     strat_block = _ensure_mapping(training, strategy_key, f"training_config.{strategy_key}")
     if not pinned_loss:

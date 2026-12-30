@@ -32,8 +32,10 @@ A preset (``ttml.jobs.presets``) binds a registered trainable model to how it tr
 method: the config's mesh, components, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a
 plug-in registers its own with ``register_trainable_model`` and ``register_preset``.
 
-Note: The component and strategy registries exported here are provisional while the layer-level registries (#71311,
-#71312, #71313) and trainer-registration contract (#71316) are finalized.
+Note: The component, strategy, trainable-model, and preset registries exported here (``register_model_provider``,
+``register_dataset_provider``, ``register_loss``, ``register_strategy``, ``register_trainable_model``,
+``register_preset``) are provisional while the layer-level registries (#71311, #71312, #71313), generalized job config
+(#71314), and trainer-registration contract (#71316) are finalized.
 """
 
 from ._block import Block, EmptyOptions

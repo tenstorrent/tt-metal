@@ -75,17 +75,6 @@ DEFAULT_CHECKPOINT_DIR = "checkpoints"
 # ── Pydantic config schemas ──
 
 
-def _check_finite_extra(value: Any, path: str) -> None:
-    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)) and not math.isfinite(float(value)):
-        raise ValueError(f"{path} must be finite, got {value!r}")
-    if isinstance(value, Mapping):
-        for k, v in value.items():
-            _check_finite_extra(v, f"{path}.{k}")
-    elif isinstance(value, (list, tuple)):
-        for i, item in enumerate(value):
-            _check_finite_extra(item, f"{path}[{i}]")
-
-
 def _coerce_optimizer_extra(value: Any, path: str) -> Any:
     """Validate finiteness and coerce NumPy/bf16 scalars and tuples to native Python types so C++ ``obj_to_yaml``
     never silently turns them into YAML nulls."""
