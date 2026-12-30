@@ -887,7 +887,7 @@ struct BudgetSample {
 struct BudgetSignature {
     PlanInputs inputs;  // l1_budget zeroed
     uint64_t device_id = 0;
-    std::vector<BudgetSample> samples;  // oldest first
+    std::vector<BudgetSample> samples;  // least recently compiled first
 };
 
 constexpr size_t MAX_SAMPLES_PER_SIGNATURE = 8;
@@ -954,8 +954,10 @@ void record_budget(const PlanInputs& solved, uint64_t device_id, const Plan& pla
     const auto same =
         std::find_if(samples.begin(), samples.end(), [&](const BudgetSample& s) { return s.budget == sample.budget; });
     if (same != samples.end()) {
-        // Programs that differ only in output placement share a budget; keep the more demanding need.
-        same->need = std::max(same->need, sample.need);
+        // Programs that differ only in output placement share a budget. The budget is a candidate while any of them
+        // fits: resolve_call then checks the need and the cached program of the variant it resolved.
+        same->need = std::min(same->need, sample.need);
+        std::rotate(same, same + 1, samples.end());
         return;
     }
     samples.push_back(sample);

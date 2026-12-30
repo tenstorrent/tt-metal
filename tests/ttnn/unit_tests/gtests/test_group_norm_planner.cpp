@@ -711,10 +711,17 @@ TEST_F(GroupNormStableBudget, ExhaustedHandsBackTheLiveBudgetForTheCallerToTry) 
     EXPECT_FALSE(in_capture(5000, 0, 0).exhausted);
 }
 
-TEST_F(GroupNormStableBudget, SameBudgetKeepsTheLargerNeed) {
-    warm(1000, 900);
+TEST_F(GroupNormStableBudget, SameBudgetKeepsTheSmallerNeed) {
+    // Variants that share a budget: the costlier one must not hide the one that fits, in either warm-up order.
     warm(1000, 700);
-    EXPECT_NE(error_of(800).find("(900 B)"), std::string::npos);
+    warm(1000, 900);
+    EXPECT_EQ(in_capture(800).budget, 1000u);
+    EXPECT_TRUE(in_capture(800).warmed);
+    EXPECT_NE(error_of(699).find("(700 B)"), std::string::npos);
+
+    warm(600, 500);
+    warm(600, 400);
+    EXPECT_EQ(in_capture(450).budget, 600u);
 }
 
 TEST_F(GroupNormStableBudget, CaptureNeverRecords) {
@@ -760,6 +767,17 @@ TEST_F(GroupNormStableBudget, KeepsTheEightMostRecentWarmBudgets) {
     // 1000 (need 900) was the oldest of nine and is gone, so 900 free fits none of what is left.
     EXPECT_NE(error_of(900).find("(901 B)"), std::string::npos);
     EXPECT_EQ(in_capture(901).budget, 1001u);
+}
+
+TEST_F(GroupNormStableBudget, RecompilingABudgetMakesItTheMostRecent) {
+    for (uint64_t i = 0; i < 8; ++i) {
+        warm(1000 + i, 900 + i);
+    }
+    warm(1000, 900);
+    warm(1008, 908);
+    // The ninth budget evicts 1001, the least recently compiled one.
+    EXPECT_EQ(in_capture(900).budget, 1000u);
+    EXPECT_EQ(in_capture(901).budget, 1000u);
 }
 
 TEST_F(GroupNormStableBudget, KeepsTheSixtyFourMostRecentlyCompiledSignatures) {
