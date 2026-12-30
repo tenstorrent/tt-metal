@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 
@@ -20,6 +21,9 @@ constexpr float SOFTSIGN_SCALE = 0x1p-64f;
 // Newton-Raphson steps, same NaN check; keep the two in sync) with the two rows' chains interleaved
 // statement by statement. Each chain is strictly serial and the compiler does not interleave
 // independent rows on its own, so the second chain fills the first chain's dependency stalls.
+// The Newton steps add +0 where _sfpu_reciprocal_ adds -0, so they use the zero constant register
+// instead of loading -0 each time. The two differ only for a zero product, which cannot occur
+// here: in >= SOFTSIGN_SCALE > 0, so y and -t are positive whenever the step result is used.
 template <int max_iter>
 sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFloat in0, sfpi::vFloat in1) {
     static_assert(max_iter == 0 || max_iter == 2, "max_iter must be 0 (LUT seed only) or 2 (two Newton steps)");
@@ -29,16 +33,16 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
         // t = -(2 - in*y); t >= 0 (NaN included) marks the exceptional in = 0 / inf lanes.
         sfpi::vFloat t0 = in0 * y0 - sfpi::vConstFloatPrgm0;
         sfpi::vFloat t1 = in1 * y1 - sfpi::vConstFloatPrgm0;
-        sfpi::vFloat y0_1 = y0 * -t0 - 0.0f;
-        sfpi::vFloat y1_1 = y1 * -t1 - 0.0f;
+        sfpi::vFloat y0_1 = y0 * -t0 + 0.0f;
+        sfpi::vFloat y1_1 = y1 * -t1 + 0.0f;
         v_if(t0 < 0) {
             t0 = in0 * y0_1 - sfpi::vConstFloatPrgm0;
-            y0 = y0_1 * -t0 - 0.0f;
+            y0 = y0_1 * -t0 + 0.0f;
         }
         v_endif
         v_if(t1 < 0) {
             t1 = in1 * y1_1 - sfpi::vConstFloatPrgm0;
-            y1 = y1_1 * -t1 - 0.0f;
+            y1 = y1_1 * -t1 + 0.0f;
         }
         v_endif
     }
@@ -67,13 +71,14 @@ inline void calculate_softsign() {
         out0 = out0 * sfpi::vConstFloatPrgm1;
         out1 = out1 * sfpi::vConstFloatPrgm1;
         sfpi::dst_reg[0] = out0;
-        sfpi::dst_reg[1] = out1;
-        sfpi::dst_reg += 2;
+        // ADDR_MOD_6 (init_softsign) advances Dest by the two rows on this store, in place of a TTINCRWC.
+        sfpi::dst_reg[1].mode(ADDR_MOD_6) = out1;
     }
 }
 
 template <bool APPROXIMATION_MODE>
 void init_softsign() {
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     _init_reciprocal_<APPROXIMATION_MODE>();
     sfpi::vConstFloatPrgm1 = SOFTSIGN_SCALE;
