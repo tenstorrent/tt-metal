@@ -73,8 +73,9 @@ constexpr uint32_t kMaxDownCores = 32;
 constexpr uint32_t kMaxDownColumns = 16;
 // The down projection K split: teams of at most this many cores, and at least this many output columns a team - a core
 // receives its K slice's h once for all its columns, and with fewer it waits for h (Mistral 5 Flash at 10K tokens, one
-// chip: 50% of the time at 2 columns, 36% at 3, 2% at 4). The combine takes at most kMaxYWriters y writers.
-constexpr uint32_t kMaxDownTeam = 8, kMinSplitColumns = 5, kMaxYWriters = 32;
+// chip: 50% of the time at 2 columns, 36% at 3, 2% at 4). The combine takes at most kMaxYWriters y writers;
+// a split over more cores than that relays its columns, and takes one more column a team.
+constexpr uint32_t kMaxDownTeam = 8, kMinSplitColumns = 4, kMinRelayColumns = 5, kMaxYWriters = 32;
 constexpr std::array<uint32_t, 4> kDownKBlockTiles = {8, 4, 2, 1};
 constexpr uint32_t kMaxDownBlockTiles = 16;
 // The down weight ring holds 1.5 experts' down weights (2 with pinning: the pinned schedule's ring regions).
@@ -379,6 +380,7 @@ uint32_t even_down_core_load(const FlatRoutedExpertPlan& p, uint32_t free_cores)
 
 // The down projection K split of a plan whose gate/up side is set. A core's load is its tile products a row tile.
 // Automatic: the even split over the output columns stays while its busiest core has no more to do than a gate/up core;
+// and has at least kMinSplitColumns columns;
 // otherwise the teams that bring the busiest core down the most, then the fewest cores, then the smallest team (fewer
 // partials to exchange).
 DownProjectionKSplit choose_down_projection_k_split(
@@ -390,11 +392,15 @@ DownProjectionKSplit choose_down_projection_k_split(
     const uint32_t columns = p.hidden_tiles;
     const uint32_t gate_up_load = gate_up_core_load(p);
     const uint32_t even_load = even_down_core_load(p, free_cores);
-    if (automatic && even_load <= gate_up_load) {
+    // (an even split this narrow waits for h however little it computes: a split that is no busier replaces it)
+    const bool narrow = even_load < kMinSplitColumns * p.intermediate_tiles;
+    if (automatic && even_load <= gate_up_load && !narrow) {
         return {};
     }
     DownProjectionKSplit best;
-    auto best_cost = std::make_tuple(automatic ? even_load : ~0u, 0u, 0u);
+    auto best_cost = !automatic ? std::make_tuple(~0u, 0u, 0u)
+                     : narrow   ? std::make_tuple(std::max(even_load, gate_up_load), ~0u, ~0u)
+                                : std::make_tuple(even_load, 0u, 0u);
     for (uint32_t k = 2; k <= kMaxDownTeam; k *= 2) {
         const uint32_t groups = p.column_groups / k;  // gate/up column groups a K slice comes from
         const bool whole_h_tiles =
@@ -405,11 +411,11 @@ DownProjectionKSplit choose_down_projection_k_split(
         }
         for (uint32_t teams = 1; teams * k <= free_cores; ++teams) {
             const uint32_t widest = tt::div_up(columns, teams);
-            if (widest > kMaxDownColumns || widest < std::max(k, kMinSplitColumns)) {
-                continue;
-            }
             // more members than the combine takes writers: pairs of members write from one of them
             const bool relay = teams * k > kMaxYWriters;
+            if (widest > kMaxDownColumns || widest < std::max(k, relay ? kMinRelayColumns : kMinSplitColumns)) {
+                continue;
+            }
             if (relay && (widest != k || columns % teams != 0 || teams * k / 2 > kMaxYWriters)) {
                 continue;
             }
