@@ -24,8 +24,27 @@
 // thread fills (Scratchpad::operand as the unpack source). Both Quasar-only.
 // _mix: S7 at 32-bit Dest, in0 Float32 (unpack-to-dest, packed to Float16_b, low halves zero so it is exact) then in1
 // Float16_b (SrcA path) after a startup that set the SrcB unpacker to Float32. Quasar-only.
+// _tile: S2 through the tile forms (copy_src_to_dest_tile, or copy_direct_to_dest_tile for _fp32in, and pack_tile).
+// Blackhole-only cases (added to the filtered list):
+//   * _<in>[_to_<out>]: S2 with L1 formats other than Float16_b / Float32, in fp8 (Fp8_e4m3), bfp8b, bf16 (Float16_b).
+//     With Bfp8_b a section copies and packs a multi-tile window of block-float tiles, so tiles 1.. of a window are
+//     right only if the operand's tile stride counts the shared-exponent section. in != out is a typecast in the
+//     copy. Checked against the source floats within the output format's quantization (the Quasar Src path takes
+//     Float16_b only).
+//   * _reconfig: S2 with reconfig_data_format_srca(in) before every section's copy (same format: the copy must
+//     survive).
+//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile; _fp32in (a 32-bit register
+//     format does not fit SrcA): copy_direct_to_dest_block under one Dest borrow, then the legacy Dest-only
+//     transpose_dest.
 
 #include "compute_api_2_0_test_common.hpp"
+
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
+#include "tt_metal/test_utils/bfloat_utils.hpp"
+#include "tt_metal/test_utils/comparison.hpp"
+#include "tt_metal/test_utils/float8_utils.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -36,13 +55,16 @@ struct CopyCase {
     std::uint32_t s;  // sync case S1..S8; S12-S14 early returns
     bool full_sync;
     bool fp32;
-    bool fp32_in = false;    // Float32 L1 in and out (fp32 Dest only)
-    bool lta = false;        // operands via LocalTensorAccessor instead of DFBs
-    std::uint32_t pack = 0;  // kernel mode for a pack feature: 20 = ReLU, 21 = L1 accumulation
-    bool loop = false;       // through a compute self-loop DFB (kernel mode 30)
-    bool scratch = false;    // source: a compute Scratchpad (no in DFB)
-    bool mix = false;        // S7 at 32-bit Dest with in0 Float32 (unpack-to-dest) and in1 Float16_b (SrcA)
-    int family = -1;         // >= 0: a topology case FAMILIES[family] with threads r / c / w (S is unused)
+    bool fp32_in = false;  // Float32 L1 in and out (fp32 Dest only)
+    bool lta = false;      // operands via LocalTensorAccessor instead of DFBs
+    // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 = transpose
+    std::uint32_t variant = 0;
+    bool loop = false;     // through a compute self-loop DFB (kernel mode 30)
+    bool scratch = false;  // source: a compute Scratchpad (no in DFB)
+    bool mix = false;      // S7 at 32-bit Dest with in0 Float32 (unpack-to-dest) and in1 Float16_b (SrcA)
+    // L1 formats when not Float16_b (or Float32 with fp32_in): Bfp8_b, Fp8_e4m3 (Blackhole only)
+    tt::DataFormat in_fmt = tt::DataFormat::Float16_b, out_fmt = tt::DataFormat::Float16_b;
+    int family = -1;  // >= 0: a topology case FAMILIES[family] with threads r / c / w (S is unused)
     std::uint8_t r = 1, c = 1, w = 1;
 };
 
@@ -64,6 +86,11 @@ constexpr Family FAMILIES[] = {
 };
 constexpr std::uint32_t TOPO_BLOCK = 4;
 
+// L1 formats that are not the default Float16_b in and out.
+bool typed(const CopyCase& c) {
+    return c.in_fmt != tt::DataFormat::Float16_b || c.out_fmt != tt::DataFormat::Float16_b;
+}
+
 std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
     const CopyCase& c = info.param;
     if (c.family >= 0) {
@@ -78,12 +105,28 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
     } else {
         name += "_fp16b";
     }
+    auto fmt_name = [](tt::DataFormat f) {
+        if (f == tt::DataFormat::Bfp8_b) {
+            return "bfp8b";
+        }
+        return f == tt::DataFormat::Fp8_e4m3 ? "fp8" : "bf16";
+    };
+    if (typed(c)) {
+        name += std::string("_") + fmt_name(c.in_fmt) + (c.in_fmt != c.out_fmt ? "_to_" : "") +
+                (c.in_fmt != c.out_fmt ? fmt_name(c.out_fmt) : "");
+    }
     if (c.lta) {
         name += "_lta";
-    } else if (c.pack == 20) {
+    } else if (c.variant == 20) {
         name += "_relu";
-    } else if (c.pack == 21) {
+    } else if (c.variant == 21) {
         name += "_l1acc";
+    } else if (c.variant == 40) {
+        name += "_tile";
+    } else if (c.variant == 41) {
+        name += "_reconfig";
+    } else if (c.variant == 42) {
+        name += "_transpose";
     } else if (c.loop) {
         name += "_loop";
     } else if (c.scratch) {
@@ -122,9 +165,10 @@ std::vector<CopyCase> copy_cases() {
             cases.push_back({.s = 0, .full_sync = false, .fp32 = false, .family = f, .r = t[0], .c = t[1], .w = t[2]});
         }
     }
-    for (std::uint32_t pack : {20u, 21u}) {
-        cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .pack = pack});
+    for (std::uint32_t variant : {20u, 21u, 40u}) {
+        cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = variant});
     }
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 40});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .loop = true});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .scratch = true});
     cases.push_back({.s = 7, .full_sync = false, .fp32 = true, .mix = true});
@@ -135,11 +179,84 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.pack == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
+        if (c.family < 0 && c.s != 7 && c.variant == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
+    constexpr tt::DataFormat BF16 = tt::DataFormat::Float16_b, BFP8 = tt::DataFormat::Bfp8_b,
+                             FP8 = tt::DataFormat::Fp8_e4m3;
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .in_fmt = BFP8, .out_fmt = BFP8});
+    // The tile forms: Float16_b and Bfp8_b at both Dest widths, Float32, and the Fp8_e4m3 typecasts.
+    for (bool fp32 : {false, true}) {
+        cases.push_back({.s = 2, .full_sync = false, .fp32 = fp32, .variant = 40});
+        cases.push_back({.s = 2, .full_sync = false, .fp32 = fp32, .variant = 40, .in_fmt = BFP8, .out_fmt = BFP8});
+    }
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 40});
+    for (const auto& [in, out] : {std::pair{FP8, BF16}, {BF16, FP8}, {FP8, BFP8}, {BFP8, FP8}, {FP8, FP8}}) {
+        cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .variant = 40, .in_fmt = in, .out_fmt = out});
+    }
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 41});
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 42});
     return cases;
+}
+
+std::vector<std::uint32_t> words_of(const Tiles& t) {
+    std::vector<std::uint32_t> words(t.size() / 2);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        words[i] = t[2 * i] | (static_cast<std::uint32_t>(t[2 * i + 1]) << 16);
+    }
+    return words;
+}
+
+// Random floats in [-10, 10) as `tiles` L1 tiles of format f: the uint16 halves of the L1 words.
+Tiles random_l1(tt::DataFormat f, std::uint32_t tiles) {
+    const std::uint32_t bytes = tiles * tt::tile_size(f);
+    const int rand_max_float = 20, seed = 42;
+    const float offset = -10.0f;
+    std::vector<std::uint32_t> words;
+    if (f == tt::DataFormat::Bfp8_b) {
+        words = tt::test_utils::create_random_vector_of_bfp8(bytes, /*is_exp_a=*/false, rand_max_float, seed, offset);
+    } else if (f == tt::DataFormat::Fp8_e4m3) {
+        words = create_random_vector_of_float8_e4m3(bytes, rand_max_float, seed, offset);
+    } else {
+        words = create_random_vector_of_bfloat16(bytes, rand_max_float, seed, offset);
+    }
+    Tiles t;
+    for (std::uint32_t w : words) {
+        t.push_back(w & 0xFFFF);
+        t.push_back(w >> 16);
+    }
+    return t;
+}
+
+std::vector<float> l1_floats(tt::DataFormat f, const Tiles& t) {
+    const std::vector<std::uint32_t> words = words_of(t);
+    if (f == tt::DataFormat::Bfp8_b) {
+        return unpack_bfp8_tiles_into_float_vec(
+            ttsl::make_const_span(words), /*row_major_output=*/false, /*is_exp_a=*/false);
+    }
+    return f == tt::DataFormat::Fp8_e4m3 ? tt::test_utils::fp8_to_floats(words) : tt::test_utils::bf16_to_floats(words);
+}
+
+// A copied (and typecast) stream against its source, within the output format's quantization: exact into Float16_b
+// and Fp8_e4m3 -> Fp8_e4m3, the fp8 step when narrowing to Fp8_e4m3, the shared exponent for Bfp8_b.
+void expect_typed_copy(const CopyCase& c, const Tiles& in, const Tiles& out) {
+    const std::vector<float> src = l1_floats(c.in_fmt, in), dst = l1_floats(c.out_fmt, out);
+    ASSERT_EQ(src.size(), dst.size());
+    float rtol = 0.0f, atol = 0.0f;
+    double pcc = 1.0;
+    if (c.out_fmt == tt::DataFormat::Bfp8_b) {
+        rtol = atol = 0.3f;
+        pcc = 0.9999;
+    } else if (c.out_fmt == tt::DataFormat::Fp8_e4m3 && c.in_fmt != c.out_fmt) {
+        rtol = 0.125f;
+        atol = 0.015625f;
+        pcc = 0.999;
+    }
+    EXPECT_TRUE(tt::test_utils::is_close_vectors<float>(
+        src, dst, [&](float a, float b) { return tt::test_utils::is_close(a, b, rtol, atol); }));
+    EXPECT_TRUE(tt::test_utils::check_pcc(src, dst, pcc));
 }
 
 void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
@@ -182,8 +299,8 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             break;       // an early return, then a checked run
         default: break;  // S1, S8 (S1 twice)
     }
-    if (c.pack != 0) {
-        mode = c.pack;
+    if (c.variant != 0) {
+        mode = c.variant;
     }
     if (c.loop) {
         mode = 30;
@@ -210,9 +327,9 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     const std::uint32_t reps = (all ? threads : 1) * (fam && fam->writer == A_ ? c.w : 1);
     // The copies of ALL compute threads follow each other per tile, or per block on a BLOCKED out side.
     const std::uint32_t group = all && fam->out == B_ ? TOPO_BLOCK : 1;
-    // Skip per run (datacopy_compute_api_2_0.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right after it,
-    // S14 with Dest left unpacked; the next run is checked. A run with skip != 0 is not checked. Two programs per test:
-    // more do not fit one emulator session.
+    // Skip per run (datacopy_compute_api_2_0.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right
+    // after it, S14 with Dest left unpacked; the next run is checked. A run with skip != 0 is not checked. Two programs
+    // per test: more do not fit one emulator session.
     std::vector<std::uint32_t> skips{0};
     if (c.s >= 12) {
         skips = {c.s - 11, 0};
@@ -230,6 +347,10 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         io.mid_depth = c.loop ? tps : 0;
         io.scratch_tiles = c.scratch ? n : 0;
         io.fp32_in_mask = c.mix ? 1 : 0;
+        io.l1_format = c.out_fmt;
+        if (c.in_fmt != c.out_fmt) {
+            io.in_formats = {c.in_fmt};
+        }
         // uint16 halves per element of input p
         auto halves = [&](std::uint32_t p) -> std::uint32_t { return c.fp32_in || (c.mix && p == 0) ? 2 : 1; };
         if (fam) {
@@ -262,6 +383,11 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             if (c.scratch) {
                 continue;  // no in DFB: the kernel fills the scratchpad
             }
+            if (typed(c)) {
+                io.inputs.push_back(random_l1(c.in_fmt, in_tiles));
+                io.in_depth.push_back(2 * tps);
+                continue;
+            }
             io.inputs.push_back(random_tiles(halves(p) * in_tiles, 100 * c.s + 10 * run + p));
             if (c.mix && p == 0) {
                 // Float32 in -> Float16_b out: zero low halves make the packer's narrowing exact.
@@ -273,6 +399,10 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         }
         const std::vector<Tiles> outs = run_program(device, io);
         if (skip != 0) {
+            continue;
+        }
+        if (typed(c)) {
+            expect_typed_copy(c, io.inputs[0], outs[0]);
             continue;
         }
         if (c.scratch) {
@@ -299,10 +429,24 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
                 }
                 want = hi;
             }
+            if (c.variant == 42) {  // every tile transposed
+                Tiles t(want.size());
+                for (std::size_t tile = 0; tile < want.size() / h / TILE_ELEMS; ++tile) {
+                    for (std::uint32_t r = 0; r < 32; ++r) {
+                        for (std::uint32_t col = 0; col < 32; ++col) {
+                            for (std::uint32_t k = 0; k < h; ++k) {
+                                t[(tile * TILE_ELEMS + tile_elem(r, col)) * h + k] =
+                                    want[(tile * TILE_ELEMS + tile_elem(col, r)) * h + k];
+                            }
+                        }
+                    }
+                }
+                want = t;
+            }
             for (std::uint16_t& v : want) {
-                if (c.pack == 20 && (v & 0x8000)) {
+                if (c.variant == 20 && (v & 0x8000)) {
                     v = 0;  // ReLU
-                } else if (c.pack == 21) {
+                } else if (c.variant == 21) {
                     v = float_to_bf16(2.0f * bf16_to_float(v));  // exact: a doubling
                 }
             }

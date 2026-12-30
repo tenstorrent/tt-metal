@@ -2,16 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 tilize / untilize with only the id-free 2.0 compute API.
-// Compile-time args: op (0 = tilize, 1 = untilize), rows (tile rows), block, full (row width in tiles), entry (tiles
-// per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows per call; divides rows), off
-// (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
+// 2.0 tilize / untilize (Quasar and Blackhole) with only the id-free 2.0 compute API.
+// Compile-time args: op (0 = tilize, 1 = untilize, 2 = untilize from L1, Blackhole), rows (tile rows), block, full (row
+// width in tiles), entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows
+// per call; divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
 //     tilize_block self-syncs Dest. With entry > 1 all tile rows are waited for at once and each is picked by
 //     tilize_block's tile indices (row r starts at tile r * block).
 //   * untilize: per group of `rt` tile rows, per column block: copy_block of rt * block tiles into Dest from tile
 //     2 * off (Float32: copy_direct_to_dest under one Dest borrow, compute_api_2_0_copy.h), then one
 //     pack_untilize_dest_block packs the rt rows to the row-major out DFB (rows `full` tiles wide).
+//   * untilize from L1: per tile row, per column block: pack_untilize_src_to_dest_block unpacks `block` tiles from the
+//     in DFB and packs them to the row-major out DFB. It self-syncs Dest.
+// Each op ends with its uninit (tilize_uninit / pack_untilize_uninit; they undo nothing on Quasar).
 
 #include <cstdint>
 
@@ -40,6 +43,9 @@ void kernel_main() {
     constexpr std::uint32_t off = get_arg(args::off);
     static_assert(full % block == 0, "no tails: block must divide the row width");
     static_assert(block % entry == 0, "a block is whole DFB entries");
+#ifdef ARCH_QUASAR
+    static_assert(op != 2, "op 2 (untilize from L1) is Blackhole-only: its body is empty on Quasar");
+#endif
 
     DataflowBuffer in(dfb::in0);
     DataflowBuffer out(dfb::out0);
@@ -64,7 +70,8 @@ void kernel_main() {
                 in.pop_front(block / entry);
             }
         }
-    } else {
+        ex::tilize_uninit(in.template front<In>(), out.template back<Out>());
+    } else if constexpr (op == 1) {
         copy_init(in.template front<In>());
         ex::pack_untilize_dest_init<block, full>(out.template back<Out>());
         for (std::uint32_t r = 0; r < rows; r += rt) {
@@ -89,5 +96,20 @@ void kernel_main() {
             }
             out.push_back(rt * full / entry);
         }
+        ex::pack_untilize_uninit(out.template back<Out>());
+    } else {
+#ifndef ARCH_QUASAR  // pack_untilize_src_to_dest_* is Blackhole-only
+        ex::pack_untilize_src_to_dest_init<block, full>(in.template front<In>(), out.template back<Out>());
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            out.reserve_back(full / entry);
+            for (std::uint32_t c = 0; c < full / block; ++c) {
+                in.wait_front(block / entry);
+                ex::pack_untilize_src_to_dest_block<block, full>(in.template front<In>(), out.template back<Out>(), c);
+                in.pop_front(block / entry);
+            }
+            out.push_back(full / entry);
+        }
+        ex::pack_untilize_uninit(out.template back<Out>());
+#endif
     }
 }
