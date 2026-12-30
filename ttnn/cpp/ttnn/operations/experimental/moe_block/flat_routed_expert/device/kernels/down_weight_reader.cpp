@@ -2,13 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// down_weight_reader: streams a down core's down weights from DRAM; with row-major y, also writes y
-// Runs on: down cores (one kernel per column-width group), RISCV_1 (NCRISC), NoC 0 (its weight reads on NoC 1)
+// down_weight_reader: writes row-major y; with long expert loads, streams the core's down weights from DRAM
+// Runs on: down cores (one kernel per column-width group), RISCV_1 (NCRISC), NoC 0
 //
 // Down weights. This core's slice of every scheduled expert's down weights is a sequence of [K block x columns]
 // blocks, one read per block from a contiguous run in one DRAM bank: block k in the bank named by entry k % banks of
 // this core's bank pattern (the bank(s) nearest the core on NoC 1; FlatRoutedExpertPlan::down_bank_pattern).
-// The blocks go into the in1 ring of down_compute.cpp, one read at a time on NoC 1 (up to `batch` on NoC 0). The ring holds about two
+// The blocks go into the in1 ring of down_compute.cpp, up to `batch` reads in flight. With short
+// loads the BRISC reads them instead, on NoC 1 (down_weight_blocks.hpp). The ring holds about two
 // experts' blocks, so the next expert's blocks load while the current one computes.
 //
 // y. With row-major y (flat_options::y_row_major) the y rows are written from here, on NoC 0, because the BRISC's
@@ -28,6 +29,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "combine_done.hpp"
+#include "down_weight_blocks.hpp"
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
@@ -46,66 +48,16 @@ void kernel_main() {
     constexpr uint32_t y_hidden_tiles = flat_options::hidden_tiles;
     constexpr uint32_t block_bytes = block_tiles * tile_bytes;
     constexpr uint32_t blocks_per_expert = flat_options::down_blocks_per_expert;
-    constexpr uint32_t banks = flat_options::down_weight_banks;
     constexpr uint32_t ring_blocks = flat_options::down_weight_ring_blocks;
     constexpr bool reads_per_load = flat_options::down_weights_per_load;
     constexpr bool writes_y = flat_options::y_row_major;
 
-    // The layout (defined at FlatRoutedExpertPlan::down_bank_pattern): block k is in bank pos_bank[j], j = k % banks
-    // (arg 1: entry j's bank in bits 4 j ..), (k / banks) x pos_count[j] + pos_rank[j] blocks past the core's region
-    // base there - pos_count[j]: the pattern's entries naming that bank, pos_rank[j]: those before j
-    const uint32_t pattern = moe_block_args::arg(1);
-    const uint32_t run_address = moe_block_args::arg(0) + moe_block_args::arg(2);
-    uint32_t pos_bank[banks], pos_count[banks], pos_rank[banks];
-    for (uint32_t j = 0; j < banks; ++j) {
-        pos_bank[j] = (pattern >> (4 * j)) & 0xF;
-        pos_count[j] = 0;
-        pos_rank[j] = 0;
-        for (uint32_t i = 0; i < banks; ++i) {
-            const uint32_t b = (pattern >> (4 * i)) & 0xF;
-            pos_count[j] += b == pos_bank[j];
-            pos_rank[j] += (b == pos_bank[j] && i < j);
-        }
-    }
     constexpr uint32_t schedule_args = 3;
     ExpertSchedule schedule;
     load_schedule<local_experts>(schedule, schedule_args, schedule_scratch(ScratchOwner::Ncrisc));
-    // The reads are on NoC 1, as the gate/up weights have NoC 0's bank ports. They share it with the BRISC, which never
-    // uses the read command buffer again once it has published the schedule (CB 6): they start after that, and complete
-    // by transaction id, as the response counter is not this RISC's alone. One at a time: with more in flight the cores
-    // of a bank queue on the links to it (at 800 MHz a second read cost GLM-5.3 1-3% and MiniMax-M4 up to 4%).
-    constexpr uint32_t read_trid = 8;
-    // Up to about ten row tiles a load the chip waits on DRAM, which two NoCs drain faster; past that on its math (30 us
-    // a load against 3.2 us a row tile for Mistral 5 Flash, 44 against 4.5 for K3), and the reads would only slow the h
-    // chains on NoC 1: they go to NoC 0.
-    constexpr uint32_t long_expert_row_tiles = 10;
-    const bool reads_noc1 = schedule.total_sub_blocks * flat_options::row_tiles_per_sub_block <
-                            long_expert_row_tiles * schedule.loads;
-    const uint8_t read_noc = reads_noc1 ? 1 : noc_index;
-    const uint32_t reads = reads_noc1 ? 1 : batch;
-    auto block_source = [&](uint32_t block) {
-        const uint32_t j = block % banks;
-        return get_noc_addr_from_bank_id<true>(
-            pos_bank[j], run_address + ((block / banks) * pos_count[j] + pos_rank[j]) * block_bytes, read_noc);
-    };
-    // The blocks this core reads, in order. With down_weights_per_load (a pinned schedule) a load's blocks are read
-    // once, into the load's ring region, and the compute frees them after the load's last use; otherwise each entry's
-    // blocks are read in turn (a pinned expert's chunks each read its blocks again), into the next ring slots.
-    const uint32_t total = (reads_per_load ? schedule.loads : schedule.entries) * blocks_per_expert;
-    const uint32_t ring_base = get_write_ptr(in1_cb);  // (nothing pushed yet)
-    auto destination = [&](uint32_t block, uint32_t in_batch) {
-        if constexpr (reads_per_load) {
-            const uint32_t region = schedule.load_region[block / blocks_per_expert];
-            return ring_base + (region * blocks_per_expert + block % blocks_per_expert) * block_bytes;
-        } else {
-            return get_write_ptr(in1_cb) + in_batch * block_bytes;
-        }
-    };
-    auto expert_block = [&](uint32_t block) {
-        const uint32_t expert = reads_per_load ? schedule.load_expert[block / blocks_per_expert]
-                                               : schedule.expert[block / blocks_per_expert];
-        return expert * blocks_per_expert + block % blocks_per_expert;
-    };
+    DownWeightBlocks weights;
+    weights.init(0, schedule);
+    const uint32_t total = weights.on_noc1 ? 0 : weights.total;  // (on NoC 1: the BRISC's)
 
     // the y writer (row-major y), and its progress reports when running with the combine
     using YWriter =
@@ -135,14 +87,8 @@ void kernel_main() {
         }
     };
 
-    if (reads_noc1) {
-        while (*get_cb_tiles_received_ptr(tt::CBIndex::c_6) == 0) {
-            invalidate_l1_cache();
-        }
-        noc_async_read_set_trid(read_trid, read_noc);
-    }
     for (uint32_t block = 0; block < total;) {
-        uint32_t count = total - block < reads ? total - block : reads;
+        uint32_t count = total - block < batch ? total - block : batch;
         if constexpr (reads_per_load) {
             // a batch must not straddle a load boundary: its reservation could need slots of the next load, which a
             // pinned schedule frees only once a later load retires (a deadlock)
@@ -160,32 +106,20 @@ void kernel_main() {
                 poll_y();
             }
             cb_reserve_back(in1_cb, (i + 1) * block_tiles);
-            landing[i] = destination(block + i, i);
+            landing[i] = weights.destination(schedule, block + i, i);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes, read_noc);
+            noc_async_read(weights.source(schedule, block + i), landing[i], block_bytes);
         }
-        if (reads_noc1) {
-            while (!noc_cmd_buf_ready(read_noc, read_cmd_buf)) {
-            }
-            while (!ncrisc_noc_read_with_transaction_id_flushed(read_noc, read_trid)) {
-                poll_y();
-            }
-            invalidate_l1_cache();
-        } else {
-            while (!ncrisc_noc_reads_flushed(noc_index)) {
-                poll_y();
-            }
-            noc_async_read_barrier();
+        while (!ncrisc_noc_reads_flushed(noc_index)) {
+            poll_y();
         }
+        noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
         if constexpr (ks > 1) {
             rs.poll(schedule);
         }
         block += count;
-    }
-    if (reads_noc1) {
-        noc_async_read_set_trid(0, read_noc);
     }
     if constexpr (ks > 1) {
         while (!rs.done()) {

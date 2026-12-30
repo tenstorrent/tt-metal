@@ -135,6 +135,8 @@ constexpr uint32_t reduce_free_sem = get_named_compile_time_arg_val("reduce_free
 constexpr uint32_t reduce_free_sem1 = get_named_compile_time_arg_val("reduce_free_sem1");
 constexpr uint32_t reduce_relay_sem = get_named_compile_time_arg_val("reduce_relay_sem");
 constexpr uint32_t team_arg_base = get_named_compile_time_arg_val("team_arg_base");
+// the down BRISC's down weight args (down_weight_blocks.hpp)
+constexpr uint32_t down_weight_arg_base = get_named_compile_time_arg_val("down_weight_arg_base");
 // Columns this core reduces (one with a relay). The partials are packed reducer by reducer, column by column, so what
 // goes to one member is one run: the place of team column c in that order.
 constexpr uint32_t down_reduced_columns = down_relays ? 1 : down_out_columns;

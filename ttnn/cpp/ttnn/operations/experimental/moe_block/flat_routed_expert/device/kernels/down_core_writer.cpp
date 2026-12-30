@@ -11,7 +11,8 @@
 //    flat_options::y_row_major, down_weight_reader.cpp writes y)
 //  - reports freed h to the predecessor's HSFREE and done counts to the coordinator's words; the coordinator
 //    bumps GO on every gate/up core (gate_up_core_reader) once all down cores are done with v
-// Note: NoC 1 carries the h chain (and tile y); so do the down weight reads (down_weight_reader).
+//  - with short expert loads, streams the core's down weights from DRAM (down_weight_blocks.hpp)
+// Note: NoC 1 carries the h chain, these weight reads and tile y; every NoC 1 transaction of the core is this RISC's
 
 // Down core writer (BRISC, NOC1): a down core's h receiver and y writer, a non-blocking event loop that
 //   * receives h of every virtual expert: a chain head gathers it directly (every gate/up core writes its slice here,
@@ -35,7 +36,8 @@
 //     = local_experts
 // RT: 0 h_all address, 1 predecessor xy (0: head), 2 successor xy (0: tail), 3 coordinator xy, 4 is coordinator,
 //     5 N_GU, 6 y DRAM address, 7 first y tile column, 8 address of the coordinator's per-down-core done words, 9 this
-//     core's index, 10.. the expert_schedule.hpp args, then (with the K split) the team args from team_arg_base. Common
+//     core's index, 10.. the expert_schedule.hpp args, then (with the K split) the team args from team_arg_base, then the
+//     down weights' address, bank pattern and region offset from down_weight_arg_base. Common
 //     args: the N_GU gate/up core xy. "go" is released on the minimum of the done words (a summed count would let fast
 //     down cores stand in for a slow one); the coordinator zeroes them again at the end.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
@@ -43,6 +45,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
+#include "down_weight_blocks.hpp"
 #include "expert_schedule.hpp"
 #include "down_projection_k_split_reduce.hpp"
 
@@ -97,7 +100,7 @@ void kernel_main() {
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
     volatile tt_l1_ptr uint32_t* harr = sem(harr_sem_id);
     volatile tt_l1_ptr uint32_t* hsfree = sem(hsfree_sem_id);
-    volatile tt_l1_ptr uint32_t* gath[4] = {sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2]), sem(gath_ids[3])};
+    volatile tt_l1_ptr uint32_t* gath[3] = {sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2])};
     volatile tt_l1_ptr uint32_t* done_sem = sem(done_sem_id);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(hsfree_sem_id));
     const uint64_t succ_harr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(harr_sem_id));
@@ -120,10 +123,34 @@ void kernel_main() {
     if constexpr (relays) {
         team.init(flat_options::team_arg_base, num_v);
     }
+    // The down weights, with short expert loads (down_weight_blocks.hpp). One read at a time: with more in flight the
+    // cores of a bank queue on the links to it (at 800 MHz a second read cost GLM-5.3 1-3% and MiniMax-M4 up to 4%).
+    DownWeightBlocks weights;
+    weights.init(flat_options::down_weight_arg_base, schedule);
+    const uint32_t weight_blocks = weights.on_noc1 ? weights.total : 0;
+    uint32_t weight_block = 0;
+    bool weight_pending = false;
+    auto poll_weights = [&]() {
+        if (weight_pending && ncrisc_noc_reads_flushed(noc_index)) {
+            cb_push_back(weights.cb, weights.block_tiles);
+            ++weight_block;
+            weight_pending = false;
+        }
+        if (!weight_pending && weight_block < weight_blocks &&
+            cb_pages_reservable_at_back(weights.cb, weights.block_tiles)) {
+            noc_async_read(
+                weights.source(schedule, weight_block),
+                weights.destination(schedule, weight_block, 0),
+                weights.block_bytes);
+            weight_pending = true;
+        }
+    };
     bool y_pending = false;
     while (out_done < num_v || done_sent < num_v || (sxy_e && h_fwd < num_v * h_pieces) ||
-           (is_coord && go_sent + 1 < num_v) || (relays && !team.relay_done())) {
+           (is_coord && go_sent + 1 < num_v) || (relays && !team.relay_done()) ||
+           weight_block < weight_blocks) {
         invalidate_l1_cache();
+        poll_weights();
         if constexpr (relays) {
             team.poll_relay();
         }
@@ -233,8 +260,5 @@ void kernel_main() {
     // NOC packet tags must be zero")
     noc_async_write_set_trid(0);
     // leave no NoC transaction in flight (reads, writes, atomics, posted writes): the next program starts clean
-    // (not noc_async_full_barrier: the NCRISC's weight reads are on this NoC too, so its response count is not this
-    // RISC's. This RISC's own reads ended before it published the schedule, its writes and atomics above)
-    while (!ncrisc_noc_posted_writes_sent(noc_index)) {
-    }
+    noc_async_full_barrier();
 }

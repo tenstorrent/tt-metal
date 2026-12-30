@@ -410,6 +410,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["down_writes_y"] = 1;  // (the down kernels': their group's)
     options["down_writers"] = p.down_writers;
     options["team_arg_base"] = 0;  // (with the split: where a data-movement kernel's team args start)
+    options["down_weight_arg_base"] = 0;  // (where the down BRISC's weight args start)
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
     options["row_tiles_per_pass"] = RP;
@@ -743,14 +744,17 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_writes_y", writes_y ? 1u : 0u}});
         // (with the split, the BRISC relays a non-writer's reduced column: its team args follow the schedule args)
         const uint32_t relay_base = 10 + static_cast<uint32_t>(dyn.v.size());
+        const uint32_t weight_base = relay_base + (KS > 1 ? KS + 2 : 0);  // (the BRISC's down weight args)
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
                with_added(
-                   with(down_options, {{"down_columns", ow}, {"team_arg_base", KS > 1 ? relay_base : 0u}}),
-                   {{"h_all_cb", 2},
+                   with(down_options, {{"down_columns", ow}, {"team_arg_base", KS > 1 ? relay_base : 0u}, {"down_weight_arg_base", weight_base}}),
+                   {{"down_weight_cb", 1},
+                    {"weight_tile_bytes", w_tile},
+                    {"h_all_cb", 2},
                     {"h_all_tiles", p.down_h_buffer_tiles},
                     {"h_pieces", H_PIECES},
                     {"out_cb", 16},
@@ -807,12 +811,15 @@ FlatProgramHandles add_flat_routed_expert_program(
             if (KS > 1) {
                 add_team(a, relay_base);
             }
+            auto add_weights = [&](Args& args) -> Args& {
+                return args.a(FlatAddr::Down)
+                    .lit(p.down_bank_pattern[d])
+                    .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes);
+            };
+            add_weights(a);
             add_rt(kr, dc, a);
             Args w;
-            w.a(FlatAddr::Down)
-                .lit(p.down_bank_pattern[d])
-                .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes)
-                .cat(dyn);
+            add_weights(w).cat(dyn);
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(KS > 1 ? p.down_out_first[d] : p.down_first_columns[d]);
             }
