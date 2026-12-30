@@ -55,10 +55,9 @@ def bucket_length_multiple(
 
 # The length of the longest bucket (`BUCKETS`): the largest image or video chunk, rounded up to a length that serves
 # every frame count.
-LONGEST_BUCKET_LENGTH = -(
-    -max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // bucket_length_multiple(ALL_FRAME_COUNTS)
-) * bucket_length_multiple(
-    ALL_FRAME_COUNTS
+_ALL_FRAMES_MULTIPLE = bucket_length_multiple(ALL_FRAME_COUNTS)  # 6,144
+LONGEST_BUCKET_LENGTH = (
+    math.ceil(max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) / _ALL_FRAMES_MULTIPLE) * _ALL_FRAMES_MULTIPLE
 )  # 73,728
 # One device without the split runs at most one ring chip's share of the longest bucket.
 ONE_DEVICE_MAX_PATCHES = LONGEST_BUCKET_LENGTH // RING_SIZE
