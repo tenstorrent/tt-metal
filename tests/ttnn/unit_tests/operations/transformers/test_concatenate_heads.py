@@ -199,3 +199,26 @@ def test_concatenate_heads_sharded_input_interleaved_output(device):
     output = ttnn.to_torch(output)
 
     assert_with_pcc(torch_output_tensor, output, 0.9999)
+
+
+@pytest.mark.parametrize("shard_height", [32, 96])
+def test_concatenate_heads_shard_height_not_whole_heads(device, expect_error, shard_height):
+    """A height shard that doesn't hold whole heads raises instead of crashing the host. See #71443."""
+    num_shards = 3 * 64 // shard_height
+    torch_input_tensor = torch.rand((1, 3, 64, 32), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_shards - 1, 0))]),
+                [shard_height, 32],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        ),
+    )
+    with expect_error(RuntimeError, "must be divisible by padded height"):
+        ttnn.transformer.concatenate_heads(input_tensor)
