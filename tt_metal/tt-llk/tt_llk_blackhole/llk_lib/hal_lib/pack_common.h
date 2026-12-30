@@ -84,32 +84,41 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
+    static constexpr cfg::Field Ch0YstrideLoByte {cfg::RegisterScope::State, 32, 12, 0, 16, 8, 1, 0};
+    static constexpr cfg::Field Ch0ZstrideHiByte {cfg::RegisterScope::State, 32, 13, 0, 8, 8, 1, 0};
+    static constexpr cfg::Field Ch0WstrideHiByte {cfg::RegisterScope::State, 32, 13, 0, 24, 8, 1, 0};
+
+    static_assert(Ch0YstrideLoByte.addr32(cfg::Sec::S0) == Ch0.Ystride.addr32(cfg::Sec::S0));
+    static_assert(Ch0YstrideLoByte.shamt(cfg::Sec::S0) == Ch0.Ystride.shamt(cfg::Sec::S0));
+    static_assert(Ch0ZstrideHiByte.addr32(cfg::Sec::S0) == Ch0.Zstride.addr32(cfg::Sec::S0));
+    static_assert(Ch0ZstrideHiByte.shamt(cfg::Sec::S0) == Ch0.Zstride.shamt(cfg::Sec::S0) + 8);
+    static_assert(Ch0WstrideHiByte.addr32(cfg::Sec::S0) == Ch0.Wstride.addr32(cfg::Sec::S0));
+    static_assert(Ch0WstrideHiByte.shamt(cfg::Sec::S0) == Ch0.Wstride.shamt(cfg::Sec::S0) + 8);
+    static_assert(FACE_C_DIM == 16 && FACE_R_DIM == 16 && TILE_NUM_FACES == 4, "single-byte stride slices assume 16x16 faces and 4 faces/tile");
+
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
-    const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
-    std::uint32_t y_stride = FACE_C_DIM * x_stride;
-    std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
+    const std::uint32_t x_stride    = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
+    const std::uint32_t y_stride_lo = x_stride << 4;
 
     // Untilize mode has 2 packer interfaces active, so z counter needs to jump by 2
     // faces, since z counter is only 1 bit (can't be programmed to inc by 2)
-    const std::uint32_t z_stride = ((pack_mode != PackMode::Default) && (tile_c_dim == TILE_C_DIM)) ? 2 * FACE_R_DIM * y_stride : FACE_R_DIM * y_stride;
+    const std::uint32_t z_stride_hi = ((pack_mode != PackMode::Default) && (tile_c_dim == TILE_C_DIM)) ? (x_stride << 1) : x_stride;
+    const std::uint32_t w_stride_hi = x_stride << 2;
 
-    // x-stride not used! The low half of the Y-stride word is a compile-time zero (compile-time form of the SETDMAREG).
-    hal::scalar::set_low<0 /*Value*/>(hal::gpr<p_gpr_pack::TMP0>());
-    hal::scalar::set_high(hal::gpr<p_gpr_pack::TMP0>(), place<Ch0.Ystride>(y_stride) >> 16);
-    hal::scalar::set(hal::gpr<p_gpr_pack::TMP1>(), place<Ch0.Zstride>(z_stride) | place<Ch0.Wstride>(w_stride));
-    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_pack::TMP0>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_pack::TMP1>());
-    // Channel-1 (L1 output) strides are zero for every pack mode: output placement comes from
-    // L1_Dest_addr and the packer's write pointer. Only the fast-untilize strided pack sets a
-    // channel-1 (Y) stride, in its own init.
+    // Zero all four stride registers (ADDR32 = 12..15) with pure-Tensix WRCFG from GPR ZERO.
+    // Eliminates SETDMAREG + STALLWAIT(Config, ScalarIdle) and leaves TMP0/TMP1 untouched.
+    // This also clears the channel-1 (Y) stride that the strided untilize packs (fast untilize and pack untilize)
+    // set in their own init, so reconfiguring the packer between an untilize init and its pack undoes that init.
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
-    hal::nop::thread();
-    hal::nop::thread();
+
+    // Program non-zero stride bytes directly into words 12 and 13 via atomic RMWCIB.
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0YstrideLoByte, cfg::Sec::S0>(y_stride_lo);
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0ZstrideHiByte, cfg::Sec::S0>(z_stride_hi);
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0WstrideHiByte, cfg::Sec::S0>(w_stride_hi);
 }
 
 // Compile-time form of reconfigure_packer_l1_acc(pack_l1_acc); the only caller passes 0.
@@ -141,6 +150,42 @@ inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 #endif
 }
 
+// Build a 16-bit DataFormat membership bitmap from a constexpr predicate (avoids branch/cold-fetch codegen).
+template <bool (*Pred)(std::uint32_t)>
+constexpr std::uint32_t data_format_mask()
+{
+    std::uint32_t mask = 0;
+    for (std::uint32_t fmt = 0; fmt < 16u; ++fmt)
+    {
+        if (Pred(fmt))
+        {
+            mask |= (1u << fmt);
+        }
+    }
+    return mask;
+}
+
+inline constexpr std::uint32_t A_FORMAT_MASK     = data_format_mask<IS_A_FORMAT>();
+inline constexpr std::uint32_t BFP_A_FORMAT_MASK = data_format_mask<IS_BFP_A_FORMAT>();
+
+struct ExpThreshold
+{
+    std::uint32_t enable;
+    std::uint32_t threshold;
+};
+
+// Workaround for HW bug: tenstorrent/budabackend#1394
+// After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
+// Zero out values too small to represent in EXP_A:
+//   EXP_BIAS_B = 127, EXP_BIAS_A = 15, EXP_MIN_A = 1 - EXP_BIAS_A = -14
+//   EXP_B - EXP_BIAS_B >= EXP_MIN_A  ==>  EXP_B >= 113
+// IS_BFP_A_FORMAT (Bfp8, Bfp4, Bfp2) as a bit test avoids GCC moving one of the two RMW encodings out of line.
+constexpr ExpThreshold fp32_to_bfp_a_exp_threshold(const std::uint32_t pack_dst_format)
+{
+    const std::uint32_t enable = (BFP_A_FORMAT_MASK >> (pack_dst_format & 0xFu)) & 1u;
+    return {.enable = enable, .threshold = enable * 113u};
+}
+
 /**
  * @brief Configure packer exponent thresholding for the current destination and output formats.
  *
@@ -159,20 +204,7 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
     if constexpr (is_fp32_dest_acc_en)
     {
-        // Workaround for HW bug: tenstorrent/budabackend#1394
-        // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
-        // Zero out values too small to represent in EXP_A.
-        //
-        // For a given EXP_B number to be representable in EXP_A, it must satisfy:
-        // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
-        //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
-        //   EXP_B - 127 >= -14
-        //   EXP_B >= 113
-        // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
-        //
-        // IS_BFP_A_FORMAT (Bfp8, Bfp4, Bfp2) as a bit test: with a branch, GCC moves one of the two RMW encodings out of line.
-        const std::uint32_t enable    = (0x080Cu >> (pack_dst_format & 0xFu)) & 1u;
-        const std::uint32_t threshold = enable * 113u;
+        const auto [enable, threshold] = fp32_to_bfp_a_exp_threshold(pack_dst_format);
 
         // Exp_threshold_en and Exp_threshold share one CFG word: one grouped RMW.
         cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(enable), cfg::set<R1.Exp_threshold, cfg::Sec::S0>(threshold));
@@ -207,13 +239,8 @@ inline void set_packer_config(
     const std::uint32_t config_word2 =
         place<R1.Disable_zero_compress>(1 /*uncompress*/) | place<R1.Out_data_format>(pack_output_dst_format) | place<R1.In_data_format>(pack_hw_src_format);
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
-
     cfg::write<cfg::Access::MMIO, R1.Row_start_section_size, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {config_word0});
     cfg::write<cfg::Access::MMIO, R1.Disable_zero_compress, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {config_word2});
-
-    // Reset L1 accumulation flag
-    reconfigure_packer_l1_acc<0>();
 
     const bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
                                pack_src_format == to_underlying(DataFormat::Float32);
@@ -223,9 +250,20 @@ inline void set_packer_config(
     const bool read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
     const bool read_unsigned = pack_dst_format == to_underlying(DataFormat::UInt8);
 
-    // Round to 10 bit mantissa from fp32 dest
-    const bool round_10b_mant = (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
-                                (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3));
+    // Branchless round_10b_mant: bit tests avoid cold-fetch branch detours on Float16_b/Float32 with FP32 dest acc.
+    const std::uint32_t is_fp8_e4m3_dst = ((pack_dst_format & 0x1Fu) == to_underlying(DataFormat::Fp8_e4m3)) ? 1u : 0u;
+    const std::uint32_t is_not_a_format = ((A_FORMAT_MASK >> (pack_src_format & 0xfu)) & 1u) ^ 1u;
+    const std::uint32_t fp8_round       = is_not_a_format & is_fp8_e4m3_dst;
+    std::uint32_t round_10b_mant        = 0;
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        const std::uint32_t is_fp16_src = (pack_src_format == to_underlying(DataFormat::Float16)) ? 1u : 0u;
+        round_10b_mant                  = is_fp16_src | fp8_round;
+    }
+    else
+    {
+        round_10b_mant = fp8_round;
+    }
 
     const std::uint32_t dest_rd_ctrl_word = place<cfg::PckDestRdCtrl::Read_32b_data>(read_32b_data) | place<cfg::PckDestRdCtrl::Read_unsigned>(read_unsigned) |
                                             place<cfg::PckDestRdCtrl::Read_int8>(read_int8) | place<cfg::PckDestRdCtrl::Round_10b_mant>(round_10b_mant);
@@ -264,6 +302,7 @@ inline void configure_pack(
     sync::wait::thread_idle();
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
+    const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
 
     set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
 
@@ -271,30 +310,7 @@ inline void configure_pack(
     // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
     // "inits own SETADCXX" contract.
 
-    sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
-
-    // Set Fp8 E4M3 mode for packer
-    const bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3);
-    cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
-
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
-        is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
-
-    // Establish the no-override baseline for the Dstacc ALU format-select fields (ADDR32=0), consumed
-    // by the packer: clear Dstacc_val/override so the base REG2_Dstacc format programmed above is
-    // used. The SrcA/SrcB override fields in the same word are owned by the math thread
-    // (_llk_math_hw_configure_); the two writers touch disjoint bits and rely on per-byte RMWCIB
-    // atomicity, so this write does not depend on the surrounding REG_RMW mutex for cross-thread safety.
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::AluFormatSpecReg::Dstacc_val, cfg::Sec::S0, 0>(), cfg::set<cfg::AluFormatSpecReg::Dstacc_override, cfg::Sec::S0, 0>());
-
-    // Config RELU
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(relu_config & 0xf),
-        cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>((relu_config >> 16) & 0xffff));
-
-    sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
-
+    // Execute all MMIO cfg[] stores immediately while Tensix is already idle (zero Auto-TTSync stalls)
     set_packer_config<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, num_faces, partial_face);
 
     // Number of reads per face used for resetting tile position generator for edge masks.
@@ -314,6 +330,45 @@ inline void configure_pack(
     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 1>(), 0);
     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 2>(), 0);
     scalar::set<scalar::Access::MMIO, scalar::Completion::Wait>(hal::gpr<p_gpr_pack::TILE_HEADER + 3>(), 0);
+
+    sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
+
+    const bool is_fp8_e4m3             = (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3);
+    const std::uint32_t pac_lf8_4b_exp = is_fp8_e4m3 ? 1u : 0u;
+
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        const auto [exp_enable, exp_threshold] = fp32_to_bfp_a_exp_threshold(pack_output_dst_format);
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<R1.Pack_L1_Acc, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(exp_enable),
+            cfg::set<R1.Pac_LF8_4b_exp, cfg::Sec::S0>(pac_lf8_4b_exp),
+            cfg::set<R1.Exp_threshold, cfg::Sec::S0>(exp_threshold));
+    }
+    else
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<R1.Pack_L1_Acc, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Exp_threshold_en, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Pac_LF8_4b_exp, cfg::Sec::S0>(pac_lf8_4b_exp),
+            cfg::set<R1.Exp_threshold, cfg::Sec::S0, 0>());
+    }
+
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
+        is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
+
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::AluFormatSpecReg::Dstacc_val, cfg::Sec::S0, 0>(), cfg::set<cfg::AluFormatSpecReg::Dstacc_override, cfg::Sec::S0, 0>());
+
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(relu_config & 0xf),
+        cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>((relu_config >> 16) & 0xffff));
+
+    sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
+
+#if !defined(TT_METAL_TTSIM)
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PackGlobalCfgCtl::pack_disable_fast_tile_end_drain, cfg::Sec::S0, 0>();
+#endif
 }
 
 /**
@@ -339,7 +394,7 @@ inline __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint
     return cfg::read<cfg::Access::MMIO, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0>() == expected;
 }
 
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
 __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -349,13 +404,25 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const bool partial_face)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    constexpr auto R1 = cfg::Thcon[cfg::Reg1];
+    constexpr bool may_be_fp8         = may_contain_format(dst_formats, DataFormat::Fp8_e4m3);
+    constexpr bool may_be_lf8_or_int8 = may_contain_format(
+        dst_formats,
+        [](const std::uint32_t format)
+        { return masked_data_format(format) == to_underlying(DataFormat::Lf8) || masked_data_format(format) == to_underlying(DataFormat::Int8); });
+    constexpr bool may_be_32b = may_contain_format(src_formats, DataFormat::Int32) || may_contain_format(src_formats, DataFormat::UInt32) ||
+                                may_contain_format(src_formats, DataFormat::Float32);
+    constexpr bool may_be_int8     = may_contain_format(src_formats, DataFormat::Int8) || may_contain_format(src_formats, DataFormat::UInt8);
+    constexpr bool may_be_unsigned = may_contain_format(dst_formats, DataFormat::UInt8);
+    constexpr bool may_be_float16  = may_contain_format(src_formats, DataFormat::Float16);
+    constexpr bool may_be_bfp      = may_contain_format(dst_formats, IS_BFP_FORMAT);
+    constexpr bool may_be_bfp_a    = may_contain_format(dst_formats, IS_BFP_A_FORMAT);
+    constexpr auto R1              = cfg::Thcon[cfg::Reg1];
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
+    const bool is_fp8_e4m3                     = may_be_fp8 && (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Fp8_e4m3);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
-    const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+    const std::uint32_t pack_hw_src_format = is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format;
 
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_output_src_format), static_cast<DataFormat>(pack_output_dst_format)),
@@ -375,16 +442,16 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         "(invariant violated; reduce mask should have been cleared via _llk_pack_reduce_mask_clear_). Please uncomment "
         "DEVICE_PRINT #2111 for debugging.");
 
-    const bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
-                               pack_src_format == to_underlying(DataFormat::Float32);
-    const bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
+    const bool is_32b_format  = may_be_32b && (pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
+                                              pack_src_format == to_underlying(DataFormat::Float32));
+    const bool is_int8_format = may_be_int8 && (pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8));
 
     const bool read_32b_data = is_32b_format || is_fp32_dest_acc_en;
     const bool read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
-    const bool read_unsigned = pack_dst_format == to_underlying(DataFormat::UInt8);
+    const bool read_unsigned = may_be_unsigned && pack_dst_format == to_underlying(DataFormat::UInt8);
     // Round to 10 bit mantissa from fp32 dest
-    const bool round_10b_mant = (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
-                                (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3));
+    const bool round_10b_mant =
+        (is_fp32_dest_acc_en && may_be_float16 && (pack_src_format == to_underlying(DataFormat::Float16))) || (!IS_A_FORMAT(pack_src_format) && is_fp8_e4m3);
 
     // Read_int8 is what makes an Int8/UInt8 pack read 16-bit Dest datums as 8-bit integers, so a
     // reconfig onto or away from Int8/UInt8 must write it like the full configure does: the RMW
@@ -395,22 +462,22 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         cfg::set<cfg::PckDestRdCtrl::Read_int8, cfg::Sec::S0>(read_int8),
         cfg::set<cfg::PckDestRdCtrl::Round_10b_mant, cfg::Sec::S0>(round_10b_mant));
 
-    if (IS_BFP_FORMAT(pack_output_dst_format))
+    if (may_be_bfp && IS_BFP_FORMAT(pack_output_dst_format))
     {
         cfg::write<cfg::Access::TensixCfgUnit, R1.Exp_section_size, cfg::Sec::S0>(partial_face ? 1 : num_faces);
     }
-    else if ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8)))
+    else if (may_be_lf8_or_int8 && ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8))))
     {
         cfg::write<cfg::Access::TensixCfgUnit, R1.Row_start_section_size, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
             hal::gpr<p_gpr::ZERO>());
     }
 
-    const bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<DataFormatType>(DataFormat::Fp8_e4m3);
     cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
 
     hal::scalar::set_low(hal::gpr<p_gpr_pack::TILE_HEADER>(), LOWER_HALFWORD(tile_size));
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    // Every output other than BFP-A clears the threshold and its enable, so Float16_b stands in for them.
+    reconfigure_exp_threshold<is_fp32_dest_acc_en>(may_be_bfp_a ? pack_output_dst_format : to_underlying(DataFormat::Float16_b));
 
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
         is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);

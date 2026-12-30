@@ -84,7 +84,7 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand) {
     llk_unpack_hw_configure(unpA_operand, unpA_operand);
 }
 
-inline bool should_reconfig_src_reg_df(std::uint32_t old_operand, std::uint32_t new_operand) {
+TT_ALWAYS_INLINE bool should_reconfig_src_reg_df(std::uint32_t old_operand, std::uint32_t new_operand) {
     return (unpack_src_format[old_operand] != unpack_src_format[new_operand]) ||
            (unpack_dst_format[old_operand] != unpack_dst_format[new_operand]);
 }
@@ -120,7 +120,7 @@ inline void llk_unpack_reconfig_data_format_srcb(const std::uint32_t srcb_new_op
 }
 
 template <bool EN_32BIT_DEST, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format_srca(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format_srca(
     const std::uint32_t srca_old_operand, const std::uint32_t srca_new_operand) {
     static_assert(
         dim_stride_target == p_dim_stride_target::IGNORE,
@@ -133,7 +133,7 @@ inline void llk_unpack_reconfig_data_format_srca(
 }
 
 template <bool EN_32BIT_DEST, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format_srcb(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format_srcb(
     const std::uint32_t srcb_old_operand, const std::uint32_t srcb_new_operand) {
     static_assert(
         dim_stride_target == p_dim_stride_target::IGNORE,
@@ -156,7 +156,7 @@ inline void llk_unpack_reconfig_data_format(
 }
 
 template <bool EN_32BIT_DEST, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
-inline void llk_unpack_reconfig_data_format(
+TT_ALWAYS_INLINE void llk_unpack_reconfig_data_format(
     const std::uint32_t srca_old_operand,
     const std::uint32_t srca_new_operand,
     const std::uint32_t srcb_old_operand,

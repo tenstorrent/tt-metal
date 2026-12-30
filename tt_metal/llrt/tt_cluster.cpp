@@ -872,6 +872,9 @@ uint32_t Cluster::get_arc_timer_heartbeat(const ChipId& chip_id) const {
     }
 
     auto* fw = tt_device->get_firmware_info_provider();
+    if (fw == nullptr) {
+        return 0;
+    }
 
     const std::optional<uint32_t> heartbeat = fw->get_heartbeat();
     return heartbeat.value_or(0);
@@ -916,7 +919,7 @@ void Cluster::write_dram_vec(
     int dram_view,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering,
-    tt::umd::SysmemBuffer* pinned_src) const {
+    tt::umd::SystemMemoryBuffer* pinned_src) const {
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -979,7 +982,7 @@ void Cluster::write_core(
     tt_cxy_pair core,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering,
-    tt::umd::SysmemBuffer* pinned_src) const {
+    tt::umd::SystemMemoryBuffer* pinned_src) const {
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -1244,7 +1247,7 @@ void Cluster::read_sysmem(
 
 void Cluster::advance_device_execution(ChipId device_id) const { this->driver_->advance_device_execution(device_id); }
 
-std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
+std::unique_ptr<tt::umd::SystemMemoryBuffer> Cluster::allocate_sysmem_buffer(
     ChipId device_id, size_t sysmem_buffer_size, bool map_to_noc) const {
     tt::umd::SystemMemoryAllocator* allocator = this->driver_->get_chip(device_id)->get_system_memory_allocator();
     if (!allocator) {
@@ -1253,7 +1256,7 @@ std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
     return allocator->allocate_buffer(sysmem_buffer_size, map_to_noc);
 }
 
-std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
+std::unique_ptr<tt::umd::SystemMemoryBuffer> Cluster::map_sysmem_buffer(
     ChipId device_id,
     void* buffer,
     size_t sysmem_buffer_size,

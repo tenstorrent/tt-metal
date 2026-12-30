@@ -639,5 +639,6 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = 0xFFFFFFFF;
     cb_push_back(cb_meta, 1);
     misc[ALBASE] = lbase + n_local;
+    noc_async_write_barrier();  // (the layout and grant inline writes, when no row loop barrier ran)
     noc_async_atomic_barrier();
 }

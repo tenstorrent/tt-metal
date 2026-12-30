@@ -122,7 +122,7 @@ inline void llk_unpack_tilize_block(
  *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
- * @tparam zero_srcA        Zero out srcA.
+ * @tparam zero_srcA        Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce Zero out srcA for the reduce path.
  * @param  tensor_shape     Operand A tile geometry (defaults to 32x32).
  */
@@ -156,7 +156,7 @@ inline void llk_unpack_tilizeA_B_mop_config(const std::uint32_t num_faces) {
  *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
- * @tparam zero_srcA        Zero out srcA.
+ * @tparam zero_srcA        Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce Zero out srcA for the reduce path.
  * @param  operandA         Input operand index for tilize source A.
  * @param  operandB         Input operand index for unpack source B.
@@ -193,7 +193,7 @@ inline void llk_unpack_tilizeA_B_init(
  * Operand A face geometry and narrow-tile flag are derived from CB unpack metadata; source base
  * addresses are read from the CB fifo state.
  *
- * @tparam zero_srcA    Zero out srcA.
+ * @tparam zero_srcA    Unsupported on Wormhole (asserted false).
  * @param  operandA     Input operand index for tilize source A.
  * @param  operandB     Input operand index for unpack source B.
  * @param  tile_index_a Tile index within operand A.
@@ -244,7 +244,7 @@ inline void llk_unpack_tilizeA_B(
  *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
- * @tparam zero_srcA        Zero out srcA.
+ * @tparam zero_srcA        Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce Zero out srcA for the reduce path.
  * @param  operandA        Input operand index for tilize source A.
  * @param  operandB        Input operand index for unpack source B.

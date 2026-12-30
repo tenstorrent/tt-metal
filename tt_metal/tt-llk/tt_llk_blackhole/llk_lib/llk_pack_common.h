@@ -33,6 +33,15 @@
 using namespace ckernel;
 using namespace ckernel::packer;
 
+// The packer carries the destination Y offset (ADC.Y * Ystride) relative to the
+// last-programmed L1 base. On BH silicon that carried offset is only reliably
+// preserved inside a ~256 KiB window; beyond it the high address bits are
+// dropped and rows overwrite each other (verified on silicon: BF16 full_ct_dim
+// 133/256 corrupt without a rebase, FP32 corrupts from ~ct 137). The window is
+// not in the public BH ISA docs; 256 KiB is the silicon-characterized bound
+// used here.
+constexpr std::uint32_t PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B = 256 * 1024 / 16;
+
 /**
  * @brief Select which destination-register tile the packer reads from.
  *
@@ -148,7 +157,7 @@ inline void _llk_pack_dest_section_done_()
  * Programs the low/high dest-offset GPRs for row-major order and selects the packer destination
  * registers for the chosen sync mode.
  *
- * @note Wormhole's face_r_dim/narrow_tile arguments split face rows across four packers. Blackhole
+ * @note Wormhole's tensor_shape argument splits face rows across four packers. Blackhole
  *       has one packer and addresses faces through its MOP's PACK_INTF_SEL and ADC counters instead;
  *       these two fixed offsets therefore have no tile-geometry dependence.
  *
@@ -241,13 +250,26 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param tensor_shape: Output face dimensions and face grid.
- * @note Untilize retains its existing row-mask configuration; face selection below is for Default only.
+ * @note Untilize supports REDUCE_ROW only, packed with two read interfaces per tile row
+ *       (num_faces_c_dim == 2, not narrow_row; dense packs two such tiles per PACR). The row table is
+ *       indexed from the start of the packer's current tile, and @ref _llk_pack_untilize_ closes every
+ *       output row with Last, so each row restarts at the first entry: the table cannot keep row 0 apart
+ *       from the other rows, and with one read interface per tile every second tile of a block lands on
+ *       the masked entry.
  * @note Pairs with @ref _llk_math_reduce_ on the math thread, whose reduced output these masks gate.
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
  */
 template <ReduceDim dim, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
 {
+    static_assert(
+        pack_mode == PackMode::Default || (pack_mode == PackMode::Untilize && dim == ReduceDim::REDUCE_ROW),
+        "Reduce masks support PackMode::Default, and PackMode::Untilize for REDUCE_ROW only");
+    if constexpr (pack_mode == PackMode::Untilize)
+    {
+        LLK_ASSERT(tensor_shape.num_faces_c_dim == 2, "Untilize reduce masks need two faces per row");
+    }
+
     namespace cfg  = hal::cfg;
     namespace sync = hal::sync;
 
@@ -277,13 +299,14 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
     {
         if constexpr (dim == ReduceDim::REDUCE_ROW)
         {
-            // Untilize: each packer packs 1x32 row; Default: all rows use PCK_EDGE_OFFSET_SEC1 mask (1x16 rows)
+            // Untilize: two read interfaces per row, [1, 0] keeps column 0 of the left face and masks the right face.
+            // Default: all rows use PCK_EDGE_OFFSET_SEC1 mask (each packer packs 1x16 row).
             return pack_mode == PackMode::Untilize ? 0x11111111u : 0x55555555u;
         }
         else if constexpr (dim == ReduceDim::REDUCE_COL)
         {
-            // Untilize: each packer packs 1x32 row; Default: only the first row uses PCK_EDGE_OFFSET_SEC1 mask
-            return pack_mode == PackMode::Untilize ? 0x00000005u : 0x00000001u;
+            // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
+            return 0x00000001u;
         }
         else if constexpr (dim == ReduceDim::REDUCE_SCALAR)
         {

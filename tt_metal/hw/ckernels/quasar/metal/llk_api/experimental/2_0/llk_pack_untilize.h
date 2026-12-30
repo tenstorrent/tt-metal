@@ -42,7 +42,7 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         qd::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(), ckernel::ReluConfig::none());
     // _llk_pack_hw_configure_ turned L1 accumulation off
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, OUT_DESC.shape);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, OUT_DESC.shape, OUT_DESC.format);
     qd::tdma_guard_set_base<qd::PACK0>(l1_base);
 }
 
