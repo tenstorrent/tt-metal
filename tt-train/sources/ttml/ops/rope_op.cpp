@@ -505,6 +505,12 @@ RotaryEmbeddingParams build_rope_params_at_positions(
                 head_dim,
                 head_dim / 2U));
         }
+        for (size_t i = 0; i < inv_freq_override->size(); ++i) {
+            if (!std::isfinite((*inv_freq_override)[i])) {
+                throw std::invalid_argument(fmt::format(
+                    "build_rope_params_at_positions: inv_freq[{}] must be finite, got {}", i, (*inv_freq_override)[i]));
+            }
+        }
         for (uint32_t c = 0; c < head_dim; ++c) {
             inv_freq(c) = (*inv_freq_override)[c / 2U];
         }

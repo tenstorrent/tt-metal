@@ -5,6 +5,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -942,6 +943,46 @@ TEST_F(RoPETest, AtPositionsMatchesTheTableRows) {
     EXPECT_THROW(
         ops::build_rope_params_at_positions(positions, head_dim, 10000.0F, {}, std::vector<float>(31U)),
         std::invalid_argument);
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        std::vector<float> inv_freq(32U, 0.5F);
+        inv_freq[3] = bad;
+        EXPECT_THAT(
+            [&] { (void)ops::build_rope_params_at_positions(positions, head_dim, 10000.0F, {}, inv_freq); },
+            ThrowsMessage<std::invalid_argument>(HasSubstr("inv_freq[3] must be finite")));
+    }
+}
+
+// Near position 1M a float product of position and frequency is off by up to 0.03 rad, so the angles must be formed in
+// double. The reference is computed here in double from the same float frequencies.
+TEST_F(RoPETest, AtPositionsKeepsThePhaseAtLargePositions) {
+    constexpr uint32_t rows = 32U;
+    constexpr uint32_t head_dim = 64U;
+    std::vector<uint32_t> positions(rows);
+    for (uint32_t i = 0; i < rows; ++i) {
+        positions[i] = 1'000'003U + 7U * i;
+    }
+    std::vector<float> inv_freq(head_dim / 2U);
+    for (uint32_t i = 0; i < inv_freq.size(); ++i) {
+        inv_freq[i] = 0.99F - 0.013F * static_cast<float>(i);
+    }
+
+    const auto params = ops::build_rope_params_at_positions(positions, head_dim, 10000.0F, {}, inv_freq);
+    const xt::xarray<float> cos = core::to_xtensor(params.cos_cache);
+    const xt::xarray<float> sin = core::to_xtensor(params.sin_cache);
+    // bf16 tables hold values up to 1 to within 2^-8.
+    constexpr double tolerance = 1.0 / 256.0;
+    double float_error = 0.0;  // what a float product would give, to show that these positions tell the two apart
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < head_dim; ++c) {
+            const float freq = inv_freq[c / 2U];
+            const double angle = static_cast<double>(positions[r]) * static_cast<double>(freq);
+            EXPECT_NEAR(cos(0, 0, r, c), std::cos(angle), tolerance) << "row " << r << " channel " << c;
+            EXPECT_NEAR(sin(0, 0, r, c), std::sin(angle), tolerance) << "row " << r << " channel " << c;
+            const float float_angle = static_cast<float>(positions[r]) * freq;
+            float_error = std::max(float_error, std::abs(std::cos(static_cast<double>(float_angle)) - std::cos(angle)));
+        }
+    }
+    EXPECT_GT(float_error, 2.0 * tolerance);
 }
 
 }  // namespace ttml::modules::tests
