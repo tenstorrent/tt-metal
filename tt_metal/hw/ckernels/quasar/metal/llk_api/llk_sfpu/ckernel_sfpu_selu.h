@@ -28,9 +28,13 @@ template <bool IS_FP32>
 struct SeluMath {
     using value_type = sfpi::vFloat;
 
-    // scale and scale * alpha, kept in registers across the rows.
+    // scale and scale * alpha, kept in registers across the rows; scale only in the bf16 arm (see calculate_selu).
     struct Setup {
+#ifdef INP_FLOAT32
+        float scale_val;
+#else
         sfpi::vFloat scale_val;
+#endif
         sfpi::vFloat scale_alpha;
     };
 

@@ -5020,7 +5020,12 @@ def test_dropout_reseed_quasar(dropout_variant):
 test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_dest_depth_quasar
 )
-test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(test_eltwise_unary_sfpu_quasar)
+# GeluTanh and GeluDerivative have no op type.
+test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_quasar,
+    keep=lambda mathop, **_: mathop
+    not in (MathOperation.GeluTanh, MathOperation.GeluDerivative),
+)
 test_eltwise_unary_sfpu_tail_iterations_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_tail_iterations_quasar
 )
