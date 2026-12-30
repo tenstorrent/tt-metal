@@ -421,6 +421,8 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         (lambda p: p["components"].update(model={"runner_type": None}), "runner_type must not be null"),
         (lambda p: p["components"].update(model={"reduce_dtype": None}), "reduce_dtype must not be null"),
         (lambda p: p["components"].update(optimizer={"master_dtype": None}), "master_dtype must not be null"),
+        (lambda p: p["device"].update(mesh_shape=None), r"device\.mesh_shape must not be null"),
+        (lambda p: p["device"].update(enable_tp=None), r"device\.enable_tp must not be null"),
     ],
     ids=[
         "no limits",
@@ -457,6 +459,8 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "null_runner_type",
         "null_reduce_dtype",
         "null_master_dtype",
+        "null_device_mesh_shape",
+        "null_device_enable_tp",
     ],
 )
 def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry, change, message, expect_error):

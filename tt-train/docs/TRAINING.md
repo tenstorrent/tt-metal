@@ -337,12 +337,14 @@ The built-in models live under `tt-train/configs/training_models` and built-in p
 `tt-train/configs/training_presets`; a plug-in registers its own with `ttml.jobs.register_trainable_model(...)` and
 `ttml.jobs.register_preset(...)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
 the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls
-and that the model's `hf_config` matches its checkpoint: what a preset's limits claim is what it ran.
+and that the model's `hf_config` matches its checkpoint. Nightly CI currently runs the `p150` preset on hardware;
+`p300` and `p300x2` presets are schema-tested in unit tests pending a dedicated multi-chip e2e leg.
 
-| Preset | Mesh | `max_sequence_length` |
-|---|---|---|
-| `llama-3.1-8b-instruct/sft-p150-lora-1k`, `sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024 |
-| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024 |
+| Preset | Mesh | `max_sequence_length` | CI hardware status |
+|---|---|---|---|
+| `llama-3.1-8b-instruct/sft-p150-lora-1k` | one chip | 1024 | Verified (`bh_p150b_civ2` nightly e2e) |
+| `llama-3.1-8b-instruct/sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024 | Schema-tested (pending `p300`/`p300x2` e2e leg) |
+| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024 | Schema-tested (pending `p300x2` e2e leg) |
 
 All of them run `memory_efficient` (gradient checkpointing).
 

@@ -453,6 +453,9 @@ class Preset:
         if not isinstance(raw_device_type, str) or not raw_device_type.strip():
             raise ValueError(f"{source}: device.type must be a non-empty string")
         device_type = raw_device_type.strip().lower()
+        for key, value in raw_device.items():
+            if value is None:
+                raise ValueError(f"{source}: device.{key} must not be null")
         device_cfg_fields = {k: v for k, v in raw_device.items() if k != "type"}
         device_block = {"type": device_type, **device_cfg_fields}
 
