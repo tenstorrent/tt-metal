@@ -163,11 +163,37 @@ def test_http_rollout_codec_sglang_and_openai_validation(expect_error):
             },
             protocol="sglang",
         )
-    with expect_error(RuntimeError, "invalid logprob entry"):
+    with expect_error(RuntimeError, "null logprob"):
         http_rollout_codec.parse_generate_response(
             {"output_ids": [10], "meta_info": {"output_token_logprobs": [[None, 10]], "weight_version": 3}},
             protocol="sglang",
         )
+    with expect_error(RuntimeError, "null logprob"):
+        http_rollout_codec.parse_generate_response(
+            {"output_ids": [10], "meta_info": {"output_token_logprobs": [None], "weight_version": 3}},
+            protocol="sglang",
+        )
+    with expect_error(RuntimeError, "null logprob"):
+        http_rollout_codec.parse_generate_response(
+            {"choices": [{"token_ids": [21], "logprobs": {"token_logprobs": [None]}}], "weight_version": 1},
+            protocol="openai",
+        )
+
+    # Mask-aware parsing maps null logprobs (forced/rewritten tokens) to loss_mask=0.0.
+    ids_m, lps_m, ver_m, mask_m = http_rollout_codec.parse_generate_response_with_mask(
+        {
+            "output_ids": [10, 11],
+            "meta_info": {"output_token_logprobs": [[None, 10], [-0.4, 11]], "weight_version": 3},
+        },
+        protocol="sglang",
+    )
+    assert (ids_m, lps_m, ver_m, mask_m) == ([10, 11], [0.0, -0.4], 3, [0.0, 1.0])
+
+    ids_o, lps_o, ver_o, mask_o = http_rollout_codec.parse_generate_response_with_mask(
+        {"choices": [{"token_ids": [21, 22], "logprobs": {"token_logprobs": [-0.3, None]}}], "weight_version": 4},
+        protocol="openai",
+    )
+    assert (ids_o, lps_o, ver_o, mask_o) == ([21, 22], [-0.3, 0.0], 4, [1.0, 0.0])
     with expect_error(RuntimeError, "meta_info.weight_version"):
         http_rollout_codec.parse_generate_response(
             {"output_ids": [10], "meta_info": {"output_token_logprobs": [[-0.2, 10]], "weight_version": None}},
@@ -222,6 +248,14 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
     with expect_error(ValueError, "request_timeout_s"):
         http_rollout_client.HttpRolloutClient(
             worker_url="http://127.0.0.1:1", num_generations=1, max_completion_length=4, request_timeout_s=0
+        )
+    with expect_error(ValueError, "max_workers"):
+        http_rollout_client.HttpRolloutClient(
+            worker_url="http://127.0.0.1:1", num_generations=1, max_completion_length=4, max_workers=0
+        )
+    with expect_error(ValueError, "max_workers"):
+        http_rollout_client.HttpRolloutClient(
+            worker_url="http://127.0.0.1:1", num_generations=1, max_completion_length=4, max_workers=True
         )
 
     lock = threading.Lock()
@@ -289,7 +323,7 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
             protocol="sglang",
         )
         # Empty prompt list is handled gracefully without crashing ThreadPoolExecutor.
-        assert client.remote_generate([]) == ([], [], 0)
+        assert client.remote_generate([]) == ([], [], 0, None)
 
         src = SyncRemoteRolloutBatchSource(
             client=client,
@@ -345,11 +379,27 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
             protocol="auto",
         )
         assert openai_client.protocol == "openai"
-        comps, lps, ver = openai_client.remote_generate([[5, 6]])
+        comps, lps, ver, mask = openai_client.remote_generate([[5, 6]])
         assert comps == [[25, 26], [25, 26]]
         assert lps == [[-0.1, -0.2], [-0.1, -0.2]]
         assert ver == 0
+        assert mask is None
         assert seen_calls[-1] == ("POST", "/v1/completions")
+
+        # max_workers caps in-flight concurrent generation requests.
+        capped_client = http_rollout_client.HttpRolloutClient(
+            worker_url=base_url,
+            weight_sender=None,
+            num_generations=3,
+            max_completion_length=4,
+            protocol="sglang",
+            max_workers=2,
+        )
+        comps, lps, ver, mask = capped_client.remote_generate([[1, 2], [3, 4]])
+        assert len(comps) == 6
+        assert len(lps) == 6
+        assert ver == 0
+        assert mask is None
     finally:
         srv.shutdown()
         srv.server_close()

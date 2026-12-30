@@ -5,7 +5,7 @@
 50k or 500k cache, the scaled-FP8 KVPE cache, each model's fabric packet size, for K3.1 (last DSA layer's
 slot of 24), GLM-5.3 (last full indexer layer) and a GLM-5.3 shared layer.
 
-The check stays on device, as in tests/nightly/blackhole/sdpa/test_ring_joint_sdpa.py (tests/measure/determinism.py):
+The check stays on device, as in tests/nightly/blackhole/sdpa/test_ring_joint_sdpa.py (tt_py_test_utils_common/measure/determinism.py):
 run 0's output is the reference, every later output folds max(ne(reference, output)) into one marker, and the markers
 are read back once at the end. Nothing syncs inside the loops, so a fast chip can get ahead of a slow one, which is
 what exposes a race. Only a failure reads outputs back, to say which chips differ.
@@ -35,8 +35,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, drain
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     GATE_CASES,
@@ -45,6 +44,8 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     gate_params,
 )
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from tt_py_test_utils_common.measure.determinism import RUNS, check_determinism
+from tt_py_test_utils_common.measure.trace import drain
 
 PREFIXES = {"warm": ("zero", "filled"), "long": ("zero",)}
 

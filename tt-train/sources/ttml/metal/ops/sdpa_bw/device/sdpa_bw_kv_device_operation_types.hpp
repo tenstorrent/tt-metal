@@ -19,6 +19,8 @@ struct SDPABackwardKVParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
     SDPABackwardKVOutputs outputs{};
+    // K/V rows per dK/dV work item; 0 = the program factory's pick (SDPABackwardProgramConfig::kv_rows_per_item).
+    uint32_t kv_rows_per_item{0};
 };
 
 struct SDPABackwardKVInputs {

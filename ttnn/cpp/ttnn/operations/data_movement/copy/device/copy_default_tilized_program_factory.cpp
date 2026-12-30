@@ -25,6 +25,7 @@
 #include <cstdint>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::prim {
 
@@ -58,20 +59,23 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     auto compute_with_storage_grid_size =
         device->compute_with_storage_grid_size();  // This can be replaced with get_worker_cores in subdevices
 
-    const auto& logical_shape = input.logical_shape();
+    // Tiles are copied in order, so when both tensors share a padded shape every one of its pages is copied:
+    // whole padding tiles past the logical shape are still pages, and later tiles sit after them.
+    const auto& copied_shape =
+        input.padded_shape() == output.padded_shape() ? input.padded_shape() : input.logical_shape();
     const auto& tile = input.tensor_spec().tile();
     const std::uint32_t tile_height = tile.get_height();
     const std::uint32_t tile_width = tile.get_width();
-    const std::uint32_t rank = logical_shape.rank();
+    const std::uint32_t rank = copied_shape.rank();
     std::uint32_t total_tiles = 1;
     if (rank >= 1) {
-        total_tiles = tt::div_up(logical_shape[-1], tile_width);
+        total_tiles = tt::div_up(copied_shape[-1], tile_width);
     }
     if (rank >= 2) {
-        total_tiles *= tt::div_up(logical_shape[-2], tile_height);
+        total_tiles *= tt::div_up(copied_shape[-2], tile_height);
     }
     for (std::uint32_t i = 0; i + 2 < rank; ++i) {
-        total_tiles *= logical_shape[i];
+        total_tiles *= copied_shape[i];
     }
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_tiles);
@@ -175,6 +179,15 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     };
 
     // Compute kernel (only present when converting data format): consumes IN, produces OUT.
+    m2::ComputeHardwareConfig compute_hw{};
+    if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+            input.device()->arch(), input_data_format, output_data_format)) {
+        // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the 32-bit-DEST
+        // packer then rounds to bf16.
+        compute_hw.enable_32_bit_dest = true;
+        compute_hw.unpack_modes =
+            m2::ComputeHardwareConfig::ComputeUnpackModes{{IN, tt::tt_metal::UnpackMode::UnpackToDest}};
+    }
     // ComputeHardwareConfig's defaults match the legacy ComputeConfigDescriptor{} defaults; opt_level is set
     // to O3 explicitly (legacy compute defaults to O3; Metal 2.0 CompilerOptions defaults to O2).
     m2::KernelSpec compute{
@@ -198,7 +211,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
             {
                 .runtime_arg_names = {"per_core_tile_cnt"},
             },
-        .hw_config = m2::ComputeHardwareConfig{},
+        .hw_config = compute_hw,
     };
 
     // Runtime args: each core owns a contiguous span of tiles.

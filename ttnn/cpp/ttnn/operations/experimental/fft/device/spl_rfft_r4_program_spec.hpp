@@ -153,8 +153,8 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     buffers.push_back(fp32(W_QUARTER_R, 2)); buffers.push_back(fp32(W_QUARTER_I, 2));
     buffers.push_back(fp32(W_Q_NJ_R, 2));    buffers.push_back(fp32(W_Q_NJ_I, 2));
 
-    // Y_OUT: 4-slot per butterfly, 2x pipeline overlap = 8.  Also used by
-    // r2 cleanup (2 slots per cleanup bfly); 8 > 2 is fine.
+    // Y_OUT: 4-slot per butterfly, 2x pipeline overlap = 8.  The r2 cleanup
+    // also moves whole 4-slot groups (2 used), so every group is contiguous.
     buffers.push_back(fp32(Y_OUT_R, 8));
     buffers.push_back(fp32(Y_OUT_I, 8));
 

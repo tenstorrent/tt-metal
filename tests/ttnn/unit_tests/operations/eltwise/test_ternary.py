@@ -287,6 +287,29 @@ def test_addcmul_with_uint32_inputs(device, in_data1_shape, in_data2_shape, in_d
     assert_equal(golden_tensor, output_tensor)
 
 
+@pytest.mark.parametrize("value", [3.0e9, -3.0e9, 2.5])
+def test_addcmul_int32_out_of_range_value_wraps(device, value):
+    # The value is truncated toward zero and wrapped modulo 2^32, as for uint32.
+    a, b, c = (torch.full((1, 1, 32, 32), v, dtype=torch.int32) for v in (10, 3, 1))
+    ta, tb, tc = (ttnn.from_torch(z, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device) for z in (a, b, c))
+
+    output_tensor = ttnn.to_torch(ttnn.addcmul(ta, tb, tc, value=value))
+
+    wrapped = (int(value) + 2**31) % 2**32 - 2**31
+    golden = (10 + wrapped * 3 * 1 + 2**31) % 2**32 - 2**31
+    assert_equal(torch.full_like(a, golden), output_tensor)
+
+
+@pytest.mark.parametrize("ttnn_dtype", [ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 1.0e19, -1.0e19])
+def test_addcmul_int_value_non_representable_raises(device, ttnn_dtype, value, expect_error):
+    a, b, c = (torch.full((1, 1, 32, 32), v, dtype=torch.int32) for v in (10, 3, 1))
+    ta, tb, tc = (ttnn.from_torch(z, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device) for z in (a, b, c))
+
+    with expect_error(RuntimeError, "cannot be represented"):
+        ttnn.addcmul(ta, tb, tc, value=value)
+
+
 @pytest.mark.parametrize(
     "torch_dtype, ttnn_dtype",
     [

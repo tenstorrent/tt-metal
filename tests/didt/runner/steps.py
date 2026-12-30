@@ -36,8 +36,11 @@ from .checks import (
     loop_seconds,
     margin_verdict,
     missing_node_ids,
+    nd_before_hang,
+    nd_lines,
     read_tail,
     sweep_last_step,
+    sweep_lines,
     sweep_points,
     sweep_skipped_windows,
 )
@@ -50,6 +53,8 @@ from .devices import (
     run_to_run_devices,
     triage_hang_devices,
 )
+from .noc_hang import noc_hang_devices, noc_hang_reason
+from .noc_report import add_noc_links
 from .status import Attempt, StepState, write
 
 REPO = Path(__file__).resolve().parents[3]
@@ -91,21 +96,22 @@ NOT_FOUND_RC = 127  # a shell's code for a program it cannot run
 
 
 # The only programs the runner starts: a command's first word must be one of these names, or a gtest binary the build
-# put under build/test. Anything else is refused before it runs.
+# put under build/test or build/tools/diagnostics (the NOC integrity screens). Anything else is refused before it runs.
 PROGRAMS = {"pytest": "pytest", "tt-smi": "tt-smi"}
-GTEST_DIR = REPO / "build" / "test"
+GTEST_DIRS = (REPO / "build" / "test", REPO / "build" / "tools" / "diagnostics")
 
 
 def _argv(cmd: str) -> list[str]:
-    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIR."""
+    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIRS."""
     words = shlex.split(cmd)
     if not words:
         raise ValueError("empty command")
     program = PROGRAMS.get(words[0])
     if program is None:
         binary = Path(words[0]).resolve()
-        if not binary.is_relative_to(GTEST_DIR.resolve()):
-            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {GTEST_DIR})")
+        if not any(binary.is_relative_to(d.resolve()) for d in GTEST_DIRS):
+            dirs = " or ".join(str(d) for d in GTEST_DIRS)
+            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {dirs})")
         program = str(binary)
     return [program, *words[1:]]
 
@@ -263,6 +269,12 @@ def _quote(args: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in args)
 
 
+def _gtest_cmd(test_id: str, opts: list[str], report: Path) -> str:
+    """A gtest step's command: its binary with the filter and a JSON report, then the opts."""
+    binary, test = test_id.split("::", 1)
+    return _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
+
+
 def _device_line(d: dict, why: str | None = None) -> str:
     """why: the failure text for a device the check names without a hang or ND result (a crash, a build error)."""
     who = " ".join([f"device {d['dev']}"] + [f"{k}={d[k]}" for k in ("bdf", "tray", "asic") if k in d])
@@ -401,7 +413,8 @@ class Runner:
             binary, test = i.split("::", 1)
             log = self.run_dir / "collect" / f"{step.key.replace(':', '_')}.log"
             if not (REPO / binary).is_file():
-                gone.append(f"{i} (binary not built: {binary}, build with --build-metal-tests)")
+                tests = ", build with --build-metal-tests" if binary.startswith("build/test/") else ""
+                gone.append(f"{i} (binary not built: {binary}{tests})")
                 continue
             cmd = f"{_quote([str(REPO / binary)])} --gtest_list_tests {_quote(['--gtest_filter=' + test])}"
             self.shell(cmd, log, base_env(), REPO, self.cfg.collect["timeout"])
@@ -471,10 +484,9 @@ class Runner:
         env = {**base_env(), **self.mesh_env(step), **extra_env}
         cmd = "pytest " + _quote(ids + opts)
         if step.runner == "gtest":
-            binary, test = ids[0].split("::", 1)
             report = d / "gtest.json"
             report.unlink(missing_ok=True)
-            cmd = _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
+            cmd = _gtest_cmd(ids[0], opts, report)
         if step.runner in ("pytest", "gtest"):
             rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, step.timeout)
         else:
@@ -527,8 +539,8 @@ class Runner:
     def classify_chips(
         self, step: StepCfg, rcs: dict[int, int], d: Path, log: Path, chips: dict[int, Chip], n_ids: int
     ):
-        """Each chip on its own: a non-empty triage CSV is a hang, else the child's pytest result and ND lines. The
-        step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
+        """Each chip on its own: a non-empty triage CSV or a NOC hang line is a hang, else the child's pytest result
+        and ND lines. The step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
         devices, warnings, whys, lines = [], [], {}, []
         hung, failed = [], []
         for dev, rc in sorted(rcs.items()):
@@ -560,14 +572,18 @@ class Runner:
     def classify_chip(
         self, dev: int, rc: int, out: Path, chips: dict[int, Chip], n_ids: int, timeout: float | None
     ) -> "ChipResult":
-        """One chip's process of an each_chip-style run: a non-empty triage CSV is a hang, else its pytest result and
-        ND lines, joined on dev (the child calls itself device 0)."""
+        """One chip's process of an each_chip-style run: a non-empty triage CSV or the NOC integrity test's wedged-chip
+        lines are a hang, else its pytest result and ND lines, joined on dev (the child calls itself device 0)."""
         csv, chip_log = out / "crash_triage.csv", out / "pytest.log"
         if csv.is_file() and csv.stat().st_size > 0:
             found, warn = triage_hang_devices(csv.read_text(errors="replace"), chips, dev_override=dev)
             devices = found or [{**identity(dev, chips), "hung": True}]
             return ChipResult(Status.HANG, f"triage {csv}", devices, warn, f"chip {dev} HANG triage {csv}")
         text = read_tail(chip_log) if chip_log.is_file() else ""
+        hung, warn = noc_hang_devices(text, chips, dev_override=dev)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            why = noc_hang_reason(hung)
+            return ChipResult(Status.HANG, why, hung, warn, f"chip {dev} HANG {why} {chip_log}")
         timed_out = rc == TIMEOUT_RC
         if not timed_out and classify_pytest(text, n_ids).status == Status.PASS:
             return ChipResult(Status.PASS, "passed", [], [], f"chip {dev} PASS")
@@ -609,12 +625,16 @@ class Runner:
         return by_dev(now), [change]
 
     def classify(self, step: StepCfg, rc: int, log: Path, csv: Path, chips: dict[int, Chip], n_ids: int):
+        text = read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
-            return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
+            nd = nd_before_hang(nd_lines(log)) if log.is_file() else ""
+            return Result(Status.HANG, f"triage {csv}" + (f"; {nd}" if nd else "")), devices, warnings, {}
+        hung, warnings = noc_hang_devices(text, chips)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
-        text = read_tail(log) if log.is_file() else ""
         r = classify_pytest(text, n_ids)
         if step.check == "core_sweep" and r.status == Status.PASS:
             skipped = sweep_skipped_windows(text)
@@ -641,6 +661,7 @@ class Runner:
             return r, [], [], {}
         if step.check == "nd_report":
             devices, warnings = nd_report_devices(text, chips)
+            add_noc_links(devices, text)  # the NOC integrity test's link report, where it logged one
             return r, devices, warnings, {}
         if step.check == "run_to_run":
             return r, run_to_run_devices(text, chips), [], {}
@@ -650,13 +671,22 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
+        text = read_tail(log) if log.is_file() else ""
+        hung, warnings = noc_hang_devices(text, chips)
+        if hung:  # the C++ NOC test names its wedged chips, as the Python one does, then exits without a JSON report
+            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
         try:
             doc = json.loads(report.read_text())
         except (OSError, ValueError):
             doc = None
-        return classify_gtest(doc, read_tail(log) if log.is_file() else "", rc), [], [], {}
+        r = classify_gtest(doc, text, rc)
+        if r.status == Status.PASS or step.check != "nd_report":
+            return r, [], [], {}
+        devices, warnings = nd_report_devices(text, chips)
+        add_noc_links(devices, text)
+        return r, devices, warnings, {}
 
     def pin_core(self, step: StepCfg, fb: Fallback, state: StepState) -> None:
         """Rerun the step's per-chip test (pin_id) on each failing device of the first attempt, alone, at twice the
@@ -806,45 +836,30 @@ class Runner:
         self.save()
 
     def vf_sweep(self, step: StepCfg, fb: Fallback, state: StepState) -> None:
-        """Each device with ND, in the first attempt or in a fallback before this one (a throttled rerun after a hang),
-        swept under the load it failed under: the step's own full-mesh command again with --didt-vf-sweep over
-        fb.freqs, once per load (the first attempt's, or that fallback's env and opts). AICLK and VDD are forced on
-        those devices only (fb.force "failing"; "all" forces every device), the others run at the firmware's clock and
-        voltage. With margin, the clocks that failed run again at every VDD offset: fewer failures with more voltage is
-        MARGINAL, the same is DEFECT. One fallback entry per device. A chip is swept once per run. fb.budget_s bounds
-        all sweeping in the run: no pass starts with less than MIN_SWEEP_PASS_S of it left, and a pass's timeout is
-        cut to what is left of it."""
-        targets, seen = [], set()
-        # A rerun's load is its fallback's env and opts. pin_core reruns the chips the first attempt already names.
-        loads = {f.name: f for f in step.fallbacks if f.kind in ("env", "chip")}
-        earlier = [f for f in state.fallbacks if f.status == Status.FAIL and f.name in loads]
-        for a, trigger in [(state.first, "nd")] + [(f, f.name) for f in earlier]:
-            load = (
-                ((), ()) if a is state.first else (tuple(sorted(loads[a.name].env.items())), tuple(loads[a.name].opts))
-            )
-            for t in a.devices:
-                key = t.get("bdf", t["dev"])
-                if ND_DATA & set(t) and not t.get("hung") and key not in seen:
-                    seen.add(key)
-                    # ND seen only in a rerun (throttled, after a hang): swept under that rerun's load, not the load
-                    # that hung
-                    targets.append((t, trigger, load))
+        """Each device with ND in a first attempt that did not hang, swept under the load it failed under: the step's
+        own full-mesh command again with --didt-vf-sweep over fb.freqs. ND in a throttled rerun is not swept: that load
+        is too slow for the budget and too light to show the fault. AICLK and VDD are forced on those devices only
+        (fb.force "failing"; "all" forces every device), the others run at the firmware's clock and voltage. With
+        margin, the clocks that failed run again at every VDD offset: fewer failures with more voltage is MARGINAL, the
+        same is DEFECT. One fallback entry per device. A chip is swept once per run. fb.budget_s bounds all sweeping in
+        the run: no pass starts with less than MIN_SWEEP_PASS_S of it left, and a pass's timeout is cut to what is left
+        of it."""
+        if state.first.status == Status.HANG:
+            self._skip_pin(state, fb, "the first attempt hung; only ND without a hang is swept", {})
+            return
+        targets = {t.get("bdf", t["dev"]): t for t in state.first.devices if ND_DATA & set(t)}
         if not targets:
             self._skip_pin(state, fb, "no device with ND to sweep", {})
             return
-        groups: dict[tuple, list] = {}
-        for t, trigger, load in targets:
-            extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": trigger}
-            done_in = self.swept.get(t.get("bdf", t["dev"]))
-            if done_in:
-                self._skip_pin(state, fb, f"{_chip_name(t)} already swept in {done_in}", extra | {"swept_in": done_in})
+        group = []
+        for key, t in targets.items():
+            if done_in := self.swept.get(key):
+                extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": "nd", "swept_in": done_in}
+                self._skip_pin(state, fb, f"{_chip_name(t)} already swept in {done_in}", extra)
             else:
-                groups.setdefault(load, []).append((t, trigger))
-        for i, ((env, opts), group) in enumerate(groups.items()):
-            d = self.run_dir / f"{step.key.replace(':', '/')}_{fb.name}{'' if i == 0 else f'_{i + 1}'}"
-            self._sweep_group(step, fb, state, group, dict(env), list(opts), d)
-            if self.aborted:
-                return
+                group.append(t)
+        if group:
+            self._sweep_group(step, fb, state, group, self.run_dir / f"{step.key.replace(':', '/')}_{fb.name}")
 
     def mesh_env(self, step: StepCfg) -> dict[str, str]:
         """The step's env for a full-mesh run. A step that names a mesh graph descriptor gets the caller's (--mgd)
@@ -866,14 +881,11 @@ class Runner:
         left = self._budget_left(fb)
         return left is not None and left < MIN_SWEEP_PASS_S
 
-    def _sweep_group(
-        self, step: StepCfg, fb: Fallback, state: StepState, group: list, env: dict, load_opts: list, d: Path
-    ) -> None:
-        """One sweep (and margin) pass on the full mesh for the devices of group, which failed under env and
-        load_opts."""
+    def _sweep_group(self, step: StepCfg, fb: Fallback, state: StepState, group: list, d: Path) -> None:
+        """One sweep (and margin) pass on the full mesh for the devices of group."""
         if self._budget_spent(fb):
-            for t, trigger in group:
-                extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": trigger, "budget": True}
+            for t in group:
+                extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": "nd", "budget": True}
                 why = (
                     f"sweep budget spent: {self.sweep_spent:.0f} s of {fb.budget_s:g} s used, under the "
                     f"{MIN_SWEEP_PASS_S} s a pass needs left; {_chip_name(t)} not swept"
@@ -884,7 +896,7 @@ class Runner:
         freqs = sorted(fb.freqs)
         # The sweep runs every clock in one test; the wall timeout is the fallback's, pytest's own is lifted.
         base_opts, skip = [], False
-        for o in step.opts + load_opts:
+        for o in step.opts:
             if skip or o.startswith("--timeout"):
                 skip = o == "--timeout"
                 continue
@@ -895,10 +907,10 @@ class Runner:
             + ([] if fb.force == "all" else [f"--vf-sweep-devices={','.join(map(str, on))}"])
         )
         attempts = {}
-        for t, trigger in group:
+        for t in group:
             extra = {
                 "target": {k: t[k] for k in IDENTITY if k in t},
-                "trigger": trigger,
+                "trigger": "nd",
                 "force": fb.force,
                 "forced": [],
                 "freqs": freqs,
@@ -907,12 +919,12 @@ class Runner:
                 "margin": {},
                 "verdict": "",
             }
-            a = Attempt(fb.name, env, [], Status.RUN, "", [], [], "", time.time(), None, extra)
+            a = Attempt(fb.name, {}, [], Status.RUN, "", [], [], "", time.time(), None, extra)
             state.fallbacks.append(a)
             key = t.get("bdf", t["dev"])
             attempts[key] = a
             self.swept[key] = step.key
-        names = ", ".join(_chip_name(t) for t, _ in group)
+        names = ", ".join(_chip_name(t) for t in group)
         what = names if fb.force == "failing" else f"every device (judging {names})"
         self.note(f"{step.key} {fb.name} start, forced on {what}: {freqs} MHz x {n} iterations -> {d}")
         self.save()
@@ -920,7 +932,7 @@ class Runner:
         def one_pass(label, clocks, margin, keys):
             began = time.monotonic()
             run = self.sweep_run(
-                step, d / label, lambda devs: base_opts + sweep(clocks, margin, devs), keys, env, self._pass_timeout(fb)
+                step, d / label, lambda devs: base_opts + sweep(clocks, margin, devs), keys, self._pass_timeout(fb)
             )
             self.sweep_spent += time.monotonic() - began
             if run is not None:
@@ -966,10 +978,8 @@ class Runner:
             self.note(f"ABORT {self.aborted}")
         self.save()
 
-    def sweep_run(
-        self, step: StepCfg, d: Path, opts_for, keys: list, extra_env: dict, timeout: float | None
-    ) -> "SweepRun | None":
-        """Reset, then the step's ids on the full mesh with opts_for(devs), the step's env (plus extra_env) and the hang
+    def sweep_run(self, step: StepCfg, d: Path, opts_for, keys: list, timeout: float | None) -> "SweepRun | None":
+        """Reset, then the step's ids on the full mesh with opts_for(devs), the step's env and the hang
         triage hook. keys name the target chips (BDF, or dev when the run has no BDFs); devs are their numbers after
         this reset, which can renumber. None when the reset failed (self.reset_failed is set)."""
         d.mkdir(parents=True, exist_ok=True)
@@ -985,14 +995,20 @@ class Runner:
         if not devs:
             why = "no target chip on the bus after the reset"
             return SweepRun(Status.FAIL, why, "", log, [], warnings, dev_now, devs, opts)
-        env = {**base_env(), **self.mesh_env(step), **extra_env}
-        rc = self.shell("pytest " + _quote(step.ids + opts), log, env | triage_env(self.cfg, csv), REPO, timeout)
+        env = {**base_env(), **self.mesh_env(step)}
+        cmd = "pytest " + _quote(step.ids + opts)
+        if step.runner == "gtest":  # the C++ NOC test: the same sweep flags and lines as OpTestBase
+            cmd = _gtest_cmd(step.ids[0], opts, d / "gtest.json")
+        rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, timeout)
         self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
-        text = read_tail(log) if log.is_file() else ""
+        text = sweep_lines(log) + read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             hung, warn = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return SweepRun(Status.HANG, f"triage {csv}", text, log, hung, warnings + warn, dev_now, devs, opts)
-        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV)
+        hung, warn = noc_hang_devices(text, chips)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            return SweepRun(Status.HANG, noc_hang_reason(hung), text, log, hung, warnings + warn, dev_now, devs, opts)
+        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV or NOC hang lines)
             why = f"timeout after {timeout:g} s" if timeout is not None else "timeout"
             return SweepRun(Status.FAIL, why, text, log, [], warnings, dev_now, devs, opts)
         nd, warn = nd_report_devices(text, chips)
@@ -1021,9 +1037,13 @@ class Runner:
             if others:
                 what = "hung" if run.status == Status.HANG else "ND"
                 a.details.append(f"also {what} in this run: {', '.join(others)}")
-        points = [{**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev)]
+        # A point with no check is no measurement (missing data is omitted): the step a test cut short before its
+        # first check, listed in the summary it logs on the way out (a NOC hang releases the forces and exits)
+        points = [
+            {**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev) if p["n"]
+        ]
         if run.status == Status.HANG:
-            # The killed process never logs its summary: the hang point is the last step it started.
+            # The killed process logged the points it finished, but no summary: it hung at the last step it started.
             steps = [(m, o) for m in clocks for o in offsets]
             last = sweep_last_step(run.text)
             hung = [x for x in run.devices if x.get("hung")]
@@ -1036,7 +1056,7 @@ class Runner:
                 points.append({"mhz": mhz, "offset": off, "pass": label, "result": "HANG"})
                 h = {"mhz": mhz, "offset": off} | h
             a.extra["hung_at"] = h
-        elif not points:
+        elif not points or "VF sweep summary. " not in run.text:  # a timeout kills it after the points it finished
             a.details.append(f"WARNING {label}: no VF sweep summary for {_chip_name(me)} in {run.log} ({run.why})")
             a.extra.setdefault("no_summary", {})[label] = run.why
         a.extra["points"] += points
@@ -1063,15 +1083,17 @@ class Runner:
             a.status, a.extra["verdict"] = Status.FAIL, "NO_DATA"
             a.reason = "no VF sweep summary in the log" + (f" ({why})" if why else "") + other
             return
+        for label, why in a.extra.get("no_summary", {}).items():
+            other += f"; no summary of the {label} pass ({why})"
         if not failing:
             a.status, a.extra["verdict"] = Status.WARN, "NOT_REPRODUCED"
-            a.reason = f"no ND at {a.extra['freqs']} MHz in the sweep{other}"
+            a.reason = f"no ND at {[p['mhz'] for p in sweep]} MHz in the sweep{other}"
             return
         if not margin:
             a.status, a.extra["verdict"] = Status.FAIL, "ND"
             a.reason = f"ND at {failing} MHz{other}"
             return
-        margin_pts = [p for p in pts if p["pass"] == "margin"]
+        margin_pts = [p for p in pts if p["pass"] == "margin" and p["result"] != "HANG"]
         a.extra["margin"] = {str(m): margin_verdict(margin_pts, m) for m in failing}
         verdicts = set(a.extra["margin"].values())
         verdict = next(
@@ -1160,7 +1182,8 @@ def run(
                         state.fallbacks.append(f)
                         r.attempt(s, f, d.with_name(f"{d.name}_{fb.name}"), fb.name, env=fb.env, opts=s.opts + fb.opts)
                         if f.status == Status.HANG and fb.on == ("HANG",):
-                            f.reason = _hang_persists(fb)
+                            _, sep, nd = f.reason.partition("; ND before the hang")
+                            f.reason = _hang_persists(fb) + sep + nd
                             r.note(f"{s.key} {fb.name} result {f.status.value} {f.reason}")
                             r.save()
                     if r.aborted:

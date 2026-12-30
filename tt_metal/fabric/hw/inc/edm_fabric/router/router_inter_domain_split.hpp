@@ -18,9 +18,8 @@
 //     dropped and counted (InterDomainRouterControl::oversized_drops).
 //   - Credits: the peer completes pieces, its counts per sender channel. A packet completes once all its pieces have,
 //     oldest first. Its piece count is noted at send, by the channel's count of packets sent over the link (the
-//     channel's piece ledger), not read back from its slot: a splitting router (scenario 3) credits a packet relayed to
-//     its aux router as it leaves, so a slot can be refilled while an older packet's pieces are still in flight, and
-//     the in-flight packets need not be the slots just behind the next one.
+//     channel's piece ledger), not read back from its slot: a splitting router (scenario 3) relays some packets to its
+//     aux router, so the in-flight packets need not be the slots just behind the next one.
 
 namespace fabric_router::sender {
 

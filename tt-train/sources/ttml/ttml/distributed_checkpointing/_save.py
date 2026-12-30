@@ -19,11 +19,13 @@ import shutil
 import threading
 import time
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import ttnn
+from ttml.common.utils import resolve_str_path
 
 from ._coordinator import (
     Election,
@@ -37,9 +39,12 @@ from ._coordinator import (
 )
 from ._errors import CheckpointError, CheckpointFatalError
 from ._index import (
+    PARTIAL_MARK,
+    REPLACED_MARK,
     FileRecord,
     begin_staging,
     check_json,
+    check_target_dir,
     data_file_name,
     finalize_staging,
     staging_dir,
@@ -58,6 +63,7 @@ from ._state_dict import (
     frozen_param_names,
     is_structural_scalar,
     logical_bytes,
+    mesh_holding,
     only_trainable,
     rank_record,
     reshard_fsdp_modules,
@@ -276,11 +282,11 @@ def require_shared_staging(ckpt_dir: str, staging: str, rank: int) -> None:
 
 
 def save(
-    ckpt_dir: str,
+    ckpt_dir: str | os.PathLike[str],
     *,
     model=None,
     optimizer=None,
-    header: dict | None = None,
+    header: Mapping[str, Any] | None = None,
     scheduler=None,
     dataloader=None,
     rng: bool = True,
@@ -288,6 +294,7 @@ def save(
     max_inflight_bytes: int = 4 << 30,
     overwrite: bool = False,
     trainable_only: bool = False,
+    ranks: list[int] | None = None,
 ) -> SaveResult:
     """Write ``model`` and ``optimizer`` to the directory ``ckpt_dir``.
 
@@ -309,17 +316,19 @@ def save(
     replicas that drifted apart, say through a gradient that was not all-reduced, load back as that one copy on every
     device. ``ttml.Sharding.from_tensor(t).gather(t, verify_replicas=True)`` checks a tensor when in doubt.
 
-    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules): each rank writes
-    the shards of the coordinates it holds into its own files in a shared directory, and rank 0 merges the ranks' parts
-    into one index. The ranks' scheduler states must be equal, and so must their optimizers' scalars (steps, learning
-    rates; every rank passes an optimizer or none), since the checkpoint stores one copy; their generators are stored
-    per rank, and their dataloader states once when equal and per rank otherwise (a data-parallel loader that keeps a
-    seed or a shard of its own). The user header stored is rank 0's. The result on each rank lists that rank's files
-    and bytes; ``keys`` counts the whole checkpoint.
+    Under ``tt-run`` with several ranks the call is collective over the ranks of the current context, or over the
+    ranks listed in ``ranks`` (the package docstring has the rules): each rank writes the shards of the coordinates it
+    holds into its own files in a shared directory, and the group's first rank merges the ranks' parts into one index.
+    The ranks' scheduler states must be equal, and so must their optimizers' scalars (steps, learning rates; every
+    rank passes an optimizer or none), since the checkpoint stores one copy; their generators are stored per rank, and
+    their dataloader states once when equal and per rank otherwise (a data-parallel loader that keeps a seed or a shard
+    of its own), keyed by the rank's position in the group. The user header stored is the first rank's. The result
+    on each rank lists that rank's files and bytes; ``keys`` counts the whole checkpoint.
     """
     t0 = time.perf_counter()
     stats: dict[str, float] = {}
-    group = current_group()
+    group = current_group(ranks)
+    # rank, the process's position in the group, keys its state in the checkpoint; world_rank names its files.
     rank, world_rank = group.rank, group.world_rank
 
     def check():
@@ -329,21 +338,36 @@ def save(
             raise TypeError("save needs a model and/or an optimizer")
         if optimizer is not None and model is None:
             raise TypeError("optimizer state is keyed by the model's parameters; pass model= as well")
-        if header is not None and not isinstance(header, dict):
+        if header is not None and not isinstance(header, Mapping):
             raise TypeError(f"header must be a dict, not {type(header).__name__}")
         check_threads(threads)
         if int(max_inflight_bytes) <= 0:
             raise ValueError(f"max_inflight_bytes must be positive, got {max_inflight_bytes}")
-        target = os.path.abspath(ckpt_dir)
+        resolved = resolve_str_path(ckpt_dir, "ckpt_dir")
+        raw_tail = os.path.basename(resolved.rstrip(os.sep + (os.altsep or "")))
+        if not resolved or os.path.normpath(resolved) in ("", ".", "..") or raw_tail in (".", ".."):
+            raise ValueError(f"ckpt_dir must name a checkpoint directory, not {resolved!r}")
+        target = os.path.abspath(resolved)
+        if os.path.dirname(target) == target:
+            raise ValueError(f"ckpt_dir cannot be a filesystem root: {target!r}")
+        base = os.path.basename(target)
+        if PARTIAL_MARK in base or REPLACED_MARK in base:
+            raise ValueError(
+                f"checkpoint directory name {base!r} cannot contain reserved markers {PARTIAL_MARK!r} or "
+                f"{REPLACED_MARK!r}"
+            )
         user_header = check_json("header", header or {})
-        train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, world_rank=world_rank)
-        return target, user_header, train_state
+        train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
+        # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
+        holding = mesh_holding() if group.subset else None
+        return target, user_header, train_state, holding
 
     # In a phase of its own, before any device work: resharding the FSDP modules frees a gathered module's full
     # weights, so a check that fails on one rank alone (a header or dataloader state that is not JSON there) must stop
     # every rank before any rank reshards, or the ranks would go on with different modules gathered and, on a mesh
     # they share, different device allocations.
-    ckpt_dir, user_header, train_state = group.phase("checking the arguments", check)
+    ckpt_dir, user_header, train_state, holding = group.phase("checking the arguments", check)
+    group.require_whole_meshes(holding)
     group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
 
     def collect():
@@ -391,8 +415,7 @@ def save(
         nonlocal created_staging
         if not group.is_coordinator:
             return
-        if os.path.exists(ckpt_dir) and not overwrite:
-            raise CheckpointError(f"{ckpt_dir} already exists; pass overwrite=True to replace it")
+        check_target_dir(ckpt_dir, overwrite)
         os.makedirs(os.path.dirname(ckpt_dir), exist_ok=True)
         try:
             os.mkdir(staging)
@@ -443,9 +466,10 @@ def save(
             generators = shared_state.pop("rng", {})
             own_loader = {}
             if election.dataloader_per_rank and "dataloader" in shared_state:
-                own_loader = {str(world_rank): shared_state.pop("dataloader")}
+                own_loader = {str(rank): shared_state.pop("dataloader")}
             # The header and the scheduler state stored are rank 0's (the ranks' schedulers agree, by hash), and so is
-            # the dataloader state when the ranks' agree; when they differ, each rank's own went into own_loader above.
+            # the dataloader state when the ranks' states agree; when they differ, each rank's own went into own_loader
+            # above.
             first = group.is_coordinator
             result = ResultPart(
                 record,

@@ -16,9 +16,15 @@
 
 #include <stdint.h>
 
+#include <array>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc_semaphore.h"
 
@@ -62,18 +68,43 @@ private:
 // Semaphores. All but one are MONOTONE — never reset within a dispatch, compared against a running
 // total, which is what makes them race-free across M-blocks. The exception is the h all-gather's
 // per-slot VALID cells (SEM_H_RDY_BASE + s): a Flag, set and cleared each round.
-FORCE_INLINE volatile tt_l1_ptr uint32_t* sem_ptr(uint32_t id) {
-    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(static_cast<uint32_t>(get_semaphore(id)));
-}
-
-FORCE_INLINE void sem_wait_min(uint32_t id, uint32_t target) {
+// `Sem` is a semaphore id or a Metal 2.0 SemaphoreBindingToken; either constructs the Semaphore.
+template <class Sem>
+FORCE_INLINE void sem_wait_min(Sem id, uint32_t target) {
     Semaphore<> sem(id);
     sem.wait_min(target);
 }
 
-//: An intra-core publish: producer and consumer are two RISC-Vs on the same core sharing one L1,
-//: and the word has exactly one writer, so a plain volatile store is the whole handshake.
-FORCE_INLINE void sem_publish(uint32_t id, uint32_t value) { *sem_ptr(id) = value; }
+// Sets the read command buffer's sticky transaction id for the reads that follow. Setting read state is the Noc API's
+// only tag write without a transfer; every later read programs its own address.
+FORCE_INLINE void set_read_trid(const Noc& noc, uint32_t trid) {
+    const uint8_t noc_id = noc.get_noc_id();
+    noc.set_async_read_state<NocOptions::TXN_ID>(
+        UnicastEndpoint{}, 0, {.noc_x = my_x[noc_id], .noc_y = my_y[noc_id], .addr = 0}, {.trid = trid});
+}
+
+template <class Sequence, std::size_t... member>
+constexpr bool addresses_consecutive(std::index_sequence<member...>) {
+    return (
+        (std::tuple_element_t<member, Sequence>::addr_crta_offset ==
+         std::tuple_element_t<0, Sequence>::addr_crta_offset + member * sizeof(uint32_t)) &&
+        ...);
+}
+
+// The base address of every binding in a TensorBindingSequence, in sequence order, read in place: the members'
+// addresses are consecutive common runtime args. Copying them out would cost text and stack per member. Every member
+// shares member 0's accessor configuration (the device operation checks it), so a member's accessor is that
+// configuration plus its address.
+template <class Sequence>
+FORCE_INLINE const tt_l1_ptr uint32_t* binding_addresses(const Sequence&) {
+    using Members = std::remove_cv_t<Sequence>;
+    static_assert(addresses_consecutive<Members>(std::make_index_sequence<std::tuple_size_v<Members>>{}));
+    return reinterpret_cast<const tt_l1_ptr uint32_t*>(
+        get_common_arg_addr(std::tuple_element_t<0, Members>::addr_crta_offset / sizeof(uint32_t)));
+}
+
+template <class Sequence>
+inline constexpr auto sequence_args = std::tuple_element_t<0, std::remove_cv_t<Sequence>>::args;
 
 // Peers. The grid COLUMN in virtual coordinates, KGROUPS (vx, vy) pairs in ROW order at `RT_PEERS`.
 // Row r sits at index r on every core in the column, which is what lets "worker r owns tiles
@@ -84,6 +115,12 @@ struct Peer {
 
 FORCE_INLINE Peer peer_at(uint32_t rt_peers, uint32_t r) {
     return Peer{get_arg_val<uint32_t>(rt_peers + 2 * r + 0), get_arg_val<uint32_t>(rt_peers + 2 * r + 1)};
+}
+
+// The same table as a Metal 2.0 runtime array argument.
+template <class Peers>
+FORCE_INLINE Peer peer_at(const Peers& peers, uint32_t r) {
+    return Peer{peers[2 * r + 0], peers[2 * r + 1]};
 }
 
 // Weight streams
@@ -154,15 +191,15 @@ FORCE_INLINE void read_wd_rows(
 //: `scatter_payload()` uses this core's CB cursor as the remote address proxy, valid ONLY when the
 //: logical landing capacity equals the physical one. A phase-aliased CB has a larger LCM capacity,
 //: so its caller must use this block-indexed form. The barrier before the signals is load-bearing.
+template <class Peers, typename SrcDFB>
 FORCE_INLINE void scatter_payload_to(
-    uint32_t rt_peers,
-    uint32_t src_cb,
+    const Peers& rt_peers,
+    SrcDFB& src_buf,
     uint32_t dst,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    CircularBuffer src_buf(src_cb);
     Noc noc;
     dst += my_row * slice_tiles * tile_bytes;
     const uint32_t bytes = slice_tiles * tile_bytes;
@@ -172,30 +209,28 @@ FORCE_INLINE void scatter_payload_to(
         // the gate/up layout is `m*HN_PAD + n`, so this is ONE transaction, not m_eff strided ones.
         // It lands at MY row's slot on every peer, which is where they all expect my contribution.
         noc.async_write(
-            use<CircularBuffer::AddrSelector::READ_PTR>(src_buf),
-            UnicastEndpoint{},
-            bytes,
-            {.offset_bytes = i * bytes},
-            {.noc_x = p.x, .noc_y = p.y, .addr = dst});
+            src_buf, UnicastEndpoint{}, bytes, {.offset_bytes = i * bytes}, {.noc_x = p.x, .noc_y = p.y, .addr = dst});
     }
     noc.async_write_barrier();
 }
 
+template <class Peers, typename SrcDFB, typename DstDFB>
 FORCE_INLINE void scatter_payload(
-    uint32_t rt_peers,
-    uint32_t src_cb,
-    uint32_t dst_cb,
+    const Peers& rt_peers,
+    SrcDFB& src_buf,
+    DstDFB& dst_buf,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    scatter_payload_to(rt_peers, src_cb, get_write_ptr(dst_cb), workers, slice_tiles, my_row, tile_bytes);
+    scatter_payload_to(rt_peers, src_buf, dst_buf.get_write_ptr(), workers, slice_tiles, my_row, tile_bytes);
 }
 
 //: Publish one completion per destination after its payload has landed.  This is separate from
 //: `scatter_payload` so the reader and writer can retain concurrent up/gate transfers on the two
 //: NoCs while one RISC emits a single readiness notification only after both legs are complete.
-FORCE_INLINE void scatter_signal(uint32_t rt_peers, uint32_t sem_data, uint32_t workers) {
+template <class Peers, class Sem>
+FORCE_INLINE void scatter_signal(const Peers& rt_peers, Sem sem_data, uint32_t workers) {
     // A default-constructed Noc carries the calling kernel's noc_index, which is the NoC the
     // free-function form used implicitly -- this helper runs on the reader's and the writer's, and
     // each must keep signalling on its own.
@@ -208,16 +243,17 @@ FORCE_INLINE void scatter_signal(uint32_t rt_peers, uint32_t sem_data, uint32_t 
     noc.async_atomic_barrier();
 }
 
+template <class Peers, class Sem, typename SrcDFB, typename DstDFB>
 FORCE_INLINE void scatter_leg(
-    uint32_t rt_peers,
-    uint32_t src_cb,
-    uint32_t dst_cb,
-    uint32_t sem_data,
+    const Peers& rt_peers,
+    SrcDFB& src_buf,
+    DstDFB& dst_buf,
+    Sem sem_data,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    scatter_payload(rt_peers, src_cb, dst_cb, workers, slice_tiles, my_row, tile_bytes);
+    scatter_payload(rt_peers, src_buf, dst_buf, workers, slice_tiles, my_row, tile_bytes);
     scatter_signal(rt_peers, sem_data, workers);
 }
 

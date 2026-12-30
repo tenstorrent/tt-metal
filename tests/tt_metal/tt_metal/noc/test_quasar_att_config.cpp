@@ -555,10 +555,10 @@ TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFra
     EXPECT_EQ(noc_att::resolve_current(map, 9, 5).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).selector, 56u);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).window, WindowClass::FullTile);
-    EXPECT_EQ(noc_att::resolve_current(map, 2, 7).selector, 0u);
-    EXPECT_EQ(noc_att::resolve_current(map, 2, 7).window, WindowClass::Dram);
-    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).selector, 1u);
-    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).selector, 1u);
+    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).window, WindowClass::Dram);
     EXPECT_FALSE(noc_att::resolve_current(map, 0, 0).valid);
 }
 
