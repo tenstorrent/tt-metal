@@ -1246,8 +1246,9 @@ class WanPipeline(PipelineAPIMixin):
                 on_event(DenoiseStep(step=i + 1, total=num_inference_steps, sigma=self._solver.sigmas[i]))
 
         self._current_timestep = None
-        if new_size and cache_runners is not None:
-            for runner in cache_runners:
+        for runner in cache_runners or []:
+            runner.release_untraced_inputs()
+            if new_size:
                 runner.release_buffers()
 
         sp_axis = ts.model.parallel_config.sequence_parallel.mesh_axis

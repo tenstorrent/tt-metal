@@ -191,6 +191,14 @@ class ExpertCacheRunner:
             self.velocity[branch] = self._zeros((1, B, n_local, out_dim), model.output_dtype)
         self._buffer_key = key
 
+    def release_untraced_inputs(self) -> None:
+        """Drop the inputs the untraced pieces keep from their last call. A run whose last steps
+        skip the body leaves the body holding an earlier step's timestep projection, which the
+        next run would otherwise find still allocated."""
+        for tracer in (self.head, self.body, self.tail):
+            if not tracer.trace_captured:
+                tracer.release_inputs()
+
     def release_buffers(self) -> None:
         """Free the buffers `ensure_buffers` allocated. A runner built for one call at an
         unconfigured size releases them when the call ends, so the call keeps no device memory."""
