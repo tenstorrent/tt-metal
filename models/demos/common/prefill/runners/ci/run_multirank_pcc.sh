@@ -278,9 +278,8 @@ case "${MODEL}" in
       fi
     done
     REQUEST_LEN=1044480
-    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
-    # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
-    # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
+    # Gated on perf_baselines.json glm54/sc4 at every probe (throughput, TTFT and chunk time, two-sided). Demand a
+    # measurement, so a run that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
     # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
@@ -291,7 +290,7 @@ case "${MODEL}" in
     if [ "${SCALE}" = sc1 ]; then
       # One 8x4 stage holds every layer's KV, so use fewer slots than the SC4 manifest.
       # Both layouts reserve all slots and time one 1M request with the same MTP settings and checks.
-      # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
+      # Gated on perf_baselines.json glm54/sc1 at @1020k (throughput and TTFT).
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
@@ -477,11 +476,11 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
-# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
-# sc1_4x4 checks accuracy only.
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs, GLM-5.4's sc4 leg and Mistral-Large-4's perf leg are perf legs: one with no
+# baseline fails (after reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
+# Mistral-Large-4's sc1_4x4 checks accuracy only.
 case "${MODEL}/${CONFIG}" in
-  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  kimi_k3/*|kimi_k3_1/*|glm53/*|glm54/sc4|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
