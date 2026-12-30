@@ -121,6 +121,9 @@ fallback keeps that load: a chip alone often does not reproduce what it did in t
 | `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the ND chips (first attempt, or ND in `throttle`); the other chips run at the firmware's clock and voltage |
 | `vf_sweep` margin | the same again at the failing clocks, VDD +0/+25/+50 mV, forced on the chips whose sweep failed |
 
+Every attempt over more than two chips takes its reference outputs from the cross-device majority. Outside a sweep, an
+outvoted reference counts as one ND output of its chip.
+
 `vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
 --vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices; reference outputs at the
 lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged; only
@@ -196,6 +199,7 @@ every step that reads it. A step that needs a mesh graph descriptor sets it in i
 |---|---|---|
 | `DIDT_DEVICE_ID=<dev>` | `didt_chip.py` (per-chip tests) | run on device `<dev>` instead of the test's own chip id (also a device id); `pin_core` sets it |
 | `DIDT_MIN_LOOP_SECONDS=<s>` | `OpTestBase.run_op_test` | keep iterating until the loop has run `<s>` seconds; `pin_core` sets it |
+| `DIDT_ND_QUEUE=<N>` | `OpTestBase.run_op_test` | Blackhole: queue `<N>` ops per device sync and check outputs by `ttnn.experimental.tile_hash` instead of reading them back. Much higher chip load and check rate; a failure names tiles and cores, not a PCC. A VF sweep queues and hashes too |
 | `DIDT_MINIMAL_M=<M>` | `test_minimal_matmul.py` | override M (default 16384); M > N transposes the core grid |
 | `DIDT_GRID_X=<x>`, `DIDT_GRID_Y=<y>` | `test_ff1_matmul.py` | shrink the compute grid, anchored at core (0,0) |
 | `DIDT_MATH_FIDELITY=<name>` | `test_minimal_matmul.py`, `test_ff1_matmul.py` | `LoFi`, `HiFi2`, `HiFi3` or `HiFi4` |
