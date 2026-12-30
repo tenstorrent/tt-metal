@@ -95,7 +95,7 @@ inline void transposed_fp32_score(uint32_t row, uint32_t slot) {
     reconfig_data_format_srca(cb_transposed);
     pack_reconfig_data_format(cb_acc_strip);
     state_configure(cb_transposed, __builtin_LINE());
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::NONE>(
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(
         true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/, cb_transposed)));
     MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE>(cb_transposed)));
     tile_regs_acquire();
