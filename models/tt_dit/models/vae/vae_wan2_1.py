@@ -182,6 +182,24 @@ def _fused_logical_h(
     return logical_h if rows > logical_h else 0
 
 
+def _fused_logical_w(
+    x_BTHWC: ttnn.Tensor,
+    logical_w: int,
+    h_pad_needed: bool,
+    w_pad_needed: bool,
+    parallel_config: VaeHWParallelConfig,
+    *,
+    runtime_shape: bool,
+) -> int:
+    """Returns the `logical_w` for a conv's halo exchange, or 0 if the halo doesn't mask the width.
+    With runtime_shape, a 2D halo zeros the columns past the image width itself, capped at the total
+    columns, which saves building a width mask per size. Otherwise the conv multiplies by the mask
+    from `_get_w_mask` before the halo."""
+    if not (runtime_shape and h_pad_needed and w_pad_needed) or logical_w == 0:
+        return 0
+    return min(logical_w, x_BTHWC.shape[3] * parallel_config.width_parallel.factor)
+
+
 def _halo(ccl_manager: CCLManager, x_BTHWC: ttnn.Tensor, *, runtime_shape: bool, **kwargs: object) -> ttnn.Tensor:
     """Halo exchange of a conv. Writes into persistent buffers kept per shape, or, with runtime_shape,
     into a new output with one program for all sizes."""
@@ -693,14 +711,21 @@ class WanCausalConv3d(Module):
         # while still draining the CB, so the 2-phase pipeline (H then W) correctly propagates zeros.
         # This is valid for linear H topology: the last device (which has padded rows) is is_last_device
         # and never sends those rows via H fabric; phase-2 W exchange reads from the already-zeroed output.
-        # NOTE: logical_w is not yet fused into neighbor_pad (no C++ kernel support). Pre-conv mul-mask
-        # workaround zeros width-padding columns before the halo exchange.
+        # With runtime_shape and a 2D halo, neighbor_pad masks the width the same way via logical_w.
+        # Otherwise a pre-conv mul-mask zeros width-padding columns before the halo exchange.
         h_pad_needed = self.external_padding[1] > 0 and self.parallel_config.height_parallel.factor > 1
         w_pad_needed = self.external_padding[2] > 0 and self.parallel_config.width_parallel.factor > 1
+        fused_logical_w = _fused_logical_w(
+            x_BTHWC, logical_w, h_pad_needed, w_pad_needed, self.parallel_config, runtime_shape=runtime_shape
+        )
 
         # Width pre-conv masking: zero padding columns so neighbor_pad doesn't propagate non-zero padding.
+        # With runtime_shape a conv one column wide skips it: its padding columns only reach padding
+        # columns, and the next conv that reads across columns masks them in its halo.
         if (
             logical_w > 0
+            and fused_logical_w == 0
+            and not (runtime_shape and self.kernel_size[2] == 1)
             and self.parallel_config.width_parallel.factor > 1
             and x_BTHWC.shape[3] * self.parallel_config.width_parallel.factor > logical_w
         ):
@@ -757,6 +782,7 @@ class WanCausalConv3d(Module):
                 num_links=links,
                 logical_h=fused_logical_h,
                 t_front_pad=t_front_padding if fuse_t_front_pad else 0,
+                **({"logical_w": fused_logical_w} if fused_logical_w else {}),
             )
 
         x_BTHWC = ttnn.experimental.conv3d(
@@ -1114,13 +1140,20 @@ class WanConv2d(Module):
 
         # Halo exchange (height and/or width padding)
         # Masking fused into neighbor_pad via logical_h (see WanCausalConv3d.forward for details).
-        # NOTE: logical_w is not yet fused into neighbor_pad. Pre-conv mul-mask workaround zeros width-padding columns.
+        # With runtime_shape and a 2D halo, the width is masked there via logical_w too. Otherwise a
+        # pre-conv mul-mask zeros width-padding columns.
         h_pad_needed = self.external_padding[1] > 0 and self.parallel_config.height_parallel.factor > 1
         w_pad_needed = self.external_padding[2] > 0 and self.parallel_config.width_parallel.factor > 1
+        fused_logical_w = _fused_logical_w(
+            x_BTHWC, logical_w, h_pad_needed, w_pad_needed, self.parallel_config, runtime_shape=runtime_shape
+        )
 
         # Width pre-conv masking: zero padding columns so neighbor_pad doesn't propagate non-zero padding.
+        # A conv one column wide skips it with runtime_shape, as in WanCausalConv3d.forward.
         if (
             logical_w > 0
+            and fused_logical_w == 0
+            and not (runtime_shape and self.kernel_size[2] == 1)
             and self.parallel_config.width_parallel.factor > 1
             and x_BTHWC.shape[3] * self.parallel_config.width_parallel.factor > logical_w
         ):
@@ -1166,6 +1199,7 @@ class WanConv2d(Module):
                 neighbor_sems=neighbor_sems,
                 num_links=links,
                 logical_h=fused_logical_h,
+                **({"logical_w": fused_logical_w} if fused_logical_w else {}),
             )
 
         x_BTHWC = ttnn.experimental.conv3d(

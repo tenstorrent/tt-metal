@@ -51,6 +51,7 @@ Tensor neighbor_pad_async(
     const std::optional<Tensor>& persistent_output_buffer = std::nullopt,
     uint32_t logical_h = 0,
     uint32_t t_front_pad = 0,
+    uint32_t logical_w = 0,
     bool runtime_shape = false);
 
 }  // namespace ttnn::prim

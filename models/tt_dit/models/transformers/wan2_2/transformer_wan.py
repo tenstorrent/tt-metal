@@ -845,7 +845,7 @@ class WanTransformer3DModel(Module):
         )
         # Block outputs may live in CCL ping-pong buffers; take a private copy so the value
         # survives the middle blocks (needed for the Bn residual in `cache_body`). With a row
-        # capacity, an exact `add` of zero copies it, and the absolute values come from an ABS
+        # capacity, an `add` of zero copies it (only -0.0 becomes +0.0), and |x| comes from an ABS
         # fused into a binary op. Binary programs don't key on the row count, but `clone` does, and
         # so do unary ops on DRAM, whose read flow depends on the pages per core.
         spatial_1BND = ttnn.clone(spatial_1BND) if self.row_capacity is None else ttnn.add(spatial_1BND, 0.0)

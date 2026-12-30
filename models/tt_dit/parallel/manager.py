@@ -875,6 +875,7 @@ class CCLManager:
         logical_h: int = 0,
         t_front_pad: int = 0,
         runtime_shape: bool = False,
+        logical_w: int = 0,
     ) -> ttnn.Tensor:
         barrier_sem = self.get_barrier_semaphore(axes[0])
 
@@ -901,6 +902,7 @@ class CCLManager:
             logical_h=logical_h,
             t_front_pad=t_front_pad,
             runtime_shape=runtime_shape,
+            logical_w=logical_w,
         )
 
     def reset_global_semaphores(self):
