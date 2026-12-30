@@ -5,6 +5,7 @@
 from pathlib import Path
 
 from tests.didt.runner.checks import (
+    TAIL_BYTES,
     GddrEdc,
     Result,
     Status,
@@ -19,6 +20,7 @@ from tests.didt.runner.checks import (
     loop_seconds,
     missing_node_ids,
     nd_before_hang,
+    nd_lines,
     read_tail,
     sweep_skipped_windows,
     umd_metal_ids,
@@ -184,6 +186,19 @@ def test_nd_before_hang():
     assert nd_before_hang(line("Device 24 PCC: 1.0", "DEBUG   ")) == ""
     reference = "Device 9 tile hashes differ at reference run 3: 90 tiles; tiles per core: (4,1)x90"
     assert nd_before_hang(line(reference)) == "ND before the hang: device 9, core (4,1)"
+    core = "ND device 6 logical core (3,{}) translated=(4,5): 7/73728 elements differ"
+    synced = line("Device 6 PCC: 0.98") + "".join(line(core.format(y), "INFO    ") for y in (2, 8))
+    assert nd_before_hang(synced) == "ND before the hang: device 6, cores (3,2) (3,8)"
+
+
+def test_nd_lines_reads_above_the_tail(tmp_path):
+    nd = LOGURU.format("WARNING ", "x:_run_op_test:1", "Device 6 PCC: 0.98")
+    nd += LOGURU.format("INFO    ", "x:log_nd_cores:1", "ND device 6 logical core (3,2): 7/73728 elements differ")
+    clean = LOGURU.format("DEBUG   ", "x:_run_op_test:1", "Device 7 PCC: 1.0")
+    log = tmp_path / "log"
+    log.write_text(nd + clean * (TAIL_BYTES // len(clean) + 1))
+    assert nd_before_hang(read_tail(log)) == ""
+    assert nd_lines(log) == nd
 
 
 def test_loop_seconds_real_log():

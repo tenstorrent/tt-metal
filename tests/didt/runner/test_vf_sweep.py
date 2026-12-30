@@ -349,6 +349,38 @@ def test_throttle_pass_and_hang_persists(tmp_path):
     _, steps, _ = _run(tmp_path / "b", ["nd:minimal"], outcomes={"nd/minimal": "hang", "nd/minimal_throttle": "hang"})
     throttle, _ = steps["nd:minimal"]["fallbacks"]
     assert (throttle["status"], throttle["reason"]) == ("HANG", "hang persists at throttle 5")
+    (tmp_path / "c").mkdir()
+    nd = "2026-11-29 03:03:02.048 | WARNING  | x:_run_op_test:1 - Device 19 PCC: 0.98\n"
+    _, steps, _ = _run(
+        tmp_path / "c", ["nd:minimal"], outcomes={"nd/minimal": "hang", "nd/minimal_throttle": (nd, 137)}
+    )
+    throttle, _ = steps["nd:minimal"]["fallbacks"]
+    assert throttle["reason"] == "hang persists at throttle 5; ND before the hang: device 19"
+
+
+def test_margin_hang_on_another_chip_at_a_failing_clock(tmp_path):
+    # ND on 26 at 1350 MHz; the margin pass hangs there at +25 or +50 mV and triage names 27
+    first = (mesh_sweep_log([1350], (0,), [26], {(26, 1350, 0): 1}), 1)
+    margin_steps = [(m, o) for m in (800, 1350) for o in (0, 25, 50)]
+    for finished, verdict in ((4, "INCOMPLETE"), (5, "MARGINAL")):
+        started = hung_sweep_log(margin_steps, finished + 1).splitlines(keepends=True)
+        log = "".join(
+            line + (step_result_log(m, o, [26], {(26, 1350, 0): 9}) if i < finished else "")
+            for i, (line, (m, o)) in enumerate(zip(started, margin_steps))
+        )
+        out = {
+            "nd/minimal": first,
+            "nd/minimal_vf_sweep/sweep": (mesh_sweep_log(FREQS, (0,), [26], {(26, 1350, 0): 12}), 1),
+            "nd/minimal_vf_sweep/margin": (log, 137),
+        }
+        d = tmp_path / verdict
+        d.mkdir()
+        _, steps, _ = _run(d, ["nd:minimal", "nd:lm-head"], outcomes=out)
+        (sw,) = steps["nd:minimal"]["fallbacks"]
+        assert (sw["status"], sw["verdict"], sw["margin"]) == ("FAIL", verdict, {"1350": verdict})
+        assert sw["points"][-1]["result"] == "HANG"
+        assert sw["reason"].endswith(f"hung at 1350 MHz VDD +{margin_steps[finished][1]} mV on {_name(27)}")
+        assert steps["nd:lm-head"]["status"] == "PASS"
 
 
 def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):

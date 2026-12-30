@@ -37,6 +37,7 @@ from .checks import (
     margin_verdict,
     missing_node_ids,
     nd_before_hang,
+    nd_lines,
     read_tail,
     sweep_last_step,
     sweep_lines,
@@ -627,7 +628,7 @@ class Runner:
         text = read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
-            nd = nd_before_hang(text)
+            nd = nd_before_hang(nd_lines(log)) if log.is_file() else ""
             return Result(Status.HANG, f"triage {csv}" + (f"; {nd}" if nd else "")), devices, warnings, {}
         hung, warnings = noc_hang_devices(text, chips)
         if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
@@ -1092,7 +1093,7 @@ class Runner:
             a.status, a.extra["verdict"] = Status.FAIL, "ND"
             a.reason = f"ND at {failing} MHz{other}"
             return
-        margin_pts = [p for p in pts if p["pass"] == "margin"]
+        margin_pts = [p for p in pts if p["pass"] == "margin" and p["result"] != "HANG"]
         a.extra["margin"] = {str(m): margin_verdict(margin_pts, m) for m in failing}
         verdicts = set(a.extra["margin"].values())
         verdict = next(
@@ -1181,7 +1182,8 @@ def run(
                         state.fallbacks.append(f)
                         r.attempt(s, f, d.with_name(f"{d.name}_{fb.name}"), fb.name, env=fb.env, opts=s.opts + fb.opts)
                         if f.status == Status.HANG and fb.on == ("HANG",):
-                            f.reason = _hang_persists(fb)
+                            _, sep, nd = f.reason.partition("; ND before the hang")
+                            f.reason = _hang_persists(fb) + sep + nd
                             r.note(f"{s.key} {fb.name} result {f.status.value} {f.reason}")
                             r.save()
                     if r.aborted:

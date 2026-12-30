@@ -151,6 +151,13 @@ _ND_LINE = re.compile(
     r"\| WARNING +\| [^\n]* - Device (\d+) "
     r"(?:PCC: |tile hashes differ at (?:iteration|reference run) \d+: \d+ tiles; tiles per core: ([^\n]*))"
 )
+_ND_CORE = re.compile(r" - ND device (\d+) logical core \((\d+),(\d+)\)")
+
+
+def nd_lines(log: Path) -> str:
+    """The lines nd_before_hang reads, from the whole log: a long clean run after the ND pushes it out of read_tail."""
+    with open(log, errors="replace") as f:
+        return "".join(line for line in f if _ND_LINE.search(line) or _ND_CORE.search(line))
 
 
 def nd_before_hang(log_text: str) -> str:
@@ -160,6 +167,8 @@ def nd_before_hang(log_text: str) -> str:
     for dev, where in _ND_LINE.findall(log_text):
         cores = found.setdefault(int(dev), set())
         cores.update((int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)x\d+", where))
+    for dev, x, y in _ND_CORE.findall(log_text):  # the synced loop names the cores on lines of their own
+        found.setdefault(int(dev), set()).add((int(x), int(y)))
     parts = []
     for dev, cores in sorted(found.items()):
         names = f"core{'s' * (len(cores) > 1)} " + " ".join(f"({x},{y})" for x, y in sorted(cores))

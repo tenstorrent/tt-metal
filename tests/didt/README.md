@@ -155,8 +155,9 @@ chip set after that reset, and `forced` lists the devs it passed to `--vf-sweep-
 
 Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offset`, `vcore`, `vcore_min`, `k`, `n`,
 `result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
-after a galaxy reset; every swept chip of the step reads its own points from that run's log. Each point is logged when
-it ends, so a pass that hangs or times out keeps the points it finished.
+after a galaxy reset; every swept chip of the step reads its own points from that run's log. The Python steps
+log each point when it ends, so a pass that hangs or times out keeps the points it finished. The C++ NOC sweep logs its
+points only when it stops: a killed one keeps none.
 
 `maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it
