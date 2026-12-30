@@ -24,8 +24,8 @@ Owner:
 """
 
 from triage import triage_singleton, ScriptConfig, TTTriageError, run_script
-from parse_inspector_logs import get_log_directory
-from utils import resolve_mpi_rank
+from parse_inspector_logs import InspectorLogsData, get_log_directory
+from utils import WARN, resolve_mpi_rank
 import asyncio
 import atexit
 import capnp
@@ -49,9 +49,12 @@ class InspectorRpcRemoteException(InspectorException):
 
 
 class InspectorRpcController(InspectorData):
-    def __init__(self, host, port):
+    def __init__(self, host, port, log_directory: str | None = None):
         self.host = host
         self.port = port
+        # Saved inspector logs of the same process. Used when the program list is too large for one RPC message.
+        self.log_directory = log_directory
+        self._programs_from_logs = None
         self.running = None
         self.queue: asyncio.Queue[object | None] = asyncio.Queue()
         self.loop = asyncio.new_event_loop()
@@ -113,6 +116,28 @@ class InspectorRpcController(InspectorData):
         return await method(*args, **kwargs)
 
     REMOTE_EXCEPTION_TEXT_START = "remote exception: e.what() = "
+
+    def getPrograms(self):
+        """Program list of the live process.
+
+        The RPC sends all programs in one message. A large model is over the Cap'n Proto single-message limit
+        (64 MiB), and the call then fails on the server side. In that case the program and kernel list comes from
+        the saved inspector logs (programs_log.yaml, kernels.yaml) of the same process. Kernel lookups by id
+        (getKernel) still go to the live RPC.
+        """
+        if self._programs_from_logs is not None:
+            return self._programs_from_logs
+        try:
+            return self.__getattr__("getPrograms")()
+        except InspectorException as e:
+            text = str(e)
+            if "size limit" not in text and "traversalLimitInWords" not in text:
+                raise
+            if not self.log_directory or not os.path.exists(os.path.join(self.log_directory, "programs_log.yaml")):
+                raise
+            WARN(f"getPrograms is too large for one RPC message; reading the program list from {self.log_directory}")
+            self._programs_from_logs = InspectorLogsData(self.log_directory).getPrograms()
+            return self._programs_from_logs
 
     def __getattr__(self, name: str):
         def method(*args, **kwargs):
@@ -184,11 +209,16 @@ def run(args, context) -> InspectorData:
         # If MPI rank is available, add rank to the RPC host and port
         rank = resolve_mpi_rank()
 
+    # Saved logs of the same process, for calls that are too large for one RPC message
+    saved_logs = get_log_directory(log_directory)
+    if rank is not None:
+        saved_logs = os.path.join(saved_logs, f"_rank_{rank}")
+
     # First try to connect to Inspector RPC
     try:
         if rank is not None:
             rpc_port = int(rpc_port) + rank
-        return InspectorRpcController(rpc_host, rpc_port)
+        return InspectorRpcController(rpc_host, rpc_port, saved_logs)
     except Exception:
         pass
 

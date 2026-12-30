@@ -55,7 +55,8 @@ class SemaphoreProvider:
         # Watcher kernel id -> semaphores of that kernel's program.
         self.semaphores_by_kernel: dict[int, list] = {}
         for program in inspector_data.getPrograms().programs:
-            semaphores = list(program.semaphores)
+            # Programs read from the saved logs carry no semaphore list.
+            semaphores = list(getattr(program, "semaphores", []))
             for kernel in program.kernels:
                 self.semaphores_by_kernel[kernel.watcherKernelId] = semaphores
         # (address, core ranges, exalens device ids, host-written value) per live GlobalSemaphore this rank reaches.
