@@ -14,11 +14,11 @@
 | Op-allocated `GlobalSemaphore` (`WorkloadDescriptor::semaphores`) | `MeshWorkloadArtifacts::global_semaphores` | [Op-allocated](#op-allocated-globalsemaphores) |
 | Kernel reads the semaphore's address from an argument (for `noc_semaphore_*`, fabric packet headers, helpers) | `GlobalSemaphore(global_sem::<name>).address()`; every use of the address unchanged | [Kernel side](#kernel-side-the-device-object) |
 | Device-to-device `MeshSocket` config address → `create_{sender,receiver}_socket_interface(addr)` | `MeshSocketParameter` + binding; `create_{sender,receiver}_socket_interface(mesh_socket::<name>)`; on a cache hit, the translated override supplies it again | [MeshSockets](#meshsockets) |
+| `H2DSocket` / `D2HSocket` config address → `create_{receiver,sender}_socket_interface(addr)` | `HostDeviceSocketParameter` + binding; `create_{receiver,sender}_socket_interface(host_device_socket::<name>)` | [Host-device sockets](#host-device-sockets) |
 | `append_fabric_connection_rt_args` (one sender, or `FabricConnectionManager` with present-flags) | `FabricConnectionsSpec` + `FabricConnectionBinding` | [Fabric connections](#fabric-connections) |
 | `append_routing_plane_connection_manager_rt_args` with one link per worker | the same, with several targets | [RoutingPlaneConnectionManager](#routingplaneconnectionmanager) |
 | RPCM with auto-selected or per-route links | **Unsupported** | [Appendix A](../audit/metal2_audit.md#routingplaneconnectionmanager-with-per-route-or-auto-selected-links--unsupported) |
 | Fabric mux: V1 (`FabricMuxConfig`, a `tt_fabric_mux.cpp` kernel, `fabric_mux_connection_{ct,rt}_args`) or V2 (`FabricMuxV2Config`, `add_fabric_mux_v2_to_program`) | `FabricMuxSpec` + `FabricMuxBinding`; the runtime adds the mux kernel and writes every mux arg | [Fabric muxes](#fabric-muxes) |
-| `H2DSocket` / `D2HSocket` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#h2d--d2h-socket--unsupported) |
 | `*FusedOpSignaler`, `GlobalCircularBuffer` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) |
 
 **Program shape.** CCL factories build one program per mesh coordinate (a per-coordinate `create_descriptor`, or a `WorkloadDescriptor`), so they target [`MeshWorkloadSpecFactoryConcept`](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept). Keep one `PerCoordProgram` per coordinate, with `range = ttnn::MeshCoordinateRange(coord)`. Fabric targets resolve per device, and a device at the end of a line simply has fewer connections in its own spec. Don't merge coordinates into wider ranges: that is an optimization, not port work. **A ported-from factory that already merges** (`merge_per_device_programs = true`, e.g. `dit_fused_distributed_rmsnorm`) ports only if the merge survives whole, per [TTNN integration](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept): splitting it adds host dispatch work on every call, and a port must be performance-neutral. One `ProgramSpec` must resolve its fabric targets on every device of its range, and a kernel's bound sides are fixed per compiled program. So the legacy range ports as one entry only on a 1D fabric (2D targets are absolute peers) and only when every device in it has the same set of sides, as on a ring. `pad_per_device_runtime_args = true` is the cue that it doesn't: the legacy merge pads the devices with fewer connections. Otherwise stop. Fabric connection args that differ per device become framework-owned per-device run args on their own.
@@ -177,6 +177,42 @@ SocketSenderInterface sender_socket = create_sender_socket_interface(mesh_socket
 
 - **Use the overload that the legacy kernel used:** `create_sender_socket_interface` for a sender socket, `create_receiver_socket_interface` for a receiver socket.
 - **Change nothing downstream.** Page-size setup, `socket_reserve_pages`, `socket_push_pages`, `socket_wait_for_pages`, `socket_pop_pages`, `fabric_socket_notify_*` and the rest stay as legacy has them.
+
+## Host-device sockets
+
+An `H2DSocket` carries data from the host to one node, and a `D2HSocket` carries data from one node to the host. The program declares a parameter with the type of the socket, one data-movement kernel binds it, and the run args supply the object. The declarations are experimental and live in advanced options (`experimental/metal2_host_api/host_device_socket_parameter.hpp`, `advanced_options.hpp`).
+
+```cpp
+// Legacy (the config address is a kernel argument):
+writer_compile_args = {h2d_socket.get_config_buffer_address(), ...};
+
+// Metal 2.0:
+using namespace tt::tt_metal::experimental;
+spec.advanced_options.host_device_socket_parameters = {HostDeviceSocketParameter{
+    .unique_id = HostDeviceSocketParamName{"socket"},
+    // For a D2HSocket: HostDeviceSocketParameter::D2H{}
+    .type = HostDeviceSocketParameter::H2D{.mode = h2d_socket.get_h2d_mode()}}};
+writer.advanced_options.host_device_socket_bindings = {HostDeviceSocketBinding{
+    .host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
+run_params.advanced_options.host_device_socket_args = {
+    {HostDeviceSocketParamName{"socket"}, std::cref(h2d_socket)}};
+```
+
+The kernel builds its socket interface from the binding token. The address argument drops ([Dropped Plumbing](../port/metal2_port.md#dropped-plumbing)).
+
+```cpp
+// Legacy:
+SocketReceiverInterface receiver_socket = create_receiver_socket_interface(socket_config_addr);
+
+// Metal 2.0 (for a D2HSocket: SocketSenderInterface, create_sender_socket_interface):
+SocketReceiverInterface receiver_socket = create_receiver_socket_interface(host_device_socket::socket);
+```
+
+- **Always set `.type`.** A parameter without it declares an `H2DSocket` in `HOST_PUSH` mode.
+- **One program, one kernel, one node.** The socket has one endpoint core. Return one `PerCoordProgram`, for the socket's device coordinate. Return no entry for a coordinate where the legacy factory returns an empty descriptor. The binding kernel has one thread and runs only on the endpoint core.
+- **The socket and the op's tensors must be on the same `MeshDevice` object.** The run args are rejected otherwise, also when one is on a submesh of the other. If the legacy op accepts such a socket, record the change in the port report.
+- **Don't change the program hash, and add no override for the socket.** The legacy hash contains the config address, so a socket at a different address is a cache miss. Leave the address there ([The cache key](ttnn_factory.md#the-cache-key-leave-the-custom-hash-alone)): the adapter doesn't rebind a socket on a hit.
+- **Change nothing downstream in the kernel.** The other socket calls, the PCIe reads and writes, and any argument that selects the `H2DMode` keep their legacy behavior.
 
 ## Fabric connections
 
@@ -452,6 +488,5 @@ Summarized here; the recognition signals are in [Appendix A](../audit/metal2_aud
 - **Different links for the targets of one RPCM**, including auto-selected links.
 - **A `GlobalSemaphore` in a compute kernel.**
 - **A caller `GlobalSemaphore` that no override re-applies on a cache hit.**
-- **`H2DSocket` / `D2HSocket`**: host-to-device and device-to-host streams over PCIe. The socket binding accepts only a device-to-device `MeshSocket` ([MeshSockets](#meshsockets)).
 - **`*FusedOpSignaler`**: fused matmul+CCL ops read runtime args across ops by position. The Metal 2.0 matmul forks reject a fused op on purpose.
 - **`GlobalCircularBuffer`**, already gated.
