@@ -4,11 +4,15 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_gcd.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -92,6 +96,61 @@ inline void _calculate_lcm_gcd_sfp_rows_() {
     }
 }
 
+// n-bit operands reach g within n - 1 Stein steps (exhaustive check, n = 1..15). Two steps per two bits; the
+// one min/max that 1-bit operands still need counts as a step.
+constexpr int lcm_gcd_steps(const int max_input_bits) { return max_input_bits < 2 ? 1 : 2 * (max_input_bits / 2); }
+
+// Int32 lcm(|a|, |b|) math policy: Stein GCD, fp32 quotient, SFPMUL24 product; |a|, |b| <= 2^MAX_INPUT_BITS - 1.
+// The result is not negative: one word in both encodings. lcm(0, 0) = 0 only because SFPMUL24 by |b| = 0 is 0.
+template <bool SIGN_MAGNITUDE_FORMAT, int MAX_INPUT_BITS = LCM_MAX_INPUT_BITS>
+struct LcmMath {
+    static_assert(
+        MAX_INPUT_BITS > 0 && MAX_INPUT_BITS <= LCM_MAX_INPUT_BITS, "lcm operands must fit a 15-bit magnitude budget");
+
+    using value_type = sfpi::vInt;
+
+    sfpi_inline static sfpi::vInt apply(sfpi::vInt a, sfpi::vInt b) {
+        sfpi::vUInt abs_a;
+        sfpi::vUInt abs_b;
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            abs_a = sfpi::abs(sfpi::as<sfpi::vSMag>(a));
+            abs_b = sfpi::abs(sfpi::as<sfpi::vSMag>(b));
+        } else {
+            abs_a = sfpi::abs(a);
+            abs_b = sfpi::abs(b);
+        }
+
+        const sfpi::vInt g = _gcd_stein_<lcm_gcd_steps(MAX_INPUT_BITS)>(abs_a, abs_b);
+
+        // q = |a| / g: reciprocal seed + two Newton steps. The |a| cast keeps y from being consumed
+        // by the instruction right after SFPNONLINEAR. SM32 cast is safe: every cast operand is non-negative.
+        const sfpi::vFloat g_f = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(g), sfpi::RoundMode::Nearest);
+        sfpi::vFloat y = sfpi::approx_recip(g_f);  // y ~ 1/g
+        const sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(abs_a), sfpi::RoundMode::Nearest);
+        sfpi::vFloat t = 1.0f - g_f * y;
+        y = t * y + y;
+        t = 1.0f - g_f * y;
+        y = t * y + y;
+        // q is an exact integer below 2^15.
+        const sfpi::vUInt q = sfpi::convert<sfpi::vUInt16>(a_f * y, sfpi::RoundMode::Nearest);
+
+        // lcm = q * |b| from the SFPMUL24 halves. SFPSHFT/SFPIADD don't stall on a 2-cycle producer
+        // (TEN-4581), so each consumer sits two instructions after its SFPMUL24: both multiplies first.
+        const sfpi::vUInt high = sfpi::fractional_mul(q, abs_b, sfpi::FractionalHalf::High);  // (q*b) >> 23
+        const sfpi::vUInt low = sfpi::fractional_mul(q, abs_b, sfpi::FractionalHalf::Low);    // low 23 bits
+        return sfpi::as<sfpi::vInt>(low + (high << 23));
+    }
+};
+
+// Math of op::Lcm on Dest and SrcS: I32 takes two's-complement operands, SM32 sign-magnitude ones.
+template <int MAX_INPUT_BITS, sfpi::DataLayout LAYOUT>
+struct math_for<op::Lcm<MAX_INPUT_BITS>, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        LcmMath<LAYOUT == sfpi::DataLayout::SM32, MAX_INPUT_BITS>,
+        NoMath>;
+};
+
 /**
  * @brief Record the GCD and tail replay bodies that @ref calculate_lcm replays.
  * @note Re-run after any op that records into replay slots [0, 28).
@@ -127,10 +186,10 @@ inline void calculate_lcm_init() {
 
     // lcm = q * |b| from the SFPMUL24 halves. SFPSHFT/SFPIADD don't stall on a 2-cycle producer
     // (TEN-4581), so each consumer sits two instructions after its SFPMUL24.
-    TTI_SFPMUL24(p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG7, sfpi::SFPMUL24_MOD1_UPPER);    // lreg7 = (q*b) >> 23
-    TTI_SFPMUL24(p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG0, sfpi::SFPMUL24_MOD1_LOWER);    // lreg0 = low 23 bits
+    TTI_SFPMUL24(p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG7, sfpi::SFPMUL24_MOD1_UPPER);  // lreg7 = (q*b) >> 23
+    TTI_SFPMUL24(p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG0, sfpi::SFPMUL24_MOD1_LOWER);  // lreg0 = low 23 bits
     TTI_SFPSHFT(LCM_MUL24_HI_SHIFT, p_sfpu::LREG7, p_sfpu::LREG7, LCM_SHFT_MOD_IMM_FROM_C);
-    TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG7, p_sfpu::LREG0, LCM_IADD_MOD_ADD);              // lreg0 = lo + hi
+    TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG7, p_sfpu::LREG0, LCM_IADD_MOD_ADD);  // lreg0 = lo + hi
 }
 
 /**
@@ -171,13 +230,13 @@ inline void calculate_lcm(
 
         // GCD setup: LREG2 = -a, LREG1 = b with exactly k trailing zeros, LREG3 = k - 31.
         TTI_SFPMOV(p_sfpu::LREG2, p_sfpu::LREG0, LCM_MOV_MOD_COPY);
-        TTI_SFPOR(p_sfpu::LREG1, p_sfpu::LREG0);                                           // lreg0 = c = a | b
+        TTI_SFPOR(p_sfpu::LREG1, p_sfpu::LREG0);  // lreg0 = c = a | b
         TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, LCM_MOV_MOD_COPY);
-        TTI_SFPIADD(0 /* imm12 */, p_sfpu::LCONST_0, p_sfpu::LREG3, LCM_IADD_MOD_SUB);     // lreg3 = -c
-        TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3);                                          // lreg3 = 2^k
+        TTI_SFPIADD(0 /* imm12 */, p_sfpu::LCONST_0, p_sfpu::LREG3, LCM_IADD_MOD_SUB);  // lreg3 = -c
+        TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3);                                       // lreg3 = 2^k
         TTI_SFPMOV(p_sfpu::LREG1, p_sfpu::LREG0, LCM_MOV_MOD_COPY);
-        TTI_SFPAND(p_sfpu::LREG3, p_sfpu::LREG0);                                          // lreg0 = b & 2^k
-        TTI_SFPSETCC(LCM_SETCC_IMM12_INT32, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_EQ0);  // lanes where b is even
+        TTI_SFPAND(p_sfpu::LREG3, p_sfpu::LREG0);                                            // lreg0 = b & 2^k
+        TTI_SFPSETCC(LCM_SETCC_IMM12_INT32, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_EQ0);    // lanes where b is even
         TTI_SFPSWAP(LCM_SWAP_IMM12, p_sfpu::LREG2, p_sfpu::LREG1, sfpi::SFPSWAP_MOD1_SWAP);  // swap(a, b) there
         TTI_SFPENCC(0 /* imm12 */, LCM_ENCC_MOD_RESET);                                      // re-enable all lanes
         TTI_SFPABS(p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPABS_MOD1_INT);
@@ -194,6 +253,49 @@ inline void calculate_lcm(
         TT_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, out_offset + (d << 1));
     }
 }
+
+/**
+ * @brief Dest Int32 lcm op type, lcm(|in0|, |in1|): index-walked rows; the output tile may alias either input.
+ *
+ * @note The compiler records the gcd steps into the replay buffer inside every calculate() call: an op that records
+ *       its body at init must be re-initialised after an lcm.
+ */
+template <bool SIGN_MAGNITUDE_FORMAT, int MAX_INPUT_BITS, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<LcmMath<SIGN_MAGNITUDE_FORMAT, MAX_INPUT_BITS>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<LcmMath<SIGN_MAGNITUDE_FORMAT, MAX_INPUT_BITS>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        static_assert(
+            MAX_INPUT_BITS > 0 && MAX_INPUT_BITS <= LCM_MAX_INPUT_BITS,
+            "lcm operands must fit a 15-bit magnitude budget");
+
+        using Math = LcmMath<SIGN_MAGNITUDE_FORMAT, MAX_INPUT_BITS>;
+        // Explicit I32 layout for integer loads/stores (TEN-4674).
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+        calculate_operands<Math, ITERATIONS>(
+            math_setup<Math>(),
+            Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
+            Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
+            Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
+        if constexpr (ITERATIONS == 1) {
+            // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
+            // (no increment) it reuses the row stored here as the next call's load of the same address.
+            sfpi::dst_reg += 0;
+        }
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

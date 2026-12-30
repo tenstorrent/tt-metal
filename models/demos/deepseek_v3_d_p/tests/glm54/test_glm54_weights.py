@@ -51,20 +51,18 @@ def _golden_rows(layer: int, rows) -> torch.Tensor:
 # --- synthetic gates ------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("per_channel", [False, True], ids=["scalar", "per_channel"])
-def test_gate_weights_shape_dtype_and_seed(per_channel, expect_error):
-    width = HIDDEN if per_channel else 1
-    g1 = synthetic_gate_weights(HIDDEN, 1, seed=3, per_channel=per_channel)
+def test_gate_weights_shape_dtype_and_seed(expect_error):
+    g1 = synthetic_gate_weights(HIDDEN, 1, seed=3)
     assert {k: (tuple(v.shape), v.dtype) for k, v in g1.items()} == {
         "norm_weight": ((HIDDEN,), torch.bfloat16),
-        "proj_weight": ((width, HIDDEN), torch.bfloat16),
-        "proj_bias": ((width,), torch.bfloat16),
+        "proj_weight": ((1, HIDDEN), torch.bfloat16),
+        "proj_bias": ((1,), torch.bfloat16),
     }
-    again = synthetic_gate_weights(HIDDEN, 1, seed=3, per_channel=per_channel)
+    again = synthetic_gate_weights(HIDDEN, 1, seed=3)
     assert all(torch.equal(g1[k], again[k]) for k in g1)
-    other_seed = synthetic_gate_weights(HIDDEN, 1, seed=4, per_channel=per_channel)
+    other_seed = synthetic_gate_weights(HIDDEN, 1, seed=4)
     assert not torch.equal(g1["proj_weight"], other_seed["proj_weight"])
-    pass2 = synthetic_gate_weights(HIDDEN, 2, seed=3, per_channel=per_channel)
+    pass2 = synthetic_gate_weights(HIDDEN, 2, seed=3)
     assert not torch.equal(g1["proj_weight"], pass2["proj_weight"])  # A1b: own weights per pass
     with expect_error(ValueError, "loop pass must be one of"):
         synthetic_gate_weights(HIDDEN, 3, seed=3)

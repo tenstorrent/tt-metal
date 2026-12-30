@@ -16,18 +16,12 @@ from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import Kimi
 from models.experimental.kimi_k3_moonvit_v2.reference.modeling_kimi_k3 import tpool_patch_merger
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
-    GRIDS,
-    PADDING_LAYOUT_GRIDS,
-    MeshRows,
-    device_config,
+    ChipRows,
+    one_chip_config,
     random_patches,
-    padding_layout_grid,
-    sampled_rows,
-    REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS,
-    SAMPLED_ROWS_PER_CHIP,
 )
+from models.experimental.kimi_k3_moonvit_v2.tests.grids import REFERENCE_IMAGES
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
-    RING_SIZE,
     MoonViTConfig,
     check_grid,
     resolve_parallel,
@@ -59,7 +53,7 @@ def test_from_hf_config_defaults_match_reference(tmp_path, vision_config):
 
 
 @SYNTHETIC
-@pytest.mark.parametrize("grid", GRIDS.values(), ids=GRIDS.keys())
+@REFERENCE_IMAGES
 @torch.no_grad()
 def test_forward_shape(config, reference, grid):
     pixels, grid_thws = random_patches(config, grid)
@@ -108,61 +102,19 @@ def test_rejects_unsupported_grids(config, expect_error, grid, message):
         check_grid(torch.tensor(grid), config)
 
 
-@PADDING_LAYOUT_GRIDS
-def test_padding_layout_grids(config, size):
-    """Each row-wise device grid is a valid image, and its shape and the quarter one P150 runs of it
-    are what its name promises."""
-    (grid,) = padding_layout_grid(size)
-    _, h, w = check_grid(torch.tensor([grid]), config)
-    chip = MeshRows(h * w, config.max_patches, None)
-    real = chip.real_slice.stop - chip.real_slice.start
-    last_chip = config.max_patches - chip.share
-    if size in ("full", "max_side"):
-        assert h * w == config.max_patches
-        assert (chip.start, real) == (last_chip, chip.share)
-    if size == "max_side":
-        assert max(h, w) == config.max_side_patches
-    if size == "partial":
-        assert chip.start == last_chip and real % 32 and real < chip.share
-    if size == "small":
-        assert chip.start == 0 and real == h * w < chip.share
-
-
-def test_mesh_rows():
-    """On the ring every row; on one chip the quarter of the last ring chip with real rows."""
+def test_chip_rows():
+    """The quarter of the last ring chip with real rows."""
     x = torch.arange(10.0)[:, None]
-    ring = MeshRows(10, 16, sp_axis=1)
-    assert torch.equal(ring.real_rows(x), x)
-    assert torch.equal(ring.padded_rows(x)[:10], x) and not ring.padded_rows(x)[10:].any()
-    chip = MeshRows(10, 16, sp_axis=None)
+    chip = ChipRows(10, 16)
     assert (chip.share, chip.start, chip.real_slice) == (4, 8, slice(8, 10))
     assert torch.equal(chip.real_rows(x), x[8:10])
     assert torch.equal(chip.padded_rows(x), torch.tensor([[8.0], [9.0], [0.0], [0.0]]))
     # An already padded tensor gives the same rows.
     assert torch.equal(chip.padded_rows(torch.nn.functional.pad(x, (0, 0, 0, 6))), chip.padded_rows(x))
-    assert MeshRows(16, 16, None).start == 12 and MeshRows(3, 16, None).start == 0
+    assert ChipRows(16, 16).start == 12 and ChipRows(3, 16).start == 0
 
 
 def test_one_device_runs_at_most_a_ring_chips_share(config, expect_error):
-    resolve_parallel(None, None, None, device_config(config, None))
+    resolve_parallel(None, None, None, one_chip_config(config))
     with expect_error(ValueError, "one ring chip's share"):
         resolve_parallel(None, None, None, config)
-
-
-@REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS
-def test_real_rows_from_each_chip_sampled_rows(config, size):
-    """The REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS sizes put real rows on every ring chip, and `sampled_rows` takes
-    SAMPLED_ROWS_PER_CHIP distinct real rows of each chip, its first and last real rows among them (on
-    `partial`, the last chip's end inside a tile)."""
-    (grid,) = padding_layout_grid(size)
-    _, h, w = check_grid(torch.tensor([grid]), config)
-    n, share = h * w, config.max_patches // RING_SIZE
-    chips = sampled_rows(n, config.max_patches)
-    assert len(chips) == RING_SIZE
-    for chip, rows in enumerate(chips):
-        first, last = chip * share, min((chip + 1) * share, n) - 1
-        assert len(rows) == len(rows.unique()) == SAMPLED_ROWS_PER_CHIP, chip
-        assert torch.equal(rows, rows.sort().values), chip
-        assert rows[0] == first and rows[-1] == last, chip
-    if size == "partial":
-        assert (n - (RING_SIZE - 1) * share) % 32

@@ -260,7 +260,7 @@ MeshPathResult find_2d_path_with_transit(bool require_deadlock_avoidance_last_ho
                 const FabricNodeId& transit_node = route[route.size() - 2];
                 auto last_hop_direction = control_plane.get_forwarding_direction(transit_node, dst_node);
                 if (!last_hop_direction.has_value() ||
-                    !fabric_context.need_deadlock_avoidance_support(
+                    !fabric_context.axis_has_protected_ring(
                         control_plane,
                         transit_node,
                         control_plane.routing_direction_to_eth_direction(*last_hop_direction))) {

@@ -147,17 +147,6 @@ struct RingStreamingMaskCtx : LocalNPaddedTilesField<DynamicLocalN, LocalNPadded
     }
 };
 
-template <uint32_t srca_old_cb, uint32_t srca_new_cb, uint32_t srcb_old_cb, uint32_t srcb_new_cb>
-ALWI void sdpa_maybe_reconfig_data_format(uint32_t runtime_srca_old_cb, uint32_t runtime_srcb_old_cb) {
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    if constexpr (
-        sdpa_unpack_format_changed<srca_old_cb, srca_new_cb>() ||
-        sdpa_unpack_format_changed<srcb_old_cb, srcb_new_cb>()) {
-        reconfig_data_format(runtime_srca_old_cb, srca_new_cb, runtime_srcb_old_cb, srcb_new_cb);
-    }
-#endif
-}
-
 /**
  * Blocked subblock matmul with absolute offset packing.
  * Always uses pack_tile<true> at row-major positions in out_cb.
@@ -1010,8 +999,8 @@ static void sdpa_inner_loop_step(
         CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
         kt_index_offset = 0;
 
-        sdpa_maybe_pack_reconfig_data_format<cb_normalized_out, cb_qkt_im>();
-        sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
+        pack_reconfig_data_format(cb_normalized_out, cb_qkt_im);
+        reconfig_data_format(cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in);
         sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
         // Configure pack once before the kt loop for cb_qkt_im. Both sub_exp
         // and blocked_matmul_and_pack skip their internal configure (same cb+width).
@@ -1071,7 +1060,7 @@ static void sdpa_inner_loop_step(
         for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
             if (q_subblock > 0) {
                 uint32_t prev_q_subblock = q_subblock - 1;
-                sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+                reconfig_data_format(cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im);
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                     cb_qkt_im,
                     cur.max,
@@ -1082,8 +1071,8 @@ static void sdpa_inner_loop_step(
                     qkt_subblock_h,
                     actual_sbw,
                     /*skip_pack_configure=*/true);
-                sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
-                sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+                pack_reconfig_data_format(cb_recip_scratch, cb_qkt_im);
+                reconfig_data_format(cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in);
                 sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
             }
             {
@@ -1110,7 +1099,7 @@ static void sdpa_inner_loop_step(
             }
         }
         // Restore float16b for mask/reduce after Q@KT.
-        sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+        reconfig_data_format(cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im);
 
         // Mask stamp/apply: L1-accumulate the mask onto cb_qkt_im for this row group. A dense
         // user-provided mask and the structured lightweight palette are mutually exclusive — the
@@ -1308,8 +1297,9 @@ static void sdpa_inner_loop_step(
                     {
                         MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
                         uint32_t v_index_offset = 0;
-                        sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
-                            out_cb, out_cb);
+                        // sub_exp leaves srcB on cur.max, a runtime id. cb_qkt_im has the same format, and as
+                        // a compile-time id it lets the check fold. The V matmuls below do the same.
+                        reconfig_data_format(cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im);
                         // cb_qkt_im rows are laid out at KT_stride even when this kt_sub only consumes a
                         // narrower logical width. Keep unpack init on the physical stride; inner_dim below
                         // still limits how many V rows are multiplied.
@@ -1337,7 +1327,7 @@ static void sdpa_inner_loop_step(
                                 /*skip_pack_configure=*/true);
                             v_index_offset += qktv_subblock_w;
                         }
-                        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+                        reconfig_data_format(cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im);
                     }
 
                     if (kt_sub > 0) {
@@ -1381,8 +1371,7 @@ static void sdpa_inner_loop_step(
                     }
                     {
                         MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
-                        sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
-                            out_cb, out_cb);
+                        reconfig_data_format(cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im);
                         inplace_v_matmul_pack_batched<vDHt, dst_size, qktv_h>(
                             cb_qkt_im,
                             cb_v_in,
@@ -1391,7 +1380,7 @@ static void sdpa_inner_loop_step(
                             /*inner_dim=*/actual_sbw,
                             KT_stride,
                             /*inner_start=*/kt_sub * actual_sbw);
-                        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+                        reconfig_data_format(cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im);
                     }
                     if (accumulate_in_l1) {
                         PACK((llk_pack_reconfig_l1_acc(0)));
@@ -1495,8 +1484,7 @@ static void sdpa_inner_loop_step(
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
                 uint32_t v_index_offset = 0;
-                sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
-                    out_cb, out_cb);
+                reconfig_data_format(cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im);
                 // See the q_subblock-0 V matmul above: active_Sk can be narrower than the physical
                 // cb_qkt_im row stride, but the unpacker is configured for the physical layout.
                 sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, cur_h, KT_stride);
@@ -1524,7 +1512,7 @@ static void sdpa_inner_loop_step(
                         /*skip_pack_configure=*/true);
                     v_index_offset += qktv_subblock_w;
                 }
-                sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+                reconfig_data_format(cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im);
             }
 
             // SALAD corrections for previous group (always full, h=qktv_h) + row-by-row push

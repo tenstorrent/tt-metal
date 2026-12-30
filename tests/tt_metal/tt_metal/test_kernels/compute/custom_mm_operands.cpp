@@ -22,7 +22,11 @@ void kernel_main() {
     constexpr std::uint32_t producer_ct = mode == 2 ? 2 : 1;
     // Plain matmul packs two Dense tiles, so the second tile is found through the W stride set by short init.
     constexpr std::uint32_t output_block_tiles = mode == 0 ? 2 : 1;
-    constexpr auto weight_format = mode == 1 ? DataFormat::Bfp8_b : DataFormat::Float16_b;
+    // Float32 weights at a 32-bit Dest (plain mode only): the weights still go into a Src register.
+    constexpr bool f32_weights = get_compile_time_arg_val(4);
+    constexpr auto weight_format = f32_weights ? DataFormat::Float32
+                                   : mode == 1 ? DataFormat::Bfp8_b
+                                               : DataFormat::Float16_b;
     using Activation = experimental::LLKOperand<DataFormat::Float16_b, TensorShape{rows, 16, 1, 2}>;
     using Weight = experimental::LLKOperand<weight_format, TensorShape{16, 16, 2, 2}>;
     using Output = Activation;  // c_16

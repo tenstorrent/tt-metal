@@ -34,29 +34,28 @@
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "dit_rmsnorm_scalar_setup.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
-constexpr uint32_t output_cb = get_compile_time_arg_val(0);
-constexpr uint32_t num_tile_cols = get_compile_time_arg_val(1);
-constexpr uint32_t block_size = get_compile_time_arg_val(2);
-constexpr uint32_t stats_transposed_local_cb = get_compile_time_arg_val(3);
-constexpr uint32_t stats_transposed_gathered_cb = get_compile_time_arg_val(4);
-constexpr uint32_t ring_size = get_compile_time_arg_val(5);
-constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(6);
+constexpr uint32_t output_cb = dfb::output;
+constexpr uint32_t num_tile_cols = get_arg(args::num_tile_cols);
+constexpr uint32_t block_size = get_arg(args::block_size);
+constexpr uint32_t stats_transposed_local_cb = dfb::stats_transposed_local;
+constexpr uint32_t stats_transposed_gathered_cb = dfb::stats_transposed_gathered;
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t head_dim_tiles = get_arg(args::head_dim_tiles);
 // The row split, the round count (pages per (device, forwarder)) and the pages per device all
 // follow from the common tile-row count and these two static counts, on worker and forwarder alike.
-constexpr uint32_t num_workers = get_compile_time_arg_val(7);
-constexpr uint32_t num_forwarders = get_compile_time_arg_val(8);
-constexpr uint32_t stick_bytes = get_compile_time_arg_val(9);  // 128
-// Shared packet CB (created on the whole core grid -> uniform L1 addr, so this
-// worker's CircularBuffer(packet_cb).get_write_ptr() == the forwarder core's
-// packet base) and grid-uniform sync sem ids.
-constexpr uint32_t packet_cb = get_compile_time_arg_val(10);
-constexpr uint32_t arrival_sem_id = get_compile_time_arg_val(11);
-constexpr uint32_t go_sem_id = get_compile_time_arg_val(12);
+constexpr uint32_t num_workers = get_arg(args::num_workers);
+constexpr uint32_t num_forwarders = get_arg(args::num_forwarders);
+constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);  // 128
+// One of the forwarder's two packet buffers (the packet scratchpad is at the same L1 address on
+// every worker and forwarder, so this worker's own address is the forwarder's packet base).
+constexpr uint32_t packet_bytes = get_arg(args::packet_bytes);
 // Tile row-0 layout (post transpose_wh): face_00 row0 = bytes [0,64), face_01
 // row0 = bytes [1024,1088). 32 fp32 = 128 B real data per stat tile.
 constexpr uint32_t kFaceRowBytes = 64u;
@@ -68,26 +67,18 @@ constexpr uint32_t kStatBytes = 128u;
 static_assert(stick_bytes % kStatBytes == 0, "stick_bytes must be a whole multiple of the 128 B packed stat stick");
 constexpr uint32_t num_stats = stick_bytes / kStatBytes;
 
-// Scalar/eps/trans_mat population args (after the output + dram accessors).
-constexpr auto output_args = TensorAccessorArgs<13>();
-constexpr auto stats_dram_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-constexpr uint32_t SCB = stats_dram_args.next_compile_time_args_offset();
-constexpr uint32_t w_sum_cb = get_compile_time_arg_val(SCB + 0);
-constexpr uint32_t w_avg_cb = get_compile_time_arg_val(SCB + 1);
-constexpr uint32_t w_eps_cb = get_compile_time_arg_val(SCB + 2);
-constexpr uint32_t w_transmat_cb = get_compile_time_arg_val(SCB + 3);
-constexpr uint32_t w_reduce_factor = get_compile_time_arg_val(SCB + 4);
-constexpr uint32_t w_eps_bits = get_compile_time_arg_val(SCB + 5);
-constexpr uint32_t w_fuse_rope = get_compile_time_arg_val(SCB + 6);
-constexpr auto w_transmat_args = TensorAccessorArgs<SCB + 7>();
+// Scalar/eps/trans_mat population args.
+constexpr uint32_t w_sum_cb = dfb::reduce_scalar_sum;
+constexpr uint32_t w_avg_cb = dfb::reduce_scalar_avg;
+constexpr uint32_t w_eps_cb = dfb::epsilon;
+constexpr uint32_t w_transmat_cb = dfb::transformation_mat;
+constexpr uint32_t w_reduce_factor = get_arg(args::reduce_factor);
+constexpr uint32_t w_eps_bits = get_arg(args::eps_bits);
+constexpr uint32_t w_fuse_rope = get_arg(args::fuse_rope);
 
 void kernel_main() {
-    size_t arg_idx = 0;
-    const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t transformation_mat_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t stats_dram_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t total_num_tile_rows = get_common_arg_val<uint32_t>(3);
-    const uint32_t worker_index = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t total_num_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t worker_index = get_arg(args::worker_index);
     const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_num_tile_rows, num_workers);
     const uint32_t tile_row_start =
         ttnn::runtime_length::core_start(worker_index, rows_per_worker, total_num_tile_rows);
@@ -96,31 +87,32 @@ void kernel_main() {
     const uint32_t num_chunks_per_device = num_forwarders * max_rounds;
     // Forwarder core NoC coords (which core to write the stick to / inc arrival),
     // plus this worker's per-core forwarder group + slot (runtime, differs per core).
-    const uint32_t fwd_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t fwd_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t my_forwarder_index = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t my_slot = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t fwd_x = get_arg(args::fwd_noc_x);
+    const uint32_t fwd_y = get_arg(args::fwd_noc_y);
+    const uint32_t my_forwarder_index = get_arg(args::my_forwarder_index);
+    const uint32_t my_slot = get_arg(args::my_slot);
 
     Noc noc;
     DataflowBuffer sum_dfb(w_sum_cb), avg_dfb(w_avg_cb);
     DataflowBuffer eps_dfb(w_eps_cb), transmat_dfb(w_transmat_cb);
 
-    DataflowBuffer cb_packet(packet_cb);
+    Scratchpad<uint32_t> packet_buf(scratch::packet);
     DataflowBuffer cb_output(output_cb);
     DataflowBuffer cb_stats_local(stats_transposed_local_cb);
     DataflowBuffer cb_stats_gathered(stats_transposed_gathered_cb);
 
-    // Grid-uniform: my own packet_cb base == the forwarder's packet base, and both
+    // My own packet buffer base == the forwarder's packet base, and both
     // semaphores resolve to the same L1 offset on me and on the forwarder.
-    const uint32_t fwd_packet_buf_addr = cb_packet.get_write_ptr();
-    const uint32_t packet_slot_bytes = cb_packet.get_tile_size();  // unit_packet_bytes (per round%2 slot)
-    Semaphore<> fwd_arrival_sem(arrival_sem_id);
-    Semaphore<> go_sem(go_sem_id);
+    const uint32_t fwd_packet_buf_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(packet_buf.local_mem()));
+    constexpr uint32_t packet_slot_bytes = packet_bytes;
+    Semaphore<> fwd_arrival_sem(sem::arrival);
+    Semaphore<> go_sem(sem::go);
 
     const uint32_t output_tile_bytes = cb_output.get_tile_size();
-    const auto output_accessor = TensorAccessor(output_args, output_addr);
+    const auto output_accessor = TensorAccessor(tensor::output);
     const uint32_t output_page_bytes = output_accessor.get_aligned_page_size();
-    const auto stats_dram = TensorAccessor(stats_dram_args, stats_dram_addr);
+    const auto stats_dram = TensorAccessor(tensor::stats_dram);
     const uint32_t gathered_tile_bytes = cb_stats_gathered.get_tile_size();
     const uint32_t stat_tile_bytes = cb_stats_local.get_tile_size();
 
@@ -132,7 +124,7 @@ void kernel_main() {
         w_transmat_cb,
         w_reduce_factor,
         static_cast<bool>(w_fuse_rope)>(
-        sum_dfb, avg_dfb, eps_dfb, transmat_dfb, w_eps_bits, TensorAccessor(w_transmat_args, transformation_mat_addr));
+        sum_dfb, avg_dfb, eps_dfb, transmat_dfb, w_eps_bits, TensorAccessor(tensor::transformation_mat));
 
     uint32_t go_target = 0;
     for (uint32_t tile_row = tile_row_start; tile_row < tile_row_end; tile_row++) {

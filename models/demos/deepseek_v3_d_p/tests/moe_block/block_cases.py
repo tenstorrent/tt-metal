@@ -102,6 +102,9 @@ class MistralLarge4BlockConfig:
     SCORE_FUNC = "softmax"
 
 
+_WINDOW_STEP = 10_007  # (_window_experts: values between two matrices' starts)
+
+
 def _bf16_experts(n, hidden, inter, g):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
@@ -115,6 +118,31 @@ def _bf16_experts(n, hidden, inter, g):
     ]
 
 
+def _window_experts(n, hidden, inter, seed, scales=None, dtype=torch.bfloat16):
+    """n distinct random experts in about 0.1 s: every matrix is a window of one random buffer, each starting
+    _WINDOW_STEP values after the one before (384 experts drawn one by one: ~90 s of randn and 27 GB). The step is a
+    prime, so no two matrices' rows and columns line up and the experts' outputs are uncorrelated: a token computed by
+    a wrong expert still fails the accuracy checks. The matrices share memory: read-only.
+    scales: gate / up's and down's (default 1/sqrt(fan-in), as _bf16_experts)."""
+    hs, ds = scales or (hidden**-0.5, inter**-0.5)
+    size = hidden * inter
+    g = torch.Generator().manual_seed(seed * 1_000_003)  # (off the small seeds the other weights use)
+    values = torch.randn(size + (3 * n - 1) * _WINDOW_STEP, generator=g)
+    gate_up, down = (values * hs).to(dtype), (values * ds).to(dtype)
+
+    def window(buf, k, rows, cols):
+        return buf[k * _WINDOW_STEP : k * _WINDOW_STEP + size].view(rows, cols)
+
+    return [
+        {
+            "gate_proj": window(gate_up, 3 * e, inter, hidden),
+            "up_proj": window(gate_up, 3 * e + 1, inter, hidden),
+            "down_proj": window(down, 3 * e + 2, hidden, inter),
+        }
+        for e in range(n)
+    ]
+
+
 def _bf16_gate(E, hidden, g):
     return {
         "weight": (torch.randn(E, hidden, generator=g) * hidden**-0.5).to(torch.bfloat16),
@@ -122,11 +150,25 @@ def _bf16_gate(E, hidden, g):
     }
 
 
+def _sum_experts(ids, w, routed, width, run):
+    """[S, width]: every token's picks' outputs, weighted and summed. ids, w: the picks' experts and weights [S, k];
+    run(expert, tok): the expert's output on token rows tok. Experts that are one object (one chip's repeated on every
+    chip) run once, over all their tokens: 12 runs and not one for each of 384 experts on MiniMax-M4."""
+    first = {}
+    distinct = torch.tensor([first.setdefault(id(r), e) for e, r in enumerate(routed)])
+    ids = distinct[ids]
+    acc = torch.zeros(ids.shape[0], width)
+    for e in torch.unique(ids).tolist():
+        tok, kk = (ids == e).nonzero(as_tuple=True)
+        acc.index_add_(0, tok, run(routed[e], tok) * w[tok, kk].unsqueeze(1))
+    return acc
+
+
 def _glm_weights(chips):
     K = GLM53Config
     g = torch.Generator().manual_seed(3)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
-    routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    routed = _window_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, seed=3)
     shared = _bf16_experts(1, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)[0]
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
@@ -151,19 +193,19 @@ def _glm_reference(x, sd):
 
 
 def _k3_weights(chips):
-    """K3's weights from init_helpers' creators and seeds (as TtMoe's K3 test made them); the routed experts one chip's
-    worth repeated on every chip (896 distinct experts would take the host ~120 GB)."""
+    """K3's weights: init_helpers' creators and seeds (as TtMoe's K3 test made them), the routed experts in their scale
+    and dtype from _window_experts, one chip's worth repeated on every chip (the block then packs one chip's, not
+    all 896)."""
     from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
         create_gate_weights,
         create_latent_weights,
         create_shared_expert_weights,
-        create_torch_expert_weights,
     )
 
     K = KimiK3Config
     H, Hr, E = K.EMB_SIZE, K.ROUTED_EXPERT_HIDDEN_SIZE, K.NUM_ROUTED_EXPERTS
     epc = E // chips
-    pool = create_torch_expert_weights(epc, Hr, K.MOE_INTERMEDIATE_SIZE, seed=1234)
+    pool = _window_experts(epc, Hr, K.MOE_INTERMEDIATE_SIZE, seed=1234, scales=(0.02, 0.02), dtype=torch.float32)
     return {
         "gate_weights": create_gate_weights(E, H, seed=9012),
         "routed_expert_weights": [pool[e % epc] for e in range(E)],
@@ -191,12 +233,12 @@ def _k3_reference(x, sd):
     w = scores.gather(-1, ids)
     w = w / w.sum(-1, keepdim=True) * K.ROUTE_SCALE
     h = x @ latent["down_proj"].float().T
-    acc = torch.zeros(x.shape[0], h.shape[1])
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        r = routed[e]
+
+    def expert(r, tok):
         a = situ(h[tok] @ r["gate_proj"].float().T, h[tok] @ r["up_proj"].float().T)
-        acc.index_add_(0, tok, (a @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+        return a @ r["down_proj"].float().T
+
+    acc = _sum_experts(ids, w, routed, h.shape[1], expert)
     acc = acc * torch.rsqrt(acc.pow(2).mean(-1, keepdim=True) + K.RMS_NORM_EPS) * latent["norm"].float()
     y = acc @ latent["up_proj"].float().T
     return y + situ(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
@@ -206,7 +248,7 @@ def _dsv41_weights(chips):
     K = DeepSeekV41FlashConfig
     g = torch.Generator().manual_seed(11)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
-    routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    routed = _window_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, seed=11)
     shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
@@ -234,10 +276,10 @@ def _dsv41_reference(x, sd):
 
 
 def _m3_weights(chips, K=MiniMaxM3BlockConfig):
-    """128 distinct experts (bf16 ~14 GB on the host, less than GLM-5.3's 256)."""
+    """128 distinct experts."""
     g = torch.Generator().manual_seed(13)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
-    routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    routed = _window_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, seed=13)
     shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_INTERMEDIATE_SIZE, g)[0]
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
@@ -274,7 +316,7 @@ def _m4_weights(chips):
     g = torch.Generator().manual_seed(14)
     E, epc = K.NUM_ROUTED_EXPERTS, K.NUM_ROUTED_EXPERTS // chips
     gate = _bf16_gate(E, K.EMB_SIZE, g)
-    pool = _bf16_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    pool = _window_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, seed=14)
     shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
     return {
         "gate_weights": gate,
@@ -297,11 +339,7 @@ def _m4_reference(x, sd):
     def glu(p, v):
         return torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)
 
-    acc = torch.zeros_like(x)
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        r = routed[e]
-        acc.index_add_(0, tok, (glu(r, x[tok]) @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+    acc = _sum_experts(ids, w, routed, x.shape[1], lambda r, tok: glu(r, x[tok]) @ r["down_proj"].float().T)
     return acc + glu(shared, x) @ shared["down_proj"].float().T
 
 
@@ -323,7 +361,7 @@ def _ml4_weights(chips):
     E, epc = K.NUM_ROUTED_EXPERTS, K.NUM_ROUTED_EXPERTS // chips
     gate = _bf16_gate(E, K.EMB_SIZE, g)
     del gate["e_score_correction_bias"]
-    pool = _bf16_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    pool = _window_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, seed=4)
     shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
     return {
         "gate_weights": gate,
@@ -373,15 +411,11 @@ def _ml4_reference(x, sd):
             "down_proj"
         ].float().T
 
-    acc = torch.zeros_like(x)
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        acc.index_add_(0, tok, mlp(routed[e], x[tok]) * w[tok, kk, None])
-    return acc + mlp(shared, x)
+    return _sum_experts(ids, w, routed, x.shape[1], lambda r, tok: mlp(r, x[tok])) + mlp(shared, x)
 
 
-# The last seeded state dict built, by (model, chips): GLM-5.3's 256 distinct experts take ~65 s of host randn, so the
-# cases of one process share it. Read-only after it is built: the adapter and the host references only read it.
+# The last seeded state dict built, by (weights function, chips): the cases of one process share it, and so do models with
+# the same weights (Kimi-K3 and K3.1). Read-only after it is built: the adapter and the host references only read it.
 _STATE_DICT_CACHE: dict = {}
 
 BARRIER_L1_SMALL = 4096  # (test_moe_block_perf's barrier: L1_SMALL a bank for its all-gathers)
@@ -403,9 +437,9 @@ class BlockModel:
     weka: bool = False  # real layers + golden activations on Weka
 
     def state_dict(self, chips: int) -> dict:
-        """weights(chips), reused while the process asks for the same (model, chips) (one entry kept: the host holds one
+        """weights(chips), reused while the process asks for the same weights (one entry kept: the host holds one
         model's experts at a time)."""
-        key = (self.name, chips)
+        key = (self.weights, chips)
         if key not in _STATE_DICT_CACHE:
             _STATE_DICT_CACHE.clear()
             _STATE_DICT_CACHE[key] = self.weights(chips)

@@ -1043,34 +1043,23 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     return names;
 }
 
-void ProgramImpl::register_mesh_socket_parameter(
-    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+void ProgramImpl::register_socket_parameter(
+    const SocketParameter& parameter,
+    const distributed::MeshDevice& device,
+    const distributed::MeshCoordinateRange& devices) {
     if (!metal2_registry_) {
         metal2_registry_ = Metal2NameRegistry{};
     }
-    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
-        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
-    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+    const auto [it, inserted] = metal2_registry_->socket_parameters.try_emplace(
+        parameter.name, RegisteredSocketParameter{.parameter = parameter, .device = &device, .devices = devices});
+    TT_FATAL(
+        inserted, "Duplicate {} parameter name: {}", SocketTypeName(parameter.name), SocketParamString(parameter.name));
 }
 
-const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
-    const std::string& name) const {
-    if (!metal2_registry_) {
-        return nullptr;
-    }
-    auto it = metal2_registry_->mesh_socket_parameters.find(name);
-    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
-}
-
-std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
-    std::vector<std::string> names;
-    if (metal2_registry_) {
-        names.reserve(metal2_registry_->mesh_socket_parameters.size());
-        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
-            names.push_back(name);
-        }
-    }
-    return names;
+const std::unordered_map<SocketParamName, ProgramImpl::RegisteredSocketParameter>& ProgramImpl::get_socket_parameters()
+    const {
+    static const std::unordered_map<SocketParamName, RegisteredSocketParameter> empty;
+    return metal2_registry_ ? metal2_registry_->socket_parameters : empty;
 }
 
 detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
@@ -3563,6 +3552,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         Inspector::program_compile_already_exists(this, device, build_env.build_key());
         return;
     }
+    this->validate_dataflow_buffer_noc_api_version(device_context_id);
     ScopedBusyClock compile_busy(kProgramCompileBusy);
     // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
     // last kernels and objects.

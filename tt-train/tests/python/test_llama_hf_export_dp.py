@@ -13,16 +13,13 @@ import ml_dtypes
 import pytest
 from llama_safetensors_helpers import (
     VOCAB,
-    assert_same_tensors,
+    assert_live_and_offline_export,
     e2e_config,
     hf_tensors,
-    read_safetensors_dir,
     write_hf_checkpoint,
 )
 
 import ttml
-import ttml.distributed_checkpointing as dcp
-from ttml.formats import hf
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
 from ttml.parallel import TPStrategy
@@ -50,8 +47,4 @@ def test_dp_tp_model_and_checkpoint_export_bit_for_bit(dp_tp_parallel_mesh, tmp_
     model = Llama(config)
     load_from_safetensors(model, source)
 
-    assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), expected)
-
-    dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), expected)
+    assert_live_and_offline_export(model, expected, tmp_path)
