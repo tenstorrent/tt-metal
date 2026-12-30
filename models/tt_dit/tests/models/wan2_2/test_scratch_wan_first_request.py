@@ -149,6 +149,9 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
 
     width0, height0, frames0 = CASES[0]
     cases = CASES[: int(os.environ.get("WAN_SCRATCH_NUM_CASES", len(CASES)))]
+    if os.environ.get("WAN_SCRATCH_CASES"):
+        # An explicit list, as WxHxF separated by commas.
+        cases = [tuple(int(n) for n in c.split("x")) for c in os.environ["WAN_SCRATCH_CASES"].split(",")]
     max_tokens = None
     if os.environ.get("WAN_SCRATCH_MAX_TOKENS"):
         max_tokens = max(((f - 1) // 4 + 1) * (h // 16) * (w // 16) for w, h, f in cases)
