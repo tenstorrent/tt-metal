@@ -444,7 +444,7 @@ class ErgoMoE:
             num_row_batches=self.row_batches,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
-        shared_normed = tp_rms_norm(
+        out = tp_rms_norm(
             shared,
             self.shared_norm,
             self.mesh_config,
@@ -452,11 +452,10 @@ class ErgoMoE:
             self.config.rms_norm_eps,
             self.norm_compute,
             gate=False,
+            residual=routed,
         )
         shared.deallocate(True)
-        out = ttnn.add(routed, shared_normed, dtype=ttnn.bfloat16)
         routed.deallocate(True)
-        shared_normed.deallocate(True)
         return out
 
     def place_experts(self, labels: torch.Tensor, previous: torch.Tensor) -> None:
