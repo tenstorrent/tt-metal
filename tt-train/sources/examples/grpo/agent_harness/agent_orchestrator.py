@@ -3,13 +3,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inference-side multi-turn Agent Rollout Orchestrator for remote HTTP GRPO.
+"""Standalone inference-side multi-turn Agent Rollout Orchestrator for HTTP GRPO.
 
-Sits on the **inference side** (serving-stack-agnostic) between
-:class:`HttpRolloutClient` / :class:`AsyncHttpRolloutClient` and:
+Runs with **zero ``ttml`` / ``ttnn`` dependency** (Python stdlib + optional
+``transformers`` tokenizer on the inference host), sitting between
+``HttpRolloutClient`` / ``AsyncHttpRolloutClient`` and:
   1. The serving frontend (SGLang ``POST /generate`` or OpenAI-compatible
-     ``POST /v1/completions``) via token-in/token-out generation with
-     exact sampler token IDs and per-token log-probs.
+     ``POST /v1/completions`` with RL vendor extensions) via token-in/token-out
+     generation with exact sampler token IDs and per-token log-probs.
   2. An external containerized-style Agent Harness service
      (:mod:`.agent_harness`, K8s-pod-compatible ``/v1/sessions`` HTTP API).
 
@@ -18,17 +19,20 @@ Design guarantees:
     generation call and frees the TT decode slot before dispatching to the
     external harness.
   - **Zero retokenization drift**: accumulates raw ``output_ids`` across turns
-    and tokenizes each tool observation once, appending ``loss_mask=1.0`` for
+    and formats tool observations via ``tokenizer.chat_template`` (tool role)
+    when available (falling back to ``\\n<tool_response>...</tool_response>\\n``
+    only when no chat template is configured), appending ``loss_mask=1.0`` for
     assistant tokens and ``loss_mask=0.0`` for tool-observation tokens.
-  - **Episode-boundary weight-swap coordination**: ``POST /pause_episodes``
-    drains active episodes before weight commit and ``POST /resume_episodes``
-    resumes admission; per-turn ``weight_version`` is also recorded so
-    async rollouts can track ``min(turn_weight_versions)`` for staleness.
+  - **Per-turn weight-swap coordination**: ``POST /pause_episodes`` gates new
+    model generation turns and drains only in-flight generation calls (not
+    whole multi-turn episodes), keeping sync stalls bounded to one generation
+    turn; ``POST /resume_episodes`` is idempotent and resumes admission.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -37,22 +41,246 @@ import signal
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from .agent_harness import AgentHarnessClient
 except ImportError:  # pragma: no cover - direct script execution
     from agent_harness import AgentHarnessClient
 
-from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_codec import generate_tokens
-
 logger = logging.getLogger("agent_orchestrator")
+
+_VALID_PROTOCOLS = ("auto", "sglang", "openai")
 
 _TOOL_CALL_RE = re.compile(
     r"<(?P<tag>tool_call|calc)>(?P<body>.*?)</(?P=tag)>",
     re.DOTALL,
 )
+
+
+def _direct_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], *, timeout_s: float) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with _direct_opener().open(req, timeout=float(timeout_s)) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from POST {url}: {err_body}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"POST {url} transport error: {exc}") from exc
+    try:
+        parsed = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"POST {url} returned invalid JSON: {text[:200]!r}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"POST {url} returned non-object JSON: {parsed!r}")
+    return parsed
+
+
+def _parse_int_not_bool(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise RuntimeError(f"Expected integer for {field_name}, got {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError as exc:
+            raise RuntimeError(f"Expected integer for {field_name}, got {value!r}") from exc
+    raise RuntimeError(f"Expected integer for {field_name}, got {value!r}")
+
+
+def _parse_token_id(tok: Any) -> int:
+    if isinstance(tok, bool):
+        raise RuntimeError(f"Cannot parse bool as token id: {tok!r}")
+    if isinstance(tok, int):
+        return tok
+    if isinstance(tok, str):
+        s = tok.strip()
+        try:
+            return int(s.split(":", 1)[1]) if s.startswith("token_id:") else int(s)
+        except ValueError as exc:
+            raise RuntimeError(f"Cannot parse integer token id from {tok!r}") from exc
+    raise RuntimeError(f"Cannot parse integer token id from {tok!r}")
+
+
+def _generate_tokens(
+    worker_url: str,
+    input_ids: Sequence[int],
+    sampling_params: Dict[str, Any],
+    *,
+    protocol: str = "auto",
+    model_name: Optional[str] = None,
+    timeout_s: float = 300.0,
+) -> Tuple[List[int], List[float], int]:
+    """Self-contained stdlib HTTP completion call (SGLang ``/generate`` or OpenAI ``/v1/completions``)."""
+    base = str(worker_url).rstrip("/")
+    if base.endswith("/v1/chat/completions"):
+        raise ValueError(
+            f"Unsupported worker_url={worker_url!r}: /v1/chat/completions is not supported; "
+            "pass the service root URL or /v1/completions."
+        )
+    kind = str(protocol).lower().strip()
+    if kind not in _VALID_PROTOCOLS:
+        raise ValueError(f"Unsupported protocol={protocol!r}; expected one of {_VALID_PROTOCOLS}")
+    resolved = (
+        ("openai" if base.endswith("/v1/completions") or base.endswith("/v1") else "sglang") if kind == "auto" else kind
+    )
+
+    if resolved == "sglang":
+        url = base if base.endswith("/generate") else f"{base}/generate"
+        payload: Dict[str, Any] = {
+            "input_ids": [int(t) for t in input_ids],
+            "sampling_params": dict(sampling_params),
+            "return_logprob": True,
+            "stream": False,
+        }
+        resp = _http_post_json(url, payload, timeout_s=timeout_s)
+        if "output_ids" not in resp or not isinstance(resp["output_ids"], list):
+            raise RuntimeError(f"/generate response missing list field 'output_ids': {resp!r}")
+        output_ids = [_parse_int_not_bool(t, field_name="output_ids[]") for t in resp["output_ids"]]
+        meta = resp.get("meta_info") or {}
+        if not isinstance(meta, dict):
+            raise RuntimeError(f"/generate response 'meta_info' must be a dict, got {type(meta).__name__}")
+        raw_lps = meta.get("output_token_logprobs")
+        if not isinstance(raw_lps, list) or len(raw_lps) != len(output_ids):
+            raise RuntimeError(f"/generate logprobs missing or length mismatch: {resp!r}")
+        logprobs: List[float] = []
+        for idx, item in enumerate(raw_lps):
+            if isinstance(item, (list, tuple)):
+                if len(item) < 1 or item[0] is None or isinstance(item[0], bool):
+                    raise RuntimeError(f"/generate invalid logprob entry at index {idx}: {item!r}")
+                if len(item) >= 2 and item[1] is not None:
+                    tok_id = _parse_int_not_bool(item[1], field_name=f"output_token_logprobs[{idx}][1]")
+                    if tok_id != output_ids[idx]:
+                        raise RuntimeError(f"/generate token_id mismatch at index {idx}: {tok_id} != {output_ids[idx]}")
+                logprobs.append(float(item[0]))
+            else:
+                if item is None or isinstance(item, bool):
+                    raise RuntimeError(f"/generate invalid scalar logprob at index {idx}: {item!r}")
+                logprobs.append(float(item))
+        raw_ver = meta.get("weight_version")
+        if raw_ver is None:
+            raw_ver = resp.get("weight_version")
+        version = _parse_int_not_bool(raw_ver, field_name="meta_info.weight_version")
+        return output_ids, logprobs, version
+
+    # OpenAI-compatible `/v1/completions` with RL vendor extensions.
+    if base.endswith("/v1/completions"):
+        url = base
+    elif base.endswith("/v1"):
+        url = f"{base}/completions"
+    else:
+        url = f"{base}/v1/completions"
+    max_tokens = int(sampling_params.get("max_new_tokens", sampling_params.get("max_tokens", 128)))
+    payload = {
+        "model": model_name or "policy",
+        "prompt": [int(t) for t in input_ids],
+        "max_tokens": max_tokens,
+        "temperature": float(sampling_params.get("temperature", 1.0)),
+        "top_p": float(sampling_params.get("top_p", 1.0)),
+        "n": int(sampling_params.get("n", 1)),
+        "logprobs": 1,
+        "stream": False,
+        "return_tokens_as_token_ids": True,
+        "nvext": {
+            "return_tokens_as_token_ids": True,
+            "return_weight_version": True,
+            "extra_fields": ["engine_data"],
+        },
+    }
+    if "top_k" in sampling_params and sampling_params["top_k"] is not None:
+        payload["top_k"] = int(sampling_params["top_k"])
+    resp = _http_post_json(url, payload, timeout_s=timeout_s)
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise RuntimeError(f"/v1/completions response missing choices[0]: {resp!r}")
+    choice = choices[0]
+    lp_obj = choice.get("logprobs")
+    if not isinstance(lp_obj, dict):
+        raise RuntimeError(f"/v1/completions response missing choices[0].logprobs: {resp!r}")
+    if isinstance(choice.get("token_ids"), list):
+        output_ids = [_parse_int_not_bool(t, field_name="token_ids[]") for t in choice["token_ids"]]
+    elif isinstance(lp_obj.get("token_ids"), list):
+        output_ids = [_parse_int_not_bool(t, field_name="logprobs.token_ids[]") for t in lp_obj["token_ids"]]
+    elif isinstance(lp_obj.get("tokens"), list):
+        output_ids = [_parse_token_id(t) for t in lp_obj["tokens"]]
+    else:
+        raise RuntimeError(f"/v1/completions response missing token IDs: {resp!r}")
+    raw_token_lps = lp_obj.get("token_logprobs")
+    if not isinstance(raw_token_lps, list) or len(raw_token_lps) != len(output_ids):
+        raise RuntimeError(f"/v1/completions token_logprobs missing or length mismatch: {resp!r}")
+    logprobs = [float(x) for x in raw_token_lps]
+
+    meta = resp.get("meta_info") if isinstance(resp.get("meta_info"), dict) else {}
+    nvext = resp.get("nvext") if isinstance(resp.get("nvext"), dict) else choice.get("nvext")
+    nvext = nvext if isinstance(nvext, dict) else {}
+    engine_data = nvext.get("engine_data") if isinstance(nvext.get("engine_data"), dict) else resp.get("engine_data")
+    engine_data = engine_data if isinstance(engine_data, dict) else {}
+    rl_meta = engine_data.get("rl") if isinstance(engine_data.get("rl"), dict) else {}
+    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+    raw_ver = None
+    for container in (rl_meta, nvext, choice, meta, usage, resp):
+        if container.get("weight_version") is not None:
+            raw_ver = container["weight_version"]
+            break
+    version = _parse_int_not_bool(raw_ver, field_name="weight_version")
+    return output_ids, logprobs, version
+
+
+def format_tool_observation_text(
+    obs: str,
+    *,
+    tool_name: str = "tool",
+    tokenizer: Optional[Any] = None,
+) -> str:
+    """Format a tool observation using ``tokenizer.chat_template`` (tool role) when present.
+
+    Falls back to ``\\n<tool_response>...</tool_response>\\n`` only when no chat
+    template is configured on ``tokenizer``.
+    """
+    if (
+        tokenizer is not None
+        and getattr(tokenizer, "chat_template", None)
+        and hasattr(tokenizer, "apply_chat_template")
+    ):
+        call = {"type": "function", "function": {"name": tool_name, "arguments": {}}}
+        turn = [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+        ]
+        try:
+            prefix = tokenizer.apply_chat_template(turn, tokenize=False)
+            full = tokenizer.apply_chat_template(
+                turn + [{"role": "tool", "name": tool_name, "content": obs}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+            if isinstance(prefix, str) and isinstance(full, str) and full.startswith(prefix):
+                return full[len(prefix) :]
+        except Exception:  # noqa: BLE001
+            simple_turn = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "x"}]
+            prefix = tokenizer.apply_chat_template(simple_turn, tokenize=False)
+            full = tokenizer.apply_chat_template(
+                simple_turn + [{"role": "tool", "name": tool_name, "content": obs}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+            if isinstance(prefix, str) and isinstance(full, str) and full.startswith(prefix):
+                return full[len(prefix) :]
+    return f"\n<tool_response>{obs}</tool_response>\n"
 
 
 def parse_first_tool_call(text: str) -> Optional[Tuple[str, Dict[str, Any], str, int]]:
@@ -113,6 +341,7 @@ class AgentOrchestratorRuntime:
         harness_url: str,
         encode_fn: Callable[[str], List[int]],
         decode_fn: Callable[[List[int]], str],
+        tokenizer: Optional[Any] = None,
         request_timeout_s: float = 600.0,
         harness_timeout_s: float = 30.0,
         protocol: str = "auto",
@@ -123,6 +352,7 @@ class AgentOrchestratorRuntime:
         self.harness = AgentHarnessClient(self.harness_url, timeout_s=harness_timeout_s)
         self._encode = encode_fn
         self._decode = decode_fn
+        self._tokenizer = tokenizer
         self._request_timeout_s = float(request_timeout_s)
         self._protocol = protocol
         self._model_name = model_name
@@ -131,6 +361,7 @@ class AgentOrchestratorRuntime:
         self._cond = threading.Condition(self._lock)
         self._paused = False
         self._active_episodes = 0
+        self._active_generations = 0
 
     @property
     def active_episodes(self) -> int:
@@ -138,19 +369,30 @@ class AgentOrchestratorRuntime:
             return self._active_episodes
 
     @property
+    def active_generations(self) -> int:
+        with self._lock:
+            return self._active_generations
+
+    @property
     def paused(self) -> bool:
         with self._lock:
             return self._paused
 
     def pause_episodes(self) -> Dict[str, Any]:
-        """Block new episodes and drain all currently active multi-turn episodes."""
+        """Gate new model generation turns and drain only currently in-flight generation calls."""
         t0 = time.perf_counter()
         with self._lock:
             self._paused = True
-            while self._paused and self._active_episodes > 0:
+            while self._paused and self._active_generations > 0:
                 self._cond.wait(timeout=0.05)
-            remaining = self._active_episodes
-        return {"status": "ok", "drain_s": time.perf_counter() - t0, "active_episodes": remaining}
+            remaining_gen = self._active_generations
+            remaining_ep = self._active_episodes
+        return {
+            "status": "ok",
+            "drain_s": time.perf_counter() - t0,
+            "active_generations": remaining_gen,
+            "active_episodes": remaining_ep,
+        }
 
     def resume_episodes(self) -> Dict[str, Any]:
         with self._lock:
@@ -168,14 +410,23 @@ class AgentOrchestratorRuntime:
         sp = dict(sampling_params)
         sp["max_new_tokens"] = int(max_new_tokens)
         sp.setdefault("n", 1)
-        return generate_tokens(
-            self.inference_url,
-            input_ids,
-            sp,
-            protocol=self._protocol,
-            model_name=self._model_name,
-            timeout_s=self._request_timeout_s,
-        )
+        with self._lock:
+            while self._paused:
+                self._cond.wait(timeout=0.05)
+            self._active_generations += 1
+        try:
+            return _generate_tokens(
+                self.inference_url,
+                input_ids,
+                sp,
+                protocol=self._protocol,
+                model_name=self._model_name,
+                timeout_s=self._request_timeout_s,
+            )
+        finally:
+            with self._lock:
+                self._active_generations -= 1
+                self._cond.notify_all()
 
     def run_episode(
         self,
@@ -188,8 +439,6 @@ class AgentOrchestratorRuntime:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            while self._paused:
-                self._cond.wait(timeout=0.05)
             self._active_episodes += 1
 
         session_id: Optional[str] = None
@@ -260,7 +509,7 @@ class AgentOrchestratorRuntime:
                 rem_after_asst = int(max_completion_length) - len(traj_ids)
                 if rem_after_asst <= 0:
                     break
-                obs_text = f"\n<tool_response>{obs}</tool_response>\n"
+                obs_text = format_tool_observation_text(obs, tool_name=tool_name, tokenizer=self._tokenizer)
                 env_ids = [int(t) for t in self._encode(obs_text)][:rem_after_asst]
                 traj_ids.extend(env_ids)
                 traj_lps.extend([0.0] * len(env_ids))
@@ -330,6 +579,7 @@ def make_orchestrator_handler(runtime: AgentOrchestratorRuntime):
                         "harness_url": runtime.harness_url,
                         "paused": runtime.paused,
                         "active_episodes": runtime.active_episodes,
+                        "active_generations": runtime.active_generations,
                     },
                 )
             else:
@@ -375,6 +625,7 @@ def start_orchestrator_server(
     harness_url: str,
     encode_fn: Callable[[str], List[int]],
     decode_fn: Callable[[List[int]], str],
+    tokenizer: Optional[Any] = None,
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> Tuple[ThreadingHTTPServer, AgentOrchestratorRuntime]:
@@ -383,6 +634,7 @@ def start_orchestrator_server(
         harness_url=harness_url,
         encode_fn=encode_fn,
         decode_fn=decode_fn,
+        tokenizer=tokenizer,
     )
     server = ThreadingHTTPServer((host, port), make_orchestrator_handler(runtime))
     return server, runtime
@@ -410,6 +662,7 @@ def main() -> int:
         harness_url=args.harness_url,
         encode_fn=lambda text: tok.encode(text, add_special_tokens=False),
         decode_fn=lambda ids: tok.decode(ids, skip_special_tokens=False),
+        tokenizer=tok,
         host=args.host,
         port=args.port,
     )
