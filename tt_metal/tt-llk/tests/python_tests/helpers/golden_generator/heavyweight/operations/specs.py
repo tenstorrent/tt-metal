@@ -43,6 +43,7 @@ class Op(Enum):
     Matmul = auto()
     EltwiseBinaryReuseDest = auto()
     Reduce = auto()
+    MulReduceScalar = auto()
     Sfpu = auto()
     TopK = auto()
     TopKXL = auto()
@@ -161,6 +162,20 @@ class ReduceSpec:
 
 
 @dataclass(frozen=True)
+class MulReduceScalarSpec:
+    """``Op.MulReduceScalar``, the reduce tail of mul_reduce_scalar. `scaler`
+    is the float the kernel fills into SrcB row 0, and `math_fidelity` applies
+    to both pools."""
+
+    scaler: float = 1.0
+    math_fidelity: MathFidelity = MathFidelity.LoFi
+    OP: ClassVar[Op] = Op.MulReduceScalar
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.scaler, self.math_fidelity, arch=arch)
+
+
+@dataclass(frozen=True)
 class SfpuSpec:
     """``Op.Sfpu``. `op` runs on each tile in Dest, between the copy into Dest
     and the pack, or with `unpack_to_srcs` in SrcS. `unpack_to_dest` and
@@ -220,6 +235,7 @@ OP_SPECS = (
     MatmulSpec,
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
+    MulReduceScalarSpec,
     SfpuSpec,
     TopKSpec,
     TopKXLSpec,
@@ -231,6 +247,7 @@ OpSpec = Union[
     MatmulSpec,
     EltwiseBinaryReuseDestSpec,
     ReduceSpec,
+    MulReduceScalarSpec,
     SfpuSpec,
     TopKSpec,
     TopKXLSpec,
@@ -243,6 +260,7 @@ __all__ = [
     "EltwiseBinaryReuseDestSpec",
     "EltwiseBinarySpec",
     "MatmulSpec",
+    "MulReduceScalarSpec",
     "Op",
     "OpSpec",
     "ReduceSpec",

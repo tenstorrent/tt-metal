@@ -11,6 +11,7 @@ since an operation takes one as an argument. See :mod:`..arch`.
 from .datacopy import DataCopyGolden
 from .eltwise import EltwiseBinaryGolden
 from .matmul import MatmulGolden
+from .mul_reduce_scalar import MulReduceScalarGolden
 from .reduce import ReduceGolden
 from .reuse_dest import EltwiseBinaryReuseDestGolden
 from .sfpu import SfpuGolden
@@ -20,6 +21,7 @@ __all__ = [
     "EltwiseBinaryGolden",
     "EltwiseBinaryReuseDestGolden",
     "MatmulGolden",
+    "MulReduceScalarGolden",
     "ReduceGolden",
     "SfpuGolden",
 ]

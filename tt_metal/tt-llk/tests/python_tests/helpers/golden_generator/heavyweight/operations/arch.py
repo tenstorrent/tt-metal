@@ -26,6 +26,7 @@ from .golden import Golden
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden
+from .pipelines.mul_reduce_scalar import MulReduceScalarGolden
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden
 from .pipelines.sfpu import SfpuGolden
@@ -93,6 +94,7 @@ _PIPELINES: Mapping["Op", type] = {
     Op.Matmul: MatmulGolden,
     Op.EltwiseBinaryReuseDest: EltwiseBinaryReuseDestGolden,
     Op.Reduce: ReduceGolden,
+    Op.MulReduceScalar: MulReduceScalarGolden,
     Op.Sfpu: SfpuGolden,
     Op.TopK: TopKGolden,
     Op.TopKXL: TopKXLGolden,
@@ -107,6 +109,7 @@ _MODELLED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
     Op.Matmul: tuple(_PROFILES),
     Op.EltwiseBinaryReuseDest: (ChipArchitecture.QUASAR,),
     Op.Reduce: (ChipArchitecture.QUASAR,),
+    Op.MulReduceScalar: (ChipArchitecture.QUASAR,),
     Op.Sfpu: (ChipArchitecture.QUASAR,),
     Op.TopK: (ChipArchitecture.QUASAR,),
     Op.TopKXL: (ChipArchitecture.QUASAR,),

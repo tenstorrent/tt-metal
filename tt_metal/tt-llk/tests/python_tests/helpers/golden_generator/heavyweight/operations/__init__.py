@@ -37,6 +37,7 @@ from .golden import FoldLayout, Golden, OpConfig, PackEffects, SfpuModel
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
+from .pipelines.mul_reduce_scalar import MulReduceScalarGolden
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
 from .pipelines.sfpu import (
@@ -104,6 +105,7 @@ from .specs import (
     EltwiseBinaryReuseDestSpec,
     EltwiseBinarySpec,
     MatmulSpec,
+    MulReduceScalarSpec,
     Op,
     OpSpec,
     ReduceSpec,
@@ -123,6 +125,7 @@ __all__ = [
     "EltwiseBinaryReuseDestSpec",
     "EltwiseBinarySpec",
     "MatmulSpec",
+    "MulReduceScalarSpec",
     "OpSpec",
     "ReduceSpec",
     "SfpuSpec",
@@ -149,6 +152,7 @@ __all__ = [
     "ReduceGolden",
     "MatmulGolden",
     "MatmulLayout",
+    "MulReduceScalarGolden",
     "OpConfig",
     "Out",
     "PackEffects",

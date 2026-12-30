@@ -59,6 +59,7 @@ from helpers.golden_generator.heavyweight.operations import (
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
+    MulReduceScalarSpec,
     Negative,
     Op,
     OpConfig,
@@ -4257,3 +4258,70 @@ def test_topk_dest32_sorts_fp32_values_with_their_bits(direction):
     indices = _topk_dest32(rows, direction, TopKStage.INDICES)
     assert torch.equal(values.view(torch.float32), best.values[:, :32])
     assert torch.equal(indices.long(), best.indices[:, :32])
+
+
+def _mul_reduce_scalar(data, in_format, scaler, fidelity, dest_acc, tiles=1):
+    return get_golden(MulReduceScalarSpec(scaler, fidelity), QUASAR).run(
+        [data],
+        in_format,
+        DataFormat.Float32 if dest_acc else in_format,
+        dest_acc=dest_acc,
+        layout=FoldLayout(tiles),
+    )
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_mul_reduce_scalar_sums_every_tile_into_datum_0(dest_acc):
+    """Two tiles of ones sum to 2048, exact in a Float16_b Dest too."""
+    out = _mul_reduce_scalar(
+        torch.ones(2 * TILE, dtype=torch.bfloat16),
+        DataFormat.Float16_b,
+        1.0,
+        MathFidelity.LoFi,
+        dest_acc,
+        tiles=2,
+    )
+    assert out[0].item() == 2048.0
+
+
+@pytest.mark.parametrize(
+    "fidelity, expected",
+    [(MathFidelity.LoFi, 1.0), (MathFidelity.HiFi4, 1.0 + 14 * 2.0**-10)],
+    ids=lambda v: v.name if isinstance(v, MathFidelity) else None,
+)
+def test_mul_reduce_scalar_scales_in_both_pools_at_the_fidelity(fidelity, expected):
+    """One datum of 1 scaled twice by 1 + 7 * 2**-10. LoFi drops the scaler's
+    low SrcB bits, and HiFi4 keeps them, which a Float16 Dest rounds to
+    1 + 14 * 2**-10."""
+    data = torch.zeros(TILE, dtype=torch.float16)
+    data[0] = 1.0
+    out = _mul_reduce_scalar(
+        data, DataFormat.Float16, 1.0 + 7 * 2.0**-10, fidelity, False
+    )
+    assert out[0].item() == expected
+
+
+def test_mul_reduce_scalar_refuses_a_scaler_the_dest_does_not_hold():
+    with pytest.raises(
+        ValueError, match="not exact"
+    ):  # allow-pytest.raises: host-only test
+        _mul_reduce_scalar(
+            torch.ones(TILE, dtype=torch.bfloat16),
+            DataFormat.Float16_b,
+            1.0 + 2.0**-12,
+            MathFidelity.LoFi,
+            False,
+        )
+
+
+def test_mul_reduce_scalar_folds_every_tile_into_one_output():
+    with pytest.raises(
+        ValueError, match="FoldLayout"
+    ):  # allow-pytest.raises: host-only test
+        _mul_reduce_scalar(
+            torch.ones(2 * TILE, dtype=torch.bfloat16),
+            DataFormat.Float16_b,
+            1.0,
+            MathFidelity.LoFi,
+            False,
+        )
