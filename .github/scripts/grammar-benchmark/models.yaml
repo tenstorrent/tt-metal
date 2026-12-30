@@ -1,6 +1,5 @@
 - name: gemma-4-12B-it grammar
   model: google/gemma-4-12B-it
-  benchmark-prompts: 128
   benchmark-backend: openai-chat
   benchmark-endpoint: /v1/chat/completions
   server-timeout: 20
@@ -13,7 +12,7 @@
   extra-env: VLLM_LOGGING_LEVEL=DEBUG
   skus:
     bh_quietbox_2:
-      timeout: 255
+      timeout: 360
       tier: 3
   owner_id: U08TJ70UFRT
   team: models
@@ -36,7 +35,7 @@
     QWEN_PREFILL_BATCHED_HEAD=1 QWEN_PREFILL_SKIP_INTERMEDIATE_HEAD=1 QWEN_PREFILL_STARTUP_WARMUP=1 QWEN_VLLM_HOST_COMPATIBILITY=1 VLLM_LOGGING_LEVEL=DEBUG
   skus:
     bh_quietbox_2:
-      timeout: 255
+      timeout: 360
       tier: 3
   owner_id: U09LTAPEU2U
   team: models
@@ -53,7 +52,7 @@
   extra-env: TT_METAL_RUNTIME_ROOT=/work TT_MODEL_CLASS_OVERRIDES=Glm5NextForConditionalGeneration=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,TTGlm5NextForConditionalGeneration=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,Glm5NextForCausalLM=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM,TTGlm5NextForCausalLM=models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM
   skus:
     bh_galaxy:
-      timeout: 255
+      timeout: 360
       tier: 3
   owner_id: U088413NP0Q
   team: models
@@ -64,7 +63,7 @@
   arch: arch-blackhole
   skus:
     bh_quietbox_2:
-      timeout: 255
+      timeout: 360
       tier: 3
   budget_type: vllm
   team: models

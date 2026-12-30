@@ -114,7 +114,7 @@ def stop_server(server):
 
 def run_benchmark(profile, env, route, concurrency, repetition, server_log):
     model = profile["model"]
-    prompts = profile.get("benchmark-prompts", 32)
+    prompts = 128
     path = OUTPUT / f"{route}-c{concurrency}-r{repetition}.json"
     command = [
         sys.executable,

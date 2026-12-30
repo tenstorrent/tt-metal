@@ -209,7 +209,7 @@ jobs:
           git -C vllm-source checkout --detach FETCH_HEAD
 
       - name: Benchmark host and device grammar
-        timeout-minutes: 215
+        timeout-minutes: 325
         env:
           MODEL_PROFILE: ${{ toJson(matrix.test-group) }}
         run: python3 -u .github/scripts/grammar-benchmark/run.py
