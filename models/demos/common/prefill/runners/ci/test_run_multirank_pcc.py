@@ -1551,7 +1551,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotIn(",", env["TEST_MPI_HOST"])
         runner = self.one_record(records, "runner")["env"]
         self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
-        self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
+        self.assertEqual(runner["PREFILL_NUM_USERS"], "41")
         self.assertIn("PREFILL_LOOP_RETURN_INTERFACE", runner)
 
     def test_glm54_has_no_4x4_stages_on_one_galaxy(self):
