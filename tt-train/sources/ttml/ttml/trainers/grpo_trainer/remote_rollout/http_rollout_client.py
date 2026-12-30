@@ -2,29 +2,52 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Thin HTTP rollout client compatible with :class:`SyncRemoteRolloutBatchSource`.
+"""Thin HTTP rollout client and pluggable weight-sync implementations.
 
-Plugs directly into :class:`SyncRemoteRolloutBatchSource` and
+:class:`HttpRolloutClient` plugs directly into
+:class:`SyncRemoteRolloutBatchSource` and
 :func:`~ttml.trainers.grpo_trainer.grpo_ttml_model.push_weights` without
 duplicating batching, cadence, validation, or transient-slice cleanup logic.
 
-Weight sync pushes trainer DRAM weights directly to rollout DRAM via
-:class:`DisaggregatedWeightSender`, bracketed by rollout control endpoints:
-  1. ``POST {control_url}/pause_generation`` -> returns ``landing_slot``
-     (and optionally the worker's current ``weight_version``)
-  2. ``POST {transfer_url}/migrate`` (``src_slot=0 -> dst_slot=landing_slot``)
-  3. ``POST {control_url}/commit_weights`` (``{"slot": landing_slot, "weight_version": wire_v}``)
-  4. ``POST {worker_url}/flush_cache``
-  5. ``POST {control_url}/resume_generation``
+Generation and weight synchronization are decoupled into two abstractions:
 
-Error recovery:
+* :class:`HttpRolloutClient` owns HTTP completion generation
+  (``remote_generate``), logical-to-wire ``weight_version`` tracking, and
+  delegates ``send_weights(hf_dict, version=...)`` / ``shutdown()`` to an
+  injected :class:`WeightSyncClient`.
+* :class:`DisaggregatedHttpWeightSync` is one :class:`WeightSyncClient`
+  implementation that pushes trainer DRAM weights to rollout DRAM via
+  :class:`DisaggregatedWeightSender`, bracketed by rollout control endpoints:
+    1. ``POST {control_url}/pause_generation`` -> returns ``landing_slot``
+       (and optionally the worker's current ``weight_version``)
+    2. ``POST {transfer_url}/migrate`` (``src_slot=0 -> dst_slot=landing_slot``)
+    3. ``POST {control_url}/commit_weights`` (``{"slot": landing_slot, "weight_version": wire_v}``)
+    4. ``POST {worker_root_url}/flush_cache``
+    5. ``POST {control_url}/resume_generation``
+
+Error recovery in :class:`DisaggregatedHttpWeightSync`:
   - If a failure (including ``KeyboardInterrupt``) occurs after
-    ``/pause_generation`` succeeds and **before** ``/commit_weights`` succeeds,
+    ``/pause_generation`` succeeds and **before** ``/commit_weights`` is sent,
     a best-effort ``POST {control_url}/resume_generation`` with a short bounded
     timeout is issued before re-raising so the worker is not left paused.
-  - If ``/flush_cache`` fails **after** ``/commit_weights`` already succeeded,
+  - If ``/commit_weights`` fails (transport error or error payload) or
+    ``/flush_cache`` fails **after** ``/commit_weights`` is attempted,
     ``/resume_generation`` is intentionally **not** called (leaving the worker
-    paused rather than serving new weights against a stale KV cache).
+    paused rather than serving new or partially committed weights against a
+    stale KV cache).
+
+Async worker contract (``check_version_match=False``, used by ``http_remote_async``):
+  - ``remote_generate(..., check_version_match=False)`` returns
+    ``min(logical_versions)`` across the concurrent responses in a batch as a
+    conservative staleness bound. That bound is only sound when no single
+    ``/generate`` response mixes tokens from two weight versions under the
+    newer version tag.
+  - Workers serving ``http_remote_async`` **must** either:
+    1. Drain all running ``/generate`` requests to quiescence inside
+       ``POST /pause_generation`` before returning (so ``/commit_weights`` and
+       ``/flush_cache`` never overlap an active decode), **or**
+    2. If weights are ever swapped mid-request, re-prefill the sequence and
+       report the request's **first-token** (start-of-request) ``weight_version``.
 """
 
 from __future__ import annotations
@@ -34,7 +57,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 from ttml.common.utils import repeat_interleave
 
@@ -62,6 +85,35 @@ class HttpSyncStats:
     total_s: float
 
 
+@runtime_checkable
+class WeightSyncClient(Protocol):
+    """Protocol for pluggable weight-update mechanisms used by :class:`HttpRolloutClient`.
+
+    Implementations publish a weight snapshot for logical ``version`` and return
+    either the committed integer ``wire_version`` or a stats object exposing an
+    integer ``wire_version`` attribute (such as :class:`HttpSyncStats`).
+    """
+
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
+        """Push ``hf_dict`` for logical ``version`` and return the committed ``wire_version`` or stats."""
+        ...
+
+    def close(self) -> None:
+        """Release any resources held by the weight-sync transport."""
+        ...
+
+
+def _extract_wire_version(result: Any) -> int:
+    if isinstance(result, int) and not isinstance(result, bool):
+        return result
+    raw = getattr(result, "wire_version", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    raise RuntimeError(
+        f"WeightSyncClient.send_weights() must return an int or object with int 'wire_version', got {result!r}"
+    )
+
+
 def wait_for_worker_ready(
     worker_url: str, *, timeout_s: float = 180.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
@@ -74,6 +126,201 @@ def wait_for_worker_ready(
     )
 
 
+class DisaggregatedHttpWeightSync:
+    """Weight-sync client implementing pause -> migrate -> commit -> flush -> resume.
+
+    Maintains an internal ``_version_offset`` so a trainer restarting at
+    logical ``version=0`` against a warm rollout worker (which already committed
+    some higher ``remote_ver``) monotonically advances wire versions while
+    returning the committed ``wire_version`` to :class:`HttpRolloutClient`.
+    """
+
+    def __init__(
+        self,
+        *,
+        weight_sender: DisaggregatedWeightSender,
+        worker_url: str,
+        control_url: Optional[str] = None,
+        request_timeout_s: float = 600.0,
+    ) -> None:
+        if float(request_timeout_s) <= 0:
+            raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
+        self.weight_sender = weight_sender
+        self.worker_url = worker_url.rstrip("/")
+        self._worker_root_url = service_root_url(self.worker_url)
+        self.control_url = (control_url or self._worker_root_url).rstrip("/")
+        self._request_timeout_s = float(request_timeout_s)
+
+        self._pushed_once: bool = False
+        self._version_offset: int = 0
+        self._last_logical_version: int = 0
+        self._last_wire_version: int = 0
+        self.sync_history: List[HttpSyncStats] = []
+
+    def pause_commit_flush_resume(
+        self,
+        *,
+        version: int,
+        dst_slot: Optional[int] = None,
+        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+    ) -> Tuple[int, int, float, float, float, float, Any]:
+        """Run ``pause_generation -> [pre_commit_fn] -> commit_weights -> flush_cache -> resume_generation``.
+
+        Shared by sync :meth:`send_weights` and async overlapped publishing so
+        version-offset tracking, bounded pre-commit resume recovery, commit
+        error-payload checking, and post-commit ``/flush_cache`` no-resume
+        safety live in one place.
+        """
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"version must be a non-negative int, got {version!r}")
+
+        t0 = time.perf_counter()
+        pause_resp = http_json(
+            f"{self.control_url}/pause_generation",
+            {},
+            method="POST",
+            timeout_s=self._request_timeout_s,
+            strict_json=True,
+        )
+        pause_s = time.perf_counter() - t0
+
+        commit_attempted = False
+        wire_version = version
+        pre_commit_result: Any = None
+        try:
+            if dst_slot is None:
+                raw_slot = pause_resp.get("landing_slot")
+                if isinstance(raw_slot, bool) or raw_slot is None:
+                    raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
+                landing_slot = int(raw_slot)
+            else:
+                landing_slot = int(dst_slot)
+
+            if not self._pushed_once:
+                remote_ver = pause_resp.get("weight_version")
+                if remote_ver is not None:
+                    if isinstance(remote_ver, bool):
+                        raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
+                    pending_offset = max(0, int(remote_ver) + 1 - version)
+                else:
+                    pending_offset = 0
+            else:
+                pending_offset = self._version_offset
+                if version + pending_offset <= self._last_wire_version:
+                    pending_offset = self._last_wire_version + 1 - version
+            wire_version = version + pending_offset
+
+            if pre_commit_fn is not None:
+                pre_commit_result = pre_commit_fn(landing_slot)
+
+            t0 = time.perf_counter()
+            commit_attempted = True
+            commit_resp = http_json(
+                f"{self.control_url}/commit_weights",
+                {"slot": landing_slot, "weight_version": wire_version},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            if commit_resp.get("status") == "error" or commit_resp.get("ok") is False:
+                raise RuntimeError(f"/commit_weights reported failure: {commit_resp!r}")
+            commit_s = time.perf_counter() - t0
+
+            # Record committed version immediately so post-commit failures never reuse wire_version.
+            self._version_offset = pending_offset
+            self._last_logical_version = version
+            self._last_wire_version = wire_version
+            self._pushed_once = True
+
+            t0 = time.perf_counter()
+            flush_resp = http_json(
+                f"{self._worker_root_url}/flush_cache",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            if flush_resp.get("status") == "error" or flush_resp.get("ok") is False:
+                raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
+            flush_s = time.perf_counter() - t0
+        except BaseException:
+            if not commit_attempted:
+                try:
+                    http_json(
+                        f"{self.control_url}/resume_generation",
+                        {},
+                        method="POST",
+                        timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
+                    )
+                except BaseException as resume_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
+                    )
+            else:
+                logger.error(
+                    "Weight version %d (wire=%d) commit was attempted before failure; "
+                    "leaving rollout worker paused to avoid serving new or partially committed weights "
+                    "against a stale KV cache.",
+                    version,
+                    wire_version,
+                )
+            raise
+
+        t0 = time.perf_counter()
+        http_json(
+            f"{self.control_url}/resume_generation",
+            {},
+            method="POST",
+            timeout_s=self._request_timeout_s,
+        )
+        resume_s = time.perf_counter() - t0
+        return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
+
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
+        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
+        t_all = time.perf_counter()
+        (
+            landing_slot,
+            wire_version,
+            pause_s,
+            commit_s,
+            flush_s,
+            resume_s,
+            transfer_stats,
+        ) = self.pause_commit_flush_resume(
+            version=version,
+            dst_slot=None,
+            pre_commit_fn=lambda slot: self.weight_sender.send_weights(hf_dict, dst_slot=slot),
+        )
+        total_s = time.perf_counter() - t_all
+        stats = HttpSyncStats(
+            version=version,
+            wire_version=wire_version,
+            dst_slot=landing_slot,
+            pause_s=pause_s,
+            transfer=transfer_stats,
+            commit_s=commit_s,
+            flush_s=flush_s,
+            resume_s=resume_s,
+            total_s=total_s,
+        )
+        self.sync_history.append(stats)
+        logger.info(
+            "[http_rollout_sync] v=%d (wire=%d) slot=%d bytes=%.2f MiB copy=%.3fs migrate=%.3fs (%.2f GB/s) commit=%.3fs total=%.3fs",
+            version,
+            wire_version,
+            landing_slot,
+            transfer_stats.total_bytes / (1024 * 1024),
+            transfer_stats.pad_copy_s,
+            transfer_stats.migrate_rpc_s,
+            transfer_stats.rpc_gbps,
+            commit_s,
+            total_s,
+        )
+        return stats
+
+    def close(self) -> None:
+        self.weight_sender.close()
+
+
 class HttpRolloutClient:
     """Synchronous HTTP rollout client for :class:`SyncRemoteRolloutBatchSource`.
 
@@ -81,16 +328,16 @@ class HttpRolloutClient:
     and ``shutdown()`` matching the contract expected by
     :class:`SyncRemoteRolloutBatchSource` and :func:`push_weights`.
 
-    Maintains an internal ``_version_offset`` so a trainer restarting at
-    logical ``version=0`` against a warm rollout worker (which already committed
-    some higher ``remote_ver``) monotonically advances wire versions while
-    reporting exact logical trainer versions back to ``GRPOTrainer``.
+    Weight updates are delegated to an injected :class:`WeightSyncClient`
+    (``weight_sync``). For convenience, passing ``weight_sender=...`` wraps it
+    in :class:`DisaggregatedHttpWeightSync`.
     """
 
     def __init__(
         self,
         *,
         worker_url: str,
+        weight_sync: Optional[WeightSyncClient] = None,
         weight_sender: Optional[DisaggregatedWeightSender] = None,
         num_generations: int,
         max_completion_length: int,
@@ -103,6 +350,8 @@ class HttpRolloutClient:
         model_name: Optional[str] = None,
         max_workers: int = 32,
     ) -> None:
+        if weight_sync is not None and weight_sender is not None:
+            raise ValueError("Pass either weight_sync or weight_sender, not both")
         if isinstance(num_generations, bool) or not isinstance(num_generations, int) or num_generations < 1:
             raise ValueError(f"num_generations must be an int >= 1, got {num_generations!r}")
         if (
@@ -121,7 +370,21 @@ class HttpRolloutClient:
         self.control_url = (control_url or self._worker_root_url).rstrip("/")
         self.protocol = resolve_protocol(self.worker_url, protocol)
         self.model_name = model_name
-        self.weight_sender: Optional[DisaggregatedWeightSender] = weight_sender
+
+        if weight_sync is None and weight_sender is not None:
+            weight_sync = DisaggregatedHttpWeightSync(
+                weight_sender=weight_sender,
+                worker_url=self.worker_url,
+                control_url=self.control_url,
+                request_timeout_s=float(request_timeout_s),
+            )
+        self.weight_sync: Optional[WeightSyncClient] = weight_sync
+        self.weight_sender: Optional[DisaggregatedWeightSender] = (
+            weight_sender
+            if weight_sender is not None
+            else (weight_sync.weight_sender if isinstance(weight_sync, DisaggregatedHttpWeightSync) else None)
+        )
+
         self._num_generations = num_generations
         self._max_completion_length = max_completion_length
         self._temperature = float(temperature)
@@ -134,7 +397,7 @@ class HttpRolloutClient:
         self._version_offset: int = 0
         self._last_logical_version: int = 0
         self._last_wire_version: int = 0
-        self.sync_history: List[HttpSyncStats] = []
+        self.sync_history: List[Any] = []
 
     def _sampling_params(self) -> Dict[str, Any]:
         return {
@@ -155,6 +418,40 @@ class HttpRolloutClient:
             timeout_s=self._request_timeout_s,
         )
 
+    def _record_committed_version(self, *, logical_version: int, wire_version: int) -> None:
+        self._version_offset = wire_version - logical_version
+        self._last_logical_version = logical_version
+        self._last_wire_version = wire_version
+        self._pushed_once = True
+
+    def _pause_commit_flush_resume(
+        self,
+        *,
+        version: int,
+        dst_slot: Optional[int] = None,
+        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+    ) -> Tuple[int, int, float, float, float, float, Any]:
+        """Delegate pause -> commit -> flush -> resume to :class:`DisaggregatedHttpWeightSync`."""
+        if not isinstance(self.weight_sync, DisaggregatedHttpWeightSync):
+            raise RuntimeError(
+                "HttpRolloutClient._pause_commit_flush_resume requires a DisaggregatedHttpWeightSync weight_sync"
+            )
+        try:
+            res = self.weight_sync.pause_commit_flush_resume(
+                version=version,
+                dst_slot=dst_slot,
+                pre_commit_fn=pre_commit_fn,
+            )
+        except BaseException:
+            if self.weight_sync._pushed_once:
+                self._record_committed_version(
+                    logical_version=self.weight_sync._last_logical_version,
+                    wire_version=self.weight_sync._last_wire_version,
+                )
+            raise
+        self._record_committed_version(logical_version=version, wire_version=res[1])
+        return res
+
     def remote_generate(
         self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
     ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
@@ -165,7 +462,9 @@ class HttpRolloutClient:
         version. When ``False`` (async mode, where a background commit can land
         between concurrent requests), returns ``min(logical_versions)`` as a
         conservative staleness bound while still requiring every response to
-        carry a valid integer ``weight_version``.
+        carry a valid integer ``weight_version`` reflecting the request's
+        start-of-generation weights (see module docstring for the async worker
+        quiescence / first-token version contract).
 
         When ``daemon_threads`` is ``True`` (used by async rollout producers),
         generation requests run on daemon ``threading.Thread`` instances bounded
@@ -246,168 +545,31 @@ class HttpRolloutClient:
             )
         return completions, token_logprobs, batch_version, loss_mask
 
-    def _pause_commit_flush_resume(
-        self,
-        *,
-        version: int,
-        dst_slot: Optional[int] = None,
-        pre_commit_fn: Optional[Callable[[int], Any]] = None,
-    ) -> Tuple[int, int, float, float, float, float, Any]:
-        """Run ``pause_generation -> [pre_commit_fn] -> commit_weights -> flush_cache -> resume_generation``.
-
-        Shared by sync :meth:`send_weights` and async overlapped publishing so
-        version-offset tracking, bounded pre-commit resume recovery, and
-        post-commit ``/flush_cache`` no-resume safety exist in one place.
-        """
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
+        """Delegate weight push for logical ``version`` to :attr:`weight_sync`."""
+        if self.weight_sync is None:
+            raise RuntimeError("HttpRolloutClient has no weight_sync configured for send_weights()")
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
-        t0 = time.perf_counter()
-        pause_resp = http_json(
-            f"{self.control_url}/pause_generation",
-            {},
-            method="POST",
-            timeout_s=self._request_timeout_s,
-            strict_json=True,
-        )
-        pause_s = time.perf_counter() - t0
-
-        commit_attempted = False
-        pre_commit_result: Any = None
         try:
-            if dst_slot is None:
-                raw_slot = pause_resp.get("landing_slot")
-                if isinstance(raw_slot, bool) or raw_slot is None:
-                    raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
-                landing_slot = int(raw_slot)
-            else:
-                landing_slot = int(dst_slot)
-
-            if not self._pushed_once:
-                remote_ver = pause_resp.get("weight_version")
-                if remote_ver is not None:
-                    if isinstance(remote_ver, bool):
-                        raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
-                    pending_offset = max(0, int(remote_ver) + 1 - version)
-                else:
-                    pending_offset = 0
-            else:
-                pending_offset = self._version_offset
-                if version + pending_offset <= self._last_wire_version:
-                    pending_offset = self._last_wire_version + 1 - version
-            wire_version = version + pending_offset
-
-            if pre_commit_fn is not None:
-                pre_commit_result = pre_commit_fn(landing_slot)
-
-            t0 = time.perf_counter()
-            commit_attempted = True
-            http_json(
-                f"{self.control_url}/commit_weights",
-                {"slot": landing_slot, "weight_version": wire_version},
-                method="POST",
-                timeout_s=self._request_timeout_s,
-            )
-            commit_s = time.perf_counter() - t0
-
-            # Record committed version immediately so post-commit failures never reuse wire_version.
-            self._version_offset = pending_offset
-            self._last_logical_version = version
-            self._last_wire_version = wire_version
-            self._pushed_once = True
-
-            t0 = time.perf_counter()
-            flush_resp = http_json(
-                f"{self._worker_root_url}/flush_cache",
-                {},
-                method="POST",
-                timeout_s=self._request_timeout_s,
-            )
-            if flush_resp.get("status") == "error" or flush_resp.get("ok") is False:
-                raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
-            flush_s = time.perf_counter() - t0
+            result = self.weight_sync.send_weights(hf_dict, version=version)
         except BaseException:
-            if not commit_attempted:
-                try:
-                    http_json(
-                        f"{self.control_url}/resume_generation",
-                        {},
-                        method="POST",
-                        timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
-                    )
-                except BaseException as resume_exc:  # noqa: BLE001
-                    logger.warning(
-                        "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
-                    )
-            else:
-                logger.error(
-                    "Weight version %d (wire=%d) commit was attempted before failure; "
-                    "leaving rollout worker paused to avoid serving new or partially committed weights "
-                    "against a stale KV cache.",
-                    version,
-                    wire_version,
+            if isinstance(self.weight_sync, DisaggregatedHttpWeightSync) and self.weight_sync._pushed_once:
+                self._record_committed_version(
+                    logical_version=self.weight_sync._last_logical_version,
+                    wire_version=self.weight_sync._last_wire_version,
                 )
             raise
 
-        t0 = time.perf_counter()
-        http_json(
-            f"{self.control_url}/resume_generation",
-            {},
-            method="POST",
-            timeout_s=self._request_timeout_s,
-        )
-        resume_s = time.perf_counter() - t0
-        return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
-
-    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
-        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
-        if self.weight_sender is None:
-            raise RuntimeError("HttpRolloutClient has no weight_sender configured for send_weights()")
-
-        t_all = time.perf_counter()
-        (
-            landing_slot,
-            wire_version,
-            pause_s,
-            commit_s,
-            flush_s,
-            resume_s,
-            transfer_stats,
-        ) = self._pause_commit_flush_resume(
-            version=version,
-            dst_slot=None,
-            pre_commit_fn=lambda slot: self.weight_sender.send_weights(hf_dict, dst_slot=slot),
-        )
-        total_s = time.perf_counter() - t_all
-        stats = HttpSyncStats(
-            version=version,
-            wire_version=wire_version,
-            dst_slot=landing_slot,
-            pause_s=pause_s,
-            transfer=transfer_stats,
-            commit_s=commit_s,
-            flush_s=flush_s,
-            resume_s=resume_s,
-            total_s=total_s,
-        )
-        self.sync_history.append(stats)
-        logger.info(
-            "[http_rollout_sync] v=%d (wire=%d) slot=%d bytes=%.2f MiB copy=%.3fs migrate=%.3fs (%.2f GB/s) commit=%.3fs total=%.3fs",
-            version,
-            wire_version,
-            landing_slot,
-            transfer_stats.total_bytes / (1024 * 1024),
-            transfer_stats.pad_copy_s,
-            transfer_stats.migrate_rpc_s,
-            transfer_stats.rpc_gbps,
-            commit_s,
-            total_s,
-        )
-        return stats
+        wire_version = _extract_wire_version(result)
+        self._record_committed_version(logical_version=version, wire_version=wire_version)
+        self.sync_history.append(result)
+        return result
 
     def shutdown(self) -> None:
-        if self.weight_sender is not None:
-            self.weight_sender.close()
+        if self.weight_sync is not None:
+            self.weight_sync.close()
 
     def close(self) -> None:
         self.shutdown()

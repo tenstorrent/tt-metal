@@ -753,3 +753,55 @@ def test_disaggregated_weight_bridge_rejects_multi_device_meshes(fresh_device_me
                 manifest=manifest,
                 pb_path=str(tmp_path / "rollout_1x2.pb"),
             )
+
+
+def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(tmp_path, expect_error):
+    """Non-HTTP TransferServiceClient injection works and mesh_id_override defaults to None."""
+    import inspect
+
+    assert inspect.signature(bridge.DisaggregatedWeightSender.__init__).parameters["mesh_id_override"].default is None
+    assert inspect.signature(bridge.DisaggregatedWeightReceiver.__init__).parameters["mesh_id_override"].default is None
+
+    class _FakeTransferClient:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+            self.fail_unsettled = False
+            self.settled_now = False
+
+        def wait_ready(self, timeout_s: float = 120.0) -> dict:
+            return {"status": "ok"}
+
+        def migrate(self, **kwargs) -> dict:
+            self.calls.append(kwargs)
+            if self.fail_unsettled:
+                raise bridge.TransferMigrationError("in-flight error", settled=False)
+            return {"status": "SUCCESSFUL", "migrationId": kwargs["migration_id"]}
+
+        def wait_settled(self, migration_id: int, *, timeout_s: float = 30.0, poll_interval_s: float = 0.25) -> bool:
+            return self.settled_now
+
+    device = _device()
+    src, _ = _make_bf16_tensor(device, (1, 1, 32, 64), seed=701)
+    client = _FakeTransferClient()
+    sender = bridge.DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights={"w": src},
+        transfer_client=client,
+        pb_path=str(tmp_path / "custom_client.pb"),
+    )
+    try:
+        assert sender.wait_ready() == {"status": "ok"}
+        stats = sender.send_weights({"w": src}, dst_slot=0)
+        assert len(client.calls) == 1
+        assert stats.response["status"] == "SUCCESSFUL"
+
+        client.fail_unsettled = True
+        with expect_error(bridge.TransferMigrationError, "in-flight error"):
+            sender.send_weights({"w": src}, dst_slot=0)
+        assert sender.unsettled_migration_id is not None
+        assert sender.wait_settled(timeout_s=0.0, poll_interval_s=0.0) is False
+        client.settled_now = True
+        assert sender.wait_settled(timeout_s=0.0, poll_interval_s=0.0) is True
+        assert sender.unsettled_migration_id is None
+    finally:
+        sender.close()
