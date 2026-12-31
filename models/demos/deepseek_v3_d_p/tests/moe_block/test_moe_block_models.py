@@ -821,8 +821,10 @@ BLOCK_US = {
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
     "mistral_large_4_stage-4x4-2560": (248.7, 94.9, 1400.4, 41.2),
-    # Flash median of 14 five-replay runs, seven per line × ring half, 2026-12-26.
-    "mistral_5_flash-4x4-2560": (234.1, 64.0, 1055.2, 48.0),
+    # Flash head and dispatch: median of 14 five-replay runs, seven per line × ring half, 2026-12-26. Combine (auto
+    # down K split) and tail: mean of one five-replay run per half on one Galaxy, 2026-12-31 (968.4 / 957.6
+    # and 72.3 / 75.8 us).
+    "mistral_5_flash-4x4-2560": (234.1, 64.0, 963.0, 74.0),
     "kimi_k3_1-xy4-2560": (274.7, 64.3, 2135.0, 68.8),
     "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 113.4, 2175.1, 122.6),
     "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (992.4, 220.4, 2550.0, 184.7),
