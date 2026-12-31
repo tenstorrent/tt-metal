@@ -5,6 +5,7 @@
 """The profiled child is started through a shell, so the arguments tracy received must survive it."""
 
 import subprocess
+import sys
 
 import pytest
 
@@ -45,3 +46,14 @@ def test_script_path_with_a_space_is_one_argument(tmp_path):
     command = workload_command([str(script)], [str(script)])
 
     assert _split_by_shell(command) == [str(script)]
+
+
+def test_non_python_workload_receives_its_arguments_unchanged(tmp_path):
+    script = tmp_path / "workload.sh"
+    script.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    script.chmod(0o755)
+
+    command = [sys.executable, "-m", "tracy", "--no-capture-tool", str(script), "a or b", "x (1)"]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+
+    assert result.stdout.splitlines()[-2:] == ["a or b", "x (1)"]

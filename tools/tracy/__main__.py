@@ -372,7 +372,7 @@ def main():
                 except (ValueError, SyntaxError) as exc:
                     trySystem = True
                 if trySystem:
-                    subprocess.run(" ".join(args), shell=True, check=True)
+                    subprocess.run(workload_command(args, args), shell=True, check=True)
 
             if options.partial:
                 tracy_state.doPartial = True
