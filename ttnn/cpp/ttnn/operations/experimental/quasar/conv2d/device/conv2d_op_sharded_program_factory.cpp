@@ -16,10 +16,10 @@
 // CTAs/RTAs, per-node X/Y NoC lookup tables -> runtime varargs.
 //
 // CB resolutions applied:
-//   #1 OUT       -> borrowed_from = OUTPUT, compute packer is PRODUCER, the degenerate CONSUMER is bound
-//                   to the DM output kernel (the writer_tiled_out / reader_writer_tiled_out kernel, which
-//                   exists here unlike width-sharded).
-//   #2 PARTIALS  -> self-loop DFB borrowed_from = OUTPUT when partials_cb_uses_output (in-place accumulate).
+//   #1 OUT       -> the compute kernel packs the OUTPUT shard through tensor::output (a LocalTensorAccessor);
+//                   depthwise keeps a DFB borrowed_from = OUTPUT with compute as producer and consumer.
+//   #2 PARTIALS, ACT_TILIZED (when the matmul reads it) -> compute scratchpads ordered by the compute
+//                   semaphore `packed`; depthwise keeps self-loop DFBs.
 //   #3 ACT split_reader_cb_shared -> TT_FATAL-rejected (deferred); single-DM-fill ACT only.
 
 #include <cstdint>
@@ -215,11 +215,15 @@ const m2::DFBSpecName DFB_ACT_RM{"act_row_major"};                 // 2D reader 
 const m2::DFBSpecName DFB_ACT_TILIZED{"act_tilized"};          // compute (tilize) -> 2D reader (mcast src) / depthwise
 const m2::DFBSpecName DFB_WEIGHTS{"weights"};                  // weights reader/writer -> compute
 const m2::DFBSpecName DFB_BIAS{"bias"};                        // weights writer -> compute (optional)
-const m2::DFBSpecName DFB_MATMUL_PARTIALS{"matmul_partials"};  // compute self-loop (borrows OUTPUT when aliased)
-const m2::DFBSpecName DFB_OUT{"out"};                          // compute packer -> OUTPUT (degenerate DM consumer)
+const m2::DFBSpecName DFB_MATMUL_PARTIALS{"matmul_partials"};  // depthwise only: compute self-loop
+const m2::DFBSpecName DFB_OUT{"out"};                          // depthwise only: compute packer -> OUTPUT
 // Fresh L1 landing for the reader-indices slice (DRAM-config path only). A scratchpad, not a DFB: only the
 // act reader fills and reads it, and a DM kernel cannot self-loop a DFB on Quasar.
 const m2::ScratchpadSpecName SCRATCH_READER_INDICES{"reader_indices"};
+// conv_bmm_tilize_metal2.cpp: L1 the compute kernel both packs and unpacks. Scratchpads, not self-loop DFBs: the
+// kernel orders its PACK and UNPACK threads with the compute semaphore SEM_COMPUTE_PACKED.
+const m2::ScratchpadSpecName SCRATCH_ACT_TILIZED{"act_tilized"};
+const m2::ScratchpadSpecName SCRATCH_MATMUL_PARTIALS{"matmul_partials"};
 
 const m2::TensorParamName TP_INPUT{"input"};
 const m2::TensorParamName TP_OUTPUT{"output"};
@@ -231,6 +235,7 @@ const m2::SemaphoreSpecName SEM_ACT_MCAST_SENDER{"act_mcast_sender"};
 const m2::SemaphoreSpecName SEM_ACT_MCAST_RECEIVER{"act_mcast_receiver"};
 const m2::SemaphoreSpecName SEM_WEIGHTS_MCAST_SENDER{"weights_mcast_sender"};
 const m2::SemaphoreSpecName SEM_WEIGHTS_MCAST_RECEIVER{"weights_mcast_receiver"};
+const m2::SemaphoreSpecName SEM_COMPUTE_PACKED{"packed"};  // compute semaphore: PACK -> UNPACK, capacity 1
 
 const m2::KernelSpecName KERNEL_READER{"reader"};
 const m2::KernelSpecName KERNEL_WRITER_SENDER{"writer_mcast_sender"};
@@ -1431,6 +1436,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     }
     spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_SENDER, .target_nodes = all_cores});
     spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_RECEIVER, .target_nodes = all_cores});
+    if (!is_conv_1d_depthwise_conv) {
+        // One tilized chunk (or one block of partials) is in flight between the PACK and UNPACK threads.
+        m2::SemaphoreSpec packed{.unique_id = SEM_COMPUTE_PACKED, .target_nodes = all_cores};
+        packed.advanced_options.max_value = 1;
+        spec.semaphores.push_back(std::move(packed));
+    }
 
     // ---- Dataflow buffers ----
     auto make_dfb = [&](const m2::DFBSpecName& id, Conv2dCb name) {
@@ -1439,6 +1450,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             .unique_id = id,
             .entry_size = info.page_size,
             .num_entries = info.num_pages,
+            .data_format_metadata = info.data_format,
+        };
+    };
+
+    auto make_scratchpad = [&](const m2::ScratchpadSpecName& id, Conv2dCb name) {
+        const CBInfo& info = cb(name);
+        return m2::ScratchpadSpec{
+            .unique_id = id,
+            .size_per_node = info.page_size * info.num_pages,
             .data_format_metadata = info.data_format,
         };
     };
@@ -1484,34 +1504,35 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .data_format_metadata = act_rm_info.data_format,
             });
         }
+        if (block_sharded_skip_act_mcast) {
+            // No act mcast: compute matmuls the block it just tilized (a scratchpad, as height-sharded).
+            spec.scratchpads.push_back(make_scratchpad(SCRATCH_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
+        } else {
+            spec.dataflow_buffers.push_back(make_dfb(DFB_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
+        }
+    } else if (is_conv_1d_depthwise_conv) {
+        // The depthwise kernel emits and consumes ACT_TILIZED as a self-loop DFB.
         spec.dataflow_buffers.push_back(make_dfb(DFB_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
     } else {
-        // Non-block-sharded paths consume ACT_TILIZED from compute:
-        // - depthwise path emits/consumes ACT_TILIZED in compute
-        // - height-sharded non-depthwise path tilizes ACT internally in compute
-        // (The 2x ACT_TILIZED double-buffering diagnostic was reverted: a 392-tile K-block is ~800 KB
-        //  = 50,176 units of 16 B, and 2x = 100,352 units overflows the uint16_t DFB ring-extent field
-        //  (max 65,536 = 1 MB). Capacity double-buffering of a full K-block is structurally impossible
-        //  on Quasar — see dfb_conv2d_analysis.md.)
-        spec.dataflow_buffers.push_back(make_dfb(DFB_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
+        // Height-sharded: compute tilizes ACT into this scratchpad and matmuls it.
+        spec.scratchpads.push_back(make_scratchpad(SCRATCH_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
     }
 
-    // MATMUL_PARTIALS: self-loop accumulator (resolution #2).  Borrowed-from OUTPUT when
-    // partials_cb_uses_output.  1D depthwise normally accumulates in-place on out_cb (dest-reuse) and
-    // allocates no partials CB — EXCEPT the multi-height-block non-coalesced path, which needs a
-    // DEDICATED (never borrowed) scratch so block N doesn't read back block N-1's already-written
-    // output (#51270 item 4). The shared cb_info sizes MATMUL_PARTIALS to act_block_num_tiles for that
-    // case.
-    if (!is_conv_1d_depthwise_conv || depthwise_uses_partials_scratch) {
-        auto dfb = make_dfb(DFB_MATMUL_PARTIALS, Conv2dCb::MATMUL_PARTIALS);
-        if (partials_cb_uses_output) {  // never true for depthwise -> depthwise scratch stays dedicated
-            dfb.borrowed_from = TP_OUTPUT;
-        }
-        spec.dataflow_buffers.push_back(std::move(dfb));
+    // MATMUL_PARTIALS: the K-chunk accumulator. A scratchpad for conv_bmm_tilize_metal2.cpp.  1D depthwise
+    // normally accumulates in-place on out_cb (dest-reuse) and allocates no partials CB — EXCEPT the
+    // multi-height-block non-coalesced path, which needs a DEDICATED self-loop DFB so block N doesn't read
+    // back block N-1's already-written output (#51270 item 4). The shared cb_info sizes MATMUL_PARTIALS to
+    // act_block_num_tiles for that case.
+    if (!is_conv_1d_depthwise_conv) {
+        spec.scratchpads.push_back(make_scratchpad(SCRATCH_MATMUL_PARTIALS, Conv2dCb::MATMUL_PARTIALS));
+    } else if (depthwise_uses_partials_scratch) {
+        spec.dataflow_buffers.push_back(make_dfb(DFB_MATMUL_PARTIALS, Conv2dCb::MATMUL_PARTIALS));
     }
 
     // OUT: borrowed from the OUTPUT tensor — compute packs the conv result directly into the output shard.
-    {
+    // Depthwise only: conv_bmm_tilize_metal2.cpp writes the shard through tensor::output (a LocalTensorAccessor),
+    // with no DFB, because nothing in the program reads it back.
+    if (is_conv_1d_depthwise_conv) {
         m2::DataflowBufferSpec dfb = make_dfb(DFB_OUT, Conv2dCb::OUT);
         // QSR OUT headroom REMOVED (red herring): the borrowed-output exact-fill it guarded doesn't stall
         // (reserve waits free >= n; the last block has free == n, so it passes — same as WH/BH's borrowed
@@ -2079,24 +2100,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_WEIGHTS,
                 .accessor_name = "weights",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT_TILIZED,
-                .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_MATMUL_PARTIALS,
-                .accessor_name = "matmul_partials",
-                .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_MATMUL_PARTIALS,
-                .accessor_name = "matmul_partials",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
         };
-        // OUT: compute packs the borrowed OUTPUT shard in place (degenerate self-consumer).
-        compute_dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER});
         if (!block_sharded_skip_act_mcast) {
             compute_dfb_bindings.push_back(m2::DFBBinding{
                 .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER});
@@ -2104,26 +2108,18 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         if (block_sharded) {
             // 2D path: compute consumes ACT_ROW_MAJOR (tilize input) and PRODUCES ACT_TILIZED; the READER
             // consumes ACT_TILIZED (mcast source).  So ACT_TILIZED is producer-only on compute here (the
-            // CONSUMER lives on the reader — see the reader bindings), NOT a compute self-loop.
+            // CONSUMER lives on the reader — see the reader bindings). Without the act mcast, and on the
+            // height-sharded path, compute matmuls the block it just tilized: ACT_TILIZED is a scratchpad.
             compute_dfb_bindings.push_back(m2::DFBBinding{
                 .dfb_spec_name = DFB_ACT_RM,
                 .accessor_name = "act_row_major",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER});
-            if (block_sharded_skip_act_mcast) {
-                // No act mcast: compute matmuls the block it just tilized, so it also consumes ACT_TILIZED
-                // (INTRA self-loop, as on the height-sharded path below).
+            if (!block_sharded_skip_act_mcast) {
                 compute_dfb_bindings.push_back(m2::DFBBinding{
                     .dfb_spec_name = DFB_ACT_TILIZED,
                     .accessor_name = "act_tilized",
-                    .endpoint_type = m2::DFBEndpointType::CONSUMER});
+                    .endpoint_type = m2::DFBEndpointType::PRODUCER});
             }
-        } else {
-            // Height-sharded path: compute tilizes ACT -> ACT_TILIZED then matmuls ACT_TILIZED, so compute is
-            // BOTH producer and consumer of ACT_TILIZED (INTRA self-loop; the reader produces ACT directly).
-            compute_dfb_bindings.push_back(m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT_TILIZED,
-                .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER});
         }
         if (has_bias) {
             compute_dfb_bindings.push_back(m2::DFBBinding{
@@ -2149,6 +2145,19 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         .dfb_bindings = std::move(compute_dfb_bindings),
         .hw_config = std::move(compute_hw_config),
     };
+    if (!is_conv_1d_depthwise_conv) {
+        // The output shard, packed in place through LocalTensorAccessor(tensor::output).
+        compute_kernel_spec.tensor_bindings = {
+            m2::TensorBinding{.tensor_parameter_name = TP_OUTPUT, .accessor_name = "output"}};
+        compute_kernel_spec.scratchpad_bindings = {m2::ScratchpadBinding{
+            .scratchpad_spec_name = SCRATCH_MATMUL_PARTIALS, .accessor_name = "matmul_partials"}};
+        if (!block_sharded || block_sharded_skip_act_mcast) {
+            compute_kernel_spec.scratchpad_bindings.push_back(
+                m2::ScratchpadBinding{.scratchpad_spec_name = SCRATCH_ACT_TILIZED, .accessor_name = "act_tilized"});
+        }
+        compute_kernel_spec.semaphore_bindings = {
+            m2::SemaphoreBinding{.semaphore_spec_name = SEM_COMPUTE_PACKED, .accessor_name = "packed"}};
+    }
 
     if (is_conv_1d_depthwise_conv) {
         compute_kernel_spec.compile_time_args = {

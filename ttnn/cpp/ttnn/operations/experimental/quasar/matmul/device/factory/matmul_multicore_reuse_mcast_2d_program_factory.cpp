@@ -1643,7 +1643,9 @@ const m2::DFBSpecName RO_IN0_DFB{"cb_in0"};
 const m2::DFBSpecName RO_IN1_DFB{"cb_in1"};
 const m2::DFBSpecName RO_BIAS_DFB{"cb_bias"};
 const m2::DFBSpecName RO_OUT_DFB{"cb_out"};
-const m2::DFBSpecName RO_INTERM0_DFB{"cb_intermed0"};
+// The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by the
+// compute semaphore RO_PACKED_SEM (not a self-loop DFB).
+const m2::ScratchpadSpecName RO_INTERM0_SCRATCH{"cb_intermed0"};
 const m2::DFBSpecName RO_SPARSITY_DFB{"cb_sparsity"};
 // Per-kernel sparsity scratch for the in1 sender writer (separate DFB from the in0 sender's
 // so their self-loops do not put two producers on overlapping cores). Inert (batchB == 0).
@@ -1659,6 +1661,7 @@ const m2::SemaphoreSpecName RO_IN0_SENDER_SEM{"in0_sender"};
 const m2::SemaphoreSpecName RO_IN0_RECEIVER_SEM{"in0_receiver"};
 const m2::SemaphoreSpecName RO_IN1_SENDER_SEM{"in1_sender"};
 const m2::SemaphoreSpecName RO_IN1_RECEIVER_SEM{"in1_receiver"};
+const m2::SemaphoreSpecName RO_PACKED_SEM{"packed"};  // compute semaphore: partials packed -> reload, capacity 1
 
 const m2::KernelSpecName RO_IN0_SENDER_KERNEL{"in0_sender"};
 const m2::KernelSpecName RO_IN0_NO_WORK_KERNEL{"in0_no_work"};
@@ -1730,14 +1733,6 @@ m2::KernelSpec make_compute_kernel(
             .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         m2::DFBBinding{
             .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-        m2::DFBBinding{
-            .dfb_spec_name = RO_INTERM0_DFB,
-            .accessor_name = "cb_intermed0",
-            .endpoint_type = m2::DFBEndpointType::PRODUCER},
-        m2::DFBBinding{
-            .dfb_spec_name = RO_INTERM0_DFB,
-            .accessor_name = "cb_intermed0",
-            .endpoint_type = m2::DFBEndpointType::CONSUMER},
     };
     if (has_bias) {
         dfb_bindings.push_back(m2::DFBBinding{
@@ -1788,7 +1783,7 @@ m2::KernelSpec make_compute_kernel(
 
     // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
     // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
-    // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+    // (the TT-1.x default) for all of them.
     auto hw_config = compute_hw_config;
     for (const auto& binding : dfb_bindings) {
         if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
@@ -1801,6 +1796,9 @@ m2::KernelSpec make_compute_kernel(
         .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
         .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
         .dfb_bindings = std::move(dfb_bindings),
+        .semaphore_bindings = {m2::SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
+        .scratchpad_bindings = {m2::ScratchpadBinding{
+            .scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"}},
         .compile_time_args = std::move(cta),
         .hw_config = std::move(hw_config),
     };
@@ -1901,7 +1899,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     // A sharded output can share its region with the partials only when the core computes a single output
     // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
     // when the region holds exactly one block (#58046).
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -2269,9 +2266,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     // DM kernels), and the legacy c_6 l1 scratch (cb_l1_array) is inert (no kernel reads it back), so
     // neither needs a DataflowBuffer here.
 
-    // out / intermed0: separate or aliased (shared memory) — predicate matches the legacy CB-sharing.
-    const bool separate_out_interm = do_not_inplace_interm0_out_CB || (interm0_data_format != output_data_format) ||
-                                     (untilize_out && (in1_num_subblocks > 1));
+    // out. The partials (intermed0) are a compute scratchpad, declared with the ProgramSpec below.
     {
         m2::DataflowBufferSpec out_dfb{
             .unique_id = RO_OUT_DFB,
@@ -2283,22 +2278,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
         if (output_is_sharded) {
             out_dfb.borrowed_from = RO_OUT_TENSOR;
         }
-        m2::DataflowBufferSpec interm0_dfb{
-            .unique_id = RO_INTERM0_DFB,
-            .entry_size = interm0_single_tile_size,
-            .num_entries = interm0_CB_tiles,
-            .data_format_metadata = interm0_data_format,
-            .tile_format_metadata = output_tile,
-        };
-        if (!separate_out_interm) {
-            out_dfb.advanced_options.alias_with = {RO_INTERM0_DFB};
-            interm0_dfb.advanced_options.alias_with = {RO_OUT_DFB};
-            if (output_is_sharded) {
-                interm0_dfb.borrowed_from = RO_OUT_TENSOR;
-            }
-        }
         dataflow_buffers.push_back(std::move(out_dfb));
-        dataflow_buffers.push_back(std::move(interm0_dfb));
     }
     if (bias_tensor.has_value()) {
         dataflow_buffers.push_back(m2::DataflowBufferSpec{
@@ -2327,24 +2307,18 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
         m2::SemaphoreSpec{.unique_id = RO_IN1_SENDER_SEM, .target_nodes = all_cores_set},
         m2::SemaphoreSpec{.unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = all_cores_set},
     };
+    {
+        // Orders the partials' PACK writes before the UNPACK reload.
+        m2::SemaphoreSpec packed{.unique_id = RO_PACKED_SEM, .target_nodes = all_cores_set};
+        packed.advanced_options.max_value = 1;
+        semaphores.push_back(std::move(packed));
+    }
 
     m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
         .math_approx_mode = math_approx_mode,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = false});
-    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
-    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
-    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
-    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
-    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
-    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
-                                  interm0_data_format == tt::DataFormat::Int32 ||
-                                  interm0_data_format == tt::DataFormat::UInt32;
-    if (fp32_dest_acc_en && interm0_is_32bit) {
-        compute_hw_config.unpack_modes.emplace(
-            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
-    }
 
     // in1 reader uses the optimized reader noc; in0 the dram-write noc. (The legacy split-half
     // _other receivers ran on the opposite NOC for perf; the Metal 2.0 host API selects the NOC via
@@ -3288,6 +3262,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = std::move(semaphores),
+        // One tile when K is not split: the kernel names the scratchpad either way.
+        .scratchpads = {m2::ScratchpadSpec{
+            .unique_id = RO_INTERM0_SCRATCH,
+            .size_per_node = (num_blocks > 1 ? interm0_CB_tiles : 1) * interm0_single_tile_size,
+            .data_format_metadata = interm0_data_format,
+            .tile_format_metadata = output_tile}},
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };

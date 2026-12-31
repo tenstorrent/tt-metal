@@ -8,9 +8,11 @@
 // column-reduced with the scaler (MAX: 1.0, AVG: 1 / window) into Dest, chunk after chunk. Row 0 of the result is the
 // output stick's channel slice; the full 32-row untilize pack writes it:
 //   - row-major output: into the stick's scratch entry, which the DM reader copies into the output shard.
-//   - TILE output: into stick row `row` of the fast_tilize ring (two tile rows; rows 1..31 of each pack spill
+//   - TILE output: into stick row `row` of the pre_tilize scratchpad (two tile rows; rows 1..31 of each pack spill
 //     below and are overwritten by the next sticks). After 32 sticks (or the last stick) the first tile row is
-//     tilized into out, which is a compute self-loop and is popped right away.
+//     tilized into this node's shard of the output tensor (a LocalTensorAccessor). Only this kernel touches the two,
+//     so there is no DFB: the compute semaphore `packed` (capacity 1) orders the PACK thread's untilize writes
+//     before the UNPACK thread's tilize read, and that read before the next tile row's writes.
 
 #include <cstdint>
 
@@ -24,6 +26,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/semaphore.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 namespace ex = ckernel::experimental;
@@ -69,20 +74,21 @@ void kernel_main() {
     DataflowBuffer in(dfb::in_cb_0);
     DataflowBuffer scal(dfb::in_scalar_cb_0);
 #ifdef OUTPUT_TILED
-    // The untilize target is the fast_tilize view of the pre_tilize ring: whole tiles, so the ring start is a tile
-    // index and each stick is a row offset from it.
-    using Pk = LLKOperandFrom<dfb::fast_tilize_cb>;
-    using Out = LLKOperandFrom<dfb::out_cb>;
-    DataflowBuffer pk(dfb::fast_tilize_cb);
-    DataflowBuffer out(dfb::out_cb);
-    constexpr std::uint32_t RING = 2 * in_ntiles_c;  // two tile rows: the last stick's pack spills into the second
+    // The untilize target: two tile rows of whole tiles (the last stick's pack spills into the second), each stick a
+    // row offset from the start.
+    using Pk = LLKOperandFrom<scratch::pre_tilize>;
+    using Out = LLKOperandFrom<tensor::output>;
+    const Pk pk = Scratchpad<std::uint16_t>(scratch::pre_tilize).operand<Pk>();
+    const Out out = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Out>();
+    Semaphore packed(sem::packed);
+    std::uint32_t out_tile = 0;  // first output tile of the current tile row
 #else
     using Pk = LLKOperandFrom<dfb::scratch_cb_0>;
     DataflowBuffer pk(dfb::scratch_cb_0);  // one full-width 32-row stick per entry
 #endif
     auto pk_back = [&]() {
 #ifdef OUTPUT_TILED
-        return pk.back<Pk>();
+        return pk;
 #else
         return back_entry<Pk>(pk);
 #endif
@@ -107,7 +113,7 @@ void kernel_main() {
         }
 #ifdef OUTPUT_TILED
         if (row == 0) {
-            pk.reserve_back(RING);
+            PACK((packed.wait_not_full()));  // the tilize has read the previous tile row
         }
 #else
         pk.reserve_back(1);
@@ -129,19 +135,13 @@ void kernel_main() {
         }
 #ifdef OUTPUT_TILED
         if (++row == 32 || n == sticks - 1) {  // 32 sticks fill a tile row
-            // Tilize the first tile row of the ring into out (the untilize packs were the TDMA ops between the
-            // ring's reserve and push, the tilize unpack the one between its wait and pop).
-            pk.push_back(RING);
-            pk.wait_front(RING);
-            out.reserve_back(in_ntiles_c);
-            ex::tilize_init<in_ntiles_c>(pk.front<Pk>(), out.back<Out>());
-            ex::tilize_block<in_ntiles_c>(pk.front<Pk>(), out.back<Out>());
-            out.push_back(in_ntiles_c);
-            pk.pop_front(RING);
-            // out is the borrowed output shard and this kernel its only producer and consumer: release the tiles.
-            out.wait_front(in_ntiles_c);
-            ex::unpack_nop(out.front<Out>());
-            out.pop_front(in_ntiles_c);
+            // Tilize the first tile row of the scratchpad into the output shard.
+            PACK((packed.up(1)));  // the tile row's sticks are packed
+            UNPACK((packed.wait_min(1)));
+            ex::tilize_init<in_ntiles_c>(pk, out);
+            ex::tilize_block<in_ntiles_c>(pk, out, 0, out_tile);
+            UNPACK((packed.down(1)));  // after the tilize's unpack
+            out_tile += in_ntiles_c;
             row = 0;
         }
 #else

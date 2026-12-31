@@ -42,6 +42,7 @@ using tt::tt_metal::KernelSpec;
 using tt::tt_metal::KernelSpecName;
 using tt::tt_metal::ProgramRunArgs;
 using tt::tt_metal::ProgramSpec;
+using tt::tt_metal::ScratchpadBinding;
 using tt::tt_metal::ScratchpadSpec;
 using tt::tt_metal::ScratchpadSpecName;
 using tt::tt_metal::SemaphoreBinding;
@@ -229,13 +230,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
         packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
-    // Fp32 partials reload into DEST between K blocks through UnpackToDest (the compute kernel wraps the copy in
-    // tile_regs_borrow/return). A fused bias add reads the partials as an FPU SrcA operand, which UnpackToDest
-    // cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the bias path reads an alias DFB
-    // like the WH/BH factories (#67010).
-    const bool reload_partials_to_dest =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !bias.has_value();
-
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
@@ -382,7 +376,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     const ScratchpadSpecName IN0_STAGE_SCRATCH{"in0_stage"};
     const DFBSpecName BIAS_DFB{"bias"};
     const DFBSpecName OUT_DFB{"out"};
-    const DFBSpecName INTERMED0_DFB{"intermed0"};
+    // The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by
+    // the compute semaphore PACKED_SEM (not a self-loop DFB).
+    const ScratchpadSpecName INTERMED0_SCRATCH{"intermed0"};
+    const SemaphoreSpecName PACKED_SEM{"packed"};  // partials packed -> reload, capacity 1
 
     const SemaphoreSpecName IN0_MCAST_SENDER_SEM{"in0_mcast_sender"};
     const SemaphoreSpecName IN0_MCAST_RECEIVER_SEM{"in0_mcast_receiver"};
@@ -438,15 +435,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     //                      Build DataflowBufferSpecs
     ////////////////////////////////////////////////////////////////////////////
 
-    // With one output block, conversion consumes partials in order before packing
-    // the smaller output behind the read pointer. Equal byte capacities let the two
-    // DFBs share storage without an extra L1 copy or changing the partials' wrap point.
-    const bool compact_output_alias = B == 1 && per_core_M > 1 && !untilize_out &&
-                                      interm0_single_tile_size > output_single_tile_size &&
-                                      interm0_single_tile_size % output_single_tile_size == 0;
-    const bool share_out_interm_buffer = compact_output_alias || !((interm0_data_format != output_data_format) ||
-                                                                   (untilize_out && (in1_num_subblocks > 1)));
-
     DataflowBufferSpec in0_dfb_spec{
         .unique_id = IN0_DFB,
         .entry_size = in0_single_tile_size,
@@ -469,28 +457,23 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     DataflowBufferSpec out_dfb_spec{
         .unique_id = OUT_DFB,
         .entry_size = output_single_tile_size,
-        .num_entries = compact_output_alias ? out_num_entries * (interm0_single_tile_size / output_single_tile_size)
-                                            : out_num_entries,
+        .num_entries = out_num_entries,
         .data_format_metadata = output_data_format,
         .tile_format_metadata = output_tile,
     };
-    DataflowBufferSpec intermed0_dfb_spec{
-        .unique_id = INTERMED0_DFB,
-        .entry_size = interm0_single_tile_size,
-        .num_entries = out_num_entries,
-        .data_format_metadata = interm0_data_format,
-        .tile_format_metadata = output_tile,
-    };
-    if (share_out_interm_buffer) {
-        out_dfb_spec.advanced_options.alias_with = {INTERMED0_DFB};
-        intermed0_dfb_spec.advanced_options.alias_with = {OUT_DFB};
-    }
 
     Group<DataflowBufferSpec> dataflow_buffers;
     dataflow_buffers.reserve(8);
     dataflow_buffers.push_back(std::move(in0_dfb_spec));
     dataflow_buffers.push_back(std::move(in1_dfb_spec));
     Group<ScratchpadSpec> scratchpads;
+    // One tile when K is not split: the kernel names the scratchpad either way.
+    scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INTERMED0_SCRATCH,
+        .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
+        .data_format_metadata = interm0_data_format,
+        .tile_format_metadata = output_tile,
+    });
     if (shards_per_block > 1) {
         // One block of scratch for a storage core that does no compute to assemble its multi-shard
         // block in: its in0 slot lies inside the multicast rectangle and receives the other senders'
@@ -502,7 +485,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         });
     }
     dataflow_buffers.push_back(std::move(out_dfb_spec));
-    dataflow_buffers.push_back(std::move(intermed0_dfb_spec));
     if (bias.has_value()) {
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = BIAS_DFB,
@@ -518,7 +500,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     ////////////////////////////////////////////////////////////////////////////
 
     Group<SemaphoreSpec> semaphores;
-    semaphores.reserve(3);
+    semaphores.reserve(4);
+    {
+        // Orders the partials' PACK writes before the UNPACK reload.
+        SemaphoreSpec packed{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
+        packed.advanced_options.max_value = 1;
+        semaphores.push_back(std::move(packed));
+    }
     semaphores.push_back(SemaphoreSpec{
         .unique_id = IN0_MCAST_SENDER_SEM,
         .target_nodes = all_cores_in_rect_grid,
@@ -1043,7 +1031,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     compute_hw.unpack_modes = {
         {IN0_DFB, UnpackMode::UnpackToSrc},
         {IN1_DFB, UnpackMode::UnpackToSrc},
-        {INTERMED0_DFB, reload_partials_to_dest ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc},
     };
     if (bias.has_value()) {
         compute_hw.unpack_modes.insert({BIAS_DFB, UnpackMode::UnpackToSrc});
@@ -1081,19 +1068,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
                     .accessor_name = "cb_out",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
-                // The partials buffer is compute's alone: it packs into it and reads it back, so
-                // it holds both endpoints.
-                DFBBinding{
-                    .dfb_spec_name = INTERMED0_DFB,
-                    .accessor_name = "cb_intermed0",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INTERMED0_DFB,
-                    .accessor_name = "cb_intermed0",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
+        .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = PACKED_SEM, .accessor_name = "packed"}},
+        .scratchpad_bindings = {ScratchpadBinding{
+            .scratchpad_spec_name = INTERMED0_SCRATCH, .accessor_name = "cb_intermed0"}},
         .compile_time_args =
             {
                 {"in0_block_w", in0_block_w},
