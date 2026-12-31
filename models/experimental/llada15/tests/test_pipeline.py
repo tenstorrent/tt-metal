@@ -31,7 +31,7 @@ REFERENCE_FAILS = {
 @pytest.mark.timeout(840)
 @pytest.mark.parametrize(
     "mesh_device, device_params",
-    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 200_000_000})],
+    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 200_000_000})],
     ids=["1x4"],
     indirect=True,
 )

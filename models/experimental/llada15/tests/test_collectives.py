@@ -51,19 +51,7 @@ def _mismatches(t: ttnn.Tensor, expected: list[torch.Tensor]) -> list[int]:
     return [int((g != e).sum()) for g, e in zip(got, expected)]
 
 
-def _manager(mesh_device, topology, num_links, monkeypatch) -> CCLManager:
-    if not hasattr(ttnn, "get_axis_topology"):
-        # The ttnn 0.85.0 wheel lacks this binding. Its get_usable_topology makes the same check, that the axis's last
-        # and first chips are linked, so an axis that does not wrap still makes CCLManager raise.
-        logger.warning("ttnn has no get_axis_topology: asking get_usable_topology instead")
-        probe = _per_chip(torch.zeros(CHIPS, 1, 32, 32), mesh_device)
-
-        def get_axis_topology(mesh_device, fabric_config, axis):
-            if fabric_config != ttnn.FabricConfig.FABRIC_1D_RING:
-                return ttnn.Topology.Linear
-            return ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis)
-
-        monkeypatch.setattr(ttnn, "get_axis_topology", get_axis_topology, raising=False)
+def _manager(mesh_device, topology, num_links) -> CCLManager:
     manager = CCLManager(mesh_device, num_links=num_links, topology=topology)
     logger.info(f"chips {mesh_device.get_device_ids()}, fabric {ttnn.get_fabric_config(mesh_device)}")
     # The ops demote a Ring they cannot run to Linear without raising.
@@ -95,8 +83,8 @@ def _check_timed(outputs, expected) -> list[list[int]]:
     return [_mismatches(out, expected[(TIMED_ITERS - 2 + k) % NUM_INPUTS]) for k, out in enumerate(outputs)]
 
 
-def test_all_reduce(mesh_device, topology, num_links, monkeypatch):
-    manager = _manager(mesh_device, topology, num_links, monkeypatch)
+def test_all_reduce(mesh_device, topology, num_links):
+    manager = _manager(mesh_device, topology, num_links)
     label = f"RESULT {topology} {num_links} link(s) all_reduce [1,1,{ROWS},{WIDTH}]"
     torch.manual_seed(0)
 
@@ -143,8 +131,8 @@ def test_all_reduce(mesh_device, topology, num_links, monkeypatch):
     assert worst_pcc >= 0.9999 and worst_rmse <= 0.01
 
 
-def test_all_gather(mesh_device, topology, num_links, monkeypatch):
-    manager = _manager(mesh_device, topology, num_links, monkeypatch)
+def test_all_gather(mesh_device, topology, num_links):
+    manager = _manager(mesh_device, topology, num_links)
     label = f"RESULT {topology} {num_links} link(s) all_gather [1,1,{ROWS},{WIDTH // CHIPS}]"
     torch.manual_seed(1)
 

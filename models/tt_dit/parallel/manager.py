@@ -171,6 +171,7 @@ class CCLManager:
         return_output_buffer: bool = True,
         return_intermediate: bool = True,
         device_synchronize: bool = True,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
     ):
         """
         Get or create ping pong buffers for reduce scatter operations.
@@ -195,6 +196,7 @@ class CCLManager:
             return_output_buffer,
             return_intermediate,
             self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
+            memory_config.buffer_type,
         )
 
         # Create buffers if not cached
@@ -224,7 +226,7 @@ class CCLManager:
                         ttnn.bfloat16,
                         ttnn.TILE_LAYOUT,
                         self.mesh_device,
-                        ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config,
                     )
                     if return_intermediate
                     else None
@@ -235,7 +237,7 @@ class CCLManager:
                         ttnn.bfloat16,
                         ttnn.TILE_LAYOUT,
                         self.mesh_device,
-                        ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config,
                     )
                     if return_output_buffer
                     else None
@@ -254,7 +256,15 @@ class CCLManager:
         return self._ping_pong_buffer_cache[cache_key][current_idx]
 
     def get_ag_ping_pong_buffer(
-        self, shape, dim, mesh_axis, dtype=ttnn.bfloat16, device_synchronize=True, capacity=None, rows=None
+        self,
+        shape,
+        dim,
+        mesh_axis,
+        dtype=ttnn.bfloat16,
+        device_synchronize=True,
+        capacity=None,
+        rows=None,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
     ):
         """
         Get or create ping pong buffers for all gather operations.
@@ -281,7 +291,7 @@ class CCLManager:
             assert dim != row_dim, f"rows={rows} sizes the row dim, which is the gather dim {dim} of {tuple(shape)}"
             assert shape[row_dim] <= rows, f"{tuple(shape)} has more rows than the pair's capacity {rows}"
             output_buffer_shape[row_dim] = rows
-        cache_key = ("ag", tuple(output_buffer_shape), dim, mesh_axis, dtype)
+        cache_key = ("ag", tuple(output_buffer_shape), dim, mesh_axis, dtype, memory_config.buffer_type)
 
         # Create buffers if not cached
         if cache_key not in self._ping_pong_buffer_cache:
@@ -299,7 +309,7 @@ class CCLManager:
                         dtype,
                         ttnn.TILE_LAYOUT,
                         self.mesh_device,
-                        ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config,
                     )
                 except RuntimeError:
                     # The caller's live tensors are still on device here, so this is the exact
@@ -907,7 +917,15 @@ class CCLManager:
                         ttnn.reset_global_semaphore_value(sem, 0)
 
     def all_gather_persistent_buffer(
-        self, tensor: ttnn.Tensor, /, *, dim: int, mesh_axis: int | None, use_hyperparams: bool = False
+        self,
+        tensor: ttnn.Tensor,
+        /,
+        *,
+        dim: int,
+        mesh_axis: int | None,
+        use_hyperparams: bool = False,
+        num_workers_per_link: int | None = None,
+        memory_config=None,
     ) -> ttnn.Tensor:
         """
         Helper function to all-gather a tensor with a persistent output buffer.
@@ -918,6 +936,8 @@ class CCLManager:
             mesh_axis=mesh_axis,
             use_hyperparams=use_hyperparams,
             use_persistent_buffer=True,
+            num_workers_per_link=num_workers_per_link,
+            memory_config=memory_config,
         )
 
     def _usable(self, topology):
@@ -975,10 +995,12 @@ class CCLManager:
         use_persistent_buffer: bool = False,
         num_workers_per_link: int | None = None,
         hyperparam_rows: int | None = None,
+        memory_config=None,
     ) -> ttnn.Tensor:
         """`num_workers_per_link` pins the op's worker count (else it is picked from the output byte count).
         `hyperparam_rows` picks the hyperparameters for that row count instead of the tensor's, so every length
-        up to it runs one program."""
+        up to it runs one program. `memory_config` places the output; by default a persistent buffer is in DRAM and
+        a new output goes where the input is."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -992,6 +1014,8 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, shape)
             dim += 4 - rank
 
+        if use_persistent_buffer:
+            memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
         params = self.get_ag_hyperparams(tensor.shape, rows=hyperparam_rows) if use_hyperparams else {}
         if num_workers_per_link is not None:
             params["num_workers_per_link"] = num_workers_per_link
@@ -999,7 +1023,9 @@ class CCLManager:
         tensor = ttnn.experimental.all_gather_async(
             tensor,
             persistent_output_buffer=(
-                self.get_ag_ping_pong_buffer(tensor.shape, dim, mesh_axis, dtype=tensor.get_dtype())
+                self.get_ag_ping_pong_buffer(
+                    tensor.shape, dim, mesh_axis, dtype=tensor.get_dtype(), memory_config=memory_config
+                )
                 if use_persistent_buffer
                 else None
             ),
@@ -1009,6 +1035,7 @@ class CCLManager:
             num_links=self.num_links,
             topology=self.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
+            memory_config=memory_config,
             **params,
         )
 
@@ -1031,7 +1058,11 @@ class CCLManager:
         dim: int,
         mesh_axis: int | None,
         use_persistent_buffer: bool = False,
+        memory_config=None,
+        hyperparams: dict | None = None,
     ) -> ttnn.Tensor:
+        """`memory_config` (default DRAM) places the output and the intermediate.
+        `hyperparams` replaces the default workers per link, chunks per sync and buffers per channel."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -1047,16 +1078,19 @@ class CCLManager:
         tensor = ttnn.experimental.reduce_scatter_minimal_async(
             tensor,
             persistent_output_buffers=(
-                self.get_rs_ping_pong_buffer(tensor.shape, dim, mesh_axis) if use_persistent_buffer else None
+                self.get_rs_ping_pong_buffer(tensor.shape, dim, mesh_axis, memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG)
+                if use_persistent_buffer
+                else None
             ),
             barrier_semaphore=self.get_barrier_semaphore(mesh_axis) if not use_persistent_buffer else None,
             dim=dim,
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
-            memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+            intermediate_memory_config=memory_config,
             topology=self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
             cluster_axis=mesh_axis,
-            **self.get_rs_hyperparams(tensor.shape),
+            **(hyperparams or self.get_rs_hyperparams(tensor.shape)),
         )
 
         if rank < 4:

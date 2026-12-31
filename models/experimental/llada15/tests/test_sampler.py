@@ -35,7 +35,7 @@ TIE = 1e-6
 
 on_four_chips = pytest.mark.parametrize(
     "mesh_device, device_params",
-    [((1, NUM_DEVICES), {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 20_000_000})],
+    [((1, NUM_DEVICES), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 20_000_000})],
     ids=["1x4"],
     indirect=True,
 )
@@ -90,7 +90,7 @@ def test_predict_tokens(mesh_device, dtype):
     expected_token = lowest_argmax(logits)
     expected = torch.softmax(logits.double(), dim=-1).gather(-1, expected_token[:, None]).flatten()
 
-    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Ring)
     token, probability = predict_tokens(to_mesh(logits, mesh_device, dtype), ccl_manager=ccl_manager)
     token, probability = from_mesh(token).long(), from_mesh(probability).double()
 
@@ -139,7 +139,7 @@ def test_trajectory_matches_reference_code(mesh_device, block_length):
     )
     expected = torch.stack([*states[1:], final[0, prompt.shape[1] :]])
 
-    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Ring)
     sampler = LLaDASampler(mesh_device, ccl_manager=ccl_manager, gen_length=GEN_LENGTH)
     device_pool = [to_mesh(logits, mesh_device) for logits in pool]
     logits = to_mesh(pool[0], mesh_device)
@@ -180,7 +180,7 @@ def test_nearly_tied_confidences(mesh_device):
     logits[rows, top] = 22.0 + 8.0 * torch.rand(GEN_LENGTH, generator=torch.Generator().manual_seed(4))
     probability = torch.softmax(logits.double(), dim=-1).max(dim=-1).values
 
-    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Ring)
     sampler = LLaDASampler(mesh_device, ccl_manager=ccl_manager, gen_length=GEN_LENGTH)
     sampler.reset(block_length=GEN_LENGTH)
     device_logits = to_mesh(logits, mesh_device)
