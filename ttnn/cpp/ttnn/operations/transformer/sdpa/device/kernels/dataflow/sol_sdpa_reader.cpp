@@ -734,15 +734,19 @@ void kernel_main() {
             auto ring_seq_replay = ring_seq_start;
             for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
                 uint32_t ring_id = 0u;
+                bool ring_sync_pending = false;
+                uint32_t ring_sync_dir = 0u;
+                uint32_t ring_sync_val = 0u;
                 if constexpr (ring_size > 1) {
-                    if (!ring_arrived_all) {
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        const uint32_t t_rw = read_clk();
-#endif
+                    if (!ring_arrived_all && ((active_ring_iter_mask >> ring_iter) & 1u) == 0u) {
                         ring_id = fused_op_receiver.get_next_ring_id_and_sync();
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        prof_ring_wait += static_cast<uint32_t>(read_clk() - t_rw);
-#endif
+                    } else if (!ring_arrived_all) {
+                        // Advance the sequencer now; the arrival wait is deferred to the first exact K/V read.
+                        ring_id = fused_op_receiver.seq.get_next_ring_id([&](uint32_t dir, uint32_t val) {
+                            ring_sync_dir = dir;
+                            ring_sync_val = val;
+                        });
+                        ring_sync_pending = true;
                     } else {
                         ring_id = ring_seq_replay.get_next_ring_id([](uint32_t, uint32_t) {});
                     }
@@ -1042,6 +1046,28 @@ void kernel_main() {
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                     prof_route += static_cast<uint32_t>(read_clk() - t_rt);
 #endif
+                    if constexpr (ring_size > 1) {
+                        // Deferred ring sync: KC/VC come from the pre-op pooled all-gather, so Step 1 and routing
+                        // of this shard ran while its exact K/V was still in flight; only exact reads need it.
+                        if (ring_sync_pending) {
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_rw = read_clk();
+#endif
+                            if (fused_op_receiver.wait_for_op_signal) {
+                                Semaphore<>(fused_op_receiver.signal_op_semaphore_ids[ring_sync_dir])
+                                    .wait_min(ring_sync_val);
+                                if (fused_op_receiver.split_forwarding_enabled &&
+                                    ring_id == fused_op_receiver.split_shard_id) {
+                                    Semaphore<>(fused_op_receiver.signal_op_semaphore_ids[0])
+                                        .wait_min(fused_op_receiver.split_second_half_wait);
+                                }
+                            }
+                            ring_sync_pending = false;
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            prof_ring_wait += static_cast<uint32_t>(read_clk() - t_rw);
+#endif
+                        }
+                    }
                     ExactBatchPlan<kMaxExactBlocks> plans[2];
                     uint32_t cur = 0u;
                     const auto prepare_batch = [&](ExactBatchPlan<kMaxExactBlocks>& pl) {
