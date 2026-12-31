@@ -77,7 +77,8 @@ def test_moreh_clip_grad_norm(
             input_shapes.append(input_shape)
 
         cpu_total_norm = torch.nn.utils.clip_grad_norm_(cpu_inputs, max_norm, norm_type)
-        npu_total_norm = ttnn.operations.moreh.clip_grad_norm(npu_inputs, max_norm, norm_type)
+        with pytest.warns(FutureWarning, match="moreh_clip_grad_norm"):
+            npu_total_norm = ttnn.operations.moreh.clip_grad_norm(npu_inputs, max_norm, norm_type)
         actual_total_norm = ttnn.to_torch(npu_total_norm).reshape(1)
         expected_total_norm = cpu_total_norm
 
@@ -135,10 +136,13 @@ def test_moreh_clip_grad_norm_with_error_if_nonfinite(error_if_nonfinite, device
         )
 
     if error_if_nonfinite:
-        with expect_error(RuntimeError, r"The total norm of order"):
+        with pytest.warns(FutureWarning, match="moreh_clip_grad_norm"), expect_error(
+            RuntimeError, r"The total norm of order"
+        ):
             run_clip_grad_norm()
     else:
-        run_clip_grad_norm()
+        with pytest.warns(FutureWarning, match="moreh_clip_grad_norm"):
+            run_clip_grad_norm()
 
 
 @pytest.mark.parametrize(
@@ -168,7 +172,8 @@ def test_moreh_clip_grad_norm_non_4d_inputs(input_shapes, norm_type, device):
         npu_inputs.append(ttnn.from_torch(grad, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device))
 
     expected_total_norm = torch.nn.utils.clip_grad_norm_(cpu_inputs, max_norm, norm_type)
-    npu_total_norm = ttnn.operations.moreh.clip_grad_norm(npu_inputs, max_norm, norm_type)
+    with pytest.warns(FutureWarning, match="moreh_clip_grad_norm"):
+        npu_total_norm = ttnn.operations.moreh.clip_grad_norm(npu_inputs, max_norm, norm_type)
     actual_total_norm = ttnn.to_torch(npu_total_norm).reshape(1)
 
     rtol = atol = 0.1

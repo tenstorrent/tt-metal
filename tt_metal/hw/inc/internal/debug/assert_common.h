@@ -16,7 +16,7 @@
 // Defined in api/debug/assert.h.
 inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type = DebugAssertTripped);
 
-#define ASSERT(condition, ...) (void(not(condition) ? assert_and_hang(__LINE__, ##__VA_ARGS__), 0 : 0))
+#define ASSERT(condition, ...) (static_cast<void>(not(condition) ? assert_and_hang(__LINE__, ##__VA_ARGS__), 0 : 0))
 
 #define ASSERT_ENABLED 1
 #define WATCHER_ASSERT_ENABLED 1
@@ -27,7 +27,7 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type =
 // Trap wrapped as a function to avoid inline assembly at ASSERT macro's use site.
 FORCE_INLINE void lightweight_assert_trap() { asm("ebreak"); }
 
-#define ASSERT(condition, ...) (void(not(condition) ? lightweight_assert_trap(), 0 : 0))
+#define ASSERT(condition, ...) (static_cast<void>(not(condition) ? lightweight_assert_trap(), 0 : 0))
 
 #define ASSERT_ENABLED 1
 #define LIGHTWEIGHT_ASSERT_ENABLED 1
@@ -38,7 +38,7 @@ FORCE_INLINE void lightweight_assert_trap() { asm("ebreak"); }
 // Avoid unused variable warnings here. sizeof() the condition's *type*: sizeof() of the
 // expression itself folds to an integer constant at ASSERT(0)-style call sites, which
 // clang-tidy reports as bugprone-sizeof-expression.
-#define ASSERT(condition, ...) (void(sizeof(decltype(not(condition)))))
+#define ASSERT(condition, ...) (static_cast<void>(sizeof(decltype(not(condition)))))
 
 #define ASSERT_ENABLED 0
 #define LIGHTWEIGHT_ASSERT_ENABLED 0

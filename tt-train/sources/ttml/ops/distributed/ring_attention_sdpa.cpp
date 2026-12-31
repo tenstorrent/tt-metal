@@ -45,7 +45,7 @@ struct RingTensors {
     autograd::TensorPtr out;
 };
 
-// FP32 running output and logsumexp.
+// FP32 running output, and running logsumexp in the (B, H, S, 32) intermediates layout.
 struct ForwardAccum {
     ttnn::Tensor output;
     ttnn::Tensor lse;
@@ -68,8 +68,9 @@ ForwardAccum forward_step0(
     const ttnn::Tensor& value,
     const RingSpec& ring,
     AttentionMaskType mask_type,
-    const ttnn::Tensor& output,
-    const ttnn::Tensor& intermediates) {
+    const ttnn::Tensor& output) {
+    // A buffer of its own: it becomes the running lse, which later steps' intermediates must not alias.
+    const ttnn::Tensor intermediates = make_intermediates(query, query.logical_shape()[2]);
     ttml::metal::ring_sdpa_fw(
         {{.query = query, .key = key, .value = value, .output = output, .intermediates = intermediates}},
         ring.ring_size,
@@ -77,9 +78,7 @@ ForwardAccum forward_step0(
         /*step=*/0U,
         mask_type,
         kRingFwDirection);
-    return {
-        .output = ttnn::typecast(output, kFp32),
-        .lse = slice_seq(intermediates, 0U, query.logical_shape()[2], /*width=*/1U)};
+    return {.output = ttnn::typecast(output, kFp32), .lse = intermediates};
 }
 
 // Step 0 runs over the full local sequence, so it writes every grad row on every device.
@@ -194,9 +193,8 @@ void contiguous_backward(const ContiguousSaved& saved) {
     // u = rowsum(dO * O_global) is the global softmax-backward correction. Per-chunk contributions then sum to the
     // exact dQ/dK/dV. Feeding per-chunk O/lse here would bias dQ/dK (per-chunk u instead of global) — only dV would
     // come out right.
-    const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
-    const RingGrads accum = contiguous_backward_ring_steps(saved, global_intermediates);
-    const RingGrads step0 = ring_backward_step0(saved.tensors, global_intermediates, saved.ring, saved.mask_type);
+    const RingGrads accum = contiguous_backward_ring_steps(saved, saved.lse);
+    const RingGrads step0 = ring_backward_step0(saved.tensors, saved.lse, saved.ring, saved.mask_type);
     apply_ring_grads(saved.tensors, accum, step0);
 }
 
@@ -221,10 +219,9 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
     std::vector<ttnn::Tensor> v_steps(reuse_forward_kv ? ring.ring_size : 0U);
 
     ttnn::Tensor output_tensor = ttnn::empty_like(query_tensor);
-    ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
     const ttnn::Tensor no_contrib_intermediate = make_no_contrib_intermediates(query_tensor, seq_len_local);
-    ForwardAccum accum =
-        forward_step0(query_tensor, k_current, v_current, ring, mask_type, output_tensor, intermediate_tensor);
+    ForwardAccum accum = forward_step0(query_tensor, k_current, v_current, ring, mask_type, output_tensor);
+    ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
 
     for (uint32_t step = 1U; step < ring.ring_size; ++step) {
         k_current = ttnn_fixed::distributed::ring_shift(k_current, ring.cp_axis, RingShiftDirection::Backward);
@@ -271,7 +268,7 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
     return out;
 }
 
-// FP32 running output and logsumexp of each sequence half.
+// FP32 running output and (B, H, S, 32) running logsumexp of each sequence half.
 struct ZigZagForwardAccum {
     SeqHalves output;
     SeqHalves lse;
@@ -287,14 +284,8 @@ struct ZigZagForwardBuffers {
 
 ZigZagForwardAccum zigzag_forward_step0(
     const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value, const RingSpec& ring) {
-    const ForwardAccum step0 = forward_step0(
-        query,
-        key,
-        value,
-        ring,
-        AttentionMaskType::Causal,
-        ttnn::empty_like(query),
-        make_intermediates(query, query.logical_shape()[2]));
+    const ForwardAccum step0 =
+        forward_step0(query, key, value, ring, AttentionMaskType::Causal, ttnn::empty_like(query));
     return {.output = split_seq(step0.output), .lse = split_seq(step0.lse)};
 }
 
@@ -509,12 +500,11 @@ void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& 
 
 void zigzag_backward(const ZigZagSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
-    const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(concat_seq(saved.lse));
     const ZigZagBackwardInputs in{
         .query = split_seq(saved.tensors.query->get_value()),
         .attn_output = split_seq(saved.tensors.out->get_value()),
         .grad_output = split_seq(saved.tensors.out->get_grad()),
-        .intermediates = split_seq(global_intermediates)};
+        .intermediates = saved.lse};
     ZigZagGradBuffers buffers =
         make_zigzag_grad_buffers(in.query.first, saved.tensors.key->get_value(), saved.tensors.value->get_value());
     ZigZagGradAccum accum = make_zigzag_grad_accum(buffers);
@@ -536,7 +526,7 @@ void zigzag_backward(const ZigZagSaved& saved) {
         accum.value = ring_shift_halves(accum.value, cp_axis, RingShiftDirection::Forward);
     }
     const RingGrads step0 =
-        ring_backward_step0(saved.tensors, global_intermediates, saved.ring, AttentionMaskType::Causal);
+        ring_backward_step0(saved.tensors, concat_seq(saved.lse), saved.ring, AttentionMaskType::Causal);
     apply_ring_grads(
         saved.tensors,
         {.query = concat_seq(accum.query), .key = concat_seq(accum.key), .value = concat_seq(accum.value)},

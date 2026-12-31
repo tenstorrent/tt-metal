@@ -15,6 +15,8 @@ iteration checks the program cache (input address is a per-dispatch BufferBindin
 uint32 is a V0 wire-format stand-in for the real bf16 activation.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -248,6 +250,8 @@ def test_d2d_socket_sync_rejects_an_aliased_backing(mesh_device, warm, expect_er
         del backing
         del receiver
         del sender
+        # Expected exceptions can retain the sender through a traceback until after mesh teardown.
+        gc.collect()
 
 
 def _bf16_tile_to_device(torch_bf16, mesh, mapper):
@@ -510,3 +514,158 @@ def test_d2d_socket_sync_shared_links(mesh_device, relay, extras, hidden):
     finally:
         del receiver
         del sender
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, relay, shared, planes, chunks, pages",
+    [
+        pytest.param(
+            (8, 4),
+            fabric2d_device_params() if shared else torus_xy_device_params(),
+            relay,
+            shared,
+            planes,
+            chunks,
+            pages,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id=f"{mode}-{planes}planes-{chunks}chunks-{pages}pages",
+        )
+        for mode, relay, shared in (("direct", False, False), ("shared", False, True), ("relay", True, True))
+        for planes, chunks, pages in ([(1, 3, 3), (5, 4, 3)] if not shared else [(1, 3, 1), (2, 4, 1), (5, 4, 3)])
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_d2d_packed_plane_prefix(mesh_device, device_params, relay, shared, planes, chunks, pages):
+    """Change the live count on the same socket. Each chip's planes retain their full stride."""
+    from models.demos.common.prefill.runners.runner_utils import activation_global_spec
+
+    src, dst = (mesh_device.create_submesh(ttnn.MeshShape(4, 4), offset=ttnn.MeshCoordinate(row, 0)) for row in (0, 4))
+    # Odd plane counts split a plane across lanes. One page per chunk with a
+    # single live chunk can leave the second lane empty. Even planes split exactly.
+    rows = 4 * chunks * ttnn.TILE_SIZE
+    width = 4 * pages * ttnn.TILE_SIZE
+    # A single-plane model may also carry e.g. packed indexer indices.
+    shape = (1, 1, chunks * 4, 32)
+    extras = []
+    if planes == 1:
+        spec = ttnn.TensorSpec(
+            shape=ttnn.Shape(shape), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, buffer_type=ttnn.BufferType.DRAM
+        )
+        extras = [(spec, _shard_mapper(src))]
+    sender, receiver = ttnn.D2DStreamService.create_pair(
+        sender_mesh=src,
+        receiver_mesh=dst,
+        global_spec=activation_global_spec(rows, width, planes),
+        mapper=_shard_mapper(src),
+        fifo_size_bytes=256,
+        sender_worker_cores=_WORKER_CORES,
+        receiver_worker_cores=_WORKER_CORES,
+        metadata_size_bytes=4,
+        share_fabric_links=shared,
+        relay=relay,
+        packed_chunks=chunks,
+        extra_tensors=extras,
+    )
+    try:
+        # Initialize all planes, then check that each transfer updates just the active rows.
+        # Control records outside 1..chunks transfer the full buffer.
+        for step, live in enumerate([chunks, 1, chunks - 1, 1, 0, chunks + 1, -1, chunks]):
+            host = torch.randn((1, planes, rows, width), dtype=torch.bfloat16)
+            data = _bf16_tile_to_device(host, src, _shard_mapper(src))
+            md = _to_device(torch.tensor([[[[live]]]], dtype=torch.int32), src, _replicate_mapper(src))
+            if extras:
+                aux = _to_device(torch.randint(0, 2**31 - 1, shape, dtype=torch.int32), src, _shard_mapper(src))
+            ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
+                sender, [data, aux] if extras else data, metadata=md
+            )
+            if shared:
+                sender.release_fabric_links()
+                receiver.release_fabric_links()
+            result, *extra_results, received = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
+                receiver, metadata_size_bytes=4
+            )
+            if shared:
+                sender.wait_for_fabric_links()
+                receiver.wait_for_fabric_links()
+            assert ttnn.to_torch(ttnn.get_device_tensors(received)[0]).view(torch.int32).item() == live
+            assert len(extra_results) == len(extras)
+            if extras:
+                _assert_shards_equal(aux, extra_results[0], f"auxiliary segment, step {step}")
+            count = live if 1 <= live <= chunks else chunks
+            source = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(data)]
+            if step == 0:
+                expected = source
+            for ref, actual, sent in zip(expected, ttnn.get_device_tensors(result), source, strict=True):
+                ref[:, :, : count * ttnn.TILE_SIZE] = sent[:, :, : count * ttnn.TILE_SIZE]
+                assert torch.equal(ttnn.to_torch(actual), ref)
+    finally:
+        del receiver
+        del sender
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_d2d_packed_metadata(mesh_device, device_params, expect_error):
+    """Reject stale counts and conflicting gate fields before enqueuing a transfer."""
+    from models.demos.common.prefill.runners.runner_utils import activation_global_spec
+
+    src, dst = (mesh_device.create_submesh(ttnn.MeshShape(4, 4), offset=ttnn.MeshCoordinate(row, 0)) for row in (0, 4))
+    rows, width = 512, 128  # Four single-tile chunks per chip.
+
+    def create_pair(stage_gate=None, metadata_size_bytes=12):
+        return ttnn.D2DStreamService.create_pair(
+            sender_mesh=src,
+            receiver_mesh=dst,
+            global_spec=activation_global_spec(rows, width),
+            mapper=_shard_mapper(src),
+            fifo_size_bytes=256,
+            sender_worker_cores=_WORKER_CORES,
+            receiver_worker_cores=_WORKER_CORES,
+            metadata_size_bytes=metadata_size_bytes,
+            share_fabric_links=False,
+            stage_gate=stage_gate,
+            packed_chunks=4,
+        )
+
+    with expect_error(RuntimeError, "Packed D2D requires whole metadata words"):
+        create_pair(metadata_size_bytes=5)
+    for offsets in ((0, 4), (4, 0)):
+        with expect_error(RuntimeError, "reserve metadata word 0"):
+            create_pair(ttnn.D2DStageGateConfig(1, *offsets))
+
+    sender, receiver = create_pair(ttnn.D2DStageGateConfig(1, 4, 8))
+    send = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
+    try:
+        for live in (1, 4):
+            host = torch.full((1, 1, rows, width), live, dtype=torch.bfloat16)
+            data = _bf16_tile_to_device(host, src, _shard_mapper(src))
+            if live == 4:
+                # The previous count is still 1 in sender L1. Neither rejected call may advance the socket.
+                with expect_error(RuntimeError, "packed D2D requires the full metadata record"):
+                    send(sender, data)
+                short = _to_device(torch.tensor([[[[live]]]], dtype=torch.int32), src, _replicate_mapper(src))
+                with expect_error(RuntimeError, "packed D2D requires the full metadata record"):
+                    send(sender, [data], metadata=short)
+            # Slot -1 bypasses the gate. The count and gate fields occupy distinct words.
+            record = torch.tensor([[[[live, -1, 0]]]], dtype=torch.int32)
+            md = _to_device(record, src, _replicate_mapper(src))
+            send(sender, data, metadata=md)
+            result, received = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
+                receiver, metadata_size_bytes=12
+            )
+            assert torch.equal(ttnn.to_torch(ttnn.get_device_tensors(received)[0]).view(torch.int32), record)
+            if live == 4:
+                _assert_shards_equal(data, result, "full payload after rejected sends")
+    finally:
+        del receiver
+        del sender
+        gc.collect()

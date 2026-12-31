@@ -78,36 +78,80 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
+# Unicast: one step per sender, every transaction type at burst 1 and at burst 8. Every case is a gtest of the NOC
+# integrity tool (tools/diagnostics/noc_integrity), which opens the whole system mesh.
+NOC_TOOL = "build/tools/diagnostics/noc_integrity/noc_integrity"
+NOC_INTEGRITY_CASES = {
+    "nd:noc-from-eth-unicast": "FromEthUnicast",
+    "nd:noc-from-tensix-unicast": "FromTensixUnicast",
+    "nd:noc-from-tensix-multicast": "FromTensixMulticast",
+    "nd:noc-from-eth-multicast": "FromEthMulticast",
+    "nd:noc-from-host-multicast": "FromHostMulticast",
+}
+NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
+
+
 def test_install_is_weekly():
     """The deployment suite runs what the weekly health check runs."""
     assert (CONFIGS / "install.json").read_bytes() == WEEKLY.read_bytes()
+
+
+def test_install_noc_integrity_steps():
+    for config in (WEEKLY, CONFIGS / "install.json"):
+        steps = load(config).steps
+        # last, so a NOC hang (slow dispatch, not swept here) cannot cost the DIDT screens their time
+        n = len(NOC_INTEGRITY_KEYS)
+        assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
+        for s in steps[-n:]:
+            assert s.ids == [f"{NOC_TOOL}::NocIntegrity.{NOC_INTEGRITY_CASES[s.key]}"]
+            assert (s.runner, s.check, s.env) == ("gtest", "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval; no pytest
+            # option, which the gtest would refuse
+            assert s.opts == ["--didt-workload-iterations=20", "--determinism-check-interval=5"]
+            # the sweep first, so it sweeps the screen's own load; then, after a FAIL only, the Tensix unicast step
+            # reruns with every Tensix core as a source to every destination (a Tensix rerun, so not for the C++
+            # Ethernet steps). The unicast steps run all 16 types at both bursts, and the multicast cases all their
+            # types from every sender: no rerun adds types
+            every_tensix = s.key == "nd:noc-from-tensix-unicast"
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
+                [("noc_every_tensix", "env")] if every_tensix else []
+            )
+            diagnostics = {f.name: (f.env, f.opts, f.on) for f in s.fallbacks[1:]}
+            # every Tensix core to every destination takes about 9 min per step at 20 passes on a galaxy: 5 passes
+            every = ({"NOC_TEST_EVERY_TENSIX": "1"}, ["--didt-workload-iterations=5"], ("FAIL",))
+            assert not every_tensix or diagnostics["noc_every_tensix"] == every
+            # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
+            assert not s.pin_id and not s.chip_id
+            assert s.fallbacks[0].force == "failing"
 
 
 def test_weekly_steps_and_fallbacks():
     c = load(WEEKLY)
     keys = [s.key for s in c.steps]
     assert keys == [
-        "nd:minimal",
         "nd:ff1",
+        "nd:minimal",
         "nd:lm-head",
-        "nd:duty-cycle-bursty-5",
         "nd:sdxl-conv-unet-resnet-2560x1280",
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
         "maxutil:all-devices",
         "nd:mla-soak",
+        *NOC_INTEGRITY_KEYS,
     ]
     for s in c.steps:
-        if s.check == "nd_report" and s.runner == "pytest":
+        if s.check == "nd_report" and s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
+    ff1, minimal = c.steps[:2]
+    assert minimal.env == {"DIDT_ND_QUEUE": "10"}
+    assert "--didt-workload-iterations=3000" in minimal.opts and "--determinism-check-interval=1" in minimal.opts
+    assert ff1.env == {"DIDT_ND_QUEUE": "100"}
+    assert "--didt-workload-iterations=50000" in ff1.opts and "--determinism-check-interval=1" in ff1.opts
     throttle, sweep = c.steps[0].fallbacks
     assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
-    assert (sweep.force, sweep.budget_s, sweep.timeout) == ("failing", 2700, 3600)
-    assert c.steps[3].env == {
-        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
-    }
+    assert (sweep.force, sweep.budget_s, sweep.timeout) == ("failing", 3600, 3600)
     by_key = {s.key: s for s in c.steps}
     ack = by_key["nd:mcast-ack"]
     assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
@@ -122,9 +166,10 @@ def test_weekly_steps_and_fallbacks():
     assert (mla.runner, mla.check, mla.fallbacks, mla.timeout) == ("pytest", "mla_determinism", [], 3600)
     assert mla.ids == [
         "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill"
-        "[blackhole-sp_only-with_determinism-scalar-k2_7-deep-200k+5k-func-torus-xy-8x4]"
+        "[blackhole-sp_only-with_determinism-scalar-k3-deep-200k+5k-func-torus-xy-8x4]"
     ]
     assert opt_value(mla.opts, "--mla-determinism-reps") == "2500"
+    assert "--mla-nd-localize" in mla.opts
 
 
 def _sweep_cfg(**fb):
@@ -170,12 +215,24 @@ def test_vf_sweep_bad_force_and_budget(tmp_path):
     assert "fallback vf_sweep: budget_s must be seconds > 0 or null" in errors
 
 
-def test_vf_sweep_needs_a_pytest_step(tmp_path):
+def test_vf_sweep_needs_a_full_mesh_step(tmp_path):
     cfg = _sweep_cfg()
     cfg["steps"][0] |= {"runner": "each_chip", "fallbacks": ["vf_sweep"]}
-    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's pytest ids; not for 'each_chip'" in _errors(
+    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's full-mesh ids; not for 'each_chip'" in _errors(
         tmp_path, cfg
     )
+
+
+def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
+    cfg = _sweep_cfg()
+    cfg["steps"][0] |= {
+        "runner": "gtest",
+        "ids": ["build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"],
+        "opts": [],
+    }
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(cfg))
+    assert [f.kind for f in load(path).steps[0].fallbacks] == ["env", "vf_sweep"]
 
 
 def test_vf_sweep_needs_one_id(tmp_path):
@@ -262,6 +319,23 @@ def test_each_chip_with_pin_id(tmp_path):
 def test_each_chip_needs_nd_report(tmp_path):
     errors = _errors(tmp_path, _with_step(runner="each_chip", check="run_to_run"))
     assert any("each_chip runner needs check 'nd_report'" in e for e in errors)
+
+
+def test_gtest_step_with_nd_report_loads(tmp_path):
+    path = tmp_path / "c.json"
+    step = {
+        "runner": "gtest",
+        "ids": ["build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"],
+        "opts": [],
+    }
+    path.write_text(json.dumps(_with_step(**step)))
+    s = load(path).steps[0]
+    assert (s.runner, s.check) == ("gtest", "nd_report")
+
+
+def test_gtest_step_needs_gtest_or_nd_report(tmp_path):
+    step = {"runner": "gtest", "ids": ["build/test/didt/x::S.T"], "check": "run_to_run"}
+    assert "nd:x: gtest runner needs check 'gtest' or 'nd_report'" in _errors(tmp_path, _with_step(**step))
 
 
 def test_cmd_is_not_a_step_field(tmp_path):

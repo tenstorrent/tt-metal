@@ -8,12 +8,14 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "cpp/ttnn/operations/ccl/all_to_all_combine/device/all_to_all_combine_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/global_semaphore.hpp"
 
@@ -21,12 +23,9 @@ namespace ttnn::operations::ccl {
 
 namespace {
 
-// Build the ProgramDescriptor for one device's slice of the all-to-all-combine
-// workload.  Per-coord variation is real here: src_chip_id, the linearized mesh
-// index, the DIRECTIONS define (writer kernel) and the fabric-connection runtime
-// args all depend on `mesh_coordinate`, so callers must build one descriptor
-// per coord and cannot reuse a single descriptor across the mesh.
-tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
+// One ProgramSpec per coordinate: src_chip_id, the linearized mesh index, the DIRECTIONS define and the fabric routes
+// all depend on `mesh_coordinate`.
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_combine_program_at(
     const AllToAllCombineDeviceOperation::operation_attributes_t& operation_attributes,
     const AllToAllCombineDeviceOperation::tensor_args_t& tensor_args,
     AllToAllCombineDeviceOperation::tensor_return_value_t& tensor_return_value,
@@ -37,7 +36,19 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     using namespace tt::tt_fabric;
     using namespace ttnn::ccl;
 
-    ProgramDescriptor desc;
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName DATA_DFB{"data"};
+    const DFBSpecName LOCAL_EXPERTS_DFB{"local_experts"};
+    const DFBSpecName METADATA_DFB{"metadata"};
+    const ScratchpadSpecName MAPPING_SP{"mapping"};
+    const TensorParamName DATA{"data"};
+    const TensorParamName MAPPING{"mapping"};
+    const TensorParamName METADATA{"metadata"};
+    const TensorParamName OUTPUT{"output"};
+    const GlobalSemaphoreParamName INIT{"init"};
+    const GlobalSemaphoreParamName CROSS_DEVICE{"cross_device"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES{"routes"};
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& metadata_tensor = tensor_args.metadata_tensor;
@@ -85,7 +96,6 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     const auto aligned_metadata_page_size_bytes = tt::align(metadata_page_size_bytes, l1_alignment);
 
     const auto input_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
-    const auto mapping_data_format = datatype_to_dataformat_converter(mapping_tensor.dtype());
     const auto metadata_data_format = datatype_to_dataformat_converter(metadata_tensor.dtype());
 
     // Anything less will lead to deadlocks. It's clear why, TODO fix it.
@@ -108,120 +118,43 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     std::vector<CoreCoord> sender_cores = corerange_to_cores(sender_core_grid);
 
     // input sharded buffer
-    constexpr auto data_cb_id = tt::CBIndex::c_0;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = buffering_factor * aligned_input_page_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(data_cb_id),
-            .data_format = input_data_format,
-            .page_size = aligned_input_page_size_bytes,
-        }}},
-    });
+    DataflowBufferSpec data_dfb{
+        .unique_id = DATA_DFB,
+        .entry_size = aligned_input_page_size_bytes,
+        .num_entries = buffering_factor,
+        .data_format_metadata = input_data_format,
+    };
 
-    // full mapping buffer
-    constexpr auto mapping_tensor_cb_id = tt::CBIndex::c_1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = aligned_mapping_page_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(mapping_tensor_cb_id),
-            .data_format = mapping_data_format,
-            .page_size = aligned_mapping_page_size_bytes,
-        }}},
-    });
+    // full mapping buffer: only the reader reads pages into it and scans them
+    ScratchpadSpec mapping_sp{.unique_id = MAPPING_SP, .size_per_node = aligned_mapping_page_size_bytes};
 
     // scratch space to store and share indices of per device experts
-    constexpr auto local_experts_cb_id = tt::CBIndex::c_2;
     using local_experts_t = uint16_t;
     const auto aligned_local_expert_page_size_bytes =
         tt::align(experts_per_device * sizeof(local_experts_t), l1_alignment);
     const auto local_experts_dataformat = datatype_to_dataformat_converter(convert_to_data_type<local_experts_t>());
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = aligned_local_expert_page_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(local_experts_cb_id),
-            .data_format = local_experts_dataformat,
-            .page_size = aligned_local_expert_page_size_bytes,
-        }}},
-    });
+    DataflowBufferSpec local_experts_dfb{
+        .unique_id = LOCAL_EXPERTS_DFB,
+        .entry_size = aligned_local_expert_page_size_bytes,
+        .num_entries = 1,
+        .data_format_metadata = local_experts_dataformat,
+    };
 
     // metadata page buffer
-    constexpr auto metadata_cb_id = tt::CBIndex::c_3;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = aligned_metadata_page_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(metadata_cb_id),
-            .data_format = metadata_data_format,
-            .page_size = aligned_metadata_page_size_bytes,
-        }}},
-    });
-
-    // client interface
-    // [0] data unicast; [1]/[2] bidirectional completion atomic-inc (pos/neg arcs); [1] reused for init send.
-    constexpr auto num_headers = 3;
-    constexpr auto client_interface_cb_id = tt::CBIndex::c_4;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_headers * CLIENT_INTERFACE_SIZE,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(client_interface_cb_id),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = CLIENT_INTERFACE_SIZE,
-        }}},
-    });
+    DataflowBufferSpec metadata_dfb{
+        .unique_id = METADATA_DFB,
+        .entry_size = aligned_metadata_page_size_bytes,
+        .num_entries = 1,
+        .data_format_metadata = metadata_data_format,
+    };
 
     const uint32_t flat_mesh_idx = common::get_linearized_index(mesh_coordinate, mesh_view);
-
-    std::vector<uint32_t> reader_compile_time_args = {
-        mapping_tensor_cb_id,
-        local_experts_cb_id,
-        metadata_cb_id,
-        data_cb_id,
-        experts_per_device,
-        batch_size,
-        seq_size,
-        experts,  // same as num_mapping_pages
-        flat_mesh_idx,
-        input_page_size_bytes,
-        selected_experts_k,
-        mapping_page_size_bytes,
-        metadata_page_size_bytes,
-        operation_attributes.locally_reduced,
-    };
-    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(mapping_tensor.mesh_tensor()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(metadata_tensor.mesh_tensor()).append_to(reader_compile_time_args);
 
     const auto& axis = operation_attributes.axis;
 
     const auto fabric_max_packet_size_bytes = get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
     const uint32_t max_packet_size_bytes =
         input_dtype == DataType::BFLOAT16 ? std::bit_floor(fabric_max_packet_size_bytes) : fabric_max_packet_size_bytes;
-
-    std::vector<uint32_t> writer_compile_time_args = {
-        metadata_cb_id,
-        local_experts_cb_id,
-        client_interface_cb_id,
-        data_cb_id,
-        batch_size,
-        seq_size,
-        selected_experts_k,
-        experts_per_device,
-        num_devices,
-        src_chip_id,
-        input_page_size_bytes,
-        l1_alignment,
-        mesh_view.num_rows(),
-        mesh_view.num_cols(),
-        max_packet_size_bytes,
-        common::get_linearized_index(mesh_coordinate, mesh_view),
-        (uint32_t)topology,
-        operation_attributes.locally_reduced,
-    };
-    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
     // fabric routing info — enumerated for every device in the mesh in row-major order to
     // build the DEST_CHIP_ID / DEST_MESH_ID define arrays consumed by the writer kernel.
@@ -234,76 +167,112 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     }
     const auto [neighbors, directions] = common::get_neighbors(mesh_view, mesh_coordinate, topology, axis);
 
-    std::map<std::string, std::string> writer_defines = {
+    KernelSpec::CompilerOptions::Defines writer_defines = {
         {"DEST_CHIP_ID", common::stringify(dest_chip_id)},
         {"DEST_MESH_ID", common::stringify(dest_mesh_id)},
         {"DIRECTIONS", common::stringify(directions)}};
 
     if (axis.has_value()) {
-        writer_defines["REPLICATE_GROUP_AXIS"] = std::to_string(axis.value());
+        writer_defines.emplace("REPLICATE_GROUP_AXIS", std::to_string(axis.value()));
     }
 
-    // Build kernel descriptors.  Push them onto desc.kernels NOW (before the per-link
-    // runtime-args loop) so we can refer to them by stable index for both emplace_runtime_args
-    // and the fabric helper, which expects a Program/Descriptor reference but does not need
-    // a KernelHandle for this call site.
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/reader_all_to_all_combine.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = sender_core_grid;
-    reader_kernel_desc.compile_time_args = reader_compile_time_args;
-    reader_kernel_desc.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_1,
-        .noc = NOC::NOC_1,
+    // Legacy placement: the reader on RISCV_1 / NOC_1, the writer (fabric sender) on RISCV_0 / NOC_0.
+    auto reader_hw_config = ttnn::create_reader_datamovement_config();
+    reader_hw_config.config_1xx->noc = NOC::NOC_1;
+    auto writer_hw_config = ttnn::create_writer_datamovement_config();
+    writer_hw_config.config_1xx->noc = NOC::NOC_0;
+
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/reader_all_to_all_combine.cpp",
+        .dfb_bindings =
+            {
+                ProducerOf(LOCAL_EXPERTS_DFB, "local_experts"),
+                ProducerOf(METADATA_DFB, "metadata"),
+                ProducerOf(DATA_DFB, "data"),
+            },
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = MAPPING_SP, .accessor_name = "mapping"}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = DATA, .accessor_name = "data"},
+                TensorBinding{.tensor_parameter_name = MAPPING, .accessor_name = "mapping"},
+                TensorBinding{.tensor_parameter_name = METADATA, .accessor_name = "metadata"},
+            },
+        .compile_time_args =
+            {{"num_local_experts", experts_per_device},
+             {"batch_size", batch_size},
+             {"seq_size", seq_size},
+             {"num_mapping_pages", experts},
+             {"linearized_mesh_coord", flat_mesh_idx},
+             {"data_size_bytes", static_cast<uint32_t>(input_page_size_bytes)},
+             {"selected_experts_k", selected_experts_k},
+             {"mapping_page_size_bytes", static_cast<uint32_t>(mapping_page_size_bytes)},
+             {"metadata_page_size_bytes", static_cast<uint32_t>(metadata_page_size_bytes)},
+             {"locally_reduced", static_cast<uint32_t>(operation_attributes.locally_reduced)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"token_start_idx", "token_end_idx"}},
+        .hw_config = reader_hw_config,
     };
 
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/writer_all_to_all_combine.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = sender_core_grid;
-    writer_kernel_desc.compile_time_args = writer_compile_time_args;
-    writer_kernel_desc.defines = {writer_defines.begin(), writer_defines.end()};
-    writer_kernel_desc.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::NOC_0,
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/writer_all_to_all_combine.cpp",
+        .compiler_options = {.defines = std::move(writer_defines)},
+        .dfb_bindings =
+            {
+                ConsumerOf(METADATA_DFB, "metadata"),
+                ConsumerOf(LOCAL_EXPERTS_DFB, "local_experts"),
+                ConsumerOf(DATA_DFB, "data"),
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .global_semaphore_bindings =
+            {
+                GlobalSemaphoreBinding{
+                    .global_semaphore_parameter_name = CROSS_DEVICE, .accessor_name = "cross_device"},
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = INIT, .accessor_name = "init"},
+            },
+        .compile_time_args =
+            {{"batch_size", batch_size},
+             {"seq_size", seq_size},
+             {"selected_experts_k", selected_experts_k},
+             {"num_local_experts", experts_per_device},
+             {"num_devices", num_devices},
+             {"src_chip_id", src_chip_id},
+             {"data_size_bytes", static_cast<uint32_t>(input_page_size_bytes)},
+             {"alignment", static_cast<uint32_t>(l1_alignment)},
+             {"mesh_rows", static_cast<uint32_t>(mesh_view.num_rows())},
+             {"mesh_cols", static_cast<uint32_t>(mesh_view.num_cols())},
+             {"fabric_max_packet_size_bytes", max_packet_size_bytes},
+             {"linearized_mesh_coord", flat_mesh_idx},
+             {"topology", static_cast<uint32_t>(topology)},
+             {"locally_reduced", static_cast<uint32_t>(operation_attributes.locally_reduced)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"token_start_idx", "token_end_idx"}},
+        .hw_config = writer_hw_config,
     };
+    writer.advanced_options.fabric_connection_bindings.push_back(tt::tt_metal::experimental::FabricConnectionBinding{
+        .fabric_connections_spec_name = ROUTES, .accessor_name = "routes"});
 
-    desc.kernels.push_back(std::move(reader_kernel_desc));
-    desc.kernels.push_back(std::move(writer_kernel_desc));
-    constexpr KernelHandle ternary_reader_kernel_id = 0;
-    constexpr KernelHandle unary_writer_kernel_id = 1;
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    Table<NodeCoord, uint32_t> fabric_links;
 
     uint32_t link_id = 0;
     uint32_t tokens_per_core_start = 0;
     log_debug(tt::LogOp, "Runtime arguments are being calculated for MeshCoordinate {}", mesh_coordinate);
     for (const auto& sender_core : sender_cores) {
-        // Reader runtime args: indices 0/1/2 are Buffer*'s for BufferBinding fast-path.
         const uint32_t token_range_start = tokens_per_core_start;
         const uint32_t token_range_end = std::min(tokens_per_core_start + tokens_per_core, tokens_per_device);
         tokens_per_core_start = token_range_end;
 
-        KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(mapping_tensor.mesh_tensor());
-        reader_rt_args.push_back(metadata_tensor.mesh_tensor());
-        reader_rt_args.push_back(input_tensor.mesh_tensor());
-        reader_rt_args.push_back(token_range_start);
-        reader_rt_args.push_back(token_range_end);
-        desc.kernels[ternary_reader_kernel_id].emplace_runtime_args(sender_core, reader_rt_args);
-
-        // The fabric helper appends to a plain std::vector<uint32_t>; build the writer
-        // args there first, then promote them onto the kernel descriptor.  Index 0 is
-        // the output buffer's base address — push it as Buffer* so the framework records
-        // a BufferBinding for the cache-hit fast path.  All other positions remain
-        // plain uint32_t (semaphores stable across cache hits).
-        std::vector<uint32_t> writer_runtime_args = {
-            output_tensor.mesh_buffer().address(),  // placeholder; replaced via Buffer* below
-            (uint32_t)cross_device_semaphore.address(),
-            (uint32_t)init_semaphore.address(),
-            token_range_start,
-            token_range_end,
-        };
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            sender_core,
+            {{"token_start_idx", token_range_start}, {"token_end_idx", token_range_end}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            sender_core,
+            {{"token_start_idx", token_range_start}, {"token_end_idx", token_range_end}});
         log_debug(
             tt::LogOp,
             "Setting runtime args for core {}. It will operate on tokens {} to {}. Global semaphore address: {}",
@@ -312,66 +281,95 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
             token_range_end,
             (uint32_t)cross_device_semaphore.address());
 
-        for (const auto& neighbor_coordinate : neighbors) {
-            const auto neighbor_fabric_id = mesh_device->get_fabric_node_id(neighbor_coordinate);
-            append_fabric_connection_rt_args<ProgramDescriptor>(
-                *mesh_device, fabric_node_id, neighbor_fabric_id, link_id, desc, sender_core, writer_runtime_args);
-        }
-
-        KernelDescriptor::RTArgList writer_rt_args_builder;
-        writer_rt_args_builder.reserve(writer_runtime_args.size());
-        writer_rt_args_builder.push_back(output_tensor.mesh_tensor());
-        for (size_t i = 1; i < writer_runtime_args.size(); ++i) {
-            writer_rt_args_builder.push_back(writer_runtime_args[i]);
-        }
-        desc.kernels[unary_writer_kernel_id].emplace_runtime_args(sender_core, writer_rt_args_builder);
+        // Each core opens a route to every neighbor on its own link.
+        fabric_links.emplace(sender_core, link_id);
         link_id++;
     }
 
-    return desc;
+    std::vector<tt::tt_fabric::FabricNodeId> neighbor_fabric_ids;
+    neighbor_fabric_ids.reserve(neighbors.size());
+    for (const auto& neighbor_coordinate : neighbors) {
+        neighbor_fabric_ids.push_back(mesh_device->get_fabric_node_id(neighbor_coordinate));
+    }
+
+    ProgramSpec spec{
+        .name = "all_to_all_combine",
+        .kernels = {std::move(reader), std::move(writer)},
+        .dataflow_buffers = {data_dfb, local_experts_dfb, metadata_dfb},
+        .scratchpads = {mapping_sp},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = DATA, .spec = input_spec},
+                TensorParameter{.unique_id = MAPPING, .spec = mapping_spec},
+                TensorParameter{.unique_id = METADATA, .spec = metadata_spec},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+            },
+        .global_semaphore_parameters =
+            {
+                GlobalSemaphoreParameter{.unique_id = INIT},
+                GlobalSemaphoreParameter{.unique_id = CROSS_DEVICE},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{.name = "combine", .kernels = {READER, WRITER}, .target_nodes = sender_core_grid},
+            },
+    };
+    spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+        .unique_id = ROUTES,
+        .targets = common::get_fabric_targets(*mesh_device, fabric_node_id, neighbor_fabric_ids),
+        .links = std::move(fabric_links),
+    });
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {DATA, input_tensor.mesh_tensor()},
+        {MAPPING, mapping_tensor.mesh_tensor()},
+        {METADATA, metadata_tensor.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+    };
+    run_args.global_semaphore_args.emplace(INIT, std::cref(init_semaphore));
+    run_args.global_semaphore_args.emplace(CROSS_DEVICE, std::cref(cross_device_semaphore));
+
+    return {
+        .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor AllToAllCombineDeviceOperation::AllToAllCombineFromSparse::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts
+AllToAllCombineDeviceOperation::AllToAllCombineFromSparse::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    using namespace tt::tt_metal;
-
-    // Workload-scoped resources: allocate the two GlobalSemaphores once per
-    // cache miss and run the cross-device Synchronize barrier here so it's
-    // amortised across every per-coord program build below.  Storing them on
-    // WorkloadDescriptor::semaphores hands ownership to the program-cache so
-    // they stay alive for the lifetime of the cached MeshWorkload.
+    // The program cache keeps the two GlobalSemaphores allocated for the cached workload. Fill the vector before
+    // taking references: growing it moves its elements.
     auto* mesh_device = tensor_args.input_tensor.device();
-    auto init_barrier_semaphore =
-        ttnn::global_semaphore::create_global_semaphore(mesh_device, operation_attributes.worker_core_range_set, 0);
-    auto final_barrier_semaphore =
-        ttnn::global_semaphore::create_global_semaphore(mesh_device, operation_attributes.worker_core_range_set, 0);
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    artifacts.global_semaphores.push_back(
+        ttnn::global_semaphore::create_global_semaphore(mesh_device, operation_attributes.worker_core_range_set, 0));
+    artifacts.global_semaphores.push_back(
+        ttnn::global_semaphore::create_global_semaphore(mesh_device, operation_attributes.worker_core_range_set, 0));
+    const auto& init_barrier_semaphore = artifacts.global_semaphores[0];
+    const auto& final_barrier_semaphore = artifacts.global_semaphores[1];
     tt::tt_metal::distributed::Synchronize(
         *mesh_device, std::nullopt, {});  // interaction with subdevice needs to be investigated
 
-    WorkloadDescriptor workload_descriptor;
-    workload_descriptor.semaphores.push_back(init_barrier_semaphore);
-    workload_descriptor.semaphores.push_back(final_barrier_semaphore);
-
-    // Per-coord variation (src_chip_id, linearized mesh index, fabric-connection
-    // runtime args, DIRECTIONS define) means we MUST build one ProgramDescriptor
-    // per coord rather than reuse a single descriptor across the mesh.
-    workload_descriptor.programs.reserve(tensor_coords.coords().size());
+    artifacts.programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
-        ProgramDescriptor desc = build_combine_program_descriptor(
+        artifacts.programs.push_back(build_combine_program_at(
             operation_attributes,
             tensor_args,
             tensor_return_value,
             coord,
             init_barrier_semaphore,
-            final_barrier_semaphore);
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+            final_barrier_semaphore));
     }
-    return workload_descriptor;
+    return artifacts;
 }
 
 }  // namespace ttnn::operations::ccl

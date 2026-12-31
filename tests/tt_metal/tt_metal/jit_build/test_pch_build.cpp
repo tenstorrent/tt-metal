@@ -45,13 +45,14 @@ std::filesystem::path loaded_pch(const std::filesystem::path& log) {
 // a tiny source so this exercises compile_one without linking firmware or opening a device.
 class PchCompileProbe : public JitBuildState {
 public:
-    PchCompileProbe(const JitBuildEnv& env, const Hal& hal, const std::string& source) :
+    // `math_kernel`: a math TRISC kernel build instead of BRISC firmware.
+    PchCompileProbe(const JitBuildEnv& env, const Hal& hal, const std::string& source, bool math_kernel = false) :
         JitBuildState(
             env,
             {.core_type = HalProgrammableCoreType::TENSIX,
-             .processor_class = HalProcessorClassType::DM,
-             .processor_id = 0,
-             .is_fw = true},
+             .processor_class = math_kernel ? HalProcessorClassType::COMPUTE : HalProcessorClassType::DM,
+             .processor_id = math_kernel ? 1 : 0,
+             .is_fw = !math_kernel},
             hal) {
         srcs_ = {source};
         objs_ = {"probe.o"};
@@ -211,6 +212,35 @@ TEST(PchBuildDeathTest, QuasarPchSeparatesFromOtherArchs) {
     EXPECT_EQ(artifacts, 2u);
     EXPECT_TRUE(fs::exists(root / "quasar/probe.tmp.o"));
     EXPECT_TRUE(fs::exists(root / "blackhole/probe.tmp.o"));
+    fs::remove_all(root);
+}
+
+TEST(PchBuildDeathTest, BlackholeComputeKernelLoadsComputePch) {
+    namespace fs = std::filesystem;
+    auto pattern = (fs::temp_directory_path() / "pch_build_compute_XXXXXX").string();
+    const auto* directory = mkdtemp(pattern.data());
+    ASSERT_NE(directory, nullptr);
+    const fs::path root = directory;
+    const auto compile = [&] {
+        setenv("TT_METAL_CACHE", (root.string() + "/").c_str(), 1);
+        llrt::RunTimeOptions options;
+        const Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
+        const JitDeviceConfig bh_config{.hal = &bh_hal, .arch = tt::ARCH::BLACKHOLE, .max_dfbs = 32};
+        JitBuildEnv blackhole;
+        blackhole.init(1, bh_config, options, {});
+
+        const auto source = root / "probe.cpp";
+        std::ofstream(source) << "int probe() { return 42; }\n";
+        const PchCompileProbe math(blackhole, bh_hal, source.string(), true);
+        ASSERT_EQ(math.run(root / "math").filename(), "pch_compute.h.gch");
+
+        // The object must be rebuilt when the umbrella or a header inside the PCH changes.
+        const auto hashes = read_text(root / "math/probe.tmp.o.dephash");
+        ASSERT_NE(hashes.find(jit_build::COMPUTE_PCH_UMBRELLA), std::string::npos);
+        ASSERT_NE(hashes.find("llk_lib/hal/cfg.h"), std::string::npos);
+        std::_Exit(0);
+    };
+    EXPECT_EXIT(compile(), ::testing::ExitedWithCode(0), "");
     fs::remove_all(root);
 }
 

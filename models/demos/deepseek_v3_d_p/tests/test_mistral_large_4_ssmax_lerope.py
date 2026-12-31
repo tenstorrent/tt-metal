@@ -19,11 +19,10 @@ from transformers.modeling_rope_utils import _compute_yarn_parameters
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mla_reference import SoftmaxScaling
 from models.demos.deepseek_v3_d_p.tt.mla.rope import (
-    _llama4_scale_geometry,
-    _llama4_scale_host_for,
+    _ssmax_terms_geometry,
+    _ssmax_terms_host_for,
     get_cos_sin_matrix,
     has_ssmax,
     lerope_alpha,
@@ -268,16 +267,15 @@ def test_terms_times_weight_is_hf_softmax_scaling():
     assert multiplier.max() > 2.5 and multiplier.min() < 0.5
 
 
-def test_query_scale_buffer_holds_the_position_terms_for_an_ssmax_model():
-    """The per-chunk query-scale buffer (ChunkMetadata.llama4_scale) is 2 columns wide for SSMax and holds the
-    position terms; Mistral Small 4's is its q latent's width."""
+def test_ssmax_terms_buffer_geometry_and_values():
+    """The per-chunk query-scale buffer (ChunkMetadata.ssmax_terms) is 2 columns wide for SSMax and holds the
+    position terms."""
     mesh = types.SimpleNamespace(shape=(4, 4))
     large = _config()
-    assert has_ssmax(large) and not has_ssmax(mistral4_hf_config()) and not has_ssmax(glm_5_3_hf_config())
-    assert _llama4_scale_geometry(large, mesh, 0) == (1, 2, [2, None])
-    small = mistral4_hf_config()
-    assert _llama4_scale_geometry(small, mesh, 0) == (1, small.q_lora_rank, [2, None])
-    host = _llama4_scale_host_for(large, mesh, 2560, 2560, 0)
+    assert has_ssmax(large) and not has_ssmax(glm_5_3_hf_config())
+    assert _ssmax_terms_geometry(0) == (1, 2, [2, None])
+    assert _ssmax_terms_geometry(1) == (1, 2, [None, 2])
+    host = _ssmax_terms_host_for(mesh, 2560, 2560, 0)
     assert torch.equal(host, ssmax_position_terms_host(2560, 4, 640))
 
 

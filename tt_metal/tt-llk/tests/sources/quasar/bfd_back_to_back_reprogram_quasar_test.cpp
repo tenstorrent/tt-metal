@@ -65,12 +65,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats        = params.formats;
     const std::uint32_t num_blocks     = params.NUM_BLOCKS;
     const std::uint32_t tiles_in_block = params.NUM_TILES_IN_BLOCK;
+    const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
     set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
     const DataFormat src_format = static_cast<DataFormat>(formats.math);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
-    _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(
-        params.num_faces * params.TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+    _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
 
     for (std::uint32_t block = 0; block < num_blocks; block++)
     {

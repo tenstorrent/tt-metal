@@ -6,7 +6,8 @@
 Builds the full 60-layer model with real bf16 weights via TtPrefillRuntime, runs prefill over the
 golden trace's prompt (one-shot or chunked), measures throughput over a few iterations, then
 PCC-checks every layer's post-RoPE K / raw V / MSA index_k against the golden trace from
-scripts/generate_golden_kv_cache.py.
+scripts/generate_golden_kv_cache.py. A trace with images (--image-rows) splices their rows over the image positions,
+served from its image_rows.safetensors.
 
 Env:
   PREFILL_TRACE_DIR   golden trace dir (metadata.json + kv_cache/layer_N.safetensors), or a bare trace name under the
@@ -24,7 +25,8 @@ Env:
   PREFILL_PERF_MARGIN fraction tolerance around PREFILL_EXPECTED_TPS (e.g. 0.05 = +/-5%)     [default 0.05]
   PREFILL_REQUIRE_HIGH_POWER  "1" -> require is_high_power() (>=130W TDP via tt-smi); skip
                         otherwise. Used by the Blaze perf job; leave unset for accuracy/KV PCC   [default 0]
-  PREFILL_STANDALONE_CHUNKED_PCC  min K/V/index_k PCC gate (fail below this)                 [default 0.88]
+  PREFILL_STANDALONE_CHUNKED_PCC  min K/V/index_k PCC gate (fail below this); with images, text positions only
+                      (image positions: prefill_kv_validation.KvPccGate)                     [default 0.88]
   PREFILL_NUM_LAYERS  build/run only the first N decoder layers (faster partial-model runs; also auto-sets
                       M3_LOAD_NLAYERS so only those layers' weight shards are read)          [default: all]
   EXPERT_DTYPE        MoE routed-expert weight dtype: "bf4" or "bf8" (cache holds both)      [default bf4]
@@ -51,9 +53,11 @@ Multi-run mode (load weights + compile ONCE, then run many specs against the res
                                            (truncated if N < trace). Tiling keeps MoE routing / MSA block
                                            selection realistic; zero-padding would collapse both. KV PCC
                                            still checks the first min(N, trace) tokens (causal: the tail
-                                           cannot touch them).                       [default: trace length]
+                                           cannot touch them). Not for a trace with images.
+                                                                                     [default: trace length]
                         capacity=N         KV-cache capacity for this run (tokens; rounded up to a chunk
                                            multiple)                          [default: PREFILL_MAX_SEQ_LEN or fit]
+                        images=N           fail unless the trace has N images
                         label=<str>        tag for the log lines / summary
   PREFILL_GOLDEN_ROOT dir that bare trace names resolve under
                       [default: dirname(PREFILL_TRACE_DIR), else the variant's golden dir (<cache root>/golden)]
@@ -61,7 +65,8 @@ Multi-run mode (load weights + compile ONCE, then run many specs against the res
                       capacity=; when unset each run FITS the cache to its trace (padded length), as a
                       standalone run would. [default: unset -> fit]
   PREFILL_RESULTS_JSONL  append one JSON line per run (perf + min PCC + status)         [default: unset]
-  PREFILL_ISL         default isl= for every run (single-run mode too)                   [default: trace length]
+  PREFILL_ISL         default isl= for every run (single-run mode too), not for a trace with images
+                                                                                         [default: trace length]
   PREFILL_WARMUP_ITERS untimed whole-sequence passes before the timed iterations of each run. Programs are
                       keyed by cache capacity and chunk kind (first / cache-read / ragged), not by ISL, and
                       compile() warms those three; iteration 0 still carries host-side first-call costs
@@ -122,7 +127,7 @@ from loguru import logger
 
 import ttnn
 from models.common.ci_failure import record_deterministic_failure
-from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.prefill_chunk import MEDIA_KEY_BYTES, MediaRef, PrefillChunk
 from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
 from models.demos.minimax_m3.tt.moe import shared_overlap
 from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env
@@ -180,7 +185,7 @@ def plan(n_tokens, chunk_size, chunked):
     return n_chunks, chunk, n_chunks * chunk
 
 
-def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config, threshold=None):
+def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config, threshold=None, image_spans=()):
     """Per-layer K / V / index_k PCC: device cache vs the golden trace. The device stores K / index_k
     Meta-RoPE swizzled over the rotary slice; the golden is HF half-split, so permute the golden's
     rotary slice (identity tail) before comparing. V is raw (no swizzle).
@@ -192,27 +197,25 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
     the packed cache num_layers times over PCIe.
 
     Fails if overall min PCC is below PREFILL_STANDALONE_CHUNKED_PCC (default 0.88), matching
-    models/demos/minimax_m3/tt/runners/prefill_kv_validation.py.
+    models/demos/minimax_m3/tt/runners/prefill_kv_validation.py, whose KvPccGate it uses: with ``image_spans``
+    the bar applies to the text positions and the image spans have their own. Returns the text minima per tensor and
+    the image V minima for the depths checked ({"layer 0", "deeper"}).
     """
     from safetensors import safe_open
 
-    from models.common.utility_functions import comp_pcc
-    from models.demos.minimax_m3.tt.runners.prefill_kv_validation import naturalize_kv_block
+    from models.demos.minimax_m3.tt.runners.prefill_kv_validation import (
+        KvPccGate,
+        _hf_to_meta_rotary_perm,
+        naturalize_kv_block,
+    )
     from models.demos.minimax_m3.utils.general_utils import is_sparse_attention_layer
 
     if threshold is None:
         threshold = float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.88"))
-    head_dim = hf_config.head_dim
-    rotary_dim = hf_config.rotary_dim
-    half = rotary_dim // 2
-    src = list(range(head_dim))
-    for m in range(rotary_dim):
-        src[m] = half * (m % 2) + (m // 2)
-    src = torch.tensor(src, dtype=torch.long)
+    src = _hf_to_meta_rotary_perm(hf_config.head_dim, hf_config.rotary_dim)
 
     kv_dir = Path(golden_dir) / "kv_cache"
     logger.info(f"[kv-pcc] per-layer K / V / index_k vs golden ({golden_dir}):")
-    mins = {"k": 1.0, "v": 1.0, "index_k": 1.0}
     msa_without_golden_ik = []  # MSA layers (per the config) whose golden carries no index_k
     assert kv_cache.max_seq_len == runtime.config.max_seq_len, (
         f"KV cache capacity {kv_cache.max_seq_len} != runtime capacity {runtime.config.max_seq_len}: the un-rotation "
@@ -220,6 +223,7 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
     )
     k_blk, v_blk, ik_blk = runtime.read_slot_kv(kv_cache, 0, n_tokens)  # block-cyclic; un-rotated per layer below
     sp, chunk, seq = runtime.config.sp_factor, runtime.config.chunk_size, runtime.read_seq_len(n_tokens)
+    gate = KvPccGate(image_spans, n_tokens)
     for L in range(num_layers):
         dev_k = naturalize_kv_block(k_blk[L], n_tokens, sp, chunk, seq).unsqueeze(0)
         dev_v = naturalize_kv_block(v_blk[L], n_tokens, sp, chunk, seq).unsqueeze(0)
@@ -233,29 +237,17 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
                 msa_without_golden_ik.append(L)
             g_ik = h.get_tensor(f"index_k_cache_layer_{L}").float()[:, :, :n_tokens, :][..., src] if has_ik else None
 
-        pcc_k = float(comp_pcc(g_k, dev_k, 0.0)[1])
-        pcc_v = float(comp_pcc(g_v, dev_v, 0.0)[1])
-        mins["k"], mins["v"] = min(mins["k"], pcc_k), min(mins["v"], pcc_v)
-        line = f"  layer {L:>2}: K={pcc_k:.5f} V={pcc_v:.5f}"
-        if has_ik:
-            pcc_ik = float(comp_pcc(g_ik, dev_ik, 0.0)[1])
-            mins["index_k"] = min(mins["index_k"], pcc_ik)
-            line += f" index_k={pcc_ik:.5f}"
-        logger.info(line)
+        pairs = {"K": (g_k, dev_k), "V": (g_v, dev_v)} | ({"index_k": (g_ik, dev_ik)} if has_ik else {})
+        logger.info(gate.add_layer(L, pairs))
 
     if msa_without_golden_ik:
         logger.warning(
             f"[kv-pcc] golden has no index_k for MSA layers {msa_without_golden_ik}: index_k unchecked there"
         )
-    min_pcc = min(mins.values())
-    logger.info(
-        f"[kv-pcc] min PCC across {num_layers} layers: "
-        f"K={mins['k']:.5f} V={mins['v']:.5f} index_k={mins['index_k']:.5f} "
-        f"(overall {min_pcc:.5f}, threshold {threshold})"
-    )
-    if min_pcc < threshold:
-        raise GateFailure(f"KV-cache PCC {min_pcc:.5f} < threshold {threshold}")
-    return mins
+    failures = gate.failures(threshold)
+    if failures:
+        raise GateFailure("; ".join(failures))
+    return gate.text_mins, gate.image_mins
 
 
 @dataclass
@@ -274,6 +266,7 @@ class RunSpec:
         None  # KV-cache tokens for this run; None -> fit the padded length (from_env pre-fills PREFILL_MAX_SEQ_LEN)
     )
     isl: int | None = None  # tokens to prefill (trace tiled cyclically / truncated); None -> the trace length
+    images: int | None = None  # images the trace must have; None -> unchecked
     label: str = ""
 
     @classmethod
@@ -324,6 +317,8 @@ class RunSpec:
                 spec.capacity = int(v)
             elif k == "isl":
                 spec.isl = int(v)
+            elif k == "images":
+                spec.images = int(v)
             elif k == "label":
                 spec.label = v
             else:
@@ -338,6 +333,13 @@ class RunSpec:
             raise ValueError(f"isl={self.isl}: need >= 1")
         if self.capacity is not None and self.capacity < 1:
             raise ValueError(f"capacity={self.capacity}: need >= 1")
+        if self.isl is None and self.images is None:
+            return self
+        n_images = len(json.load(open(Path(self.trace_dir) / "metadata.json")).get("images", []))
+        if self.isl is not None and n_images:
+            raise ValueError(f"isl={self.isl}: trace {self.trace_dir} has images, run it at its own length")
+        if self.images not in (None, n_images):
+            raise ValueError(f"images={self.images}: trace {self.trace_dir} has {n_images}")
         return self
 
     @property
@@ -348,6 +350,44 @@ class RunSpec:
 
 def load_trace_tokens(trace_dir: str) -> list:
     return list(json.load(open(Path(trace_dir) / "metadata.json"))["token_ids"])
+
+
+class TraceImageReader:
+    """The media embedding reader over a trace's images: the value under each image's key, in the store's format."""
+
+    def __init__(self, trace_dir: str, hidden: int):
+        from safetensors.torch import load_file
+
+        from models.demos.minimax_m3.multimodal import format as media_format
+        from models.demos.minimax_m3.tt.runners.prefill_kv_validation import image_spans
+
+        spans = image_spans(json.load(open(Path(trace_dir) / "metadata.json")))
+        rows = load_file(str(Path(trace_dir) / "image_rows.safetensors"))["rows"] if spans else None
+        self.images, self.values, first = [], {}, 0
+        for i, (start, end) in enumerate(spans):
+            key = (i + 1).to_bytes(MEDIA_KEY_BYTES, "little")
+            n = end - start
+            buf = memoryview(bytearray(media_format.stored_nbytes(n, hidden)))
+            media_format.Header("image").write(buf)
+            media_format.embeddings(buf, hidden)[:] = rows[first : first + n].view(torch.int16).numpy()
+            first += n
+            self.images.append((start, end, key))
+            self.values[key] = buf
+
+    def refs(self, chunks: list) -> list:
+        """The forward's MediaRefs: each image a non-empty chunk overlaps."""
+        return [
+            MediaRef(k, start, end, key)
+            for k, c in enumerate(chunks)
+            for start, end, key in self.images
+            if not c.is_empty and start < c.actual_end and end > c.actual_start
+        ]
+
+    def fetch_batch(self, requests) -> list:
+        return [self.values[r.media_key] for r in requests]
+
+    def close(self) -> None:
+        pass
 
 
 def tile_tokens(token_ids: list, isl: int) -> list:
@@ -399,7 +439,7 @@ def iter_run_specs(source: str, golden_root: str | None):
         print(
             f"[prefill-pcc] multi-run: SERVING on {path} — weights stay resident.\n"
             f"    echo 'trace=<dir|name> [isl=N] [capacity=N] [iters=N] [skip_pcc=1] [expected_tps=X] "
-            f"[perf_margin=F] [pcc_threshold=F] [label=..]' > {path}\n"
+            f"[perf_margin=F] [pcc_threshold=F] [images=N] [label=..]' > {path}\n"
             f"    echo quit > {path}",
             flush=True,
         )
@@ -427,6 +467,8 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
     n_tokens = spec.isl if spec.isl is not None else n_trace  # tokens actually prefilled (the "isl")
     token_ids = tile_tokens(trace_ids, n_tokens) if n_tokens != n_trace else trace_ids
     n_pcc = min(n_tokens, n_trace)  # golden covers the trace only; causality keeps the tiled tail off it
+    images = TraceImageReader(spec.trace_dir, hf_config.hidden_size)
+    runtime.media_embedding_reader = images if images.images else None
     n_chunks = max(1, math.ceil(n_tokens / chunk))
     n_forwards = math.ceil(n_chunks / fwd_chunks)
     total = n_chunks * chunk
@@ -496,7 +538,7 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
         chunks = [PrefillChunk(0, a, min(a + chunk, n_tokens)) if a < total else PrefillChunk(0, 0, 0) for a in starts]
         tokens = [padded[e.actual_start : e.actual_start + chunk] if not e.is_empty else [0] * chunk for e in chunks]
         inp = runtime.make_forward_input(tokens, [e.actual_start for e in chunks])
-        runtime.prefill_forward(inp, kv_cache, chunks)
+        runtime.prefill_forward(inp, kv_cache, chunks, media_refs=images.refs(chunks))
 
     def run_whole():  # cold, no mid-loop syncs — one barrier at the end
         for f in range(n_forwards):
@@ -591,8 +633,13 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
     else:
         if n_pcc != n_tokens:
             print(f"[prefill-pcc] isl={n_tokens} != trace {n_trace}: KV PCC over the first {n_pcc} tokens", flush=True)
-        mins = check_kv_pcc(runtime, kv_cache, spec.trace_dir, n_pcc, num_layers, hf_config, spec.pcc_threshold)
+        spans = [(start, end) for start, end, _ in images.images]
+        mins, image_mins = check_kv_pcc(
+            runtime, kv_cache, spec.trace_dir, n_pcc, num_layers, hf_config, spec.pcc_threshold, spans
+        )
         result["min_pcc"] = min(mins.values())
+        if spans:
+            result["image_pcc"] = image_mins
     return result
 
 
@@ -603,6 +650,11 @@ def _fmt_result(r: dict) -> str:
     return (
         f"{r['label']:<28} ok     {r['n_tokens']:>6} tok cap {r['capacity']:>6}  whole {r['whole_ms']:>9.1f} ms {r['whole_tps']:>8.1f} tok/s  "
         f"last {r['last_chunk_ms']:>8.1f} ms {r['last_chunk_tps']:>8.1f} tok/s  minPCC {pcc}"
+        + (
+            "".join(f"  image V {k} {v:.5f}" for k, v in r["image_pcc"].items()) + " (minPCC: text)"
+            if "image_pcc" in r
+            else ""
+        )
     )
 
 
@@ -652,7 +704,8 @@ def main():
         if not golden_dir:
             print("ERROR: set PREFILL_TRACE_DIR to a golden trace dir (or PREFILL_RUNS for multi-run)", file=sys.stderr)
             return 1
-        n_tokens = int(os.environ.get("PREFILL_ISL") or len(load_trace_tokens(golden_dir)))
+        single_spec = RunSpec.from_env(golden_dir)  # a bad spec fails here, before the build
+        n_tokens = single_spec.isl or len(load_trace_tokens(golden_dir))
         n_chunks, chunk, capacity = plan(n_tokens, chunk_size, chunked)
         print(
             f"[prefill-pcc] golden={golden_dir} n_tokens={n_tokens} "
@@ -851,7 +904,7 @@ def main():
 
         clean_exit = False  # a streaming session that ended on quit/EOF/Ctrl-C with no runs is not a failure
         if runs_source is None:
-            spec = RunSpec.from_env(golden_dir)
+            spec = single_spec
             spec.capacity = capacity  # single-run: exactly the historical capacity (padded length); PREFILL_MAX_SEQ_LEN is multi-run only
             do_run(spec)
         elif batch_specs is not None:

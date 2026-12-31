@@ -8,8 +8,18 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.didt.runner import steps as steps_mod
-from tests.didt.runner.checks import Status, classify_gtest, gtest_listed, margin_verdict, sweep_last_step, sweep_points
+from tests.didt.runner.checks import (
+    TAIL_BYTES,
+    Status,
+    classify_gtest,
+    gtest_listed,
+    margin_verdict,
+    sweep_last_step,
+    sweep_points,
+)
 from tests.didt.runner.config import load
 from tests.didt.runner.steps import run
 from tests.didt.runner.chips import Chip
@@ -18,7 +28,7 @@ from tests.didt.runner.test_steps import CHIPS, TESTDATA, FakeShell
 WEEKLY = load(Path(__file__).parents[1] / "runner_configs" / "weekly.json")
 REAL = (TESTDATA / "vf_sweep_c10u08.txt").read_text()
 LOG_LINE = "2026-11-29 03:03:02.048 | INFO     | tt_py_test_utils_common.op_test_base:{} - {}"
-GALAXY_MINIMAL = WEEKLY.steps[0].ids[0]
+GALAXY_MINIMAL = next(s for s in WEEKLY.steps if s.key == "nd:minimal").ids[0]
 
 
 def _where(dev: int) -> str:
@@ -77,6 +87,12 @@ def hung_sweep_log(clocks, steps_started: int) -> str:
     )
 
 
+def step_result_log(mhz, offset, forced, nd=None, **kw) -> str:
+    """What op_test_base logs when one step ends: the step's lines of the summary under their own header."""
+    lines = mesh_sweep_log([mhz], (offset,), forced, nd, **kw).splitlines()
+    return "\n".join(["VF sweep step result:", *(l for l in lines if l.startswith("  AICLK"))]) + "\n"
+
+
 FREQS = [800, 1000, 1200, 1350]
 SWEEP_ND1350 = (mesh_sweep_log(FREQS, (0,), [19, 26], {(19, 1350, 0): 12}), 1)
 
@@ -92,13 +108,61 @@ def _name(dev: int) -> str:
     return f"device {dev} ({CHIPS[dev].bdf})"
 
 
-def _run(tmp_path, only, cfg=WEEKLY, snap=None, **fake):
+def _run(tmp_path, only, cfg=WEEKLY, snap=None, shell_class=None, **fake):
     run_dir = tmp_path / "LOG_2026_11_29_04_00_host_abcdef12345"
     run_dir.mkdir()
-    shell = FakeShell(run_dir, **fake)
+    shell = (shell_class or FakeShell)(run_dir, **fake)
     rc = run(cfg, run_dir, CHIPS, set(only), set(), False, shell=shell, snap=snap, shell_all=shell.all)
     doc = json.loads((run_dir / "status.json").read_text())
     return rc, {s["key"]: s for s in doc["steps"]}, shell
+
+
+class GtestShell(FakeShell):
+    """FakeShell plus the gtest binaries: the listing of the filter's test, and per attempt dir (log text, exit code)
+    or (log text, exit code, JSON report or None). Without a report in the outcome, one from the exit code: 0 passes,
+    1 fails with the log's "devices non-deterministic" line, any other code (a wedge exit, a kill) leaves none."""
+
+    def __call__(self, cmd, log, env, cwd, timeout):
+        test = re.search(r"--gtest_filter=(\S+)", cmd)
+        if "--gtest_list_tests" in cmd:
+            self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+            log.parent.mkdir(parents=True, exist_ok=True)
+            suite, name = test[1].split(".", 1)
+            log.write_text(f"Running main() from gtest_main.cc\n{suite}.\n  {name}\n")
+            return 0
+        report = re.search(r"--gtest_output=json:(\S+)", cmd)
+        if not report:
+            return super().__call__(cmd, log, env, cwd, timeout)
+        self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+        log.parent.mkdir(parents=True, exist_ok=True)
+        outcome = self.outcomes.get(str(log.parent.relative_to(self.run_dir)), ("", 0))
+        text, rc = outcome[:2]
+        name = test[1].split(".", 1)[1]
+        if len(outcome) > 2:
+            doc = outcome[2]
+        elif rc == 0:
+            doc = {"testsuites": [{"testsuite": [{"name": name, "result": "COMPLETED"}]}]}
+        elif rc == 1:
+            why = next((l for l in text.splitlines() if "devices non-deterministic" in l), "failed")
+            doc = {"testsuites": [{"testsuite": [{"name": name, "failures": [{"failure": why}]}]}]}
+        else:
+            doc = None
+        log.write_text(text)
+        if doc is not None:
+            Path(report[1]).write_text(json.dumps(doc))
+        return rc
+
+
+def _run_gtest_steps(tmp_path, monkeypatch, only, cfg=WEEKLY, **fake):
+    """_run with every gtest binary of cfg built (empty files in a repo of its own) and GtestShell"""
+    repo = tmp_path / "repo"
+    for s in cfg.steps:
+        for i in s.ids if s.runner == "gtest" else []:
+            binary = repo / i.split("::", 1)[0]
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("")
+    monkeypatch.setattr(steps_mod, "REPO", repo)
+    return _run(tmp_path, only, cfg, shell_class=GtestShell, **fake)
 
 
 def test_sweep_points_from_real_log():
@@ -162,6 +226,33 @@ def test_sweep_points_per_device_and_from_the_all_devices_line():
     assert sweep_points(text, 3) == []
 
 
+def _points(text, dev):
+    return [(p["mhz"], p["offset"], p["k"], p["n"], p.get("vcore")) for p in sweep_points(text, dev)]
+
+
+def test_step_results_without_a_summary_are_points():
+    text = step_result_log(800, 0, [19, 26], {(19, 800, 0): 3}) + step_result_log(1000, 0, [19, 26])
+    assert _points(text, 19) == [(800, 0, 3, 20, 700), (1000, 0, 0, 20, 700)]
+    assert _points(text, 26) == [(800, 0, 0, 20, 700), (1000, 0, 0, 20, 700)]
+
+
+@pytest.mark.parametrize("all_line", [False, True], ids=["line per device", "all-devices line"])
+def test_a_point_in_a_step_result_and_the_summary_counts_once(all_line):
+    nd = {(19, 1350, 0): 4, (26, 800, 25): 2}
+    points = [(1350, 0), (1350, 25), (800, 0), (800, 25)]  # not in numeric order: the sweep's order is kept
+    summary = mesh_sweep_log([1350, 800], (0, 25), [19, 26], nd, all_line=all_line)
+    results = [
+        step_result_log(m, o, [19, 26], {k: v for k, v in nd.items() if k[1:] == (m, o)}, all_line=all_line)
+        for m, o in points
+    ]
+    for dev in (19, 26):
+        want = _points(summary, dev)
+        assert [(m, o, k) for m, o, k, *_ in want] == [(m, o, nd.get((dev, m, o), 0)) for m, o in points]
+        assert _points("".join(results) + summary, dev) == want
+        assert _points("".join(results), dev) == want
+        assert _points("".join(results[2:]) + summary, dev) == want  # a log tail that starts mid-sweep
+
+
 def test_nd_sweeps_failing_chips_on_the_full_mesh_then_margin(tmp_path):
     out = {
         "nd/minimal": "fail",  # ND on devices 19 and 26
@@ -194,7 +285,7 @@ def test_nd_sweeps_failing_chips_on_the_full_mesh_then_margin(tmp_path):
     (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
     assert GALAXY_MINIMAL in sweep["cmd"] and "TT_VISIBLE_DEVICES" not in sweep["env"]
     assert "--didt-vf-sweep=800,1000,1200,1350" in sweep["cmd"] and "--vf-sweep-devices=19,26" in sweep["cmd"]
-    assert "--sweep-iterations=1000" in sweep["cmd"] and "--timeout" not in sweep["cmd"]
+    assert "--sweep-iterations=3000" in sweep["cmd"] and "--timeout" not in sweep["cmd"]
     assert "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE" in sweep["env"]
     (margin,) = shell.workload_calls("nd/minimal_vf_sweep/margin")
     assert "--didt-vf-sweep=800,1350" in margin["cmd"] and "--enable-vdd-offsets" in margin["cmd"]
@@ -233,36 +324,63 @@ def test_force_all_forces_every_device_and_reads_the_all_devices_lines(tmp_path)
         assert "--vf-sweep-devices" not in call["cmd"]
 
 
-def test_hang_runs_full_mesh_throttle_then_sweeps_its_nd(tmp_path):
-    out = {
-        "nd/minimal": "hang",  # triage names device 27
-        "nd/minimal_throttle": "fail",  # throttled full mesh: ND on 19 and 26
-        "nd/minimal_vf_sweep/sweep": SWEEP_ND1350,
-        "nd/minimal_vf_sweep/margin": (
-            mesh_sweep_log([800, 1350], (0, 25, 50), [19], {(19, 1350, 0): 20, (19, 1350, 25): 3}),
-            1,
-        ),
-    }
+def test_hang_runs_full_mesh_throttle_and_does_not_sweep_its_nd(tmp_path):
+    # triage names device 27; the throttled full mesh shows ND on 19 and 26
+    out = {"nd/minimal": "hang", "nd/minimal_throttle": "fail"}
     _, steps, shell = _run(tmp_path, ["nd:minimal"], outcomes=out)
     s = steps["nd:minimal"]
     assert s["status"] == "HANG"
-    throttle, sw19, sw26 = s["fallbacks"]
+    throttle, sw = s["fallbacks"]
     assert (throttle["name"], throttle["status"], throttle["env"]) == ("throttle", "FAIL", {"TT_MM_THROTTLE_PERF": "5"})
+    assert [d["dev"] for d in throttle["devices"]] == [19, 26]
     (call,) = shell.workload_calls("nd/minimal_throttle")
     assert GALAXY_MINIMAL in call["cmd"] and call["env"]["TT_MM_THROTTLE_PERF"] == "5"
-    assert (sw19["target"]["dev"], sw19["trigger"], sw19["verdict"]) == (19, "throttle", "MARGINAL")
-    assert (sw26["target"]["dev"], sw26["trigger"]) == (26, "throttle")
+    assert (sw["name"], sw["status"]) == ("vf_sweep", "SKIP")
+    assert sw["reason"] == "the first attempt hung; only ND without a hang is swept"
+    assert not shell.workload_calls("nd/minimal_vf_sweep/sweep")
 
 
 def test_throttle_pass_and_hang_persists(tmp_path):
     _, steps, _ = _run(tmp_path, ["nd:minimal"], outcomes={"nd/minimal": "hang", "nd/minimal_throttle": "pass"})
     throttle, sw = steps["nd:minimal"]["fallbacks"]
     assert (throttle["status"], sw["name"], sw["status"]) == ("PASS", "vf_sweep", "SKIP")
-    assert sw["reason"] == "no device with ND to sweep"
+    assert sw["reason"] == "the first attempt hung; only ND without a hang is swept"
     (tmp_path / "b").mkdir()
     _, steps, _ = _run(tmp_path / "b", ["nd:minimal"], outcomes={"nd/minimal": "hang", "nd/minimal_throttle": "hang"})
     throttle, _ = steps["nd:minimal"]["fallbacks"]
     assert (throttle["status"], throttle["reason"]) == ("HANG", "hang persists at throttle 5")
+    (tmp_path / "c").mkdir()
+    nd = "2026-11-29 03:03:02.048 | WARNING  | x:_run_op_test:1 - Device 19 PCC: 0.98\n"
+    _, steps, _ = _run(
+        tmp_path / "c", ["nd:minimal"], outcomes={"nd/minimal": "hang", "nd/minimal_throttle": (nd, 137)}
+    )
+    throttle, _ = steps["nd:minimal"]["fallbacks"]
+    assert throttle["reason"] == "hang persists at throttle 5; ND before the hang: device 19"
+
+
+def test_margin_hang_on_another_chip_at_a_failing_clock(tmp_path):
+    # ND on 26 at 1350 MHz; the margin pass hangs there at +25 or +50 mV and triage names 27
+    first = (mesh_sweep_log([1350], (0,), [26], {(26, 1350, 0): 1}), 1)
+    margin_steps = [(m, o) for m in (800, 1350) for o in (0, 25, 50)]
+    for finished, verdict in ((4, "INCOMPLETE"), (5, "MARGINAL")):
+        started = hung_sweep_log(margin_steps, finished + 1).splitlines(keepends=True)
+        log = "".join(
+            line + (step_result_log(m, o, [26], {(26, 1350, 0): 9}) if i < finished else "")
+            for i, (line, (m, o)) in enumerate(zip(started, margin_steps))
+        )
+        out = {
+            "nd/minimal": first,
+            "nd/minimal_vf_sweep/sweep": (mesh_sweep_log(FREQS, (0,), [26], {(26, 1350, 0): 12}), 1),
+            "nd/minimal_vf_sweep/margin": (log, 137),
+        }
+        d = tmp_path / verdict
+        d.mkdir()
+        _, steps, _ = _run(d, ["nd:minimal", "nd:lm-head"], outcomes=out)
+        (sw,) = steps["nd:minimal"]["fallbacks"]
+        assert (sw["status"], sw["verdict"], sw["margin"]) == ("FAIL", verdict, {"1350": verdict})
+        assert sw["points"][-1]["result"] == "HANG"
+        assert sw["reason"].endswith(f"hung at 1350 MHz VDD +{margin_steps[finished][1]} mV on {_name(27)}")
+        assert steps["nd:lm-head"]["status"] == "PASS"
 
 
 def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):
@@ -282,9 +400,49 @@ def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):
     assert not shell.workload_calls("nd/minimal_vf_sweep/margin")
 
 
+def test_sweep_hang_keeps_the_points_that_finished(tmp_path):
+    # 26 and 27 swept; 800 MHz finished, 1000 MHz hung and triage names 27
+    first = (mesh_sweep_log([800], (0,), [26, 27], {(26, 800, 0): 1, (27, 800, 0): 2}), 1)
+    step1, step2 = hung_sweep_log(FREQS, 2).splitlines(keepends=True)
+    debug = "x" * 127 + "\n"
+    for nd26, debug_lines in ((0, 0), (5, 0), (5, TAIL_BYTES // 64)):  # the last: both steps start above the log tail
+        result = step_result_log(800, 0, [26, 27], {(26, 800, 0): nd26, (27, 800, 0): 7})
+        out = {
+            "nd/minimal": first,
+            "nd/minimal_vf_sweep/sweep": (step1 + result + step2 + debug * debug_lines, 137),
+        }
+        d = tmp_path / f"{nd26}-{debug_lines}"
+        d.mkdir()
+        _, steps, shell = _run(d, ["nd:minimal"], outcomes=out)
+        sw26, sw27 = steps["nd:minimal"]["fallbacks"]
+        assert (sw27["status"], sw27["verdict"]) == ("HANG", "HANG")
+        assert [(p["mhz"], p["result"], p.get("k")) for p in sw27["points"]] == [(800, "ND", 7), (1000, "HANG", None)]
+        assert sw27["reason"] == f"hang in the sweep pass at 1000 MHz VDD +0 mV (triage: {_name(27)}); ND at [800] MHz"
+        # 26 did not hang: judged on 800 MHz, the only clock measured
+        hung = f"; the sweep pass hung at 1000 MHz VDD +0 mV on {_name(27)}"
+        if nd26:
+            assert (sw26["status"], sw26["verdict"]) == ("FAIL", "INCOMPLETE")
+        else:
+            assert (sw26["status"], sw26["verdict"]) == ("WARN", "NOT_REPRODUCED")
+            assert sw26["reason"] == f"no ND at [800] MHz in the sweep{hung}"
+        assert sw26["reason"].endswith(hung)
+        assert not shell.workload_calls("nd/minimal_vf_sweep/margin")
+
+
+def test_sweep_timeout_after_a_finished_point_says_so(tmp_path):
+    step1, step2 = hung_sweep_log(FREQS, 2).splitlines(keepends=True)
+    log = step1 + step_result_log(800, 0, [19, 26]) + step2
+    out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": (log, steps_mod.TIMEOUT_RC)}
+    _, steps, _ = _run(tmp_path, ["nd:minimal"], cfg=_cfg(budget_s=2700), outcomes=out)
+    for sw in steps["nd:minimal"]["fallbacks"]:
+        why = "timeout after 2700 s"
+        assert (sw["verdict"], sw["no_summary"]) == ("NOT_REPRODUCED", {"sweep": why}) and "hung_at" not in sw
+        assert sw["reason"] == f"no ND at [800] MHz in the sweep; no summary of the sweep pass ({why})"
+
+
 def test_sweep_timeout_is_no_data_not_hang(tmp_path):
     out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": "timeout"}
-    _, steps, _ = _run(tmp_path, ["nd:minimal"], outcomes=out)
+    _, steps, _ = _run(tmp_path, ["nd:minimal"], cfg=_cfg(budget_s=2700), outcomes=out)
     for sw in steps["nd:minimal"]["fallbacks"]:
         assert (sw["status"], sw["verdict"]) == ("FAIL", "NO_DATA") and "hung_at" not in sw
         # the pass timeout is cut to the budget left (2700 s of sweeping), below the fallback's 3600 s
@@ -304,35 +462,27 @@ def test_a_hang_another_chip_caused_keeps_this_chips_points(tmp_path):
     assert sw19["reason"].endswith(f"; the margin pass hung at 800 MHz VDD +25 mV on {_name(27)}")
 
 
-def test_nd_after_a_hang_is_swept_under_the_throttle_env(tmp_path):
-    out = {"nd/minimal": "hang", "nd/minimal_throttle": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
-    _, steps, shell = _run(tmp_path, ["nd:minimal"], cfg=_cfg(margin=False), outcomes=out)
-    (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
-    assert sweep["env"]["TT_MM_THROTTLE_PERF"] == "5"
-    assert steps["nd:minimal"]["fallbacks"][1]["env"] == {"TT_MM_THROTTLE_PERF": "5"}
-
-
 def test_a_chip_is_swept_once_per_run(tmp_path):
-    out = {"nd/minimal": "fail", "nd/ff1": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], outcomes=out)
-    skipped = steps["nd:ff1"]["fallbacks"]
+    out = {"nd/minimal": "fail", "nd/lm-head": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], outcomes=out)
+    skipped = steps["nd:lm-head"]["fallbacks"]
     assert [(f["status"], f["target"]["dev"], f["swept_in"]) for f in skipped] == [
         ("SKIP", 19, "nd:minimal"),
         ("SKIP", 26, "nd:minimal"),
     ]
     assert skipped[0]["reason"] == f"{_name(19)} already swept in nd:minimal"
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
 
 
 def test_no_sweep_starts_once_the_budget_is_spent(tmp_path, monkeypatch):
-    ff1_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
-    out = {"nd/minimal": "fail", "nd/ff1": ff1_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    lm_head_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
+    out = {"nd/minimal": "fail", "nd/lm-head": lm_head_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
     monkeypatch.setattr(steps_mod, "MIN_SWEEP_PASS_S", 0)  # the sweep pass starts, then the budget is spent
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], cfg=_cfg(budget_s=1e-9), outcomes=out)
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], cfg=_cfg(budget_s=1e-9), outcomes=out)
     assert [f["status"] for f in steps["nd:minimal"]["fallbacks"]] != ["SKIP", "SKIP"]
-    (skip,) = steps["nd:ff1"]["fallbacks"]
+    (skip,) = steps["nd:lm-head"]["fallbacks"]
     assert skip["status"] == "SKIP" and skip["budget"] and skip["reason"].startswith("sweep budget spent:")
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
     # the budget is spent by the sweep pass: no margin pass starts, the chip has no margin verdict
     sw19 = steps["nd:minimal"]["fallbacks"][0]
     assert sw19["margin_skipped"] == "sweep budget spent (1e-09 s)" and sw19["verdict"] == "INCOMPLETE"
@@ -359,7 +509,7 @@ def test_targets_are_found_by_bdf_after_a_reset_renumbers(tmp_path):
     assert (sw19["verdict"], sw26["verdict"]) == ("ND", "NOT_REPRODUCED")
 
 
-def test_nd_under_two_loads_is_swept_once_per_load(tmp_path):
+def test_nd_only_in_a_throttled_rerun_is_not_swept(tmp_path):
     # throttle reruns on FAIL too here: 19 and 26 failed at full load, 5 only in the throttled rerun
     cfg = copy.deepcopy(WEEKLY)
     for s in cfg.steps:
@@ -368,28 +518,24 @@ def test_nd_under_two_loads_is_swept_once_per_load(tmp_path):
         "nd/minimal": "fail",
         "nd/minimal_throttle": (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1),
         "nd/minimal_vf_sweep/sweep": SWEEP_ND1350,
-        "nd/minimal_vf_sweep_2/sweep": (mesh_sweep_log(FREQS, (0,), [5], {}), 0),
     }
     _, steps, shell = _run(tmp_path, ["nd:minimal"], cfg=cfg, outcomes=out)
     (full,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
-    (throttled,) = shell.workload_calls("nd/minimal_vf_sweep_2/sweep")
     assert "--vf-sweep-devices=19,26" in full["cmd"] and "TT_MM_THROTTLE_PERF" not in full["env"]
-    assert "--vf-sweep-devices=5" in throttled["cmd"] and throttled["env"]["TT_MM_THROTTLE_PERF"] == "5"
-    sweeps = {f["target"]["dev"]: f for f in steps["nd:minimal"]["fallbacks"] if f["name"] == "vf_sweep"}
-    assert {d: (f["trigger"], f["env"]) for d, f in sweeps.items()} == {
-        19: ("nd", {}),
-        26: ("nd", {}),
-        5: ("throttle", {"TT_MM_THROTTLE_PERF": "5"}),
-    }
+    sweeps = [f for f in steps["nd:minimal"]["fallbacks"] if f["name"] == "vf_sweep"]
+    assert [(f["target"]["dev"], f["trigger"], f["env"]) for f in sweeps] == [(19, "nd", {}), (26, "nd", {})]
 
 
-def test_duty_sweep_keeps_the_galaxy_mgd(tmp_path):
-    out = {"nd/duty-cycle-bursty-5": "fail", "nd/duty-cycle-bursty-5_vf_sweep/sweep": SWEEP_ND1350}
-    _, _, shell = _run(tmp_path, ["nd:duty-cycle-bursty-5"], outcomes=out)
-    (sweep,) = shell.workload_calls("nd/duty-cycle-bursty-5_vf_sweep/sweep")
+def test_sweep_keeps_the_mgd_and_drops_the_steps_timeout(tmp_path):
+    cfg = _cfg(budget_s=2700)
+    step = next(s for s in cfg.steps if s.key == "nd:minimal")
+    step.env = {**step.env, "TT_MESH_GRAPH_DESC_PATH": "galaxy.textproto"}
+    step.opts = [o for o in step.opts if not o.startswith("--timeout")] + ["--timeout", "1800"]
+    out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    _, _, shell = _run(tmp_path, ["nd:minimal"], cfg=cfg, outcomes=out)
+    (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
     assert "TT_MESH_GRAPH_DESC_PATH" in sweep["env"]
-    # duty takes --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the
-    # 2700 s budget
+    # --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the 2700 s budget
     assert "--timeout" not in sweep["cmd"] and " 1800" not in sweep["cmd"] and sweep["timeout"] == 2700
 
 
@@ -471,19 +617,6 @@ def test_margin_reset_failure_keeps_sweep_points_and_says_so(tmp_path):
     assert not shell.workload_calls("nd/minimal_vf_sweep/margin")
 
 
-def test_nd_in_a_rerun_is_swept_with_that_reruns_opts(tmp_path):
-    cfg = copy.deepcopy(WEEKLY)
-    for s in cfg.steps:
-        s.fallbacks = [
-            dataclasses.replace(f, opts=["--didt-workload-iterations=100"]) if f.name == "throttle" else f
-            for f in s.fallbacks
-        ]
-    out = {"nd/minimal": "hang", "nd/minimal_throttle": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
-    _, _, shell = _run(tmp_path, ["nd:minimal"], cfg=_cfg_from(cfg, margin=False), outcomes=out)
-    (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
-    assert "--didt-workload-iterations=100" in sweep["cmd"] and sweep["env"]["TT_MM_THROTTLE_PERF"] == "5"
-
-
 def _cfg_from(cfg, **sweep):
     for s in cfg.steps:
         s.fallbacks = [dataclasses.replace(f, **sweep) if f.kind == "vf_sweep" else f for f in s.fallbacks]
@@ -502,12 +635,8 @@ def _chip_cfg():
     return _cfg_from(cfg, margin=False)
 
 
-def test_chip_rerun_of_a_hung_chip_then_sweeps_its_nd(tmp_path):
-    out = {
-        "nd/minimal": "hang",  # triage names device 27
-        "nd/minimal_throttle_chip": {27: "nd"},
-        "nd/minimal_vf_sweep/sweep": (mesh_sweep_log(FREQS, (0,), [27], {(27, 1350, 0): 12}), 1),
-    }
+def test_chip_rerun_of_a_hung_chip_is_not_swept(tmp_path):
+    out = {"nd/minimal": "hang", "nd/minimal_throttle_chip": {27: "nd"}}  # triage names device 27
     _, steps, shell = _run(tmp_path, ["nd:minimal"], cfg=_chip_cfg(), outcomes=out)
     chip, sw = steps["nd:minimal"]["fallbacks"]
     assert (chip["name"], chip["status"], chip["reason"]) == (
@@ -517,11 +646,8 @@ def test_chip_rerun_of_a_hung_chip_then_sweeps_its_nd(tmp_path):
     )
     (call,) = shell.chip_calls("nd/minimal_throttle_chip")
     assert call["env"]["TT_MM_THROTTLE_PERF"] == "5" and call["env"]["TT_VISIBLE_DEVICES"] == "27"
-    # the sweep runs the full mesh under the fallback's env, not the chip rerun's doubled iterations or min loop
-    (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
-    assert "--vf-sweep-devices=27" in sweep["cmd"] and sweep["env"]["TT_MM_THROTTLE_PERF"] == "5"
-    assert "DIDT_MIN_LOOP_SECONDS" not in sweep["env"]
-    assert (sw["target"]["dev"], sw["trigger"], sw["verdict"]) == (27, "throttle_chip", "ND")
+    assert (sw["name"], sw["status"]) == ("vf_sweep", "SKIP")
+    assert not shell.workload_calls("nd/minimal_vf_sweep/sweep")
 
 
 def test_chip_rerun_pass_leaves_nothing_to_sweep(tmp_path):

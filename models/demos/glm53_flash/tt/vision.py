@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip.
+"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip. GLM-5.4's (HF ``GlmLoopVisionModel``) is the
+same tower with ``out_hidden_size=6144`` and no SwiGLU clamp (``swiglu_limit=None``).
 
 Pipeline (HF names in parentheses), all per image token unless noted:
     patches [N, 3*2*14*14] -> patch_embed (Conv3d, kernel == stride, i.e. a matmul over the already
@@ -8,7 +9,7 @@ Pipeline (HF names in parentheses), all per image token unless noted:
     non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> clamped SwiGLU
     (gate/up/down with bias, limit 10) -> residual] -> post_layernorm (RMSNorm) -> downsample
     (Conv2d 2x2 stride 2 over each 2x2 merge block == matmul over 4 consecutive rows) -> merger
-    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, 4096].
+    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, out_hidden_size] (4096 in GLM-5.3-Flash).
 
 Token order: the HF image processor emits patches block-major over 2x2 merge blocks, so a merge group
 is 4 consecutive rows and the RoPE position ids follow the same order (``vision_position_ids``).
@@ -18,7 +19,7 @@ with std ~3; on smooth images the fp32 HF model itself is chaotic under 1e-3 pix
 rounding the *pixels* to bf16 costs 1e-3 of PCC on textured images). Hence: pixel patches and all
 activations in fp32 (``act_dtype``; matmul outputs, norms, rope and the SwiGLU products), only the
 flash SDPA runs on bf16 q/k/v (the kernel accepts nothing else; a 1024-key chunk makes a 448x448
-image a single softmax pass). Weights are bf16 by default (1.13 GB, the design's budget) with
+image a single softmax pass). Weights are bf16 by default (1.13 GB at out_hidden_size 4096, the design's budget) with
 bfp8_b optional (-0.002..0.004 PCC). ``act_dtype=bfloat16`` is the all-bf16 variant (same accuracy
 as HF run in bf16). Weights are uploaded once; no torch inside ``forward``.
 
@@ -51,6 +52,9 @@ from models.demos.glm53_flash.reference.checkpoint import (
 from models.demos.glm53_flash.tt.memory_plan import tower_mm_plan
 
 VISUAL_PREFIX = "model.visual."
+# The fast SDPA (``fast_sdpa_from``): its (q, k) chunk rows, and the smallest call that uses it
+FAST_SDPA_CHUNKS = (256, 512)
+FAST_SDPA_MIN_ROWS = 10240
 TILE = 32
 
 
@@ -71,7 +75,7 @@ class GLM53VisionConfig:
     spatial_merge_size: int = 2
     rms_norm_eps: float = 1e-5
     layer_norm_eps: float = 1e-5  # torch.nn.LayerNorm default (merger.post_projection_norm)
-    swiglu_limit: float = 10.0
+    swiglu_limit: float | None = 10.0  # None (or <= 0): no clamp, as in GLM-5.4
     rope_theta: float = 10000.0
     image_token_id: int = 154854
     image_start_token_id: int = 154830
@@ -114,7 +118,7 @@ class GLM53VisionConfig:
             in_channels=v["in_channels"],
             spatial_merge_size=v["spatial_merge_size"],
             rms_norm_eps=v["rms_norm_eps"],
-            swiglu_limit=v["swiglu_limit"],
+            swiglu_limit=v.get("swiglu_limit"),
             rope_theta=rope.get("rope_theta", 10000.0),
             image_token_id=cfg["image_token_id"],
             image_start_token_id=cfg["image_start_token_id"],
@@ -148,6 +152,53 @@ def load_vision_weights(snapshot: Path | None = None, headers=None) -> dict[str,
             t = dequantize_weight_tensor(t, raw[k.replace(".weight", ".weight_scale_inv")], FP8_BLOCK)
         out[name] = t
     return out
+
+
+def synthetic_vision_weights(cfg: GLM53VisionConfig, seed: int = 0) -> dict[str, torch.Tensor]:
+    """Seeded bf16 tower weights named as ``load_vision_weights`` returns them, shaped by ``cfg``: N(0, 0.02),
+    norm weights 1 + N(0, 0.02)."""
+    h, i, o, p = cfg.hidden_size, cfg.intermediate_size, cfg.out_hidden_size, cfg.projection_intermediate_size
+    m = cfg.spatial_merge_size
+    shapes = {
+        "patch_embed.proj.weight": (h, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+        "patch_embed.proj.bias": (h,),
+    }
+    block = {
+        "norm1.weight": (h,),
+        "norm2.weight": (h,),
+        "attn.qkv.weight": (3 * h, h),
+        "attn.qkv.bias": (3 * h,),
+        "attn.q_norm.weight": (cfg.head_dim,),
+        "attn.k_norm.weight": (cfg.head_dim,),
+        "attn.proj.weight": (h, h),
+        "attn.proj.bias": (h,),
+        "mlp.gate_proj.weight": (i, h),
+        "mlp.gate_proj.bias": (i,),
+        "mlp.up_proj.weight": (i, h),
+        "mlp.up_proj.bias": (i,),
+        "mlp.down_proj.weight": (h, i),
+        "mlp.down_proj.bias": (h,),
+    }
+    for b in range(cfg.depth):
+        shapes |= {f"blocks.{b}.{k}": s for k, s in block.items()}
+    shapes |= {
+        "post_layernorm.weight": (h,),
+        "downsample.weight": (o, h, m, m),
+        "downsample.bias": (o,),
+        "merger.proj.weight": (o, o),
+        "merger.post_projection_norm.weight": (o,),
+        "merger.post_projection_norm.bias": (o,),
+        "merger.gate_proj.weight": (p, o),
+        "merger.up_proj.weight": (p, o),
+        "merger.down_proj.weight": (o, p),
+    }
+    g = torch.Generator().manual_seed(seed)
+
+    def init(name, shape):
+        t = 0.02 * torch.randn(shape, generator=g)
+        return (t + 1 if "norm" in name and name.endswith(".weight") else t).to(torch.bfloat16)
+
+    return {k: init(k, s) for k, s in shapes.items()}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -294,7 +345,8 @@ def _fold_rows(x: ttnn.Tensor, width: int) -> ttnn.Tensor:
 # modules
 # ---------------------------------------------------------------------------------------------
 class TtClampedSwiGLUBias(LightweightModule):
-    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger)."""
+    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger); with ``limit``
+    None or <= 0, ``down(silu(gate) * up)``."""
 
     def __init__(
         self,
@@ -313,7 +365,7 @@ class TtClampedSwiGLUBias(LightweightModule):
         mm: TowerMatmuls | None = None,
     ):
         """``split``: gate and up as two weights (two linears, no slices) instead of the concatenated ``w13``"""
-        self.limit = float(limit)
+        self.limit = float(limit) if limit is not None and limit > 0 else None
         self.act_dtype = act_dtype
         self.intermediate = gate_w.shape[0]
         self.split, self.mm = bool(split), mm
@@ -339,8 +391,9 @@ class TtClampedSwiGLUBias(LightweightModule):
             gate = ttnn.slice(gu, [0, 0, 0, 0], [1, 1, S, self.intermediate])
             up = ttnn.slice(gu, [0, 0, 0, self.intermediate], [1, 1, S, 2 * self.intermediate])
             ttnn.deallocate(gu)
-        gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
-        up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
+        if self.limit is not None:
+            gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
+            up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
         act = ttnn.silu(gate)
         ttnn.deallocate(gate)
         h = ttnn.multiply(act, up, output_tensor=act)
@@ -365,6 +418,7 @@ class TtVisionAttention(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         mm: TowerMatmuls | None = None,
     ):
         self.cfg = cfg
@@ -381,11 +435,22 @@ class TtVisionAttention(LightweightModule):
         self.compute = _compute(device)
         self.hifi4 = _compute(device, ttnn.MathFidelity.HiFi4, packer_l1_acc=False)
         grid = device.compute_with_storage_grid_size()
+
+        def sdpa(chunks, fp32_acc):
+            q_chunk, k_chunk = (int(v) for v in chunks)
+            return dict(
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=grid,
+                    q_chunk_size=q_chunk,
+                    k_chunk_size=k_chunk,
+                    exp_approx_mode=False,
+                ),
+                compute_kernel_config=_compute(device, ttnn.MathFidelity.HiFi4, fp32_acc=fp32_acc, packer_l1_acc=False),
+            )
+
         # one K chunk per 1024-token window: no online-softmax rescaling of bf16 partials for a 448x448 image
-        q_chunk, k_chunk = (int(v) for v in sdpa_chunks)
-        self.sdpa_cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid, q_chunk_size=q_chunk, k_chunk_size=k_chunk, exp_approx_mode=False
-        )
+        self.sdpa_kw = sdpa(sdpa_chunks, fp32_acc=True)
+        self.fast_sdpa_kw = sdpa(FAST_SDPA_CHUNKS, fp32_acc=False) if fast_sdpa else self.sdpa_kw
 
     def _norm_rope(self, x: ttnn.Tensor, w: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """per-head RMSNorm then ``x * cos + rotate_half(x) * sin`` ([1, H, S, D], cos/sin [1, 1, S, D])."""
@@ -415,8 +480,7 @@ class TtVisionAttention(LightweightModule):
             is_causal=False,
             scale=self.scale,
             cu_window_seqlens=cu_window,
-            program_config=self.sdpa_cfg,
-            compute_kernel_config=self.hifi4,
+            **(self.fast_sdpa_kw if q.shape[-2] >= FAST_SDPA_MIN_ROWS else self.sdpa_kw),
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -440,6 +504,7 @@ class TtVisionBlock(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         split_swiglu: bool = False,
         mm: TowerMatmuls | None = None,
     ):
@@ -457,6 +522,7 @@ class TtVisionBlock(LightweightModule):
             act_dtype=act_dtype,
             rot_mat=rot_mat,
             sdpa_chunks=sdpa_chunks,
+            fast_sdpa=fast_sdpa,
             mm=mm,
         )
         self.mlp = TtClampedSwiGLUBias(
@@ -522,11 +588,15 @@ class TtVisionTower(LightweightModule):
         out_dtype=ttnn.bfloat16,
         mm_l1_budget: int | None = None,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa_from: int | None = None,
         split_swiglu: bool = False,
     ):
         """``mm_l1_budget`` (bytes per core): every linear with an explicit program config within it (TowerMatmuls);
         ``sdpa_chunks``: the SDPA's (q, k) chunk rows; ``split_swiglu``: the SwiGLU gate / up as two weights. The
         defaults are the validated default-L1 tower; the persistent stack's encoder sets all three (module docstring).
+        ``fast_sdpa_from``: from this block on, calls of FAST_SDPA_MIN_ROWS or more run the SDPA with FAST_SDPA_CHUNKS
+        and a 16-bit dest, which selects the op's faster streaming kernel (neither change alone helps). It rounds
+        more, and an early block's error grows through the later ones, so the first blocks should stay out.
         """
         self.device = device
         self.cfg = cfg
@@ -550,6 +620,7 @@ class TtVisionTower(LightweightModule):
                 act_dtype=act_dtype,
                 rot_mat=self.rot_mat,
                 sdpa_chunks=sdpa_chunks,
+                fast_sdpa=fast_sdpa_from is not None and i >= fast_sdpa_from,
                 split_swiglu=split_swiglu,
                 mm=self.mm,
             )
@@ -559,7 +630,7 @@ class TtVisionTower(LightweightModule):
         # downsample: Conv2d(hidden -> out, 2x2, stride 2) over a [2, 2, hidden] merge block whose 4
         # patches are consecutive rows (i, j) -> row 2i + j, so W[o, c, i, j] -> W2d[o, (2i + j) * hidden + c]
         ds = w["downsample.weight"].float().permute(0, 2, 3, 1).reshape(cfg.out_hidden_size, cfg.merged_dim)
-        self.w_down = _upload(device, ds.t(), weight_dtype)  # [4096, 4096]
+        self.w_down = _upload(device, ds.t(), weight_dtype)  # [merged_dim, out_hidden_size]
         self.b_down = _bias(device, w["downsample.bias"], act_dtype)
         self.w_mproj = _upload(device, w["merger.proj.weight"].t().float(), weight_dtype)
         self.ln_w = _row(device, w["merger.post_projection_norm.weight"], act_dtype)
@@ -654,8 +725,8 @@ class TtVisionTower(LightweightModule):
         return self.merge(x)
 
     def image_embeddings(self, inputs: VisionInputs, out: ttnn.Tensor) -> list[torch.Tensor]:
-        """Host boundary: split the padded device output into per-image ``[256, 4096]`` tensors (chip 0's on a mesh:
-        every chip runs the same inputs)."""
+        """Host boundary: split the padded device output into per-image ``[tokens, out_hidden_size]`` tensors (chip 0's
+        on a mesh: every chip runs the same inputs)."""
         t = first_shard_to_torch(out).reshape(-1, self.cfg.out_hidden_size)[: inputs.num_tokens]
         return list(torch.split(t, inputs.split_sizes))
 
@@ -668,6 +739,7 @@ __all__ = [
     "VisionInputs",
     "first_shard_to_torch",
     "load_vision_weights",
+    "synthetic_vision_weights",
     "vision_position_ids",
     "vision_rope_cos_sin",
     "vision_seq_lens",

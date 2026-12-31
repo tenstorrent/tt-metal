@@ -25,14 +25,15 @@ from ttml.modules import AbstractModuleBase, Buffer, ColumnParallelLinear, Linea
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 
 DIM = 64
-SEGMENTS = (64, 32, 32)  # [Q; K; V] rows, each split evenly over the two TP shards
+SEGMENTS = (("q", 64), ("k", 32), ("v", 32))  # [Q; K; V] rows, each split evenly over the two TP shards
+SIZES = tuple(size for _, size in SEGMENTS)
 LOGICAL_ROWS = 50  # of a 64-row weight whose last 14 rows are padding
 
 
 class _Fused(AbstractModuleBase):
     def __init__(self) -> None:
         super().__init__()
-        self.qkv = ColumnParallelLinear(DIM, sum(SEGMENTS), has_bias=False, fused_segments=SEGMENTS)
+        self.qkv = ColumnParallelLinear(DIM, sum(SIZES), has_bias=False, fused_segments=SEGMENTS)
         self.head = ColumnParallelLinear(DIM, 64, has_bias=False, gather_output=True)
         self.head.weight.checkpoint_layout = {"logical_extent": (2, LOGICAL_ROWS)}
         self.inp = LinearLayer(DIM, DIM)
@@ -57,7 +58,7 @@ def test_a_fused_weight_comes_back_in_segment_order(tp_mesh):
     shards = _shards(model.parameters()[name])
     ((got_name, got),) = dcp.canonical_parameters(model, names=[name])
     assert got_name == name
-    np.testing.assert_array_equal(per_shard_fused(_as_float(got), SEGMENTS, 2, dim=2), np.concatenate(shards, axis=2))
+    np.testing.assert_array_equal(per_shard_fused(_as_float(got), SIZES, 2, dim=2), np.concatenate(shards, axis=2))
 
 
 def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh, expect_error):
@@ -137,7 +138,7 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
 
     saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
     qkv = next(n for n in frozen if n.endswith("qkv/weight"))
-    mutated_qkv = np.ones((1, 1, sum(SEGMENTS), DIM), dtype=np.float32) * 3.0
+    mutated_qkv = np.ones((1, 1, sum(SIZES), DIM), dtype=np.float32) * 3.0
     dcp.assign_canonical(model, {qkv: mutated_qkv})
     frozen_after_mutation = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
@@ -210,7 +211,7 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
 
     # Each device holds its own piece, built here by slicing (per_shard_fused): shard d is [Q_d; K_d; V_d] ...
     np.testing.assert_array_equal(
-        np.concatenate(_shards(params[qkv]), axis=2), per_shard_fused(arrays[qkv], SEGMENTS, 2, dim=2)
+        np.concatenate(_shards(params[qkv]), axis=2), per_shard_fused(arrays[qkv], SIZES, 2, dim=2)
     )
     # ... the padded weight's padding rows are zeros, and the replicated weight is whole on both devices.
     head_rows = np.concatenate(_shards(params[head]), axis=2)

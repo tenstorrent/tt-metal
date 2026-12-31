@@ -256,9 +256,16 @@ INSTANTIATE_TEST_SUITE_P(
         SliceCase{3, {1, 1, 32, 64}, 0, 48},     // start == 0, within last tile (FillPad + view)
         SliceCase{3, {1, 1, 32, 50}, 0, 17},     // start == 0, non-tile-aligned full width (ttnn::pad)
         SliceCase{3, {1, 1, 32, 64}, 0, 64},     // whole-dim pass-through
+        SliceCase{0, {4, 2, 32, 64}, 1, 3, ttnn::Layout::ROW_MAJOR},
+        SliceCase{1, {2, 4, 32, 64}, 1, 3, ttnn::Layout::ROW_MAJOR},
+        SliceCase{2, {1, 1, 128, 32}, 32, 96, ttnn::Layout::ROW_MAJOR},
+        SliceCase{-1, {1, 1, 32, 96}, 32, 96, ttnn::Layout::ROW_MAJOR},
         SliceCase{2, {1, 2, 64, 64}, 5, 37, ttnn::Layout::ROW_MAJOR},
         SliceCase{3, {1, 1, 32, 64}, 3, 17, ttnn::Layout::ROW_MAJOR},
         SliceCase{3, {1, 1, 32, 64}, 0, 17, ttnn::Layout::ROW_MAJOR},
+        SliceCase{3, {1, 1, 32, 64}, 0, 48, ttnn::Layout::ROW_MAJOR},
+        SliceCase{3, {1, 1, 32, 64}, 0, 64, ttnn::Layout::ROW_MAJOR},
+        SliceCase{2, {2, 32, 64}, 5, 37, ttnn::Layout::ROW_MAJOR},
         // Non-rank-4 (rank 3): both ttnn::pad (start == 0) and zeros+concat (start > 0).
         SliceCase{2, {2, 32, 64}, 0, 17},
         SliceCase{2, {2, 32, 64}, 5, 37},

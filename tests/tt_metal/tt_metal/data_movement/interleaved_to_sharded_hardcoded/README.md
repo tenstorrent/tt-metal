@@ -15,7 +15,8 @@ The interleaved to sharded patterns are the exact ones as gotten from the base t
 | Parameter                 | Data Type                          | Description |
 | ------------------------- | ---------------------              | ----------- |
 | test_id                   | uint32_t                           | Test id for signifying different test cases (starts from 202). |
-| compile_args              | std::vector<uint32_t>              | Compile-time arguments for the kernel. |
+| compile_args              | std::vector<uint32_t>              | Positional compile-time arguments for the writer kernels. |
+| named_compile_args        | std::unordered_map<std::string, uint32_t> | Named compile-time arguments for the reader kernels. |
 | runtime_args              | std::vector<uint32_t>              | Runtime arguments for the kernel. |
 | master_core_coord         | CoreCoord                          | Coordinate of the master core running the kernel. |
 | noc_id                    | NOC                                | Specify which NOC to use for the test |

@@ -90,14 +90,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // compute_kernel_hw_startup
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            formats.unpack_A_dst,
-            formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            DEFAULT_TENSOR_SHAPE.total_num_faces(),
-            DEFAULT_TENSOR_SHAPE.total_num_faces());
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, DEFAULT_TENSOR_SHAPE, DEFAULT_TENSOR_SHAPE);
 
         // Poison op (see the file header).
         const std::uint32_t poison_tile_bytes = SCALE_DATUM_SIZE(formats.unpack_A_src, DEFAULT_TENSOR_SHAPE.total_tensor_size());
@@ -108,7 +101,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_A_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                 L1_ADDRESS(buffer_A[tile_cnt] + i * poison_tile_bytes), formats.unpack_A_src, formats.unpack_A_dst);
         }
-        _llk_unpack_reconfig_tile_shape_srca_(0 /*tile_size*/, tensor_shape.face_r_dim, num_faces);
+        _llk_unpack_reconfig_tile_shape_srca_(0 /*tile_size*/, tensor_shape);
 
         // sum_reduce_scalar_init -> copy_init: unpack A only,
         // no broadcast/transpose (datacopy A2D source path).
@@ -301,8 +294,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face);
+        _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, tile_size, tensor_shape, partial_face);
 
         _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
             formats.pack_src, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);

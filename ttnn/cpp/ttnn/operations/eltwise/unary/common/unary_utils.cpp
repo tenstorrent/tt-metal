@@ -550,6 +550,18 @@ DramReadPlan get_dram_read_plan(
         device->num_dram_channels());
 }
 
+bool keeps_one_thread(
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    const Tensor& input,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::CoreRangeSet& worker_grid) {
+    // On ttsim-perf 4 compute threads are slower at up to 3 tiles per core and 0 to 8 % faster at 4.
+    constexpr uint64_t kMaxTilesPerCore = 4;
+    return input.device()->arch() == tt::ARCH::QUASAR && op_chain[0].type() == UnaryOpType::HARDSWISH &&
+           output_spec.padded_shape().volume() / output_spec.tile().get_tile_hw() <=
+               kMaxTilesPerCore * worker_grid.num_cores();
+}
+
 std::optional<UnaryShardSpecs> get_shard_specs(
     const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment) {
     const bool input_sharded = input_spec.memory_config().is_sharded();
@@ -682,6 +694,12 @@ tt::tt_metal::CoreRangeSet get_worker_grid(
     const std::optional<Tensor>& output_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    // Runs before the device op validates; device() below is null for host/unallocated input.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "Unary: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "Unary: input tensor is not allocated");
     if (sub_core_grids.has_value()) {
         log_debug(tt::LogOp, "Unary: Using provided sub_core_grids for worker grid {}", sub_core_grids->str());
         return sub_core_grids.value();
