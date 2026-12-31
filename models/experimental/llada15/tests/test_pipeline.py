@@ -26,20 +26,27 @@ from models.experimental.llada15.tt.pipeline import LLaDAPipeline
 )
 def test_prompt_upsampling(mesh_device):
     pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
-    results = {}
+
+    def generate(user, block_length):
+        messages = [
+            {"role": "system", "content": reference.SYSTEM_INSTRUCTION},
+            {"role": "user", "content": user},
+        ]
+        return pipeline.generate(pipeline.encode(messages), block_length=block_length)
+
+    requests = [(block_length, user) for block_length in (256, 32) for user in PROMPTS]
+    answers, results = {}, {}
     try:
-        for block_length in (256, 32):  # both through the one trace the first request captures
-            for user in PROMPTS:
-                messages = [
-                    {"role": "system", "content": reference.SYSTEM_INSTRUCTION},
-                    {"role": "user", "content": user},
-                ]
-                start = time.perf_counter()
-                tokens = pipeline.generate(pipeline.encode(messages), block_length=block_length)
-                seconds = time.perf_counter() - start
-                text = pipeline.decode(tokens)
-                results[block_length, user] = text_defects(user, tokens, text)
-                logger.info(f"block {block_length}, {seconds:.1f} s, {results[block_length, user] or 'ok'}: {text!r}")
+        for block_length, user in requests:  # both block lengths through the one trace the first request captures
+            start = time.perf_counter()
+            tokens = answers[block_length, user] = generate(user, block_length)
+            seconds = time.perf_counter() - start
+            text = pipeline.decode(tokens)
+            results[block_length, user] = text_defects(user, tokens, text)
+            logger.info(f"block {block_length}, {seconds:.1f} s, {results[block_length, user] or 'ok'}: {text!r}")
+        # A request leaves nothing behind for the next one.
+        block_length, user = requests[1]
+        assert generate(user, block_length) == answers[block_length, user]
     finally:
         pipeline.release()
 

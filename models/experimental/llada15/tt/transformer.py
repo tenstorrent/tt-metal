@@ -71,11 +71,14 @@ def _linear_args(mesh_device, ccl_manager, mesh_axis):
 def rope_tables(
     config: LLaDAConfig, sequence_length: int, *, device: ttnn.MeshDevice
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """cos and sin of every position, [1, 1, sequence, head_dim], for the half-rotating (Hugging Face) RoPE."""
+    """cos and sin of every position, [1, 1, sequence, head_dim], for the half-rotating (Hugging Face) RoPE.
+
+    FLOAT32, as the model's ``rope_full_precision`` asks.
+    """
     exponent = torch.arange(0, config.head_dim, 2, dtype=torch.float64) / config.head_dim
     angles = torch.outer(torch.arange(sequence_length, dtype=torch.float64), config.rope_theta**-exponent)
     angles = torch.cat([angles, angles], dim=-1)[None, None]
-    return tuple(from_torch(t.float(), device=device) for t in (angles.cos(), angles.sin()))
+    return tuple(from_torch(t.float(), device=device, dtype=ttnn.float32) for t in (angles.cos(), angles.sin()))
 
 
 def padding_mask(keep: torch.Tensor, *, device: ttnn.MeshDevice, on_host: bool = False) -> ttnn.Tensor:
