@@ -762,6 +762,7 @@ For performance, issue one barrier after a batch of zeros rather than per-call, 
 
 void kernel_main() {
     uint32_t src_addr = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_id = 0;
     constexpr auto tensor_args = TensorAccessorArgs<0>();
 
@@ -787,6 +788,7 @@ void kernel_main() {
 
 void kernel_main() {
     uint32_t src_addr = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_id = 0;
     constexpr auto tensor_args = TensorAccessorArgs<0>();
 
