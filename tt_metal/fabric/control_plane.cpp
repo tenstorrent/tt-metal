@@ -3239,11 +3239,8 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_active_ethernet_co
             }
         }
     }
-    if (auto left_out = left_out_ethernet_cores_.find(chip_id); left_out != left_out_ethernet_cores_.end()) {
-        for (const auto& core : left_out->second) {
-            active_ethernet_cores.erase(core);
-        }
-    }
+    std::erase_if(
+        active_ethernet_cores, [&](const auto& core) { return left_out_ethernet_cores_.contains({chip_id, core}); });
     return active_ethernet_cores;
 }
 
@@ -3257,21 +3254,14 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_inactive_ethernet_
             inactive_ethernet_cores.insert(eth_core);
         }
     }
-    if (auto left_out = left_out_ethernet_cores_.find(chip_id); left_out != left_out_ethernet_cores_.end()) {
-        for (const auto& core : left_out->second) {
-            inactive_ethernet_cores.erase(core);
-        }
-    }
+    std::erase_if(
+        inactive_ethernet_cores, [&](const auto& core) { return left_out_ethernet_cores_.contains({chip_id, core}); });
     return inactive_ethernet_cores;
 }
 
 bool ControlPlane::ethernet_core_leads_out_of_job(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) const {
-    // With inter-domain fabric on, the job routes over its outward links, so they are not unused.
-    if (this->rtoptions_.get().get_fabric_inter_domain()) {
-        return false;
-    }
-    // With more than one process the other end can belong to another process of the job.
-    if (*distributed_context_.get().size() != 1) {
+    // Inter-domain fabric uses the outward links, and with several processes the other end can be in this job.
+    if (rtoptions_.get().get_fabric_inter_domain() || *distributed_context_.get().size() != 1) {
         return false;
     }
     const auto& cluster = this->cluster_.get();
@@ -3282,10 +3272,10 @@ bool ControlPlane::ethernet_core_leads_out_of_job(ChipId chip_id, const tt::tt_m
 }
 
 void ControlPlane::leave_out_ethernet_core(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) {
-    left_out_ethernet_cores_[chip_id].insert(logical_core);
+    left_out_ethernet_cores_.emplace(chip_id, logical_core);
 }
 
-void ControlPlane::clear_left_out_ethernet_cores(ChipId chip_id) { left_out_ethernet_cores_.erase(chip_id); }
+void ControlPlane::clear_left_out_ethernet_cores() { left_out_ethernet_cores_.clear(); }
 
 void ControlPlane::assign_direction_to_fabric_eth_chan(
     const FabricNodeId& fabric_node_id, chan_id_t chan_id, RoutingDirection direction) {

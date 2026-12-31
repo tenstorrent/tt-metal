@@ -335,13 +335,12 @@ public:
         ChipId chip_id, bool skip_reserved_cores = false) const;
     std::unordered_set<tt::tt_metal::CoreCoord> get_inactive_ethernet_cores(ChipId chip_id) const;
 
-    // True if the link of this logical core leads to a device that no process of this job has.
+    // True if the link of this core leads to a device outside the job.
     bool ethernet_core_leads_out_of_job(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) const;
 
-    // A left out core is neither active nor inactive: nothing uses it, and its base firmware, which has to bring
-    // the link back, is not reset.
+    // A left out core is neither active nor inactive, so its base firmware keeps running and can bring the link back.
     void leave_out_ethernet_core(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core);
-    void clear_left_out_ethernet_cores(ChipId chip_id);
+    void clear_left_out_ethernet_cores();
 
     // Collect router port directions map from all hosts via MPI and merge into local map
     void collect_and_merge_router_port_directions_from_all_hosts();
@@ -464,7 +463,7 @@ private:
     std::reference_wrapper<const ::tt::tt_metal::Hal> hal_;
     std::reference_wrapper<const tt_metal::distributed::multihost::DistributedContext> distributed_context_;
 
-    std::unordered_map<ChipId, std::unordered_set<tt::tt_metal::CoreCoord>> left_out_ethernet_cores_;
+    std::set<std::pair<ChipId, tt::tt_metal::CoreCoord>> left_out_ethernet_cores_;
 
     // Fabric settings. Strict system health mode (reliability_mode) requires (expects) all links/devices to be
     // live: any downed devices/links result in an error. Otherwise the control plane is free to instantiate

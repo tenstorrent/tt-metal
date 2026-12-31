@@ -391,7 +391,6 @@ TEST_F(GraphFabricInterDomain, LeavesOutOnlyCoresThatLeadOutOfTheJob) {
         const auto inactive = control_plane.get_inactive_ethernet_cores(chip);
         for (const auto& core : active) {
             const auto channel = cluster.get_soc_desc(chip).logical_eth_core_to_chan_map.at(core);
-            // Fabric between domains routes over the outward links, so none may be left out.
             rtoptions.set_fabric_inter_domain(true);
             EXPECT_FALSE(control_plane.ethernet_core_leads_out_of_job(chip, core));
             rtoptions.set_fabric_inter_domain(false);
@@ -405,7 +404,7 @@ TEST_F(GraphFabricInterDomain, LeavesOutOnlyCoresThatLeadOutOfTheJob) {
             others.erase(core);
             EXPECT_EQ(control_plane.get_active_ethernet_cores(chip), others);
             EXPECT_EQ(control_plane.get_inactive_ethernet_cores(chip), inactive);
-            control_plane.clear_left_out_ethernet_cores(chip);
+            control_plane.clear_left_out_ethernet_cores();
             EXPECT_EQ(control_plane.get_active_ethernet_cores(chip), active);
         }
     }

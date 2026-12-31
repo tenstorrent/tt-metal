@@ -378,10 +378,7 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
 
     // The next open checks every Ethernet core again.
     if (get_control_plane_) {
-        auto& control_plane = get_control_plane_();
-        for (tt::ChipId device_id : all_devices) {
-            control_plane.clear_left_out_ethernet_cores(device_id);
-        }
+        get_control_plane_().clear_left_out_ethernet_cores();
     }
 
     initialized_ = false;
@@ -484,9 +481,7 @@ void RiscFirmwareInitializer::clear_launch_messages_on_eth_cores(tt::ChipId devi
 }
 
 void RiscFirmwareInitializer::assert_active_ethernet_cores_to_reset(tt::ChipId device_id) {
-    // Base firmware has no heartbeat while it retrains a link whose other end is off or in reset.
-    constexpr int k_link_down_timeout_ms = 2000;
-    // DPRINT is attached before this step and keeps reading its cores, so none may be left out under it.
+    // DPRINT already reads these cores, so none can be left out while it is on.
     const bool may_leave_out = !rtoptions_.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint);
     auto& control_plane = this->get_control_plane_();
     for (const auto& logical_core : control_plane.get_active_ethernet_cores(device_id)) {
@@ -497,10 +492,7 @@ void RiscFirmwareInitializer::assert_active_ethernet_cores_to_reset(tt::ChipId d
                 descriptor_->env_impl(),
                 device_id,
                 virtual_core,
-                /*timeout_ms=*/20000,
-                may_leave_out && control_plane.ethernet_core_leads_out_of_job(device_id, logical_core)
-                    ? std::optional(k_link_down_timeout_ms)
-                    : std::nullopt);
+                may_leave_out && control_plane.ethernet_core_leads_out_of_job(device_id, logical_core));
             if (!answers) {
                 log_warning(
                     tt::LogMetal,
