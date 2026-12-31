@@ -106,6 +106,9 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactorySingleRowSingleCore::
     // values from the DEST register are stored and read back without truncation.  The
     // writer then converts Float32 → UInt16 element-by-element when sending to DRAM.
     const bool is_uint16_input = (input_tensor_cb_data_format == tt::DataFormat::UInt16);
+    // Float32 pads with a max-magnitude -NaN sentinel that the sort orders strictly last, so padded
+    // fp32 needs no index-aware tie-break. bf16 (±inf) and uint16 (0/65535) sentinels can equal real data.
+    const bool is_fp32_input = (input_tensor_cb_data_format == tt::DataFormat::Float32);
     const tt::DataFormat sort_value_cb_data_format =
         is_uint16_input ? tt::DataFormat::Float32 : input_tensor_cb_data_format;
     const uint32_t sort_value_tile_size = tile_size(sort_value_cb_data_format);
@@ -619,7 +622,9 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactorySingleRowSingleCore::
             {
                 {"Wt", Wt},
                 {"descending", static_cast<uint32_t>(attributes.descending)},
-                {"stable", static_cast<uint32_t>(attributes.stable)},
+                // Padded sorts can tie real data with the pad sentinel; the index-aware comparator keeps
+                // indices in [0, n). fp32's -NaN sentinel already sorts last, so it skips the extra cost.
+                {"stable", static_cast<uint32_t>(attributes.stable || (attributes.sort_dim_padded && !is_fp32_input))},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count"}},
         .hw_config = ComputeHardwareConfig{compute_hw_config},
