@@ -463,7 +463,7 @@ void RunCoexistingSiliconAndMockDevice(bool expect_profiler) {
     RunNoOpProgram(*mesh_device, "silicon_mesh_device");
 }
 
-// Why the power-release tests can't run here, or nullopt if they can.
+// Reason to skip the power-release tests, or nullopt to run them.
 std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
         cluster.is_ubb_galaxy()) {
@@ -476,7 +476,7 @@ std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, co
     return std::nullopt;
 }
 
-// Sets the TT_METAL_RELEASE_POWER_ON_CLOSE delay for one test (0: release at once, on the closing thread).
+// Sets the release delay for one test; 0 releases at once.
 class ReleasePowerOnCloseScope {
 public:
     explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions, uint32_t delay_ms = 0) :
@@ -492,8 +492,8 @@ private:
     std::optional<uint32_t> previous_;
 };
 
-// Two cycles of open, DRAM write and read-back, program, close: each close must release the chips' power and each
-// open claim it back, with DRAM trained again before the write. `context_survives_close` pins which flow ran.
+// Twice: open, write and read back DRAM, run a program, close. Each close must release power and each open claim it
+// back. `context_survives_close` checks which flow ran.
 void RunReleasePowerCycles(
     const tt::Cluster& cluster,
     const std::function<std::shared_ptr<distributed::MeshDevice>()>& open_mesh_device,
@@ -566,7 +566,7 @@ TEST(MetalContextIntegrationTest, HelloWorldQueryThenCreate) {
     }
 }
 
-// The MetalEnv already holds its context (get_system_mesh() registers it), so the context survives each close.
+// get_system_mesh() registers the context with the MetalEnv, so it survives each close.
 TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
     MetalEnv env;
     auto& env_impl = MetalEnvAccessor(env).impl();
@@ -581,7 +581,7 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
         /*context_survives_close=*/true);
 }
 
-// A reopen within the delay keeps the power and the device state; with no reopen, the power goes once it passes.
+// A reopen within the delay keeps power; otherwise it is released when the delay ends.
 TEST(MetalContextIntegrationTest, ReleasePowerOnCloseAfterDelay) {
     MetalEnv env;
     auto& env_impl = MetalEnvAccessor(env).impl();
@@ -611,7 +611,7 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseAfterDelay) {
     mesh_device->close();
 }
 
-// Each open creates the context and each close destroys it; the cluster, owned by the MetalEnv, carries the release.
+// Each open creates a context and each close destroys it; the MetalEnv's cluster carries the release.
 TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
     MetalEnv env;
     auto& env_impl = MetalEnvAccessor(env).impl();
@@ -626,7 +626,7 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
         /*context_survives_close=*/false);
 }
 
-// The legacy default context (MeshDevice::create, as the Python API uses it) stays alive across the closes.
+// The legacy default context (MeshDevice::create, used by Python) stays alive across closes.
 TEST(MetalContextIntegrationTest, ReleasePowerOnCloseLegacyContext) {
     {
         auto& context = MetalContext::instance();

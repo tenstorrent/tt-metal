@@ -362,8 +362,8 @@ class RunTimeOptions {
     // Forces MetalContext re-init on Device creation. Workaround for upstream issues that require re-init each time
     // (#25048) TODO: Once all of init is moved to MetalContext, investigate removing this option.
     bool force_context_reinit = false;
-    // Milliseconds from the last device close to releasing the chips' power (0: at once, on the closing thread), or
-    // nullopt for never (TT_METAL_RELEASE_POWER_ON_CLOSE).
+    // Delay before releasing chip power after the last close (TT_METAL_RELEASE_POWER_ON_CLOSE). 0: at once;
+    // nullopt: never.
     std::optional<uint32_t> release_power_after_close_ms = 4000;
     // Comma-separated list of device IDs to make visible to the runtime
     std::string visible_devices;

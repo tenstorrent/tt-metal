@@ -149,7 +149,7 @@ void MetalContext::initialize(
     bool minimal) {
     ZoneScoped;
 
-    // Cancel a scheduled power release, or claim back power one released, before anything reaches the chips.
+    // Before touching the chips: cancel a pending power release, or claim power back after one.
     get_cluster().claim_device_power();
 
     // Workaround for galaxy, need to always re-init
@@ -209,7 +209,7 @@ void MetalContext::initialize(
     clear_device_error();
 
     initialized_ = true;
-    // Also consumed by a first init, e.g. the first after a power release.
+    // A first init (such as the one after a power release) also clears it.
     force_reinit_ = false;
 
     // Store the resolved config
@@ -280,7 +280,7 @@ void MetalContext::initialize(
         profiler_state_manager_ = std::make_unique<ProfilerStateManager>(*this);
     }
 
-    // A power release keeps it: callers may use its registrations (realtime profiler callbacks) until the next open.
+    // Kept across a power release: callers may use its registrations (realtime profiler callbacks) until the next open.
     if (!data_collector_) {
         data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
     }
@@ -355,7 +355,7 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
 void MetalContext::teardown() {
     ZoneScoped;
 
-    // Host-side state can outlive initialized_: a power release tears down only the device state.
+    // Host state can outlive initialized_, because a power release tears down only device state.
     if (data_collector_) {
         data_collector_->DumpData();
         data_collector_.reset();
@@ -416,7 +416,7 @@ void MetalContext::release_device_power_after_close() {
         return;
     }
     auto& cluster = get_cluster();
-    // Blackhole only: the KMD implements power votes only there, and a Galaxy keeps its GDDR PHY on regardless.
+    // Blackhole only: the KMD has power votes only there. Galaxy keeps the GDDR PHY on anyway.
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
         cluster.is_ubb_galaxy()) {
         return;
@@ -424,13 +424,13 @@ void MetalContext::release_device_power_after_close() {
     if (any_device_open(env_)) {
         return;
     }
-    // Debug and profiling tools keep state that callers read after a close, so keep the power while they are on.
+    // Debug and profiling tools are read after a close, so keep power while they are on.
     if (options.get_watcher_enabled() || options.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
         options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
         return;
     }
-    // The hook runs on the release thread. Nothing else uses this context's device state until then: initialize()
-    // cancels the release before it touches anything, and the destructor clears the hook.
+    // Runs on the release thread. initialize() cancels the release first and the destructor clears the hook, so
+    // nothing else uses the device state meanwhile.
     cluster.set_power_release_hook(this, [this] { return prepare_power_release(); });
     cluster.schedule_device_power_release(*delay_ms);
 }
@@ -439,8 +439,8 @@ bool MetalContext::prepare_power_release() {
     if (device_error_detected() || any_device_open(env_)) {
         return false;
     }
-    // A read of a gated tile hangs the NoC, so tear down the device state while the chips are still powered: it resets
-    // the cores and stops the debug servers. The next initialize() loads the firmware from scratch.
+    // Tear down while the chips are still powered: a read of a gated tile hangs the NoC. The next initialize() reloads
+    // the firmware.
     if (!teardown_device_state()) {
         log_warning(tt::LogMetal, "Not releasing device power: resetting the cores failed during close");
         return false;
@@ -606,8 +606,8 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 }
 
 MetalContext::~MetalContext() {
-    // Under the release lock: a scheduled release can't gate the chips while this teardown writes to them. It drops
-    // only the votes afterwards.
+    // Under the release lock, so a pending release can't gate the chips mid-teardown. A later release only drops the
+    // power votes.
     get_cluster().clear_power_release_hook(this, [this] { teardown(); });
     device_manager_.reset();
     if (env_owned_) {

@@ -182,11 +182,11 @@ public:
         bool minimal = false);
     void teardown();
 
-    // Call once a mesh has closed its devices. With no device open on this context's cluster, schedules releasing the
-    // chips' power after TT_METAL_RELEASE_POWER_ON_CLOSE seconds (Blackhole silicon): the release tears down the device
-    // state and drops the power votes, keeping host-side state. Opening a device first cancels it; the next
-    // initialize() after a release claims the power back. So after a close, only opening a device may use this
-    // context's device state (dispatch managers, firmware context, inspector): the release thread may tear it down.
+    // Call after a mesh closes its devices. If no device is open on this context's cluster, schedules a power release
+    // after TT_METAL_RELEASE_POWER_ON_CLOSE seconds (Blackhole silicon). The release tears down device state and drops
+    // the power votes; host state stays. Opening a device cancels it, and the next initialize() claims power back.
+    // After a close, only opening a device may touch this context's device state (dispatch managers, firmware
+    // context, inspector), since the release thread may tear it down.
     void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
@@ -265,10 +265,9 @@ private:
     // This updates cached dispatch/compute core allocations to match current dispatch mode
     void reinitialize_dispatch_managers();
     void teardown_dispatch_state();
-    // The part of teardown() that touches the chips. Returns false if resetting some chip's cores failed.
+    // The device half of teardown(). Returns false if a chip's cores failed to reset.
     bool teardown_device_state();
-    // The release hook: tears down the device state before a scheduled power release, or returns false to skip it.
-    // Runs on the release thread.
+    // Release hook, run on the release thread: tears down device state, or returns false to skip the release.
     bool prepare_power_release();
     // Whether any context on `env` has a device open.
     static bool any_device_open(const MetalEnv* env);

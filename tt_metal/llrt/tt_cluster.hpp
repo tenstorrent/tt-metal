@@ -431,17 +431,15 @@ public:
     // Call after link retraining to allow continued operation without restarting the process.
     void rediscover_ethernet_links();
 
-    // Drops this process's power vote (GDDR, Tensix, L2CPU) and AICLK on its PCIe chips; other processes' votes still
-    // count. Put the Tensix cores in reset first: a read of a gated tile hangs the NoC. Silicon only.
+    // Drops this process's power votes (GDDR, Tensix, L2CPU) and AICLK on its PCIe chips. Other processes' votes
+    // still count. Reset the Tensix cores first: a read of a gated tile hangs the NoC. Silicon only.
     void release_device_power();
-    // Undoes release_device_power(): cancels a scheduled release first, then claims power, waits for DRAM training and
-    // raises AICLK. No-op unless released.
+    // Cancels a pending release. After a release, claims power back, waits for DRAM training and raises AICLK.
     void claim_device_power();
     bool is_device_power_released() const { return device_power_released_; }
-    // Calls release_device_power() after `delay_ms` on a background thread, unless claim_device_power() or another
-    // schedule cancels it first; at once on this thread for 0. The hook set by set_power_release_hook() runs first,
-    // under the release lock, and can skip the release by returning false. The hook must not call back into the
-    // schedule, cancel or claim functions.
+    // Calls release_device_power() after `delay_ms` on a background thread (0: now, on this thread). A claim or
+    // another schedule cancels it. The hook from set_power_release_hook() runs first, under the release lock, and
+    // returns false to skip the release; it must not call the schedule, cancel or claim functions.
     void schedule_device_power_release(uint32_t delay_ms);
     // Cancels a scheduled release and waits for its thread.
     void cancel_device_power_release();
@@ -472,9 +470,8 @@ private:
     void apply_tdp_limit_override();
     // Here, not in MetalContext: the cluster outlives contexts, and the next one to open a device must claim power.
     std::atomic<bool> device_power_released_ = false;
-    // A scheduled release: the thread waits on the condition variable for the deadline or a cancel, then runs the hook
-    // and the release under power_release_mutex_. power_release_thread_mutex_ (taken first) serialises starting and
-    // joining the thread.
+    // The release thread waits for the deadline or a cancel, then runs the hook and the release under
+    // power_release_mutex_. power_release_thread_mutex_, taken first, guards starting and joining the thread.
     void run_power_release_locked();
     void schedule_device_power_release_locked(uint32_t delay_ms);
     void cancel_device_power_release_locked();

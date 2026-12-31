@@ -53,7 +53,7 @@ void MetalEnvImpl::prefork_check_all() {
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     for (auto* impl : s_registry_) {
         impl->check_use_count_zero();
-        // A scheduled power release runs on a thread the child wouldn't have, so stop it until after the fork.
+        // The child won't have the release thread, so pause a pending release across the fork.
         if (impl->cluster_) {
             impl->cluster_->suspend_device_power_release();
         }
@@ -98,7 +98,7 @@ MetalEnvImpl::~MetalEnvImpl() {
         std::lock_guard<std::mutex> lock(s_registry_mutex_);
         s_registry_.erase(this);
     }
-    // Nothing below should run with a release about to gate the chips.
+    // Cancel first, so no release gates the chips during the teardown below.
     if (cluster_) {
         cluster_->cancel_device_power_release();
     }
