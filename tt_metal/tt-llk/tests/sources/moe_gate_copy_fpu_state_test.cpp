@@ -71,26 +71,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_MATH
 
-#include "experimental/llk_math_deepseek_moe_gate_eltwise_binary.h"
-#include "experimental/llk_math_generalized_moe_gate_eltwise_binary.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_binary.h"
 
+#if defined(MOE_GATE_LLK_GENERALIZED)
+#include "experimental/llk_math_generalized_moe_gate_eltwise_binary.h"
+#elif defined(MOE_GATE_LLK_TTNN_DEEPSEEK)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "deepseek/moe/deepseek_moe_gate/device/kernel_includes/tt_llk/tt_llk_blackhole/llk_lib/llk_math_deepseek_moe_gate_eltwise_binary.h"
+#pragma GCC diagnostic pop
+#else
+#include "experimental/llk_math_deepseek_moe_gate_eltwise_binary.h"
+#endif
+
 static inline void run_gate_copy(const std::uint32_t num_faces)
 {
-    if constexpr (GENERALIZED_MOE_GATE)
-    {
-        _llk_math_generalized_moe_gate_eltwise_binary_init_<EltwiseBinaryType::ELWADD, GeneralizedMoeGateEltwiseBinaryMode::COPY, MATH_FIDELITY>(
-            num_faces, 0 /* acc_to_dest */);
-        _llk_math_generalized_moe_gate_eltwise_binary_<EltwiseBinaryType::ELWADD, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY>(num_faces, 0 /* dst_index */);
-    }
-    else
-    {
-        _llk_math_deepseek_moe_gate_eltwise_binary_init_<EltwiseBinaryType::ELWADD, DeepseekMoeGateEltwiseBinaryMode::COPY, MATH_FIDELITY>(
-            num_faces, 0 /* acc_to_dest */);
-        _llk_math_deepseek_moe_gate_eltwise_binary_<EltwiseBinaryType::ELWADD, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY>(
-            num_faces, 0 /* dst_index */, false /* clear_fp32_dst_acc */);
-    }
+#if defined(MOE_GATE_LLK_GENERALIZED)
+    _llk_math_generalized_moe_gate_eltwise_binary_init_<EltwiseBinaryType::ELWADD, GeneralizedMoeGateEltwiseBinaryMode::COPY, MATH_FIDELITY>(
+        num_faces, 0 /* acc_to_dest */);
+    _llk_math_generalized_moe_gate_eltwise_binary_<EltwiseBinaryType::ELWADD, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY>(num_faces, 0 /* dst_index */);
+#else
+    _llk_math_deepseek_moe_gate_eltwise_binary_init_<EltwiseBinaryType::ELWADD, DeepseekMoeGateEltwiseBinaryMode::COPY, MATH_FIDELITY>(
+        num_faces, 0 /* acc_to_dest */);
+    _llk_math_deepseek_moe_gate_eltwise_binary_<EltwiseBinaryType::ELWADD, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY>(
+        num_faces, 0 /* dst_index */, false /* clear_fp32_dst_acc */);
+#endif
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)

@@ -17,8 +17,8 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
-    GENERALIZED_MOE_GATE_LLK,
     MATH_FIDELITY,
+    MOE_GATE_LLK,
     NUM_FACES,
     TILE_COUNT,
 )
@@ -33,8 +33,8 @@ REPETITIONS = 16
 ACCUMULATE_VALUE = 1 + 41 / 128
 
 
-@parametrize(generalized=[False, True], num_faces=[1, 2, 4])
-def test_moe_gate_copy_fpu_state(generalized, num_faces):
+@parametrize(header=["DEEPSEEK", "GENERALIZED", "TTNN_DEEPSEEK"], num_faces=[1, 2, 4])
+def test_moe_gate_copy_fpu_state(header, num_faces):
     generator = torch.Generator().manual_seed(0)
 
     def operand():
@@ -46,7 +46,7 @@ def test_moe_gate_copy_fpu_state(generalized, num_faces):
         "sources/moe_gate_copy_fpu_state_test.cpp",
         FORMATS,
         templates=[
-            GENERALIZED_MOE_GATE_LLK(generalized),
+            MOE_GATE_LLK(header),
             MATH_FIDELITY(MathFidelity.HiFi4),
             DEST_SYNC(DestSync.Full),
         ],

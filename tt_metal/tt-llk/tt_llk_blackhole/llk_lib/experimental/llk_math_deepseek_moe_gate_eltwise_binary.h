@@ -35,7 +35,7 @@ inline constexpr hal::replay::BufferRange REPLAY_RELOAD {ckernel::math::replay_b
 
 // Replay range of the face copy: two MOVA2D and one stall. Without the stall, a copy that follows an fp32 DEST op can leave
 // some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op. The stall is an empirical fix, the root
-// cause is unknown: tt-metal#72127.
+// cause is unknown.
 inline constexpr hal::replay::BufferRange REPLAY_COPY {ckernel::math::replay_buf_offset, 3};
 
 // The two halves of a SrcA face into Dest.

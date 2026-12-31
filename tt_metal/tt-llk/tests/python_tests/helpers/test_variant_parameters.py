@@ -1969,13 +1969,13 @@ class DEEPSEEK_MOE_GATE(TemplateParameter):
 
 
 @dataclass
-class GENERALIZED_MOE_GATE_LLK(TemplateParameter):
-    """Select generalized_moe_gate's eltwise LLK over deepseek_moe_gate's."""
+class MOE_GATE_LLK(TemplateParameter):
+    """Select the eltwise LLK header: DEEPSEEK, GENERALIZED, or the ttnn op's own copy, TTNN_DEEPSEEK."""
 
-    generalized: bool = False
+    header: str = "DEEPSEEK"
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr bool GENERALIZED_MOE_GATE = {str(self.generalized).lower()};"
+        return f"#define MOE_GATE_LLK_{self.header}"
 
 
 @dataclass
