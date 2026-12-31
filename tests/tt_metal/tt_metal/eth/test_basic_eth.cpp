@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -907,6 +908,49 @@ TEST_F(BlackholeSingleCardFixture, EthFwStageKernelWhileKernelRuns) {
             }
         }
     }
+}
+
+// A kernel that never ends must not cost a chip reset: closing and opening the device brings its core back.
+TEST_F(BlackholeSingleCardFixture, ActiveEthCoreRecoversFromHungKernel) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    if (!MetalEnvAccessor(MetalContext::instance().get_env()).impl().get_rtoptions().get_enable_2_erisc_mode()) {
+        GTEST_SKIP() << "single-erisc mode";
+    }
+    const auto first_active_eth_core = [&]() -> std::optional<CoreCoord> {
+        const auto cores = device().impl().get_devices()[0]->get_active_ethernet_cores(true);
+        return cores.empty() ? std::nullopt : std::optional(*cores.begin());
+    };
+    const auto core = first_active_eth_core();
+    if (!core) {
+        GTEST_SKIP() << "no active ethernet core";
+    }
+    const auto launch = [&](const char* kernel_path) {
+        auto* chip = device().impl().get_devices()[0];
+        Program program = CreateProgram(device());
+        CreateKernel(program, kernel_path, *core, EthernetConfig{.noc = NOC::NOC_0});
+        slow_dispatch::LaunchProgramAsync(*chip, program, /*force_slow_dispatch=*/false);
+        return program;
+    };
+
+    launch("tests/tt_metal/tt_metal/test_kernels/misc/spin_forever_2_0.cpp");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto stage = [&] {
+        auto& env = MetalEnvAccessor(MetalContext::instance().get_env()).impl();
+        return read_eth_fw_stages(env, device().impl().get_devices()[0], *core, HalProgrammableCoreType::ACTIVE_ETH)[0];
+    };
+    while (stage() != STAGE_KERNEL && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(stage(), STAGE_KERNEL) << "the kernel never started";
+
+    devices_.clear();
+    id_to_device_.clear();
+    ASSERT_NO_THROW(create_devices());
+
+    ASSERT_EQ(first_active_eth_core(), core);
+    Program program = launch("tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp");
+    slow_dispatch::WaitProgramDone(*device().impl().get_devices()[0], program);
+    EXPECT_EQ(stage(), STAGE_APP_FW);
 }
 
 }  // namespace tt::tt_metal
