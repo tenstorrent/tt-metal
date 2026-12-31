@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <map>
@@ -224,7 +225,8 @@ inline tt::tt_metal::SemaphoreDescriptor make_semaphore_descriptor(
 // One core's share of the work, as handed out by for_each_core_with_work.
 struct CoreWork {
     tt::tt_metal::CoreCoord core;
-    uint32_t index;      // position in the walk: core == {index / num_cores_y, index % num_cores_y}
+    uint32_t index;      // position in the walk: core == {index / num_cores_y, index % num_cores_y}, or
+                         // WorkSplit::core_of(index) for a row-wise WorkSplit
     uint32_t num_units;  // rows, blocks or tiles this core processes
     uint32_t start;      // units handed to the cores before it
     bool in_group_1;     // which split_work_to_cores group the core is in; picks the per-group compute kernel
@@ -279,13 +281,56 @@ inline void for_each_core(uint32_t num_cores, uint32_t num_cores_y, Fn&& fn) {
     }
 }
 
+// Calls fn(core) for each core a kernel holds runtime args on, from the kernel's GetRuntimeArgs table. The table
+// spans the bounding box of the kernel's cores, and a core in it without work has no args. On a cache hit these are
+// the cores create_descriptor() planned, so override_runtime_arguments() finds them without running the planner again.
+template <typename KernelRuntimeArgs, typename Fn>
+inline void for_each_core_with_runtime_args(const KernelRuntimeArgs& runtime_args, Fn&& fn) {
+    for (size_t x = 0; x < runtime_args.size(); ++x) {
+        for (size_t y = 0; y < runtime_args[x].size(); ++y) {
+            if (runtime_args[x][y].size() > 0U) {
+                fn(tt::tt_metal::CoreCoord{x, y});
+            }
+        }
+    }
+}
+
+// One circular buffer of a program's CB plan; 0 tiles = not created. A factory that sizes its CBs from one plan,
+// creating them with push_cbs and checking the L1 fit with l1_bytes, cannot have the fit drift from the program.
+struct CbPlanEntry {
+    tt::CBIndex index;
+    tt::DataFormat format;
+    uint32_t tiles;
+};
+
+template <size_t N>
+inline uint64_t l1_bytes(const std::array<CbPlanEntry, N>& plan) {
+    uint64_t bytes = 0U;
+    for (const CbPlanEntry& cb : plan) {
+        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
+    }
+    return bytes;
+}
+
+template <size_t N>
+inline void push_cbs(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::CoreRangeSet& cores,
+    const std::array<CbPlanEntry, N>& plan) {
+    for (const CbPlanEntry& cb : plan) {
+        if (cb.tiles > 0U) {
+            desc.cbs.push_back(make_cb_descriptor(cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
+        }
+    }
+}
+
 // L1 bytes per core left for a program's buffers: the core's L1 below what the allocator reserves.
 inline uint64_t available_l1_bytes(const ttnn::distributed::MeshDevice& device) {
     return device.l1_size_per_core() - device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
 }
 
 /**
- * Arithmetic form of `tt::tt_metal::split_work_to_cores(grid, units)` with the default column-major walk, for
+ * Arithmetic form of `tt::tt_metal::split_work_to_cores(grid, units, row_wise)`, column-major by default, for
  * override_runtime_arguments() of descriptor factories, which keep no shared variables and must not rerun
  * split_work_to_cores on every cache hit (it builds CoreRangeSets: about +3 us per hit on 64 cores). The first
  * `units % num_cores` cores of the walk get one extra unit (group 1); with no remainder every core is in group 1.
@@ -293,17 +338,25 @@ inline uint64_t available_l1_bytes(const ttnn::distributed::MeshDevice& device) 
  */
 struct WorkSplit {
     uint32_t num_cores = 0U;          // cores with work: min(units, grid.x * grid.y)
-    uint32_t num_cores_y = 0U;        // grid.y: core i is {i / num_cores_y, i % num_cores_y}
+    uint32_t num_cores_y = 0U;        // grid.y: core i is {i / num_cores_y, i % num_cores_y} unless row_wise
     uint32_t num_group_1_cores = 0U;  // a prefix of the walk; all of it when the split is even
     uint32_t units_per_core_group_1 = 0U;
     uint32_t units_per_core_group_2 = 0U;  // 0 when there is no group 2
+    uint32_t num_cores_x = 0U;             // grid.x: core i is {i % num_cores_x, i / num_cores_x} when row_wise
+    bool row_wise = false;
 
     [[nodiscard]] bool has_group_2() const {
         return num_group_1_cores < num_cores;
     }
+
+    // Core i of the walk.
+    [[nodiscard]] tt::tt_metal::CoreCoord core_of(uint32_t i) const {
+        return row_wise ? tt::tt_metal::CoreCoord{i % num_cores_x, i / num_cores_x}
+                        : tt::tt_metal::CoreCoord{i / num_cores_y, i % num_cores_y};
+    }
 };
 
-inline WorkSplit compute_work_split(const tt::tt_metal::CoreCoord& grid, uint32_t units) {
+inline WorkSplit compute_work_split(const tt::tt_metal::CoreCoord& grid, uint32_t units, bool row_wise = false) {
     const tt::tt_metal::experimental::WorkSplitCounts counts =
         tt::tt_metal::experimental::split_work_to_cores_counts(static_cast<uint32_t>(grid.x * grid.y), units);
     return WorkSplit{
@@ -312,6 +365,8 @@ inline WorkSplit compute_work_split(const tt::tt_metal::CoreCoord& grid, uint32_
         .num_group_1_cores = counts.num_leading_cores,
         .units_per_core_group_1 = counts.units_per_leading_core,
         .units_per_core_group_2 = counts.units_per_trailing_core,
+        .num_cores_x = static_cast<uint32_t>(grid.x),
+        .row_wise = row_wise,
     };
 }
 
@@ -345,7 +400,7 @@ inline void for_each_core_with_work(const WorkSplit& split, Fn&& fn) {
     for (uint32_t i = 0; i < split.num_cores; ++i) {
         const bool in_group_1 = i < split.num_group_1_cores;
         const uint32_t num_units = in_group_1 ? split.units_per_core_group_1 : split.units_per_core_group_2;
-        fn(CoreWork{{i / split.num_cores_y, i % split.num_cores_y}, i, num_units, num_units_written, in_group_1});
+        fn(CoreWork{split.core_of(i), i, num_units, num_units_written, in_group_1});
         num_units_written += num_units;
     }
 }

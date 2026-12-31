@@ -52,7 +52,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
 
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
 
         // llk_unpack_A forbids acc_to_dest together with unpack_to_dest.
         _llk_unpack_A_init_<BROADCAST_TYPE, false, reuse_dest_type, unpack_to_dest>(
@@ -108,6 +113,9 @@ static_assert(
 
 // call_unary_sfpu_operation's own fill_const_value default; passed only to reach vector_mode.
 constexpr float FILL_CONST_VALUE = 5.0f;
+
+// Dest tile an out-of-place run (SFPU_INPUT_OFFSET != 0) writes.
+constexpr std::uint32_t OUT_OF_PLACE_TILE = 2;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -236,6 +244,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                             block_tile, formats.math, formats.math);
 
+                        // Out of place, the op runs once, when the whole block is in Dest.
+                        if (SFPU_INPUT_OFFSET != 0 && block_tile != block_tiles - 1)
+                        {
+                            continue;
+                        }
+
                         test_utils::call_unary_sfpu_operation<
                             dest_sync,
                             is_fp32_dest_acc_en,
@@ -248,7 +262,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
+                            FUSED_SORT>(SFPU_INPUT_OFFSET == 0 ? block_tile : OUT_OF_PLACE_TILE, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
 
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -282,7 +296,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces);
 
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
 
         PROFILER_SYNC();

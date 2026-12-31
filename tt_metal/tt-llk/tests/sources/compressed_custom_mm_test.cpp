@@ -119,10 +119,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src, // SrcB <- in0 (partial tile, bf16)
             formats.unpack_B_dst,
             formats.unpack_A_dst,
-            FACE_R_DIM,
-            in0_face_r_dim, // in0 partial-tile face row dim (rows in {1, 2, 4, 8})
-            num_faces_B /* unpA_num_faces: in1, a full 4-face tile */,
-            num_faces_A /* unpB_num_faces: in0, only the top two faces */,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces_B),
+            ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces_A),
             TILE_SIZE_UNPACK_B,  // SrcA tile size (in1)
             TILE_SIZE_UNPACK_A); // SrcB tile size (in0)
 
@@ -256,8 +254,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // 32x32 tiles, so only the top in0_face_r_dim rows of each face carry the result and the rest is whatever DEST
         // held.
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_face_r_dim, TILE_C_DIM, num_faces, true /* partial_face */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, in0_face_r_dim, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces), true /* partial_face */);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
+            formats.pack_dst, ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces));
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_pack_custom_mm_init_<dest_layout>(formats.pack_src);
         PROFILER_SYNC();

@@ -2,16 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ranks of the current context that take part in a save or load: this process's rank and world rank, and the
-group a ``ranks=`` list names. ``_coordinator`` forms the group's communicator from them, and ``_train_state`` numbers
-per-rank state by the position in that group."""
+"""The ranks of the current context that take part in a collective checkpoint operation: this process's rank and world
+rank, and the group a ``ranks=`` list names. ``_coordinator`` forms the group's communicator from them, and
+``_train_state`` numbers per-rank state by the position in that group."""
 
 from __future__ import annotations
 
-import operator
-from collections.abc import Sequence
+from collections.abc import Sequence, Set as AbstractSet
 
 import ttnn
+
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
 
 
 def context_rank_and_size() -> tuple[int, int]:
@@ -41,18 +42,20 @@ def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[in
     of the context. Raises a ``TypeError`` or ``ValueError`` without sending any message."""
     if ranks is None:
         return tuple(range(size))
-    if isinstance(ranks, (str, bytes)):
+    if isinstance(ranks, (*NON_SEQ_ITERABLES, AbstractSet)):
         raise TypeError(f"ranks must be a list of ranks, not {type(ranks).__name__}")
+    if not isinstance(ranks, Sequence):
+        raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}")
     try:
-        members = tuple(operator.index(r) for r in ranks)
+        members = tuple(validate_int_arg(r, "rank") for r in ranks)
     except TypeError:
         raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}") from None
     if not members:
-        raise ValueError("ranks is empty; it lists the ranks that save or load, this one among them")
+        raise ValueError("ranks is empty; it lists the ranks that take part, this one among them")
     if any(b <= a for a, b in zip(members, members[1:])):
         raise ValueError(f"ranks must be sorted and without duplicates, got {list(members)}")
     if members[0] < 0 or members[-1] >= size:
         raise ValueError(f"ranks {list(members)} are not all ranks of the current context, 0 to {size - 1}")
     if rank not in members:
-        raise ValueError(f"rank {rank} is not in ranks {list(members)}: only the listed ranks call save and load")
+        raise ValueError(f"rank {rank} is not in ranks {list(members)}: only the listed ranks call it")
     return members

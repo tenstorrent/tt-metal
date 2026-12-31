@@ -298,8 +298,9 @@ struct MatmulFusedOpSignaler {
     bool is_llama_reduce_scatter() const;
     bool is_llama_all_gather() const;
 
+    // curr_worker_core is the worker's logical core, as stored in matmul_worker_cores.
     void push_matmul_fused_op_rt_args(
-        std::vector<uint32_t>& out_rt_args, uint32_t curr_worker_in0_idx, uint32_t curr_worker_in1_idx);
+        std::vector<uint32_t>& out_rt_args, const tt::tt_metal::CoreCoord& curr_worker_core);
     void push_matmul_fused_op_rt_args(std::vector<uint32_t>& out_rt_args, bool use_in1_offset);
 };
 

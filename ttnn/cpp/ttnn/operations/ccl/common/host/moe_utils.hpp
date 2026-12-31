@@ -6,6 +6,7 @@
 #include "ttnn/distributed/types.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace ttnn::operations::ccl::common {
@@ -28,6 +29,14 @@ std::string stringify(const T& vec) {
 }
 
 uint32_t get_linearized_index(const ttnn::MeshCoordinate& mesh_coordinate, const ttnn::MeshDeviceView& mesh_view);
+
+// The fabric targets of the routes from `self` to `peers`, in order, resolved like legacy
+// append_fabric_connection_rt_args: on a 2D fabric the peer itself, on a 1D fabric the first of N, S, E, W, Z in which
+// the peer is an immediate neighbour.
+tt::tt_metal::experimental::FabricTargets get_fabric_targets(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    const std::vector<tt::tt_fabric::FabricNodeId>& peers);
 
 size_t get_num_links(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, std::optional<size_t> cluster_axis = std::nullopt);

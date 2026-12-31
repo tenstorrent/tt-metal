@@ -4,7 +4,7 @@
 import pytest
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
     ApproximationMode,
     DestSync,
     MathOperation,
@@ -27,7 +27,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     approx_mode=[ApproximationMode.No],
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )

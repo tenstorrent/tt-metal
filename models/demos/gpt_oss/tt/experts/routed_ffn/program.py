@@ -25,11 +25,6 @@ READER_KERNEL = KERNEL_DIR / "dataflow" / "unified_routed_expert_ffn_reader.cpp"
 WRITER_KERNEL = KERNEL_DIR / "dataflow" / "unified_routed_expert_ffn_writer.cpp"
 COMPUTE_KERNEL = KERNEL_DIR / "compute" / "fused_swiglu.cpp"
 
-# tensor_accessor::ArgConfig::IsDram: TensorAccessorArgs::create_dram_interleaved()'s compile-time args are
-# [IsDram, aligned page size 0] (no buffer). The table-addressed weight roles use it: only the bank base address of each
-# source is read through the accessor.
-_DRAM_INTERLEAVED_NO_BUFFER = [2, 0]
-
 
 def _accessor(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -152,10 +147,13 @@ def build(p, device, t, writer_mcasts_in1):
         t.x_rows,  # 38 x_buffer->num_pages()
         t.x_row_index_len,  # 39
     ]
+    # The table-addressed weight roles need a DRAM-interleaved accessor only for each source's bank base addresses, so
+    # its page size is unused. The sources may be sharded; x is always DRAM-interleaved (op.py _validate).
+    weight_source_accessor = _accessor(t.x)
     reader_ct += _accessor(t.x)
-    reader_ct += _DRAM_INTERLEAVED_NO_BUFFER  # gate
-    reader_ct += _DRAM_INTERLEAVED_NO_BUFFER  # up
-    reader_ct += _DRAM_INTERLEAVED_NO_BUFFER  # down
+    reader_ct += weight_source_accessor  # gate
+    reader_ct += weight_source_accessor  # up
+    reader_ct += weight_source_accessor  # down
     reader_ct += _accessor(t.counts)
     reader_ct += _accessor(t.idx)
     reader_ct += _accessor(t.start)
@@ -211,8 +209,8 @@ def build(p, device, t, writer_mcasts_in1):
     ]
     writer_ct += _accessor(t.out)
     writer_ct += _accessor(t.start)
-    writer_ct += _DRAM_INTERLEAVED_NO_BUFFER  # up
-    writer_ct += _DRAM_INTERLEAVED_NO_BUFFER  # down
+    writer_ct += weight_source_accessor  # up
+    writer_ct += weight_source_accessor  # down
     writer_ct += [t.gate_up_k_stride, t.down_k_stride, P.CB_PAGES_WRITER, t.gu_bank_bytes, t.up_bank_bytes]
     writer_ct += [t.d_bank_bytes]
     writer_ct += _accessor(t.pages)

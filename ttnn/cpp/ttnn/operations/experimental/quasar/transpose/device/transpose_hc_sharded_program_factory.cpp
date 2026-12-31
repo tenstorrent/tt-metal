@@ -26,8 +26,7 @@ namespace ttnn::prim::qsr {
 namespace {
 
 std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_runtime_args_hc_rm_sharded(
-    const Tensor& input_tensor, const std::vector<CoreCoord>& cores) {
-    const uint32_t num_cores = cores.size();
+    const Tensor& input_tensor, uint32_t num_cores) {
     auto input_shape = input_tensor.padded_shape();
 
     uint32_t H = input_shape[2], C = input_shape[1];
@@ -35,28 +34,13 @@ std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_runtime
     auto shard_spec = input_tensor.shard_spec().value();
     uint32_t shard_height = shard_spec.shape[0];
 
-    MeshDevice* device = input_tensor.device();
-
     std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> ret_val(num_cores);
-
-    // Per-shard physical NoC coordinates, indexed by shard id (the real cores of the shard grid, in shard order).
-    std::vector<uint32_t> shard_noc_x, shard_noc_y;
-    shard_noc_x.reserve(num_cores);
-    shard_noc_y.reserve(num_cores);
-    for (const auto& core : cores) {
-        auto physical_core = device->worker_core_from_logical_core(core);
-        shard_noc_x.push_back(physical_core.x);
-        shard_noc_y.push_back(physical_core.y);
-    }
 
     uint32_t curr_c = 0, curr_h = 0, curr_n = 0;
     for (uint32_t i = 0, curr_sticks_read = 0; i < num_cores; i++) {
         uint32_t num_sticks_per_core = shard_height;
 
         std::vector<uint32_t> reader_runtime_args = {num_sticks_per_core, curr_sticks_read, curr_c, curr_h, curr_n};
-        reader_runtime_args.insert(reader_runtime_args.end(), shard_noc_x.begin(), shard_noc_x.end());
-        reader_runtime_args.insert(reader_runtime_args.end(), shard_noc_y.begin(), shard_noc_y.end());
-
         std::vector<uint32_t> writer_runtime_args;
 
         ret_val[i] = {reader_runtime_args, writer_runtime_args};
@@ -339,13 +323,13 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
 
     // Per-core args from the legacy helpers (host logic unchanged). The generic path returns empty
     // writer args (legacy `KernelHandle writer_kernel_id{}`); the special case splits across reader +
-    // writer. The variable-length NoC-coordinate / stick-offset lists become positional runtime
-    // varargs; the leading scalars become named runtime args.
+    // writer. The leading scalars become named runtime args; the special case's variable-length
+    // NoC-coordinate / stick-offset lists become positional runtime varargs.
     std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> all_runtime_args;
     if (is_special_case) {
         all_runtime_args = get_runtime_args_hc_rm_sharded_special_case(input_tensor, shard_cores);
     } else {
-        all_runtime_args = get_runtime_args_hc_rm_sharded(input_tensor, shard_cores);
+        all_runtime_args = get_runtime_args_hc_rm_sharded(input_tensor, num_cores);
     }
 
     // Map flat shard index -> node using the real shard-grid cores.
@@ -451,8 +435,9 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
         run_args.kernel_run_args = {std::move(reader_run), std::move(writer_run)};
     } else {
         // Generic path: a single reader gathers every output stick via NoC. As the only kernel it would self-loop a
-        // DFB on each shard, which Gen2 rejects, so it reaches both shards through tensor bindings. The per-shard
-        // physical x/y NoC coordinates are uniform-length varargs (2 * num_cores).
+        // DFB on each shard, which Gen2 rejects, so it reaches both shards through tensor bindings. Every core
+        // may read from any shard, so all of them share one table of the shard cores' physical NoC coordinates, sent
+        // as common varargs and indexed by shard id: num_cores x values, then num_cores y values.
         KernelSpec reader_spec{
             .unique_id = READER_KERNEL,
             .source = std::filesystem::path{READER_PATH},
@@ -465,9 +450,16 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
                 {.runtime_arg_names = {"num_sticks_per_core", "start_id", "curr_c", "curr_h", "curr_n"}},
             .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
         };
-        reader_spec.advanced_options.num_runtime_varargs = 2 * num_cores;
+        reader_spec.advanced_options.num_common_runtime_varargs = 2 * num_cores;
 
         KernelRunArgs reader_run{.kernel = READER_KERNEL};
+        auto& shard_noc_xy = reader_run.advanced_options.common_runtime_varargs;
+        shard_noc_xy.resize(2 * num_cores);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const auto physical_core = input_tensor.device()->worker_core_from_logical_core(shard_cores[i]);
+            shard_noc_xy[i] = physical_core.x;
+            shard_noc_xy[num_cores + i] = physical_core.y;
+        }
         for (uint32_t i = 0; i < num_cores; ++i) {
             const NodeCoord node = node_for_index(i);
             const auto& r = all_runtime_args[i].first;
@@ -482,7 +474,6 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
                     {"curr_h", r[3]},
                     {"curr_n", r[4]},
                 });
-            reader_run.advanced_options.runtime_varargs[node] = std::vector<uint32_t>(r.begin() + 5, r.end());
         }
 
         kernels.push_back(std::move(reader_spec));

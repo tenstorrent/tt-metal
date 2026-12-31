@@ -120,6 +120,39 @@ void validate_integer_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_c
     }
 }
 
+namespace {
+
+bool unary_op_requires_integer_dtype(UnaryOpType op_type) {
+    switch (op_type) {
+        case UnaryOpType::BITWISE_NOT:
+        case UnaryOpType::BITWISE_AND:
+        case UnaryOpType::BITWISE_OR:
+        case UnaryOpType::BITWISE_XOR:
+        case UnaryOpType::LEFT_SHIFT:
+        case UnaryOpType::RIGHT_SHIFT: return true;
+        default: return false;
+    }
+}
+
+void validate_float_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype) {
+    if (is_integer_dtype(input_dtype)) {
+        return;
+    }
+    // The original dtype applies only to operations before the first typecast.
+    for (const auto& op : op_chain) {
+        if (op.type() == UnaryOpType::TYPECAST) {
+            break;
+        }
+        TT_FATAL(
+            !unary_op_requires_integer_dtype(op.type()),
+            "Unary: {} requires an integer input dtype, got {}",
+            op.type(),
+            input_dtype);
+    }
+}
+
+}  // namespace
+
 ttsl::hash::hash_t UnaryDeviceOperation::operation_attributes_t::to_hash() const {
     // Params are embedded bit-for-bit in kernel defines, but std::hash<float> equates +0.0 and -0.0. Those the
     // compute kernel reads as runtime args are left out, so a new value reuses the program.
@@ -188,6 +221,7 @@ void UnaryDeviceOperation::validate_on_program_cache_miss(
     }
 
     validate_integer_input_dtype(args.op_chain, input_tensor.dtype());
+    validate_float_input_dtype(args.op_chain, input_tensor.dtype());
 
     // The compute kernel and its scalar runtime args come from op_chain[0] alone, and dedicated kernels
     // hard-code their op and never expand SFPU_OP_CHAIN_0, while those same ops emit an empty init/func
@@ -474,7 +508,9 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
         src_shard_vol,
         dst_shard_vol,
         // The DRAM read flow selects kernel defines, dataflow buffers and semaphores.
-        get_dram_read_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid).flow);
+        get_dram_read_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid).flow,
+        // The thread count selects kernel threads, defines and dataflow buffer depths.
+        keeps_one_thread(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid));
 }
 
 bool UnaryDeviceOperation::skip_launch(

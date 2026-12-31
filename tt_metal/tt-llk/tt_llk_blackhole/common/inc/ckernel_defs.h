@@ -163,6 +163,46 @@ inline constexpr std::uint32_t masked_data_format(std::uint32_t data_format)
     return data_format & DATA_FORMAT_CONFIG_MASK;
 }
 
+// Low bits that tell the formats a CB can hold apart. One bit wider than the hardware field, see DATA_FORMAT_CONFIG_MASK.
+constexpr std::uint32_t DATA_FORMAT_ENCODING_MASK = 0x1F;
+
+// Set of data formats, one bit per DATA_FORMAT_ENCODING_MASK encoding. Skips the Invalid entries of unconfigured CBs.
+// Lets a caller that knows which formats a kernel uses fold the branches for the others.
+constexpr std::uint32_t ANY_DATA_FORMAT = 0xFFFFFFFF;
+
+template <typename T, std::size_t N>
+constexpr std::uint32_t data_format_set(const T (&formats)[N])
+{
+    std::uint32_t set = 0;
+    for (const T format : formats)
+    {
+        if (static_cast<std::uint32_t>(format) != to_underlying(DataFormat::Invalid))
+        {
+            set |= 1u << (static_cast<std::uint32_t>(format) & DATA_FORMAT_ENCODING_MASK);
+        }
+    }
+    return set;
+}
+
+// True when the set may hold a format that satisfies the predicate.
+template <typename Predicate>
+constexpr bool may_contain_format(const std::uint32_t set, const Predicate predicate)
+{
+    for (std::uint32_t format = 0; format <= DATA_FORMAT_ENCODING_MASK; format++)
+    {
+        if (((set >> format) & 1) && predicate(format))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr bool may_contain_format(const std::uint32_t set, const DataFormat format)
+{
+    return (set >> (to_underlying(format) & DATA_FORMAT_ENCODING_MASK)) & 1;
+}
+
 constexpr std::uint32_t GET_L1_HEADERLESS_TILE_SIZE(std::uint32_t format)
 {
     switch (masked_data_format(format))
@@ -401,7 +441,59 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // Fused GLU / MoE-gate kernels with a Blackhole kernel only (clamped_silu_glu.h, situ_glu.h,
+    // moe_gate_sqrt_softplus.h): the harness dispatches them on Blackhole.
+    CLAMPED_SILU_GLU                = 65,
+    SITU_GLU                        = 66,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS = 67,
+    // Fused BF16 backward kernels (<op>_bw_tile): x in Dest tile idst, grad in idst + 1, result in place.
+    // Numbered from 100, clear of the out-of-order SILU_GLU (64) and GEGLU_TANH (63) above: an aliased
+    // value would make the harness dispatch that op as a backward kernel.
+    ABS_BW          = 100,
+    ACOS_BW         = 101,
+    ASIN_BW         = 102,
+    ASINH_BW        = 103,
+    ATANH_BW        = 104,
+    COSH_BW         = 105,
+    ELU_BW          = 106,
+    ERF_BW          = 107,
+    ERFINV_BW       = 108,
+    EXP2_BW         = 109,
+    EXPM1_BW        = 110,
+    HARDSHRINK_BW   = 111,
+    HARDSIGMOID_BW  = 112,
+    HARDSWISH_BW    = 113,
+    HARDTANH_BW     = 114,
+    LEAKY_RELU_BW   = 115,
+    LOG_BW          = 116,
+    LOG10_BW        = 117,
+    LOG1P_BW        = 118,
+    LOG2_BW         = 119,
+    LOG_SIGMOID_BW  = 120,
+    LOGIT_BW        = 121,
+    MULTIGAMMALN_BW = 122,
+    RECIPROCAL_BW   = 123,
+    RELU_BW         = 124,
+    RELU6_BW        = 125,
+    RSQRT_BW        = 126,
+    SELU_BW         = 127,
+    SIGMOID_BW      = 128,
+    SILU_BW         = 129,
+    SINH_BW         = 130,
+    SOFTPLUS_BW     = 131,
+    SOFTSHRINK_BW   = 132,
+    SQRT_BW         = 133,
+    SQUARE_BW       = 134,
+    TANH_BW         = 135,
 };
+
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::SILU_GLU) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::GEGLU_TANH) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::FLOAT_TO_INT32_POSITIVE),
+    "The <op>_bw BinaryOp block must not overlap the other explicitly numbered entries");
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::TANH_BW) - static_cast<std::uint8_t>(BinaryOp::ABS_BW) == 35, "The <op>_bw BinaryOp block is contiguous (36 entries)");
 
 enum class PackMode : std::uint8_t
 {

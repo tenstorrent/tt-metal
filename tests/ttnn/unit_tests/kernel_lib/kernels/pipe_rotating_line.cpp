@@ -59,9 +59,10 @@ void kernel_main() {
     const bool can_receive = mc.can_receive();
 
     // Both faces built ONCE and reused every round: on its own round the core sends, on the others it
-    // receives — over the SAME data_ready cell. (Rotating, so the pipe resets that cell to INVALID after
-    // each broadcast; without that the next receive would return on this core's own stale VALID.) The
-    // faces are optional because a core may hold only one role, and the pipes are not default-constructible.
+    // receives — over the SAME data_ready cell. (Rotating, so the pipe sends VALID from a separate signal
+    // source and leaves that cell INVALID after each broadcast; otherwise the next receive would return on
+    // this core's own stale VALID.) The faces are optional because a core may hold only one role, and the pipes are not
+    // default-constructible.
     using SendPipe = decltype(mc.sender(noc));
     using ReceivePipe = decltype(mc.receiver(noc));
     std::optional<SendPipe> send_pipe;
