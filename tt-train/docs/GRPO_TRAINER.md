@@ -878,26 +878,55 @@ of `GRPOTrainer` and lives in the sampler / its example doc.
 ## Checkpointing
 
 When `checkpointing=True`, the trainer saves a full checkpoint every
-`checkpoint_interval` optimizer steps into `output_dir/checkpoints/grpo_step_{step}/`.
+`checkpoint_interval` optimizer steps into `output_dir/checkpoints/grpo_step_{step}/`
+(via `GRPOTrainer.save_checkpoint(path)` / `load_checkpoint(path)` and optional
+`checkpoint_saver` / `checkpoint_loader` hooks).
+
+`GRPOConfig.checkpoint_format` selects the format:
+
+- `"dcp"` (default): distributed checkpointing via `ttml.trainers.DcpCheckpointing`
+  into `<ckpt_dir>/state/` (one safetensors file per device plus `index.json` and
+  `header.json`, saving model parameters — `trainable_only=True` for LoRA — AdamW
+  optimizer moments, LR scheduler state, rollout prompt cursor, and all RNG states).
+  Under multi-rank MPI backends (`ttt_remote_sync` / `ttt_remote_async`), DCP runs
+  with `ranks=[0]` so trainer rank 0 checkpoints without blocking on rank 1.
+- `"legacy"`: single-file `<ckpt_dir>/checkpoint.pkl` via `ttml.checkpointing.save_checkpoint`.
 
 Each checkpoint directory contains:
 
-| File | Contents | Source |
-|------|----------|--------|
-| `checkpoint.pkl` | Model parameters and optimizer state; header: `global_step`, `learning_rate` (the LR the step trained at), `rng` (Python, NumPy, PyTorch RNG states), `grpo_config` | `ttml.checkpointing.save_checkpoint` |
+| File / Directory | Contents | Source |
+|------------------|----------|--------|
+| `state/` (default `"dcp"`) | Per-device safetensors shards, `index.json`, and `header.json` (`step`, `tt_metal_version`, `global_step`, `learning_rate`, `model_source`, `peft_enabled`, `grpo_config`, scheduler/cursor/RNG train state) | `ttml.trainers.DcpCheckpointing` |
+| `checkpoint.pkl` (`"legacy"` only) | Model parameters and optimizer state; header: `global_step`, `learning_rate`, `rng`, `grpo_config` | `ttml.checkpointing.save_checkpoint` |
+| `peft_adapter/` (LoRA only, when `export_peft_on_checkpoint=True`) | HuggingFace PEFT adapter (`adapter_model.safetensors`, `adapter_config.json`) | `GRPOTrainer.export_peft` |
 | `config.json` | HuggingFace model configuration | `AutoConfig.from_pretrained(model_source)` |
 | `tokenizer_config.json` | Tokenizer configuration | `tokenizer.save_pretrained()` |
 | `tokenizer.json` | Full tokenizer (vocabulary, merges, etc.) | `tokenizer.save_pretrained()` |
 | `generation_config.json` | Generation parameters (temperature, max tokens, special token IDs) | Built from `GRPOConfig` and tokenizer |
 | `timestamp.txt` | UTC timestamp of when the checkpoint was saved | `datetime.now(timezone.utc)` |
 
-To start from a checkpoint's weights, point `model_source` at the checkpoint
-directory (it contains `checkpoint.pkl` and the tokenizer files). A
-`model.safetensors` with ttml parameter names (the old GRPO checkpoint format)
-raises `ValueError`, and a HuggingFace source must provide every model weight.
-Only the weights are loaded, each in the dtype its parameter is stored in, so with
-the same `precision` block fp32 master weights resume bit for bit: the optimizer
-starts fresh and the LR schedule restarts at step 0. The checkpoint directory must hold `config.json`;
+### Exact Resume (`resume_from_checkpoint`)
+
+Set `GRPOConfig.resume_from_checkpoint` to either `"latest"` (finds the newest
+complete DCP checkpoint under `<output_dir>/checkpoints/`, or starts fresh if none
+exist yet) or an explicit checkpoint directory path. Exact resume restores model
+weights, AdamW moments, LR scheduler state, rollout prompt cursor, RNG states, and
+truncates any post-checkpoint rows from `grpo_metrics.csv`. Requirements:
+
+- `checkpoint_format="dcp"` (legacy pickle checkpoints do not support exact resume).
+- When `num_iterations > 1`, `checkpoint_interval` must be a multiple of
+  `num_iterations` so checkpoints land on prompt-batch boundaries.
+- Not yet supported on `rollout_backend="ttt_remote_async"` (rank-1 prompt cursor
+  restore is not wired).
+
+To start a fresh run from a checkpoint's weights only, point `model_source` at a
+checkpoint directory containing either `state/` (DCP) or `checkpoint.pkl` (legacy)
+alongside `config.json` and the tokenizer files. A `model.safetensors` with ttml
+parameter names (the old GRPO checkpoint format) raises `ValueError`, and a
+HuggingFace source must provide every model weight. Only the weights are loaded,
+each in the dtype its parameter is stored in, so with the same `precision` block
+fp32 master weights resume bit for bit: the optimizer starts fresh and the LR
+schedule restarts at step 0. The checkpoint directory must hold `config.json`;
 `save_checkpoint` writes it from `model_source`. If that write fails,
 `save_checkpoint` only logs a warning, and the checkpoint cannot be resumed.
 

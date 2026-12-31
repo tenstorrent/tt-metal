@@ -16,6 +16,7 @@ import logging
 import math
 import random
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
@@ -44,6 +45,14 @@ from ttml.modules import RunMode
 from ttml.modules.lora import LoraBlocks, LoraConfig, LoraModel
 
 from ..callback import TrainerCallback
+from .dcp_io import (
+    _write_checkpoint_sidecars,
+    find_latest_grpo_checkpoint,
+    load_dcp_checkpoint,
+    resolve_dcp_ranks,
+    resolve_state_dir,
+    save_dcp_checkpoint,
+)
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
 from .peft_export import export_peft_adapter
@@ -508,6 +517,14 @@ class GRPOConfig:
     # When True (default) and peft_config is enabled, each trainer checkpoint also writes a HuggingFace PEFT
     # adapter directory at ``<ckpt_dir>/peft_adapter``.
     export_peft_on_checkpoint: bool = True
+    # Checkpoint format for trainer checkpoints:
+    #   "dcp"    -> distributed checkpointing (``ttml.distributed_checkpointing``) into ``<ckpt_dir>/state/``
+    #               saving model (trainable-only for LoRA), optimizer, LR scheduler, prompt cursor, and RNGs.
+    #   "legacy" -> legacy single-file ``checkpoint.pkl`` via ``ttml.checkpointing``.
+    checkpoint_format: str = "dcp"
+    # Optional path to a GRPO DCP checkpoint directory to resume from, or ``"latest"`` to resume from the
+    # newest complete checkpoint under ``<output_dir>/checkpoints/grpo_step_*``.
+    resume_from_checkpoint: Optional[str] = None
 
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
@@ -561,6 +578,46 @@ class GRPOConfig:
             raise ValueError(
                 f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be < "
                 f"'ratio_mask_max' ({self.ratio_mask_max})."
+            )
+
+        _allowed_ckpt_formats = {"dcp", "legacy"}
+        if not isinstance(self.checkpoint_format, str) or self.checkpoint_format not in _allowed_ckpt_formats:
+            raise ValueError(
+                f"grpo_config: 'checkpoint_format' must be one of {sorted(_allowed_ckpt_formats)} "
+                f"(got {self.checkpoint_format!r})."
+            )
+        if self.resume_from_checkpoint is not None:
+            if not isinstance(self.resume_from_checkpoint, str):
+                raise TypeError(
+                    f"grpo_config: 'resume_from_checkpoint' must be a str or None, "
+                    f"got {type(self.resume_from_checkpoint).__name__}."
+                )
+            stripped_resume = self.resume_from_checkpoint.strip()
+            if not stripped_resume:
+                raise ValueError("grpo_config: 'resume_from_checkpoint' must be a non-empty path or 'latest'.")
+            self.resume_from_checkpoint = stripped_resume
+            if self.checkpoint_format != "dcp":
+                raise ValueError(
+                    "grpo_config: 'resume_from_checkpoint' requires checkpoint_format='dcp' "
+                    f"(got checkpoint_format={self.checkpoint_format!r})."
+                )
+            if self.resume_from_checkpoint == "latest" and not str(self.output_dir or "").strip():
+                raise ValueError("grpo_config: resume_from_checkpoint='latest' requires a non-empty 'output_dir'.")
+            if self.rollout_backend == "ttt_remote_async":
+                raise ValueError(
+                    "grpo_config: 'resume_from_checkpoint' is not yet supported with "
+                    "rollout_backend='ttt_remote_async' (rank-1 prompt cursor restore is not wired)."
+                )
+        if (
+            self.checkpointing
+            and self.checkpoint_format == "dcp"
+            and self.num_iterations > 1
+            and self.checkpoint_interval % self.num_iterations != 0
+        ):
+            raise ValueError(
+                f"grpo_config: with checkpoint_format='dcp' and num_iterations={self.num_iterations}, "
+                f"'checkpoint_interval' ({self.checkpoint_interval}) must be a multiple of 'num_iterations' "
+                "so checkpoints land on prompt-batch boundaries."
             )
 
         # num_generations is the GRPO group size: each prompt must produce at least
@@ -1043,6 +1100,38 @@ class GRPOMonitor(TrainerCallback):
 
         if self._csv_path is not None:
             os.makedirs(self._output_dir, exist_ok=True)
+            resumed_step = int(getattr(trainer, "global_step", 0) or 0)
+            if resumed_step > 0 and os.path.isfile(self._csv_path):
+                with open(self._csv_path, mode="r", newline="") as f:
+                    rows = list(csv.reader(f))
+                if rows:
+                    header_row = rows[0]
+                    self._columns = list(header_row)
+                    step_idx = header_row.index("step") if "step" in header_row else None
+                    if step_idx is not None:
+                        kept = [header_row]
+                        truncated = False
+                        for r in rows[1:]:
+                            if step_idx < len(r):
+                                try:
+                                    if int(float(r[step_idx])) > resumed_step:
+                                        truncated = True
+                                        continue
+                                except ValueError:
+                                    pass
+                            kept.append(r)
+                        if truncated:
+                            tmp_fd, tmp_path = tempfile.mkstemp(
+                                dir=self._output_dir, prefix=".grpo_metrics_", suffix=".tmp"
+                            )
+                            try:
+                                with os.fdopen(tmp_fd, mode="w", newline="") as out_f:
+                                    csv.writer(out_f).writerows(kept)
+                                os.replace(tmp_path, self._csv_path)
+                            except BaseException:
+                                if os.path.exists(tmp_path):
+                                    os.unlink(tmp_path)
+                                raise
 
         if self._report_to == "wandb":
             self._start_wandb(trainer)
@@ -1679,9 +1768,31 @@ def save_checkpoint(
     optimizer: Any = None,
     model_source: Optional[str] = None,
     learning_rate: Optional[float] = None,
+    *,
+    lr_scheduler: Any = None,
+    rollout_batch_source: Any = None,
+    ckpt_dir: Optional[str | os.PathLike] = None,
 ) -> None:
-    ckpt_dir = os.path.join(output_dir, "checkpoints", f"grpo_step_{step}")
-    os.makedirs(ckpt_dir, exist_ok=True)
+    if grpo_config is not None and getattr(grpo_config, "checkpoint_format", "dcp") == "dcp":
+        save_dcp_checkpoint(
+            model,
+            step,
+            output_dir,
+            tokenizer=tokenizer,
+            grpo_config=grpo_config,
+            optimizer=optimizer,
+            lr_scheduler=lr_scheduler,
+            rollout_batch_source=rollout_batch_source,
+            model_source=model_source,
+            learning_rate=learning_rate,
+            ckpt_dir=ckpt_dir,
+        )
+        return
+
+    target_dir = (
+        os.fspath(ckpt_dir) if ckpt_dir is not None else os.path.join(output_dir, "checkpoints", f"grpo_step_{step}")
+    )
+    os.makedirs(target_dir, exist_ok=True)
 
     header = {
         "global_step": step,
@@ -1690,34 +1801,15 @@ def save_checkpoint(
         "grpo_config": asdict(grpo_config) if grpo_config is not None else None,
     }
     checkpointing.save_checkpoint(
-        os.path.join(ckpt_dir, CHECKPOINT_FILE), header=header, model_params=model.parameters(), optimizer=optimizer
+        os.path.join(target_dir, CHECKPOINT_FILE), header=header, model_params=model.parameters(), optimizer=optimizer
     )
 
-    if model_source:
-        try:
-            from transformers import AutoConfig
-
-            hf_config = AutoConfig.from_pretrained(model_source)
-            hf_config.save_pretrained(ckpt_dir)
-        except Exception as exc:
-            logging.warning("Could not save HF config for %s: %s", model_source, exc)
-
-    if tokenizer is not None:
-        tokenizer.save_pretrained(ckpt_dir)
-
-    if grpo_config is not None:
-        gen_config = {
-            "temperature": grpo_config.temperature,
-            "max_new_tokens": grpo_config.max_completion_length,
-        }
-        if tokenizer is not None:
-            gen_config["eos_token_id"] = tokenizer.eos_token_id
-            gen_config["pad_token_id"] = tokenizer.pad_token_id
-        with open(os.path.join(ckpt_dir, "generation_config.json"), "w") as f:
-            json.dump(gen_config, f, indent=2)
-
-    with open(os.path.join(ckpt_dir, "timestamp.txt"), "w") as f:
-        f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
+    _write_checkpoint_sidecars(
+        target_dir,
+        model_source=model_source,
+        tokenizer=tokenizer,
+        grpo_config=grpo_config,
+    )
 
 
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
@@ -1774,6 +1866,8 @@ class GRPOTrainer:
         tools: Sequence[Callable[..., str]] = (),
         ref_model: Optional[Any] = None,
         ref_model_factory: Optional[Callable[[], Any]] = None,
+        checkpoint_saver: Optional[Callable[["GRPOTrainer", str], Optional[str | os.PathLike[str]]]] = None,
+        checkpoint_loader: Optional[Callable[["GRPOTrainer", str], int]] = None,
     ) -> None:
         """
         Args:
@@ -1846,10 +1940,25 @@ class GRPOTrainer:
                 "GRPOTrainer: ref_model/ref_model_factory was provided while config.kl_coef == 0.0; "
                 "the reference model will not be used."
             )
+        if config.resume_from_checkpoint is not None and config.resume_from_checkpoint != "latest":
+            import ttml.distributed_checkpointing as dcp
+
+            resume_path = config.resume_from_checkpoint
+            if not os.path.isdir(resume_path):
+                raise FileNotFoundError(f"GRPOTrainer: resume_from_checkpoint path does not exist: {resume_path!r}")
+            if checkpoint_loader is None:
+                state_dir = resolve_state_dir(resume_path)
+                if not dcp.is_complete(str(state_dir)):
+                    raise ValueError(
+                        "GRPOTrainer: resume_from_checkpoint directory is not a complete DCP checkpoint: "
+                        f"{resume_path!r}"
+                    )
 
         self.model: Any = None
         self._ref_model: Any = ref_model
         self._ref_model_factory: Optional[Callable[[], Any]] = ref_model_factory
+        self._checkpoint_saver = checkpoint_saver
+        self._checkpoint_loader = checkpoint_loader
         self.tokenizer: Any = None
         self.rollout_sampler: Optional[RolloutSampler] = None
 
@@ -1938,6 +2047,7 @@ class GRPOTrainer:
                     cfg.backend.num_command_queues,
                     precision=self.config.precision,
                     peft_config=self.config.peft_config,
+                    dcp_ranks=resolve_dcp_ranks(cfg),
                 )
                 self._batch_layout = resolve_batch_layout()
                 self._init_ref_model()
@@ -2221,6 +2331,121 @@ class GRPOTrainer:
         )
         total_optimizer_steps = self._num_generation_batches * grpo_cfg.num_iterations
         self._lr_scheduler = _build_lr_scheduler(optimizer, grpo_cfg, total_optimizer_steps)
+        self._maybe_resume_from_checkpoint()
+
+    @property
+    def step(self) -> int:
+        return self.global_step
+
+    @step.setter
+    def step(self, value: int) -> None:
+        self.global_step = int(value)
+
+    @property
+    def optimizer(self) -> Any:
+        return self._optimizer
+
+    @property
+    def lr_scheduler(self) -> Any:
+        return self._lr_scheduler
+
+    @property
+    def train_dataloader(self) -> Any:
+        return self.rollout_batch_source
+
+    def save_checkpoint(self, path: Optional[str | os.PathLike] = None) -> str:
+        """Persist a GRPO checkpoint at ``path`` (default ``<output_dir>/checkpoints/grpo_step_<step>``).
+
+        Delegates to ``checkpoint_saver`` when provided; otherwise uses
+        :class:`ttml.trainers.DcpCheckpointing` (when ``checkpoint_format="dcp"``)
+        or legacy :func:`save_checkpoint` (when ``checkpoint_format="legacy"``).
+        """
+        from ttml.common.utils import resolve_str_path
+
+        step = self.global_step
+        cfg = self.config
+        ckpt_dir = (
+            os.fspath(path) if path is not None else os.path.join(cfg.output_dir, "checkpoints", f"grpo_step_{step}")
+        )
+        if self._checkpoint_saver is not None:
+            written = self._checkpoint_saver(self, ckpt_dir)
+            return ckpt_dir if written is None else resolve_str_path(written, "checkpoint_saver return value")
+
+        lr = self.metrics.get("lr")
+        if lr is None and self._optimizer is not None and hasattr(self._optimizer, "get_lr"):
+            lr = self._optimizer.get_lr()
+        save_checkpoint(
+            self.model,
+            step,
+            cfg.output_dir,
+            tokenizer=self.tokenizer,
+            grpo_config=cfg,
+            optimizer=self._optimizer,
+            model_source=self.model_source,
+            learning_rate=lr,
+            lr_scheduler=self._lr_scheduler,
+            rollout_batch_source=self.rollout_batch_source,
+            ckpt_dir=ckpt_dir,
+        )
+        return ckpt_dir
+
+    def load_checkpoint(self, path: str | os.PathLike) -> int:
+        """Restore training state from ``path`` and advance ``self.global_step``; returns the restored step.
+
+        Delegates to ``checkpoint_loader`` when provided; otherwise restores via
+        :class:`ttml.trainers.DcpCheckpointing`.
+        """
+        ckpt_path = os.fspath(path)
+        if self._checkpoint_loader is not None:
+            restored_step = int(self._checkpoint_loader(self, ckpt_path))
+        else:
+            if self.config.rollout_backend == "ttt_remote_async":
+                raise ValueError(
+                    "GRPOTrainer.load_checkpoint: resuming is not yet supported with "
+                    "rollout_backend='ttt_remote_async' (rank-1 prompt cursor restore is not wired)."
+                )
+            restored_step = int(
+                load_dcp_checkpoint(
+                    ckpt_path,
+                    model=self.model,
+                    optimizer=self._optimizer,
+                    lr_scheduler=self._lr_scheduler,
+                    rollout_batch_source=self.rollout_batch_source,
+                    grpo_config=self.config,
+                )
+            )
+        if self.config.num_iterations > 1 and restored_step % self.config.num_iterations != 0:
+            raise ValueError(
+                f"GRPOTrainer: resumed checkpoint at global_step={restored_step} is not aligned with "
+                f"num_iterations={self.config.num_iterations}; cannot resume mid-batch."
+            )
+        self.global_step = restored_step
+        if self.rollout_sampler is not None and restored_step > self.rollout_sampler.weight_version:
+            self.rollout_sampler.update_weights(None, restored_step)
+        return restored_step
+
+    def _maybe_resume_from_checkpoint(self) -> None:
+        """Restore full training state (model, optimizer, LR scheduler, prompt cursor, RNGs) when configured."""
+        resume_spec = self.config.resume_from_checkpoint
+        if not resume_spec:
+            return
+        if resume_spec == "latest":
+            if not str(self.config.output_dir or "").strip():
+                raise ValueError("GRPOTrainer: resume_from_checkpoint='latest' requires a non-empty output_dir.")
+            ckpt_path = find_latest_grpo_checkpoint(self.config.output_dir)
+            if ckpt_path is None:
+                logging.info(
+                    "GRPOTrainer: resume_from_checkpoint='latest' found no complete checkpoint under %s; starting fresh.",
+                    os.path.join(self.config.output_dir, "checkpoints"),
+                )
+                return
+        else:
+            ckpt_path = resume_spec
+            if not os.path.isdir(ckpt_path):
+                raise FileNotFoundError(f"GRPOTrainer: resume_from_checkpoint path does not exist: {ckpt_path!r}")
+
+        self.load_checkpoint(ckpt_path)
+        logging.info("GRPOTrainer: resumed from %s at global_step=%d.", ckpt_path, self.global_step)
 
     def _prompt_batches(
         self, dataset: Any, tokenizer: Any, num_devices: int
@@ -2719,17 +2944,7 @@ class GRPOTrainer:
         cfg = self.config
         if not cfg.checkpointing or step % cfg.checkpoint_interval != 0:
             return
-        save_checkpoint(
-            self.model,
-            step,
-            cfg.output_dir,
-            tokenizer=self.tokenizer,
-            grpo_config=cfg,
-            optimizer=self._optimizer,
-            model_source=self.model_source,
-            learning_rate=self.metrics["lr"],
-        )
-        ckpt_dir = os.path.join(cfg.output_dir, "checkpoints", f"grpo_step_{step}")
+        ckpt_dir = self.save_checkpoint()
         if isinstance(self.model, LoraModel) and cfg.export_peft_on_checkpoint:
             self.export_peft(os.path.join(ckpt_dir, "peft_adapter"))
         for cb in self.callbacks:
@@ -2778,7 +2993,10 @@ class GRPOTrainer:
         try:
             for cb in self.callbacks:
                 cb.on_train_begin(self)
-            if self.config.backend.weight_push_before_training:
+            resumed_batch_offset = self.global_step // self.config.num_iterations
+            if self.config.backend.weight_push_before_training and (
+                self.global_step == 0 or resumed_batch_offset < self._num_generation_batches
+            ):
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 advantages_np = self._resolve_advantages(scored)
@@ -2804,7 +3022,7 @@ class GRPOTrainer:
                     self._apply_gradients()
                     self.global_step += 1
                     self._publish_step_metrics()
-                if batch_idx < self._num_generation_batches - 1:
+                if batch_idx + resumed_batch_offset < self._num_generation_batches - 1:
                     self._update_rollout_weights()
         finally:
             self.rollout_batch_source.close()

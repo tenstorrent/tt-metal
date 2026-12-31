@@ -155,6 +155,8 @@ class AsyncHttpRolloutClient:
         )
         # Drop any trailing partial batch so every wrapped epoch yields full `batch_prompts` slices.
         full_len = (len(prompts) // batch_prompts) * batch_prompts
+        self._full_len = full_len
+        self._batch_prompts = batch_prompts
         self._batch_source = InProcessRolloutBatchSource(
             sampler=self._sampler,
             prompts=prompts[:full_len],
@@ -168,7 +170,10 @@ class AsyncHttpRolloutClient:
         self._has_prompts = full_len >= batch_prompts
 
         self._initial_pushed: bool = False
-        self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=rollout_queue_capacity)
+        self._prompt_cursor: int = 0
+        self._queue: "queue.Queue[Optional[Tuple[ScoredRolloutBatch, int]]]" = queue.Queue(
+            maxsize=rollout_queue_capacity
+        )
         self._slots = threading.Semaphore(rollout_queue_capacity)
         self._stop_event = threading.Event()
         self._producer_thread: Optional[threading.Thread] = None
@@ -190,6 +195,21 @@ class AsyncHttpRolloutClient:
         )
         self._producer_thread.start()
 
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {"prompt_cursor": int(self._prompt_cursor)}
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        raw_cursor = state.get("prompt_cursor", 0)
+        if isinstance(raw_cursor, bool) or not isinstance(raw_cursor, int) or raw_cursor < 0:
+            raise ValueError(f"AsyncHttpRolloutClient: prompt_cursor must be a non-negative int, got {raw_cursor!r}")
+        if self._full_len > 0:
+            self._prompt_cursor = raw_cursor % self._full_len
+            self._batch_source._next_batch_idx = self._prompt_cursor // self._batch_prompts
+        else:
+            self._prompt_cursor = 0
+            self._batch_source._next_batch_idx = 0
+        self._initial_pushed = False
+
     def _produce_loop(self) -> None:
         if not self._has_prompts:
             self._queue.put(None)
@@ -204,10 +224,11 @@ class AsyncHttpRolloutClient:
                     break
 
                 scored = next(batches)
+                next_cursor = (self._batch_source._next_batch_idx * self._batch_prompts) % self._full_len
                 if self._stop_event.is_set():
                     self._slots.release()
                     break
-                self._queue.put(scored)
+                self._queue.put((scored, next_cursor))
         except BaseException as exc:  # noqa: BLE001
             if not self._stop_event.is_set():
                 logger.exception("[http_rollout_async] rollout producer failed")
@@ -243,14 +264,17 @@ class AsyncHttpRolloutClient:
         while True:
             self._raise_if_background_error()
             try:
-                scored = self._queue.get(timeout=_POLL_INTERVAL_S)
+                item = self._queue.get(timeout=_POLL_INTERVAL_S)
             except queue.Empty:
                 if self._stop_event.is_set():
                     return None
                 continue
-            if scored is None:
+            if item is None:
                 self._raise_if_background_error()
                 return None
+            scored, next_cursor = item
+            # Advance the checkpointable cursor only on the trainer thread as batches are consumed.
+            self._prompt_cursor = next_cursor
             self._slots.release()
             return scored
 

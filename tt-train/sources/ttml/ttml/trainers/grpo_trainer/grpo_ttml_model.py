@@ -56,6 +56,7 @@ from ttml.models.qwen3.weights import load_weights_from_hf
 from ttml.modules.linear import row_segments
 from ttml.modules.lora import LoraConfig, LoraModel, merge_lora_weight
 
+from .dcp_io import DCP_STATE_SUBDIR, is_dcp_checkpoint_dir, resolve_state_dir
 from .distributed import resolve_batch_layout
 from .peft_export import resolve_lora_targets
 
@@ -150,6 +151,7 @@ def setup_ttml_model(
     *,
     precision: Optional[dict] = None,
     peft_config: Optional[LoraConfig] = None,
+    dcp_ranks: Optional[list[int]] = None,
 ) -> Tuple[Any, Any]:
     """Open the device and build the ttml model and tokenizer.
 
@@ -184,6 +186,18 @@ def setup_ttml_model(
 
     checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
     defer_lora_ckpt = peft_config is not None and _is_lora_legacy_checkpoint(checkpoint_path)
+    defer_lora_dcp_state: Optional[str] = None
+    base_model_source = model_source
+    if peft_config is not None and not defer_lora_ckpt and is_dcp_checkpoint_dir(model_source):
+        import ttml.distributed_checkpointing as dcp
+
+        state_dir = str(resolve_state_dir(model_source))
+        hdr = dcp.read_header(state_dir)
+        if hdr.get("peft_enabled"):
+            defer_lora_dcp_state = state_dir
+            saved_base = hdr.get("model_source")
+            if isinstance(saved_base, str) and saved_base.strip():
+                base_model_source = saved_base
 
     # Under LoRA, base weights are frozen; omit master_dtype while building the base model so
     # frozen base parameters stay BF16, then apply full precision after LoraModel wrapping.
@@ -195,17 +209,19 @@ def setup_ttml_model(
         tt_model, tokenizer = _build_llama(
             transformer_config,
             device_config,
-            model_source,
+            base_model_source,
             base_precision,
             skip_weight_load=defer_lora_ckpt,
+            dcp_ranks=dcp_ranks,
         )
     else:
         tt_model, tokenizer = _build_qwen3(
             transformer_config,
             device_config,
-            model_source,
+            base_model_source,
             base_precision,
             skip_weight_load=defer_lora_ckpt,
+            dcp_ranks=dcp_ranks,
         )
 
     if peft_config is not None:
@@ -225,6 +241,14 @@ def setup_ttml_model(
         if defer_lora_ckpt:
             logging.info("Loading LoRA ttml checkpoint: %s", checkpoint_path)
             load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
+        elif defer_lora_dcp_state is not None:
+            import ttml.distributed_checkpointing as dcp
+
+            logging.info("Loading LoRA DCP checkpoint: %s", defer_lora_dcp_state)
+            dcp_kw: dict[str, Any] = {"model": tt_model, "trainable_only": True}
+            if dcp_ranks is not None:
+                dcp_kw["ranks"] = dcp_ranks
+            dcp.load(defer_lora_dcp_state, **dcp_kw)
 
     return tt_model, tokenizer
 
@@ -261,6 +285,7 @@ def _build_llama(
     precision: Optional[dict],
     *,
     skip_weight_load: bool = False,
+    dcp_ranks: Optional[list[int]] = None,
 ) -> Tuple[Any, Any]:
     from transformers import AutoTokenizer
 
@@ -290,6 +315,15 @@ def _build_llama(
         if os.path.isfile(checkpoint_path):
             logging.info("Loading ttml checkpoint: %s", checkpoint_path)
             load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
+        elif is_dcp_checkpoint_dir(model_source):
+            import ttml.distributed_checkpointing as dcp
+
+            state_dir = str(resolve_state_dir(model_source))
+            logging.info("Loading ttml DCP checkpoint: %s", state_dir)
+            dcp_kw: dict[str, Any] = {"model": tt_model}
+            if dcp_ranks is not None:
+                dcp_kw["ranks"] = dcp_ranks
+            dcp.load(state_dir, **dcp_kw)
         else:
             from .remote_rollout.weight_bridge import TTML_RANK
 
@@ -306,6 +340,7 @@ def _build_qwen3(
     precision: Optional[dict],
     *,
     skip_weight_load: bool = False,
+    dcp_ranks: Optional[list[int]] = None,
 ) -> Tuple[Any, Any]:
     from transformers import AutoConfig, AutoTokenizer
 
@@ -336,15 +371,33 @@ def _build_qwen3(
             _fully_shard(tt_model, device_config.fsdp_replicate_params)
     apply_precision(tt_model, precision)
     if not skip_weight_load:
-        _load_qwen3_weights(tt_model, model_source, qwen_config, tie, sharded=fsdp_enabled)
+        _load_qwen3_weights(tt_model, model_source, qwen_config, tie, sharded=fsdp_enabled, dcp_ranks=dcp_ranks)
 
     return tt_model, tokenizer
 
 
-def _load_qwen3_weights(tt_model: Any, model_source: str, qwen_config: Any, tie: bool, sharded: bool) -> None:
+def _load_qwen3_weights(
+    tt_model: Any,
+    model_source: str,
+    qwen_config: Any,
+    tie: bool,
+    sharded: bool,
+    *,
+    dcp_ranks: Optional[list[int]] = None,
+) -> None:
     checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
     if os.path.isfile(checkpoint_path):
         load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
+        return
+    if is_dcp_checkpoint_dir(model_source):
+        import ttml.distributed_checkpointing as dcp
+
+        state_dir = str(resolve_state_dir(model_source))
+        logging.info("Loading ttml DCP checkpoint: %s", state_dir)
+        dcp_kw: dict[str, Any] = {"model": tt_model}
+        if dcp_ranks is not None:
+            dcp_kw["ranks"] = dcp_ranks
+        dcp.load(state_dir, **dcp_kw)
         return
     hf_state_dict = load_hf_state_dict(model_source)
     load_weights_from_hf(tt_model, hf_state_dict, qwen_config, tie_word_embeddings=tie, sharded=sharded)

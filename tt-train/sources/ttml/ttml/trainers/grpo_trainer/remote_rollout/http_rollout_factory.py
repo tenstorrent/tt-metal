@@ -15,6 +15,7 @@ import tempfile
 import urllib.error
 from typing import Any, Dict, Optional
 
+from ..dcp_io import is_dcp_checkpoint_dir
 from ..grpo_ttml_model import CHECKPOINT_FILE, weights_ref_hf_dict
 from .disaggregated_weight_bridge import DisaggregatedWeightSender
 from .http_client import http_json
@@ -41,7 +42,9 @@ def _normalize_model_ref(ref: str) -> str:
 
 
 def _is_local_checkpoint_dir(model_source: str) -> bool:
-    return os.path.isdir(model_source) and os.path.exists(os.path.join(model_source, CHECKPOINT_FILE))
+    return os.path.isdir(model_source) and (
+        os.path.exists(os.path.join(model_source, CHECKPOINT_FILE)) or is_dcp_checkpoint_dir(model_source)
+    )
 
 
 def _check_worker_model_match(url: str, worker_model: str, model_source: str) -> None:

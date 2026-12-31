@@ -41,7 +41,6 @@ import torch
 from safetensors.torch import save_file
 from ttml.models.qwen3.weights import build_weight_mapping_single, repermute_norm_weights, repermute_proj_rows
 
-
 # Standard tt-transformers assumes the top-level dir prefix in the ttml
 # checkpoint is ``Qwen3`` (see grpo_trainer.save_checkpoint). If a future
 # checkpoint uses a different prefix, --root-prefix overrides.
@@ -95,6 +94,20 @@ def _squeeze2d(t: torch.Tensor, key: str) -> torch.Tensor:
     raise ValueError(f"Unexpected tensor rank {t.dim()} shape {tuple(t.shape)} for key {key!r}")
 
 
+def _load_dcp_state(src: Path) -> dict[str, torch.Tensor] | None:
+    """Read model parameters from a complete DCP ``state/`` directory if present."""
+    state_dir = src / "state"
+    if not state_dir.is_dir():
+        return None
+    import ttml.distributed_checkpointing as dcp
+
+    if not dcp.is_complete(str(state_dir)):
+        return None
+    return {
+        name: torch.from_numpy(np.asarray(arr, dtype=np.float32)) for name, arr in dcp.iter_canonical(str(state_dir))
+    }
+
+
 def _load_ttml_state(path: Path) -> dict[str, torch.Tensor]:
     """Read the model parameters of a ttml ``checkpoint.pkl``: a header record, then one array per tensor."""
     with open(path, "rb") as f:
@@ -112,10 +125,7 @@ def _copy_side_files(src: Path, dst: Path, files: Iterable[str]) -> None:
 def convert(src: Path, dst: Path, dtype: torch.dtype, root_prefix: str) -> None:
     if not src.is_dir():
         raise SystemExit(f"src {src} is not a directory")
-    st_path = src / "checkpoint.pkl"
     cfg_path = src / "config.json"
-    if not st_path.exists():
-        raise SystemExit(f"missing {st_path}")
     if not cfg_path.exists():
         raise SystemExit(f"missing {cfg_path}")
 
@@ -136,8 +146,16 @@ def convert(src: Path, dst: Path, dtype: torch.dtype, root_prefix: str) -> None:
     )
     print(f"[convert] output dtype: {dtype}")
 
-    ttml = _load_ttml_state(st_path)
-    print(f"[convert] loaded {len(ttml)} ttml tensors from checkpoint.pkl")
+    ttml = _load_dcp_state(src)
+    if ttml is not None:
+        src_label = "state/ (DCP)"
+    else:
+        st_path = src / "checkpoint.pkl"
+        if not st_path.exists():
+            raise SystemExit(f"missing {st_path} or complete DCP {src / 'state'}")
+        ttml = _load_ttml_state(st_path)
+        src_label = "checkpoint.pkl"
+    print(f"[convert] loaded {len(ttml)} ttml tensors from {src_label}")
 
     def get(key: str) -> torch.Tensor:
         if key not in ttml:
