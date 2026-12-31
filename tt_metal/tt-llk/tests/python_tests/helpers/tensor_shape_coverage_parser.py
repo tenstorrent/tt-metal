@@ -68,8 +68,8 @@ PREDICATE_BODY_RE = re.compile(
 )
 
 # (fr, nfr, nfc) -> constexpr name for shapes defined in tensor_shape_coverage.h.
-# face_c_dim is always FACE_C_DIM by HW, except in SFPU_REGION_NAMES. Keep in sync with the
-# named constants there.
+# face_c_dim is always FACE_C_DIM by HW. Keep in sync with the named constants there, as
+# SFPU_REGION_NAMES.
 SHAPE_NAMES = {
     (1, 1, 1): "TENSOR_SHAPE_FR1_NF1x1",
     (1, 1, 2): "TENSOR_SHAPE_FR1_NF1x2",
@@ -89,9 +89,15 @@ SHAPE_NAMES = {
     (16, 2, 2): "TENSOR_SHAPE_FR16_NF2x2",
 }
 
-# (fr, fc, nfr, nfc) -> constexpr name for the narrower regions the SFPU op classes walk.
+# (fr, fc, nfr, nfc) -> constexpr name for the regions the SFPU op classes walk that are not tiles:
+# faces of 1 to 4 bands of 4 rows, 16 columns wide or one.
 SFPU_REGION_NAMES = {
-    (4, 1, 1, 1): "TENSOR_SHAPE_FR4_FC1_NF1x1",
+    (fr, fc, nfr, nfc): f"TENSOR_SHAPE_FR{fr}{'_FC1' if fc == 1 else ''}_NF{nfr}x{nfc}"
+    for fr in (4, 8, 12, 16)
+    for fc in (1, FACE_C_DIM)
+    for nfr in (1, 2)
+    for nfc in (1, 2)
+    if fc == 1 or (fr, nfr, nfc) not in SHAPE_NAMES
 }
 
 # DPRINT function-name prefixes that contribute to each TRISC coverage table.
@@ -180,9 +186,9 @@ def _log_paths(log_dir: Path) -> list[Path]:
 
 
 def _shape_name(fr: int, fc: int, nfr: int, nfc: int) -> str | None:
-    if fc != FACE_C_DIM:
-        return SFPU_REGION_NAMES.get((fr, fc, nfr, nfc))
-    return SHAPE_NAMES.get((fr, nfr, nfc))
+    if fc == FACE_C_DIM and (fr, nfr, nfc) in SHAPE_NAMES:
+        return SHAPE_NAMES[(fr, nfr, nfc)]
+    return SFPU_REGION_NAMES.get((fr, fc, nfr, nfc))
 
 
 def _union_shapes_for_fns(

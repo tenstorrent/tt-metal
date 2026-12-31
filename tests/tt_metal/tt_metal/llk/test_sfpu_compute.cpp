@@ -238,6 +238,15 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     {"rsub_unary_r2",
      {{"SFPU_OP_CHAIN_0",
        "binop_with_scalar_tile_init(); rsub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
+    // The out-of-place form: DEST 1 holds -x and DEST 0 gets 1 + (-x), rsub_unary's golden, over the same rows as
+    // <op>_r2. The second call sees a different input if the first one wrote DEST 1.
+    {"binop_with_scalar_out_of_place_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "copy_tile(in0_id, 0, 1); negative_tile_init(); negative_tile(1); binop_with_scalar_tile_init(); "
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(4, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "(0, 1, 0x3F800000u); "
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(4, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "(0, 1, 0x3F800000u);"}}},
     // The rows forms of the binary and copy DEST ops (ITERATIONS and vector_mode, see eltwise_binary_sfpu.h): the
     // second operand is a copy of the input (add, mul) or its negation (sub, copy_dest) at DEST 1, the result goes
     // to DEST 0 in place; the lanes each form writes are in sfpu_partial_tile_ops, the rest keep the input. Names:
@@ -1298,6 +1307,7 @@ const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial
     {"sub_unary_r2", {{true, true, false, false}, 2}},
     {"div_unary_r2", {{true, true, false, false}, 2}},
     {"rsub_unary_r2", {{true, true, false, false}, 2}},
+    {"binop_with_scalar_out_of_place_r2", {{true, true, false, false}, 2}},
     {"rsqrt_n1", {{true, false, false, false}, 1}},
     {"add_unary_n1", {{true, false, false, false}, 1}},
     {"mul_unary_n1", {{true, false, false, false}, 1}},
@@ -1364,6 +1374,9 @@ bool is_written_by_partial_tile_op(const std::string& op_name, size_t element_in
 // The op whose golden and inputs a band form of rsqrt_tile or a binop-with-scalar op (<op>_r2, <op>_n1) uses; any
 // other name is its own base.
 std::string band_form_base(const std::string& op_name) {
+    if (op_name == "binop_with_scalar_out_of_place_r2") {
+        return "rsub_unary";
+    }
     for (const char* base : {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary"}) {
         if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1") {
             return base;
@@ -4828,6 +4841,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "sub_unary_r2"),
         std::make_tuple(1, "div_unary_r2"),
         std::make_tuple(1, "rsub_unary_r2"),
+        std::make_tuple(1, "binop_with_scalar_out_of_place_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -5161,6 +5175,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "sub_unary_r2"),
         std::make_tuple(1, "div_unary_r2"),
         std::make_tuple(1, "rsub_unary_r2"),
+        std::make_tuple(1, "binop_with_scalar_out_of_place_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),

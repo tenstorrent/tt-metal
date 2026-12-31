@@ -125,6 +125,12 @@ private:
     using rounding_type = std::
         conditional_t<mode == BinopScalarMode::Rsub && format == ::DataFormat::Float16_b, Bf16Rounding, NoRounding>;
 
+    // Apart from execute because with DPRINT on the macro declares a format(), which can't shadow a template parameter.
+    template <ckernel::TensorShape shape>
+    [[gnu::always_inline]] static void validate_shape_coverage() {
+        LLK_VALIDATE_TENSOR_SHAPE_MATH("llk::sfpu::BinopScalar::execute", shape);
+    }
+
 public:
     /**
      * @brief Reset the SFPU config and the read/write counters for @ref execute.
@@ -184,7 +190,7 @@ public:
             !(is_integral(format) && mode == BinopScalarMode::Div), "BinopScalar: Div needs a floating-point format");
         assert_shape_walkable<shape>();
         assert_walk_agnostic<shape, padding>();
-        LLK_VALIDATE_TENSOR_SHAPE_MATH("llk::sfpu::BinopScalar::execute", shape);
+        validate_shape_coverage<shape>();
         assert_dest_index_valid<sync>(output);
         assert_dest_index_valid<sync>(input);
         SAN_HOOK(unsupported());

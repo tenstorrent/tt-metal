@@ -374,6 +374,30 @@ def test_sfpu_binop_scalar_partial_face(
     )
 
 
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=[DestAccumulation.No],
+    mathop=[MathOperation.ScalarAdd],
+    vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C, VectorMode.None_],
+    iterations=list(range(1, 9)),
+)
+def test_sfpu_binop_scalar_iterations(
+    formats, dest_acc, mathop, vector_mode, iterations
+):
+    """Every ITERATIONS the *_unary_tile calls document, under every vector_mode.
+
+    The walk is the same for each op and format, so one of each stands for the rest.
+    """
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc,
+        mathop,
+        scalar=_PRESUBMIT_SCALAR,
+        vector_mode=vector_mode,
+        iterations=iterations,
+    )
+
+
 # Shared with perf_sfpu_binop_scalar.py.
 SFPU_BINOP_SCALAR_INT_SWEEP = dict(
     formats=_INTEGER_FORMATS,

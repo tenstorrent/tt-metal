@@ -315,8 +315,9 @@ ALWI void mul_unary_int32_tile_init() {
  * Performs the element-wise operation *mode* of input and scalar on the region *shape* of the tiles in DST register.
  * Out of place; pass the same index for output and input to operate in place.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
- * This call is blocking and is only available on the compute engine.
- * Requires binop_with_scalar_tile_init, or mul_unary_int32_tile_init for Mul on Int32 or UInt32.
+ * This call is blocking and is only available on the compute engine. Wormhole and Blackhole only.
+ * Requires binop_with_scalar_tile_init, or mul_unary_int32_tile_init for Mul on Int32 or UInt32. Call it again after an
+ * op that changes the SFPU config or the Dest counters.
  *
  * Return value: None
  *
