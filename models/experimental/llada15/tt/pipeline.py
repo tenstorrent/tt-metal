@@ -7,15 +7,15 @@ A request writes the prompt, the padding mask and the sampler's state, then repl
 Nothing is read back until the last step. The prompt is left-padded to ``input_length``, so one trace serves every
 prompt and every ``block_length``.
 
-``FastMode`` is an opt-in sampler that writes several tokens per step. It has its own trace, and reads the answer back
-after every step to know when to stop.
+``FastMode`` is an opt-in sampler that writes several tokens per step, and can reuse the prompt's keys and values between
+steps. It has its own traces, and reads the answer back after every step to know when to stop.
 """
 
 from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from transformers import PreTrainedTokenizerFast
 
 import ttnn
 from models.experimental.llada15.tt.fast_sampler import FastSampler
+from models.experimental.llada15.tt.prompt_kv import PromptKV
 from models.experimental.llada15.tt.sampler import MASK_TOKEN_ID, LLaDASampler
 from models.experimental.llada15.tt.transformer import LLaDAConfig, LLaDATransformer, padding_mask, rope_tables
 from models.tt_dit.parallel.manager import CCLManager
@@ -55,6 +56,11 @@ class FastMode:
 
     threshold: float
     end_tokens_last: bool = False
+    prompt_refresh: int = 1  # the prompt is recomputed every this many steps; 1 is every step, no reuse
+
+    def __post_init__(self):
+        if self.prompt_refresh < 1:
+            raise ValueError(f"prompt_refresh is {self.prompt_refresh}; it counts steps, from 1")
 
 
 class LLaDAPipeline:
@@ -93,7 +99,20 @@ class LLaDAPipeline:
         self._prompt = self._prompt_tensor([], on_host=False)
         self._mask = self._mask_tensor(0, on_host=False)
         self._trace = None
-        self._fast_trace = None
+        self._fast_traces = {}
+        # The generated positions' rows, and what a full step leaves for the short steps after it.
+        start, end = input_length, input_length + gen_length
+        self._gen_rope = tuple(ttnn.slice(t, [0, 0, start, 0], [1, 1, end, config.head_dim]) for t in self._rope)
+        self._prompt_kv = [
+            PromptKV(
+                num_local_heads=config.n_heads // mesh_device.shape[1],
+                head_dim=config.head_dim,
+                prompt_length=input_length,
+                total_length=end,
+                mesh_device=mesh_device,
+            )
+            for _ in range(config.n_layers)
+        ]
         self.forwards = 0  # of the last request
 
     def _prompt_tensor(self, prompt_ids: Sequence[int], *, on_host: bool) -> ttnn.Tensor:
@@ -137,35 +156,63 @@ class LLaDAPipeline:
                 block_length=block_length, threshold=fast.threshold, end_tokens_last=fast.end_tokens_last
             )
 
-    def _step(self, sampler: LLaDASampler | None = None) -> None:
-        sampler = sampler or self.sampler
-        ids = ttnn.concat([self._prompt, sampler.token_ids()], dim=-1)
-        ids = ttnn.reshape(ids, (1, self.input_length + self.gen_length))
+    def _step(self) -> None:
+        self._full_step(self.sampler)
+
+    def _full_step(self, sampler: LLaDASampler, prompt_kv: list[PromptKV] | None = None) -> None:
+        total = self.input_length + self.gen_length
+        ids = ttnn.reshape(ttnn.concat([self._prompt, sampler.token_ids()], dim=-1), (1, total))
         sampler.step(
-            self.transformer.forward(ids, rope=self._rope, mask=self._mask, gen_length=self.gen_length)
+            self.transformer.forward(
+                ids, rope=self._rope, mask=self._mask, gen_length=self.gen_length, prompt_kv=prompt_kv
+            )
+        )
+
+    def _short_step(self, sampler: LLaDASampler) -> None:
+        total = self.input_length + self.gen_length
+        sampler.step(
+            self.transformer.forward(
+                ttnn.reshape(sampler.token_ids(), (1, self.gen_length)),
+                rope=self._gen_rope,
+                mask=ttnn.slice(self._mask, [0, 0, self.input_length, 0], [1, 1, total, total]),
+                gen_length=self.gen_length,
+                prompt_kv=self._prompt_kv,
+            )
         )
 
     def step(self) -> None:
         """Queue one denoising step. Compiles and captures the trace on first use, without touching the request."""
         if self._trace is None:
-            self._trace = self._capture(self.sampler)
+            self._trace = self._capture(self._step, self.sampler)
         ttnn.execute_trace(self.mesh_device, self._trace, cq_id=0, blocking=False)
 
-    def fast_step(self) -> None:
-        """``step`` for a request started with a ``FastMode``."""
-        if self._fast_trace is None:
-            self._fast_trace = self._capture(self.fast_sampler)
-        ttnn.execute_trace(self.mesh_device, self._fast_trace, cq_id=0, blocking=False)
+    def fast_step(self, step: int = 0, prompt_refresh: int = 1) -> None:
+        """``step`` for step number ``step`` of a request started with a ``FastMode``."""
+        if prompt_refresh == 1:
+            kind = "full"
+        else:
+            kind = "store" if step % prompt_refresh == 0 else "short"
+        if kind not in self._fast_traces:
+            # A capture runs its step, so it would leave the other kinds' keys and values wrong: "store" comes first in
+            # every request, and "short" only reads them.
+            sampler = self.fast_sampler
+            run = {
+                "full": lambda: self._full_step(sampler),
+                "store": lambda: self._full_step(sampler, self._prompt_kv),
+                "short": lambda: self._short_step(sampler),
+            }[kind]
+            self._fast_traces[kind] = self._capture(run, sampler)
+        ttnn.execute_trace(self.mesh_device, self._fast_traces[kind], cq_id=0, blocking=False)
 
-    def _capture(self, sampler: LLaDASampler):
+    def _capture(self, run: Callable[[], None], sampler: LLaDASampler):
         state = [sampler.tokens, sampler.step_index]
         saved = [ttnn.clone(tensor) for tensor in state]
-        self._step(sampler)
+        run()
         for before, tensor in zip(saved, state):
             ttnn.copy(before, tensor)
             ttnn.deallocate(before)
         trace = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
-        self._step(sampler)
+        run()
         ttnn.end_trace_capture(self.mesh_device, trace, cq_id=0)
         return trace
 
@@ -182,16 +229,17 @@ class LLaDAPipeline:
         """The ``gen_length`` generated ids. ``block_length`` below ``gen_length`` fills blocks from left to right."""
         self.start(prompt_ids, block_length=block_length, fast=fast)
         if fast is not None:
-            return self._generate_fast()
+            return self._generate_fast(fast.prompt_refresh)
         for _ in range(self.gen_length):
             self.step()
         self.forwards = self.gen_length
         return self.generated_ids()
 
-    def _generate_fast(self) -> list[int]:
+    def _generate_fast(self, prompt_refresh: int) -> list[int]:
         # The read costs far less than the forward that queueing a step ahead of it would waste.
-        for self.forwards in range(1, self.gen_length + 1):
-            self.fast_step()
+        for step in range(self.gen_length):
+            self.fast_step(step, prompt_refresh)
+            self.forwards = step + 1
             ids = self._read_ids(self.fast_sampler)
             if MASK_TOKEN_ID not in ids:
                 break
@@ -204,7 +252,8 @@ class LLaDAPipeline:
 
     def release(self) -> None:
         """Free the traces. Call before closing the mesh."""
-        for trace in (self._trace, self._fast_trace):
+        for trace in (self._trace, *self._fast_traces.values()):
             if trace is not None:
                 ttnn.release_trace(self.mesh_device, trace)
-        self._trace = self._fast_trace = None
+        self._trace = None
+        self._fast_traces = {}

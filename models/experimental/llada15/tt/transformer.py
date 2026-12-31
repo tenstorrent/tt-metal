@@ -13,11 +13,13 @@ as the reference's own BFLOAT16 run.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 
 import ttnn
+from models.experimental.llada15.tt.prompt_kv import PromptKV
 from models.tt_dit.layers.embeddings import Embedding
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from models.tt_dit.layers.module import Module, ModuleList
@@ -114,7 +116,14 @@ class LLaDAAttention(Module):
             state["qkv_proj.weight"] = torch.cat([state.pop(name) for name in names])
             prepare_chunked_linear_output(state, prefix="qkv_proj", device_count=self._num_devices, chunks=3)
 
-    def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        mask: ttnn.Tensor | None = None,
+        prompt_kv: PromptKV | None = None,
+    ):
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             self.qkv_proj.forward(x),
             num_heads=self._num_local_heads,
@@ -127,6 +136,8 @@ class LLaDAAttention(Module):
             )
             for t in (q, k)
         )
+        if prompt_kv is not None:
+            k, v = prompt_kv.join(k, v)
         x = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
@@ -184,8 +195,15 @@ class LLaDABlock(Module):
             norm.forward(x, dtype=ttnn.bfloat16), dim=3, mesh_axis=self._mesh_axis, use_hyperparams=True
         )
 
-    def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
-        update = self.attn.forward(self._normalize(self.attn_norm, x), rope=rope, mask=mask)
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        mask: ttnn.Tensor | None = None,
+        prompt_kv: PromptKV | None = None,
+    ):
+        update = self.attn.forward(self._normalize(self.attn_norm, x), rope=rope, mask=mask, prompt_kv=prompt_kv)
         x = ttnn.add(x, ttnn.typecast(update, ttnn.float32))
         update = self.mlp.forward(self._normalize(self.ff_norm, x))
         return ttnn.add(x, ttnn.typecast(update, ttnn.float32))
@@ -242,8 +260,11 @@ class LLaDATransformer(Module):
         rope: tuple[ttnn.Tensor, ttnn.Tensor],
         mask: ttnn.Tensor | None = None,
         gen_length: int = 256,
+        prompt_kv: Sequence[PromptKV] | None = None,
     ) -> ttnn.Tensor:
+        """With ``prompt_kv`` (one per layer), ``ids`` may be the generated positions alone, with their rows of ``rope`` and
+        ``mask``: the prompt's keys and values then come from the last forward over the whole sequence."""
         x = self.embed(ids)
-        for block in self.blocks:
-            x = block.forward(x, rope=rope, mask=mask)
+        for i, block in enumerate(self.blocks):
+            x = block.forward(x, rope=rope, mask=mask, prompt_kv=prompt_kv[i] if prompt_kv else None)
         return self.lm_head.forward(x, rows=gen_length)

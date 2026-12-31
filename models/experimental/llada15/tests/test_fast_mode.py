@@ -134,5 +134,20 @@ def test_threshold_above_one_is_reference(mesh_device):
             logger.info(f"block {block_length}, threshold 0.9: {pipeline.forwards} forwards")
             assert pipeline.forwards < GEN_LENGTH and MASK_TOKEN_ID not in quick
             assert pipeline.generate(ids, block_length=block_length) == expected
+
+        # Threshold 0 writes all 256 predictions in one step. With the prompt's keys and values just stored from the
+        # same input, a step over the generated positions alone must predict what the full step does.
+        def first_step(step):
+            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
+            pipeline.fast_step(step, prompt_refresh=2)
+            return pipeline._read_ids(pipeline.fast_sampler)
+
+        full, short = first_step(0), first_step(1)
+        same = sum(a == b for a, b in zip(full, short))
+        logger.info(f"short step against full step: {same}/{GEN_LENGTH} predictions equal")
+        assert same >= 0.99 * GEN_LENGTH  # the spec's top-1 bar for a forward
+        reused = pipeline.generate(ids, block_length=32, fast=FastMode(threshold=0.9, prompt_refresh=8))
+        assert MASK_TOKEN_ID not in reused
+        assert pipeline.generate(ids, block_length=32) == expected
     finally:
         pipeline.release()
