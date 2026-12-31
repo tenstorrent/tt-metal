@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Universal input/output tests for ttnn.fold — one case per routing path (RM/TILE × interleaved/H/W/B sharded × L1/DRAM × override × collapse_output × padding × legacy transpose). Default output is folded_4d (N, H/sh, W/sw, C*sh*sw); collapse_output=True emits (1, 1, N*H'*W', C*sh*sw) directly via compute_output_specs."""
+"""Universal input/output tests for ttnn.space_to_depth — one case per routing path (RM/TILE × interleaved/H/W/B sharded × L1/DRAM × override × collapse_output × padding × legacy transpose). Default output is folded_4d (N, H/sh, W/sw, C*sh*sw); collapse_output=True emits (1, 1, N*H'*W', C*sh*sw) directly via compute_output_specs."""
 
 import pytest
 import torch
@@ -22,7 +22,7 @@ DRAM_INTERLEAVED = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.B
 
 
 def _fold_golden(x_nhwc, stride_h, stride_w):
-    """NHWC pixel_unshuffle — matches ttnn.fold's (N, H/sh, W/sw, C*sh*sw) output."""
+    """NHWC pixel_unshuffle — matches ttnn.space_to_depth's (N, H/sh, W/sw, C*sh*sw) output."""
     N, H, W, C = x_nhwc.shape
     r = x_nhwc.reshape(N, H // stride_h, stride_h, W // stride_w, stride_w, C)
     return r.permute(0, 1, 3, 2, 4, 5).reshape(N, H // stride_h, W // stride_w, C * stride_h * stride_w)
@@ -142,7 +142,7 @@ def _run_fold(
         kwargs["padding"] = padding
     if collapse_output:
         kwargs["collapse_output"] = True
-    result = ttnn.fold(ttnn_in, stride_h, stride_w, **kwargs)
+    result = ttnn.space_to_depth(ttnn_in, stride_h, stride_w, **kwargs)
 
     N, H, W, C = shape
     ph_top = ph_bot = pw_l = pw_r = pc_f = pc_b = 0
@@ -280,7 +280,7 @@ def test_fold_wb_sharded_native_output(shard_factory, expected_layout, device):
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2)
     assert tuple(result.shape) == (1, 8, 8, 256)
     assert result.memory_config().memory_layout == expected_layout
     ref = _fold_golden(x, 2, 2)
@@ -413,7 +413,7 @@ def test_fold_tile_native_bit_exact(shape, stride, torch_dt, ttnn_dt, device):
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch_dt)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn_dt, device=device, memory_config=DRAM_INTERLEAVED)
-    got = ttnn.to_torch(ttnn.fold(ttnn_in, stride[0], stride[1]).cpu().to(ttnn.ROW_MAJOR_LAYOUT))
+    got = ttnn.to_torch(ttnn.space_to_depth(ttnn_in, stride[0], stride[1]).cpu().to(ttnn.ROW_MAJOR_LAYOUT))
     assert torch.equal(_fold_golden(x, stride[0], stride[1]), got)
 
 
@@ -487,7 +487,7 @@ def test_fold_tile_gate_pins_alignment(device, expect_error):
     with expect_error(RuntimeError, r"c_bytes=6 \(not 16B-aligned\)"):
         _prim_fold(t, stride_h, stride_w)
     # Composite falls back to untilize→RM and returns the correct result.
-    got = ttnn.to_torch(ttnn.fold(t, stride_h, stride_w).cpu().to(ttnn.ROW_MAJOR_LAYOUT))
+    got = ttnn.to_torch(ttnn.space_to_depth(t, stride_h, stride_w).cpu().to(ttnn.ROW_MAJOR_LAYOUT))
     assert torch.equal(_fold_golden(x, stride_h, stride_w), got)
 
 
@@ -558,7 +558,7 @@ def test_fold_use_transpose_as_fold_smoke(device):
     ttnn_in = ttnn.from_torch(
         x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=L1_INTERLEAVED
     )
-    result = ttnn.fold(ttnn_in, 2, 2, use_transpose_as_fold=True)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, use_transpose_as_fold=True)
     assert result is not None and len(result.shape) == 4
 
 
@@ -582,7 +582,7 @@ def test_fold_invalid_shard_shape_fatals(device):
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=bad_mc)
     try:
-        result = ttnn.fold(ttnn_in, 2, 2)
+        result = ttnn.space_to_depth(ttnn_in, 2, 2)
         # reshard_if_needed may repair the shard height; if so, verify correctness.
         ref = _fold_golden(x, 2, 2)
         got = ttnn.to_torch(result.cpu().to(ttnn.ROW_MAJOR_LAYOUT))
@@ -649,8 +649,8 @@ def test_fold_collapse_output_shape_bytes_invariance(device):
 
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
 
-    folded_4d = ttnn.fold(ttnn_in, stride_h, stride_w)
-    collapsed = ttnn.fold(ttnn_in, stride_h, stride_w, collapse_output=True)
+    folded_4d = ttnn.space_to_depth(ttnn_in, stride_h, stride_w)
+    collapsed = ttnn.space_to_depth(ttnn_in, stride_h, stride_w, collapse_output=True)
 
     N, H, W, C = shape
     Hp = H // stride_h
@@ -672,8 +672,8 @@ def test_fold_collapse_output_preserves_sharded_memory_config(device):
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
 
-    r_folded = ttnn.fold(ttnn_in, 2, 2)
-    r_collapsed = ttnn.fold(ttnn_in, 2, 2, collapse_output=True)
+    r_folded = ttnn.space_to_depth(ttnn_in, 2, 2)
+    r_collapsed = ttnn.space_to_depth(ttnn_in, 2, 2, collapse_output=True)
 
     assert r_folded.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
     assert r_collapsed.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
@@ -707,7 +707,7 @@ def test_fold_collapse_output_rejects_use_transpose_as_fold(device, expect_error
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
     with expect_error(RuntimeError, "collapse_output.*use_transpose_as_fold"):
-        ttnn.fold(ttnn_in, 2, 2, use_transpose_as_fold=True, collapse_output=True)
+        ttnn.space_to_depth(ttnn_in, 2, 2, use_transpose_as_fold=True, collapse_output=True)
 
 
 # Specless sharded override — helper either reuses input's rescaled spec (matching layout) or synthesises fresh.
@@ -866,7 +866,7 @@ def test_fold_specless_matching_layout_preserves_input_geometry(
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     mc = result.memory_config()
     assert mc.memory_layout == override_layout
     assert mc.shard_spec is not None
@@ -910,7 +910,7 @@ def test_fold_specless_cross_layout_override_inherits_input_orientation(override
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     mc = result.memory_config()
     assert mc.shard_spec is not None
     assert (
@@ -950,7 +950,7 @@ def test_fold_specless_sharded_override_grid_shrinks_when_rows_lt_max_cores(shap
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     max_cores = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
     mc = result.memory_config()
     assert mc.shard_spec is not None
@@ -980,7 +980,7 @@ def test_fold_specless_cross_layout_override_col_major_input_enum_col_wise(in_sh
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     mc = result.memory_config()
     assert mc.shard_spec is not None
     assert mc.shard_spec.orientation == ttnn.ShardOrientation.COL_MAJOR
@@ -1005,7 +1005,7 @@ def test_fold_specless_block_override_col_major_input_swaps_divisors(device):
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     mc = result.memory_config()
     assert mc.shard_spec is not None
     assert mc.shard_spec.orientation == ttnn.ShardOrientation.COL_MAJOR
@@ -1051,7 +1051,20 @@ def test_fold_fast_path_reshard_trigger_specless_matching_layout_override(device
     torch.manual_seed(0)
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
-    result = ttnn.fold(ttnn_in, 2, 2, override_memory_config=out_mc)
+    result = ttnn.space_to_depth(ttnn_in, 2, 2, override_memory_config=out_mc)
     ref = _fold_golden(x, 2, 2)
     got = ttnn.to_torch(result.cpu().to(ttnn.ROW_MAJOR_LAYOUT))
     assert_with_pcc(ref.float(), got.float(), 0.9999)
+
+
+def test_fold_deprecated_alias_warns_and_matches(device):
+    """ttnn.fold is a deprecated alias of ttnn.space_to_depth: it emits FutureWarning and returns the same bytes."""
+    torch.manual_seed(0)
+    shape = (1, 16, 16, 8)
+    x = torch.rand(shape, dtype=torch.bfloat16)
+    ttnn_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
+
+    expected = ttnn.to_torch(ttnn.space_to_depth(ttnn_in, 2, 2).cpu().to(ttnn.ROW_MAJOR_LAYOUT))
+    with pytest.warns(FutureWarning):
+        aliased = ttnn.fold(ttnn_in, 2, 2)
+    assert torch.equal(ttnn.to_torch(aliased.cpu().to(ttnn.ROW_MAJOR_LAYOUT)), expected)

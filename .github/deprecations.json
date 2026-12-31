@@ -234,6 +234,21 @@
       "owners": [
         "mdragulaTT"
       ]
+    },
+    {
+      "id": "fold-space-to-depth",
+      "description": "ttnn.fold (Python) and ttnn::fold (C++) are deprecated in favor of ttnn.space_to_depth / ttnn::space_to_depth, the same channels-last space-to-depth op under a name that does not clash with torch's fold (col2im). Python callers get a FutureWarning through the shared helper; C++ callers get [[deprecated]]. All in-repo callers moved to space_to_depth. The cleanup PR removes the ttnn.fold binding alias, the fold_with_warning wrapper, the [[deprecated]] ttnn::fold forwarding function and its golden alias.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/data_movement/fold/fold.hpp",
+        "ttnn/cpp/ttnn/operations/data_movement/fold/fold_nanobind.cpp",
+        "ttnn/ttnn/operations/data_movement.py"
+      ],
+      "introduced_by_pr": 72103,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": [
+        "mouliraj-mcw"
+      ]
     }
   ]
 }

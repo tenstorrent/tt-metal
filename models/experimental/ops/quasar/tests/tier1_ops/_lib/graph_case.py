@@ -211,7 +211,7 @@ QUASAR_COPY = {
     "ttnn.slice": _Q + "slice",
     "ttnn.transpose": _Q + "transpose",
     "ttnn.reshard": _Q + "reshard",
-    "ttnn.fold": _Q + "fold",
+    "ttnn.space_to_depth": _Q + "fold",
     "ttnn.to_memory_config": _Q + "to_memory_config",
     "ttnn.reshape": _Q + "reshape",
     "ttnn.untilize": _Q + "untilize",

@@ -466,6 +466,12 @@ def _golden_function(
 
 
 ttnn.attach_golden_function(
+    ttnn.space_to_depth,
+    golden_function=_golden_function,
+    preprocess_golden_function_inputs=_preprocess_fold_golden_inputs,
+)
+# Deprecated alias; kept for a deprecation window. Prefer ttnn.space_to_depth.
+ttnn.attach_golden_function(
     ttnn.fold, golden_function=_golden_function, preprocess_golden_function_inputs=_preprocess_fold_golden_inputs
 )
 

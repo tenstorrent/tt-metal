@@ -453,7 +453,7 @@ Data Movement
    ttnn.fill_implicit_tile_padding
    ttnn.fill_ones_rm
    ttnn.fill_rm
-   ttnn.fold
+   ttnn.space_to_depth
    ttnn.gather
    ttnn.indexed_fill
    ttnn.interleaved_to_sharded

@@ -179,7 +179,7 @@ add_main(
 # fold
 fold_mem = HS(G64, [3307, 16])
 add_main(
-    "ttnn.fold",
+    "ttnn.space_to_depth",
     f"{M}:609",
     [l1_in, lit(2), lit(2)],
     {

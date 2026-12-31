@@ -6,7 +6,7 @@
 #   python3 models/experimental/ops/quasar/tests/tier1_ops/_inventory/tools/merge.py
 #   python3 models/experimental/ops/quasar/tests/tier1_ops/_inventory/tools/gen_tests.py
 """
-Per-op test: ``ttnn.fold`` (single device).
+Per-op test: ``ttnn.space_to_depth`` (single device).
 
 1 case(s), one per distinct program-factory / code-path key (see ``_inventory/kernel_keys/conv_pool.md``),
 merged from 2 statically extracted call(s) made by the tier-1 model tests of:
@@ -19,11 +19,11 @@ import pytest
 
 from models.experimental.ops.quasar.tests.tier1_ops._lib import graph_case as G
 
-_OP = "ttnn.fold"
+_OP = "ttnn.space_to_depth"
 
 CASES = [
     {
-        "op": "ttnn.fold",
+        "op": "ttnn.space_to_depth",
         "models": ["resnet50"],
         "phase": "vision",
         "mesh": {"shape": [1, 1], "model_mesh": [1, 1]},

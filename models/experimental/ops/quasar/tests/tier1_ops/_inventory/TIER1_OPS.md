@@ -126,7 +126,7 @@
 | `ttnn.fill` | eltwise | 5 |  |  |  |  |  |  |  |  |  |  | 4 | 3 |  |  |  |  |
 | `ttnn.fill_cache` | sdpa | 2 |  |  |  | 1 | 1 |  |  |  |  |  | 1 |  |  | 2 |  |  |
 | `ttnn.floor` | eltwise | 1 |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | 1 |
-| `ttnn.fold` | conv_pool | 1 |  |  |  |  |  |  |  |  | 1 |  |  |  |  |  |  |  |
+| `ttnn.space_to_depth` | conv_pool | 1 |  |  |  |  |  |  |  |  | 1 |  |  |  |  |  |  |  |
 | `ttnn.full` | eltwise | 4 |  |  |  | 2 |  |  |  |  |  | 1 |  |  |  |  |  | 2 |
 | `ttnn.full_like` | eltwise | 1 |  |  |  |  |  |  |  |  |  |  |  | 1 |  |  |  |  |
 | `ttnn.fused_rms_minimal` | norm | 4 |  |  |  |  |  | 4 |  |  |  |  |  |  |  |  |  |  |

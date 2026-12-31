@@ -42,7 +42,7 @@ HOST_PREP_OPS = [
     "ttnn.experimental.quasar.prepare_conv_weights",
     "ttnn.experimental.quasar.prepare_conv_bias",
 ]
-FOLD_OPS = ["ttnn.fold"]
+FOLD_OPS = ["ttnn.space_to_depth"]
 NP_HALO_OPS = ["ttnn.experimental.neighbor_pad_halo"]
 HALO_SCATTER_OPS = ["ttnn.experimental.halo_scatter"]
 
@@ -935,7 +935,7 @@ def _pool_key(rec, aux=None):
 # fold / conv3d / prep / neighbor-pad halo
 # ---------------------------------------------------------------------------------------------
 def _fold_key(rec, aux=None):
-    """ttnn.fold on Quasar = QX/fold/fold.cpp:405-660 (mainline fold factories are legacy kernels)."""
+    """ttnn.space_to_depth on Quasar = QX/fold/fold.cpp:405-660 (mainline fold factories are legacy kernels)."""
     t = _raw(rec, "input")
     if not _is_t(t):
         raise _Unresolved("input")
@@ -1912,7 +1912,7 @@ if __name__ == "__main__":
     recs.append(ap_bf)
     # --- fold / prep / conv3d / mesh halo ---
     fold = {
-        "op": "ttnn.fold",
+        "op": "ttnn.space_to_depth",
         "notes": "",
         "outs": [],
         "args": [

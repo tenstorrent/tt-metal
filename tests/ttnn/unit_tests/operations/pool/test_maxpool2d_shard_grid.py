@@ -298,4 +298,4 @@ def test_height_sharded_col_major_grid_rejected(device, expect_error):
         torch_input, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
     )
     with expect_error(RuntimeError, "origin-anchored"):
-        ttnn.fold(tt_input, stride_h=1, stride_w=1, padding=[1, 0])
+        ttnn.space_to_depth(tt_input, stride_h=1, stride_w=1, padding=[1, 0])

@@ -163,7 +163,7 @@ def test_data_movement_goldens_cover_unsigned_inplace_fold_and_tied_sort():
     assert torch.equal(plus_one_output, torch.tensor([1, 0], dtype=torch.int64).to(torch.uint32))
 
     nchw_input = torch.arange(4, dtype=torch.float32).reshape(1, 1, 2, 2)
-    fold_output = ttnn.get_golden_function(ttnn.fold)(
+    fold_output = ttnn.get_golden_function(ttnn.space_to_depth)(
         nchw_input, 2, 2, use_transpose_as_fold=True, padding=[0, 0, 0, 0, 0, 0]
     )
     assert torch.equal(fold_output, torch.tensor([[[[0.0, 1.0, 2.0, 3.0]]]]))

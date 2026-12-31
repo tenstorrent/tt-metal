@@ -32,11 +32,11 @@ def _height_sharded(shape, shard_shape):
 
 
 def _fold(device):
-    ttnn.fold(_rm(device, (1, 8, 8, 32)), 0, 1)
+    ttnn.space_to_depth(_rm(device, (1, 8, 8, 32)), 0, 1)
 
 
 def _fold_transpose(device):
-    ttnn.fold(
+    ttnn.space_to_depth(
         _rm(device, (1, 8, 8, 32)), 0, 1, use_transpose_as_fold=True, output_shape=(1, 8, 8, 32), padding=[0, 0, 0, 0]
     )
 

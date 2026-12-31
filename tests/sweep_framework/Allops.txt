@@ -166,7 +166,7 @@ ttnn.floor_bw
 ttnn.floor_div
 ttnn.fmod
 ttnn.fmod_bw
-ttnn.fold
+ttnn.space_to_depth
 ttnn.frac
 ttnn.frac_bw
 ttnn.from_device

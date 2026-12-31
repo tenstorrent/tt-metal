@@ -394,7 +394,7 @@ class CLIPVisionEncoder(BaseVisionEncoder):
 
         # Patch embedding: Convert conv2d weights to linear for fold+linear approach
         # Original weight shape: [1024, 3, 14, 14] = [out_channels, in_channels, kernel_h, kernel_w]
-        # Pad channels from 3 to 4 (required by ttnn.fold for tile alignment)
+        # Pad channels from 3 to 4 (required by ttnn.space_to_depth for tile alignment)
         # Then convert to HWIO format and reshape to 2D for ttnn.linear
         # Note: CLIP patch embedding has no bias
         # Pattern: models/demos/vision/classification/vit/wormhole/tests/test_ttnn_optimized_sharded_vit_wh.py
@@ -467,7 +467,7 @@ class CLIPVisionEncoder(BaseVisionEncoder):
 
     def patchify(self, images):
         """
-        Convert images to patch embeddings using ttnn.fold + ttnn.linear
+        Convert images to patch embeddings using ttnn.space_to_depth + ttnn.linear
 
         This is the recommended approach for Tenstorrent hardware as it's faster
         than conv2d. The convolutional patch embedding is converted to a linear
@@ -481,11 +481,11 @@ class CLIPVisionEncoder(BaseVisionEncoder):
         """
         batch_size = images.shape[0]
 
-        # Step 1: Permute to NHWC format (required by ttnn.fold)
+        # Step 1: Permute to NHWC format (required by ttnn.space_to_depth)
         # [B, 3, 336, 336] → [B, 336, 336, 3]
         images = torch.permute(images, (0, 2, 3, 1))
 
-        # Step 2: Pad channels from 3 to 4 (required by ttnn.fold for tile alignment)
+        # Step 2: Pad channels from 3 to 4 (required by ttnn.space_to_depth for tile alignment)
         # [B, 336, 336, 3] → [B, 336, 336, 4]
         images = torch.nn.functional.pad(images, (0, 1, 0, 0, 0, 0, 0, 0))
 
@@ -494,7 +494,7 @@ class CLIPVisionEncoder(BaseVisionEncoder):
         img_h, img_w = 336, 336
         images = images.reshape(batch_size, img_h, img_w // self._patch_size, 4 * self._patch_size)
 
-        # Step 4: Convert to ttnn tensor (ROW_MAJOR for ttnn.fold)
+        # Step 4: Convert to ttnn tensor (ROW_MAJOR for ttnn.space_to_depth)
         images_ttnn = ttnn.from_torch(
             images,
             dtype=ttnn.bfloat16,
@@ -506,7 +506,7 @@ class CLIPVisionEncoder(BaseVisionEncoder):
 
         # Step 5: Fold patches (stride_h=patch_size, stride_w=1)
         # This rearranges the image into a sequence of flattened patches
-        folded = ttnn.fold(images_ttnn, stride_h=self._patch_size, stride_w=1)
+        folded = ttnn.space_to_depth(images_ttnn, stride_h=self._patch_size, stride_w=1)
         ttnn.deallocate(images_ttnn)
 
         # Step 6: Convert to TILE layout for linear projection

@@ -606,7 +606,7 @@ class resnet50:
         logger.debug(f"==== fold on device")
 
         # run fold
-        fold_output_tensor = ttnn.fold(
+        fold_output_tensor = ttnn.space_to_depth(
             input_tensor,
             self.fold_stride_h,
             self.fold_stride_w,
