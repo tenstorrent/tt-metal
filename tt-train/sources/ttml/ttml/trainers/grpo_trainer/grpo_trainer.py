@@ -386,7 +386,7 @@ class GRPOConfig:
     # None defaults to symmetric clipping (epsilon_high = epsilon). Set e.g. epsilon_high=0.28 for upper clip 1.28.
     epsilon_high: Optional[float] = None
     # Weight on the C^1 tangent-capped Schulman k3 KL penalty to the base/reference policy:
-    #   kl(d) = exp(d_c) - d_c - 1 + (d - d_c) * (exp(cap) - 1), d = log pi_ref - log pi_new.
+    #   kl(d) = exp(clip(d, -20, cap)) - d - 1 + relu(d - cap) * exp(cap), d = log pi_ref - log pi_new.
     # 0.0 disables the reference forward pass entirely.
     kl_coef: float = 0.0
     # Upper tangent-continuation cap for k3 KL log-ratio d = log(pi_ref / pi_new) (default 2.0 -> max slope ~6.39).
@@ -1473,8 +1473,8 @@ def kl_stats(
     cap = float(kl_log_ratio_cap)
     d = new_np[tokens] - ref_np[tokens]
     d_c = np.clip(d, -20.0, cap)
-    slope = math.exp(cap) - 1.0
-    return (np.exp(d_c) - d_c - 1.0) + (d - d_c) * slope
+    d_excess = np.maximum(d - cap, 0.0)
+    return (np.exp(d_c) - d - 1.0) + d_excess * math.exp(cap)
 
 
 def _count_batch_unmasked_tokens(batch: RolloutBatch) -> float:
@@ -1512,6 +1512,8 @@ def grpo_per_token_objective(
 
     hi = float(eps if eps_high is None else eps_high)
     log_cap = 20.0
+    if ratio_mask_min is not None:
+        log_cap = min(max(log_cap, -math.log(float(ratio_mask_min)) + 1.0), 80.0)
     if ratio_mask_max is not None:
         log_cap = min(max(log_cap, math.log(float(ratio_mask_max)) + 1.0), 80.0)
     log_ratio = ttml.ops.unary.clip(nlog_probs_old - nlog_probs_new, -log_cap, log_cap)
@@ -1527,9 +1529,13 @@ def grpo_per_token_objective(
         cap = float(kl_log_ratio_cap)
         d = nlog_probs_new - nlog_probs_ref
         d_c = ttml.ops.unary.clip(d, -20.0, cap)
-        ones = ttml.autograd.create_tensor(ttml.core.ones_like(d_c.get_value()), requires_grad=False)
-        slope = float(math.exp(cap) - 1.0)
-        kl = (ttml.ops.unary.exp(d_c) - d_c - ones) + (d - d_c) * slope
+        ones_val = ttml.core.ones_like(d_c.get_value())
+        ones = ttml.autograd.create_tensor(ones_val, requires_grad=False)
+        cap_t = ttml.autograd.create_tensor(ttnn.multiply(ones_val, cap), requires_grad=False)
+        d_excess = ttml.ops.unary.relu(d - cap_t)
+        # Exact k3 for d in [-20, cap], C^1 tangent continuation for d > cap (slope exp(cap) - 1),
+        # and exp(-20) - d - 1 >= 0 (restoring slope -1) for d < -20.
+        kl = (ttml.ops.unary.exp(d_c) - d - ones) + d_excess * float(math.exp(cap))
         kl_term = kl * float(kl_coef)
 
     new_val = nlog_probs_new.get_value()
@@ -1699,6 +1705,14 @@ class GRPOTrainer:
                 applied once, right after the model is built and before its
                 weights or a trainer checkpoint load.
             tools: Functions the model can call; needs ``config.multi_turn``.
+            ref_model: Optional pre-built frozen reference model for KL-to-base
+                regularization (``config.kl_coef > 0``). For real ``ttml`` models,
+                prefer ``ref_model_factory`` so the reference model is built after
+                :func:`setup_ttml_model` opens the device/mesh.
+            ref_model_factory: Zero-argument callable invoked inside
+                ``_build_policy`` right after :func:`setup_ttml_model` opens the
+                device/mesh when ``config.kl_coef > 0``. Ignored (with a warning)
+                when ``config.kl_coef == 0``.
 
         The trainer opens the device and builds the policy model and tokenizer
         (``self.model`` / ``self.tokenizer``) with
@@ -2238,11 +2252,13 @@ class GRPOTrainer:
         micro_batch_logprobs: List[Tuple[np.ndarray, ...]],
         micro_batch_ref_logprobs: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     ) -> None:
-        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl``, ratio-mask, KL, and TIS metrics.
+        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl``, ratio-mask, KL-to-ref, and TIS metrics.
 
-        Each entry of ``micro_batch_logprobs`` is one micro-batch's
-        ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``; ``ppo_old_np`` is
-        the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
+        ``ppo_kl`` is sampler-vs-trainer KL (``log pi_old - log pi_new``), whereas
+        ``kl_mean`` is C^1 tangent-capped Schulman k3 KL to the frozen base/reference
+        policy (``nan`` when ``kl_coef == 0``). Each entry of ``micro_batch_logprobs``
+        is one micro-batch's ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``;
+        ``ppo_old_np`` is the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
         """
         cfg = self.config
         eps = cfg.epsilon

@@ -390,8 +390,13 @@ from ttml.trainers import GRPOConfig
 | `max_completion_length` | `int` | — | `max_completion_length` | Maximum number of tokens to generate per completion. |
 | `gradient_accumulation_steps` | `int` | — | `gradient_accumulation_steps` | Number of micro-batches per generation (effective) batch. Each generation batch generates `gradient_accumulation_steps` times the per-micro-batch completions, and the trainer accumulates gradients over that many micro-batches before a single optimizer step. Effective batch size (in completions) = `per_device_train_batch_size * num_devices * gradient_accumulation_steps`. |
 | `num_iterations` | `int` | — | `num_iterations` | Number of training passes over each batch of completions (mini-epochs). |
-| `epsilon` | `float` | — | `epsilon` | Clipping parameter for the GRPO surrogate loss (analogous to PPO clip range). |
-| `loss_type` | `str` | `"grpo"` | `loss_type` | How the surrogate loss sums the tokens. `"grpo"`: each completion's token sum is divided by its length, then averaged over completions. `"dr_grpo"`: the token sum of all completions is divided by `completions * max_completion_length`. Other TRL values are not supported; TRL's default is `"dapo"`. The advantages subtract the group mean and are not divided by the group std, as TRL `scale_rewards="none"` (TRL's default is `"group"`). |
+| `epsilon` | `float` | — | `epsilon` | Lower (and default upper) clipping parameter for the GRPO surrogate loss (`[1 - epsilon, 1 + epsilon_high]`, finite and in `[0, 1)`). |
+| `epsilon_high` | `float \| None` | `None` | `epsilon_high` | Optional asymmetric upper clip offset (`1 + epsilon_high`). `None` defaults to symmetric clipping (`epsilon_high = epsilon`). |
+| `loss_type` | `str` | `"grpo"` | `loss_type` | How the surrogate loss aggregates tokens. `"grpo"` / `"per_completion"`: each completion's token sum is divided by its length, then averaged over completions. `"dr_grpo"`: the token sum of all completions is divided by `completions * max_completion_length`. `"token_mean"`: mean over all unmasked completion tokens across the entire optimizer step (equivalent to TRL `"dapo"`). The advantages subtract the group mean and are not divided by the group std, as TRL `scale_rewards="none"` (TRL's default is `"group"`). |
+| `kl_coef` | `float` | `0.0` | `beta` | Weight on the C¹ tangent-capped Schulman k3 KL penalty to the base/reference policy (`kl(d) = exp(clip(d, -20, cap)) - d - 1 + relu(d - cap) * exp(cap)` where `d = log π_ref - log π`). `0.0` disables the reference forward pass. When `> 0`, requires either a LoRA model with `disable_adapters()` or an explicit `ref_model` / `ref_model_factory`. |
+| `kl_log_ratio_cap` | `float` | `2.0` | — | Upper tangent-continuation cap for k3 KL log-ratio `d` (in `(0, 20]`, default `2.0` caps slope at `exp(2) - 1 ≈ 6.39`). |
+| `ratio_mask_min` | `float \| None` | `None` | — | Optional lower probability-ratio bound (`π / π_old`). Out-of-band tokens get zero surrogate gradient while KL-to-base stays active. |
+| `ratio_mask_max` | `float \| None` | `None` | — | Optional upper probability-ratio bound (`π / π_old`). Must be strictly greater than `ratio_mask_min` when both are set. |
 | `importance_sampling` | `str` | `"ppo-is"` | — | `"ppo-is"` or `"decoupled-tis"`; see [Importance sampling](#importance-sampling). TRL has no PPO-IS. TRL's `vllm_importance_sampling_mode="token_truncate"` is `"decoupled-tis"` only without `top_k` and `top_p`: TRL computes the trainer's log-probs over the top-k/top-p tokens of each step, and this trainer uses the full vocabulary. TRL's default since v0.26.0 is `"sequence_mask"`, which is neither of the two. |
 | `tis_cap` | `float` | `2.0` | `vllm_importance_sampling_clip_max` | The cap C of the `"decoupled-tis"` weight `min(pi_prox / pi_rollout, C)`. Must be finite and > 0. Checked only with `"decoupled-tis"`. |
 | `prompts_to_train` | `int` | — | *(use `max_steps`)* | Total number of prompts to train on. Unlike TRL which uses `max_steps`, this directly specifies the data budget. Equivalent to `max_steps * (per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations)`. **Currently, `prompts_to_train` must be divisible by the generation batch size in prompts (`per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations`) to avoid a ragged final batch.** |
@@ -441,6 +446,8 @@ GRPOTrainer(
     callbacks=None,
     reward_funcs=None,
     tools=(),
+    ref_model=None,
+    ref_model_factory=None,
 )
 ```
 
@@ -456,6 +463,8 @@ GRPOTrainer(
 | `callbacks` | `list[TrainerCallback] \| None` | Hooks into the training loop (see [Callbacks](#callbacks)). |
 | `reward_funcs` | `list[Callable] \| None` | Reward functions summed per completion; with more than one, each one's mean is logged as `<name>_mean`. |
 | `tools` | `Sequence[Callable]` | Functions the model can call; needs `grpo_config.multi_turn`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
+| `ref_model` | `Any \| None` | Optional pre-built frozen reference policy for KL regularization (`kl_coef > 0`). For real `ttml` models, use `ref_model_factory` instead so the trainer opens the device first. |
+| `ref_model_factory` | `Callable[[], Any] \| None` | Zero-argument factory invoked after `setup_ttml_model` opens the device/mesh when `kl_coef > 0`. Ignored (with a warning) when `kl_coef == 0`. Pass at most one of `ref_model` or `ref_model_factory`. |
 
 The constructor opens the device, loads the model, builds the rollout
 sampler (in-process), the optimizer and the LR scheduler, tokenizes the
@@ -573,7 +582,8 @@ step, reward_mean, reward_std, mean_completion_len, min_completion_len,
 max_completion_len, lr, step_time_s, generation_time_s, reward_time_s,
 rollout_wait_s, weight_sync_time_s, rollout_weight_version, rollouts_dropped,
 rollout_staleness_mean, rollout_staleness_max,
-logprob_mismatch_mean, logprob_mismatch_max, clip_frac
+logprob_mismatch_mean, logprob_mismatch_max, clip_frac,
+ratio_masked_frac, ratio_masked_below_frac, ratio_masked_above_frac, kl_mean
 ```
 
 (`generation_time_s` times `generate()`, `reward_time_s` the reward functions,
@@ -588,7 +598,12 @@ between the policy and that weight version; `logprob_mismatch_mean` /
 `logprob_mismatch_max` are `|log π − log π_old|` over completion tokens, with the
 sampler's `π_old`; `clip_frac` is the fraction of completion tokens whose clipped
 term is the minimum, so they get no gradient. `clip_frac` uses the `π_old` of the
-PPO ratio, which is `π_prox` with `decoupled-tis`.)
+PPO ratio, which is `π_prox` with `decoupled-tis`; `ratio_masked_frac` (and
+directional splits `ratio_masked_below_frac` / `ratio_masked_above_frac`) is the
+fraction of completion tokens excluded from the surrogate by `ratio_mask_min` /
+`ratio_mask_max`; `kl_mean` is the mean C¹ tangent-capped Schulman k3 KL to the
+frozen reference policy `π_ref` — distinct from `ppo_kl` below, which measures
+sampler-vs-trainer KL — and is `nan` when `kl_coef == 0`.)
 
 — followed by one `<CallbackClassName>_time_s` column per callback present at
 `on_train_begin` (**excluding `GRPOMonitor` itself**), followed by every extra

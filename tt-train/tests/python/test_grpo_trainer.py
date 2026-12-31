@@ -35,6 +35,7 @@ import collections
 import contextlib
 import functools
 import json
+import logging
 import os
 import queue
 import signal
@@ -3169,7 +3170,14 @@ def _first_block_grads_after_one_step(
 
 
 @pytest.mark.requires_device
-@pytest.mark.parametrize("loss_type", ["grpo", pytest.param("dr_grpo", marks=pytest.mark.timeout(900))])
+@pytest.mark.parametrize(
+    "loss_type",
+    [
+        "grpo",
+        pytest.param("dr_grpo", marks=pytest.mark.timeout(900)),
+        pytest.param("token_mean", marks=pytest.mark.timeout(900)),
+    ],
+)
 @pytest.mark.parametrize("parallelism", ["enable_ddp", "enable_fsdp"])
 def test_grpo_gradients_match_across_device_counts(fresh_device_mesh, parallelism, loss_type):
     """Gradients don't depend on the device count.
@@ -3369,13 +3377,17 @@ def test_ratio_mask_stats_and_kl_stats():
     none_masked = ratio_mask_stats(old_np, new_np, mask_np)
     np.testing.assert_array_equal(none_masked, [False, False, False, False, False])
 
-    # Test both exact k3 (d <= 2.0) and C^1 linear continuation (d = 5.0 > cap = 2.0).
-    ref_np = np.array([[1.0, 2.0, 3.0, 4.0, 0.0, 99.0]], dtype=np.float32)
-    policy_np = np.array([[1.0, 2.5, 2.5, 4.0, 5.0, 0.0]], dtype=np.float32)
-    d = np.array([0.0, 0.5, -0.5, 0.0, 5.0], dtype=np.float32)
+    # Test exact k3 (-20 <= d <= 2.0), C^1 linear continuation (d = 5.0 > cap = 2.0),
+    # and deep negative drift (d = -25.0 < -20.0, stays non-negative with slope -1).
+    ref_np = np.array([[1.0, 2.0, 3.0, 25.0, 0.0, 99.0]], dtype=np.float32)
+    policy_np = np.array([[1.0, 2.5, 2.5, 0.0, 5.0, 0.0]], dtype=np.float32)
+    d = np.array([0.0, 0.5, -0.5, -25.0, 5.0], dtype=np.float32)
     d_c = np.clip(d, -20.0, 2.0)
-    expected_kl = (np.exp(d_c) - d_c - 1.0) + (d - d_c) * (np.exp(2.0) - 1.0)
-    np.testing.assert_allclose(kl_stats(policy_np, ref_np, mask_np), expected_kl, rtol=1e-6, atol=1e-6)
+    d_excess = np.maximum(d - 2.0, 0.0)
+    expected_kl = (np.exp(d_c) - d - 1.0) + d_excess * np.exp(2.0)
+    actual_kl = kl_stats(policy_np, ref_np, mask_np)
+    assert np.all(actual_kl >= 0.0)
+    np.testing.assert_allclose(actual_kl, expected_kl, rtol=1e-6, atol=1e-6)
 
 
 def test_count_batch_unmasked_tokens_respects_loss_mask():
@@ -3503,21 +3515,61 @@ def test_train_loop_host_wires_token_mean_kl_and_ratio_mask_metrics(monkeypatch)
     assert recorded[2]["kl_mean"] == pytest.approx(expected_kl, rel=1e-5)
 
 
-def test_ref_model_factory_and_kl_zero_logging(expect_error, caplog):
+def test_ref_model_factory_and_kl_zero_logging(expect_error, caplog, monkeypatch):
     """ref_model_factory runs after setup_ttml_model; kl_coef==0 warns on unused ref and logs kl_mean=nan."""
+    order = []
+
+    def fake_setup_ttml_model(*args, **kwargs):
+        order.append("setup_ttml_model")
+        return SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN), _IdsTokenizer()
+
+    monkeypatch.setattr(grpo_trainer_module, "init_distributed_training", lambda config, device_config: None)
+    monkeypatch.setattr(grpo_trainer_module, "is_rollout_rank", lambda config: False)
+    monkeypatch.setattr(grpo_trainer_module, "setup_ttml_model", fake_setup_ttml_model)
+    monkeypatch.setattr(grpo_trainer_module, "resolve_batch_layout", lambda: SimpleNamespace(num_shards=1))
+    monkeypatch.setattr(grpo_trainer_module, "build_rollout_sampler", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(GRPOTrainer, "_setup", lambda self, ds: order.append("setup"))
+
+    def make_ref():
+        order.append("ref_model_factory")
+        return SimpleNamespace(name="ref")
+
+    trainer = GRPOTrainer(
+        transformer_config=SimpleNamespace(model_type="llama"),
+        device_config=SimpleNamespace(enable_fsdp=False),
+        model_source=HF_MODEL_ID,
+        dataset_func=lambda: None,
+        config=GRPOConfig(**{**_HOST_GRPO_CONFIG, "kl_coef": 0.01}),
+        reward_funcs=[lambda completions, **_: list(_REWARDS)],
+        optimizer_dict={"type": "AdamW"},
+        ref_model_factory=make_ref,
+    )
+    assert order == ["setup_ttml_model", "ref_model_factory", "setup"]
+    assert trainer._ref_model.name == "ref"
+
+    # kl_coef == 0.0 warns on unused ref_model_factory and does NOT invoke it.
+    unused_calls = []
+    with caplog.at_level(logging.WARNING):
+        trainer_zero = GRPOTrainer(
+            transformer_config=SimpleNamespace(model_type="llama"),
+            device_config=SimpleNamespace(enable_fsdp=False),
+            model_source=HF_MODEL_ID,
+            dataset_func=lambda: None,
+            config=GRPOConfig(**_HOST_GRPO_CONFIG),
+            reward_funcs=[lambda completions, **_: list(_REWARDS)],
+            optimizer_dict={"type": "AdamW"},
+            ref_model_factory=lambda: unused_calls.append("called") or SimpleNamespace(),
+        )
+    assert unused_calls == []
+    assert trainer_zero._ref_model is None
+    assert any("kl_coef == 0.0" in rec.message for rec in caplog.records)
+
+    # kl_coef > 0 without ref_model/factory/disable_adapters fails fast in _init_ref_model.
     trainer_stub = object.__new__(GRPOTrainer)
     trainer_stub.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
     trainer_stub._ref_model = None
-    built = []
-    trainer_stub._ref_model_factory = lambda: built.append("built") or SimpleNamespace(name="ref")
-    trainer_stub.config = GRPOConfig(**{**_HOST_GRPO_CONFIG, "kl_coef": 0.01})
-    trainer_stub._init_ref_model()
-    assert built == ["built"]
-    assert trainer_stub._ref_model.name == "ref"
-
-    # kl_coef > 0 without ref_model/factory/disable_adapters fails fast in _init_ref_model.
-    trainer_stub._ref_model = None
     trainer_stub._ref_model_factory = None
+    trainer_stub.config = GRPOConfig(**{**_HOST_GRPO_CONFIG, "kl_coef": 0.01})
     with expect_error(ValueError, "kl_coef > 0"):
         trainer_stub._init_ref_model()
 
@@ -3650,10 +3702,11 @@ def _torch_reference_grpo_loss(
     kl_term = None
     if kl_coef > 0.0 and ref_np is not None:
         nlog_ref = torch.tensor(ref_np, dtype=torch.float32)
+        cap = float(kl_log_ratio_cap)
         d = nlog_new - nlog_ref
-        d_c = torch.clamp(d, -20.0, float(kl_log_ratio_cap))
-        slope = float(np.exp(kl_log_ratio_cap) - 1.0)
-        kl_term = kl_coef * ((torch.exp(d_c) - d_c - 1.0) + (d - d_c) * slope)
+        d_c = torch.clamp(d, -20.0, cap)
+        d_excess = torch.relu(d - cap)
+        kl_term = kl_coef * ((torch.exp(d_c) - d - 1.0) + d_excess * float(np.exp(cap)))
 
     eff_mask = mask.clone()
     with torch.no_grad():
@@ -3797,7 +3850,12 @@ def test_compute_grpo_loss_extreme_off_policy_ratio_and_tangent_kl_cap(expect_er
     old_np[0, 2] = 25.0
     new_np[0, 2] = 25.0
     ref_np[0, 2] = 0.0
-    mask_np[0, :3] = 1.0
+    # Token 3 has huge negative KL drift d = new - ref = -25.0 < -20.0 (and is ratio-masked so only KL contributes)
+    # -> KL stays non-negative with restoring negative grad (-kl_coef / 4), never flipping sign.
+    old_np[0, 3] = 100.0
+    new_np[0, 3] = 0.0
+    ref_np[0, 3] = 25.0
+    mask_np[0, :4] = 1.0
     adv_np = np.array([-1.0], dtype=np.float32)
 
     weights_np = grpo_trainer_module.completion_weights(mask_np, loss_type="grpo")
@@ -3858,3 +3916,4 @@ def test_compute_grpo_loss_extreme_off_policy_ratio_and_tangent_kl_cap(expect_er
     assert actual_loss == pytest.approx(ref_loss, rel=2e-2, abs=1e-2)
     np.testing.assert_allclose(actual_grad, ref_grad, rtol=3e-2, atol=2e-3)
     assert 0.05 < abs(float(actual_grad[0, 2])) < 1.0
+    assert float(actual_grad[0, 3]) == pytest.approx(-0.1 / 4.0, rel=5e-2, abs=2e-3)
