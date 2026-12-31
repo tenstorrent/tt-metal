@@ -1104,6 +1104,8 @@ def run_script(
     if context is None:
         _enforce_dependencies(args)
         context = _init_ttexalens(args)
+    else:
+        _ungate_trisc_clocks(context)
 
     # Run scripts in order
     result: Any = None
