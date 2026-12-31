@@ -13,9 +13,6 @@ inline constexpr uint32_t MAX_CHANNELS = 8;
 // Source domains a chip counts completions for, its own included.
 inline constexpr uint32_t MAX_DOMAINS = 36;
 inline constexpr uint32_t FLOWS_PER_DOMAIN = 32;
-// Source chips a chip counts transfers for, and the links a transfer uses toward one chip.
-inline constexpr uint32_t MAX_TRANSFER_ROWS = 256;
-inline constexpr uint32_t TRANSFER_LINKS = 2;
 inline constexpr uint32_t QUEUE_DEPTH = 64;
 // Most staging slots: each has a NoC transaction ID of its own, 1 to 15.
 inline constexpr uint32_t WINDOW = 15;
@@ -80,8 +77,7 @@ struct Header {
     // a single byte: other posters write the bytes beside it. (Not with noc_inline_dw_write, which on Blackhole always
     // writes four bytes to L1.)
     uint8_t posted[MAX_CHANNELS];
-    uint32_t transfers_begun;  // for hosts: a client has posted transfers since the counters were cleared
-    uint32_t pad[3];
+    uint32_t pad[4];
 };
 static_assert(QUEUE_DEPTH < 256, "a posted byte tells every number of outstanding requests apart");
 static_assert(MAX_CHANNELS % sizeof(uint32_t) == 0 && offsetof(Header, posted) % sizeof(uint32_t) == 0);
@@ -117,18 +113,13 @@ static_assert(sizeof(Header) % LAYOUT_ALIGNMENT == 0 && sizeof(ChannelEntry) % L
 
 // One row per source domain, one counter per flow: what Target::counter_addr points at.
 using CompletionRow = uint32_t[FLOWS_PER_DOMAIN];
-// One row per source chip of the domain, one counter per link out of that chip toward this one: the transfer writes
-// that left by it and have landed.
-using TransferRow = uint32_t[TRANSFER_LINKS];
 
 struct Layout {
     Header header;
     ChannelEntry channels[MAX_CHANNELS];
     CompletionRow completions[MAX_DOMAINS];
-    TransferRow transfer_completions[MAX_TRANSFER_ROWS];
 };
 static_assert(offsetof(Layout, channels) % LAYOUT_ALIGNMENT == 0);
 static_assert(offsetof(Layout, completions) % NOC_ALIGNMENT == 0);
-static_assert(offsetof(Layout, transfer_completions) % NOC_ALIGNMENT == 0);
 
 }  // namespace tt::tt_fabric::host_rdma::service_abi

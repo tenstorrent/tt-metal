@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -47,10 +46,6 @@ enum class ServiceCore { Tensix, Dram };
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
 
-// `node`'s row in every chip's transfer counters: its place in the mesh graph, so all processes agree. None past the
-// last.
-std::optional<uint32_t> transfer_row(const MeshGraph& mesh_graph, FabricNodeId node);
-
 // The service on one core of a chip, with its channels; owns that core's L1 from the unreserved base. Posting goes
 // through a HostRdmaClient, its own (write, drain) or one another process attaches with info(). Not thread safe.
 class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
@@ -77,21 +72,9 @@ public:
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
-    // See HostRdmaClient.
-    std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
-    bool landed(const LinkFence& fence) const { return client_->landed(fence); }
-    // Zeroes this chip's transfer counters. Clients count from 0, so old counts would report new transfers landed too
-    // early. Clear every chip of the domain
-    // - before a new client takes over from the last one,
-    // - after a service has restarted, which zeroes only its own chip's counters,
-    // - after write_transfer has timed out.
-    // A client that keeps posting must then restart_transfers(); the services' own do so here. No transfer may be on
-    // its way. If a client died with its fences, attach another, drain(), and post a write on a flow over each link to
-    // each chip: once these are counted, all before them have landed.
-    void clear_transfers();
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
-    // can then post to all of them, spreading flows over the routers.
+    // can then post to all of them, spreading writes over the links.
     void open_channels_toward(std::span<const FabricNodeId> destinations);
     // Lets writes go into `domain`, another domain, counting completions in `completions` there. Every chip of the
     // service's domain adds the same.
@@ -132,7 +115,6 @@ private:
     uint32_t channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
     void clear_completions(uint32_t slot);
-    void zero_counters(uint32_t addr, size_t bytes);
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);
 

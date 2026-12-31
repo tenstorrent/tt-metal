@@ -599,7 +599,6 @@ void bind_fabric_api(nb::module_& mod) {
         .def_ro("dram_cores", &HostRdmaChipService::dram_cores)
         .def_ro("entries", &HostRdmaChipService::entries)
         .def_ro("sources", &HostRdmaChipService::sources)
-        .def_ro("transfer_row", &HostRdmaChipService::transfer_row)
         .def_ro("completions_x", &HostRdmaChipService::completions_x)
         .def_ro("completions_y", &HostRdmaChipService::completions_y)
         .def_ro("completions_addr", &HostRdmaChipService::completions_addr)
@@ -612,7 +611,6 @@ void bind_fabric_api(nb::module_& mod) {
     )")
         .def("chips", &HostRdmaServices::chips, nb::rv_policy::copy)
         .def("read_completions", &HostRdmaServices::read_completions, nb::arg("source"))
-        .def("clear_transfers", &HostRdmaServices::clear_transfers)
         .def("stop", &HostRdmaServices::stop)
         .def("describe", &HostRdmaServices::describe);
 

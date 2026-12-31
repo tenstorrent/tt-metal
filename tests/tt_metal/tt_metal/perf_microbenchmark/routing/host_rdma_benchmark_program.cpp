@@ -550,8 +550,9 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
                 .dst_at = {destination, base + channel_offset + offset},
                 .size = test.request_bytes,
                 .dst_domain = std::nullopt,
-                // Exercise modulo selection without making the flow ID equal to the channel index.
-                .flow = channels + c};
+                // Any flow but the channel's index: it only names the counter.
+                .flow = channels + c,
+                .link = c};
             sink.writes.push_back(w);
         }
         if (test.change_routes) {

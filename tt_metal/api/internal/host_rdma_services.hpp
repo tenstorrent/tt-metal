@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,8 +49,6 @@ struct HostRdmaChipService {
     std::map<std::string, std::vector<uint32_t>> entries;
     // The source domains this chip counts completions for, and the slot of each: only its own, in own_domain_slot.
     std::map<uint32_t, uint32_t> sources;
-    // The chip's row in its domain's transfer counters (HostRdmaClient::write_transfer).
-    std::optional<uint32_t> transfer_row;
 
     // The service's completion counters (service_abi::Layout::completions): row `slot`, one per source domain (see
     // `sources`), holds a 32-bit counter per flow, at completions_addr + (slot * flows_per_slot + flow) * 4 on core
@@ -89,9 +86,6 @@ public:
     // Every chip's counters for the writes from `source` (a domain it counts, see HostRdmaChipService::sources), one
     // per flow, in chips() order.
     std::vector<std::array<uint32_t, HostRdmaChipService::FLOWS>> read_completions(uint32_t source) const;
-    // Zeroes every local chip's transfer counters. host_rdma::HostRdmaService::clear_transfers says when this is
-    // needed, and then every process of the domain must do it.
-    void clear_transfers();
     // Stops every service; idempotent. Does not wait for posted requests.
     void stop();
     std::string describe() const;

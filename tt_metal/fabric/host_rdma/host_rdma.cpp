@@ -190,16 +190,6 @@ private:
 
 }  // namespace
 
-std::optional<uint32_t> transfer_row(const MeshGraph& mesh_graph, FabricNodeId node) {
-    uint32_t row = node.chip_id;
-    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
-        if (*mesh < *node.mesh_id) {
-            row += static_cast<uint32_t>(mesh_graph.get_mesh_shape(mesh).mesh_size());
-        }
-    }
-    return row < sabi::MAX_TRANSFER_ROWS ? std::optional(row) : std::nullopt;
-}
-
 std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
     const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
     ServiceCore core,
@@ -326,8 +316,7 @@ HostRdmaService::HostRdmaService(
         .dram_read_alignment = dram_read_alignment,
         .dram_cores = dram_cores(cluster_, chip_),
         .domains = {},
-        .sources = {{domain, OWN_DOMAIN_SLOT}},
-        .transfer_row = transfer_row(context_.get_control_plane().get_mesh_graph(), node_)};
+        .sources = {{domain, OWN_DOMAIN_SLOT}}};
 
     auto layout = std::make_unique<sabi::Layout>();
     layout->header.staging_addr = staging_addr;
@@ -423,20 +412,9 @@ void HostRdmaService::remove_source(DomainId source) {
 }
 
 void HostRdmaService::clear_completions(uint32_t slot) {
-    constexpr auto row = static_cast<uint32_t>(sizeof(sabi::CompletionRow));
-    zero_counters(completion_region().addr + slot * row, row);
-}
-
-void HostRdmaService::clear_transfers() {
-    zero_counters(client_->info().transfer_completions().addr, sizeof(sabi::Layout::transfer_completions));
-    publish_word(layout_addr_ + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun), 0);
-    client_->restart_transfers();
-}
-
-void HostRdmaService::zero_counters(uint32_t addr, size_t bytes) {
-    const std::vector<uint32_t> zeros(bytes / sizeof(uint32_t));
+    const sabi::CompletionRow zeros{};
     tt_driver_atomics::sfence();
-    writer_->write(zeros.data(), static_cast<uint32_t>(bytes), addr);
+    writer_->write(zeros, sizeof(zeros), completion_region().addr + slot * static_cast<uint32_t>(sizeof(zeros)));
     tt_driver_atomics::sfence();
     barrier_service_core();
 }
@@ -458,7 +436,7 @@ void HostRdmaService::ensure_channels_toward(FabricNodeId dst) {
         return;
     }
     TT_FATAL(dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
-    // All at once: one opened later would move flows to another router.
+    // All at once: one opened later would change which link WriteRequest::link means.
     open_channels_toward(std::span<const FabricNodeId>(&dst, 1));
     TT_FATAL(client_->info().channels_toward.contains(dst), "No router on {} forwards toward {}", node_, dst);
 }
@@ -529,13 +507,6 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
         }
     }
     client_->write_batch(requests);
-}
-
-std::vector<LinkFence> HostRdmaService::write_transfer(std::span<const WriteRequest> writes) {
-    for (const auto& write : writes) {
-        ensure_channels_toward(write.dst);
-    }
-    return client_->write_transfer(writes);
 }
 
 void HostRdmaService::drain() { client_->drain(); }

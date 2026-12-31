@@ -61,7 +61,6 @@ def fabric_rdma_map(chips) -> dict:
                 "dram_cores": [list(core) for core in chip.dram_cores],
                 "entries": {node: list(entries) for node, entries in chip.entries.items()},
                 "sources": {str(domain): slot for domain, slot in chip.sources.items()},
-                "transfer_row": chip.transfer_row,
             },
             "completions": {
                 "x": chip.completions_x,
@@ -129,13 +128,6 @@ class HostRdmaServices:
     def read_completions(self, source: int) -> list:
         """Every chip's counters (one per flow) for the writes from domain `source`, in the map's chip order."""
         return [list(row) for row in self._handle.read_completions(source)] if self._handle is not None else []
-
-    def clear_transfers(self) -> None:
-        """Zeroes every local chip's transfer counters. Do this on every rank, with no transfer on its way, before
-        another client posts transfers and after a service restart or a transfer timeout: old counts would report new
-        transfers landed too early."""
-        if self._handle is not None:
-            self._handle.clear_transfers()
 
     def stop(self) -> None:
         """Removes the map, then stops the services; idempotent."""

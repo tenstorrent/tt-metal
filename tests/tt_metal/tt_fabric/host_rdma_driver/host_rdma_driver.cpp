@@ -363,7 +363,7 @@ public:
         fmt::print("loopback: {}/{} chunk copies landed and counted\n", passed, pairs_.size());
     }
 
-    // Every write posted before any is waited on; flows spread the pairs over each source's routers.
+    // Every write posted before any is waited on.
     void test_batch() {
         std::vector<std::vector<uint32_t>> data;
         std::map<std::pair<size_t, uint32_t>, ExpectedWrites> expected;  // (dst chip, flow)

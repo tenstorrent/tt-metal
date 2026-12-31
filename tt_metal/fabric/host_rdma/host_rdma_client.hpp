@@ -47,19 +47,14 @@ struct WriteRequest {
     // Unset: the service's own domain.
     std::optional<DomainId> dst_domain;
     // Once every packet has landed, the write adds one to this flow's completion counter for the service's domain on
-    // the destination chip. Consecutive writes of a batch to one chip, domain and flow add their count at once, when
-    // the last of them lands. The flow also keeps the write on one router.
+    // the destination chip. Consecutive writes to one counter over one link add their count at once, when the last of
+    // them lands. A flow's writes may take several links and land in any order, so a count of N does not say which N
+    // landed: give a flow one transfer at a time, or wait for all of its writes (FlowTracker). The counters outlive the
+    // client: one that starts over and counts its writes from 0 would see them landed too early.
     uint32_t flow = 0;
-};
-
-// The part of a transfer that took one link has landed once transfer counter `counter` of chip `dst` reaches `target`.
-// Only that chip can check it (landed()), so the poster hands it the fence.
-struct LinkFence {
-    FabricNodeId dst{MeshId{0}, 0};
-    uint32_t counter = 0;
-    uint32_t target = 0;
-
-    bool operator==(const LinkFence&) const = default;
+    // The link toward `dst` to take, modulo their number: the writes of one link count in order. Unset: the client
+    // picks, and gives every link about the same number of bytes.
+    std::optional<uint32_t> link;
 };
 
 // Where a domain counts completions: the same core and L1 address on every chip of the domain.
@@ -97,14 +92,9 @@ struct ServiceInfo {
     std::unordered_map<DomainId, DomainCompletions> domains;
     // Source domain -> its slot in this chip's completion counters.
     std::unordered_map<DomainId, uint32_t> sources;
-    // This chip's row in the transfer counters of its domain's chips. Unset if they have none for it: no transfers
-    // then.
-    std::optional<uint32_t> transfer_row;
 
     // This chip's completion counters.
     CompletionRegion completions() const;
-    // This chip's transfer counters.
-    CompletionRegion transfer_completions() const;
 };
 
 // The service core's L1, by L1 address (an implementation adds any NoC offset).
@@ -144,30 +134,14 @@ class HostRdmaClient {
 public:
     HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info);
 
-    // Posts requests up to the first that finds its channel's queue full, without waiting; returns how many. A
-    // request's flow picks among the channels toward its destination; there is no order between channels. A run of
-    // writes to one counter (see WriteRequest::flow) counts what this call posted of it, even when it stops part way.
+    // Posts requests up to the first that finds no link with room, without waiting; returns how many. Each goes whole
+    // over WriteRequest::link, or else over the link with room that has the fewest bytes of this call; there is no
+    // order between links. Every posted write counts, even when the call stops part way.
     size_t try_write_batch(std::span<const WriteRequest> requests);
     // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow). Throws after 10 s in
     // which the service took nothing, and writes it had posted may then never count: a caller that must account for
     // each uses try_write_batch.
     void write_batch(std::span<const WriteRequest> requests);
-
-    // Posts a transfer's writes, all within the service's domain and without a flow, over the first TRANSFER_LINKS
-    // links toward each destination. Each write goes whole over the link with the fewest bytes of this call, and within
-    // a mesh stays on that link's routing plane. The transfer has landed once every fence returned has, in any order;
-    // transfers may overlap. Waits for room. Throws after 10 s in which the service took nothing, and later transfers
-    // then never land. Throws at once if another client has posted transfers. Either way, see
-    // HostRdmaService::clear_transfers.
-    std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
-    // Posts writes up to the first that finds no link with room, without waiting; returns how many. Adds them to
-    // `fences`: pass the same ones again to post the rest of the transfer.
-    size_t try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences);
-    // Whether the writes behind `fence` have landed on this chip, its destination. Touches nothing posting changes.
-    bool landed(const LinkFence& fence) const;
-    // Counts transfers from 0 again. Only after HostRdmaService::clear_transfers.
-    void restart_transfers();
-
     // Whether the service has taken every posted request.
     bool drained();
     // Throws once the service has taken no request for 10 s.
@@ -193,27 +167,18 @@ private:
     Channel& channel(uint32_t entry);
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
     DomainCompletions domain_completions(const WriteRequest& request) const;
-    // Where a write is counted: by its flow, or in a transfer by its link.
-    CompletionRegion flow_counter(const WriteRequest& request) const;
-    CompletionRegion transfer_counter(const WriteRequest& write, uint32_t link) const;
     const std::vector<uint32_t>& channels_toward(FabricNodeId dst) const;
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t posted_addr(uint32_t entry) const;
     void read_consumed(uint32_t entry, Channel& ch) const;
-    service_abi::Request encode(const WriteRequest& request, const CompletionRegion& counter) const;
+    service_abi::Request encode(const WriteRequest& request) const;
     // Encodes the requests into each channel's share, up to the first that finds no room if `only_with_room`; returns
-    // how many. For a transfer, `transfer` gets a fence per link, its target the number of writes.
+    // how many.
     using Shares = std::array<std::vector<service_abi::Request>, service_abi::MAX_CHANNELS>;
-    size_t split(
-        std::span<const WriteRequest> requests,
-        bool only_with_room,
-        Shares& shares,
-        std::vector<LinkFence>* transfer = nullptr);
+    size_t split(std::span<const WriteRequest> requests, bool only_with_room, Shares& shares);
     // post() needs room for all of `shares`; post_all() waits for it.
     void post(Shares& shares);
     void post_all(Shares& shares);
-    // Counts `posting` (split's `transfer`) as posted, and brings `fences` up to date.
-    void add_to_fences(std::span<const LinkFence> posting, std::vector<LinkFence>& fences);
     // Posting: enqueue() what the queues have room for, then publish() the posted counts of those channels, a bit each.
     // All queues come before any count: a queue write right behind a count stalls the host.
     void enqueue(uint32_t entry, std::span<const service_abi::Request> requests);
@@ -222,10 +187,8 @@ private:
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;
     std::unordered_map<uint32_t, Channel> channels_;
-    // The link a destination's next transfer write takes if they are level, so that single writes take turns.
+    // The link a destination's next write takes if they are level, so that single writes take turns.
     std::unordered_map<FabricNodeId, uint32_t> next_link_;
-    // The transfer writes posted so far, by destination and link.
-    std::unordered_map<FabricNodeId, std::array<uint32_t, service_abi::TRANSFER_LINKS>> transfer_writes_;
     // Row-major over [0, dram_grid_width_) x [0, dram_grid_height_): whether each virtual core is a DRAM core.
     std::vector<uint8_t> dram_grid_;
     size_t dram_grid_width_ = 0;

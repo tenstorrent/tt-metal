@@ -32,12 +32,6 @@ CompletionRegion ServiceInfo::completions() const {
         .virtual_core = virtual_core, .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, completions))};
 }
 
-CompletionRegion ServiceInfo::transfer_completions() const {
-    return CompletionRegion{
-        .virtual_core = virtual_core,
-        .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, transfer_completions))};
-}
-
 UmdServiceL1::UmdServiceL1(tt::umd::Cluster& cluster, ChipId chip, const ServiceInfo& info) :
     cluster_(cluster),
     chip_(chip),
@@ -121,8 +115,6 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
     return it->second;
 }
 
-void HostRdmaClient::restart_transfers() { transfer_writes_.clear(); }
-
 DomainCompletions HostRdmaClient::domain_completions(const WriteRequest& request) const {
     const DomainId domain = request.dst_domain.value_or(info_.domain);
     if (domain == info_.domain) {
@@ -135,36 +127,6 @@ DomainCompletions HostRdmaClient::domain_completions(const WriteRequest& request
         info_.node,
         domain);
     return it->second;
-}
-
-CompletionRegion HostRdmaClient::flow_counter(const WriteRequest& request) const {
-    TT_FATAL(
-        request.flow < sabi::FLOWS_PER_DOMAIN,
-        "host_rdma flow {} is past the {} flows of a domain",
-        request.flow,
-        sabi::FLOWS_PER_DOMAIN);
-    const DomainCompletions counters = domain_completions(request);
-    return CompletionRegion{
-        .virtual_core = counters.region.virtual_core,
-        .addr = counters.region.addr + counters.slot * static_cast<uint32_t>(sizeof(sabi::CompletionRow)) +
-                request.flow * static_cast<uint32_t>(sizeof(uint32_t))};
-}
-
-CompletionRegion HostRdmaClient::transfer_counter(const WriteRequest& write, uint32_t link) const {
-    TT_FATAL(
-        info_.transfer_row.has_value() && *info_.transfer_row < sabi::MAX_TRANSFER_ROWS,
-        "The chips of a domain have {} rows for its transfers, none for {}",
-        sabi::MAX_TRANSFER_ROWS,
-        info_.node);
-    TT_FATAL(
-        write.flow == 0 && write.dst_domain.value_or(info_.domain) == info_.domain,
-        "A host_rdma transfer stays in the service's domain {} and has no flow (got domain {}, flow {})",
-        info_.domain,
-        write.dst_domain.value_or(info_.domain),
-        write.flow);
-    CompletionRegion counter = info_.transfer_completions();
-    counter.addr += (*info_.transfer_row * sabi::TRANSFER_LINKS + link) * static_cast<uint32_t>(sizeof(uint32_t));
-    return counter;
 }
 
 const std::vector<uint32_t>& HostRdmaClient::channels_toward(FabricNodeId dst) const {
@@ -186,7 +148,7 @@ uint16_t encode_core(const tt_metal::CoreCoord& virtual_core) {
 
 }  // namespace
 
-sabi::Request HostRdmaClient::encode(const WriteRequest& request, const CompletionRegion& counter) const {
+sabi::Request HostRdmaClient::encode(const WriteRequest& request) const {
     TT_FATAL(request.size > 0, "A host_rdma write needs data");
     TT_FATAL(
         request.dst != info_.node || request.dst_domain.value_or(info_.domain) != info_.domain,
@@ -213,6 +175,12 @@ sabi::Request HostRdmaClient::encode(const WriteRequest& request, const Completi
         request.src.addr,
         request.dst_at.addr,
         request.size);
+    TT_FATAL(
+        request.flow < sabi::FLOWS_PER_DOMAIN,
+        "host_rdma flow {} is past the {} flows of a domain",
+        request.flow,
+        sabi::FLOWS_PER_DOMAIN);
+    const DomainCompletions counters = domain_completions(request);
     sabi::Request r{};
     r.source = {.addr = request.src.addr, .core = encode_core(request.src.virtual_core), .size = request.size};
     r.target = {
@@ -220,8 +188,9 @@ sabi::Request HostRdmaClient::encode(const WriteRequest& request, const Completi
         .node =
             sabi::fabric_node(static_cast<uint16_t>(*request.dst.mesh_id), static_cast<uint16_t>(request.dst.chip_id)),
         .core = encode_core(request.dst_at.virtual_core),
-        .counter_core = encode_core(counter.virtual_core),
-        .counter_addr = counter.addr,
+        .counter_core = encode_core(counters.region.virtual_core),
+        .counter_addr = counters.region.addr + counters.slot * static_cast<uint32_t>(sizeof(sabi::CompletionRow)) +
+                        request.flow * static_cast<uint32_t>(sizeof(uint32_t)),
         .increment = 1};
     return r;
 }
@@ -244,14 +213,6 @@ void count_runs_once(std::span<sabi::Request> requests) {
         requests[end - 1].target.increment = static_cast<uint32_t>(end - first);
         first = end;
     }
-}
-
-// The fence on `counter` of `dst`, added if missing.
-LinkFence& fence_on(std::vector<LinkFence>& fences, FabricNodeId dst, uint32_t counter) {
-    const auto it = std::find_if(fences.begin(), fences.end(), [&](const LinkFence& fence) {
-        return fence.dst == dst && fence.counter == counter;
-    });
-    return it != fences.end() ? *it : fences.emplace_back(LinkFence{.dst = dst, .counter = counter});
 }
 
 }  // namespace
@@ -281,8 +242,7 @@ void HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
     l1_->read(channel_addr(entry) + offsetof(sabi::ChannelEntry, consumed), &ch.consumed, sizeof(ch.consumed));
 }
 
-size_t HostRdmaClient::split(
-    std::span<const WriteRequest> requests, bool only_with_room, Shares& shares, std::vector<LinkFence>* transfer) {
+size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_with_room, Shares& shares) {
     std::array<uint64_t, sabi::MAX_CHANNELS> bytes{};
     // At most one PCIe read per queue and call.
     std::array<bool, sabi::MAX_CHANNELS> asked{};
@@ -304,35 +264,30 @@ size_t HostRdmaClient::split(
     for (const WriteRequest& request : requests) {
         if (toward == nullptr || request.dst != requests[taken - 1].dst) {
             toward = &channels_toward(request.dst);
-            next_link = transfer == nullptr ? nullptr : &next_link_[request.dst];
+            next_link = &next_link_[request.dst];
         }
         const auto& entries = *toward;
-        std::optional<uint32_t> link;  // in entries
-        if (transfer == nullptr) {
-            const uint32_t flow_link = request.flow % entries.size();
-            link = has_room(entries[flow_link]) ? std::optional(flow_link) : std::nullopt;
+        std::optional<uint32_t> entry;
+        if (request.link) {
+            const uint32_t pinned = entries[*request.link % entries.size()];
+            entry = has_room(pinned) ? std::optional(pinned) : std::nullopt;
         } else {
-            const auto links = std::min<uint32_t>(entries.size(), sabi::TRANSFER_LINKS);
-            const auto after = [&](uint32_t candidate) { return candidate + 1 < links ? candidate + 1 : 0; };
-            uint32_t candidate = *next_link;
-            for (uint32_t i = 0; i < links; ++i, candidate = after(candidate)) {
-                if ((!link || bytes[entries[candidate]] < bytes[entries[*link]]) && has_room(entries[candidate])) {
-                    link = candidate;
-                    *next_link = after(candidate);
+            uint32_t link = *next_link;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const uint32_t candidate = entries[link];
+                link = link + 1 < entries.size() ? link + 1 : 0;
+                if ((!entry || bytes[candidate] < bytes[*entry]) && has_room(candidate)) {
+                    entry = candidate;
+                    *next_link = link;
                 }
             }
         }
-        if (!link) {
+        if (!entry) {
             break;
         }
-        const uint32_t entry = entries[*link];
-        shares[entry].push_back(
-            encode(request, transfer == nullptr ? flow_counter(request) : transfer_counter(request, *link)));
-        bytes[entry] += request.size;
+        shares[*entry].push_back(encode(request));
+        bytes[*entry] += request.size;
         ++taken;
-        if (transfer != nullptr) {
-            fence_on(*transfer, request.dst, *info_.transfer_row * sabi::TRANSFER_LINKS + *link).target++;
-        }
     }
     return taken;
 }
@@ -429,67 +384,6 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests) {
     const size_t taken = split(requests, /*only_with_room=*/true, shares);
     post(shares);
     return taken;
-}
-
-void HostRdmaClient::add_to_fences(std::span<const LinkFence> posting, std::vector<LinkFence>& fences) {
-    if (posting.empty()) {
-        return;
-    }
-    if (transfer_writes_.empty()) {
-        // This client counts from 0, so the counters must too.
-        const uint32_t begun_addr =
-            info_.layout_addr + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun);
-        uint32_t begun = 0;
-        l1_->read(begun_addr, &begun, sizeof(begun));
-        TT_FATAL(
-            begun == 0,
-            "Another client has posted transfers through the host_rdma service on {}: clear the counters first, on "
-            "every chip (clear_transfers)",
-            info_.node);
-        begun = 1;
-        l1_->write(begun_addr, &begun, sizeof(begun));
-    }
-    for (const LinkFence& link : posting) {
-        uint32_t& total = transfer_writes_[link.dst][link.counter % sabi::TRANSFER_LINKS];
-        total += link.target;
-        fence_on(fences, link.dst, link.counter).target = total;
-    }
-}
-
-size_t HostRdmaClient::try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences) {
-    Shares shares;
-    std::vector<LinkFence> posting;
-    const size_t taken = split(writes, /*only_with_room=*/true, shares, &posting);
-    add_to_fences(posting, fences);
-    post(shares);
-    return taken;
-}
-
-std::vector<LinkFence> HostRdmaClient::write_transfer(std::span<const WriteRequest> writes) {
-    Shares shares;
-    std::vector<LinkFence> posting;
-    split(writes, /*only_with_room=*/false, shares, &posting);
-    // Counted first: if posting throws, later fences wait too long, not too short.
-    std::vector<LinkFence> fences;
-    add_to_fences(posting, fences);
-    post_all(shares);
-    return fences;
-}
-
-bool HostRdmaClient::landed(const LinkFence& fence) const {
-    TT_FATAL(fence.dst == info_.node, "A fence on {} is not for the chip of {}", fence.dst, info_.node);
-    TT_FATAL(
-        fence.counter < sabi::MAX_TRANSFER_ROWS * sabi::TRANSFER_LINKS,
-        "Transfer counter {} is past the {} of a chip",
-        fence.counter,
-        sabi::MAX_TRANSFER_ROWS * sabi::TRANSFER_LINKS);
-    uint32_t count = 0;
-    l1_->read(
-        info_.transfer_completions().addr + fence.counter * static_cast<uint32_t>(sizeof(uint32_t)),
-        &count,
-        sizeof(count));
-    // The counters wrap: a fence holds until 2^31 later writes have landed over its link.
-    return static_cast<int32_t>(count - fence.target) >= 0;
 }
 
 void HostRdmaClient::write_batch(std::span<const WriteRequest> requests) {
