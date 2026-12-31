@@ -1,12 +1,17 @@
 #!/bin/bash
-# run_all.sh: Blackhole perf and bit-exactness of four SFPU op-class port PRs, main against branch.
+# run_all.sh: Blackhole perf and bit-exactness of eight SFPU op-class port PRs, main against branch.
 #
-#   REPO=/path/to/tt-metal bash run_all.sh [ln] [shift] [cmp] [sign]        (default: all four, in this order)
+#   REPO=/path/to/tt-metal bash run_all.sh [key ...]             (default: all eight, in this order)
+#   REPO=/path/to/tt-metal bash run_all.sh sbw elubw hsbw hwbw   (the four backward ops)
 #
 #   ln     #72052  logical_not           virdhatchani/logical_not_sfpu_op_class
 #   shift  #72055  binary shifts         virdhatchani/binary_shift_sfpu_op_class
 #   cmp    #72081  comparisons to zero   virdhatchani/zero_comparison_sfpu_op_class
 #   sign   #72094  sign                  virdhatchani/sign_sfpu_op_class
+#   sbw    #72129  sigmoid_bw            virdhatchani/sigmoid_bw_sfpu_op_class
+#   elubw  #72130  elu_bw                virdhatchani/elu_bw_sfpu_op_class
+#   hsbw   #72131  hardsigmoid_bw        virdhatchani/hardsigmoid_bw_sfpu_op_class
+#   hwbw   #72132  hardswish_bw          virdhatchani/hardswish_bw_sfpu_op_class
 #
 # Per PR (README.md has the details):
 #   1. tt-llk perf: the op's slice of the LLK perf harness, the branch's first commit ("commit 0": main's kernel plus
@@ -31,7 +36,6 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 L=$HERE/lib
-MAIN=428fe72ab20
 die() { echo "ERROR: $*" >&2; exit 2; }
 
 REPO=$(cd "${REPO:?set REPO to a tt-metal git checkout (see README.md)}" && pwd) || die "REPO not found"
@@ -54,23 +58,33 @@ CACHE=$WORK/cache
 TAG=$([[ $ARCH == blackhole ]] && echo bh || echo wh)$(date -u +%m%d%H%M%S)
 if [[ $DRY_SHORT == 1 ]]; then RUNS=1; else RUNS=3; fi
 
-ALL=(ln shift cmp sign)
+ALL=(ln shift cmp sign sbw elubw hsbw hwbw)
 PRS=("$@")
 (( ${#PRS[@]} )) || PRS=("${ALL[@]}")
 for p in "${PRS[@]}"; do [[ " ${ALL[*]} " == *" $p "* ]] || die "unknown PR '$p' (use: ${ALL[*]})"; done
 
-declare -A NUM=([ln]=72052 [shift]=72055 [cmp]=72081 [sign]=72094)
-declare -A NAME=([ln]=logical_not [shift]="binary shifts" [cmp]="comparisons to zero" [sign]=sign)
+declare -A NUM=([ln]=72052 [shift]=72055 [cmp]=72081 [sign]=72094 [sbw]=72129 [elubw]=72130 [hsbw]=72131 [hwbw]=72132)
+declare -A NAME=([ln]=logical_not [shift]="binary shifts" [cmp]="comparisons to zero" [sign]=sign
+                 [sbw]=sigmoid_bw [elubw]=elu_bw [hsbw]=hardsigmoid_bw [hwbw]=hardswish_bw)
 declare -A BRANCH=([ln]=virdhatchani/logical_not_sfpu_op_class [shift]=virdhatchani/binary_shift_sfpu_op_class
-                   [cmp]=virdhatchani/zero_comparison_sfpu_op_class [sign]=virdhatchani/sign_sfpu_op_class)
-declare -A EXPECT=([ln]=4b7e6ff1266 [shift]=ba45aaf8be5 [cmp]=c17a826edad [sign]=38ecc1d85a7)
-# tt-llk perf slice: test module, selection, and the mathop names the report keeps
+                   [cmp]=virdhatchani/zero_comparison_sfpu_op_class [sign]=virdhatchani/sign_sfpu_op_class
+                   [sbw]=virdhatchani/sigmoid_bw_sfpu_op_class [elubw]=virdhatchani/elu_bw_sfpu_op_class
+                   [hsbw]=virdhatchani/hardsigmoid_bw_sfpu_op_class [hwbw]=virdhatchani/hardswish_bw_sfpu_op_class)
+declare -A EXPECT=([ln]=23a9b51ca16 [shift]=244c7140d88 [cmp]=ab33e0d7981 [sign]=81ac206d570
+                   [sbw]=d5949e1d072 [elubw]=da96fe180cb [hsbw]=0d13f469fa7 [hwbw]=236a4bd5212)
+# tt-llk perf slice: test module, selection, and the mathop names the report keeps. The backward ops select by
+# MathOperation (--op, exact): each has one perf test, and a -k substring like "sigmoid_bw" would also pick
+# hardsigmoid_bw's test once both are on main.
 declare -A LLK_TEST=([ln]=perf_eltwise_unary_sfpu.py [shift]=perf_eltwise_binary_sfpu.py
-                     [cmp]=perf_eltwise_unary_sfpu.py [sign]=perf_eltwise_unary_sfpu.py)
+                     [cmp]=perf_eltwise_unary_sfpu.py [sign]=perf_eltwise_unary_sfpu.py
+                     [sbw]=perf_eltwise_binary_sfpu.py [elubw]=perf_eltwise_binary_sfpu.py
+                     [hsbw]=perf_eltwise_binary_sfpu.py [hwbw]=perf_eltwise_binary_sfpu.py)
 declare -A LLK_SEL=([ln]="--op LogicalNot" [shift]="--k test_perf_eltwise_binary_sfpu_shift"
                     [cmp]="--op EqualZero --op NotEqualZero --op LessThanZero --op GreaterThanZero --op LessThanEqualZero --op GreaterThanEqualZero"
-                    [sign]="--op Sign")
-declare -A LLK_RE=([ln]=LogicalNot [shift]='SfpuElw\w*Shift' [cmp]='\w*Zero' [sign]=Sign)
+                    [sign]="--op Sign" [sbw]="--op SfpuSigmoidBw" [elubw]="--op SfpuEluBw"
+                    [hsbw]="--op SfpuHardsigmoidBw" [hwbw]="--op SfpuHardswishBw")
+declare -A LLK_RE=([ln]=LogicalNot [shift]='SfpuElw\w*Shift' [cmp]='\w*Zero' [sign]=Sign
+                   [sbw]=SfpuSigmoidBw [elubw]=SfpuEluBw [hsbw]=SfpuHardsigmoidBw [hwbw]=SfpuHardswishBw)
 
 # ttnn timing groups, "name|label|script|op:dtype list": the ops, dtypes and fused users each PR timed on Wormhole.
 groups_of() {
@@ -87,6 +101,16 @@ groups_of() {
     sign)
         echo "op|\`ttnn.sign\`|kperf_sign.py|bfloat16,float32"
         echo "fused|ops that fuse sign|fperf.py|add_post_sign:bfloat16,mul_lhs_sign:bfloat16,mul_scalar_lhs_sign:bfloat16,chain_neg_sign:bfloat16,add_post_sign:float32" ;;
+    # The backward ops reach their tile API only through one fused bfloat16 program each (other dtypes run the
+    # composite), so each PR timed bfloat16 alone; elu_bw also timed celu_bw, which runs the same kernel at alpha 1.
+    sbw)
+        echo "op|\`ttnn.sigmoid_bw\`|kperf_sbw.py|bfloat16" ;;
+    elubw)
+        echo "op|\`ttnn.elu_bw\` and \`ttnn.celu_bw\` (alpha 1)|kperf_elubw.py|elu_bw,celu_bw" ;;
+    hsbw)
+        echo "op|\`ttnn.hardsigmoid_bw\`|kperf_hsbw.py|bfloat16" ;;
+    hwbw)
+        echo "op|\`ttnn.hardswish_bw\`|kperf_hwbw.py|bfloat16" ;;
     esac
 }
 
@@ -295,13 +319,16 @@ bits_stage() {
             [[ $DRY_SHORT == 1 ]] && small=quick
             ttnn_py plain "$pr" "$s" bits "$b/bits_$s.log" "$L/bits_cmp.py" "$b/cmp_$s.json" $small || ok=0
             ttnn_py plain "$pr" "$s" bits "$b/bf8_$s.log" "$L/bits_cmp_bf8.py" "$b/bf8_$s.json" || ok=0 ;;
+        sbw | elubw | hsbw | hwbw)
+            [[ $DRY_SHORT == 1 ]] && small=quick  # smaller sets for elubw and hwbw; sbw and hsbw always run in full
+            ttnn_py plain "$pr" "$s" bits "$b/bits_$s.log" "$L/bits_$pr.py" "$b/$s" $small || ok=0 ;;
         esac
         (( ok )) || { log "$pr bit-exact $s FAILED, see $pr/bits/"; set_status "$pr" bits "FAILED ($s run)"; rm -rf "$CACHE/${pr}_bits"_*; return 1; }
         log "$pr bit-exact $s ok"
     done
     rm -rf "$CACHE/${pr}_bits"_*
     case $pr in
-    ln | sign) "$PY" "$L/bitcmp_pt.py" "$b/main" "$b/branch" >> "$D/bits.txt" 2>&1 || ok=0 ;;
+    ln | sign | sbw | elubw | hsbw | hwbw) "$PY" "$L/bitcmp_pt.py" "$b/main" "$b/branch" >> "$D/bits.txt" 2>&1 || ok=0 ;;
     shift)
         "$PY" "$L/bitcmp_shift.py" "$b/main" "$b/branch" >> "$D/bits.txt" 2>&1 || ok=0
         "$PY" "$L/bitcmp_extra.py" lls "$b/lls_main.pt" "$b/lls_branch.pt" >> "$D/bits.txt" 2>&1 || ok=0 ;;
@@ -316,8 +343,19 @@ bits_stage() {
 }
 
 # ---- per PR ----------------------------------------------------------------------------------------------
+# op_class_commit <head>: the branch's op-class commit. Its subject is "[LLK] [SFPU] <Class> [as an [SFPU]] op class,
+# <what> through it" on all eight branches ("as an SFPU op class" made two subjects too long). Only subjects are
+# matched, newest first on the first-parent line, so a body that mentions the op class can't match. The later
+# "<Class> tests through the op class" commit has no "op class," and main's own op-class ports ("Prelu as an SFPU op
+# class (#71373)") have no ", ... through it". Commit 0 is this commit's parent; setup_pr checks that it changes only
+# tt-llk tests.
+op_class_commit() {
+    git -C "$REPO" log --first-parent --format='%H %s' -n 40 "$1" \
+        | grep -E -m1 '^[0-9a-f]{40} \[LLK\] \[SFPU\] [A-Za-z0-9]+ (as an (SFPU )?)?op class, .+ through it$' | cut -d' ' -f1
+}
+
 setup_pr() {  # resolve HEAD, commit 0 and main; add the two worktrees; write meta.txt
-    local pr=$1 head oc c0 mainpt nontest hostdiff note="" g
+    local pr=$1 head oc c0 mainpt nontest defs hostdiff note="" g
     if git -C "$REPO" fetch -q --no-tags "$REMOTE" "${BRANCH[$pr]}" >> "$D/logs/git.log" 2>&1; then
         head=$(git -C "$REPO" rev-parse FETCH_HEAD)
     elif git -C "$REPO" cat-file -e "${EXPECT[$pr]}^{commit}" 2> /dev/null; then
@@ -328,16 +366,28 @@ setup_pr() {  # resolve HEAD, commit 0 and main; add the two worktrees; write me
         return 1
     fi
     [[ $head == "$(git -C "$REPO" rev-parse "${EXPECT[$pr]}" 2> /dev/null)" ]] || note+=" Branch head is not ${EXPECT[$pr]} (the head this script was written for)."
-    # Commit 0 is the parent of the op-class commit; fall back to the first commit after main.
-    oc=$(git -C "$REPO" log --format=%H --grep='as an SFPU op class' -1 "$head")
-    if [[ -n $oc ]]; then c0=$(git -C "$REPO" rev-parse "$oc^"); else c0=$(git -C "$REPO" rev-list --reverse "$MAIN..$head" | head -1); fi
-    [[ -n $c0 ]] || { log "$pr: cannot find commit 0"; return 1; }
+    # Commit 0 is the parent of the op-class commit. No fallback: a guessed commit 0 would measure the wrong pair.
+    oc=$(op_class_commit "$head")
+    [[ -n $oc ]] || { log "$pr: no op-class commit ('[LLK] [SFPU] <Class> ... op class, ... through it') in the last 40 commits of $head"; return 1; }
+    c0=$(git -C "$REPO" rev-parse "$oc^")
     mainpt=$(git -C "$REPO" rev-parse "$c0^")
-    nontest=$(git -C "$REPO" diff --name-only "$mainpt" "$c0" -- . ':(exclude)tt_metal/tt-llk/tests')
+    # Commit 0 must be main's device code plus tests. The backward ops' commit 0 also adds the op to Wormhole's
+    # BinaryOp enum in tt-llk's ckernel_defs.h (Blackhole's enum has it already). The new tests need the value; main's
+    # kernels in commit 0 don't use it. That file may therefore gain enumerator and comment lines, and nothing else.
+    defs=tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_defs.h
+    nontest=$(git -C "$REPO" diff --name-only "$mainpt" "$c0" -- . ':(exclude)tt_metal/tt-llk/tests' ":(exclude)$defs")
+    if [[ -n $(git -C "$REPO" diff -U0 "$mainpt" "$c0" -- "$defs" | grep -E '^[-+]' | grep -v -E '^(\+\+\+|---) ' \
+                | grep -v -E '^\+[[:space:]]*(//.*|[A-Z][A-Z0-9_]* *= *[0-9]+,)$') ]]; then
+        nontest+=" $defs (more than added BinaryOp values)"
+    fi
     if [[ -n $nontest ]]; then log "$pr: commit 0 $(git -C "$REPO" log -1 --format=%h "$c0") changes more than tt-llk tests: $nontest"; return 1; fi
-    # The host build must match main's host code: the branches change only device code, tt-llk and docs.
+    # The host build must match main's host code: the branches change only device code, tt-llk and docs. models/ is
+    # left out too: no script here imports it and no kernel these ops compile is in it. Main's commits from
+    # 8c74ac580a4 (the Blackhole build) to 2c5cf2f7981 (the backward ops' main) change host files only in
+    # models/experimental/llama32_1b_quasar.
     if git -C "$REPO" cat-file -e "$BUILD_HEAD^{commit}" 2> /dev/null; then
-        hostdiff=$(git -C "$REPO" diff --name-only "$BUILD_HEAD" "$mainpt" -- . ':(exclude)tt_metal/hw' ':(exclude)tt_metal/tt-llk' ':(exclude)docs' | head -5)
+        hostdiff=$(git -C "$REPO" diff --name-only "$BUILD_HEAD" "$mainpt" -- . ':(exclude)tt_metal/hw' ':(exclude)tt_metal/tt-llk' ':(exclude)docs' \
+            ':(exclude)models' | head -5)
         if [[ -n $hostdiff ]]; then
             log "$pr: BUILD ($BUILD_HEAD) host code differs from main $(git -C "$REPO" log -1 --format=%h "$mainpt"): $hostdiff ..."
             if [[ ${ALLOW_HOST_DIFF:-0} != 1 ]]; then log "$pr: build at main or one of the branches, or set ALLOW_HOST_DIFF=1"; return 1; fi
