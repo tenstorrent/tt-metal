@@ -149,7 +149,7 @@ _CHILD_FAILURE = (
 
 _ND_LINE = re.compile(
     r"\| WARNING +\| [^\n]* - Device (\d+) "
-    r"(?:PCC: |output failed its own check|tile hashes differ at iteration \d+: \d+ tiles; tiles per core: ([^\n]*))"
+    r"(?:PCC: |output failed its own check|tile hashes differ at (?:iteration|reference run) \d+: \d+ tiles; tiles per core: ([^\n]*))"
 )
 _ND_CORE = re.compile(r" - ND device (\d+) logical core \((\d+),(\d+)\)")
 

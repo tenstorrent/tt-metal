@@ -184,6 +184,8 @@ def test_nd_before_hang():
     assert nd_before_hang(line(tiles.format(3, 0, many))) == "ND before the hang: device 3, 5 cores"
     assert nd_before_hang(line(tiles.format(3, 0, "no core mapping"))) == "ND before the hang: device 3"
     assert nd_before_hang(line("Device 24 PCC: 1.0", "DEBUG   ")) == ""
+    reference = "Device 9 tile hashes differ at reference run 3: 90 tiles; tiles per core: (4,1)x90"
+    assert nd_before_hang(line(reference)) == "ND before the hang: device 9, core (4,1)"
     core = "ND device 6 logical core (3,{}) translated=(4,5): 7/73728 elements differ"
     synced = line("Device 6 PCC: 0.98") + "".join(line(core.format(y), "INFO    ") for y in (2, 8))
     assert nd_before_hang(synced) == "ND before the hang: device 6, cores (3,2) (3,8)"
