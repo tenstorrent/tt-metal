@@ -5432,11 +5432,12 @@ def test_matmul_fp32_crossblock_reload_untilize_precision(device, packer_l1_acc)
     )
 
 
-@pytest.mark.parametrize("output", ["dram", "l1", "width_sharded"])
+@pytest.mark.parametrize("output", ["dram", "l1", "width_sharded", "row_major_output_tensor", "tile_output_tensor"])
 def test_matmul_untilize_out_output_memory_config(device, output, expect_error):
     """untilize_out leaves each core's output block row-major, which is a row-major tensor only as a shard.
     An interleaved output used to come back declared TILE holding per-block row-major data (#72079), so it is
-    rejected; a width-sharded output over the same 4 cores comes back ROW_MAJOR and correct."""
+    rejected, as is a TILE output tensor; a width-sharded output over the same 4 cores comes back ROW_MAJOR and
+    correct, whether the matmul allocates it or the caller passes a ROW_MAJOR one."""
     m, k, n, num_cores = 32, 128, 256, 4
     torch_a, torch_b = torch.randn(m, k), torch.randn(k, n)
     a = ttnn.from_torch(torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
@@ -5452,20 +5453,38 @@ def test_matmul_untilize_out_output_memory_config(device, output, expect_error):
         mcast_in0=True,
         untilize_out=True,
     )
-    if output == "width_sharded":
-        memory_config = ttnn.create_sharded_memory_config(
-            (m, n // num_cores),
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))}),
-            ttnn.ShardStrategy.WIDTH,
-            use_height_and_width_as_shard_shape=True,
-        )
-        out = ttnn.matmul(a, b, program_config=program_config, dtype=ttnn.bfloat16, memory_config=memory_config)
-        assert out.layout == ttnn.ROW_MAJOR_LAYOUT
-        assert_with_pcc(torch_a @ torch_b, ttnn.to_torch(out).float().reshape(m, n), 0.999)
+    if output in ("dram", "l1"):
+        memory_config = ttnn.DRAM_MEMORY_CONFIG if output == "dram" else ttnn.L1_MEMORY_CONFIG
+        with expect_error(RuntimeError, "untilize_out requires a sharded output memory config"):
+            ttnn.matmul(a, b, program_config=program_config, dtype=ttnn.bfloat16, memory_config=memory_config)
         return
-    memory_config = ttnn.DRAM_MEMORY_CONFIG if output == "dram" else ttnn.L1_MEMORY_CONFIG
-    with expect_error(RuntimeError, "untilize_out requires a sharded output memory config"):
-        ttnn.matmul(a, b, program_config=program_config, dtype=ttnn.bfloat16, memory_config=memory_config)
+    memory_config = ttnn.create_sharded_memory_config(
+        (m, n // num_cores),
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))}),
+        ttnn.ShardStrategy.WIDTH,
+        use_height_and_width_as_shard_shape=True,
+    )
+    output_tensor = None
+    if output != "width_sharded":
+        layout = ttnn.ROW_MAJOR_LAYOUT if output == "row_major_output_tensor" else ttnn.TILE_LAYOUT
+        output_tensor = ttnn.from_torch(
+            torch.zeros(m, n), dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=memory_config
+        )
+    run = lambda: ttnn.matmul(
+        a,
+        b,
+        program_config=program_config,
+        dtype=ttnn.bfloat16,
+        memory_config=memory_config,
+        optional_output_tensor=output_tensor,
+    )
+    if output == "tile_output_tensor":
+        with expect_error(RuntimeError, "the optional output tensor must be ROW_MAJOR"):
+            run()
+        return
+    out = run()
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert_with_pcc(torch_a @ torch_b, ttnn.to_torch(out).float().reshape(m, n), 0.999)
 
 
 # Broadcast-A batched matmul ([1, 1, M, K] x [1, B, K, N]) on the 1D mcast_in1 path keeps A in L1 and

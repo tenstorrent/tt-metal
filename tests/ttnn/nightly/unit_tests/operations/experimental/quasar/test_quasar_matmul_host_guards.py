@@ -177,3 +177,58 @@ def test_batched_dram_sharded_rejects_split_k_with_multi_row_m(device, expect_er
     attributes = qsr.create_matmul_attributes(in0_t, in1_t, params, [])
     with expect_error(RuntimeError, "in0_block_w \\(1\\) must equal K \\(2\\)"):
         qsr.MatmulDeviceOperation.invoke(in0_t, in1_t, None, attributes)
+
+
+@pytest.mark.parametrize("output", ["dram", "l1", "width_sharded", "row_major_output_tensor", "tile_output_tensor"])
+def test_untilize_out_output_memory_config(device, output, expect_error):
+    """untilize_out leaves each core's output block row-major, which is a row-major tensor only as a shard, so an
+    interleaved output and a TILE output tensor are rejected (#72079)."""
+    torch.manual_seed(0)
+    m, k, n, num_cores = 32, 128, 256, 4
+    torch_a, torch_b = torch.randn(m, k).bfloat16(), torch.randn(k, n).bfloat16()
+    program_config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(num_cores, 1),
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=n // 32 // num_cores,
+        per_core_M=m // 32,
+        per_core_N=n // 32 // num_cores,
+        fuse_batch=True,
+        mcast_in0=True,
+        untilize_out=True,
+    )
+    a, b = _dram(torch_a, device), _dram(torch_b, device)
+    if output in ("dram", "l1"):
+        memory_config = ttnn.DRAM_MEMORY_CONFIG if output == "dram" else ttnn.L1_MEMORY_CONFIG
+        with expect_error(RuntimeError, "untilize_out requires a sharded output memory config"):
+            ttnn.experimental.quasar.matmul(
+                a, b, program_config=program_config, dtype=ttnn.bfloat16, memory_config=memory_config
+            )
+        return
+    memory_config = ttnn.create_sharded_memory_config(
+        (m, n // num_cores),
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))}),
+        ttnn.ShardStrategy.WIDTH,
+        use_height_and_width_as_shard_shape=True,
+    )
+    output_tensor = None
+    if output != "width_sharded":
+        layout = ttnn.ROW_MAJOR_LAYOUT if output == "row_major_output_tensor" else ttnn.TILE_LAYOUT
+        output_tensor = ttnn.from_torch(
+            torch.zeros(m, n), dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=memory_config
+        )
+    run = lambda: ttnn.experimental.quasar.matmul(
+        a,
+        b,
+        program_config=program_config,
+        dtype=ttnn.bfloat16,
+        memory_config=memory_config,
+        optional_output_tensor=output_tensor,
+    )
+    if output == "tile_output_tensor":
+        with expect_error(RuntimeError, "the optional output tensor must be ROW_MAJOR"):
+            run()
+        return
+    out = run()
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert_with_pcc(torch_a.float() @ torch_b.float(), ttnn.to_torch(out).float().reshape(m, n), 0.999)

@@ -1029,6 +1029,11 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
             "tensor {}",
             optional_output_tensor_c->memory_config(),
             attributes.output_mem_config);
+        // untilize_out writes row-major shards; a TILE output tensor would declare them as tiles.
+        TT_FATAL(
+            !attributes.untilize_out || optional_output_tensor_c->layout() == Layout::ROW_MAJOR,
+            "untilize_out writes row-major data, so the optional output tensor must be ROW_MAJOR, got {}",
+            optional_output_tensor_c->layout());
     } else {
         // Allow BLOCK_SHARDED on 1D grids to be converted to HEIGHT_SHARDED or WIDTH_SHARDED
         bool memory_layout_compatible =

@@ -261,6 +261,11 @@ void validate_matmul_optional_tensors(
             "tensor {}",
             optional_output_tensor_c->memory_config(),
             attributes.output_mem_config);
+        // untilize_out writes row-major shards; a TILE output tensor would declare them as tiles.
+        TT_FATAL(
+            !attributes.untilize_out || optional_output_tensor_c->layout() == Layout::ROW_MAJOR,
+            "untilize_out writes row-major data, so the optional output tensor must be ROW_MAJOR, got {}",
+            optional_output_tensor_c->layout());
     } else {
         // A BLOCK_SHARDED request on a 1D grid is the same layout as HEIGHT/WIDTH sharded
         // (1-column grid = HEIGHT_SHARDED, 1-row grid = WIDTH_SHARDED). Work it out once here
