@@ -33,13 +33,12 @@ import ttnn
 
 # Semaphores per ring attention call: one per all-gather direction (forward, backward).
 RING_ATTENTION_SEMAPHORES = 2
-# The ring: 4 Blackhole chips along one mesh axis, 2 links between neighbours. `FABRIC_2D_TORUS_X`, not
+# The ring: 4 Blackhole chips along mesh axis 1, 2 links between neighbours. `FABRIC_2D_TORUS_X`, not
 # `FABRIC_1D_RING`, because a 1D ring cannot route the wraparound link of a LoudBox or Galaxy row.
 RING_FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_2D_TORUS_X
 RING_NUM_LINKS = 2
-# Fabric packets of up to 15232 bytes, the Blackhole maximum (14 Bfp8_b tiles), instead of the default 4352. The ring
-# attention's K/V all-gather moves each chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op
-# was faster with the larger packets, most of all at small images, and its outputs were unchanged.
+RING_MESH_AXIS = 1
+# Fabric packets of up to 15232 bytes, the Blackhole maximum (14 Bfp8_b tiles), instead of the default 4352.
 RING_MAX_PACKET_PAYLOAD_BYTES = 15232
 # Slots for the encoder's layers: alternating 0, 1, and the last layer on 2 when the count is odd.
 CCL_SLOTS = 3
