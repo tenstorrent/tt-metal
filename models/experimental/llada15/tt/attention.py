@@ -4,8 +4,8 @@
 """RoPE and bidirectional scaled dot-product attention in one program (``kernels/attention``).
 
 It takes the output of the qkv projection and returns the input of the output projection, so it also replaces the split
-into heads and their concatenation. Registers and intermediates are FP32. The tables and the mask belong in DRAM:
-with them in L1 it takes 0.106 ms instead of 0.095 (768 tokens, 8 heads, P300).
+into heads and their concatenation. Registers and intermediates are FP32. The tables and the mask belong in L1:
+with them in DRAM it takes 0.094 ms instead of 0.086 (768 tokens, 8 heads, BFLOAT16, P300).
 """
 
 import math
@@ -18,6 +18,7 @@ from models.tt_dit.utils.generic_op import accessor_args, cb_descriptor, compute
 KERNEL_DIR = Path(__file__).parent / "kernels" / "attention"
 TILE = 32
 FP32_TILE_BYTES = 4096
+TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
 
 # As in layout.hpp
 QUERY_ROWS = 2
@@ -68,14 +69,17 @@ def attention(
     """Attention of every token to every key that ``mask`` does not hide.
 
     Args:
-        qkv: [1, 1, sequence, 3 * num_heads * 128] BFLOAT16 tiles, interleaved: q, k and v of all heads side by side.
+        qkv: [1, 1, sequence, 3 * num_heads * 128] BFLOAT16 or BFLOAT8_B tiles, interleaved: q, k and v of all heads
+            side by side.
         rope: cos and sin, [1, 1, sequence, 128] FLOAT32 tiles, angles repeated for both halves of a head.
         mask: [1, 1, sequence, sequence] BFLOAT16 tiles to add to the scores. Every row must be the same: the kernels
             read any one of them. The values are read at run time.
 
     Returns:
-        [1, 1, sequence, num_heads * 128] BFLOAT16, heads side by side.
+        [1, 1, sequence, num_heads * 128] in the format of ``qkv``, heads side by side.
     """
+    if qkv.dtype not in TILE_BYTES:
+        raise ValueError(f"qkv must be BFLOAT16 or BFLOAT8_B, not {qkv.dtype}")
     device = qkv.device()
     _, _, sequence, width = qkv.shape
     keys, cores_per_head = sequence // TILE, sequence // (QUERY_ROWS * TILE)
@@ -89,7 +93,7 @@ def attention(
         raise ValueError(f"cannot split qkv {qkv.shape} with {num_heads} heads over the grid")
 
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, sequence, width // 3]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config
+        ttnn.Shape([1, 1, sequence, width // 3]), qkv.dtype, ttnn.TILE_LAYOUT, device, memory_config
     )
     reader_args, writer_args, compute_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for head, (x0, y0, w, h) in enumerate(rectangles):
@@ -116,14 +120,17 @@ def attention(
             str(KERNEL_DIR / name), core_set, [*compile_time, *accessor_args(*tensors)], addresses, config, per_core
         )
 
-    def bf16(cb, tiles):
-        return cb_descriptor(cb, tiles, core_set)
+    def data(cb, tiles):
+        return cb_descriptor(cb, tiles, core_set, TILE_BYTES[qkv.dtype], qkv.dtype)
 
     def fp32(cb, tiles):
         return cb_descriptor(cb, tiles, core_set, FP32_TILE_BYTES, ttnn.float32)
 
-    k = bf16(CB_K, HEAD_TILES * keys)
-    k.format_descriptors = [*k.format_descriptors, *bf16(CB_K_OWN, HEAD_TILES * keys).format_descriptors]
+    def shared(cb, other):
+        """The memory of ``cb``, also under the index of ``other``."""
+        cb.format_descriptors = [*cb.format_descriptors, *other.format_descriptors]
+        return cb
+
     own = QUERY_ROWS * HEAD_TILES
     program = ttnn.ProgramDescriptor(
         kernels=[
@@ -155,16 +162,15 @@ def attention(
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(4)],
         cbs=[
-            bf16(CB_QK_IN, 2 * own),
+            data(CB_QK_IN, 2 * own),
             fp32(CB_ROPE, own),
-            bf16(CB_MASK, keys // KEY_CHUNK),
-            k,
-            bf16(CB_V, keys * HEAD_TILES),
+            cb_descriptor(CB_MASK, keys // KEY_CHUNK, core_set),
+            shared(data(CB_K, HEAD_TILES * keys), data(CB_K_OWN, HEAD_TILES * keys)),
+            data(CB_V, keys * HEAD_TILES),
             fp32(CB_Q, own),
-            fp32(CB_SCORES, QUERY_ROWS * keys),
-            fp32(CB_WEIGHTS, QUERY_ROWS * keys),
+            shared(fp32(CB_SCORES, QUERY_ROWS * keys), fp32(CB_WEIGHTS, QUERY_ROWS * keys)),
             fp32(CB_STATS, 1),
-            bf16(CB_OUT, own),
+            data(CB_OUT, own),
         ],
     )
     return ttnn.generic_op([*inputs, out], program)
