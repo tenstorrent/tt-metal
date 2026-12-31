@@ -44,7 +44,7 @@ def exists(code: str) -> bool:
 def dead_references(path: Path) -> list[str]:
     found = []
     for number, line in enumerate(path.read_text().splitlines(), 1):
-        for target in LINK.findall(line):
+        for target in LINK.findall(CODE.sub("", line)):  # `[a](b)` is an example
             if "://" not in target and not (path.parent / target).exists():
                 found.append(f"{number}: dead link {target}")
         for code in CODE.findall(line):

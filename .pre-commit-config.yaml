@@ -305,6 +305,13 @@ repos:
 # Metal's hooks above are excluded from that subtree; these entries replace them.
 - repo: local
   hooks:
+    - id: llk-skills-check
+      name: "llk: dead references and unlisted skills in .claude and .cursor"
+      entry: python3 tt_metal/tt-llk/.claude/skills/write-skill/scripts/check_skills.py
+      language: system
+      # Scans all skills, so it takes no file names.
+      pass_filenames: false
+      files: ^tt_metal/tt-llk/\.(claude|cursor)/
     - id: llk-mutex-balance
       name: "llk: Tensix mutex acquire/release balance"
       entry: python3 tt_metal/tt-llk/infra/check_mutex_balance.py
