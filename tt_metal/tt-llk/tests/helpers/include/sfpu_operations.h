@@ -771,7 +771,15 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     }
     else if constexpr (OPERATION == SfpuType::gelu_tanh)
     {
-        llk_math_eltwise_unary_sfpu_init<OPERATION>(gelu_tanh_init<is_fp32_dest_acc_en>);
+        // APPROX_MODE selects gelu_tanh_tile's fast template path.
+        if constexpr (APPROX_MODE)
+        {
+            llk_math_eltwise_unary_sfpu_init<OPERATION>(gelu_tanh_fast_init);
+        }
+        else
+        {
+            llk_math_eltwise_unary_sfpu_init<OPERATION>(gelu_tanh_init<is_fp32_dest_acc_en>);
+        }
     }
     else if constexpr (OPERATION == SfpuType::hardsigmoid)
     {
@@ -1206,7 +1214,15 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::gelu_tanh)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh, (is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        // APPROX_MODE selects gelu_tanh_tile's fast template path.
+        if constexpr (APPROX_MODE)
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh_fast, (is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh, (is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::hardsigmoid)
     {
