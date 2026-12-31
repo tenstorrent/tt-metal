@@ -166,9 +166,8 @@ ttnn::Tensor reshape_per_channel_vector_args(
 // reshape the 1D per-channel vectors into a form that broadcasts against the input and let the
 // per-tensor dispatch handle both. Scalars pass through untouched.
 //
-// The caller picks out_dtype because the two ops want different things: quantize casts the
-// zero-point to the input's (floating-point) dtype, while dequantize must never cast a scale to
-// the input's dtype, which is integral there.
+// Both operations use float32 scales. Quantize also casts zero-points to float32 for
+// composite arithmetic, while dequantize keeps them in int32 so the subtraction stays exact.
 template <typename T>
 std::variant<ttnn::Tensor, T> reshape_per_channel_arg(
     const std::variant<ttnn::Tensor, T>& arg,
@@ -180,6 +179,13 @@ std::variant<ttnn::Tensor, T> reshape_per_channel_arg(
         return arg;
     }
     return reshape_per_channel_vector_args(*tensor_p, input_shape, axis.value(), out_dtype);
+}
+
+// Round before adding the zero-point: an odd zero-point changes which integer is even at a halfway boundary.
+auto round_to_even_activation() {
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
+    return std::array{EltwiseUnaryWithParam{UnaryOpType::ROUND, 0.0f}};
 }
 
 // Widen quantized input to f32 for the composite paths. int8 still routes through dequantize, but this
@@ -273,16 +279,14 @@ Tensor quantize(
     // one; the dispatch below then serves both. In particular a per-channel scale rides operand B
     // of the QUANT LLK exactly like a scalar-tensor scale does, with binary_ng broadcasting it, so
     // a per-channel call with a scalar zero-point gets the same single fused pass instead of the
-    // slower divide+add composite.
+    // composite path that rounds the scaled input before adding the tensor zero-point.
     const auto scale_arg = reshape_per_channel_arg(scale, input_shape, axis, DataType::FLOAT32);
     const auto zero_point_arg = reshape_per_channel_arg(zero_point, input_shape, axis, DataType::FLOAT32);
 
     // The composite paths round x / scale to nearest even before adding the zero-point, like the fused QUANT
-    // kernel and torch do. Rounding after the add gives a different result on ties when the zero-point is odd.
-    // They compute in float32 for a bfloat16 input too, as the kernel does: a bfloat16 reciprocal or sum is off by
-    // enough to change the rounded result.
-    const std::array round_to_even{
-        operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::ROUND, 0.0f}};
+    // kernel and torch do (see round_to_even_activation). They compute in float32 for a bfloat16 input too, as the
+    // kernel does: a bfloat16 reciprocal or sum is off by enough to change the rounded result.
+    const auto round_to_even = round_to_even_activation();
 
     return std::visit(
         ttsl::overloaded{
@@ -394,8 +398,9 @@ Tensor requantize(
     const Tensor* out_scale_p = std::get_if<Tensor>(&out_scale);
     const Tensor* out_zero_point_p = std::get_if<Tensor>(&out_zero_point);
 
-    // Use the fused per-channel tensor path when axis is provided AND all params are tensors.
-    // Mixed scalar/tensor cases will fall through to composite fallback.
+    // When axis is provided and all parameters are tensors, reshape the per-channel
+    // parameters for broadcasting and compute requantization directly in float32.
+    // Mixed scalar/tensor cases fall back to dequantize followed by quantize.
     // NOTE: Benchmarks show this path is not faster; it's selected
     //       for simpler shape handling (explicit per-channel expansion).
     const bool all_params_are_tensors = in_scale_p && in_zero_point_p && out_scale_p && out_zero_point_p;
@@ -445,10 +450,8 @@ Tensor requantize(
         const Tensor scale_recip_full =
             ttnn::divide(in_scale_full, out_scale_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
 
-        // round((q - z_in) * s_in / s_out) + z_out, like the fused REQUANT kernel. Adding z_out before rounding gives
-        // a different result on ties when z_out is odd.
-        const std::array round_to_even{
-            operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::ROUND, 0.0f}};
+        // round((q - z_in) * s_in / s_out) + z_out, like the fused REQUANT kernel.
+        const auto round_to_even = round_to_even_activation();
         const Tensor input_centered = ttnn::subtract(
             widen_quantized_input_to_f32(input_tensor),
             in_zero_point_full,
@@ -506,8 +509,9 @@ Tensor requantize(
                 const std::optional<int> dequant_axis = has_tensor_in_scale ? axis : std::nullopt;
                 const std::optional<int> quant_axis = has_tensor_out_scale ? axis : std::nullopt;
 
+                // Dequantize to float32: a bfloat16 intermediate can move a value across a rounding boundary.
                 const Tensor dequantized = dequantize(
-                    input_tensor, in_scale, in_zero_point, dequant_axis, std::nullopt, std::nullopt, std::nullopt);
+                    input_tensor, in_scale, in_zero_point, dequant_axis, DataType::FLOAT32, std::nullopt, std::nullopt);
                 return quantize(
                     dequantized, out_scale, out_zero_point, quant_axis, c_dtype, memory_config, optional_output_tensor);
             }},

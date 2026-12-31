@@ -1211,11 +1211,8 @@ def test_requantize_per_channel_scalar_zero_point(device, shape, in_zero_point, 
 
 
 def test_quantize_per_channel_scalar_zero_point_saturation(device):
-    """Pin the int8 saturation of the per-channel quantize paths.
-
-    The QUANT LLK saturates an int32 output to the int8 range [-128, 127]. The fused
-    per-channel path therefore behaves exactly like per-tensor quantize has always done, and
-    the composite (per-channel tensor zero-point) path narrows through the same kernel.
+    """Verify that both scalar and tensor zero-point paths saturate per-channel
+    int32 outputs to the int8 range [-128, 127], matching per-tensor quantization.
     """
     row = [-20.0, -10.0, -5.0, -2.0, 0.0, 2.0, 5.0, 20.0]
     input_tr = torch.tensor([row], dtype=torch.float32).repeat(32, 1)
@@ -1250,12 +1247,17 @@ def test_quantize_tensor_zero_point_matches_scalar(device, input_dtype, output_d
     """#51304: a tensor zero-point takes the composite path. It must round to nearest even before adding
     the zero-point and saturate, exactly like the fused path a scalar zero-point takes.
 
-    x / scale lands on every multiple of 0.5 in [-170, 170], so the input has exact ties (which an odd
-    zero-point exposes if the composite rounds after adding it) and values on both sides of the
-    saturation range. Every value is exact in bfloat16 too.
+    Before conversion to the input dtype, x / scale spans [-170, 170] in steps of 0.5, plus 256, 260 and 300.
+    Exact ties expose incorrect rounding order with an odd zero-point. The range exercises both signed
+    saturation bounds and both unsigned ones; the three extra values are exact in bfloat16.
     """
     scale = 0.5
-    x = (torch.arange(-340, 341, dtype=torch.float32) * 0.25).repeat(32, 1)
+    x = torch.cat(
+        [
+            torch.arange(-340, 341, dtype=torch.float32) * 0.25,
+            torch.tensor([128.0, 130.0, 150.0]),
+        ]
+    ).repeat(32, 1)
     x_tt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     zp_tt = ttnn.from_torch(
         torch.tensor([zero_point], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
@@ -1347,6 +1349,55 @@ def test_requantize_per_channel_tensors_round_before_zero_point(device, in_zero_
     composite = ttnn.to_torch(ttnn.requantize(q_tt, scales[0], zero_points[0], scales[1], zero_points[1], axis=0))
     assert torch.equal(fused, expected)
     assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
+
+
+def test_requantize_per_channel_tensors_honor_output_tensor(device):
+    """With tensors for all parameters, requantize writes into a preallocated output tensor in its memory config."""
+    channels = 32
+    q = torch.arange(-128, 128, dtype=torch.int32).repeat(channels, 1)
+    expected = torch.clamp(torch.round((q - 3) * 0.5) + 7, -128, 127).to(torch.int32)
+
+    q_tt = ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    in_scale, out_scale = (
+        ttnn.from_torch(torch.full((channels,), v), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for v in (0.25, 0.5)
+    )
+    in_zero_point, out_zero_point = (
+        ttnn.from_torch(
+            torch.full((channels,), v, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for v in (3, 7)
+    )
+    output_tt = ttnn.zeros(
+        q.shape, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    result = ttnn.requantize(
+        q_tt,
+        in_scale,
+        in_zero_point,
+        out_scale,
+        out_zero_point,
+        axis=0,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        output_tensor=output_tt,
+    )
+    assert result.buffer_address() == output_tt.buffer_address()
+    assert result.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(ttnn.to_torch(output_tt), expected)
+
+
+def test_requantize_mixed_parameters_dequantize_in_float32(device):
+    """Mixed scalar and tensor parameters requantize through dequantize and quantize. 1 * 1.498046875 isn't a bfloat16
+    value: a bfloat16 intermediate rounds it to 1.5, which then rounds to 2 instead of 1."""
+    q = ttnn.from_torch(
+        torch.ones((32, 32), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    zero_point = ttnn.from_torch(
+        torch.tensor([0], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    result = ttnn.to_torch(ttnn.requantize(q, 1.498046875, 0, 1.0, zero_point))
+    assert (result == 1).all(), f"got {result[0, 0].item()}"
 
 
 NARROW_INPUT_DTYPES = [(ttnn.uint8, torch.uint8, 0, 256), (ttnn.int8, torch.int8, -128, 128)]
