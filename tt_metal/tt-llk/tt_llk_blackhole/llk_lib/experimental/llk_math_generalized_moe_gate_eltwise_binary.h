@@ -33,9 +33,13 @@ namespace generalized_moe_gate
 // Replay range of the DEST -> SrcA face reload: one stall and four four-row MOVD2A.
 inline constexpr hal::replay::BufferRange REPLAY_RELOAD {ckernel::math::replay_buf_offset, 5};
 
-// Eight SrcA rows into Dest, the MOP's copy op.
-inline constexpr std::uint32_t SRCA_8_ROWS_TO_DEST = hal::fpu::MatrixUnit.operation().transfer(hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
-    .from_row = 0, .to_row = 0, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1});
+// Replay range of one copy step: MOVA2D, one stall and the eltwise op. Without the stall, a copy step that follows an fp32
+// DEST op can leave some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op.
+inline constexpr hal::replay::BufferRange REPLAY_COPY {ckernel::math::replay_buf_offset, 3};
+
+// Eight SrcA rows into Dest.
+inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_8_ROWS_TO_DEST {
+    .from_row = 0, .to_row = 0, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1};
 
 inline constexpr std::uint32_t SETRWC_CLR_AB_CR_AB =
     hal::counters::rwc::MathCounter {
@@ -125,7 +129,7 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
     // acc_to_dest is the one-bit ELW dest-accumulate field (asserted above); ELWMUL always overwrites Dest.
     const fpu::DestWriteMode dest_write =
         (eltwise_binary_type == EltwiseBinaryType::ELWMUL) ? fpu::DestWriteMode::Overwrite : static_cast<fpu::DestWriteMode>(acc_to_dest);
-    const std::uint32_t math_op = fpu::MatrixUnit.operation().eltwise(fpu::Eltwise {
+    const hal::Operation math_op = fpu::MatrixUnit.operation().eltwise(fpu::Eltwise {
         .operation        = operation,
         .broadcast        = fpu::SrcBBroadcast::None,
         .dest_write       = dest_write,
@@ -151,7 +155,15 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
     }
     else
     {
-        mop::program(mop::loop(outerloop, mop::loop(innerloop, generalized_moe_gate::SRCA_8_ROWS_TO_DEST, math_op), generalized_moe_gate::SETRWC_CLR_AB_CR_AB));
+        replay::record<generalized_moe_gate::REPLAY_COPY>(
+            [math_op]
+            {
+                fpu::MatrixUnit.transfer<generalized_moe_gate::SRCA_8_ROWS_TO_DEST>();
+                sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle>();
+                hal::run(math_op);
+            });
+        constexpr std::uint32_t replay_instr = replay::get_operation(generalized_moe_gate::REPLAY_COPY);
+        mop::program(mop::loop(outerloop, mop::loop(innerloop, replay_instr), generalized_moe_gate::SETRWC_CLR_AB_CR_AB));
     }
 }
 
