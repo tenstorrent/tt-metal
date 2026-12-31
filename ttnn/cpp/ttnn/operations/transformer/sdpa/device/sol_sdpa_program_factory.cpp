@@ -601,7 +601,27 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t exact_mask_cb_bytes = has_exact_block_mask ? tt::round_up(exact_mask_bytes, 64u) : 0u;
 
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
-    const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
+
+    // Dynamic work queue (see sol_sdpa_work.hpp): teams of dyn_team_req consecutive cores share K/V multicast and
+    // claim contiguous Q-block items from a device-side counter. Used on single chip only. Ring mode keeps the static
+    // plans: there every extra pass re-walks all ring shards and the 5s single-pass full head-group multicast is
+    // lost (measured 15s 8K +-1%, 10s +1-3%, 5s +41%). Forced-dense query rows (dense-prefix sinks, exact mask)
+    // cluster into one contiguous item and serialize on one team (10s dense_prefix 13.8 -> 24.0 ms).
+    // Also bf16 K/V only (bf8 K/V single chip: sc_8192 +34%, sc_16384 +4%, sc_32768 -2%), and only with >= 8 Q blocks
+    // per core so there are enough items to balance (sc_2048 bf16 +9%).
+    const bool dyn_wide_kv = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_k.dtype())) >=
+                             tt::tile_size(tt::DataFormat::Float16_b);
+    const bool dyn_work = ring_size == 1u && dyn_wide_kv && num_cores >= 2u && NH * nb >= 8u * num_cores &&
+                          !has_exact_block_mask && !(args.dense_prefix_queries && args.num_sinks() > 0u);
+    // 2-core multicast teams; the last 15% of each head goes in half-size items queued last to even out the tail.
+    const uint32_t dyn_team_req = 2u;
+    const uint32_t dyn_slots_req = 0u;  // 0 = resident_slots
+    const uint32_t dyn_frac_a_pct = 85u;
+    const uint32_t dyn_slots_b_req = 0u;  // 0 = ceil(slots / 2)
+    const uint32_t dyn_union_slots = std::max(max_g_size, dyn_team_req);
+    const uint32_t dyn_ret_offset = dyn_union_slots * 16u;
+    const uint32_t mcast_union_bytes =
+        dyn_work ? tt::round_up(dyn_ret_offset + 16u, 64u) : tt::round_up(max_g_size * 16u, 64u);
 
     const auto calc_exp_diff_cap = [&](uint32_t mg_slots) -> uint32_t {
         if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
@@ -894,6 +914,59 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t qk_cap = l1_plan.qk_cap;
     const uint32_t exp_diff_cap = l1_plan.exp_diff_cap;
 
+    // Dynamic queue layout: per head, n_a items of w_a = k * S blocks over the first ~dyn_frac_a_pct% of the head,
+    // then n_b near-equal items (~k * S_b blocks) over the rest. Every item is >= k blocks long, so every team member
+    // gets >= 1 Q block per pass (followers must stay in K/V multicast lockstep with their leader).
+    uint32_t dyn_k = 1u;
+    uint32_t dyn_n_teams = 0u;
+    sol_work::DynQueueParams dyn_qp{};
+    if (dyn_work) {
+        const uint32_t s_a = std::clamp(dyn_slots_req == 0u ? resident_slots : dyn_slots_req, 1u, resident_slots);
+        const uint32_t s_b = std::clamp(dyn_slots_b_req == 0u ? tt::div_up(s_a, 2u) : dyn_slots_b_req, 1u, s_a);
+        const auto try_layout = [&](uint32_t k) -> bool {
+            const uint32_t w_a = k * s_a;
+            uint32_t n_a = static_cast<uint32_t>((static_cast<uint64_t>(nb) * dyn_frac_a_pct / 100u) / w_a);
+            uint32_t rest = nb - n_a * w_a;
+            while (rest > 0u && rest < k && n_a > 0u) {
+                --n_a;
+                rest += w_a;
+            }
+            uint32_t n_b = 0u;
+            if (rest > 0u) {
+                if (rest < k) {
+                    return false;
+                }
+                n_b = std::min(tt::div_up(rest, k * s_b), rest / k);
+                while (n_b < rest / k && tt::div_up(tt::div_up(rest, n_b), k) > resident_slots) {
+                    ++n_b;
+                }
+                if (tt::div_up(tt::div_up(rest, n_b), k) > resident_slots || rest / n_b < k) {
+                    return false;
+                }
+            }
+            dyn_k = k;
+            dyn_qp = sol_work::DynQueueParams{
+                .nb = nb, .team_k = k, .n_a = n_a, .w_a = w_a, .n_b = n_b, .total_items = NH * (n_a + n_b)};
+            return true;
+        };
+        // The last core only hosts the item counter and takes no work (see dyn_counter_sem_id below).
+        const uint32_t worker_cores = num_cores - 1u;
+        const bool ok = try_layout(std::min({dyn_team_req, nb, worker_cores})) || try_layout(1u);
+        TT_FATAL(ok, "SolSDPA dyn_work: no valid item layout (nb={}, resident_slots={})", nb, resident_slots);
+        dyn_n_teams = worker_cores / dyn_k;
+        log_debug(
+            tt::LogOp,
+            "SolSDPA dyn_work: teams={}x{}, S_a={}, S_b={}, n_a={}, w_a={}, n_b={}, items={}",
+            dyn_n_teams,
+            dyn_k,
+            s_a,
+            s_b,
+            dyn_qp.n_a,
+            dyn_qp.w_a,
+            dyn_qp.n_b,
+            dyn_qp.total_items);
+    }
+
     uint32_t num_active_cores = 0;
     for (uint32_t c = 0; c < num_cores; ++c) {
         const auto& cp = core_plans[c];
@@ -901,6 +974,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
             (cp.fb_head_start < NH && sol_work::compute_core_total_q(nb, cp.fb_q_start, cp.fb_q_stride) > 0u)) {
             ++num_active_cores;
         }
+    }
+    if (dyn_work) {
+        num_active_cores = dyn_n_teams * dyn_k;
     }
     num_active_cores = std::max(1u, num_active_cores);
 
@@ -950,6 +1026,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         kt_buf_mult,
         v_buf_mult,
         allocate_cb);
+    // Dyn-work pass descriptor CBs (Reader -> Compute, Reader -> Writer). The Reader runs at most one pass ahead of
+    // Compute (cb_q_in holds one pass) and Compute at most one pass ahead of the Writer.
+    const uint32_t cb_work_c = dyn_work ? allocate_cb(64u, 2u, tt::DataFormat::UInt32) : cbs.meta;
+    const uint32_t cb_work_w = dyn_work ? allocate_cb(64u, 4u, tt::DataFormat::UInt32) : cbs.meta;
 
     // Ring fused-op signaler (ONLY when ring_size > 1).
     std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
@@ -1013,6 +1093,26 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         .core_ranges = core_grid_set,
         .initial_value = 1,
     });
+    // Dyn-work item counter. Only the copy on the last grid core is used, and that core takes no work: on Blackhole a
+    // NoC atomic's returned Result can be corrupted while the target tile has its own response-marked atomic
+    // outstanding on the same NoC (tt-isa-documentation BlackholeA0/NoC/Atomics.md, "a response can carry the wrong
+    // Result"), and every working core issues such atomics (item fetches, multicast acks). Semaphore initial values are
+    // rewritten on every program launch, so the queue restarts at 0 on every (traced) replay.
+    uint32_t dyn_counter_sem_id = 0u;
+    uint32_t dyn_counter_xy = 0u;
+    if (dyn_work) {
+        dyn_counter_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = dyn_counter_sem_id,
+            .core_type = tt::CoreType::WORKER,
+            .core_ranges = core_grid_set,
+            .initial_value = 0,
+        });
+        const CoreCoord counter_phys = mesh_device->worker_core_from_logical_core(
+            {(num_cores - 1u) % grid_size.x, (num_cores - 1u) / grid_size.x});
+        dyn_counter_xy = (static_cast<uint32_t>(counter_phys.x) & 0xFFu) |
+                         ((static_cast<uint32_t>(counter_phys.y) & 0xFFu) << 8u);
+    }
 
     // Identity scalar (1.0f in bf16) and pooled bias table (ln(len)/scale in bf16, -30000 for len 0).
     const bfloat16 bfloat_identity_scalar(1.0f);
@@ -1138,6 +1238,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"mcast_recv_sem_id", mcast_recv_sem_id},
         {"mcast_valid_sem_id", mcast_valid_sem_id},
         {"use_direct_passes", use_direct_passes ? 1u : 0u},
+        {"dyn_work", dyn_work ? 1u : 0u},
+        {"cb_work_c", cb_work_c},
+        {"cb_work_w", cb_work_w},
+        {"dyn_counter_sem_id", dyn_counter_sem_id},
+        {"dyn_ret_offset", dyn_ret_offset},
     };
 
     // Kernel defines (matching sdpa_streaming_common.hpp expectations).
@@ -1265,7 +1370,70 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         // >=3 passes (sc_32768) or 1x K buffering: 2-core pairwise unicast minimizes union inflation & lockstep tax.
         mcast_max_group = 2u;
     }
-    if (mcast_max_group >= 2u && num_cores >= NH && nb > 0u) {
+    // Configure cores [sub_c0, sub_c0 + sub_size) as one multicast sub-group (leader = first core); followers are
+    // grouped into at most 2 horizontal contiguous segments. Returns false (and configures nothing) otherwise.
+    const auto configure_mcast_group = [&](uint32_t sub_c0, uint32_t sub_size) -> bool {
+        struct Seg {
+            CoreCoord p0;
+            CoreCoord p1;
+            uint32_t n = 0;
+        };
+        std::vector<Seg> segs;
+        uint32_t f = sub_c0 + 1u;
+        while (f < sub_c0 + sub_size) {
+            const uint32_t row_y = f / grid_size.x;
+            const uint32_t x_lo = f % grid_size.x;
+            uint32_t f_end = f;
+            while (f_end + 1u < sub_c0 + sub_size && (f_end + 1u) / grid_size.x == row_y) {
+                ++f_end;
+            }
+            const uint32_t x_hi = f_end % grid_size.x;
+            const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
+            const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
+            if (p0.x > p1.x || p0.y != p1.y) {
+                return false;
+            }
+            segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
+            f = f_end + 1u;
+        }
+        if (segs.empty() || segs.size() > 2u) {
+            return false;
+        }
+        const CoreCoord leader_phys =
+            mesh_device->worker_core_from_logical_core({sub_c0 % grid_size.x, sub_c0 / grid_size.x});
+        for (uint32_t lg = 0; lg < sub_size; ++lg) {
+            auto& mc = mcast_cfgs[sub_c0 + lg];
+            mc.enabled = 1u;
+            mc.is_leader = (lg == 0u) ? 1u : 0u;
+            mc.n_followers = sub_size - 1u;
+            mc.local_idx = lg;
+            mc.leader_x = static_cast<uint32_t>(leader_phys.x);
+            mc.leader_y = static_cast<uint32_t>(leader_phys.y);
+            if (lg == 0u) {
+                for (size_t s = 0; s < segs.size(); ++s) {
+                    mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
+                    mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
+                    mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
+                    mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
+                    mc.seg_ndests[s] = segs[s].n;
+                }
+            }
+        }
+        return true;
+    };
+    if (dyn_work) {
+        // Every dyn team must be a multicast group: followers receive the team's next item from the leader.
+        if (dyn_k >= 2u) {
+            for (uint32_t t = 0; t < dyn_n_teams; ++t) {
+                TT_FATAL(
+                    configure_mcast_group(t * dyn_k, dyn_k),
+                    "SolSDPA dyn_work: team {} (cores {}..{}) cannot form a multicast group",
+                    t,
+                    t * dyn_k,
+                    t * dyn_k + dyn_k - 1u);
+            }
+        }
+    } else if (mcast_max_group >= 2u && num_cores >= NH && nb > 0u) {
         uint32_t c0 = 0;
         while (c0 < num_cores) {
             if (!core_plans[c0].single_head_mcast_ok || core_plans[c0].passes.empty()) {
@@ -1286,60 +1454,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
                     const uint32_t g_lo = (s_idx * g_size) / n_sub;
                     const uint32_t g_hi = ((s_idx + 1u) * g_size) / n_sub;
                     const uint32_t sub_size = g_hi - g_lo;
-                    const uint32_t sub_c0 = c0 + g_lo;
                     if (sub_size < 2u || sub_size > max_g_size) {
                         continue;
                     }
-                    // Group follower cores c = sub_c0 + 1 .. sub_c0 + sub_size - 1 into horizontal contiguous segments.
-                    struct Seg {
-                        CoreCoord p0;
-                        CoreCoord p1;
-                        uint32_t n = 0;
-                    };
-                    std::vector<Seg> segs;
-                    bool ok = true;
-                    {
-                        uint32_t f = sub_c0 + 1u;
-                        while (f < sub_c0 + sub_size) {
-                            const uint32_t row_y = f / grid_size.x;
-                            const uint32_t x_lo = f % grid_size.x;
-                            uint32_t f_end = f;
-                            while (f_end + 1u < sub_c0 + sub_size && (f_end + 1u) / grid_size.x == row_y) {
-                                ++f_end;
-                            }
-                            const uint32_t x_hi = f_end % grid_size.x;
-                            const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
-                            const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
-                            if (p0.x > p1.x || p0.y != p1.y) {
-                                ok = false;
-                                break;
-                            }
-                            segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
-                            f = f_end + 1u;
-                        }
-                    }
-                    if (ok && !segs.empty() && segs.size() <= 2u) {
-                        const CoreCoord leader_phys =
-                            mesh_device->worker_core_from_logical_core({sub_c0 % grid_size.x, sub_c0 / grid_size.x});
-                        for (uint32_t lg = 0; lg < sub_size; ++lg) {
-                            auto& mc = mcast_cfgs[sub_c0 + lg];
-                            mc.enabled = 1u;
-                            mc.is_leader = (lg == 0u) ? 1u : 0u;
-                            mc.n_followers = sub_size - 1u;
-                            mc.local_idx = lg;
-                            mc.leader_x = static_cast<uint32_t>(leader_phys.x);
-                            mc.leader_y = static_cast<uint32_t>(leader_phys.y);
-                            if (lg == 0u) {
-                                for (size_t s = 0; s < segs.size(); ++s) {
-                                    mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
-                                    mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
-                                    mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
-                                    mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
-                                    mc.seg_ndests[s] = segs[s].n;
-                                }
-                            }
-                        }
-                    }
+                    configure_mcast_group(c0 + g_lo, sub_size);
                 }
             }
             c0 = c1;
@@ -1386,18 +1504,36 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         r_args.push_back(mc_leader);
         r_args.push_back(mc_seg0);
         r_args.push_back(mc_seg1);
-        append_work_args(r_args, cp);
+        if (dyn_work) {
+            // Team t = cores [t * k, t * k + k) starts on item t; cores outside any team start on the end sentinel.
+            const uint32_t team = c / dyn_k;
+            r_args.push_back(team < dyn_n_teams ? team : dyn_qp.total_items);
+            r_args.push_back(c % dyn_k);
+            r_args.push_back(dyn_n_teams);
+            r_args.push_back(dyn_counter_xy);
+            r_args.push_back(dyn_qp.team_k);
+            r_args.push_back(dyn_qp.n_a);
+            r_args.push_back(dyn_qp.w_a);
+            r_args.push_back(dyn_qp.n_b);
+            r_args.push_back(dyn_qp.total_items);
+        } else {
+            append_work_args(r_args, cp);
+        }
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }
         reader_kernel.emplace_runtime_args(core, r_args);
 
         KernelDescriptor::RTArgList w_args;
-        append_work_args(w_args, cp);
-        writer_kernel.emplace_runtime_args(core, w_args);
-
         KernelDescriptor::RTArgList c_args;
-        append_work_args(c_args, cp);
+        if (dyn_work) {
+            w_args.push_back(0u);
+            c_args.push_back(0u);
+        } else {
+            append_work_args(w_args, cp);
+            append_work_args(c_args, cp);
+        }
+        writer_kernel.emplace_runtime_args(core, w_args);
         compute_kernel.emplace_runtime_args(core, c_args);
     }
 
