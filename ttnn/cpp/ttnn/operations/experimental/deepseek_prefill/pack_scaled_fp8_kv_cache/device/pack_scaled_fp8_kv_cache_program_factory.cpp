@@ -8,6 +8,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
+#include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp"
 
 namespace ttnn::experimental::prim::pack_scaled_fp8_kv_cache {
@@ -21,7 +22,7 @@ PackScaledFp8KvCacheProgramFactory::cached_program_t PackScaledFp8KvCacheProgram
 
     const auto& latent_tensor = args.latent.mesh_tensor();
     const auto& scale_tensor = args.scales.mesh_tensor();
-    const auto& rope_tensor = args.rope.mesh_tensor();
+    const auto rope_tensor = ttnn::as_optional_mesh_tensor(args.rope);
     const auto& output_tensor = output.mesh_tensor();
     const uint32_t rows = args.latent.logical_volume() / packed::LATENT_WIDTH;
 
@@ -39,7 +40,7 @@ PackScaledFp8KvCacheProgramFactory::cached_program_t PackScaledFp8KvCacheProgram
             .set_page_size(cb_scratch, scratch_bytes));
 
     std::vector<uint32_t> compile_args = {
-        cb_scratch, packed::LATENT_WIDTH, packed::SCALE_WIDTH * sizeof(float), packed::ROPE_WIDTH * sizeof(uint16_t)};
+        cb_scratch, packed::LATENT_WIDTH, packed::SCALE_BYTES, rope_tensor ? packed::ROPE_BYTES : 0u};
     TensorAccessorArgs(latent_tensor).append_to(compile_args);
     TensorAccessorArgs(scale_tensor).append_to(compile_args);
     TensorAccessorArgs(rope_tensor).append_to(compile_args);
@@ -62,7 +63,7 @@ PackScaledFp8KvCacheProgramFactory::cached_program_t PackScaledFp8KvCacheProgram
             core,
             {latent_tensor.address(),
              scale_tensor.address(),
-             rope_tensor.address(),
+             rope_tensor ? rope_tensor->address() : 0u,
              output_tensor.address(),
              start_row,
              core_rows});
@@ -81,7 +82,7 @@ void PackScaledFp8KvCacheProgramFactory::override_runtime_arguments(
         auto& runtime_args = tt::tt_metal::GetRuntimeArgs(cached.program, cached.shared_variables.kernel_id, core);
         runtime_args[0] = args.latent.mesh_buffer().address();
         runtime_args[1] = args.scales.mesh_buffer().address();
-        runtime_args[2] = args.rope.mesh_buffer().address();
+        runtime_args[2] = args.rope ? args.rope->mesh_buffer().address() : 0u;
         runtime_args[3] = output.mesh_buffer().address();
     }
 }

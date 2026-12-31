@@ -4,7 +4,7 @@
 
 // Quantizing scaled-FP8 cache write. A work unit is one 32-token tile row by one 128-wide latent block:
 // copy the BF16 latent tiles to fp32, quantize them to e4m3 rows plus a scale tile (fp8_block_quant.hpp),
-// and on the row's first block also untilize its BF16 RoPE tiles. The writer places all three fields
+// and on the row's first block untilize any BF16 RoPE tiles. The writer places the fields
 // into the packed cache rows.
 
 #include <cstdint>
@@ -54,8 +54,10 @@ void kernel_main() {
             clamp_max_bits,
             inv_448_bits,
             /*round_scale_to_power_of_two=*/true>();
-        if (unit % blocks_per_row == 0) {
-            compute_kernel_lib::untilize<rope_wt, cb_rope_id, cb_rope_out_id>(1);
+        if constexpr (rope_wt != 0) {
+            if (unit % blocks_per_row == 0) {
+                compute_kernel_lib::untilize<rope_wt, cb_rope_id, cb_rope_out_id>(1);
+            }
         }
     }
 }

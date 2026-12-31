@@ -55,9 +55,9 @@ enum class SparseKVFormat : uint8_t {
 // valid key, and all non-sentinel indices are < T.
 //
 // Scaled FP8 cache: pass SparseKVFormat::SCALED_FP8 and one byte-addressed fp8_e4m3 tensor with each token row packed
-// as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. For the DSA 512+64 geometry this
-// is 656 logical bytes. Sparse gather writes each selected packed row once into a shared L1 allocation; compute reads
-// aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. Every scale must be a power of two from
+// as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. When K_DIM == v_dim,
+// omit the RoPE field (528 bytes for 512 latent values, versus 656 with 64 RoPE values). Sparse gather writes
+// each row once into L1 and compute applies the scales while tilizing. Every scale must be a power of two from
 // 2^-23 to 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, block max |x| at most 57344). The op
 // does not check this; other scales give incorrect output.
 ttnn::Tensor sparse_sdpa(

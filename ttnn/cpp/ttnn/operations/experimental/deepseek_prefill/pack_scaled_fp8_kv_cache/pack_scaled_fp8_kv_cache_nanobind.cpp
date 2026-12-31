@@ -12,11 +12,11 @@ void bind_pack_scaled_fp8_kv_cache(nanobind::module_& mod) {
     namespace nb = nanobind;
     ttnn::bind_function<"pack_scaled_fp8_kv_cache", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        R"doc(Pack one sparse-MLA KV row as [512 FP8 latent bytes | 4 FP32 scales | 64 BF16 RoPE values].)doc",
+        R"doc(Pack one sparse-MLA KV row as [512 FP8 latent bytes | 4 FP32 scales | optional 64 BF16 RoPE values].)doc",
         &pack_scaled_fp8_kv_cache,
         nb::arg("latent"),
         nb::arg("scales"),
-        nb::arg("rope"),
+        nb::arg("rope") = nb::none(),
         nb::kw_only(),
         nb::arg("memory_config") = ttnn::DRAM_MEMORY_CONFIG);
 }
