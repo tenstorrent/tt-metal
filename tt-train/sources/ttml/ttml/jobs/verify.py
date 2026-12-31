@@ -533,11 +533,18 @@ def _device_checks(
                 model = transformers.AutoModelForCausalLM.from_pretrained(source_dir, dtype=torch.float32).eval()
             except (ImportError, ValueError, KeyError, OSError) as error:
                 reference["error"] = f"transformers can't build it: {error}"
+            except Exception as error:
+                reference["fatal"] = error
             else:
-                ids = np.arange(1, 33, dtype=np.int64) % model.config.vocab_size
-                reference.update(model=model, ids=ids, logits=_hf_logits(model, ids))
+                try:
+                    ids = np.arange(1, 33, dtype=np.int64) % model.config.vocab_size
+                    reference.update(model=model, ids=ids, logits=_hf_logits(model, ids))
+                except Exception as error:
+                    reference["fatal"] = error
         if "error" in reference:
             raise _NotApplicable(reference["error"])
+        if "fatal" in reference:
+            raise reference["fatal"]
         return reference["model"], reference["ids"], reference["logits"]
 
     if not _run(checks, "the device mesh opens", lambda: (mesh.open(), f"mesh {list(mesh.mesh.shape)}")[1]):
@@ -666,10 +673,11 @@ def _device_checks(
                 adapted.model.eval()
                 try:
                     _, ids, _ = transformers_model()
+                    adapted_holder["logits"] = _logits(adapted.model, ids, mesh)
                 except _NotApplicable:
                     pass
-                else:
-                    adapted_holder["logits"] = _logits(adapted.model, ids, mesh)
+                except Exception as error:
+                    adapted_holder["logits_error"] = error
                 adapted_holder["exported"] = True
                 del adapted
                 gc.collect()
@@ -701,6 +709,8 @@ def _device_checks(
                 scale): peft's logits for the transformers model with the exported adapter can."""
                 if not adapted_holder.get("exported"):
                     raise _NotApplicable("no adapter was exported")
+                if "logits_error" in adapted_holder:
+                    raise adapted_holder["logits_error"]
                 try:
                     import peft
                 except ImportError as error:

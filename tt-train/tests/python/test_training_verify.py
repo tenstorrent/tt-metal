@@ -595,9 +595,12 @@ def test_device_checks_fail_on_bad_logits_hf_round_trip_peft_round_trip_and_zero
                 data = peft_second_tensors(assigned)
             safetensors_numpy.save_file(data, str(Path(out_dir) / "adapter_model.safetensors"))
 
+        hf_loads = {"n": 0}
+
         class _FakeAutoModel:
             @staticmethod
             def from_pretrained(*_a, **_kw):
+                hf_loads["n"] += 1
                 obj = SimpleNamespace(kind="base", config=SimpleNamespace(vocab_size=8))
                 obj.eval = lambda: obj
                 return obj
@@ -608,6 +611,17 @@ def test_device_checks_fail_on_bad_logits_hf_round_trip_peft_round_trip_and_zero
                 obj = SimpleNamespace(kind="peft", config=SimpleNamespace(vocab_size=8))
                 obj.eval = lambda: obj
                 return obj
+
+        def _call_hf_logits(m, _ids):
+            val = hf_peft_val if m.kind == "peft" else hf_base_val
+            if callable(val):
+                return val(m)
+            return val
+
+        def _call_ttml_logits(m, _ids, _mesh):
+            if callable(ttml_logits_val):
+                return ttml_logits_val(m)
+            return ttml_logits_val
 
         with monkeypatch.context() as mp:
             mp.setattr(hf_mod, "export", _fake_hf_export)
@@ -626,9 +640,11 @@ def test_device_checks_fail_on_bad_logits_hf_round_trip_peft_round_trip_and_zero
             mp.setattr(ttml.autograd.AutoContext, "get_instance", lambda: SimpleNamespace(reset_graph=lambda: None))
             mp.setattr("transformers.AutoModelForCausalLM", _FakeAutoModel)
             mp.setattr("peft.PeftModel", _FakePeftModel)
-            mp.setattr("ttml.jobs.verify._hf_logits", lambda m, _ids: hf_peft_val if m.kind == "peft" else hf_base_val)
-            mp.setattr("ttml.jobs.verify._logits", lambda _m, _ids, _mesh: ttml_logits_val)
-            return _by_name(_device_checks(str(ckpt_dir), str(ckpt_dir), settings, mesh, ("q_proj",), 0.03))
+            mp.setattr("ttml.jobs.verify._hf_logits", _call_hf_logits)
+            mp.setattr("ttml.jobs.verify._logits", _call_ttml_logits)
+            res = _by_name(_device_checks(str(ckpt_dir), str(ckpt_dir), settings, mesh, ("q_proj",), 0.03))
+            res["_hf_loads"] = hf_loads["n"]  # type: ignore[assignment]
+            return res
 
     base_ref = np.ones((8, 8), dtype=np.float32)
 
@@ -668,6 +684,46 @@ def test_device_checks_fail_on_bad_logits_hf_round_trip_peft_round_trip_and_zero
     assert "the export lacks" in res_zero["its HF export gives back the checkpoint"].detail
     assert res_zero["a PEFT adapter exported from it loads back"].ok is False
     assert "exported lora_B tensors are all zero" in res_zero["a PEFT adapter exported from it loads back"].detail
+
+    # 3. RuntimeError in _hf_logits is cached (from_pretrained runs only once), does not abort peft_round_trip,
+    #    and surfaces as failure (not n/a) in peft_logits.
+    same_peft = lambda a: {
+        "base_model.model.model.q_proj.lora_A.weight": a["M/qkv/lora_A"],
+        "base_model.model.model.q_proj.lora_B.weight": a["M/qkv/lora_B"][..., :4, :],
+    }
+    res_hf_err = _run_guarded(
+        hf_export_tensors={"w.weight": w},
+        peft_second_tensors=same_peft,
+        ttml_logits_val=base_ref,
+        hf_base_val=lambda _m: (_ for _ in ()).throw(RuntimeError("cpu op unsupported")),
+        hf_peft_val=base_ref * 1.5,
+    )
+    assert res_hf_err["_hf_loads"] == 1
+    assert res_hf_err["its logits match transformers'"].ok is False
+    assert "cpu op unsupported" in res_hf_err["its logits match transformers'"].detail
+    assert res_hf_err["a PEFT adapter exported from it loads back"].ok is True
+    assert res_hf_err["its logits with a PEFT adapter match peft's"].ok is False
+    assert "cpu op unsupported" in res_hf_err["its logits with a PEFT adapter match peft's"].detail
+
+    # 4. Unexpected exception in adapted _logits does not abort peft_round_trip and surfaces in peft_logits.
+    ttml_calls = {"n": 0}
+
+    def _fail_second_logits(_m):
+        ttml_calls["n"] += 1
+        if ttml_calls["n"] == 2:
+            raise RuntimeError("adapted forward boom")
+        return base_ref
+
+    res_adapt_err = _run_guarded(
+        hf_export_tensors={"w.weight": w},
+        peft_second_tensors=same_peft,
+        ttml_logits_val=_fail_second_logits,
+        hf_base_val=base_ref,
+        hf_peft_val=base_ref * 1.5,
+    )
+    assert res_adapt_err["a PEFT adapter exported from it loads back"].ok is True
+    assert res_adapt_err["its logits with a PEFT adapter match peft's"].ok is False
+    assert "adapted forward boom" in res_adapt_err["its logits with a PEFT adapter match peft's"].detail
 
 
 def test_non_hf_provider_and_nested_preset_model_options_isolation(hf_dir, registries):
