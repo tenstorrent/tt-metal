@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.experimental.llada15.tt.attention import attention
 from models.tt_dit.layers.embeddings import Embedding
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from models.tt_dit.layers.module import Module, ModuleList
@@ -78,6 +79,9 @@ FUSED_REDUCE_SCATTER = True
 
 # The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
 HEAD_1D = True
+
+# RoPE and attention in one program, for BFLOAT16 activations and FP32 registers.
+FUSED_ATTENTION = True
 
 # Finite, so that a row with every key masked cannot produce NaN.
 MASKED = -(2.0**127)
@@ -303,6 +307,8 @@ class LLaDAAttention(Module):
         self.qkv_proj = ColParallelLinear(config.d_model, 3 * config.d_model, **linear_args)
         self.attn_out = RowParallelLinear(config.d_model, config.d_model, **linear_args)
 
+        self._fp32 = config.precision.sdpa_fp32
+        self._sdpa_fidelity = config.precision.sdpa_fidelity
         self._rope_compute_config = _compute_config(mesh_device, ttnn.MathFidelity.HiFi4)
         self._sdpa_compute_config = _compute_config(
             mesh_device, config.precision.sdpa_fidelity, fp32=config.precision.sdpa_fp32
@@ -315,13 +321,26 @@ class LLaDAAttention(Module):
             prepare_chunked_linear_output(state, prefix="qkv_proj", device_count=self._num_devices, chunks=3)
 
     def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
+        qkv = _gather_matmul(self.qkv_proj, x)
+        if FUSED_ATTENTION and self._fp32 and qkv.dtype == ttnn.bfloat16:
+            x = attention(
+                qkv,
+                num_heads=self._num_local_heads,
+                rope=rope,
+                mask=mask,
+                math_fidelity=self._sdpa_fidelity,
+                memory_config=ACTIVATION_MEMORY,
+            )
+            ttnn.deallocate(qkv)
+            return _matmul_reduce_scatter(self.attn_out, x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            _gather_matmul(self.qkv_proj, x),
+            qkv,
             num_heads=self._num_local_heads,
             num_kv_heads=self._num_local_heads,
             transpose_k_heads=False,
             memory_config=ACTIVATION_MEMORY,
         )
+        ttnn.deallocate(qkv)
         q, k = (
             ttnn.experimental.rotary_embedding_hf(
                 t,
