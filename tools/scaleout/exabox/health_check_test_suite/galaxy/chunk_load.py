@@ -44,7 +44,10 @@ sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 import time
 
 import chunk_sched as cs  # noqa: E402
+import l1_read  # noqa: E402
 import link_pattern as lp  # noqa: E402
+import math_same  # noqa: E402
+import mesh_check  # noqa: E402
 import numeric_capture as nc  # noqa: E402
 import numeric_check as nck  # noqa: E402
 from ub0_repro import (  # noqa: E402
@@ -76,6 +79,8 @@ ap.add_argument(
     "--chunk-min", default=",".join(cs.mins(c) for c in SCHED), help="chunk lengths, minutes, comma-separated"
 )
 ap.add_argument("--gap-s", type=float, default=GAP, help="forced quiet after each chunk")
+ap.add_argument("--l1-read-s", type=float, default=0, help="after the load: seconds of l1_read.py's check, 0: none")
+ap.add_argument("--math-same-s", type=float, default=0, help="after the load: seconds of math_same.py's check, 0: none")
 ap.add_argument("--mm", type=int, default=3)
 ap.add_argument("--blocks", type=int, default=4)
 ap.add_argument("--sp-h", type=int, default=896)
@@ -1455,6 +1460,11 @@ try:
         verify_failures=bad,
         verify_errors=nerr,
     )
+    if a.l1_read_s or a.math_same_s:
+        qc.busy("core checks")  # the last quiet left the chips at the idle clock
+    for tag, check, wall_s in (("L1 ECC", l1_read.check, a.l1_read_s), ("NUMERIC", math_same.check, a.math_same_s)):
+        if wall_s:
+            bad += mesh_check.run(tag, check, tt0, M, wall_s, beat)
 finally:
     with ss.closing():  # a TERM during the close waits for it
         beat("close")

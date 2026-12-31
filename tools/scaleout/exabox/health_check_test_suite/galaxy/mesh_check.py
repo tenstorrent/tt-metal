@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""mesh_check.py: what l1_read.py and math_same.py share. Each is a short program of its own: it opens the mesh without
-fabric, so a bad link stops neither, runs its check on every worker core of every chip and prints one FAIL line per bad
-chip or core, with the chip's PCI address and tray. Exit code: 0, 4 with a FAIL, 3 when a chip hung."""
+"""mesh_check.py: what l1_read.py and math_same.py share. Each runs its check on every worker core of every chip and
+prints one FAIL line per bad chip or core, with the chip's PCI address and tray. chunk_load.py runs them on its open mesh;
+each is also a program of its own, which opens the mesh without fabric, so a bad link does not stop it. Exit code: 0,
+4 with a FAIL, 3 when a chip hung."""
 from __future__ import annotations
 
 import argparse
@@ -88,8 +89,30 @@ def l1_tensor(ttnn, mesh, span, rows, cols, dtype, layout):
     return ttnn.allocate_tensor_on_device(shape, dtype, layout, mesh, where)
 
 
+def run(tag, check, ttnn, mesh, wall_s, beat):
+    """check(ttnn, mesh, bdfs, wall_s, beat) on an open mesh, whether a chip failed; ends the process when a chip hung or a
+    core halted. tag: what the check's own FAIL and WARN lines start with"""
+    with open(ttnn.cluster.serialize_cluster_descriptor()) as f:
+        by_id = bdfs_of(f.read())
+    bdfs = [by_id[i] for i in mesh.get_device_ids()]
+    try:
+        return bool(check(ttnn, mesh, bdfs, wall_s, beat))
+    except Stuck as e:
+        who = name(bdfs[e.args[0]])
+        print(f"NOC FAIL {who}: the chip did not end a launch within {DONE_S} s: its cores or NoC are stuck")
+        print(f"HANG EXIT {who} hung", flush=True)
+        os._exit(3)  # no close: it can block on this chip
+    except Exception as e:  # noqa: BLE001
+        halt = HALT.search(str(e))
+        if halt:
+            print(f"L1 ECC FAIL {name(by_id.get(int(halt[1])))}: {halt[0]}", flush=True)
+            os._exit(4)  # no close: it waits for the halted core, which the next open releases
+        traceback.print_exc()
+        print(f"{tag} WARN not checked to the end: {type(e).__name__}: {' '.join(str(e).split())[:200]}", flush=True)
+        return bool(getattr(e, "failed", 0))  # found before the error
+
+
 def main(tag, check, doc, argv=None):
-    """tag: what the check's own FAIL and WARN lines start with; check(ttnn, mesh, bdfs, wall_s, beat): the failed chips"""
     ap = argparse.ArgumentParser(description=doc.splitlines()[0])
     ap.add_argument("--wall-s", type=float, default=10, help="seconds of the check, after the mesh is open")
     ap.add_argument("--beat", help="a file written at each launch: the caller sees that the program moves")
@@ -106,29 +129,9 @@ def main(tag, check, doc, argv=None):
 
     stop_signal.install("CHECK")  # TERM/INT: the finally below closes the mesh
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*map(int, a.mesh.split("x"))))
-    bad = 0
     try:
         stop_signal.arm()
-        with open(ttnn.cluster.serialize_cluster_descriptor()) as f:
-            by_id = bdfs_of(f.read())
-        bdfs = [by_id[i] for i in mesh.get_device_ids()]
-        try:
-            bad = check(ttnn, mesh, bdfs, a.wall_s, beat)
-        except Stuck as e:
-            who = name(bdfs[e.args[0]])
-            print(f"NOC FAIL {who}: the chip did not end a launch within {DONE_S} s: its cores or NoC are stuck")
-            print(f"HANG EXIT {who} hung", flush=True)
-            os._exit(3)  # no close: it can block on this chip
-        except Exception as e:  # noqa: BLE001
-            halt = HALT.search(str(e))
-            if halt:
-                print(f"L1 ECC FAIL {name(by_id.get(int(halt[1])))}: {halt[0]}", flush=True)
-                os._exit(4)  # no close: it waits for the halted core, which the next open releases
-            bad = getattr(e, "failed", 0)  # found before the error
-            traceback.print_exc()
-            print(
-                f"{tag} WARN not checked to the end: {type(e).__name__}: {' '.join(str(e).split())[:200]}", flush=True
-            )
+        bad = run(tag, check, ttnn, mesh, a.wall_s, beat)
     finally:
         with stop_signal.closing():
             ttnn.close_mesh_device(mesh)
