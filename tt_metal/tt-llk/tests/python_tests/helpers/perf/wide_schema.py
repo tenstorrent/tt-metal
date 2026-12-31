@@ -241,6 +241,7 @@ DB_SCHEMA = [
     Column("group_id", "int64", True, "configuration"),
     Column("group_shift", "int64", True, "configuration"),
     Column("index_op", "string", True, "configuration"),
+    Column("inp_float32_arm", "bool", True, "configuration"),
     Column("k", "int64", True, "configuration"),
     Column("live_rows", "int64", True, "configuration"),
     Column("lsb_row_major", "bool", True, "configuration"),
