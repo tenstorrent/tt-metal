@@ -2697,6 +2697,73 @@ def test_eltwise_binary_sfpu_hardswish_bw_every_grad(xs):
     )
 
 
+# Four Dest blocks of bf16 tiles, each run once out of place.
+_HARDSWISH_BW_OUT_OF_PLACE_TILES = 32
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "vector_mode,iterations",
+    # The whole tile, the face subsets, and faces of 8 and 4 rows: the coverage table's shapes.
+    [
+        (VectorMode.RC, _BW_WHOLE_TILE_ITERATIONS),
+        (VectorMode.R, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.C, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.None_, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.R, 4),
+        (VectorMode.R, 2),
+    ],
+)
+@pytest.mark.parametrize(
+    # The x and grad tiles' distance from the output: both before it, one before and one after
+    # it, the in-place layout, grad on the output's own tile, and x and grad on one tile.
+    "out_of_place",
+    [(-2, -1), (-2, 1), (0, 1), (1, 0), (-1, -1)],
+)
+def test_eltwise_binary_sfpu_hardswish_bw_out_of_place(
+    out_of_place, vector_mode, iterations
+):
+    """hardswish_bw_tile<shape>(output, input, grad): the walked lanes of the output tile get the
+    result from the x and grad tiles; every other lane keeps its own input."""
+    tile_cnt = _HARDSWISH_BW_OUT_OF_PLACE_TILES
+    rng = np.random.default_rng(1)
+    # Random x over all three pieces and random grads, different on every tile, so a read of
+    # the wrong tile or a lane left unwritten shows.
+    tiles = np.stack(
+        [
+            _bf16_random_words(
+                rng,
+                _ELEMENTS_PER_TILE,
+                *(_HARDSWISH_BW_X_RANGE if tile % 2 == 0 else _HARDSWISH_BW_GRAD_RANGE),
+            )
+            for tile in range(tile_cnt)
+        ]
+    )
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuHardswishBw,
+        tiles,
+        out_of_place=out_of_place,
+        vector_mode=vector_mode,
+        iterations=iterations,
+    )
+    walked = _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=False)
+    _, num_tiles_in_block = _bw_bf16_blocks(tile_cnt)
+    want = _bf16_round_trip(tiles)
+    other = want.copy()
+    x_offset, grad_offset = out_of_place
+    for block in range(0, tile_cnt, num_tiles_in_block):
+        out = block + _OUT_OF_PLACE_TILE
+        x_words, grad_words = tiles[out + x_offset], tiles[out + grad_offset]
+        result, alternative = _hardswish_bw_expected(x_words, grad_words)
+        # The stimulus tells the output's own words from the result on most walked lanes.
+        assert np.count_nonzero((result != want[out]) & walked) > walked.sum() // 2
+        want[out] = np.where(walked, result, want[out])
+        other[out] = np.where(walked, alternative, other[out])
+    _assert_bw_tiles(
+        f"hardswish_bw out of place {out_of_place}", tiles, got, want, other
+    )
+
+
 # =============================================================================
 # _float_to_int32_positive_, the float -> int32 step of the pow kernels, on raw fp32 words.
 # =============================================================================
