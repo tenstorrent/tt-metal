@@ -47,27 +47,39 @@ class DeviceTileStitcher:
     def __init__(self, mesh_device: ttnn.MeshDevice) -> None:
         self.mesh_device = mesh_device
         self._ramps: dict[tuple, ttnn.Tensor] = {}
+        # After `bind_ramps`, a ramp of another plane (an edge tile whose size follows the canvas) is built for
+        # its one blend and freed by `_release`, so a new canvas leaves nothing behind.
+        self._sealed = False
 
     def _ramp(self, plane: tuple[int, int], rank: int, dim: int) -> ttnn.Tensor:
         """`weight_a = 1 - i/extent` along `dim`, over the trailing `plane = (H, W)`; leading dims broadcast."""
         key = (plane, dim)
         if key not in self._ramps:
-            extent = plane[dim - (rank - 2)]
-            positions = torch.arange(extent, dtype=torch.float32)
-            view = [1] * rank
-            view[dim] = extent
-            slab = [1] * (rank - 2) + list(plane)
-            weight_a = (1 - positions / extent).view(view).expand(slab).contiguous()
-            self._ramps[key] = ttnn.from_torch(
-                weight_a, dtype=ttnn.float32, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT
-            )
+            if self._sealed:
+                return self._build_ramp(plane, rank, dim)
+            self._ramps[key] = self._build_ramp(plane, rank, dim)
         return self._ramps[key]
+
+    def _release(self, weight: ttnn.Tensor) -> None:
+        """Free a ramp `_ramp` built for one blend; the bound ones stay."""
+        if not any(weight is bound for bound in self._ramps.values()):
+            ttnn.deallocate(weight)
+
+    def _build_ramp(self, plane: tuple[int, int], rank: int, dim: int) -> ttnn.Tensor:
+        extent = plane[dim - (rank - 2)]
+        positions = torch.arange(extent, dtype=torch.float32)
+        view = [1] * rank
+        view[dim] = extent
+        slab = [1] * (rank - 2) + list(plane)
+        weight_a = (1 - positions / extent).view(view).expand(slab).contiguous()
+        return ttnn.from_torch(weight_a, dtype=ttnn.float32, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     def bind_ramps(self, extents, tile: int) -> None:
         """Build every ramp up front (before trace capture); one allocated mid-request gets clobbered by replays."""
         for extent in extents:
             self._ramp((extent, tile), 5, 3)
             self._ramp((tile, extent), 5, 4)
+        self._sealed = True
 
     @staticmethod
     def _slice(tensor: ttnn.Tensor, dim: int, start: int, stop: int) -> ttnn.Tensor:
@@ -94,6 +106,7 @@ class DeviceTileStitcher:
         head_b = self._slice(b, axis, 0, blend_extent)
         weight_a = self._ramp((head_b.shape[-2], head_b.shape[-1]), rank, axis)
         blended = ttnn.add(head_b, ttnn.multiply(ttnn.subtract(tail_a, head_b), weight_a))
+        self._release(weight_a)
 
         if blend_extent == b.shape[axis]:
             return blended
@@ -163,6 +176,7 @@ class StripTileStitcher(DeviceTileStitcher):
         head_b = self._sub(b, b_index, axis, 0, extent)
         weight_a = self._ramp((head_b.shape[-2], head_b.shape[-1]), len(head_b.shape), axis)
         pieces = [ttnn.add(head_b, ttnn.multiply(ttnn.subtract(tail_a, head_b), weight_a))]
+        self._release(weight_a)
         if keep > extent:
             pieces.append(self._sub(b, b_index, axis, extent, keep))
         return pieces
