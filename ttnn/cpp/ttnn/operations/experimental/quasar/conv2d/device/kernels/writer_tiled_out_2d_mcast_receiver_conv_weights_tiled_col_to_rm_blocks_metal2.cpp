@@ -37,6 +37,8 @@ void kernel_main() {
     constexpr uint32_t bias_ntiles = get_arg(args::bias_ntiles);
     constexpr uint32_t out_num_blocks_h = get_arg(args::out_num_blocks_h);
     constexpr uint32_t out_num_blocks_w = get_arg(args::out_num_blocks_w);
+    // The weights ring holds one height block's K chunks: receive them for the first height block only.
+    constexpr bool weights_resident = get_arg(args::weights_resident) == 1;
 
     constexpr bool fuse_bias = get_arg(args::fuse_bias);
 
@@ -165,6 +167,10 @@ void kernel_main() {
                     // read weight slice - 1 block of weights in width dim and full weight matrix height
                     // read slice only once for all activation blocks
                     cb_weight_obj.reserve_back(weight_block_num_tiles);
+                    if (weights_resident && bh > 0) {  // still in the ring from the first height block
+                        cb_weight_obj.push_back(weight_block_num_tiles);
+                        continue;
+                    }
                     // Set weights semaphore value to INVALID
                     weights_mcast_receiver_sem.set(INVALID);
 

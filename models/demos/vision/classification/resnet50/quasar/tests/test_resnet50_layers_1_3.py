@@ -3,22 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Layers-1-3 end-to-end on the 2-core Quasar emulator (#48552).
+Layers 1-3 of resnet50 end to end on Quasar: the largest slice of the model that fits a two-node grid.
 
-The full resnet50 e2e cannot complete on the 2-core emulator: layer4 conv2 + the layer3_module1 downsample have
-no working path there (fused conv_bmm bank-reuse 0x0119, and the DRAM-weight K-spill matmul TILE_COUNTERS fault --
-both deep LLK/sim bugs, tracked via test_conv2d_block_sharded.py and test_matmul_dram_weights_kspill.py). But the
-whole front of the network -- stem (host-folded conv1) + host maxpool + layers 1-3 (HEIGHT_SHARDED, fused
-conv) -- IS validated op-by-op. This test runs the real model end-to-end THROUGH layer3 and checks the layer3
-output against the torch golden, so the working portion is guarded as one on-device run.
+The full model (test_resnet50_e2e.py) needs the full grid: layer 4 does not fit two nodes. This test runs the
+real model through layer 3 (stem, max pool and every layer 1-3 conv on the device) and checks the layer 3 output
+against the torch golden. On a one-node grid the model runs out of L1 right after the stem, so the test skips there.
 
 Mechanism: TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3=1 makes the model return the layer3 output and skip
 layer4/avgpool/fc. RESNET_PCC_LOG=1 additionally prints per-op [GOLDENPCC] lines (stem, maxpool,
 every layer1-3 module .add) so the FIRST diverging op is visible if the PCC assert fails.
 
-Run (craq-sim / emulator):
-  TT_METAL_FORCE_JIT_COMPILE=1 \
-  TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false, "enable_logging": true}' \
+Run (ttsim or emulator, slow dispatch):
   pytest -q models/demos/vision/classification/resnet50/quasar/tests/test_resnet50_layers_1_3.py
 """
 
@@ -41,24 +36,17 @@ PCC = 0.98
 def test_resnet50_layers_1_3(device, use_pretrained_weight, model_location_generator):
     if (device.compute_with_storage_grid_size().x, device.compute_with_storage_grid_size().y) == (8, 7):
         pytest.skip("Test is not supported on n300 (8,7) grid")
+    grid = device.compute_with_storage_grid_size()
+    stem_out_bytes_per_node = 112 * 112 * 64 * 2 // (grid.x * grid.y)  # batch 1, bfloat16
+    if stem_out_bytes_per_node > 1_500_000:
+        pytest.skip(
+            f"stem output of {stem_out_bytes_per_node} B per node on {grid.x * grid.y} node(s): the model runs out of "
+            "L1 right after the stem; run on a larger grid."
+        )
 
-    saved = {
-        k: os.environ.get(k)
-        for k in ("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3", "RESNET_PCC_LOG")
-    }
+    saved = {k: os.environ.get(k) for k in ("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3", "RESNET_PCC_LOG")}
     os.environ["TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3"] = "1"  # return the layer3 output; skip layer4/avgpool/fc
     os.environ["RESNET_PCC_LOG"] = "1"  # print per-op [GOLDENPCC] so the first diverging op is visible on failure
-    # [#48552] Host-fallback the STEM and the DOWNSAMPLE (existing bypass, same mechanism as maxpool). Neither
-    # has a working 2-core device path here:
-    #   * stem conv1 (folded 4x4, 112x112 output) routes to the DRAM slice path and trips slice_write's per-core
-    #     TILE-pad mismatch (196->224 rows/core: logical 392 tiles vs sharded 448) -- conv2d_DRAM per-core-pad bug.
-    #   * projection 1x1 s2 downsamples: layer3_module1's 512->1024 s2 is block-sharded -> fused conv_bmm 0x19;
-    #     the s2 downsamples also N-halve in HS.
-    # Computing both on host lets the layers-1-3 e2e complete while the conv1/conv2/conv3 of every layer1-3 module
-    # still run ON DEVICE (the HS convs we validated). Restore after.
-    _saved_cod = dict(_rn._CONV_ON_DEVICE)
-    _rn._CONV_ON_DEVICE["stem"] = False
-    _rn._CONV_ON_DEVICE["downsample"] = False
     try:
         test_infra = create_test_infra(
             device,
@@ -89,7 +77,6 @@ def test_resnet50_layers_1_3(device, use_pretrained_weight, model_location_gener
             pcc >= PCC
         ), f"layer3 output PCC {pcc:.6f} < {PCC} (see the per-op [GOLDENPCC] logs for the first divergence)"
     finally:
-        _rn._CONV_ON_DEVICE.update(_saved_cod)
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)

@@ -225,6 +225,15 @@ def _run_cases(device, cases):
     for name, kwargs in cases:
         kwargs = dict(kwargs)
         expect_fail = kwargs.pop("expect_fail", None)
+        # A case that pins a core grid or a core count larger than this device's (a one- or two-node grid) cannot
+        # run here.
+        grid_yx, cores = kwargs.get("grid_yx"), kwargs.get("cores") or 1
+        grid = device.compute_with_storage_grid_size() if grid_yx or cores > 1 else None
+        if grid and (cores > grid.x * grid.y or (grid_yx and (grid_yx[0] > grid.y or grid_yx[1] > grid.x))):
+            need = f"a {grid_yx[0]}x{grid_yx[1]} core grid" if grid_yx else f"{cores} cores"
+            results[name] = f"SKIP: needs {need}, this device has {grid.y}x{grid.x}"
+            logger.info(f"QPOOL-MATRIX: {name}: {results[name]}")
+            continue
         try:
             results[name] = msg = _run_case(device, **kwargs)
         except RuntimeError as e:
@@ -238,7 +247,7 @@ def _run_cases(device, cases):
     logger.info("\nQPOOL-MATRIX SUMMARY:")
     for name, _ in cases:
         logger.info(f"  {name:24s} {results[name]}")
-    failures = {n: r for n, r in results.items() if not r.startswith(("PASS", "XFAIL"))}
+    failures = {n: r for n, r in results.items() if not r.startswith(("PASS", "XFAIL", "SKIP"))}
     assert not failures, f"{len(failures)}/{len(cases)} cases failed: {sorted(failures)}"
 
 

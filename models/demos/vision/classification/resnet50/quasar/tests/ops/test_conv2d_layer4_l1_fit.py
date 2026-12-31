@@ -3,58 +3,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Standalone LAYER 4 L1-fit validation on the 2-core Quasar emulator (#48552).
+Layer 4 convs forced HEIGHT_SHARDED on Quasar: which fit one node's L1, and that the ones that fit are correct.
 
-GOAL: prove every distinct layer4 conv FITS in L1 and produces correct output, so layer4 can be wired into
-the e2e model (layers 1-3 already pass). This is the pre-e2e gate for layer4, mirroring
-test_conv2d_layer34_workarounds.py::test_quasar_conv2d_layer3_hs for layer3.
+HEIGHT_SHARDED keeps the whole output width N on every node, so the weights a node holds do not shrink with the
+grid. Per case:
+  - 1x1 stride-1 convs run as a matmul and fit on any grid.
+  - 3x3 convs (K = 144 tiles) take the weights one kernel row at a time. They fit when a node runs one height
+    block; on a one-node grid a node runs several, all kernel rows stay resident and the host rejects the ring.
+  - The 1x1 stride-2 downsample (1024 -> 2048: 32 x 64 = 2048 weight tiles, 4 MB) fits no grid: the host rejects
+    it. The model runs it BLOCK_SHARDED.
+A case that does not fit is a check of the host error, not an expected fail.
 
-WHY LAYER 4 IS HARD (and how L1-fit is achieved):
-  Layer4 convs cannot keep their FULL weight matrix ([full_K x full_N]) resident in L1 (layer4 conv2 is
-  512->512 3x3 => full_K = 512*9/32 = 144 tiles, full_N = 16 tiles => ~4.6 MB > the L1 bank), and
-  block-sharding them on 2 cores hits the fused conv_bmm_tilize_metal2 0x0119 hang. The L1-fit route is the
-  HEIGHT_SHARDED **K-spill** path (the Quasar conv default): the reduction dim K is sliced into blocks (act_block_w < full_K,
-  num_blocks_act_w > 1) and the per-K-block partials are accumulated in DEST. Only ONE K-block of weights is
-  L1-resident at a time, so the footprint is act_block_w*N instead of full_K*N -> it fits.
-
-ASSUMPTION (explicit): that HEIGHT_SHARDED K-spill accumulation path routes through the Quasar matmul with
-  weights streamed K-block-by-K-block -- exactly the capability validated by
-  test_matmul_dram_weights_kspill.py. That matmul currently trips a HW tile-counter hazard (TILE_COUNTERS
-  index 0x00010000 on the K-spill path), which has been handed to the HW/emulator team. This test is written
-  ASSUMING that hazard is resolved. WORST CASE while it is pending: it can be masked by running with the
-  matmul compute-kernel DPRINTs enabled (unset TT_METAL_LLK_ASSERTS; TT_METAL_DPRINT_CORES=all), which is a
-  known-good masking configuration -- so this test is still runnable today for a functional (PCC) check.
-
-WHAT EACH CASE EXERCISES:
-  - The 3x3 convs (conv2, full_K = 144 tiles) are the true K-spill cases (num_blocks_act_w = filter_h = 3).
-  - The 1x1 convs (conv1 / conv3 / downsample) are mm_conv matmuls; the large-N ones (conv3, downsample:
-    N = 2048/32 = 64 tiles) are the large-weight cases that also depend on streaming weights rather than
-    holding [K x full_N] resident.
-
-Run (emulator, forced JIT):
-  # assuming the K-spill matmul hazard is fixed:
-  TT_METAL_FORCE_JIT_COMPILE=1 \
-  TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false, "enable_logging": true}' \
+Run (ttsim or emulator, slow dispatch):
   pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer4_l1_fit.py
-
-  # worst case, mask the pending K-spill hazard with the matmul DPRINTs:
-  unset TT_METAL_LLK_ASSERTS
-  TT_METAL_DPRINT_CORES=all TT_METAL_FORCE_JIT_COMPILE=1 \
-  TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false, "enable_logging": true}' \
-  pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer4_l1_fit.py
-
-  -k conv2          # just the 3x3 K-spill convs
-  -k downsample     # just the large-N 1x1 downsample
 """
 
 import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_quasar, is_wormhole_b0
+from models.common.utility_functions import is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
-# bf16 + LoFi accumulation over a deep K (up to 144) is noisy -> 0.98 (matches test_matmul_dram_weights_kspill).
+# bf16 + LoFi accumulation over a deep K (up to 144) is noisy -> 0.98.
 PCC = 0.98
 HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
 
@@ -86,7 +57,7 @@ def _run_conv(
     act_block_h_override=32,
     pcc=PCC,
 ):
-    """Run a single layer4 conv HEIGHT_SHARDED (the K-spill L1-fit route) and PCC-check vs torch."""
+    """Run a single layer4 conv HEIGHT_SHARDED and PCC-check vs torch."""
     kh, kw = kernel_size
     stride = (stride, stride) if isinstance(stride, int) else stride
     padding = (padding, padding) if isinstance(padding, int) else padding
@@ -158,63 +129,44 @@ def _run_conv(
 
 # ---------------------------------------------------------------------------
 # Every distinct layer4 conv shape (ResNet50 layer4 = 3 bottleneck modules).
-#   (in_ch, out_ch, H, W, kernel, stride, pad)
+#   (in_ch, out_ch, H, W, kernel, stride, pad, min_nodes)
+#   min_nodes: smallest number of compute nodes whose L1 holds the conv; None = fits no grid.
 # ---------------------------------------------------------------------------
 # fmt: off
 _LAYER4 = [
-    # 1x1 reductions/expansions (mm_conv) -- large-N cases depend on streaming weights, not [K x full_N] resident
-    (1024, 512,  14, 14, (1, 1), 1, 0),  # module1.conv1     (K=32)
-    (2048, 512,  7,  7,  (1, 1), 1, 0),  # modules2-3.conv1  (K=64)
-    (512,  2048, 7,  7,  (1, 1), 1, 0),  # conv3 expand      (N=64)
-    (1024, 2048, 14, 14, (1, 1), 2, 0),  # module1.downsample (14->7, N=64)
-    # 3x3 reductions (the true K-spill cases: full_K=144, num_blocks_act_w = filter_h = 3)
-    (512,  512,  14, 14, (3, 3), 2, 1),  # module1.conv2 (14->7)
-    (512,  512,  7,  7,  (3, 3), 1, 1),  # modules2-3.conv2 (7x7)
+    # 1x1 stride 1 (matmul)
+    (1024, 512,  14, 14, (1, 1), 1, 0, 1),     # module1.conv1     (K=32)
+    (2048, 512,  7,  7,  (1, 1), 1, 0, 1),     # modules2-3.conv1  (K=64)
+    (512,  2048, 7,  7,  (1, 1), 1, 0, 1),     # conv3 expand      (N=64)
+    (1024, 2048, 14, 14, (1, 1), 2, 0, None),  # module1.downsample (14->7, N=64): 4 MB of weights per node
+    # 3x3 (K=144 tiles, one kernel row of weights at a time)
+    (512,  512,  14, 14, (3, 3), 2, 1, 2),     # module1.conv2 (14->7)
+    (512,  512,  7,  7,  (3, 3), 1, 1, 2),     # modules2-3.conv2 (7x7)
 ]
 # fmt: on
 
+L1_ERROR = "exceeds Tensix unreserved L1 size"
+
 
 def _id4(cfg):
-    ic, oc, h, w, k, s, p = cfg
+    ic, oc, h, w, k, s, p, _ = cfg
     tag = "conv2" if k == (3, 3) else ("downsample" if (ic, oc, s) == (1024, 2048, 2) else "conv1x1")
     return f"{tag}_{k[0]}x{k[1]}_{ic}to{oc}_s{s}_{h}x{w}_HS"
 
 
-# The downsample (K=32, N=64 tiles) doesn't fit: its weight buffer overflows L1 on the 2-core grid
-# (TT_FATAL ring_bytes <= unreserved_l1_size). The other layer4 convs fit.
-_DOWNSAMPLE_L1_XFAIL = pytest.mark.xfail(
-    condition=is_quasar(),
-    reason="Expected: layer4 downsample (1024->2048) weights overflow L1 on the 2-core grid",
-    strict=False,
-)
-
-
-def _l1_fit_param(cfg):
-    ic, oc, h, w, k, s, p = cfg
-    is_downsample = (ic, oc, s) == (1024, 2048, 2)
-    return pytest.param(cfg, id=_id4(cfg), marks=[_DOWNSAMPLE_L1_XFAIL] if is_downsample else [])
-
-
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize("cfg", [_l1_fit_param(c) for c in _LAYER4])
+@pytest.mark.parametrize("cfg", _LAYER4, ids=[_id4(c) for c in _LAYER4])
 def test_quasar_conv2d_layer4_l1_fit(mesh_device, cfg):
-    """Each distinct layer4 conv HEIGHT_SHARDED via the K-spill L1-fit route (see module docstring). PASS =>
-    layer4 fits in L1 and is functionally correct, ready to wire into the e2e model."""
-    # Designed for the 2-core Quasar emulator L1 budget (~3.7 MB/core). Layer4's weight-bound convs (full_K
-    # K-spill residency) overflow WH's ~1.5 MB/core L1 (DFB region grows to 2.3-4.6 MB > 1.5 MB max). On WH,
-    # layer4 runs via mainline ttnn.conv2d resharded across the full 8x8 grid, not this single-K-block K-spill
-    # route. Quasar-emulator-scoped -> skip on WH (run it on Quasar).
+    """Each distinct layer4 conv HEIGHT_SHARDED: PCC against torch where it fits, the host L1 error where not."""
+    # Sized for Quasar's L1 (about 3.7 MB per node); the weights do not fit Wormhole's 1.5 MB.
     if is_wormhole_b0():
-        pytest.skip("2-core Quasar-emulator layer4 K-spill L1-fit test; overflows WH's ~1.5 MB/core L1. Run on Quasar.")
-    ic, oc, h, w, k, s, p = cfg
-    _run_conv(
-        mesh_device,
-        in_channels=ic,
-        out_channels=oc,
-        input_height=h,
-        input_width=w,
-        kernel_size=k,
-        stride=s,
-        padding=p,
-    )
+        pytest.skip("Sized for Quasar L1; the layer4 weights overflow Wormhole's 1.5 MB per core.")
+    ic, oc, h, w, k, s, p, min_nodes = cfg
+    conv = dict(in_channels=ic, out_channels=oc, input_height=h, input_width=w, kernel_size=k, stride=s, padding=p)
+    grid = mesh_device.compute_with_storage_grid_size()
+    if min_nodes is None or grid.x * grid.y < min_nodes:
+        with pytest.raises(RuntimeError, match=L1_ERROR):
+            _run_conv(mesh_device, **conv)
+        return
+    _run_conv(mesh_device, **conv)

@@ -37,43 +37,14 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import _nearest_y, is_quasar, is_ttsim
+from models.common.utility_functions import _nearest_y
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-# batch=1 (emulator / small-grid) PASSES: the stem fits L1 in one slice (num_slices=1 -> L1_FULL). batch=16
-# (the WH full-model config) does NOT fit, so the stem takes the DRAM height-slicing path -- which is where
-# the WH full-model stem diverges (op002 stem_conv1 PCC ~0.52). Run the batch-16 case on WH to reproduce.
-@pytest.mark.parametrize(
-    "batch_size",
-    [
-        # The stem's fold uses the sharded transpose, whose Quasar address-generator path ttsim doesn't model;
-        # ttsim aborts the whole pytest process, so skip there (an xfail can't catch the abort).
-        pytest.param(
-            1,
-            marks=pytest.mark.skipif(
-                is_ttsim() and is_quasar(),
-                reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
-            ),
-        ),
-        # On the 32-core ttsim grid batch 16 fits L1 and reaches the same sharded transpose, so skip it there too.
-        pytest.param(
-            16,
-            marks=[
-                pytest.mark.skipif(
-                    is_ttsim() and is_quasar(),
-                    reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
-                ),
-                pytest.mark.xfail(
-                    condition=is_quasar(),
-                    reason="Expected: Wormhole repro case; the batch-16 input doesn't fit L1 on the 2-core Quasar grid",
-                    strict=False,
-                ),
-            ],
-        ),
-    ],
-)
+# batch=1 fits L1 in one slice on any grid. batch=16 takes the DRAM height-slicing path and needs the full part: its
+# output alone is 25.7 MB of L1, so it is skipped where a node's share does not fit.
+@pytest.mark.parametrize("batch_size", [1, 16])
 def test_quasar_conv2d_stem_model(mesh_device, batch_size):
     device = mesh_device
     torch.manual_seed(0)
@@ -112,6 +83,11 @@ def test_quasar_conv2d_stem_model(mesh_device, batch_size):
     _dev_max_cores = _dev_grid.x * _dev_grid.y
     if fold_compute_grid_size.num_cores() > _dev_max_cores:
         fold_compute_grid_size = ttnn.num_cores_to_corerangeset(_dev_max_cores, _dev_grid, row_wise=True)
+    out_bytes_per_node = batch_size * 112 * 112 * 64 * 2 // _dev_max_cores
+    if out_bytes_per_node > 1_700_000:  # batch 1 on one node (1.6 MB) fits
+        pytest.skip(
+            f"stem output = {out_bytes_per_node} B of L1 per node on {_dev_max_cores} nodes; needs the full part"
+        )
 
     # --- input image: NCHW, bf16 ROW_MAJOR, L1 HEIGHT_SHARDED over the capped 8x8 grid (test_infra) ---
     torch_input_nchw = torch.rand((batch_size, c, h, w), dtype=torch.float32)

@@ -131,7 +131,7 @@ def test_quasar_conv2d_split_program_e2e_bias_relu(mesh_device):
 # Larger-shape sweep — stress the pieces that only bite at scale:
 #   * wider N (out_channels)  -> more per_core_N tiles + wider in1 mcast (the mcast_in1 NOC path)
 #   * larger K (in_ch / kernel) -> wider tilize block + bigger [full_K, N] weights (must stay K<=32 tiles for
-#     the no-spill/split path; kQuasarConvNoSpillMaxKTiles)
+#     the no-spill path; kQuasarConvNoSpillMaxKTiles)
 #   * larger M (out_h*out_w)  -> more sharded cores / more mcast receivers
 # act_block_h_override=128 (4 tiles) bounds the reader no-spill gather to <=4 M-tiles/block — REQUIRED on the
 # Quasar emulator (read_activation_data mis-reads beyond ~4 M-tiles in one gather). Harmless on WH/BH.
@@ -165,13 +165,13 @@ def test_quasar_conv2d_split_program_e2e_shapes(mesh_device, shape, with_bias_re
 
 
 # ============================================================================
-# GAP TESTS — combos the split conv does NOT yet handle on the Quasar emulator.
-# Each PASSES on WH/BH and FAILS (hang/assert/PCC) on Quasar today; they are the
-# standalone repros to drive to green so the full ResNet model can run on Quasar.
+# GAP TESTS — shapes that failed (hang/assert/PCC) on the removed two-program split conv.
+# They pass on the fused conv and stay as regression cases; the notes on each say what
+# used to fail. (The file name is historical too.)
 # ============================================================================
 
 
-# Deep-reduction K (tiles) sweep for the no-spill/split path. K = in_channels*3*3/32.
+# Deep-reduction K (tiles) sweep for the no-spill path. K = in_channels*3*3/32.
 #   K36 (C=128, layer2 3x3): fixed by raising kQuasarConvNoSpillMaxKTiles to 64 -> should PASS.
 #   K72 (C=256, layer3 3x3): K > 64 -> force_conv_no_spill does NOT fire (act_block_w != full_K) -> overrun/hang,
 #     AND even if the limit were raised the single full-K K-block (72 tiles) may not fit L1 -> OOM. This test
@@ -187,7 +187,7 @@ def test_quasar_gap_deep_k_over_32(mesh_device, in_channels, cid):
     """GAP 1 — deep reduction K > 32 tiles (ResNet layer2-4 3x3 convs, in_channels >= 128).
 
     force_conv_no_spill only fires (sets act_block_w = full_K) when K <= kQuasarConvNoSpillMaxKTiles; above it
-    the split runs with act_block_w = window-row while the reader gathers full_K -> ACT-CB overrun / tilize
+    the conv ran with act_block_w = window-row while the reader gathered full_K -> ACT-CB overrun / tilize
     starvation hang (K36 hung on WH+Quasar at block 1 before the limit was raised 32->64).
     FIX DIRECTION: raise the limit + single-K-block matmul/tilize (L1 fit), OR K-spill without the accumulate.
     """
@@ -227,7 +227,7 @@ def test_quasar_gap_large_m_reader_gather(mesh_device):
 
 
 # STEM conv1 repro — the resnet50 first conv EXACTLY as the full e2e runs it (post-fold), isolated so the
-# DRAM-height-slicing -> Program B matmul path can be iterated on WITHOUT a 6-hour model run.
+# DRAM-height-slicing path can be iterated on WITHOUT a 6-hour model run.
 #
 # The stem 7x7/s2 conv on 3x224x224 is FOLDED on Quasar (channels aligned to 8, stride absorbed) into a
 # 4x4/s1/p0 conv on 32x115x115 -> 112x112, out=64 (see ttnn_functional_resnet50.py: conv1_input_channels=32,
@@ -235,10 +235,10 @@ def test_quasar_gap_large_m_reader_gather(mesh_device):
 # in_channels(32)/kernel(4x4)/out(64) as _run's gap default, but with the REAL spatial size: M = 112*112 =
 # 12544 (the gap tests use M=512-1024). On the emulator's small grid the per-core tilized activation
 # ([per_core_M, K=16] tiles) exceeds the uint16_t DFB ring limit (1 MB), so conv2d reroutes through DRAM
-# height-slicing (conv2d_DRAM); each slice's Program B matmul (small M, N=64=2 tiles) is what trips the
-# in0-sender assert observed in the e2e. NONE of the gap tests slice (tiny M stays on the in-L1 split), so
-# this is the only standalone case that exercises the sliced Program B. NOTE: this reproduces the SLICING +
-# Program B path on grids where per-core M is large enough to overflow the ring (the emulator); on a large
+# height-slicing (conv2d_DRAM); each slice's matmul (small M, N=64=2 tiles) is what tripped the
+# in0-sender assert observed in the e2e. NONE of the gap tests slice (tiny M stays in L1), so
+# this is the only standalone case that exercises the sliced conv. NOTE: this reproduces the SLICING
+# path on grids where per-core M is large enough to overflow the ring (the emulator); on a large
 # grid (>=25 cores) per-core M may fit and skip slicing.
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
@@ -275,7 +275,7 @@ _1X1_CASES = [
 def test_quasar_gap_1x1_matmul_conv(mesh_device, case, with_bias_relu):
     """GAP 4 — 1x1 conv on the plain mm_conv/matmul path (the model's bottleneck 1x1s).
 
-    De-risks the model run: 1x1 convs bypass the split and go straight to the Quasar matmul (tilize activation
+    De-risks the model run: 1x1 convs bypass the conv kernel and go straight to the Quasar matmul (tilize activation
     + linear). Parametrized pure vs bias_relu to ISOLATE: on Quasar, in256_out128_reduce HANGS with bias in the
     matmul fused-bias MCAST (sender reaches 'SEND bias acked' then stalls in the bias data/VALID multicast;
     receiver never gets bias VALID), while in64_out256_expand + bias passes -- likely the same timing-marginal

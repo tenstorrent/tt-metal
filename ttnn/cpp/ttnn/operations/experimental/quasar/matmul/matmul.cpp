@@ -138,7 +138,7 @@ static bool get_post_process_bias(
         }
     }
     if (bias.has_value()) {
-        // Quasar: the mcast_1d and DRAM-sharded m2 factories wire FUSE_BIAS with the in1/bias DM reader carrying
+        // Quasar: the mcast_1d, mcast_2d and DRAM-sharded m2 factories wire FUSE_BIAS with the in1/bias DM reader carrying
         // disable_dfb_implicit_sync_for_all (the bmm_large..._fused_bias TILE_COUNTERS fix), so the bias is fused
         // into those matmuls when it is tile-aligned. Other configs add it after the op through the Quasar
         // binary add, whose DFB factory broadcasts the bias row for bf16 operands of one dtype.
@@ -149,6 +149,7 @@ static bool get_post_process_bias(
             const bool fuses_bias =
                 program_config.has_value() &&
                 (std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(program_config.value()) ||
+                 std::holds_alternative<MatmulMultiCoreReuseMultiCastProgramConfig>(program_config.value()) ||
                  std::holds_alternative<MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig>(program_config.value()));
             return !(fuses_bias && bias_tile_aligned);
         }
@@ -311,16 +312,21 @@ static ttnn::Tensor bound_matmul(
         post_process_bias = true;
     }
 
-    // Activations the op does not fuse run after it, in order: a unified config's when the bias is added after the op
-    // (the kernels run it on the finished sum), then the caller's unless a user grid has the op fuse it into its auto
-    // config with the bias. The op is passed only an activation it fuses.
+    // Activations the op does not fuse run after it, in order: the program config's when the bias is added after the
+    // op (an activation left fused would run before the bias: act(A x B) + bias), then the caller's unless a user grid
+    // has the op fuse it into its auto config with the bias. The op is passed only an activation it fuses.
     std::vector<ttnn::operations::unary::EltwiseUnaryWithParam> activations_after_op;
     if (post_process_bias && parameters.program_config.has_value()) {
-        auto* unified = std::get_if<MatmulUnifiedProgramConfig>(&parameters.program_config.value());
-        if (unified != nullptr && unified->fused_activation.has_value()) {
-            activations_after_op.push_back(unified->fused_activation.value());
-            unified->fused_activation = std::nullopt;
-        }
+        std::visit(
+            [&](auto& config) {
+                if constexpr (requires { config.fused_activation; }) {
+                    if (config.fused_activation.has_value()) {
+                        activations_after_op.push_back(config.fused_activation.value());
+                        config.fused_activation = std::nullopt;
+                    }
+                }
+            },
+            parameters.program_config.value());
     }
     if (parameters.user_fused_activation.has_value() &&
         (!parameters.user_core_coord.has_value() || post_process_bias)) {

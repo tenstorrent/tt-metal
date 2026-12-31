@@ -88,19 +88,25 @@ uint32_t get_compute_num_threads(
     tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile, std::initializer_list<uint32_t> shared_ring_tiles);
 
 /**
- * The largest ring, in tiles, that an ALL binding from a data-movement producer to several engines has run with on
- * the Quasar emulator. With such a binding the producer is credited from the engines' pops; with a ring of 256
- * tiles that credit was lost, and the program did not finish (the producer waits for room, or in its kernel-exit
- * drain), with no error. Nothing between 128 and 256 was run. ttsim credits any ring, so it does not show this.
+ * The largest ring, in tiles, shared by several engines (an ALL binding from a data-movement producer) measured to
+ * work on the Quasar emulator: 255 passes, 256 does not (the program does not finish, with no error). ttsim runs
+ * any ring size, so it does not show this.
  * Mirrors DFB_SHARED_RING_MAX_TILES (tt_metal/hw/ckernels/quasar/metal/llk_io/llk_io.h), which a kernel built with
  * LLK asserts checks on its first wait.
  */
-constexpr uint32_t QUASAR_SHARED_RING_MAX_TILES = 128;
+constexpr uint32_t QUASAR_SHARED_RING_MAX_TILES = 255;
+
+/**
+ * The weights block, in tiles, a height-sharded 1x1 conv's matmul splits K into on Quasar. A choice for speed, not
+ * a limit: blocks of this size measured faster than larger ones on one engine, and their two-block ring (128 tiles)
+ * is the one run on every engine of a node on the emulator. K is left whole when the whole weights fit two blocks.
+ */
+constexpr uint32_t QUASAR_CONV_1X1_K_BLOCK_TILES = 64;
 
 /**
  * The engines per node a compute kernel can run on when it reads the listed rings through an ALL binding from a
  * data-movement producer: `engines` when every ring holds at most QUASAR_SHARED_RING_MAX_TILES tiles, one
- * otherwise (one engine shares its counter with the producer and has no such limit). A property of the binding,
+ * otherwise (one engine has run with larger rings). A property of the binding,
  * not of an op: for any factory that binds several engines ALL on a data-movement kernel's ring (the Quasar matmul
  * and conv2d). List each ring's entries; 0 for a ring the program does not have.
  */

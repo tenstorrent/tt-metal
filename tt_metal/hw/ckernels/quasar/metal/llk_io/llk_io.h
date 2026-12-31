@@ -12,11 +12,10 @@
 // The posted / acked tile counts are 16 bits wide; mask off the rest of the word when reading them.
 constexpr std::uint32_t DFB_TILE_COUNTER_COUNT_MASK = 0xFFFFu;
 
-// The largest ring, in tiles, that an ALL binding from a data-movement producer to several engines has run with on
-// the emulator. There the producer is credited from its consumers' pops, and with a ring of 256 tiles that credit
-// was lost: the producer never saw room again, or never left its kernel-exit drain, with no error. Nothing between
-// 128 and 256 was run, and ttsim credits any ring.
-constexpr std::uint32_t DFB_SHARED_RING_MAX_TILES = 128;
+// The largest ring, in tiles, shared by several engines (an ALL binding from a data-movement producer) measured to
+// work on the emulator: 255 passes, 256 does not (the program does not finish, with no error). ttsim runs any ring
+// size.
+constexpr std::uint32_t DFB_SHARED_RING_MAX_TILES = 255;
 
 // Whether num_tiles fits the tile count field of the buffer op TT_OP_X builds (TT_OP_WAIT_TILES, TT_OP_POP_TILES,
 // TT_OP_WAIT_FREE or TT_OP_PUSH_TILES). This is the one check of that limit: every compute-side wait, pop, reserve

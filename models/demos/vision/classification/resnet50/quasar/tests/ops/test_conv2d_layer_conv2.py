@@ -12,8 +12,7 @@ Every layer's 3x3 conv2 runs the Quasar fused conv_bmm_tilize kernel (gather + t
 Sharding per layer (matches the model):
   layer1: 64->64,   56x56, K=18  -> HEIGHT_SHARDED  (weights 72 KB fit)
   layer2: 128->128, 28x28, K=36  -> HEIGHT_SHARDED  (288 KB fit)
-  layer3: 256->256, 14x14, K=72  -> BLOCK_SHARDED   (1.15 MB overflows height-sharded single-K-block ->
-                                                     needs Program B as the 2D mcast matmul)
+  layer3: 256->256, 14x14, K=72  -> BLOCK_SHARDED   (1.15 MB overflows height-sharded single-K-block)
   layer4: 512->512, 7x7,   K=144 -> BLOCK_SHARDED   (4.6 MB -> block)
 (module2+ shape: stride 1, pad 1. RELU + folded-BN bias mirrors the model's conv2.)
 

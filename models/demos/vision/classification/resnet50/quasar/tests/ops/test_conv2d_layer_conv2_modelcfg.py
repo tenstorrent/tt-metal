@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-FAST repro of the model's layer1/2 conv2 fault (ERROR_TRISC0 / UNPACK 0x19 in the split tilize).
+FAST repro of the model's layer1/2 conv2 fault (an unpack-thread fault in the tilize).
 
 WHY THIS EXISTS
 ---------------
