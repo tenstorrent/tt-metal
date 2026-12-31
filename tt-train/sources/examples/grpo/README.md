@@ -21,6 +21,8 @@ directory holds the concrete scripts and per-run notes.
 
 ## Examples
 
+Run the BoolQ commands below from the tt-metal repository root.
+
 ### Training
 
 [`boolq/boolq_training_example.py`](boolq/boolq_training_example.py) — trains a
@@ -31,7 +33,7 @@ Default (Llama-3.2-1B on a single device, config
 [`grpo_boolq_llama_1b_1dev.yaml`](../../../configs/training_configs/grpo_boolq_llama_1b_1dev.yaml)):
 
 ```bash
-python3 boolq/boolq_training_example.py \
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
     --config tt-train/configs/training_configs/grpo_boolq_llama_1b_1dev.yaml
 ```
 
@@ -41,7 +43,7 @@ or 32-device
 [`grpo_boolq_llama_1b_ddp_32dev.yaml`](../../../configs/training_configs/grpo_boolq_llama_1b_ddp_32dev.yaml)):
 
 ```bash
-python3 boolq/boolq_training_example.py \
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
     --config tt-train/configs/training_configs/grpo_boolq_llama_1b_ddp_4dev.yaml
 ```
 
@@ -49,8 +51,8 @@ To train **Qwen3 32B sharded across all 32 Galaxy cards with FSDP**, pick the
 Qwen3 config:
 
 ```bash
-python3 boolq/boolq_training_example.py \
-    --config ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/grpo_boolq_qwen3_32b_fsdp.yaml
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
+    --config tt-train/configs/training_configs/grpo_boolq_qwen3_32b_fsdp.yaml
 ```
 
 Notes:
@@ -83,7 +85,7 @@ device (p150) with `PROMPTS_TO_VALIDATE=20` by default; see
 device / transformer config.
 
 ```bash
-python3 boolq/boolq_accuracy_example.py
+python3 tt-train/sources/examples/grpo/boolq/boolq_accuracy_example.py
 ```
 
 To evaluate a fine-tuned checkpoint, set `model_source` in

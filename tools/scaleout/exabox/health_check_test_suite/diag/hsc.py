@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import subprocess
 
+from .sensors import READ_TIMEOUT_S
 from .sudo import raw_argv
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 
@@ -37,8 +38,6 @@ STATUS_INPUT = (0x7C, 1)
 WORD_BITS = {0x40: "OFF", 0x10: "IOUT_OC_FAULT"}
 INPUT_BITS = {0x10: "VIN_UV_FAULT", 0x20: "VIN_UV_WARN"}
 FLAG_ORDER = (*WORD_BITS.values(), *INPUT_BITS.values())
-
-READ_TIMEOUT_S = 5
 
 HscStatus = dict[tuple[int, int], "tuple[int, int] | None"]  # (tray, addr) -> (STATUS_WORD, STATUS_INPUT)
 

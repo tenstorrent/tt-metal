@@ -157,13 +157,15 @@ IN0_START_TILE = 3
 
 # The DeepSeek test runs DEEPSEEK_SHAPES (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the
 # Blackhole test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same
-# width.
-_BFP_CODE_TO_MX = {
+# width. The face test uses the shapes, the map and the stimuli too.
+BFP_CODE_TO_MX = {
     FMT_CODE["bfp8"]: DataFormat.MxInt8,
     FMT_CODE["bfp4"]: DataFormat.MxInt4,
     FMT_CODE["bfp2"]: DataFormat.MxInt2,
     FMT_CODE["bfp0"]: ZERO_TILE,
 }
+# Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
+DEEPSEEK_STIMULI_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
 # The packed inputs are written to L1 as they are. StimuliConfig only reserves their space, counted in
 # Float16_b tiles of the output shape (2 * M * 16 datums).
@@ -203,11 +205,19 @@ def run_compressed_custom_mm(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    kernel_templates=(),
+    pack_in1=pack_compressed_in1,
+    requires_vector_ext=False,
+    ttsim_skip_reason=TTSIM_SKIP_REASON,
 ):
     """Run one variant: check it against the golden, or measure it when is_perf is set.
 
-    The four keyword-only arguments are the perf controls a perf test of the op passes. The test
-    source implements the L1_TO_L1 run type only, see there.
+    The first four keyword-only arguments are the perf controls a perf test of the op passes. The
+    test source implements the L1_TO_L1 run type only, see there.
+
+    The other keyword-only arguments select the kernel. Their defaults are the tile version of this
+    module; test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1
+    packing, the build option and the ttsim skip reason of the face version.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -215,7 +225,7 @@ def run_compressed_custom_mm(
         run_types = [PerfRunType.L1_TO_L1]
 
     if TestTargetConfig().runs_on_ttsim():
-        pytest.skip(TTSIM_SKIP_REASON)
+        pytest.skip(ttsim_skip_reason)
 
     # The test source runs an output that is wider than one Dest section as blocks of one section.
     ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc, dest_sync))
@@ -250,7 +260,7 @@ def run_compressed_custom_mm(
     in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
-    in1_stream, metadata, in1_dequant = pack_compressed_in1(
+    in1_stream, metadata, in1_dequant = pack_in1(
         in1, kt_dim, ct_dim, assignment, ct_dim_per_block
     )
 
@@ -264,7 +274,8 @@ def run_compressed_custom_mm(
             LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(dest_sync),
-        ],
+        ]
+        + list(kernel_templates),
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
             # The weight tiles, one multiply-accumulate each: a perf run divides the cycles of its
@@ -309,6 +320,7 @@ def run_compressed_custom_mm(
         ),
         unpack_to_dest=False,
         dest_acc=dest_acc,
+        requires_vector_ext=requires_vector_ext,
     )
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -414,10 +426,9 @@ def test_compressed_custom_mm_quasar_deepseek(dest_acc, dest_sync, shape, calls)
         N // TILE_DIM,
         K // TILE_DIM,
         M,
-        [_BFP_CODE_TO_MX[code] for code in codes],
+        [BFP_CODE_TO_MX[code] for code in codes],
         dest_acc,
         dest_sync,
-        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
-        spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        spec=DEEPSEEK_STIMULI_SPEC,
         **CALL_MODES[calls],
     )

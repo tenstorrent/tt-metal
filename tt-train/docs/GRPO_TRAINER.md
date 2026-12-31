@@ -937,6 +937,8 @@ in-process or with remote rollouts.
 
 ### BoolQ Training
 
+Run the BoolQ commands below from the tt-metal repository root.
+
 [`boolq/boolq_training_example.py`](../sources/examples/grpo/boolq/boolq_training_example.py) — trains
 Llama-3.2-1B-Instruct on BoolQ using `GRPOTrainer` with a custom reward
 function and CSV logging via the framework's built-in `GRPOMonitor`. The
@@ -946,7 +948,7 @@ In-process (`rollout_backend: "ttml_in_process_sync"`): the
 trainer generates with a `TTMLRolloutSampler` on its own model.
 
 ```bash
-python3 boolq/boolq_training_example.py \
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
     --config tt-train/configs/training_configs/grpo_boolq_llama_1b_1dev.yaml
 ```
 
@@ -954,8 +956,8 @@ To train Qwen3 32B sharded across all 32 galaxy cards with FSDP, pick the Qwen3
 config:
 
 ```bash
-python3 boolq/boolq_training_example.py \
-    --config ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/grpo_boolq_qwen3_32b_fsdp.yaml
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
+    --config tt-train/configs/training_configs/grpo_boolq_qwen3_32b_fsdp.yaml
 ```
 
 Remote rollouts (`rollout_backend: "ttt_remote_sync"`): the
@@ -980,11 +982,12 @@ through a `TTMLRolloutSampler`, and writes per-question results to a CSV.
 Runs on 1 device (p150) with `PROMPTS_TO_VALIDATE=20` by default.
 
 ```bash
-python3 boolq/boolq_accuracy_example.py
+python3 tt-train/sources/examples/grpo/boolq/boolq_accuracy_example.py
 ```
 
-To evaluate a fine-tuned checkpoint, change `MODEL_ID` to the checkpoint
-directory containing `checkpoint.pkl`.
+To evaluate a fine-tuned checkpoint, set `model_source` in
+[`boolq_accuracy_example.yaml`](../sources/examples/grpo/boolq/boolq_accuracy_example.yaml)
+to the checkpoint directory containing `checkpoint.pkl`.
 
 ### Reverse Text Training
 
@@ -1015,7 +1018,7 @@ chip), rewarding the correct answer and the `<think>`/`<answer>` format. See the
 [`boolq/boolq_plot_example.py`](../sources/examples/grpo/boolq/boolq_plot_example.py) — plots any column of the `grpo_metrics.csv` written by the built-in `GRPOMonitor`.
 
 ```bash
-python3 boolq/boolq_plot_example.py <output_dir>/grpo_metrics.csv reward_mean
+python3 tt-train/sources/examples/grpo/boolq/boolq_plot_example.py <output_dir>/grpo_metrics.csv reward_mean
 ```
 
 [`reverse_text/reverse_text_plot_example.py`](../sources/examples/grpo/reverse_text/reverse_text_plot_example.py) —

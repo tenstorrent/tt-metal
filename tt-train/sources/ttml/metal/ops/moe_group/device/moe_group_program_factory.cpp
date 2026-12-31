@@ -190,10 +190,12 @@ tt::tt_metal::ProgramDescriptor MoeGroupProgramFactory::create_descriptor(
 
     // Named sizes for the cb_scan layout.
     const uint32_t dram_align_bytes = tt::tt_metal::hal::get_dram_alignment();
-    // Stage scratch must hold the offsets DMA write of size off_page_bytes
-    // = round_up((e_local+1)*4, kL1_ALIGN). Pin a 128 B floor so leids_buf
-    // stays at a stable offset for small e_local.
-    const uint32_t off_page_bytes_host = tt::round_up((e_local + 1U) * sizeof(uint32_t), kL1_ALIGN);
+    // Stage scratch must hold the offsets DMA write of size off_page_bytes, the
+    // kernel TensorAccessor's aligned page for the offsets tensor. Like the leids
+    // page below it is DRAM-aligned (64B on BH); the kernel static_asserts that
+    // its header fits. Pin a 128 B floor so leids_buf stays at a stable offset
+    // for small e_local.
+    const uint32_t off_page_bytes_host = tt::round_up((e_local + 1U) * sizeof(uint32_t), dram_align_bytes);
     const uint32_t kStageBytes = std::max<uint32_t>(off_page_bytes_host, 128U);
     // leids_buf must match the kernel TensorAccessor's aligned page for the
     // leids tensor. On BH this is DRAM-aligned (64B), and using only the L1

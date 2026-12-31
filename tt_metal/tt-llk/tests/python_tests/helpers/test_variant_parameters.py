@@ -1252,6 +1252,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
         )
 
 
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
+            ]
+        )
+
+
 @dataclass(init=False)
 class COMPRESSED_META(TemplateParameter):
     """Perf report label plus packed metadata that contributes to the build identity."""
@@ -3424,6 +3445,17 @@ class CLAMPED_SILU_PARAMS(TemplateParameter):
             f"constexpr std::uint32_t CLAMPED_SILU_SCALAR0 = {fp32_bits(self.clamped_silu_scalar0)}u;\n"
             f"constexpr std::uint32_t CLAMPED_SILU_SCALAR1 = {fp32_bits(self.clamped_silu_scalar1)}u;"
         )
+
+
+@dataclass
+class CLAMPED_SILU_RUNTIME_SCALARS(TemplateParameter):
+    """``#define CLAMPED_SILU_RUNTIME_SCALARS``: the clamped-SiLU driver reads its two scalars through a volatile.
+
+    The kernel then sees values the compiler cannot fold, as it does from a caller that takes them as function arguments.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define CLAMPED_SILU_RUNTIME_SCALARS"
 
 
 @dataclass

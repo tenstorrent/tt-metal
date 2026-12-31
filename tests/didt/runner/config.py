@@ -28,7 +28,7 @@ FALLBACK_ON = ("FAIL", "HANG")
 # its first attempt already runs every chip in its own process.
 PIN_CORE_FIELDS = ("kind", "hang_reset")
 # chip: each hung device of the first attempt alone, all at once, with env. vf_sweep: the step's own full-mesh run
-# again, swept over freqs with AICLK/VDD forced on the devices with ND in the first attempt or a fallback before it
+# again, swept over freqs with AICLK/VDD forced on the devices with ND in a first attempt that did not hang
 # (force "failing", the default) or on every device ("all"); clocks that fail get VDD margin. A chip is swept once per
 # run; budget_s: seconds of sweeping in the whole run (null: no limit). No pass starts with less than
 # steps.MIN_SWEEP_PASS_S of it left, and a pass's timeout is cut to what is left. A step with a vf_sweep has one id.

@@ -13,7 +13,8 @@
 // any thread count: with C compute threads, thread c takes tiles c, c + C, ..., the share a STRIDED binding gives it.
 //
 // Quasar only: SFPU_OP_CHAIN_0 may name SfpuOps on Dest next to the *_tile calls. With SFPU_ROUTE_SRCS the
-// kernel instead runs the op SFPU_OP_TAG_0 on SrcS, from dfb::in to dfb::out, with no chain and no pack_tile.
+// kernel instead runs the op SFPU_OP_TAG_0 on SrcS, from dfb::in to dfb::out, with no chain and no pack_tile;
+// SFPU_OP_INIT_VALUES_0 and SFPU_OP_VALUES_0 are the op's init() and tile() values, each empty for an op with none.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -49,14 +50,14 @@ void kernel_main() {
 
 #ifdef SFPU_ROUTE_SRCS
     using Op = SfpuOp<SFPU_OP_TAG_0, SfpuReg::SrcS, Unpack<in_id>, Pack<out_id>>;
-    Op::init();
+    Op::init(SFPU_OP_INIT_VALUES_0);
     for (uint32_t i = 0; i < num_tiles; ++i) {
         dfb_in.wait_front(1);
         dfb_out.reserve_back(1);
 
         Op::unpack(dfb_in);
         Op::pack(dfb_out);
-        Op::tile();
+        Op::tile(SFPU_OP_VALUES_0);
 
         dfb_in.pop_front(1);
         dfb_out.push_back(1);

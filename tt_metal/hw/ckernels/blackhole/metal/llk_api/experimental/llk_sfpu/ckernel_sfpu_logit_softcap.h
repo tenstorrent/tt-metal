@@ -38,6 +38,20 @@ inline void calculate_logit_softcap(std::uint32_t cap_bits) {
 // variants or another SFPU init overwrites the shared vConstFloatPrgm0/1/2 constants.
 template <int ITERATIONS>
 inline void calculate_logit_softcap(std::uint32_t cap_bits, std::uint32_t) {
+    if constexpr (ITERATIONS >= 2) {
+        if ((cap_bits & 0xFFFFu) == 0) {
+            const std::uint16_t cap_fp16b = static_cast<std::uint16_t>(cap_bits >> 16);
+#pragma GCC unroll 4
+            for (int d = 0; d < ITERATIONS / 2; d++) {
+                _sfpu_tanh_fp32_accurate_x2_tti_<true>(cap_fp16b);
+            }
+            if constexpr (ITERATIONS % 2 != 0) {
+                sfpi::vFloat cap = sfpi::as<sfpi::vFloat>(sfpi::vInt(cap_bits));
+                sfpi::dst_reg[0].mode(ADDR_MOD_6) = cap * _sfpu_tanh_fp32_accurate_(sfpi::dst_reg[0]);
+            }
+            return;
+        }
+    }
     sfpi::vFloat cap = sfpi::as<sfpi::vFloat>(sfpi::vInt(cap_bits));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
