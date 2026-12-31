@@ -3239,6 +3239,11 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_active_ethernet_co
             }
         }
     }
+    if (auto left_out = left_out_ethernet_cores_.find(chip_id); left_out != left_out_ethernet_cores_.end()) {
+        for (const auto& core : left_out->second) {
+            active_ethernet_cores.erase(core);
+        }
+    }
     return active_ethernet_cores;
 }
 
@@ -3252,8 +3257,32 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_inactive_ethernet_
             inactive_ethernet_cores.insert(eth_core);
         }
     }
+    if (auto left_out = left_out_ethernet_cores_.find(chip_id); left_out != left_out_ethernet_cores_.end()) {
+        for (const auto& core : left_out->second) {
+            inactive_ethernet_cores.erase(core);
+        }
+    }
     return inactive_ethernet_cores;
 }
+
+bool ControlPlane::ethernet_core_leads_out_of_job(
+    ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) const {
+    // With more than one process the other end can belong to another process of the job.
+    if (*distributed_context_.get().size() != 1) {
+        return false;
+    }
+    const auto& cluster = this->cluster_.get();
+    const auto& links_out = cluster.get_ethernet_connections_to_remote_devices();
+    const auto links = links_out.find(chip_id);
+    return links != links_out.end() &&
+           links->second.contains(cluster.get_soc_desc(chip_id).logical_eth_core_to_chan_map.at(logical_core));
+}
+
+void ControlPlane::leave_out_ethernet_core(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) {
+    left_out_ethernet_cores_[chip_id].insert(logical_core);
+}
+
+void ControlPlane::clear_left_out_ethernet_cores(ChipId chip_id) { left_out_ethernet_cores_.erase(chip_id); }
 
 void ControlPlane::assign_direction_to_fabric_eth_chan(
     const FabricNodeId& fabric_node_id, chan_id_t chan_id, RoutingDirection direction) {

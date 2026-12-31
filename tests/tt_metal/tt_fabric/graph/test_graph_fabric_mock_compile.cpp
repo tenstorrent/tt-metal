@@ -378,5 +378,35 @@ TEST_F(GraphFabricInterDomain, HostRdmaChannels) {
     mesh->close();
 }
 
+TEST_F(GraphFabricInterDomain, LeavesOutOnlyCoresThatLeadOutOfTheJob) {
+    ASSERT_NO_FATAL_FAILURE(set_inter_domain_fabric_config());
+    const auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& links_inside = cluster.get_ethernet_connections();
+
+    size_t inside = 0, outside = 0;
+    for (const ChipId chip : cluster.all_chip_ids()) {
+        const auto active = control_plane.get_active_ethernet_cores(chip);
+        const auto inactive = control_plane.get_inactive_ethernet_cores(chip);
+        for (const auto& core : active) {
+            const auto channel = cluster.get_soc_desc(chip).logical_eth_core_to_chan_map.at(core);
+            const bool leads_out = control_plane.ethernet_core_leads_out_of_job(chip, core);
+            EXPECT_NE(leads_out, links_inside.contains(chip) && links_inside.at(chip).contains(channel))
+                << "chip " << chip << " core " << core.str();
+            (leads_out ? outside : inside)++;
+
+            control_plane.leave_out_ethernet_core(chip, core);
+            auto others = active;
+            others.erase(core);
+            EXPECT_EQ(control_plane.get_active_ethernet_cores(chip), others);
+            EXPECT_EQ(control_plane.get_inactive_ethernet_cores(chip), inactive);
+            control_plane.clear_left_out_ethernet_cores(chip);
+            EXPECT_EQ(control_plane.get_active_ethernet_cores(chip), active);
+        }
+    }
+    EXPECT_GT(inside, 0u);
+    EXPECT_GT(outside, 0u);
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::graph

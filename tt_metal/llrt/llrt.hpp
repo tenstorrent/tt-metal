@@ -163,11 +163,13 @@ void send_msg_to_eth_mailbox(
 
 // Return to base firmware and wait for a heartbeat from the active ethernet core, if supported
 // Default timeout time empirically chosen to be 20 seconds to avoid timeouts
-void return_to_base_firmware_and_wait_for_heartbeat(
+// With link_down_timeout_ms, returns false when the core had no heartbeat for that long and its link is down
+bool return_to_base_firmware_and_wait_for_heartbeat(
     tt::tt_metal::MetalEnvImpl& env,
     ChipId device_id,
     const tt::tt_metal::CoreCoord& virtual_core,
-    int timeout_ms = 20000);
+    int timeout_ms = 20000,
+    std::optional<int> link_down_timeout_ms = std::nullopt);
 
 void set_metal_eth_fw_run_flag(
     tt::tt_metal::MetalEnvImpl& env, ChipId device_id, const tt::tt_metal::CoreCoord& virtual_core, bool enable);

@@ -476,12 +476,31 @@ void RiscFirmwareInitializer::clear_launch_messages_on_eth_cores(tt::ChipId devi
 }
 
 void RiscFirmwareInitializer::assert_active_ethernet_cores_to_reset(tt::ChipId device_id) {
-    for (const auto& logical_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
+    // Base firmware has no heartbeat while it retrains a link whose other end is off or in reset.
+    constexpr int k_link_down_timeout_ms = 2000;
+    auto& control_plane = this->get_control_plane_();
+    control_plane.clear_left_out_ethernet_cores(device_id);
+    for (const auto& logical_core : control_plane.get_active_ethernet_cores(device_id)) {
         CoreCoord virtual_core =
             cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core, CoreType::ETH);
         if (rtoptions_.get_enable_2_erisc_mode()) {
-            llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(
-                descriptor_->env_impl(), device_id, virtual_core);
+            const bool answers = llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(
+                descriptor_->env_impl(),
+                device_id,
+                virtual_core,
+                /*timeout_ms=*/20000,
+                control_plane.ethernet_core_leads_out_of_job(device_id, logical_core)
+                    ? std::optional(k_link_down_timeout_ms)
+                    : std::nullopt);
+            if (!answers) {
+                log_warning(
+                    tt::LogMetal,
+                    "Device {}: ethernet core {} has no heartbeat and its link is down. The link leads to a device "
+                    "outside this job, so the job goes on without this core.",
+                    device_id,
+                    virtual_core.str());
+                control_plane.leave_out_ethernet_core(device_id, logical_core);
+            }
         }
         tt::umd::RiscType reset_val = tt::umd::RiscType::ALL_TENSIX & ~tt::umd::RiscType::ERISC0;
         cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), reset_val);

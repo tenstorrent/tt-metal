@@ -758,11 +758,12 @@ void send_msg_to_eth_mailbox(
     }
 }
 
-void return_to_base_firmware_and_wait_for_heartbeat(
+bool return_to_base_firmware_and_wait_for_heartbeat(
     tt::tt_metal::MetalEnvImpl& env,
     tt::ChipId device_id,
     const tt::tt_metal::CoreCoord& virtual_core,
-    int timeout_ms) {
+    int timeout_ms,
+    std::optional<int> link_down_timeout_ms) {
     const auto& hal = env.get_hal();
     auto& cluster = env.get_cluster();
     if (!hal.get_dispatch_feature_enabled(tt::tt_metal::DispatchFeature::ETH_MAILBOX_API)) {
@@ -793,6 +794,14 @@ void return_to_base_firmware_and_wait_for_heartbeat(
         if (timeout_ms > 0) {
             const auto now = std::chrono::steady_clock::now();
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+            if (link_down_timeout_ms && elapsed > *link_down_timeout_ms) {
+                uint32_t rx_link_up = 0;
+                cluster.read_reg(
+                    &rx_link_up, target, hal.get_eth_fw_mailbox_val(tt_metal::FWMailboxMsg::RX_LINK_UP));
+                if (rx_link_up == 0) {
+                    return false;
+                }
+            }
             if (elapsed > timeout_ms) {
                 print_aerisc_training_status(env, device_id, virtual_core);
                 TT_THROW(
@@ -803,6 +812,7 @@ void return_to_base_firmware_and_wait_for_heartbeat(
             }
         }
     }
+    return true;
 }
 
 void set_metal_eth_fw_run_flag(
