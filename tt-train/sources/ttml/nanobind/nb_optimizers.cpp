@@ -20,17 +20,17 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include <nanobind/stl/unordered_map.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "nanobind/nb_export_enum.hpp"
 #include "nanobind/nb_fwd.hpp"
+#include "nanobind/nb_util.hpp"
 #include "optimizers/adamw.hpp"
-#include "optimizers/adamw_full_precision.hpp"
 #include "optimizers/muon_composite.hpp"
 #include "optimizers/no_op.hpp"
 #include "optimizers/optimizer_base.hpp"
 #include "optimizers/optimizer_registry.hpp"
-#include "optimizers/remote_optimizer.hpp"
 #include "optimizers/sgd.hpp"
 
 namespace {
@@ -135,46 +135,13 @@ void py_module_types(nb::module_& m) {
     nb::class_<SGDConfig>(m, "SGDConfig");
     nb::class_<SGD, OptimizerBase>(m, "SGD");
     nb::class_<AdamWConfig>(m, "AdamWConfig");
-    nb::class_<AdamWFullPrecisionConfig>(m, "AdamWFullPrecisionConfig");
     nb::class_<AdamW, OptimizerBase>(m, "AdamW");
-    nb::class_<AdamWFullPrecision, OptimizerBase>(m, "AdamWFullPrecision");
     nb::class_<MuonConfig>(m, "MuonConfig");
     nb::class_<MuonComposite, OptimizerBase>(m, "MuonComposite");
     nb::class_<NoOp, OptimizerBase>(m, "NoOp");
-    nb::class_<RemoteOptimizer, OptimizerBase>(m, "RemoteOptimizer");
 }
 
 namespace {
-
-YAML::Node obj_to_yaml(nb::object obj) {
-    if (nb::isinstance<nb::dict>(obj)) {
-        YAML::Node node;
-        for (auto [key, val] : nb::cast<nb::dict>(obj)) {
-            node[nb::cast<std::string>(key)] = obj_to_yaml(nb::borrow(val));
-        }
-        return node;
-    }
-    if (nb::isinstance<nb::list>(obj)) {
-        YAML::Node node;
-        for (auto item : nb::cast<nb::list>(obj)) {
-            node.push_back(obj_to_yaml(nb::borrow(item)));
-        }
-        return node;
-    }
-    if (nb::isinstance<nb::bool_>(obj)) {
-        return YAML::Node(nb::cast<bool>(obj));
-    }
-    if (nb::isinstance<nb::int_>(obj)) {
-        return YAML::Node(nb::cast<int64_t>(obj));
-    }
-    if (nb::isinstance<nb::float_>(obj)) {
-        return YAML::Node(nb::cast<double>(obj));
-    }
-    if (nb::isinstance<nb::str>(obj)) {
-        return YAML::Node(nb::cast<std::string>(obj));
-    }
-    return YAML::Node();
-}
 
 std::vector<ParamGroup> param_groups_from_py(const nb::list& groups) {
     std::vector<ParamGroup> result;
@@ -249,7 +216,7 @@ void py_module(nb::module_& m) {
                 }
                 return py_registry[type.c_str()](config, std::move(params));
             }
-            return nb::cast(create_optimizer(obj_to_yaml(config), std::move(params)));
+            return nb::cast(create_optimizer(ttml::nanobind::util::obj_to_yaml(config), std::move(params)));
         },
         nb::arg("config"),
         nb::arg("params"),
@@ -262,6 +229,19 @@ void py_module(nb::module_& m) {
         nb::arg("creator"),
         "Register a custom optimizer creator function");
 
+    m.def(
+        "registered_optimizer_types",
+        [py_registry]() {
+            auto types = OptimizerRegistry::instance().types();
+            for (auto [type, creator] : py_registry) {
+                types.push_back(nb::cast<std::string>(type));
+            }
+            std::ranges::sort(types);
+            types.erase(std::unique(types.begin(), types.end()), types.end());
+            return types;
+        },
+        "The optimizer types create_optimizer accepts: the C++ ones and those registered from Python, sorted");
+
     {
         auto py_optimizer_base =
             static_cast<nb::class_<OptimizerBase, OptimizerBaseTrampoline>>(m.attr("OptimizerBase"));
@@ -270,6 +250,9 @@ void py_module(nb::module_& m) {
         py_optimizer_base.def("zero_grad", &OptimizerBase::zero_grad, "Zero out gradient");
         py_optimizer_base.def("step", &OptimizerBase::step, "Step function");
         py_optimizer_base.def("get_state_dict", &OptimizerBase::get_state_dict, "Get state dictionary");
+        py_optimizer_base.def("get_steps", &OptimizerBase::get_steps, "Number of optimizer steps taken");
+        py_optimizer_base.def(
+            "set_steps", &OptimizerBase::set_steps, nb::arg("steps"), "Set the number of optimizer steps taken");
         py_optimizer_base.def(
             "set_state_dict",
             [](OptimizerBase& self, const nb::dict& dict) { self.set_state_dict(state_dict_from_py(dict)); },
@@ -381,38 +364,8 @@ void py_module(nb::module_& m) {
     }
 
     {
-        auto py_adamw_full_precision_config =
-            static_cast<nb::class_<AdamWFullPrecisionConfig>>(m.attr("AdamWFullPrecisionConfig"));
-        py_adamw_full_precision_config.def(nb::init<>());
-        py_adamw_full_precision_config.def_static(
-            "make",
-            [](float lr, float beta1, float beta2, float epsilon, float weight_decay, bool amsgrad) {
-                return AdamWFullPrecisionConfig{
-                    .lr = lr,
-                    .beta1 = beta1,
-                    .beta2 = beta2,
-                    .epsilon = epsilon,
-                    .weight_decay = weight_decay,
-                    .amsgrad = amsgrad};
-            },
-            nb::arg("lr"),
-            nb::arg("beta1"),
-            nb::arg("beta2"),
-            nb::arg("epsilon"),
-            nb::arg("weight_decay"),
-            nb::arg("amsgrad") = false,
-            "Make an AdamWFullPrecisionConfig object");
-    }
-
-    {
         auto py_adamw = static_cast<nb::class_<AdamW, OptimizerBase>>(m.attr("AdamW"));
         def_init_with_param_groups<AdamW, AdamWConfig>(py_adamw);
-    }
-
-    {
-        auto py_adamw_full_precision =
-            static_cast<nb::class_<AdamWFullPrecision, OptimizerBase>>(m.attr("AdamWFullPrecision"));
-        def_init_with_param_groups<AdamWFullPrecision, AdamWFullPrecisionConfig>(py_adamw_full_precision);
     }
 
     {
@@ -437,15 +390,6 @@ void py_module(nb::module_& m) {
     {
         auto py_no_op = static_cast<nb::class_<NoOp, OptimizerBase>>(m.attr("NoOp"));
         py_no_op.def(nb::init<serialization::NamedParameters>(), nb::arg("parameters"));
-    }
-
-    {
-        auto py_remote_optimizer = static_cast<nb::class_<RemoteOptimizer, OptimizerBase>>(m.attr("RemoteOptimizer"));
-        py_remote_optimizer.def(
-            nb::init<serialization::NamedParameters, int>(), nb::arg("parameters"), nb::arg("aggregator_rank"));
-        py_remote_optimizer.def("send_gradients", &RemoteOptimizer::send_gradients);
-        py_remote_optimizer.def("receive_weights", &RemoteOptimizer::receive_weights);
-        py_remote_optimizer.def("get_sorted_parameters", &RemoteOptimizer::get_sorted_parameters);
     }
 }
 

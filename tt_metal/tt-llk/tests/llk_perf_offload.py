@@ -20,8 +20,10 @@ from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 PYTHON_TESTS = TESTS_DIR / "python_tests"
-GXX = TESTS_DIR / "sfpi/compiler/bin/riscv-tt-elf-g++"
 META_DIR = "_offload"
+# The board's run pass adds to the compile pass's seconds, so the split of the
+# next run weighs both. A fallback to compiling here starts a fresh file.
+SPLIT_DURATIONS = ".perf_split_durations"
 
 # The variant id ignores these, so the manifest must match on them.
 BUILD_ENV = [
@@ -30,10 +32,12 @@ BUILD_ENV = [
     "LLK_PERF_DEBUG_SYMBOLS",
     "TT_LLK_DISABLE_ASSERTS",
     "LLK_PERF_RUN_TYPES",
+    "PIPELINE",
     "LLK_PERF_L1_MUX_GROUP",
     "LLK_PERF_L1_CLIENT_SEL",
     "LLK_TEST_SEED",
     "TT_METAL_DISABLE_SFPLOADMACRO",
+    "TT_METAL_ENABLE_GATHERING",
 ]
 MUST_MATCH = ["commit", "compiler", "cmd", "group", "splits", "env"]
 
@@ -61,6 +65,16 @@ def shard_of(cmd: str) -> tuple[int, int]:
     return int(m.group(1)), int(m.group(2))
 
 
+def session_compiler() -> Path:
+    """The compiler a pytest session of this tree builds with (LLK_SFPI_ROOT, tests/sfpi, the system install)."""
+    # Imported here: the harness is on the path of the pytest sessions, not of this script.
+    sys.path.insert(0, str(PYTHON_TESTS))
+    from helpers import toolchain
+
+    llk_home = TESTS_DIR.parent
+    return toolchain.sfpi_compiler(toolchain.session_sfpi_root(llk_home))
+
+
 def describe(cmd: str) -> dict:
     group, splits = shard_of(cmd)
     commit = subprocess.run(
@@ -71,7 +85,10 @@ def describe(cmd: str) -> dict:
         check=True,
     ).stdout.strip()
     compiler = subprocess.run(
-        [str(GXX), "--version"], capture_output=True, text=True, check=True
+        [str(session_compiler()), "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.splitlines()[0]
     return {
         "commit": commit,
@@ -145,6 +162,8 @@ def cmd_pack(args):
         if Path(j).is_file():
             shutil.copy(j, meta / Path(j).name)
             junits.append(Path(j).name)
+    if (PYTHON_TESTS / SPLIT_DURATIONS).is_file():
+        shutil.copy(PYTHON_TESTS / SPLIT_DURATIONS, meta / SPLIT_DURATIONS)
     t1 = time.monotonic()
 
     listing = "\0".join(files + [f"{META_DIR}/{n}" for n in os.listdir(meta)]) + "\0"
@@ -224,6 +243,8 @@ def cmd_unpack(args):
     if not args.no_junit:
         for j in meta.glob("*.xml"):
             shutil.copy(j, PYTHON_TESTS / j.name)
+        if (meta / SPLIT_DURATIONS).is_file():
+            shutil.copy(meta / SPLIT_DURATIONS, PYTHON_TESTS / SPLIT_DURATIONS)
     size = archive.stat().st_size
     if args.delete_archive:
         archive.unlink()

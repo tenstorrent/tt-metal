@@ -40,9 +40,13 @@ the full recipe; the essential settings are `--block-size 32 --max-num-seqs 32
 --tool-call-parser muse_glimmer` and the TT config `sample_on_device_mode=all`,
 `fabric_config=FABRIC_1D_RING`, `trace_region_size=0`.
 
-The device sampler covers top_k 1..32. Requests it cannot serve (the model card's top_k 64,
-penalties, logprobs, structured outputs) and prefill steps with an intermediate chunk sample
-on the host; `MUSE_VLLM_ALLOW_HOST_SAMPLING=0` refuses them instead.
+The device sampler covers top_k 1..32. On QB2, eligible structured decode steps
+apply a packed grammar mask to the resident vocabulary shards before sampling.
+The adapter warms a separate masked sampling trace and writes the sampled tokens
+to the same persistent feedback buffer used by plain decode. Structured prefill,
+intermediate prefill chunks, and requests outside the sampler's limits (such as
+top_k 64, penalties or logprobs) sample on the host.
+`MUSE_VLLM_ALLOW_HOST_SAMPLING=0` refuses those host-sampled steps.
 
 ## Results (CI release run, 32-slot server, vllm-tt-plugin main)
 
@@ -59,6 +63,14 @@ card 83.5, GPU reference 82.83), SWE-bench Verified 6/10, Terminal-Bench 2.1 2/1
 Long-prompt prefill (~1.3-1.5K tok/s, prefix caching off) is the main performance gap.
 
 ## Test
+
+Run the host-only routing and sampler contract tests in the prepared environment.
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m pytest models/demos/muse_glimmer_30b_qb2/tests/test_device_grammar_host.py
+```
+
+Run the adapter test on QB2 with the checkpoint available.
 
 ```bash
 pytest models/demos/muse_glimmer_30b_qb2/tests/test_vllm_adapter.py

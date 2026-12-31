@@ -14,7 +14,14 @@
 
 namespace ttnn::experimental::prim {
 void StridedAllGatherAsync::validate_on_program_cache_miss(
-    const operation_attributes_t& /*attributes*/, const tensor_args_t& /*tensors_args*/) {}
+    const operation_attributes_t& attributes, const tensor_args_t& /*tensors_args*/) {
+    TT_FATAL(
+        attributes.mm_block_wt.value_or(0) > 0,
+        "strided_all_gather_async: mm_block_wt (matmul K block size) must be set and > 0");
+    TT_FATAL(
+        attributes.mm_cores_y.value_or(0) > 0 && attributes.mm_block_ht.value_or(0) > 0,
+        "strided_all_gather_async: mm_cores_y and mm_block_ht must be set and > 0");
+}
 
 StridedAllGatherAsync::spec_return_value_t StridedAllGatherAsync::compute_output_specs(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
@@ -48,6 +55,8 @@ std::vector<tt::tt_metal::TensorTopology> StridedAllGatherAsync::compute_output_
 tt::tt_metal::operation::Hash StridedAllGatherAsync::compute_program_hash(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     log_trace(tt::LogOp, "StridedAllGatherAsync::compute_program_hash is called");
+    // `semaphore` is not hashed: its addresses are re-applied by
+    // StridedAllGatherAsyncProgramFactory::override_runtime_arguments.
     return tt::tt_metal::operation::hash_operation<StridedAllGatherAsync>(
         attributes.dim,
         attributes.num_links,

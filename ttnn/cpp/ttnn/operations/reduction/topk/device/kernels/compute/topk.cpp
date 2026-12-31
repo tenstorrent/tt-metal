@@ -17,15 +17,14 @@
  * Transpose tiles from width-height to height-width format and pack to destination buffer
  * Used in final stage to convert sorted results back to output format
  *
- * @param input_dfb_index    Dataflow buffer id for the tiles to transpose (source buffer)
- * @param dest_dfb_index     Dataflow buffer id to store transposed tiles (destination buffer)
+ * @param input_dfb    Dataflow buffer holding the tiles to transpose (source buffer)
+ * @param dest_dfb     Dataflow buffer to store transposed tiles (destination buffer)
  * @param total_tiles       Number of tiles to process and transpose
  */
-template <bool strip_rank_tags = false>
-FORCE_INLINE void transpose_and_pack(
-    const uint32_t input_dfb_index, const uint32_t dest_dfb_index, const uint32_t total_tiles) {
-    DataflowBuffer input_dfb(static_cast<uint16_t>(input_dfb_index));
-    DataflowBuffer dest_dfb(static_cast<uint16_t>(dest_dfb_index));
+template <bool strip_rank_tags = false, typename InputDfb, typename DestDfb>
+FORCE_INLINE void transpose_and_pack(InputDfb& input_dfb, DestDfb& dest_dfb, const uint32_t total_tiles) {
+    const uint32_t input_dfb_index = input_dfb.get_id();
+    const uint32_t dest_dfb_index = dest_dfb.get_id();
 
     // Configure data formats for transpose operation.
     // Pack using the DESTINATION CB format: input_dfb may be bf16 (higher-precision
@@ -33,6 +32,11 @@ FORCE_INLINE void transpose_and_pack(
     reconfig_data_format_srca(input_dfb_index);
     transpose_init(input_dfb_index);
     pack_reconfig_data_format(dest_dfb_index);
+    // On Quasar, pack_reconfig_data_format does not change the buffer that pack_tile writes to; only
+    // pack_init does (#58488). Every switch of the pack target needs a pack_init.
+#ifdef ARCH_QUASAR
+    pack_init(dest_dfb_index);
+#endif
 
     // Wait for all tiles to be available (double-buffered, hence 2 * total_tiles)
     input_dfb.wait_front(static_cast<uint16_t>(2 * total_tiles));
@@ -73,11 +77,19 @@ FORCE_INLINE void transpose_and_pack(
 FORCE_INLINE void pack_results(const uint32_t dfb0, const uint32_t dfb1, const uint32_t base_offset) {
     // Pack first tile (values) to cb0
     pack_reconfig_data_format(dfb0);
+    // On Quasar, only pack_init switches the pack target (#58488).
+#ifdef ARCH_QUASAR
+    pack_init(dfb0);
+#endif
     pack_tile(base_offset, dfb0);
 
     // Pack second tile (indices) to cb1, reconfig only if different buffer
     if (dfb0 != dfb1) {
         pack_reconfig_data_format(dfb1);
+        // On Quasar, only pack_init switches the pack target (#58488).
+#ifdef ARCH_QUASAR
+        pack_init(dfb1);
+#endif
     }
     pack_tile(base_offset + 1, dfb1);
 }
@@ -98,29 +110,57 @@ FORCE_INLINE void read_cb_and_transpose(const uint32_t dfb, const uint32_t base_
 }
 
 /**
+ * Copy one tile from a dataflow buffer to the destination register
+ * On Quasar, the unpack thread writes an unpack-to-dest copy to the destination register. Between
+ * tile_regs_acquire and tile_regs_commit the math thread holds the part of the destination register that
+ * the kernel works on, so the math thread must lend that part to the unpack thread for the copy.
+ * tile_regs_borrow starts the loan and tile_regs_return ends it. Both calls do nothing on other
+ * architectures and in kernels without unpack-to-dest.
+ *
+ * @param dfb             Dataflow buffer id to read the tile from; copy_init must already target it
+ * @param tile_index      Index of the tile within the buffer
+ * @param dst_tile_index  Index in the destination register where the tile is stored
+ */
+FORCE_INLINE void copy_tile_to_dest(const uint32_t dfb, const uint32_t tile_index, const uint32_t dst_tile_index) {
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    copy_tile(dfb, tile_index, dst_tile_index);
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+}
+
+/**
  * Utility function: Wait for tiles and pop them from front of dataflow buffer
  * Refactored to reduce code duplication
  *
- * @param dfb      Dataflow buffer id to operate on
+ * @param dfb      Dataflow buffer to operate on
  * @param count   Number of tiles to wait for and then remove from the front of the buffer
  */
-FORCE_INLINE void cb_wait_pop_front(const uint32_t dfb, const uint32_t count) {
-    DataflowBuffer dfb_obj(static_cast<uint16_t>(dfb));
-    dfb_obj.wait_front(static_cast<uint16_t>(count));
-    dfb_obj.pop_front(static_cast<uint16_t>(count));
+template <typename Dfb>
+FORCE_INLINE void cb_wait_pop_front(Dfb& dfb, const uint32_t count) {
+    dfb.wait_front(static_cast<uint16_t>(count));
+#ifdef ARCH_QUASAR
+    // The tiles are dropped unread, but Quasar needs a real unpack on this buffer between the wait and
+    // the pop, or the pop can retire before the tiles are available (TEN-4746).
+    dummy_unpack(dfb.get_id());
+#endif
+    dfb.pop_front(static_cast<uint16_t>(count));
 }
 
 /**
  * Utility function: Reserve space and push tiles to back of dataflow buffer
  * Refactored to reduce code duplication
  *
- * @param dfb      Dataflow buffer id to operate on
+ * @param dfb      Dataflow buffer to operate on
  * @param count   Number of tile slots to reserve at the back and then mark as available
  */
-FORCE_INLINE void cb_reserve_push_back(const uint32_t dfb, const uint32_t count) {
-    DataflowBuffer dfb_obj(static_cast<uint16_t>(dfb));
-    dfb_obj.reserve_back(static_cast<uint16_t>(count));
-    dfb_obj.push_back(static_cast<uint16_t>(count));
+template <typename Dfb>
+FORCE_INLINE void cb_reserve_push_back(Dfb& dfb, const uint32_t count) {
+    dfb.reserve_back(static_cast<uint16_t>(count));
+#ifdef ARCH_QUASAR
+    // Nothing is packed into the slots, but Quasar needs a real pack on this buffer between the reserve
+    // and the push, or the push can retire before the space is available (TEN-4746).
+    dummy_pack(dfb.get_id());
+#endif
+    dfb.push_back(static_cast<uint16_t>(count));
 }
 
 void kernel_main() {
@@ -153,16 +193,26 @@ void kernel_main() {
     constexpr bool network_stable = stable_sort && !rank_stamped;
 
     // Initialize kernel components
-    compute_kernel_hw_startup(input_val_dfb_index, input_ind_dfb_index, output_val_dfb_index);
+    // This kernel has no SrcB operand: every tile it unpacks goes to SrcA or straight to the dest register.
+    // The data format of the buffer that compute_kernel_hw_startup gets for SrcB still matters (see #69839).
+    // The input values buffer is therefore given for SrcB as well as for SrcA.
+    compute_kernel_hw_startup(input_val_dfb_index, output_val_dfb_index);
     ckernel::topk_tile_init<false, rank_stamped>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
 
+    // Construct the DataflowBuffer objects once, here, so that they live for the whole kernel; the helpers
+    // above that wait, pop, reserve, or push take them by reference. On Quasar a DataflowBuffer destructor
+    // waits until every pushed tile has been popped, so one constructed inside a helper or a loop body would
+    // wait on a buffer that still holds tiles, and for the buffers this kernel both pushes to and pops from,
+    // that wait would never end.
     DataflowBuffer input_val_dfb(input_val_dfb_index);
     DataflowBuffer input_ind_dfb(input_ind_dfb_index);
     DataflowBuffer transposed_val_dfb(transposed_val_dfb_index);
     DataflowBuffer transposed_ind_dfb(transposed_ind_dfb_index);
     DataflowBuffer result_prep_val_dfb(result_prep_val_dfb_index);
     DataflowBuffer result_prep_ind_dfb(result_prep_ind_dfb_index);
+    DataflowBuffer output_val_dfb(output_val_dfb_index);
+    DataflowBuffer output_ind_dfb(output_ind_dfb_index);
 
     constexpr uint32_t DST_VAL = 0;
     constexpr uint32_t DST_IND = 2;
@@ -265,10 +315,18 @@ void kernel_main() {
                 tile_regs_wait();
                 // Pack transposed values
                 pack_reconfig_data_format(transposed_val_dfb_index);
+                // On Quasar, only pack_init switches the pack target (#58488).
+#ifdef ARCH_QUASAR
+                pack_init(transposed_val_dfb_index);
+#endif
                 pack_tile(DST_VAL, transposed_val_dfb_index);
 
                 // Pack transposed indices
                 pack_reconfig_data_format(transposed_ind_dfb_index);
+                // On Quasar, only pack_init switches the pack target (#58488).
+#ifdef ARCH_QUASAR
+                pack_init(transposed_ind_dfb_index);
+#endif
                 pack_tile(DST_IND, transposed_ind_dfb_index);
                 tile_regs_release();
 
@@ -324,11 +382,15 @@ void kernel_main() {
                 }
 
                 // Prepare data for merge operation
-                // Wait for required tiles to be available
-                DataflowBuffer dfb0_obj(static_cast<uint16_t>(dfb0));
-                DataflowBuffer dfb1_obj(static_cast<uint16_t>(dfb1));
-                dfb0_obj.wait_front(static_cast<uint16_t>(in_dfb_offset));  // Wait for existing sorted data
-                dfb1_obj.wait_front(static_cast<uint16_t>(in_dfb_offset));
+                // Wait for required tiles to be available: the existing sorted data in dfb0/dfb1, which are
+                // the transposed buffers for the first sort and the result prep buffers otherwise.
+                if (first_sort_from_transposed) {
+                    transposed_val_dfb.wait_front(static_cast<uint16_t>(in_dfb_offset));
+                    transposed_ind_dfb.wait_front(static_cast<uint16_t>(in_dfb_offset));
+                } else {
+                    result_prep_val_dfb.wait_front(static_cast<uint16_t>(in_dfb_offset));
+                    result_prep_ind_dfb.wait_front(static_cast<uint16_t>(in_dfb_offset));
+                }
                 if (transposed_offset == 0) {
                     transposed_val_dfb.wait_front(1);  // Wait for new input tile
                     transposed_ind_dfb.wait_front(1);
@@ -344,12 +406,12 @@ void kernel_main() {
                 // Load existing sorted values into dest reg 0
                 reconfig_data_format_srca(dfb1, dfb0);
                 copy_init(dfb0);
-                copy_tile(dfb0, 0, DST_VAL);
+                copy_tile_to_dest(dfb0, 0, DST_VAL);
 
                 // Load existing sorted indices into dest reg 2
                 reconfig_data_format_srca(dfb0, dfb1);
                 copy_init(dfb1);
-                copy_tile(dfb1, 0, DST_IND);
+                copy_tile_to_dest(dfb1, 0, DST_IND);
 
                 if (first_sort_from_transposed) {
                     // Avoid indexed reads across the CB wrap boundary: once tile 0 is in DST,
@@ -361,12 +423,12 @@ void kernel_main() {
                 // Load new input values into dest reg 1
                 reconfig_data_format_srca(transposed_ind_dfb_index, transposed_val_dfb_index);
                 copy_init(transposed_val_dfb_index);
-                copy_tile(transposed_val_dfb_index, transposed_offset, 1);
+                copy_tile_to_dest(transposed_val_dfb_index, transposed_offset, 1);
 
                 // Load new input indices into dest reg 3
                 reconfig_data_format_srca(transposed_val_dfb_index, transposed_ind_dfb_index);
                 copy_init(transposed_ind_dfb_index);
-                copy_tile(transposed_ind_dfb_index, transposed_offset, 3);
+                copy_tile_to_dest(transposed_ind_dfb_index, transposed_offset, 3);
 
                 // Perform merge and sort operation
                 // Merge and sort 64 elements (32 existing + 32 new) using topk_local_sort
@@ -403,7 +465,7 @@ void kernel_main() {
                     }
                 }
                 ckernel::topk_local_sort<network_stable, DST_ACCUM_MODE, /*fused=*/false, rank_stamped, tie_order>(
-                    0, (int)!largest, end_phase);
+                    0, static_cast<int>(largest == 0), end_phase);
 
                 // Pack sorted results: dest reg 0 -> result buffer, dest reg 1 -> secondary buffer
                 tile_regs_commit();
@@ -413,8 +475,8 @@ void kernel_main() {
                     transposed_val_dfb.pop_front(1);
                     transposed_ind_dfb.pop_front(1);
                 } else {
-                    dfb0_obj.pop_front(static_cast<uint16_t>(in_dfb_offset));
-                    dfb1_obj.pop_front(static_cast<uint16_t>(in_dfb_offset));
+                    result_prep_val_dfb.pop_front(static_cast<uint16_t>(in_dfb_offset));
+                    result_prep_ind_dfb.pop_front(static_cast<uint16_t>(in_dfb_offset));
                 }
 
                 // Store sorted results back to buffers
@@ -438,6 +500,17 @@ void kernel_main() {
                 }
 
                 // Maintain transposed buffer structure
+#ifdef ARCH_QUASAR
+                // When the bottom 32 elements went to the result prep buffers, the transposed slot reserved
+                // above holds no packed tile. Quasar still needs a real pack on that buffer between its
+                // reserve and its push (TEN-4746).
+                if (dfb2 != transposed_val_dfb_index) {
+                    dummy_pack(transposed_val_dfb_index);
+                }
+                if (dfb3 != transposed_ind_dfb_index) {
+                    dummy_pack(transposed_ind_dfb_index);
+                }
+#endif
                 transposed_val_dfb.push_back(1);
                 transposed_ind_dfb.push_back(1);
             }  // index loop
@@ -446,18 +519,18 @@ void kernel_main() {
             input_take = 1;
 
             // Clean up intermediate transposed tile
-            cb_wait_pop_front(transposed_val_dfb_index, 1);
-            cb_wait_pop_front(transposed_ind_dfb_index, 1);
+            cb_wait_pop_front(transposed_val_dfb, 1);
+            cb_wait_pop_front(transposed_ind_dfb, 1);
         }  // count loop
 
         // Final output preparation
         // Prepare result buffers for final output
-        cb_reserve_push_back(result_prep_val_dfb_index, output_tiles);
-        cb_reserve_push_back(result_prep_ind_dfb_index, output_tiles);
+        cb_reserve_push_back(result_prep_val_dfb, output_tiles);
+        cb_reserve_push_back(result_prep_ind_dfb, output_tiles);
 
         // Transpose and pack final results to output buffers
         // Convert sorted results from HW back to WH format for output
-        transpose_and_pack<rank_stamped>(result_prep_val_dfb_index, output_val_dfb_index, output_tiles);
-        transpose_and_pack(result_prep_ind_dfb_index, output_ind_dfb_index, output_tiles);
+        transpose_and_pack<rank_stamped>(result_prep_val_dfb, output_val_dfb, output_tiles);
+        transpose_and_pack(result_prep_ind_dfb, output_ind_dfb, output_tiles);
     }  // core_loop loop
 }

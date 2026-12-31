@@ -14,15 +14,14 @@
 #include <unistd.h>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_event.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
-#include <tt-umd/chip_helpers/sysmem_manager.hpp>
-#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
-#include "impl/dispatch/system_memory_manager.hpp"
+#include <tt-umd/system_memory/system_memory_buffer.hpp>
+#include "impl/dispatch/host_cq.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
@@ -120,9 +119,9 @@ void PinnedMemoryImpl::initialize_from_devices(
         unique_mmio_devices.insert(mmio_device_id);
     }
 
-    // MockChip has no SysmemManager, so there is nothing to map: keep the host pointer and let
+    // MockChip has no system memory allocator, so there is nothing to map: keep the host pointer and let
     // device/NOC queries return dummies (see get_device_addr / get_noc_addr). Mock only, not
-    // is_mock_or_emulated() — SWEmuleChip has a real SimulationSysmemManager, and a dummy address
+    // is_mock_or_emulated() — SWEmuleChip has a real allocator, and a dummy address
     // would strand the host-facing socket counters an emulated kernel writes back.
     if (cluster.get_target_device_type() == tt::TargetDevice::Mock) {
         is_mock_ = true;
@@ -146,7 +145,7 @@ void PinnedMemoryImpl::initialize_from_devices(
     void* aligned_host_ptr = reinterpret_cast<void*>(aligned_base_addr);
 
     // Create one buffer per unique MMIO device, all mapping the same aligned host memory
-    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SysmemBuffer>> mmio_buffers;
+    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SystemMemoryBuffer>> mmio_buffers;
     if (metal_env_->get_hal().get_supports_64_bit_pcie_addressing()) {
         // On Blackhole, we can use 64-bit address space, so we don't need to use the iATU.
         map_to_noc = false;
@@ -160,7 +159,7 @@ void PinnedMemoryImpl::initialize_from_devices(
                 mmio_device_id, aligned_host_ptr, mapped_size, through_iatu, to_umd_access(access));
             if (!buffer) {
                 throw std::runtime_error(
-                    "Failed to create SysmemBuffer for MMIO device " + std::to_string(mmio_device_id));
+                    "Failed to create SystemMemoryBuffer for MMIO device " + std::to_string(mmio_device_id));
             }
             return buffer;
         };
@@ -190,7 +189,7 @@ void PinnedMemoryImpl::initialize_from_devices(
     device_to_mmio_map_ = std::move(device_to_mmio_map);
 }
 
-tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
+tt::umd::SystemMemoryBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
     auto mmio_it = device_to_mmio_map_.find(device_id);
     if (mmio_it == device_to_mmio_map_.end()) {
         throw std::invalid_argument("Device " + std::to_string(device_id) + " not found in PinnedMemory");
@@ -205,7 +204,7 @@ tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) {
     return *buffer_it->second;
 }
 
-const tt::umd::SysmemBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) const {
+const tt::umd::SystemMemoryBuffer& PinnedMemoryImpl::get_buffer(ChipId device_id) const {
     auto mmio_it = device_to_mmio_map_.find(device_id);
     if (mmio_it == device_to_mmio_map_.end()) {
         throw std::invalid_argument("Device " + std::to_string(device_id) + " not found in PinnedMemory");
@@ -331,8 +330,7 @@ void PinnedMemoryImpl::add_barrier_event(const distributed::MeshEvent& event) {
         bool all_devices_completed = true;
         for (const auto& coord : event.impl().device_range()) {
             auto* physical_device = event.device()->impl().get_device(coord);
-            if (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
-                event.impl().id()) {
+            if (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
                 all_devices_completed = false;
                 break;
             }
@@ -378,9 +376,11 @@ PinnedMemory::~PinnedMemory() = default;
 PinnedMemory::PinnedMemory(PinnedMemory&& other) noexcept = default;
 PinnedMemory& PinnedMemory::operator=(PinnedMemory&& other) noexcept = default;
 
-tt::umd::SysmemBuffer& PinnedMemory::get_buffer(ChipId device_id) { return pImpl->get_buffer(device_id); }
+tt::umd::SystemMemoryBuffer& PinnedMemory::get_buffer(ChipId device_id) { return pImpl->get_buffer(device_id); }
 
-const tt::umd::SysmemBuffer& PinnedMemory::get_buffer(ChipId device_id) const { return pImpl->get_buffer(device_id); }
+const tt::umd::SystemMemoryBuffer& PinnedMemory::get_buffer(ChipId device_id) const {
+    return pImpl->get_buffer(device_id);
+}
 
 void* PinnedMemory::get_host_ptr() { return pImpl->get_host_ptr(); }
 
@@ -486,25 +486,4 @@ std::shared_ptr<PinnedMemory> HostBufferGetPinnedMemory(HostBuffer& host_buffer)
     return HostBufferPinnedMemoryHelper::GetPinnedMemory(host_buffer);
 }
 
-class ShardDataTransferHelper {
-public:
-    static void SetPinnedMemory(
-        distributed::ShardDataTransfer& shard_data_transfer, std::shared_ptr<PinnedMemory> pinned_memory) {
-        shard_data_transfer.pinned_memory_ = std::move(pinned_memory);
-    }
-    static const std::shared_ptr<PinnedMemory>& GetPinnedMemory(
-        const distributed::ShardDataTransfer& shard_data_transfer) {
-        return shard_data_transfer.pinned_memory_;
-    }
-};
-
-void ShardDataTransferSetPinnedMemory(
-    distributed::ShardDataTransfer& shard_data_transfer, std::shared_ptr<PinnedMemory> pinned_memory) {
-    ShardDataTransferHelper::SetPinnedMemory(shard_data_transfer, std::move(pinned_memory));
-}
-
-const std::shared_ptr<PinnedMemory>& ShardDataTransferGetPinnedMemory(
-    const distributed::ShardDataTransfer& shard_data_transfer) {
-    return ShardDataTransferHelper::GetPinnedMemory(shard_data_transfer);
-}
 }  // namespace tt::tt_metal::experimental

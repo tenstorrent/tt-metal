@@ -101,6 +101,7 @@ ttsl::hash::hash_t HighBwAllGatherDeviceOperation::compute_program_hash(
         args.output_mem_config,
         args.cluster_axis,
         args.linearized_mesh_ring,
+        args.full_mesh_outer_axis,
         args.fabric_config,
         args.axis_num_devices,
         args.num_devices,
@@ -202,6 +203,9 @@ void validate_gathered_prefix_metadata(const HighBwAllGatherParams& args, const 
         meta.storage_type() == StorageType::DEVICE,
         "high_bw_all_gather gathered_prefix_tensor must be on device (the reader NoC-reads it)");
     TT_FATAL(
+        meta.device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
+    TT_FATAL(
         meta.dtype() == DataType::UINT32,
         "high_bw_all_gather gathered_prefix_tensor must be UINT32, got {}",
         meta.dtype());
@@ -237,6 +241,22 @@ void validate_slot_extent_control_mix(const HighBwAllGatherParams& args, const H
         args.input_batch_index.value_or(0));
 }
 
+// Ranks read their input while others write into the output, so the two must not share memory. Interleaved buffers
+// take the same address range in every bank.
+void validate_output_disjoint_from_input(const HighBwAllGatherInputs& tensor_args) {
+    const auto* input = tensor_args.input_tensor.buffer();
+    const auto* output = tensor_args.output_tensor.buffer();
+    if (input->buffer_type() != output->buffer_type()) {
+        return;
+    }
+    const tt::tt_metal::DeviceAddr input_begin = input->address();
+    const tt::tt_metal::DeviceAddr output_begin = output->address();
+    TT_FATAL(
+        input_begin + input->aligned_size_per_bank() <= output_begin ||
+            output_begin + output->aligned_size_per_bank() <= input_begin,
+        "high_bw_all_gather output_tensor must not overlap input_tensor");
+}
+
 }  // namespace
 
 void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
@@ -248,7 +268,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
 
     // Constraints on input tensor
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Input tensor must be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Input tensor must be allocated in buffers on device!");
     validate_external_semaphores(args, input_tensor);
 
     // Constraints on other inputs (args.dim is already normalised to [0, rank))
@@ -304,7 +324,8 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
         const auto& output_tensor = tensor_args.output_tensor;
 
         TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Output tensor must be on device!");
-        TT_FATAL(output_tensor.buffer() != nullptr, "Output tensor must be allocated in buffers on device!");
+        TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
+        validate_output_disjoint_from_input(tensor_args);
         TT_FATAL(
             output_tensor.layout() == input_tensor.layout(),
             "Output tensor layout {} should be same as input tensor layout {}",
@@ -375,19 +396,42 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
             }
             expected_output_shape[0] = 1;
         }
+        // A bounded output: fewer rows than the worst case along dim, the same rows for every rank (rank r's at
+        // r * output_shape[dim] / num_devices). Only a partial gather can fit it: the host extent, or the on-device
+        // one, which the kernels clip to each rank's rows.
+        const uint32_t output_dim_size = output_shape[args.dim];
+        auto bounded_output_shape = expected_output_shape;
+        bounded_output_shape[args.dim] = output_dim_size;
         TT_FATAL(
-            output_shape == expected_output_shape,
-            "Output tensor shape must be the worst-case gathered shape {}, got {}",
+            output_shape == bounded_output_shape && output_dim_size > 0 &&
+                output_dim_size <= expected_output_shape[args.dim] && output_dim_size % args.num_devices == 0,
+            "Output tensor shape must be the worst-case gathered shape {}, or that with fewer rows along dim {} split "
+            "evenly over {} devices; got {}",
             expected_output_shape,
+            args.dim,
+            args.num_devices,
             output_shape);
+        if (output_dim_size < expected_output_shape[args.dim]) {
+            TT_FATAL(
+                args.gathered_dim_size.has_value() || tensor_args.has_gathered_prefix_metadata(),
+                "high_bw_all_gather: an output of {} of the {} gathered rows needs a partial gather "
+                "(gathered_dim_size or gathered_prefix_tensor)",
+                output_dim_size,
+                expected_output_shape[args.dim]);
+            TT_FATAL(
+                !tensor_args.has_gathered_prefix_metadata() || output_dim_size % args.gathered_slab_global == 0,
+                "high_bw_all_gather: a bounded output of {} rows must hold whole KV slabs of {}",
+                output_dim_size,
+                args.gathered_slab_global);
+        }
 
         if (args.gathered_dim_size.has_value()) {
             const uint32_t gathered_dim_size = *args.gathered_dim_size;
             TT_FATAL(
-                gathered_dim_size > 0 && gathered_dim_size <= expected_output_shape[args.dim],
+                gathered_dim_size > 0 && gathered_dim_size <= output_dim_size,
                 "high_bw_all_gather gathered_dim_size {} must be in (0, {}]",
                 gathered_dim_size,
-                expected_output_shape[args.dim]);
+                output_dim_size);
             TT_FATAL(
                 gathered_dim_size % args.num_devices == 0,
                 "high_bw_all_gather gathered_dim_size {} must divide evenly across {} devices",
@@ -415,8 +459,14 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
     const auto& input_shape = tensor_args.input_tensor.padded_shape();
     validate_external_semaphores(args, tensor_args.input_tensor);
     const auto& output_tensor = tensor_args.output_tensor;
-    TT_FATAL(output_tensor.buffer() != nullptr, "Output tensor must be allocated in buffers on device!");
+    TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
     validate_slot_extent_control_mix(args, tensor_args);
+    validate_output_disjoint_from_input(tensor_args);
+    // (the program key holds the prefix tensor's shape, not its mesh: a sibling mesh's tensor would hit)
+    TT_FATAL(
+        !tensor_args.has_gathered_prefix_metadata() ||
+            tensor_args.gathered_prefix_tensor->device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
     if (args.input_batch_index.has_value()) {
         TT_FATAL(args.dim != 0, "high_bw_all_gather input_batch_index cannot be used when gathering dim 0");
         TT_FATAL(
@@ -439,7 +489,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
             input_shape[0]);
     }
     if (args.gathered_dim_size.has_value()) {
-        const uint32_t max_gathered = input_shape[args.dim] * args.num_devices;
+        const uint32_t max_gathered = output_tensor.padded_shape()[args.dim];
         TT_FATAL(
             *args.gathered_dim_size > 0 && *args.gathered_dim_size <= max_gathered &&
                 *args.gathered_dim_size % args.num_devices == 0,
@@ -492,7 +542,8 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     const std::optional<Tensor>& gathered_prefix_tensor,
     uint32_t gathered_slab_global,
     const std::optional<GlobalSemaphore>& ready_semaphore,
-    const std::optional<GlobalSemaphore>& data_valid_semaphore) {
+    const std::optional<GlobalSemaphore>& data_valid_semaphore,
+    uint32_t full_mesh_outer_axis) {
     // Query the machine and Fabric setup info.
     // This info is also effectively part of CCL args and hence should be in the program-cache hash,
     // so we include it in HighBwAllGatherParams.
@@ -502,6 +553,12 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     TT_FATAL(
         mesh_shape.dims() == 2, "high_bw_all_gather requires a two-dimensional device mesh shape, got {}", mesh_shape);
     const bool linearized_mesh_ring = !cluster_axis.has_value();
+    TT_FATAL(
+        full_mesh_outer_axis < 2 && (linearized_mesh_ring || full_mesh_outer_axis == 0),
+        "high_bw_all_gather full_mesh_outer_axis must be 0 or 1, and only applies when cluster_axis is None; "
+        "got full_mesh_outer_axis={} with cluster_axis={}",
+        full_mesh_outer_axis,
+        cluster_axis);
     if (cluster_axis.has_value()) {
         TT_FATAL(
             *cluster_axis < 2 && *cluster_axis < mesh_shape.dims(),
@@ -524,7 +581,7 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
         output_tensor.device() == mesh_device,
         "high_bw_all_gather input and output tensors must be on the same mesh device");
 
-    const auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
     TT_FATAL(
         !linearized_mesh_ring || tt::tt_fabric::is_2d_fabric_config(fabric_config),
         "high_bw_all_gather cluster_axis=None requires a 2D fabric config (FABRIC_2D or "
@@ -577,6 +634,7 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
             .output_mem_config = output_tensor.memory_config(),
             .cluster_axis = cluster_axis.value_or(0),
             .linearized_mesh_ring = linearized_mesh_ring,
+            .full_mesh_outer_axis = full_mesh_outer_axis,
             .fabric_config = fabric_config,
             .axis_num_devices = axis_num_devices,
             .num_devices = num_devices,
@@ -619,7 +677,8 @@ Tensor high_bw_all_gather(
     const std::optional<Tensor>& gathered_prefix_tensor,
     uint32_t gathered_slab_global,
     const std::optional<GlobalSemaphore>& ready_semaphore,
-    const std::optional<GlobalSemaphore>& data_valid_semaphore) {
+    const std::optional<GlobalSemaphore>& data_valid_semaphore,
+    uint32_t full_mesh_outer_axis) {
     auto [params, inputs] = ttnn::operations::experimental::high_bw_all_gather::high_bw_all_gather_build_operation_args(
         input_tensor,
         output_tensor,
@@ -636,7 +695,8 @@ Tensor high_bw_all_gather(
         gathered_prefix_tensor,
         gathered_slab_global,
         ready_semaphore,
-        data_valid_semaphore);
+        data_valid_semaphore,
+        full_mesh_outer_axis);
     return ttnn::device_operation::launch<
         ttnn::operations::experimental::high_bw_all_gather::HighBwAllGatherDeviceOperation>(params, inputs);
 }

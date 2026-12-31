@@ -10,7 +10,7 @@
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/core/core.hpp"  // for to_layout
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -26,7 +26,7 @@ bool uses_zero_copy_sharded_factory(const std::vector<Tensor>& input_tensors, co
         return false;
     }
     for (const auto& input_tensor : input_tensors) {
-        if (input_tensor.buffer()->buffer_type() == BufferType::DRAM) {
+        if (input_tensor.memory_config().buffer_type() == BufferType::DRAM) {
             return false;
         }
     }
@@ -54,9 +54,12 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
         return ConcatProgramFactory{};
     }
 
-    if (const bool output_is_sharded = args.output_mem_config.is_sharded(); !output_is_sharded) {
-        return ConcatS2IProgramFactory{};
-    }
+    // concat_impl stages an interleaved output for L1-sharded inputs through a sharded result, and
+    // validation rejects this pairing, so no device op call reaches here with an interleaved output.
+    TT_FATAL(
+        args.output_mem_config.is_sharded(),
+        "ConcatDeviceOperation: L1-sharded inputs need a sharded output with the inputs' memory layout; "
+        "ttnn.concat converts to an interleaved output with to_memory_config.");
 
     const bool input_nd_sharded = (TensorMemoryLayout::ND_SHARDED == input_tensors[0].memory_config().memory_layout());
     const bool output_nd_sharded = (TensorMemoryLayout::ND_SHARDED == args.output_mem_config.memory_layout());
@@ -109,30 +112,8 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     // factory -- silently pinning the slow fallback, or worse, replaying a native program whose CB
     // addresses were baked in for a free L1 window into a window a live tensor now occupies.
     auto factory = select_program_factory(operation_attributes, tensor_args);
-
-    // Aliasing signature: for each input, the position of the first input backed by the same
-    // MeshTensor. The Metal 2.0 spec-factory cache path (resolve_bindings, in mesh_device_operation
-    // _adapter.hpp) records each input's argument position by first MeshTensor-address match and
-    // freezes that table into the cache entry, so concat([x, x]) binds both inputs to position 0.
-    // Folding this partition into the hash gives aliased and distinct call patterns separate cache
-    // entries: a later concat([a, b]) of the same spec then misses and rebinds both inputs, instead
-    // of hitting the [x, x] entry and silently reading the first input twice. The legacy Buffer*
-    // patcher had an equivalent aliasing bail-out; this restores that guarantee for the ported
-    // factories. (The general fix belongs in resolve_bindings and is tracked separately.)
-    const auto& input_tensors = tensor_args.input_tensors;
-    std::vector<uint32_t> input_alias_signature(input_tensors.size());
-    for (uint32_t i = 0; i < input_tensors.size(); ++i) {
-        input_alias_signature[i] = i;
-        for (uint32_t j = 0; j < i; ++j) {
-            if (&input_tensors[j].mesh_tensor() == &input_tensors[i].mesh_tensor()) {
-                input_alias_signature[i] = j;
-                break;
-            }
-        }
-    }
-
     return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
-        operation_attributes, tensor_args, factory.index(), input_alias_signature);
+        operation_attributes, tensor_args, factory.index());
 }
 
 void ConcatDeviceOperation::validate_on_program_cache_miss(
@@ -213,11 +194,109 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
                 memory_layout == TensorMemoryLayout::HEIGHT_SHARDED ||
                     memory_layout == TensorMemoryLayout::BLOCK_SHARDED,
                 "Only support width concat on height-sharded or block-sharded tensors.");
+            if (memory_layout == TensorMemoryLayout::HEIGHT_SHARDED) {
+                // The height-sharded zero-copy factories alias one input shard per core and write a
+                // single input-shard-height row band into that core's output shard. Which logical
+                // rows that band lands in is decided by the OUTPUT shard's height: a taller output
+                // shard maps fewer shards onto the grid, so every band after the first lands in
+                // the wrong rows, the tail of each shard is left unwritten, and the input shards
+                // beyond the logical output's shard count are dropped. TensorSpec accepts such a
+                // spec whenever the shard count still fits the grid, so the copy would be silently
+                // wrong; reject it instead. BLOCK_SHARDED has its own check below.
+                //
+                // The one mismatch that stays correct is a tensor smaller than a single shard:
+                // every row is then on core 0 at offset 0 in both layouts, so an output shard
+                // taller than the input shard only adds padding. The output shard must still be
+                // big enough to hold the input shard's whole write band, or the copy would run
+                // past the end of it.
+                const auto& output_shard_spec = args.output_mem_config.shard_spec().value();
+                const uint32_t output_shard_height = output_shard_spec.shape[0];
+                const uint64_t flat_height = first_input.physical_volume() / first_input.padded_shape()[-1];
+                for (size_t i = 0; i < input_tensors.size(); i++) {
+                    const uint32_t input_shard_height = input_tensors[i].shard_spec().value().shape[0];
+                    if (flat_height <= input_shard_height) {
+                        TT_FATAL(
+                            output_shard_height >= input_shard_height,
+                            "Output shard is too small to hold the concatenated input shards");
+                        continue;
+                    }
+                    TT_FATAL(
+                        output_shard_height == input_shard_height,
+                        "Height-sharded width concat requires the output shard height to match the "
+                        "input shard heights (output shard is [{}, {}], input {} has shard height "
+                        "{}). Any other output shard height maps the per-core row bands to the "
+                        "wrong logical rows. Use an output shard of [{}, {}].",
+                        output_shard_height,
+                        output_shard_spec.shape[1],
+                        i,
+                        input_shard_height,
+                        input_shard_height,
+                        output_shard_spec.shape[1]);
+                }
+            } else if (memory_layout == TensorMemoryLayout::BLOCK_SHARDED) {
+                // The block-sharded width-concat plan copies output_shard_h rows from each source
+                // shard's row 0 into each output shard (concat_block_sharded_program_factory.cpp:
+                // 273-315), so the output shard height has to identify the same rows as each
+                // input shard's height; otherwise the copy reads the wrong source rows (and, when
+                // the output shard is taller, past the end of the source shard). The concat
+                // dimension (width) is laid out by the column plan and may differ.
+                // A tensor that fits in a single shard is exempt when the rows it copies also fit
+                // inside the source shard, which keeps a partial shard's extra capacity usable.
+                const auto& output_shard_spec = args.output_mem_config.shard_spec().value();
+                const uint32_t output_shard_height = output_shard_spec.shape[0];
+                const uint64_t flat_height = first_input.physical_volume() / first_input.padded_shape()[-1];
+                for (size_t i = 0; i < input_tensors.size(); i++) {
+                    const uint32_t input_shard_height = input_tensors[i].shard_spec().value().shape[0];
+                    const bool single_shard =
+                        flat_height <= output_shard_height && output_shard_height <= input_shard_height;
+                    TT_FATAL(
+                        single_shard || output_shard_height == input_shard_height,
+                        "Block-sharded width concat requires the output shard height to match the "
+                        "input shard heights (output shard is [{}, {}], input {} has shard height "
+                        "{}). Any other output shard height copies the wrong source rows. Use an "
+                        "output shard of [{}, {}].",
+                        output_shard_height,
+                        output_shard_spec.shape[1],
+                        i,
+                        input_shard_height,
+                        input_shard_height,
+                        output_shard_spec.shape[1]);
+                }
+            }
         } else if (is_height_concat(rank, args.dim)) {
             TT_FATAL(
                 memory_layout == TensorMemoryLayout::WIDTH_SHARDED ||
                     memory_layout == TensorMemoryLayout::BLOCK_SHARDED,
                 "Only support height concat on width-sharded or block-sharded tensors.");
+            if (memory_layout == TensorMemoryLayout::BLOCK_SHARDED) {
+                // The block-sharded height-concat plan copies output_shard_w columns from each
+                // source shard's column 0 into each output shard
+                // (concat_block_sharded_program_factory.cpp:320-383), so the output shard width
+                // has to identify the same columns as each input shard's width. The concat
+                // dimension (height) is laid out by the row plan and may differ.
+                // The same single-shard allowance applies: a tensor narrower than a shard can
+                // take an output shard no wider than the source shard.
+                const auto& output_shard_spec = args.output_mem_config.shard_spec().value();
+                const uint32_t output_shard_width = output_shard_spec.shape[1];
+                const uint32_t flat_width = first_input.padded_shape()[-1];
+                for (size_t i = 0; i < input_tensors.size(); i++) {
+                    const uint32_t input_shard_width = input_tensors[i].shard_spec().value().shape[1];
+                    const bool single_shard =
+                        flat_width <= output_shard_width && output_shard_width <= input_shard_width;
+                    TT_FATAL(
+                        single_shard || output_shard_width == input_shard_width,
+                        "Block-sharded height concat requires the output shard width to match the "
+                        "input shard widths (output shard is [{}, {}], input {} has shard width "
+                        "{}). Any other output shard width copies the wrong source columns. Use an "
+                        "output shard of [{}, {}].",
+                        output_shard_spec.shape[0],
+                        output_shard_width,
+                        i,
+                        input_shard_width,
+                        output_shard_spec.shape[0],
+                        input_shard_width);
+                }
+            }
         } else {
             TT_FATAL(false, "Only width or height concat on sharded tensors");
         }
@@ -248,7 +327,8 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
                 // Hal::get_read_alignment is unreachable from TTNN (same limitation noted in
                 // all_gather.cpp), so this is conservative on Quasar.
                 const uint32_t element_size = first_input.element_size();
-                const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+                const uint32_t l1_alignment =
+                    tt::tt_metal::experimental::get_device_properties(*first_input.device()).node_local_mem_alignment();
                 uint32_t prefix_w = 0;
                 for (size_t i = 0; i + 1 < tensor_args.input_tensors.size(); i++) {
                     prefix_w += tensor_args.input_tensors[i].logical_shape()[-1];
@@ -375,33 +455,34 @@ uint32_t calculate_max_tensors_per_concat(
         const auto memory_layout = input_tensors[0].memory_config().memory_layout();
 
         if (memory_layout == TensorMemoryLayout::BLOCK_SHARDED) {
-            // Block-sharded factory uses CB IDs 0..N-1 for inputs and CB 16 for output,
-            // so the hard max is 16 inputs.
+            // Block-sharded concat is capped at 16 inputs. Its kernel compiles one copy of the
+            // copy loop per input (with_input), and at 16 inputs it already takes about 10.7 KB
+            // of NCRISC's 16 KB kernel space with Watcher on, so raising the cap needs a look at
+            // binary size.
             constexpr uint32_t block_sharded_max = 16;
             log_debug(tt::LogOp, "ttnn.concat: Block-sharded concat - max_tensors = {}", block_sharded_max);
             return block_sharded_max;
         }
 
         // Other sharded layouts (height/width) go to ConcatS2SMultiProgramFactory:
-        //   Compile-time: cb_dst_id, page_size, output_stride, num_input_tensors,
-        //                 output_block_stride, block_start, block_count                = 7
-        //   Runtime per input, per RISC: pages_per_stick, num_sticks, write_offset,
-        //                 read_offset, block_stride                                    = 5N
-        // Total 7 + 5N against the 256 the concat kernels are built with.
+        //   Compile-time: page_size, output_stride, output_block_stride, block_start,
+        //                 block_count                                                  = 5
+        //   Runtime arrays per RISC, one element per input: pages_per_stick, num_sticks,
+        //                 write_offset, read_offset, block_stride                      = 5N
+        // Total 5 + 5N against the 256 the concat kernels are built with.
         constexpr uint32_t effective_args_limit = 256;
-        constexpr uint32_t base_args = 7;
+        constexpr uint32_t base_args = 5;
         constexpr uint32_t args_per_tensor = 5;
 
         uint32_t theoretical_max = (effective_args_limit - base_args) / args_per_tensor;
         uint32_t safe_max = static_cast<uint32_t>(theoretical_max * 0.9);
 
-        // Not the binding limit in practice: that factory aliases each input shard as a circular
-        // buffer, indices 0..N-1 with the output at 16, so it asserts above 16 inputs long before
-        // the arg budget runs out. Capping this at 16 to make it batch instead does not help --
-        // the batching path below hands every batch the *final* output_mem_config, whose shard
-        // height is sized for all N inputs, so a 16-input batch is asked for an N-input shard and
-        // fails in TensorSpec. That is why the block-sharded path rejects batching outright. Left
-        // as the arg model it claims to be; the 16-input ceiling reports itself clearly.
+        // Not the binding limit in practice: that factory caps itself at 16 inputs
+        // (max_input_tensors), so it asserts above 16 long before the arg budget runs out. Capping this at 16 to make
+        // it batch instead does not help -- the batching path below hands every batch the *final* output_mem_config,
+        // whose shard height is sized for all N inputs, so a 16-input batch is asked for an N-input shard and fails in
+        // TensorSpec. That is why the block-sharded path rejects batching outright. Left as the arg model it claims to
+        // be; the 16-input ceiling reports itself clearly.
         log_debug(
             tt::LogOp, "ttnn.concat: Sharded concat - theoretical_max = {}, safe_max = {}", theoretical_max, safe_max);
 
@@ -576,14 +657,6 @@ Tensor concat_impl(
         }
         return concat_impl(interleaved_inputs, dim, groups, output_mem_config, sub_core_grids);
     }
-    if (input_tensors[0].layout() == Layout::ROW_MAJOR && normalized_dim == ref_rank - 1) {
-        for (const auto& input_tensor : input_tensors) {
-            TT_FATAL(
-                (input_tensor.padded_shape()[dim] * input_tensor.element_size()) % input_tensor.buffer()->alignment() ==
-                    0,
-                "Current concat implementation requires aligned last dim when concatting on last dim");
-        }
-    }
     // Determine target layout by checking all inputs
     // Start with first input's layout, but may need to fall back to ROW_MAJOR
     Layout target_layout = input_tensors[0].layout();
@@ -614,6 +687,20 @@ Tensor concat_impl(
         }
     }
 
+    // Post-conversion RM width-concat NOC rule: output alignment also counts (writer lands in output pages).
+    if (target_layout == Layout::ROW_MAJOR && normalized_dim == ref_rank - 1) {
+        const uint32_t common_align = rm_width_concat_common_alignment(formatted_tensors, output_mem_config);
+        for (const auto& t : formatted_tensors) {
+            TT_FATAL(
+                (static_cast<uint64_t>(t.padded_shape()[normalized_dim]) * t.element_size()) % common_align == 0,
+                "ttnn.concat: RM width-concat requires every input's last dim to be a multiple of the max buffer "
+                "alignment across inputs and the output (got {} elements, element size {}, max alignment {}).",
+                t.padded_shape()[normalized_dim],
+                t.element_size(),
+                common_align);
+        }
+    }
+
     if (output_mem_config.is_sharded() && target_layout == Layout::ROW_MAJOR &&
         output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         // For width/block-sharded RM output the buffer page width equals the shard width,
@@ -627,6 +714,22 @@ Tensor concat_impl(
         return ttnn::to_memory_config(interleaved_result, output_mem_config, std::nullopt);
     }
     return ttnn::prim::concat(formatted_tensors, dim, groups, output_mem_config, sub_core_grids);
+}
+
+uint32_t rm_width_concat_common_alignment(
+    const std::vector<Tensor>& tensors, const tt::tt_metal::MemoryConfig& output_mem_config) {
+    uint32_t align = 0;
+    for (const auto& t : tensors) {
+        TT_FATAL(
+            t.storage_type() == ttnn::StorageType::DEVICE,
+            "ttnn.concat: expected device storage, got storage type {}",
+            t.storage_type());
+        align = std::max<uint32_t>(align, t.mesh_buffer().alignment());
+    }
+    TT_FATAL(!tensors.empty(), "ttnn.concat: expected at least one input tensor");
+    const uint32_t out_align = tt::tt_metal::experimental::get_device_properties(*tensors.front().device())
+                                   .alignment(output_mem_config.buffer_type());
+    return std::max(align, out_align);
 }
 
 }  // namespace ttnn::operations::data_movement

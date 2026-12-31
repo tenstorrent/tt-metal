@@ -7,8 +7,8 @@
 #include <enchantum/enchantum.hpp>
 #include <cstdint>
 #include <sys/types.h>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include <algorithm>
 #include <array>
@@ -24,23 +24,23 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/float8.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_golden_impls.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/int8.hpp"
 #include "tt_metal/test_utils/uint8.hpp"
@@ -48,10 +48,10 @@
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include <tt-umd/types/arch.hpp>
 #include "impl/data_format/bfloat16_utils.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -131,6 +131,7 @@ static void validate_result(
         .face_c_dim = 16,
         .num_faces = static_cast<int>(test_config.tile_shape_in_faces_r * test_config.tile_shape_in_faces_c),
         .datum_bytes = tt::datum_size(test_config.input_fmt),
+        .num_faces_c_dim = static_cast<int>(test_config.tile_shape_in_faces_c),
     };
 
     std::visit(
@@ -211,8 +212,8 @@ static void validate_result(
 //   - UntilizeType::PACK / DST (compute kernels: pack_untilize (optionally with FAST_UNTILIZE) / dst_untilize)
 //   - TilizeType::UNPACK_A (compute kernel: tilize.cpp, optionally with FAST_TILIZE)
 void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
-    auto& cq = mesh_device.mesh_command_queue();
-    const experimental::NodeCoord node{0, 0};
+    auto& cq = mesh_device.mesh_command_queue(0);
+    const NodeCoord node{0, 0};
 
     const std::uint32_t num_tiles = test_config.num_tiles_r * test_config.num_tiles_c;
     const std::uint32_t input_dram_buffer_size = test_config.input_single_tile_size * num_tiles;
@@ -231,19 +232,19 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
 
     const tt::DataFormat output_buf_format = test_config.output_fmt;
 
-    const experimental::DFBSpecName INPUT_DFB{"input_dfb"};
-    const experimental::DFBSpecName OUTPUT_DFB{"output_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input_dfb"};
+    const DFBSpecName OUTPUT_DFB{"output_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    experimental::DataflowBufferSpec input_dfb_spec{
+    DataflowBufferSpec input_dfb_spec{
         .unique_id = INPUT_DFB,
         .entry_size = test_config.input_single_tile_size,
         .num_entries = num_tiles,
         .data_format_metadata = test_config.input_fmt,
     };
-    experimental::DataflowBufferSpec output_dfb_spec{
+    DataflowBufferSpec output_dfb_spec{
         .unique_id = OUTPUT_DFB,
         .entry_size = test_config.output_single_tile_size,
         .num_entries = num_tiles,
@@ -281,7 +282,7 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
         is_unpack_a_tilize ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_n_2_0.cpp"
                            : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_2_0.cpp";
 
-    experimental::KernelSpec::RuntimeArgSchema reader_schema;
+    KernelSpec::RuntimeArgSchema reader_schema;
     if (is_unpack_a_tilize) {
         reader_schema.runtime_arg_names = {
             "src_addr", "src_dram_bank_id", "num_tiles", "ublock_size_tiles", "reader_only"};
@@ -289,52 +290,52 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
         reader_schema.runtime_arg_names = {"src_addr", "bank_id", "num_tiles"};
     }
 
-    experimental::DataMovementHardwareConfig reader_hw_config;
+    DataMovementHardwareConfig reader_hw_config;
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        reader_hw_config = experimental::DataMovementHardwareConfig{};
+        reader_hw_config = DataMovementHardwareConfig{};
     } else {
-        reader_hw_config = experimental::DataMovementHardwareConfig{
+        reader_hw_config = DataMovementHardwareConfig{
             .config_1xx =
-                experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+                DataMovementHardwareConfig::DataMovement1XXConfig{
                     .processor = tt_metal::DataMovementProcessor::RISCV_1,
                     .noc = tt_metal::NOC::RISCV_1_default,
                 },
         };
     }
-    experimental::KernelSpec reader_spec{
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source = reader_kernel_path,
         .num_threads = 1,
-        .dfb_bindings = {experimental::ProducerOf(INPUT_DFB, "out")},
+        .dfb_bindings = {ProducerOf(INPUT_DFB, "out")},
         .runtime_arg_schema = reader_schema,
         .hw_config = reader_hw_config,
     };
 
-    experimental::DataMovementHardwareConfig writer_hw_config;
+    DataMovementHardwareConfig writer_hw_config;
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        writer_hw_config = experimental::DataMovementHardwareConfig{};
+        writer_hw_config = DataMovementHardwareConfig{};
     } else {
-        writer_hw_config = experimental::DataMovementHardwareConfig{
+        writer_hw_config = DataMovementHardwareConfig{
             .config_1xx =
-                experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+                DataMovementHardwareConfig::DataMovement1XXConfig{
                     .processor = tt_metal::DataMovementProcessor::RISCV_0,
                     .noc = tt_metal::NOC::RISCV_0_default,
                 },
         };
     }
-    experimental::KernelSpec writer_spec{
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUTPUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUTPUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
         .hw_config = writer_hw_config,
     };
 
     std::string compute_kernel;
-    experimental::KernelSpec::CompileTimeArgs compute_cta_bindings = {
+    KernelSpec::CompileTimeArgs compute_cta_bindings = {
         {"per_core_block_cnt", test_config.num_tiles_r},
         {"per_core_block_tile_cnt", test_config.num_tiles_c},
     };
@@ -356,7 +357,7 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
         log_fatal(tt::LogTest, "run_single_core_tilize_program: unsupported config (UNPACK_A_B uses dedicated helper)");
     }
 
-    experimental::KernelSpec::CompilerOptions::Defines compute_defines;
+    KernelSpec::CompilerOptions::Defines compute_defines;
     if (test_config.explicit_untilize_geometry) {
         const auto num_faces = test_config.tile_shape_in_faces_r * test_config.tile_shape_in_faces_c;
         compute_defines.emplace("EXPLICIT_FACE_R_DIM", std::to_string(test_config.face_r_dim));
@@ -370,12 +371,12 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
         compute_defines.emplace("FAST_UNTILIZE", "1");
     }
 
-    experimental::ComputeHardwareConfig compute_hw_config;
-    compute_hw_config = experimental::ComputeHardwareConfig{
+    ComputeHardwareConfig compute_hw_config;
+    compute_hw_config = ComputeHardwareConfig{
         .enable_32_bit_dest = test_config.fp32_dest_acc_en,
         .double_buffer_dest = !test_config.dst_full_sync_en,
     };
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
@@ -384,44 +385,44 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
             {{
                  .dfb_spec_name = INPUT_DFB,
                  .accessor_name = "in",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = OUTPUT_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .compile_time_args = compute_cta_bindings,
         .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "tilize_untilize",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {input_dfb_spec, output_dfb_spec},
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
     std::vector<std::uint32_t> src0_vec = test_config.src0_data.empty()
                                               ? create_arange_vector_of_bfloat16(input_dram_buffer_size, false)
                                               : test_config.src0_data;
     distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/true);
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     if (is_unpack_a_tilize) {
-        params.kernel_run_args.push_back(experimental::ProgramRunArgs::KernelRunArgs{
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"src_addr", dram_buffer_src0_addr},
                  {"src_dram_bank_id", 0u},
@@ -430,19 +431,19 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
                  {"reader_only", 0u}}),
         });
     } else {
-        params.kernel_run_args.push_back(experimental::ProgramRunArgs::KernelRunArgs{
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node, {{"src_addr", dram_buffer_src0_addr}, {"bank_id", 0u}, {"num_tiles", num_tiles}}),
         });
     }
-    params.kernel_run_args.push_back(experimental::ProgramRunArgs::KernelRunArgs{
+    params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
         .kernel = WRITER,
-        .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
             node, {{"dst_addr", dram_buffer_dst_addr}, {"bank_id", 0u}, {"num_tiles", num_tiles}}),
     });
-    params.kernel_run_args.push_back(experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE});
-    experimental::SetProgramRunArgs(program, params);
+    params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE});
+    program.set_program_run_args(params);
 
     LaunchProgram(mesh_device, std::move(program));
 
@@ -456,8 +457,8 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
 // On Quasar, llk_unpack_tilizeA_B is only compatible with the math reduce kernel, not eltwise
 // binary add, so the caller (`TensixComputeUnpackTilizeA_B`) skips on Quasar.
 void run_single_core_unpack_tilizeA_B_program(distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
-    auto& cq = mesh_device.mesh_command_queue();
-    Program program = tt::tt_metal::CreateProgram();
+    auto& cq = mesh_device.mesh_command_queue(0);
+    Program program = tt::tt_metal::CreateProgram(mesh_device);
 
     CoreCoord core = {0, 0};
 
@@ -563,7 +564,7 @@ void run_single_core_unpack_tilizeA_B_program(distributed::MeshDevice& mesh_devi
 // (column-wise max within each tile), producing output tiles with only row 0 populated.
 void run_single_core_unpack_tilizeA_B_reduce_program(
     distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     const std::uint32_t num_tiles_in = test_config.num_tiles_r * test_config.num_tiles_c;
     const std::uint32_t num_tiles_out = num_tiles_in;  // each tile reduced independently, same count as input
@@ -583,53 +584,59 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
     auto out_tensor = MeshTensor::allocate_on_device(
         mesh_device, make_flat_tensor_spec(test_config.output_single_tile_size, num_tiles_out));
 
-    const experimental::DFBSpecName INP_DATA_DFB{"inp_data_dfb"};
-    const experimental::DFBSpecName INP_SCALER_DFB{"inp_scaler_dfb"};
-    const experimental::DFBSpecName OUT_DFB{"out_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
-    const experimental::TensorParamName IN_TENSOR{"in_tensor"};
-    const experimental::TensorParamName OUT_TENSOR{"out_tensor"};
+    const DFBSpecName INP_DATA_DFB{"inp_data_dfb"};
+    const DFBSpecName INP_SCALER_DFB{"inp_scaler_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName IN_TENSOR{"in_tensor"};
+    const TensorParamName OUT_TENSOR{"out_tensor"};
 
-    experimental::DataflowBufferSpec inp_data_dfb_spec{
+    const Tile tile = Tile::from_face_grid(
+        test_config.tile_shape_in_faces_r,
+        test_config.tile_shape_in_faces_c,
+        {test_config.face_r_dim, constants::FACE_WIDTH});
+    DataflowBufferSpec inp_data_dfb_spec{
         .unique_id = INP_DATA_DFB,
         .entry_size = test_config.input_single_tile_size,
-        .num_entries = std::max(2u, test_config.num_tiles_c),
+        .num_entries = test_config.num_tiles_r * test_config.num_tiles_c,
         .data_format_metadata = test_config.input_fmt,
+        .tile_format_metadata = tile,
     };
     const std::uint32_t scaler_tile_size = tt::datum_size(test_config.input_fmt) * 32 * 32;
-    experimental::DataflowBufferSpec inp_scaler_dfb_spec{
+    DataflowBufferSpec inp_scaler_dfb_spec{
         .unique_id = INP_SCALER_DFB,
         .entry_size = scaler_tile_size,
         .num_entries = 2,
         .data_format_metadata = test_config.input_fmt,
     };
-    experimental::DataflowBufferSpec out_dfb_spec{
+    DataflowBufferSpec out_dfb_spec{
         .unique_id = OUT_DFB,
         .entry_size = test_config.output_single_tile_size,
-        .num_entries = std::max(2u, test_config.num_tiles_c),
+        .num_entries = test_config.num_tiles_r * test_config.num_tiles_c,
         .data_format_metadata = test_config.output_fmt,
+        .tile_format_metadata = tile,
     };
 
-    experimental::DataMovementHardwareConfig reader_hw_config;
+    DataMovementHardwareConfig reader_hw_config;
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        reader_hw_config = experimental::DataMovementHardwareConfig{
+        reader_hw_config = DataMovementHardwareConfig{
             .config_2xx =
-                experimental::DataMovementHardwareConfig::DataMovement2XXConfig{
+                DataMovementHardwareConfig::DataMovement2XXConfig{
                     .disable_dfb_implicit_sync_for_all = true,
                 },
         };
     } else {
-        reader_hw_config = experimental::DataMovementHardwareConfig{
+        reader_hw_config = DataMovementHardwareConfig{
             .config_1xx =
-                experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+                DataMovementHardwareConfig::DataMovement1XXConfig{
                     .processor = tt_metal::DataMovementProcessor::RISCV_1,
                     .noc = tt_metal::NOC::RISCV_1_default,
                 },
         };
     }
-    experimental::KernelSpec reader_spec{
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank_2_0.cpp",
         .num_threads = 1,
@@ -638,58 +645,58 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
             {{
                  .dfb_spec_name = INP_DATA_DFB,
                  .accessor_name = "out_data",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP_SCALER_DFB,
                  .accessor_name = "out_scaler",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .tensor_bindings = {{.tensor_parameter_name = IN_TENSOR, .accessor_name = "src_tensor"}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "scaler"}},
         .hw_config = reader_hw_config,
     };
 
-    experimental::DataMovementHardwareConfig writer_hw_config;
+    DataMovementHardwareConfig writer_hw_config;
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        writer_hw_config = experimental::DataMovementHardwareConfig{
+        writer_hw_config = DataMovementHardwareConfig{
             .config_2xx =
-                experimental::DataMovementHardwareConfig::DataMovement2XXConfig{
+                DataMovementHardwareConfig::DataMovement2XXConfig{
                     .disable_dfb_implicit_sync_for_all = true,
                 },
         };
     } else {
-        writer_hw_config = experimental::DataMovementHardwareConfig{
+        writer_hw_config = DataMovementHardwareConfig{
             .config_1xx =
-                experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+                DataMovementHardwareConfig::DataMovement1XXConfig{
                     .processor = tt_metal::DataMovementProcessor::RISCV_0,
                     .noc = tt_metal::NOC::RISCV_0_default,
                 },
         };
     }
-    experimental::KernelSpec writer_spec{
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .tensor_bindings = {{.tensor_parameter_name = OUT_TENSOR, .accessor_name = "dst_tensor"}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
         .hw_config = writer_hw_config,
     };
 
-    experimental::KernelSpec::CompilerOptions::Defines compute_defines = {
+    KernelSpec::CompilerOptions::Defines compute_defines = {
         {"REDUCE_OP", "PoolType::MAX"},
         {"REDUCE_DIM", "ReduceDim::REDUCE_COL"},
     };
 
-    experimental::ComputeHardwareConfig compute_hw_config;
-    compute_hw_config = experimental::ComputeHardwareConfig{
+    ComputeHardwareConfig compute_hw_config;
+    compute_hw_config = ComputeHardwareConfig{
         .enable_32_bit_dest = test_config.fp32_dest_acc_en,
         .double_buffer_dest = !test_config.dst_full_sync_en,
     };
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = "tests/tt_metal/tt_metal/test_kernels/compute/unpack_tilizeA_B_reduce.cpp",
         .num_threads = 1,
@@ -698,33 +705,33 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
             {{
                  .dfb_spec_name = INP_DATA_DFB,
                  .accessor_name = "in_data",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP_SCALER_DFB,
                  .accessor_name = "in_scaler",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = OUT_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .compile_time_args =
             {{"per_core_block_cnt", test_config.num_tiles_r}, {"per_core_block_tile_cnt", test_config.num_tiles_c}},
         .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "unpack_tilizeA_B_reduce",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {inp_data_dfb_spec, inp_scaler_dfb_spec, out_dfb_spec},
@@ -736,7 +743,7 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
     std::vector<std::uint32_t> src0_vec = create_random_vector_of_bfloat16(input_dram_buffer_size, 100, 42);
     slow_dispatch::WriteToBuffer(in_tensor.mesh_buffer(), src0_vec);
@@ -744,24 +751,24 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
     float scaler_f = 1.0f;
     std::vector<std::uint32_t> scaler_tile_vec = create_constant_vector_of_bfloat16(scaler_tile_size, scaler_f);
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node, {{"num_tiles", num_tiles_in}, {"scaler", *reinterpret_cast<std::uint32_t*>(&scaler_f)}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles_out}}),
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles_out}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
     params.tensor_args = {
-        {IN_TENSOR, experimental::ProgramRunArgs::TensorArgument{in_tensor}},
-        {OUT_TENSOR, experimental::ProgramRunArgs::TensorArgument{out_tensor}},
+        {IN_TENSOR, ProgramRunArgs::TensorArgument{in_tensor}},
+        {OUT_TENSOR, ProgramRunArgs::TensorArgument{out_tensor}},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     LaunchProgram(mesh_device, std::move(program));
 
@@ -939,8 +946,8 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_BNarrowTile) {
         const std::uint32_t tile_bytes = tile.get_tile_size(tt::DataFormat::Float16_b);
         for (const auto& [num_tiles_r, num_tiles_c] : {std::pair<std::uint32_t, std::uint32_t>{1, 1}, {2, 4}}) {
             auto& mesh_device = *this->devices_.at(0);
-            auto& cq = mesh_device.mesh_command_queue();
-            Program program = CreateProgram();
+            auto& cq = mesh_device.mesh_command_queue(0);
+            Program program = CreateProgram(*this->devices_[0]);
             const CoreCoord core = {0, 0};
             const std::uint32_t num_tiles = num_tiles_r * num_tiles_c;
             const std::uint32_t buffer_bytes = num_tiles * tile_bytes;
@@ -1024,8 +1031,9 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_BNarrowTile) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_B) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        GTEST_SKIP() << "tilizeA_B + eltwise binary is not supported on Quasar";
+    const auto arch = MetalContext::instance().get_cluster().arch();
+    if (arch == ARCH::QUASAR || arch == ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "tilizeA_B + eltwise binary is not supported on Quasar/Blackhole";
     }
     for (bool dst_full_sync_en : {true, false}) {
         unit_tests::compute::tilize::TestConfig test_config = {
@@ -1058,23 +1066,34 @@ static void run_quasar_tilize_untilize_test(
     std::array<std::uint32_t, 2> tile_shape_in_faces = {2, 2},
     std::uint32_t face_r_dim = tt::constants::FACE_HEIGHT,
     bool tilize_cross_tile_rows = false,
-    bool unpack_to_dest = false) {
+    bool unpack_to_dest = false,
+    bool narrow_row = false) {
     bool is_tilize = (mode == QuasarTestMode::TILIZE);
+    ASSERT_TRUE(!narrow_row || mode == QuasarTestMode::UNTILIZE_DST)
+        << "narrow_row is wired only into dst_untilize.cpp";
 
-    auto& cq = mesh_device.mesh_command_queue();
-    const experimental::NodeCoord node{0, 0};
+    auto& cq = mesh_device.mesh_command_queue(0);
+    const NodeCoord node{0, 0};
 
     constexpr std::uint32_t face_c_dim = tt::constants::FACE_WIDTH;
     const std::uint32_t num_faces = tile_shape_in_faces[0] * tile_shape_in_faces[1];
     const bool tiny_tile = (tile_shape_in_faces != std::array<std::uint32_t, 2>{2, 2} || face_r_dim != 16);
 
-    bool is_8bit_integer = (input_data_format == tt::DataFormat::Int8 || input_data_format == tt::DataFormat::UInt8);
+    // An 8-bit integer input is promoted to a 32-bit word in dest, so the golden needs expanding
+    // only when the pack writes that word out. A pack back down to 8 bits stays byte-packed.
+    const bool promotes_8bit_to_dest_width =
+        (input_data_format == tt::DataFormat::Int8 || input_data_format == tt::DataFormat::UInt8) &&
+        output_data_format == tt::DataFormat::Int32;
     std::uint32_t num_tiles = num_tiles_r * num_tiles_c;
     std::uint32_t input_single_tile_size = tt::tile_size(input_data_format);
     std::uint32_t output_single_tile_size = tt::tile_size(output_data_format);
     if (tiny_tile) {
         input_single_tile_size = tt::datum_size(input_data_format) * num_faces * face_r_dim * face_c_dim;
         output_single_tile_size = tt::datum_size(output_data_format) * num_faces * face_r_dim * face_c_dim;
+    }
+    if (narrow_row) {
+        // A narrow row keeps only the first face column of each tile, so an output DFB entry holds one face column.
+        output_single_tile_size /= tile_shape_in_faces[1];
     }
     std::uint32_t src_dram_buffer_size = input_single_tile_size * num_tiles;
     std::uint32_t dst_dram_buffer_size = output_single_tile_size * num_tiles;
@@ -1092,21 +1111,23 @@ static void run_quasar_tilize_untilize_test(
 
     // tilize_across_tile_rows.cpp waits/reserves the whole block at once instead of streaming
     // per tile-row, so the DFBs must hold all tiles.
-    std::uint32_t dfb_num_entries = tilize_cross_tile_rows ? num_tiles : std::max(2u, num_tiles_c);
+    // A narrow row holds every tile row too, so each reserve starts at a new wr_entry_idx (r * num_tiles_c) and the
+    // pack's DFB-entry offset is exercised past entry 0.
+    std::uint32_t dfb_num_entries = (tilize_cross_tile_rows || narrow_row) ? num_tiles : std::max(2u, num_tiles_c);
 
-    const experimental::DFBSpecName INPUT_DFB{"input_dfb"};
-    const experimental::DFBSpecName OUTPUT_DFB{"output_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input_dfb"};
+    const DFBSpecName OUTPUT_DFB{"output_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    experimental::DataflowBufferSpec input_dfb_spec{
+    DataflowBufferSpec input_dfb_spec{
         .unique_id = INPUT_DFB,
         .entry_size = input_single_tile_size,
         .num_entries = dfb_num_entries,
         .data_format_metadata = input_data_format,
     };
-    experimental::DataflowBufferSpec output_dfb_spec{
+    DataflowBufferSpec output_dfb_spec{
         .unique_id = OUTPUT_DFB,
         .entry_size = output_single_tile_size,
         .num_entries = dfb_num_entries,
@@ -1119,30 +1140,30 @@ static void run_quasar_tilize_untilize_test(
         output_dfb_spec.tile_format_metadata = tile;
     }
 
-    experimental::KernelSpec reader_spec{
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ProducerOf(INPUT_DFB, "out")},
+        .dfb_bindings = {ProducerOf(INPUT_DFB, "out")},
         .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = DataMovementHardwareConfig{},
     };
 
-    experimental::KernelSpec writer_spec{
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUTPUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUTPUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = DataMovementHardwareConfig{},
     };
 
     std::string compute_kernel;
-    experimental::KernelSpec::CompileTimeArgs compute_cta_bindings;
+    KernelSpec::CompileTimeArgs compute_cta_bindings;
     switch (mode) {
         case QuasarTestMode::TILIZE:
             compute_kernel = tilize_cross_tile_rows
@@ -1170,49 +1191,54 @@ static void run_quasar_tilize_untilize_test(
         }
     }
 
-    experimental::ComputeHardwareConfig compute_hw_config;
-    compute_hw_config = experimental::ComputeHardwareConfig{
+    ComputeHardwareConfig compute_hw_config;
+    compute_hw_config = ComputeHardwareConfig{
         .enable_32_bit_dest = fp32_dest_acc_en,
         .double_buffer_dest = !dst_full_sync_en,
     };
     if (unpack_to_dest) {
         compute_hw_config.unpack_modes = {{INPUT_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
     }
-    experimental::KernelSpec compute_spec{
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (narrow_row) {
+        compute_defines.emplace("DST_UNTILIZE_NARROW_ROW", "1");
+    }
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = INPUT_DFB,
                  .accessor_name = "in",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = OUTPUT_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .compile_time_args = compute_cta_bindings,
         .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "quasar_tilize_untilize",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {input_dfb_spec, output_dfb_spec},
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
     std::vector<std::uint32_t> src_vec;
     if (input_data_format == tt::DataFormat::Int8) {
@@ -1224,15 +1250,17 @@ static void run_quasar_tilize_untilize_test(
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
             src_vec[i] = (static_cast<std::uint32_t>((2 * i) + 1) << 16) | static_cast<std::uint32_t>(2 * i);
         }
-    } else if (is_tilize && input_data_format == tt::DataFormat::Float32) {
+    } else if (input_data_format == tt::DataFormat::Float32) {
         src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
             src_vec[i] = std::bit_cast<std::uint32_t>(static_cast<float>(i));
         }
-    } else if (is_tilize && input_data_format == tt::DataFormat::Int32) {
+    } else if (input_data_format == tt::DataFormat::Int32) {
         src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
-            src_vec[i] = i;
+            // Unique per datum with the upper halfword set too (bit 31 stays clear), so a DEST path that dropped the
+            // high bits would fail the bit-exact compare.
+            src_vec[i] = i * 0x00010001u;
         }
     } else {
         src_vec = create_arange_vector_of_bfloat16(src_dram_buffer_size, false);
@@ -1245,29 +1273,29 @@ static void run_quasar_tilize_untilize_test(
     const std::uint32_t src_tile_stride_bytes = src_dram_buffer_size / num_tiles;
     const std::uint32_t dst_tile_stride_bytes = dst_dram_buffer_size / num_tiles;
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"src_addr", dram_buffer_src_addr},
                  {"src_bank_id", 0u},
                  {"num_tiles", num_tiles},
                  {"dram_page_stride", src_tile_stride_bytes}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"dst_addr", dram_buffer_dst_addr},
                  {"dst_bank_id", 0u},
                  {"num_tiles", num_tiles},
                  {"dram_page_stride", dst_tile_stride_bytes}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     LaunchProgram(mesh_device, std::move(program));
 
@@ -1281,11 +1309,12 @@ static void run_quasar_tilize_untilize_test(
         .face_c_dim = static_cast<int>(face_c_dim),
         .num_faces = static_cast<int>(num_faces),
         .tiny_tile = tiny_tile,
-        .datum_bytes = tt::datum_size(input_data_format)};
+        .datum_bytes = tt::datum_size(input_data_format),
+        .num_faces_c_dim = static_cast<int>(tile_shape_in_faces[1])};
     auto golden = is_tilize ? ::unit_tests::compute::gold_standard_tilize(src_vec, golden_config)
                             : ::unit_tests::compute::gold_standard_untilize(src_vec, golden_config);
 
-    if (is_8bit_integer) {
+    if (promotes_8bit_to_dest_width) {
         // Int8/UInt8 in dest is promoted to Int32. Expand each byte to a uint32_t word.
         // Hardware uses sign-magnitude representation for Int8:
         //   bit 31 = sign (MSB of the byte), bits [6:0] = magnitude (lower 7 bits of the byte)
@@ -1313,6 +1342,20 @@ static void run_quasar_tilize_untilize_test(
         for (auto i = 0; i < golden_unpacked.size(); i++) {
             golden[i] = std::bit_cast<std::uint32_t>(static_cast<float>(golden_unpacked[i]));
         }
+    }
+
+    if (narrow_row) {
+        // Keep the first face column of every tile in each untilized row.
+        const std::size_t num_rows = static_cast<std::size_t>(num_tiles_r) * tile_shape_in_faces[0] * face_r_dim;
+        const std::size_t tile_row_words = golden.size() / (num_rows * num_tiles_c);
+        const std::size_t face_row_words = tile_row_words / tile_shape_in_faces[1];
+        std::vector<std::uint32_t> golden_narrow;
+        golden_narrow.reserve(num_rows * num_tiles_c * face_row_words);
+        for (std::size_t segment = 0; segment < num_rows * num_tiles_c; segment++) {
+            const auto first = golden.begin() + static_cast<std::ptrdiff_t>(segment * tile_row_words);
+            golden_narrow.insert(golden_narrow.end(), first, first + static_cast<std::ptrdiff_t>(face_row_words));
+        }
+        golden = std::move(golden_narrow);
     }
 
     ASSERT_EQ(golden.size(), result_vec.size());
@@ -1380,13 +1423,43 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDst) {
     }
 }
 
-// Pack Untilize tiny tile (1x32, 2x32) via pack_untilize_block (unpack in the loop).
-// {faces_r, faces_c, face_r_dim}: 1x32 = {1, 2, 1}, 2x32 = {1, 2, 2}.
+// Pack Untilize Dst narrow row: only the first face column of each tile, through pack_untilize_dest_init /
+// pack_untilize_dest with narrow_row and row_num_datums = FACE_C_DIM. The output DFB holds every tile row, so the pack
+// lands at a nonzero wr_entry_idx from the second tile row on, and {2, 10} also packs column blocks past block 0.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstNarrowRow) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            for (bool fp32_dest_acc_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE_DST,
+                    dst_full_sync_en,
+                    fp32_dest_acc_en,
+                    tt::DataFormat::Float16_b,
+                    fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/false,
+                    /*narrow_row=*/true);
+            }
+        }
+    }
+}
+
+// {faces_r, faces_c, face_r_dim}: 1x32..16x32, 16x16, 32x16.
+static const std::vector<std::array<std::uint32_t, 3>> QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES = {
+    {1, 2, 1}, {1, 2, 2}, {1, 2, 4}, {1, 2, 8}, {1, 2, 16}, {1, 1, 16}, {2, 1, 16}};
+
+// Pack Untilize tiny tile via pack_untilize_block (unpack in the loop).
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeTinyTile) {
     std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {2, 2}};
-    std::vector<std::array<std::uint32_t, 3>> geometries = {{1, 2, 1}, {1, 2, 2}};
+    const auto& geometries = QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES;
     for (auto& cfg : test_configs) {
-        for (auto& geo : geometries) {
+        for (const auto& geo : geometries) {
             for (bool dst_full_sync_en : {true, false}) {
                 run_quasar_tilize_untilize_test(
                     this->device(),
@@ -1404,13 +1477,12 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeTinyTile) 
     }
 }
 
-// Pack Untilize Dst tiny tile (1x32, 2x32): tiles pre-loaded into dest via copy_tile.
-// {faces_r, faces_c, face_r_dim}: 1x32 = {1, 2, 1}, 2x32 = {1, 2, 2}.
+// Pack Untilize Dst tiny tile: tiles pre-loaded into dest via copy_tile.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstTinyTile) {
     std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {2, 2}};
-    std::vector<std::array<std::uint32_t, 3>> geometries = {{1, 2, 1}, {1, 2, 2}};
+    const auto& geometries = QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES;
     for (auto& cfg : test_configs) {
-        for (auto& geo : geometries) {
+        for (const auto& geo : geometries) {
             for (bool dst_full_sync_en : {true, false}) {
                 run_quasar_tilize_untilize_test(
                     this->device(),
@@ -1554,22 +1626,26 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileCr
 
 // Quasar Unpack TilizeA_B (tilize + reduce col max)
 // Quasar's unpack_tilizeA_B is only compatible with the reduce math kernel.
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_QuasarComputeUnpackTilizeA_B) {
-    for (bool dst_full_sync_en : {true, false}) {
-        for (bool fp32_dest_acc_en : {true, false}) {
-            for (tt::DataFormat input_data_format : {tt::DataFormat::Float16_b}) {
-                std::uint32_t tile_size = tt::tile_size(input_data_format);
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeA_B) {
+    std::vector<std::array<std::uint32_t, 3>> geometries = {
+        {2, 2, 16}, {2, 1, 16}, {1, 2, 16}, {1, 1, 16}, {1, 2, 8}, {1, 2, 4}, {1, 2, 2}, {1, 2, 1}};
+    tt::DataFormat input_data_format = tt::DataFormat::Float16_b;
+    for (auto& [faces_r, faces_c, face_r_dim] : geometries) {
+        std::uint32_t tile_datums = faces_r * faces_c * face_r_dim * tt::constants::FACE_WIDTH;
+        for (bool dst_full_sync_en : {true, false}) {
+            for (bool fp32_dest_acc_en : {true, false}) {
                 tt::DataFormat output_data_format =
                     fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-                std::uint32_t output_tile_size = tt::tile_size(output_data_format);
                 unit_tests::compute::tilize::TestConfig test_config = {
                     .dst_full_sync_en = dst_full_sync_en,
                     .fp32_dest_acc_en = fp32_dest_acc_en,
-                    .input_single_tile_size = tile_size,
-                    .output_single_tile_size = output_tile_size,
+                    .input_single_tile_size = tt::datum_size(input_data_format) * tile_datums,
+                    .output_single_tile_size = tt::datum_size(output_data_format) * tile_datums,
                     .num_tiles_r = 2,
                     .num_tiles_c = 10,
+                    .tile_shape_in_faces_r = faces_r,
+                    .tile_shape_in_faces_c = faces_c,
+                    .face_r_dim = face_r_dim,
                     .tilize_type = unit_tests::compute::tilize::TilizeType::UNPACK_A_B,
                     .input_fmt = input_data_format,
                     .output_fmt = output_data_format,
@@ -1617,32 +1693,283 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstInt32) 
     }
 }
 
+// Pack Untilize Int8 -> Int8, which no other test in this file exercises. Random byte stimuli keep
+// every datum distinct, so a pack that stopped short of the full tile or stepped the wrong face row
+// cannot pass on fill bytes alone.
+//
+// This runs on a 16-bit Dest, where the Dest datum is the Int8 itself. QuasarComputePackUntilizeInt8Dest32
+// covers the 32-bit Dest.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeInt8) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                cfg[0],
+                cfg[1],
+                QuasarTestMode::UNTILIZE,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/false,
+                tt::DataFormat::Int8,
+                /*output_data_format=*/tt::DataFormat::Int8);
+        }
+    }
+}
+
+// Pack Untilize Dst Int8 -> Int8 (tiles pre-loaded into dest via copy_tile)
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstInt8) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                cfg[0],
+                cfg[1],
+                QuasarTestMode::UNTILIZE_DST,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/false,
+                tt::DataFormat::Int8,
+                /*output_data_format=*/tt::DataFormat::Int8);
+        }
+    }
+}
+
+// Int8 output on the strided pack path, over the geometries a tiny tile actually runs.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeTinyTileInt8) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {2, 2}};
+    const auto& geometries = QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES;
+    for (auto& cfg : test_configs) {
+        for (const auto& geo : geometries) {
+            for (bool dst_full_sync_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE,
+                    dst_full_sync_en,
+                    /*fp32_dest_acc_en=*/false,
+                    tt::DataFormat::Int8,
+                    tt::DataFormat::Int8,
+                    /*tile_shape_in_faces=*/{geo[0], geo[1]},
+                    /*face_r_dim=*/geo[2]);
+            }
+        }
+    }
+}
+
+// Pack Untilize Dst tiny tile, Int8 output: tiles pre-loaded into dest via copy_tile.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstTinyTileInt8) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {2, 2}};
+    const auto& geometries = QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES;
+    for (auto& cfg : test_configs) {
+        for (const auto& geo : geometries) {
+            for (bool dst_full_sync_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE_DST,
+                    dst_full_sync_en,
+                    /*fp32_dest_acc_en=*/false,
+                    tt::DataFormat::Int8,
+                    tt::DataFormat::Int8,
+                    /*tile_shape_in_faces=*/{geo[0], geo[1]},
+                    /*face_r_dim=*/geo[2]);
+            }
+        }
+    }
+}
+
+// Int8 out of a 32-bit Dest, which is the configuration a quantized model runs: the Dest datum is a
+// sign-magnitude word, so pack_src names Int32 and the packer gasket narrows back to Int8 at L1.
+// The round trip is lossless, so the golden is the plain untilize golden.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeInt8Dest32) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                cfg[0],
+                cfg[1],
+                QuasarTestMode::UNTILIZE,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/true,
+                tt::DataFormat::Int8,
+                /*output_data_format=*/tt::DataFormat::Int8);
+        }
+    }
+}
+
+// Pack Untilize Dst Int8 -> Int8 out of a 32-bit Dest (tiles pre-loaded into dest via copy_tile).
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstInt8Dest32) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                cfg[0],
+                cfg[1],
+                QuasarTestMode::UNTILIZE_DST,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/true,
+                tt::DataFormat::Int8,
+                /*output_data_format=*/tt::DataFormat::Int8);
+        }
+    }
+}
+
+// The strided pack path at 32-bit Dest, which a quantized deformable-attention kernel writes its
+// output with. It is the only case here where the packer's input and output datum widths differ,
+// and each side's stride is scaled by a hardware-derived bytes-per-datum.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeTinyTileInt8Dest32) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {2, 2}};
+    const auto& geometries = QUASAR_PACK_UNTILIZE_TINY_TILE_GEOMETRIES;
+    for (auto& cfg : test_configs) {
+        for (const auto& geo : geometries) {
+            for (bool dst_full_sync_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE,
+                    dst_full_sync_en,
+                    /*fp32_dest_acc_en=*/true,
+                    tt::DataFormat::Int8,
+                    tt::DataFormat::Int8,
+                    /*tile_shape_in_faces=*/{geo[0], geo[1]},
+                    /*face_r_dim=*/geo[2]);
+            }
+        }
+    }
+}
+
+// UInt8 takes the same Int32 pack_src: Dest has no unsigned 32-bit format, so the byte rides in the
+// magnitude of a signed word with the sign clear.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeUInt8Dest32) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                cfg[0],
+                cfg[1],
+                QuasarTestMode::UNTILIZE,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/true,
+                tt::DataFormat::UInt8,
+                /*output_data_format=*/tt::DataFormat::UInt8);
+        }
+    }
+}
+
+// Pack untilize with the input unpacked straight into DEST (UnpackToDestEn): the FLOAT32 / INT32 untilize path on
+// Quasar (#62275), plus Float16_b into a 16-bit DEST as in the tilize-to-dest sweep. Each block row is one DEST
+// section on all three threads; {2, 10} splits a row into 2-tile blocks.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeToDest) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            for (tt::DataFormat input_data_format :
+                 {tt::DataFormat::Float32, tt::DataFormat::Int32, tt::DataFormat::Float16_b}) {
+                const bool fp32_dest_acc_en = input_data_format != tt::DataFormat::Float16_b;
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE,
+                    dst_full_sync_en,
+                    fp32_dest_acc_en,
+                    input_data_format,
+                    input_data_format,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/true);
+            }
+        }
+    }
+}
+
+// Tilize-to-dest then pack-untilize-to-dest on the same device, as the fp32 tilize -> untilize round trip runs them:
+// checks the untilize leg right after a tilize program has run on the core (unpacker counter leftovers).
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeTilizeThenPackUntilizeToDest) {
+    for (bool dst_full_sync_en : {false, true}) {
+        for (tt::DataFormat input_data_format : {tt::DataFormat::Float32, tt::DataFormat::Int32}) {
+            for (QuasarTestMode mode : {QuasarTestMode::TILIZE, QuasarTestMode::UNTILIZE}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    /*num_tiles_r=*/2,
+                    /*num_tiles_c=*/4,
+                    mode,
+                    dst_full_sync_en,
+                    /*fp32_dest_acc_en=*/true,
+                    input_data_format,
+                    input_data_format,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/true);
+            }
+        }
+    }
+}
+
+// Regular unpack-to-dest (copy_tile in tile_regs_acquire / commit) then pack_untilize_dest on the tiles it placed,
+// for 32-bit inputs (dst_untilize.cpp with UnpackToDestEn).
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstToDest) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            for (tt::DataFormat input_data_format : {tt::DataFormat::Float32, tt::DataFormat::Int32}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE_DST,
+                    dst_full_sync_en,
+                    /*fp32_dest_acc_en=*/true,
+                    input_data_format,
+                    input_data_format,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/true);
+            }
+        }
+    }
+}
+
 // Quasar fast untilize: no dedicated fast-untilize LLK on Quasar, so fast_untilize_* (api/compute/experimental/
 // fast_untilize.h) forwards to the plain pack_untilize path -- this exercises that forwarding on real Quasar
 // single-card CI.
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_QuasarComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastUntilize) {
+    // {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the non-Blackhole fallback
+    // splits the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks
+    // (32-bit full sync), or one 16-tile block (16-bit full sync).
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+            }
+        }
     }
 }
 
 // Quasar fast tilize: no dedicated fast-tilize LLK on Quasar, so fast_tilize_* forwards to the plain
 // unpack_tilize path (tilize.h) -- this exercises that forwarding on real Quasar single-card CI.
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_QuasarComputeFastTilize) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
     vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
     for (auto num_tile : num_tiles) {
         for (bool fp32_dest_acc_en : {false}) {
@@ -1708,24 +2035,32 @@ TEST_F(LLKMeshDeviceFixture, TensixComputePackUntilizeDst) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+    // Wormhole: {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the fallback splits
+    // the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks (32-bit
+    // full sync), or one 16-tile block (16-bit full sync). Blackhole packs them on its native fast-untilize path.
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+            }
+        }
     }
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, TensixComputePackUntilizeFp8e4m3) {
+// disabled due to non-deterministic failures: tenstorrent/tt-metal#63295
+TEST_F(LLKBlackholeSingleCardFixture, DISABLED_TensixComputePackUntilizeFp8e4m3) {
     vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 2}, {2, 1}, {1, 4}, {2, 2}, {4, 1}};
     for (auto num_tile : num_tiles) {
         for (bool dst_full_sync_en : {true, false}) {
@@ -1880,104 +2215,5 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixCustomPackUntilizeExplicitGeometry) 
         }
     }
 }
-
-// ============================================================================
-// Id-free (2.0) tilize / pack_untilize / pack_untilize_dest, validated against the gold_standard_tilize /
-// gold_standard_untilize host goldens (exact, bitwise), not a legacy kernel. Single Float16_b tile. Runs on
-// Blackhole (BH-only API). tilize: row-major c_0 -> tiled c_16; (pack_)untilize: tiled c_0 -> row-major c_16.
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixTilizeIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/tilize_2_0.cpp");
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_tilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_2_0.cpp");
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeDestIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 1;
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_dest_2_0.cpp");
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-// Id-free (2.0) pack_untilize with block_ct_dim = 4 (> 1). This executes pack_untilize_block4_2_0.cpp -- the
-// only 2.0 kernel exercising the block>1 window: it reads 4 tiled input tiles in ONE pack_untilize_block<4,4>
-// call at in.l1_address + c * tile_stride_words(...) and writes one row-major row 4 tiles wide at the
-// full_ct_dim * tile_stride_words(...) output stride. Validated against gold_standard_untilize for a 1x4 tile
-// block (exact). (The partial block-float per-tile stride is covered separately by the copy_block Bfp8 partial-
-// tile test in test_copy_block_matmul_partials.cpp.)
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeBlock4IdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 4;  // one 1x4 pack_untilize_block<4,4> window
-    auto src = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_untilize_block4_2_0.cpp",
-        /*cb_depth_tiles=*/num_tiles);
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 4, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto golden = ::unit_tests::compute::gold_standard_untilize(src, config);
-    EXPECT_EQ(golden, result);
-}
-
-// NOTE: no distinguishing test for tilize_block's restored input_tile_index / output_tile_index params.
-// The restored parameters default to 0, in which case tile_index folds to `t` and the generated code is
-// byte-identical to before (covered by TensixTilizeIdFreeGolden above). Observing a NONZERO index cleanly
-// would require a block-configured, wide row-major tilize harness: column-tile b of an N-wide row-major
-// input sits at a b*TILE_WIDTH offset with an N*TILE_WIDTH per-row stride, which only tilizes correctly when
-// the unpack MOP is configured for block=N (as legacy's single llk_unpack_tilize_block(base, block, index)
-// call is). The id-free tilize_block uses a per-tile llk_unpack_tilize loop with block=1 init, so an
-// input_tile_index-addressed nonzero column tile reads the input as contiguous standalone tiles instead of a
-// wide block and cannot match gold_standard_tilize. The restored params are correct-for-parity but not
-// cleanly device-observable via this path (same resolution as the D0/D1/Copilot#2 unobservable fixes).
 
 }  // namespace tt::tt_metal

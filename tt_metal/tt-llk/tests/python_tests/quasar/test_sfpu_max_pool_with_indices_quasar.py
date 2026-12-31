@@ -23,7 +23,9 @@ from helpers.param_config import (
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -179,24 +181,29 @@ def _row0(result, row_major, data_format):
     return untilize_block(tile, data_format, _TILE_DIMS).reshape(32, 32)[0]
 
 
+_FORMAT_VARIANTS = [
+    fmt_variant
+    for fmt_variant in generate_quasar_sfpu_format_variants(
+        None, input_output_formats([DataFormat.Float16_b, DataFormat.Float32])
+    )
+    if fmt_variant.unpack_to_dest
+]
+
+
 @pytest.mark.quasar
 @parametrize(
-    formats_dest_acc=[
-        fmt_variant
-        for fmt_variant in generate_quasar_sfpu_format_variants(
-            None, input_output_formats([DataFormat.Float16_b, DataFormat.Float32])
-        )
-        if fmt_variant.unpack_to_dest
-    ],
+    **quasar_sfpu_variant_axes(_FORMAT_VARIANTS),
     variant=_VARIANTS,
 )
-def test_sfpu_max_pool_with_indices_quasar(formats_dest_acc, variant):
+def test_sfpu_max_pool_with_indices_quasar(formats, dest_acc, unpack_to_dest, variant):
     """max_pool_with_indices over every layout / row-count / accumulate path, Float16_b and
     Float32, checking every tile the kernel writes."""
+    format_variant = select_quasar_sfpu_variant(
+        _FORMAT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     build, chunk, (values_idx, indices_idx, checked_idx) = variant
     folds = build.accumulate and chunk > 0
 
-    formats = formats_dest_acc.formats
     fmt = formats.input_format
     torch_format = format_dict[fmt]
 
@@ -229,6 +236,7 @@ def test_sfpu_max_pool_with_indices_quasar(formats_dest_acc, variant):
             "test_name": _CPP_SOURCE,
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MAX_POOL_WITH_INDICES(
                     build.num_rows, build.row_major, build.accumulate
                 ),
@@ -242,7 +250,6 @@ def test_sfpu_max_pool_with_indices_quasar(formats_dest_acc, variant):
                 TEST_FACE_DIMS(),
                 SFPU_TILE_INDICES(values_idx, indices_idx, checked_idx),
                 MAX_POOL_CHUNK(chunk),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 buffer_A,
@@ -257,10 +264,10 @@ def test_sfpu_max_pool_with_indices_quasar(formats_dest_acc, variant):
                 sfpu=True,
             ),
             "unpack_to_dest": True,
-            "dest_acc": formats_dest_acc.dest_acc,
+            "dest_acc": format_variant.dest_acc,
         },
     )
-    formats_dest_acc.apply_formats(configuration.formats_config)
+    format_variant.apply_formats(configuration.formats_config)
 
     result = configuration.run().result
     assert len(result) == MAX_TILE_ELEMENTS
@@ -282,7 +289,7 @@ def test_sfpu_max_pool_with_indices_quasar(formats_dest_acc, variant):
 
     desc = (
         f"{build}, chunk={chunk}, format={fmt}->{formats.output_format}, "
-        f"dest_acc={formats_dest_acc.dest_acc}, tiles=({values_idx}, {indices_idx}), "
+        f"dest_acc={format_variant.dest_acc}, tiles=({values_idx}, {indices_idx}), "
         f"checked={checked_idx}"
     )
     # The running-values tile sits at values_idx + 1 only when accumulating; otherwise TILE

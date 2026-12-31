@@ -48,7 +48,7 @@ Tensor full_float_impl(
 
 Tensor full_int_impl(
     const ttsl::SmallVector<uint32_t>& shape,
-    const int fill_value,
+    const int64_t fill_value,
     const std::optional<DataType>& dtype,
     const std::optional<Layout>& layout,
     const std::optional<MeshDevice*> device,
@@ -76,7 +76,7 @@ void bind_full(nb::module_& mod) {
             layout (ttnn.Layout, optional): The layout of the tensor. Defaults to `None`.
             device (ttnn.Device | ttnn.MeshDevice, optional): The device on which the tensor will be allocated. Defaults to `None`.
             memory_config (ttnn.MemoryConfig, optional): The memory configuration of the tensor. Defaults to `None`.
-            output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
+            optional_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: A filled tensor of specified shape and value.
@@ -236,7 +236,7 @@ Tensor full_like_float_impl(
 
 Tensor full_like_int_impl(
     const ttnn::Tensor& tensor,
-    const int fill_value,
+    const int64_t fill_value,
     const std::optional<DataType>& dtype,
     const std::optional<Layout>& layout,
     const std::optional<MeshDevice*> device,
@@ -258,7 +258,7 @@ void bind_full_like(nb::module_& mod) {
             layout (ttnn.Layout, optional): The layout of the tensor. Defaults to the input tensor's layout.
             device (ttnn.Device | ttnn.MeshDevice, optional): The device on which the tensor will be allocated. Defaults to the input tensor's device.
             memory_config (ttnn.MemoryConfig, optional): The memory configuration of the tensor. Defaults to the input tensor's memory config.
-            output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
+            optional_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: A filled tensor.
@@ -323,7 +323,7 @@ void bind_zeros_like(nb::module_& mod) {
             layout (ttnn.Layout, optional): The layout of the tensor. Defaults to the input tensor's layout.
             device (ttnn.Device | ttnn.MeshDevice, optional): The device on which the tensor will be allocated. Defaults to the input tensor's device.
             memory_config (ttnn.MemoryConfig, optional): The memory configuration of the tensor. Defaults to the input tensor's memory config.
-            output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
+            optional_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: A tensor filled with 0.0.
@@ -377,7 +377,7 @@ void bind_ones_like(nb::module_& mod) {
             layout (ttnn.Layout, optional): The layout of the tensor. Defaults to the input tensor's layout.
             device (ttnn.Device | ttnn.MeshDevice, optional): The device on which the tensor will be allocated. Defaults to the input tensor's device.
             memory_config (ttnn.MemoryConfig, optional): The memory configuration of the tensor. Defaults to the input tensor's memory config.
-            output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
+            optional_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: A tensor filled with 1.0.
@@ -631,6 +631,14 @@ Tensor from_buffer_impl(
                 "prefill ops for now; host-side construction via from_buffer is not supported.");
         case DataType::BFLOAT8_B:
         case DataType::BFLOAT4_B:
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2:
         case DataType::INVALID: {
             TT_THROW("Unreachable");
         }

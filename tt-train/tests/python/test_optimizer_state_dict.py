@@ -43,9 +43,9 @@ optimizer subclass.
    Pre-fix this throws; post-fix it must succeed.
 3. ``test_set_state_dict_after_steps_inprocess_roundtrip`` (parametrized)
    -- runs the same round-trip with a non-zero ``m_steps`` for every
-   Python-bound optimizer (AdamW, AdamWFullPrecision, SGD, MuonComposite,
-   NoOp). A regression in the binding wrapper would surface as a uniform
-   failure across this matrix.
+   Python-bound optimizer (AdamW, SGD, MuonComposite, NoOp). A regression
+   in the binding wrapper would surface as a uniform failure across this
+   matrix.
 """
 
 import numpy as np
@@ -85,13 +85,6 @@ def _make_optimizer(name: str, params: "ttml.NamedParameters") -> "ttml.optimize
 
     Deliberately excluded:
 
-    * ``RemoteOptimizer`` -- bound to Python (``nb_optimizers.cpp:83``) but
-      its constructor calls
-      ``autograd::ctx().get_distributed_context()->create_sub_context(...)``
-      (see ``remote_optimizer.cpp:27``), which requires a live distributed
-      context. The fix in ``OptimizerBase::set_state_dict``'s wrapper still
-      applies to ``RemoteOptimizer`` via virtual dispatch -- there's just no
-      way to construct one here to verify it.
     * ``SGDComposite``, ``AdamWComposite``, ``MorehAdamW`` -- defined in C++
       under ``tt-train/sources/ttml/optimizers/`` but **not** bound to
       Python. No Python entry point exists, so the variant-routing bug
@@ -103,11 +96,6 @@ def _make_optimizer(name: str, params: "ttml.NamedParameters") -> "ttml.optimize
     if name == "AdamW":
         cfg = ttml.optimizers.AdamWConfig.make(lr=1e-3, beta1=0.9, beta2=0.999, epsilon=1e-8, weight_decay=0.0)
         return ttml.optimizers.AdamW(params, cfg)
-    if name == "AdamWFullPrecision":
-        cfg = ttml.optimizers.AdamWFullPrecisionConfig.make(
-            lr=1e-3, beta1=0.9, beta2=0.999, epsilon=1e-8, weight_decay=0.0
-        )
-        return ttml.optimizers.AdamWFullPrecision(params, cfg)
     if name == "SGD":
         cfg = ttml.optimizers.SGDConfig.make(lr=1e-3, momentum=0.0, dampening=0.0, weight_decay=0.0, nesterov=False)
         return ttml.optimizers.SGD(params, cfg)
@@ -123,10 +111,10 @@ def _make_optimizer(name: str, params: "ttml.NamedParameters") -> "ttml.optimize
 # in-process. Keep this list in sync with the ``nb::class_<..., OptimizerBase>``
 # declarations in nb_optimizers.cpp:py_module_types. See ``_make_optimizer``
 # above for what is intentionally excluded and why.
-_PY_BOUND_OPTIMIZERS = ["AdamW", "AdamWFullPrecision", "SGD", "MuonComposite", "NoOp"]
+_PY_BOUND_OPTIMIZERS = ["AdamW", "SGD", "MuonComposite", "NoOp"]
 
 # Optimizers whose lr is a constructor argument (NoOp's single group has a fixed, unused lr of 0).
-_LR_OPTIMIZERS = ["AdamW", "AdamWFullPrecision", "SGD", "MuonComposite"]
+_LR_OPTIMIZERS = ["AdamW", "SGD", "MuonComposite"]
 
 # State dict key of the lr (of the first, here the only, param group).
 _LR_KEY = "param_groups.0.lr"
@@ -187,8 +175,8 @@ def test_adamw_set_state_dict_inprocess_roundtrip():
 def test_set_state_dict_after_steps_inprocess_roundtrip(optimizer_name):
     """``set_state_dict(get_state_dict())`` must round-trip with non-zero steps.
 
-    Replicated across every Python-bound optimizer (AdamW, AdamWFullPrecision,
-    SGD, MuonComposite, NoOp) because all of them store their step counter as
+    Replicated across every Python-bound optimizer (AdamW, SGD, MuonComposite,
+    NoOp) because all of them store their step counter as
     a ``size_t m_steps`` field and read it back via
     ``serialization::get_value_type<size_t>(dict, "steps")``. The variant
     routing fix lives in ``nb_optimizers.cpp::set_state_dict``, which is
@@ -202,9 +190,6 @@ def test_set_state_dict_after_steps_inprocess_roundtrip(optimizer_name):
     advance the step counter without running a real forward/backward. See
     the implementations in ``tt-train/sources/ttml/optimizers/`` for the
     exact placement of ``m_steps++`` per optimizer.
-
-    ``RemoteOptimizer`` is intentionally excluded: its ``step()`` performs
-    distributed I/O and can't run in a unit-test process.
     """
     params = _make_simple_params()
     opt = _make_optimizer(optimizer_name, params)
@@ -223,6 +208,23 @@ def test_set_state_dict_after_steps_inprocess_roundtrip(optimizer_name):
 
     # Steps survives the round-trip.
     assert opt.get_state_dict()["steps"] == 7
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize("optimizer_name", _PY_BOUND_OPTIMIZERS)
+def test_get_set_steps(optimizer_name):
+    """``get_steps`` / ``set_steps`` are callable from Python on every C++ optimizer and agree with the state dict."""
+    params = _make_simple_params()
+    opt = _make_optimizer(optimizer_name, params)
+    assert opt.get_steps() == 0
+
+    for _ in range(3):
+        opt.step()
+    assert opt.get_steps() == 3
+
+    opt.set_steps(11)
+    assert opt.get_steps() == 11
+    assert opt.get_state_dict()["steps"] == 11
 
 
 @pytest.mark.requires_device
@@ -269,12 +271,6 @@ _HYPERPARAMS_BY_OPTIMIZER = {
         "param_groups.0.epsilon": 1e-6,
         "param_groups.0.weight_decay": 1e-2,
         "stochastic_rounding": False,
-    },
-    "AdamWFullPrecision": {
-        "param_groups.0.beta1": 0.8,
-        "param_groups.0.beta2": 0.99,
-        "param_groups.0.epsilon": 1e-6,
-        "param_groups.0.weight_decay": 1e-2,
     },
     "SGD": {
         "param_groups.0.momentum": 0.9,
@@ -352,11 +348,6 @@ def test_adamw_group_options_get_and_set_every_group(expect_error):
 
 
 _GROUPED_OPTIMIZERS = {
-    "AdamWFullPrecision": lambda groups: ttml.optimizers.AdamWFullPrecision(
-        ttml.NamedParameters(),
-        ttml.optimizers.AdamWFullPrecisionConfig.make(lr=1e-3, beta1=0.9, beta2=0.999, epsilon=1e-8, weight_decay=0.1),
-        param_groups=groups,
-    ),
     "SGD": lambda groups: ttml.optimizers.SGD(
         ttml.NamedParameters(),
         ttml.optimizers.SGDConfig.make(lr=1e-3, momentum=0.9, dampening=0.0, weight_decay=0.1, nesterov=False),

@@ -12,30 +12,18 @@
 #include <cstddef>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/program/program_impl.hpp"
-#include "llrt/tt_cluster.hpp"
 #include "emule_live_ranges.hpp"
 
 // Single definition lives in emule_asan_panic.cpp, linked into the same libtt_metal.
 extern "C" [[noreturn]] void __emule_asan_panic(const char* fmt, ...);
 
 namespace tt::tt_metal::emule {
-
-namespace {
-// The transfer's real alignment requirement: DMA alignment when a DMA engine
-// backs the transfer, otherwise 1 (the host/UMD poke path imposes none — e.g.
-// emule's memory-backed I/O, or the unaligned row-major page remainders that
-// WriteToBuffer issues by design). Resolved here, behind the enabled-check, so
-// it never runs on the production host path.
-uint32_t host_alignment_requirement(const IDevice* device, uint32_t size) {
-    return MetalContext::instance().get_cluster().get_alignment_requirements(device->id(), size);
-}
-}  // namespace
 
 void check_buffer_allocated(const Buffer& buffer, const char* op) {
     if (!emule_asan_enabled()) {
@@ -53,31 +41,7 @@ void check_buffer_allocated(const Buffer& buffer, const char* op) {
     }
 }
 
-void check_host_l1_alignment(const IDevice* device, uint32_t address, uint32_t size, const char* op) {
-    if (!emule_asan_enabled()) {
-        return;
-    }
-    // Query the real requirement (1 on the byte-granular host->L1 path) rather than
-    // hardcoding word/NoC alignment, which would false-positive legitimate writes.
-    const uint32_t alignment = host_alignment_requirement(device, size);
-    if (alignment > 1 && address % alignment != 0) {
-        __emule_asan_panic(
-            "[ASAN ERROR] L1 Alignment: %s host address 0x%x must be %u-byte aligned\n", op, address, alignment);
-    }
-}
-
-void check_host_dram_alignment(const IDevice* device, uint32_t address, uint32_t size, const char* op) {
-    if (!emule_asan_enabled()) {
-        return;
-    }
-    const uint32_t alignment = host_alignment_requirement(device, size);
-    if (alignment > 1 && address % alignment != 0) {
-        __emule_asan_panic(
-            "[ASAN ERROR] DRAM Alignment: %s host address 0x%x must be %u-byte aligned\n", op, address, alignment);
-    }
-}
-
-void check_program_metadata_size(Program& program) {
+void check_program_metadata_size(Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     // The CB/L1 validators only fire when an L1 tensor pins
     // lowest_occupied_compute_l1_address; on a freshly-initialized device a
     // program can still statically exceed the reserved KERNEL_CONFIG window.
@@ -85,7 +49,10 @@ void check_program_metadata_size(Program& program) {
     const auto& metadata_sizes = program.impl().get_program_config_sizes();
     for (uint32_t pct_index = 0; pct_index < hal.get_programmable_core_type_count(); pct_index++) {
         HalProgrammableCoreType pct = hal.get_programmable_core_type(pct_index);
-        uint32_t metadata_size = metadata_sizes[pct_index];
+        // As check_kernel_config_fits: a Tensix core's kernel text in a kernel config buffer is outside the window.
+        const uint32_t metadata_size = kernel_config_buffer != nullptr && pct == HalProgrammableCoreType::TENSIX
+                                           ? program.impl().get_program_config(pct_index).kernel_text_offset
+                                           : metadata_sizes[pct_index];
         // TENSIX disallows hal.get_dev_size(KERNEL_CONFIG); its window is dynamic
         // = DEFAULT_UNRESERVED_base - KERNEL_CONFIG_base. Other core types report a
         // static KERNEL_CONFIG size. Mirrors program_dispatch::initialize_worker_config_buf_mgr.

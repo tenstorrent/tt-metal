@@ -10,15 +10,15 @@ chosen experts, the fused GeGLU routed-expert kernel runs only the selected expe
 outputs back to the token's row, and the reduce sums the top-k and reduce-scatters over the columns. Two
 all-gathers restore the replicated [tokens, hidden] layout the lane wrapper expects.
 
-Enabled with GEMMA4_MOE_DISPATCH_PREFILL=1 (see experts/__init__.py). The direct ``dispatch`` / ``combine`` ops only
-run along mesh axis 0 ("cluster_axis must be 0 ... not tested"); a single-row mesh (the 4-chip / 8-chip entries)
-dispatches along its columns, which needs GEMMA4_MOE_DISPATCH_RING=1: the hop-forwarding ``dispatch_fabric2d`` /
-``combine_fabric2d`` pair on a wrap-wired axis (open the mesh with FABRIC_1D_RING; the model's own collectives can
-stay Linear). The 4-chip line can instead open as the column mesh MeshShape(4, 1) with GEMMA4_TP_AXIS=0 (TP over
-the rows): the rows are then the one dispatch group (32 experts per chip, direct ops, FABRIC_1D) and no ring is
-needed. The experts run on the model-local GeGLU op
+Enabled with GEMMA4_MOE_DISPATCH_PREFILL=1 (see experts/__init__.py). The direct dispatch / combine are the
+model-local programs ``custom_ops/moe_dispatch_prefill`` (the DeepSeek prefill dispatch / combine kernels and their
+factories kept in this folder, so an upstream fabric-header or shared-op change cannot break the 26B; the routing
+setup keeps the shared masked_bincount and offset_cumsum ops). Dispatch and combine run along mesh axis 0.
+For four devices use MeshShape(4, 1) with GEMMA4_TP_AXIS=0. The experts run on the model-local GeGLU op
 (custom_ops/geglu_routed_expert, a ttnn.generic_op) over TtRoutedExpert's weights, buffers and index table;
-TtRoutedExpert itself only loads and caches the weights, its fused op never runs here.
+TtRoutedExpert itself only loads and caches the weights, its fused op never runs here. On the whole-expert tp-only
+shapes (the (4,1) column mesh) the GeGLU op instead reads the routed experts' decode copy (``shared_weights``,
+GEMMA4_MOE_DISPATCH_SHARED_WEIGHTS) and TtRoutedExpert is never built: one copy of the routed experts per chip.
 """
 import os
 from pathlib import Path
@@ -28,12 +28,11 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, compute_constants
-from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombine2dModule, TtCombineModule
-from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import MoERoutingOutputs, TtMoERoutingSetup
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.gemma4.custom_ops.expert_gather_small import ExpertGatherSmall
 from models.demos.gemma4.custom_ops.geglu_routed_expert import GegluRoutedExpert
+from models.demos.gemma4.custom_ops.moe_dispatch_prefill import MoeCombinePrefill, MoeDispatchPrefill
 from models.demos.gemma4.tt.ccl import sync_all_reduce
 from models.demos.minimax_m3.tt.moe.tt_reduce import TtMiniMaxReduce
 
@@ -94,77 +93,6 @@ def small_row_min_tokens() -> int:
     return max(1, int(os.environ.get("GEMMA4_SMALL_ROW_MIN_TOKENS", "32")))
 
 
-# Ring transport payload contract (dispatch_fabric2d): a token travels as ONE fabric packet of its row-major bf16
-# page plus dspf2d::FWD_EXTRA_BYTES (64 B) of forwarding metadata, and the op refuses a token larger than the
-# fabric's max payload (TT_FATAL since #57654; "the bytes past its max overwrite the next channel slot"). The fabric
-# default is 4352 B (4 bfp8 tiles) on every tree, so the 26B's 2816-wide hidden (5632 + 64 B) needs the mesh opened
-# with a larger FabricRouterConfig.max_packet_payload_size_bytes; combine_fabric2d splits a token in two packets and
-# fits the default. The planner reads the live bound and refuses the ring loudly instead of reaching the op.
-RING_FWD_EXTRA_BYTES = 64
-FABRIC_DEFAULT_PAYLOAD_BYTES = 4352
-FABRIC_PAYLOAD_UNIT_BYTES = 1088  # one bfp8 tile: the defaults are multiples of it (4 tiles) and so is the BH max (14)
-FABRIC_MAX_PAYLOAD_BYTES_BLACKHOLE = 14 * FABRIC_PAYLOAD_UNIT_BYTES
-
-
-def ring_token_bytes(hidden: int, elem_bytes: int = 2) -> int:
-    """The row-major token page dispatch_fabric2d sends (bf16 rows: hidden x 2 B; the 26B: 5632 B)."""
-    return int(hidden) * int(elem_bytes)
-
-
-def ring_payload_required_bytes(hidden: int, elem_bytes: int = 2) -> int:
-    """The fabric max payload the ring transport needs for ``hidden``: the token page plus the forwarding tail."""
-    return ring_token_bytes(hidden, elem_bytes) + RING_FWD_EXTRA_BYTES
-
-
-def ring_transport_reason(hidden: int, fabric_payload_bytes: int, elem_bytes: int = 2):
-    """None when the ring transport can carry ``hidden``-wide tokens on a fabric with ``fabric_payload_bytes`` of
-    max payload, else why not (with the router config that would)."""
-    need = ring_payload_required_bytes(hidden, elem_bytes)
-    if need <= int(fabric_payload_bytes):
-        return None
-    return (
-        f"the ring transport (dispatch_fabric2d) sends a {ring_token_bytes(hidden, elem_bytes)} B token page plus "
-        f"{RING_FWD_EXTRA_BYTES} B of forwarding metadata in one fabric packet, {need} B > the fabric max payload "
-        f"{int(fabric_payload_bytes)} B: open the mesh with FabricRouterConfig(max_packet_payload_size_bytes="
-        f"{ring_fabric_payload_bytes(hidden, elem_bytes)}) (ring_fabric_router_config)"
-    )
-
-
-def ring_fabric_payload_bytes(hidden: int, elem_bytes: int = 2) -> int:
-    """The smallest multiple of the fabric payload unit that carries ``hidden``-wide ring tokens (26B: 6528 B),
-    never below the fabric default."""
-    need = ring_payload_required_bytes(hidden, elem_bytes)
-    units = -(-need // FABRIC_PAYLOAD_UNIT_BYTES)
-    return max(FABRIC_DEFAULT_PAYLOAD_BYTES, units * FABRIC_PAYLOAD_UNIT_BYTES)
-
-
-def ring_fabric_router_config(hidden: int, elem_bytes: int = 2):
-    """``ttnn.FabricRouterConfig`` for a mesh that runs the ring transport on ``hidden``-wide tokens (the ring unit
-    tests pass it as the ``fabric_router_config`` device parameter)."""
-    cfg = ttnn.FabricRouterConfig()
-    cfg.max_packet_payload_size_bytes = ring_fabric_payload_bytes(hidden, elem_bytes)
-    return cfg
-
-
-def combine_fwd_reduction() -> int:
-    """GEMMA4_MOE_COMBINE_FWD_REDUCTION (default 1 = no reduction): the divisor on combine_fabric2d's forwarding
-    region (tt-metal #61858, "no value can deadlock the ring"; it trades DRAM against throughput)."""
-    return max(1, int(os.environ.get("GEMMA4_MOE_COMBINE_FWD_REDUCTION", "1")))
-
-
-def combine2d_extra_kwargs(module_cls) -> dict:
-    """The keyword arguments the shared ``TtCombine2dModule`` constructor takes beyond the common ones: main's
-    ``fwd_reduction`` (required since #61858) when the signature has it, nothing on a tree without it -- one call
-    site that works on both bases."""
-    import inspect
-
-    try:
-        params = inspect.signature(module_cls.__init__).parameters
-    except (TypeError, ValueError):
-        return {}
-    return {"fwd_reduction": combine_fwd_reduction()} if "fwd_reduction" in params else {}
-
-
 def small_rows_admit(rows: int, lo: int, hi: int) -> bool:
     """Pure bounds rule of the small-row path: ``lo <= rows <= hi`` tokens (unit-tested)."""
     return int(lo) <= int(rows) <= int(hi)
@@ -188,49 +116,93 @@ def dispatch_prefill_enabled(mesh_shape=None):
     return dispatch_prefill_default(mesh_shape, blackhole=is_blackhole())
 
 
-class _RoutingSetupOnAxis(TtMoERoutingSetup):
-    """The reference routing setup shards its dispatch table over the mesh columns (one group per column) and runs
-    the cross-chip offset cumsum along the rows. On a single-row mesh the dispatch group IS the row (4-chip / 8-chip
-    entries): every column gets the one group's table row and the cumsum runs along ``cluster_axis`` = 1."""
+# GEMMA4_MOE_DISPATCH_SHARED_WEIGHTS (default on): where the decode copy of the routed experts already holds every
+# dispatch-group chip's experts in its local slots (shared_weights_reason), the GeGLU experts read that copy and the
+# per-expert TtRoutedExpert copy is never loaded: one copy of the routed experts per chip instead of two (26B-A4B on
+# the (4,1) column mesh: 30 layers x 32 experts x 3 x 2816 x 704 bfp8 = ~6.07 GB per chip back to the KV pool).
+# 0 loads the per-expert copy again (ND-sharded on Blackhole), for A/B runs.
+SHARED_WEIGHTS_ENV = "GEMMA4_MOE_DISPATCH_SHARED_WEIGHTS"
 
-    def __init__(self, mesh_device, expert_dispatch_table, cluster_axis, **kwargs):
-        self.cluster_axis = cluster_axis
-        if cluster_axis == 1:
-            # the base class maps dims=(None, 0): dim 0 sharded over the columns -> replicate the single group row
-            assert expert_dispatch_table.shape[0] == 1, "a single-row mesh has one dispatch group"
-            expert_dispatch_table = expert_dispatch_table.repeat(mesh_device.shape[1], 1)
-        super().__init__(mesh_device, expert_dispatch_table, **kwargs)
 
-    def forward(self, ttnn_top_k_experts_indices, num_routed_experts, num_experts_per_tok):
-        if self.cluster_axis == 0:
-            return super().forward(ttnn_top_k_experts_indices, num_routed_experts, num_experts_per_tok)
-        assert isinstance(ttnn_top_k_experts_indices, ttnn.Tensor), "device indices only (the gate's TILE output)"
-        if ttnn_top_k_experts_indices.layout != ttnn.TILE_LAYOUT:
-            ttnn_top_k_experts_indices = ttnn.to_layout(ttnn_top_k_experts_indices, ttnn.TILE_LAYOUT)
-        if len(ttnn_top_k_experts_indices.shape) == 3:
-            ttnn_top_k_experts_indices = ttnn.squeeze(ttnn_top_k_experts_indices, 0)
-        expert_histograms = ttnn.experimental.deepseek_prefill.masked_bincount(
-            ttnn_top_k_experts_indices, self.experts_in_dispatch_group, num_routed_experts, num_experts_per_tok
+def shared_weights_reason(
+    mesh_shape, *, ep: int, tp: int, tp_axis: int, num_local_experts: int, num_experts: int, interleaved: bool = True
+):
+    """None when the dispatch prefill's GeGLU experts can read the routed experts' decode copy (experts/weights.py:
+    stacked ``[1, E_loc, H, 2I]`` ``[up | gate]`` and ``[1, E_loc, I, H]``) instead of a per-expert copy of their
+    own, else why not. Pure host logic (unit-tested).
+
+    The two copies hold the same experts in the same local slots exactly when the decode copy's whole-expert
+    partition IS the dispatch layout: one dispatch group (no replicated axis), no lane parallelism (ep 1) and the
+    tp group along the dispatch axis, so dispatch-group chip c owns experts [c * E_loc, (c + 1) * E_loc) in both
+    (``ExpertMapping.create_global_expert_idx_table`` and ``load_expert_weights``' mesh mapper): the whole-expert
+    tp-only line, i.e. the (4,1) column mesh of the 4-chip engine. The GeGLU op addresses the stacked tensors by page
+    id (``GegluRoutedExpert.from_stacked``), so they must be DRAM-interleaved."""
+    if os.environ.get(SHARED_WEIGHTS_ENV, "1").strip() == "0":
+        return f"{SHARED_WEIGHTS_ENV}=0"
+    rows, cols = (int(d) for d in mesh_shape)
+    if rows <= 1:
+        return "dispatch requires more than one row along mesh axis 0"
+    dispatch_axis = 0
+    dgs, ndg = rows, cols
+    if ndg != 1:
+        return f"mesh {rows}x{cols} has {ndg} dispatch groups: the decode copy's expert placement is not the dispatch layout"
+    if int(ep) != 1:
+        return f"the decode copy is expert-parallel over the lanes (ep {ep})"
+    if int(tp) != dgs or int(tp_axis) != dispatch_axis:
+        return f"the decode copy's tp group ({tp} chips on axis {tp_axis}) is not the dispatch group ({dgs} on axis {dispatch_axis})"
+    if int(num_local_experts) * dgs != int(num_experts):
+        return (
+            f"the decode copy holds {num_local_experts} experts per chip, the dispatch group {int(num_experts) // dgs}"
         )
-        (
-            global_dispatch_offsets,
-            total_counts_per_expert,
-            expert_region_offsets,
-            all_global_dispatch_offsets,
-        ) = ttnn.experimental.deepseek_prefill.offset_cumsum(
-            expert_histograms,
-            cluster_axis=self.cluster_axis,
-            num_links=self.num_links,
-            experts_per_chip=self.experts_per_chip,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            use_l1_small_for_semaphores=self.use_l1_small_for_semaphores,
-        )
-        return MoERoutingOutputs(
-            global_dispatch_offsets,
-            total_counts_per_expert,
-            expert_region_offsets,
-            expert_histograms,
-            all_global_dispatch_offsets,
+    if not interleaved:
+        return "the decode copy is not DRAM-interleaved TILE"
+    return None
+
+
+def shared_weights_reason_for(mesh_device, mesh_config, expert_weights, num_experts: int):
+    """``shared_weights_reason`` of a mesh, its MeshConfig and the loaded decode copy (``ExpertWeights``)."""
+    if expert_weights is None or not hasattr(mesh_device, "shape"):
+        return "no decode copy on a mesh"
+    from models.demos.gemma4.tt.experts.weights import _expert_parallel_factors
+
+    _, _, _, tp_axis = _expert_parallel_factors(mesh_device, mesh_config)
+    interleaved = all(
+        w.layout == ttnn.TILE_LAYOUT
+        and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+        and w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        for w in (expert_weights.gate_up_proj, expert_weights.down_proj)
+    )
+    return shared_weights_reason(
+        tuple(mesh_device.shape),
+        ep=expert_weights.ep,
+        tp=expert_weights.tp,
+        tp_axis=tp_axis,
+        num_local_experts=expert_weights.num_local_experts,
+        num_experts=num_experts,
+        interleaved=interleaved,
+    )
+
+
+def _refuse_placeholder_cache_miss(tensor_cache_path, cache_name_prefix, experts_per_chip, weights_dtype):
+    """The per-expert copy of a warm-cache build (no torch weights: TtRoutedExpert loads cache-only) needs every one
+    of its tensorbins: on a miss ``ttnn.as_tensor`` would convert the dataless placeholders and persist them as the
+    cache. A warm marker seeded by a shared-weights build (which writes no per-expert files) certifies this cache too,
+    so a GEMMA4_MOE_DISPATCH_SHARED_WEIGHTS=0 run on it must cold-load instead (see experts/weights.py
+    ``_refuse_placeholder_on_cache_miss``)."""
+    if tensor_cache_path is None:
+        return
+    missing = []
+    for j in range(experts_per_chip):
+        for proj in ("gate", "up", "down"):
+            name = f"{tensor_cache_path}/{cache_name_prefix}.local_{j}_{proj}"
+            name += f"_dtype_{weights_dtype.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin"
+            if not os.path.isfile(name):
+                missing.append(name)
+    if missing:
+        raise RuntimeError(
+            f"Per-expert dispatch weight cache miss with a warm-cache placeholder state dict ({len(missing)} files, "
+            f"first {missing[0]}); refusing to persist dataless tensors. Cold-load the checkpoint (delete the "
+            f".weights_complete marker) or keep {SHARED_WEIGHTS_ENV} on."
         )
 
 
@@ -258,21 +230,12 @@ class _DispatchChunkPlan:
         self.padding_cache: dict = {}  # n_tokens -> per-device [real, pad_side] (Gemma4DispatchExperts._padding_config)
         if self.small_only:
             self.dispatch = self.combine = None  # the small-row path only (``gather`` below is mandatory)
-        elif owner.ring:
-            self.dispatch = None  # ttnn.experimental.deepseek_prefill.dispatch_fabric2d, called in _chunk
-            self.combine = TtCombine2dModule(
-                mesh_device=owner.mesh_device,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=owner.top_k,
-                seq_len_per_chip=self.seq_per_chip,
-                cluster_axis=owner.dispatch_axis,
-                num_links=owner.num_links,
-                topology=ttnn.Topology.Ring,
-                **combine2d_extra_kwargs(TtCombine2dModule),
-            )
         else:
-            self.dispatch = TtDispatchModule(
-                mesh_device=owner.mesh_device,
+            # the model-local dispatch / combine programs (custom_ops/moe_dispatch_prefill: the DeepSeek prefill
+            # dispatch / combine kernels built from this folder, so an upstream fabric-header change cannot break
+            # the 26B's prefill); one instance per chunk size, their handshake semaphores created here
+            self.dispatch = MoeDispatchPrefill(
+                owner.mesh_device,
                 dispatch_group_size=dgs,
                 experts_per_chip=experts_per_chip,
                 num_routed_experts=owner.num_experts,
@@ -284,15 +247,14 @@ class _DispatchChunkPlan:
                 cluster_axis=owner.dispatch_axis,
                 num_links=owner.num_links,
                 topology=owner.topology,
-                subdevice_id=None,
             )
-            self.combine = TtCombineModule(
-                mesh_device=owner.mesh_device,
+            self.combine = MoeCombinePrefill(
+                owner.mesh_device,
                 dispatch_group_size=dgs,
-                num_dispatch_groups=owner.ndg,
                 experts_per_chip=experts_per_chip,
                 num_experts_per_tok=owner.top_k,
                 seq_len_per_chip=self.seq_per_chip,
+                emb_dim=owner.hidden,
                 cluster_axis=owner.dispatch_axis,
                 num_links=owner.num_links,
                 topology=owner.topology,
@@ -305,14 +267,25 @@ class _DispatchChunkPlan:
         # or the num_experts sentinel (pad rows, _pad_ids_with_sentinel): a row then counts at most once per
         # expert. The GeGLU kernels clamp a larger count to this capacity as the last line of defense (and ASSERT
         # under the watcher); see chunk_expert_counts and test_dispatch_chunk_capacity_host.py.
-        self.geglu_op = GegluRoutedExpert(
-            owner.mesh_device,
-            owner.routed_expert.gate_projs,
-            owner.routed_expert.up_projs,
-            owner.routed_expert.down_projs,
-            owner.global_idx,
-            max_tokens=self.max_tok,
-        )
+        if owner.shared_weights is not None:
+            # the routed experts' decode copy (stacked, DRAM-interleaved): the op addresses each local expert's tiles
+            # inside it by page id, so this path keeps no weights of its own (shared_weights_reason)
+            self.geglu_op = GegluRoutedExpert.from_stacked(
+                owner.mesh_device,
+                owner.shared_weights.gate_up_proj,
+                owner.shared_weights.down_proj,
+                owner.global_idx,
+                max_tokens=self.max_tok,
+            )
+        else:
+            self.geglu_op = GegluRoutedExpert(
+                owner.mesh_device,
+                owner.routed_expert.gate_projs,
+                owner.routed_expert.up_projs,
+                owner.routed_expert.down_projs,
+                owner.global_idx,
+                max_tokens=self.max_tok,
+            )
         # GEMMA4_SMALL_ROW_EXPERTS=1 on a chunk of <= 256 tokens: the gemma4 small-row path (no fabric dispatch;
         # custom_ops/expert_gather_small + the GeGLU op on a persistent zero-initialized output + W @ expert_out +
         # one all-reduce). Built here, outside any trace capture, with the drop-free buffer contract asserted.
@@ -320,7 +293,6 @@ class _DispatchChunkPlan:
         if (
             ExpertGatherSmall.enabled()
             and self.chunk_tokens <= small_row_max_tokens()
-            and not owner.ring
             and ExpertGatherSmall.supports(owner.num_experts, experts_per_chip, owner.top_k, owner.hidden)
         ):
             self.gather = ExpertGatherSmall(
@@ -357,9 +329,15 @@ class Gemma4DispatchExperts:
         weights_dtype=ttnn.bfloat8_b,
         num_links=1,
         ccl_manager=None,
+        shared_weights=None,  # the routed experts' decode copy (ExpertWeights) to read instead of a per-expert copy
+        mesh_config=None,  # the MeshConfig the decode copy was partitioned with (checks shared_weights)
     ):
         reason = self.unsupported_reason(mesh_device)
         assert reason is None, f"dispatch prefill: {reason}"
+        if shared_weights is not None:
+            reason = shared_weights_reason_for(mesh_device, mesh_config, shared_weights, config.num_experts)
+            assert reason is None, f"dispatch prefill on the decode copy: {reason}"
+        self.shared_weights = shared_weights
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager  # the small-row path's all-reduce runs on its semaphores when given
         rows, cols = mesh_device.shape
@@ -370,51 +348,29 @@ class Gemma4DispatchExperts:
         self.inter = config.moe_intermediate_size
         assert self.num_experts % (rows * cols) == 0
         self.experts_per_chip = self.num_experts // (rows * cols)
-        # Dispatch group = the mesh rows (axis 0), one group per column. A single-row mesh (the 4-chip and 8-chip
-        # entries) dispatches along its columns instead: one group, no replicated axis. The stack needs a group of
-        # more than one chip.
-        self.dispatch_axis = 0 if rows > 1 else 1
-        self.rep_axis = 1 - self.dispatch_axis
-        dgs, ndg = mesh_device.shape[self.dispatch_axis], mesh_device.shape[self.rep_axis]
+        if rows <= 1:
+            raise ValueError("Gemma4 MoE dispatch requires mesh axis 0. Use a column mesh with GEMMA4_TP_AXIS=0.")
+        self.dispatch_axis, self.rep_axis = 0, 1
+        dgs, ndg = rows, cols
         self.dgs, self.ndg = dgs, ndg
         self._padding_cache: dict = {}  # n_tokens -> per-device [real, pad_side] (see _padding_config)
         self._row_masks: dict = {}  # indices shape -> (row index, sentinel) TILE tensors
         self._sentinel_blocks: dict = {}  # (pad rows, k) -> ROW_MAJOR uint16 block of the num_experts sentinel
-        assert dgs > 1, "the dispatch stack needs a dispatch group of more than one chip"
-        # The stack's routing table is sharded with the groups over the mesh columns and its offset cumsum runs
-        # along the rows; _RoutingSetupOnAxis carries the single-row mesh (one group over the columns).
         assert (
             CHUNK_TOKENS % (dgs * ttnn.TILE_SIZE) == 0
         ), f"chunk {CHUNK_TOKENS} must split into {dgs} tile-aligned rows"
         self.topology = ttnn.Topology.Linear
-        # Ring transport (dispatch_fabric2d / combine_fabric2d): the only dispatch/combine pair that runs along
-        # mesh axis 1, so the single-row 4-chip and 8-chip entries need it; the axis must be a fabric ring.
-        self.ring = os.environ.get("GEMMA4_MOE_DISPATCH_RING", "0") == "1"
         self.num_links = num_links
         experts_per_chip = self.experts_per_chip
-        assert self.ring or self.dispatch_axis == 0, (
-            "the direct dispatch/combine ops only run along mesh axis 0: a single-row mesh needs "
-            "GEMMA4_MOE_DISPATCH_RING=1 (dispatch_fabric2d / combine_fabric2d on a FABRIC_1D_RING mesh)"
-        )
-        if self.ring:
-            # dispatch_fabric2d sends a whole token page per packet: refuse here, with the router config that
-            # would work, instead of the op's TT_FATAL (tt-metal CI at 1aaff4164cc: 5632 + 64 B > 4352 B)
-            try:
-                live_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
-            except Exception as exc:  # noqa: BLE001 - no fabric context: the op would fail the same way
-                raise ValueError(f"the ring transport needs an initialized fabric: {exc}") from exc
-            reason = ring_transport_reason(self.hidden, live_payload)
-            if reason is not None:
-                raise ValueError(reason)
         table = ExpertMapping.create_dispatch_table(self.num_experts, dgs, ndg)
-        self.routing_setup = _RoutingSetupOnAxis(
-            mesh_device, table, self.dispatch_axis, num_links=num_links, experts_per_chip=experts_per_chip
+        self.routing_setup = TtMoERoutingSetup(
+            mesh_device, table, num_links=num_links, experts_per_chip=experts_per_chip
         )
-        self.tt_dispatch_table = TtDispatchModule.shard_expert_dispatch_table(
+        self.tt_dispatch_table = MoeDispatchPrefill.shard_expert_dispatch_table(
             mesh_device, table, dispatch_axis=self.dispatch_axis
         )
         # global expert index table [groups, chips-in-group, ...]: dim 1 over the dispatch axis, dim 0 over the other
-        idx_dims = (1, 0) if self.dispatch_axis == 0 else (0, 1)
+        idx_dims = (1, 0)
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(
                 experts_per_chip=experts_per_chip, dispatch_group_size=dgs, num_dispatch_groups=ndg
@@ -425,27 +381,38 @@ class Gemma4DispatchExperts:
             dtype=ttnn.uint32,
         )
         self.global_idx = ttnn.squeeze(ttnn.squeeze(global_idx, 0), 0)
-        # the weight loader's own buffer bound: the full chunk's worst case (its fused op never runs here)
-        _, _, _, max_tok_full = compute_constants(
-            CHUNK_TOKENS // dgs, self.num_experts, self.top_k, rows * cols, dgs, self.top_k
-        )
-        self.routed_expert = TtRoutedExpert(
-            mesh_device=mesh_device,
-            experts_per_chip=experts_per_chip,
-            global_expert_idx_table=self.global_idx,
-            emb_dim=self.hidden,
-            hidden_dim=self.inter,
-            max_tokens=max_tok_full,
-            torch_weights=expert_weights,
-            activations_dtype=ttnn.bfloat8_b,
-            weights_dtype=weights_dtype,
-            weight_cache_path=Path(tensor_cache_path) if tensor_cache_path else None,  # the loader joins with '/'
-            cache_name_prefix=f"layer_{layer_idx}.dispatch_experts",
-            # Weight loader and cache only: the GeGLU op below runs the experts, so TtRoutedExpert's own
-            # fused op (and its activation) never executes; Silu is the value the shared op validates.
-            activation=ttnn.RoutedExpertActivation.Silu,
-            hybrid_token_threshold=None,
-        )
+        if shared_weights is not None:
+            # one copy of the routed experts: the GeGLU op reads the decode copy, no per-expert weights are loaded
+            assert shared_weights.num_local_experts == experts_per_chip, (
+                shared_weights.num_local_experts,
+                experts_per_chip,
+            )
+            self.routed_expert = None
+        else:
+            cache_name_prefix = f"layer_{layer_idx}.dispatch_experts"
+            if expert_weights is None:
+                _refuse_placeholder_cache_miss(tensor_cache_path, cache_name_prefix, experts_per_chip, weights_dtype)
+            # the weight loader's own buffer bound: the full chunk's worst case (its fused op never runs here)
+            _, _, _, max_tok_full = compute_constants(
+                CHUNK_TOKENS // dgs, self.num_experts, self.top_k, rows * cols, dgs, self.top_k
+            )
+            self.routed_expert = TtRoutedExpert(
+                mesh_device=mesh_device,
+                experts_per_chip=experts_per_chip,
+                global_expert_idx_table=self.global_idx,
+                emb_dim=self.hidden,
+                hidden_dim=self.inter,
+                max_tokens=max_tok_full,
+                torch_weights=expert_weights,
+                activations_dtype=ttnn.bfloat8_b,
+                weights_dtype=weights_dtype,
+                weight_cache_path=Path(tensor_cache_path) if tensor_cache_path else None,  # the loader joins with '/'
+                cache_name_prefix=cache_name_prefix,
+                # Weight loader and cache only: the GeGLU op below runs the experts, so TtRoutedExpert's own
+                # fused op (and its activation) never executes; Silu is the value the shared op validates.
+                activation=ttnn.RoutedExpertActivation.Silu,
+                hybrid_token_threshold=None,
+            )
         self.reduce = TtMiniMaxReduce(
             mesh_device=mesh_device, topk_dim=3, cluster_axis=self.rep_axis, num_links=num_links, topology=self.topology
         )
@@ -455,7 +422,7 @@ class Gemma4DispatchExperts:
         self._plans: dict = {}
         self.fit_chunk = fit_chunk_enabled(tuple(mesh_device.shape))
         plan = self._plan(CHUNK_TOKENS)
-        if ExpertGatherSmall.enabled() and not self.ring and self.fit_chunk:
+        if ExpertGatherSmall.enabled() and self.fit_chunk:
             # the small-row path's plans (persistent zero output, gather op) are built here, outside any trace
             # capture, for every chunk it can take: 128 rows (below the dispatch floor, small-only) and 256 when
             # GEMMA4_SMALL_ROW_MAX_TOKENS admits it
@@ -464,10 +431,11 @@ class Gemma4DispatchExperts:
         self.seq_per_chip, self.metadata_len, self.max_buf = plan.seq_per_chip, plan.metadata_len, plan.max_buf
         self.dispatch, self.combine, self.geglu_op = plan.dispatch, plan.combine, plan.geglu_op
         logger.info(
-            f"Gemma4DispatchExperts: mesh {rows}x{cols} axis {self.dispatch_axis} {'ring' if self.ring else 'direct'}, "
+            f"Gemma4DispatchExperts: mesh {rows}x{cols} axis {self.dispatch_axis} direct, "
             f"{experts_per_chip} experts/chip, chunk {CHUNK_TOKENS} "
             f"({self.seq_per_chip}/chip, fit {'on' if self.fit_chunk else 'off'}), dispatch buffer "
-            f"{self.max_buf} rows, max {plan.max_tok} tokens/expert"
+            f"{self.max_buf} rows, max {plan.max_tok} tokens/expert, weights "
+            f"{'the decode copy (shared)' if shared_weights is not None else 'a per-expert copy'}"
         )
 
     def _plan(self, chunk_tokens: int, small_only: bool = False):
@@ -513,7 +481,7 @@ class Gemma4DispatchExperts:
         if n_tokens not in plan.padding_cache:
             rows = [[min(S, max(0, n_tokens - r * S)), 0] for r in range(self.dgs)]
             mesh_shape = tuple(self.mesh_device.shape)
-            dims = (0, None) if self.dispatch_axis == 0 else (None, 0)
+            dims = (0, None)
             plan.padding_cache[n_tokens] = ttnn.from_torch(
                 torch.tensor(rows, dtype=torch.int32),
                 device=self.mesh_device,
@@ -603,7 +571,7 @@ class Gemma4DispatchExperts:
         padding_config = self._padding_config(n_tokens, plan)
         if padding_config is not None:
             indices = self._sentinel_padded_rows(indices, padding_config)
-        offsets, counts, region_offsets, _, all_offsets = self.routing_setup(
+        offsets, counts, region_offsets, _ = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
             num_routed_experts=self.num_experts,
             num_experts_per_tok=self.top_k,
@@ -631,42 +599,15 @@ class Gemma4DispatchExperts:
         if x_rm.dtype != ttnn.bfloat16:
             x_rm = ttnn.typecast(x_rm, ttnn.bfloat16)
         ttnn.deallocate(x)
-        if self.ring:
-            # every source chip's offsets row ([extent, E], replicated along the axis): a forwarding chip sizes
-            # what it relays from them
-            buffer, metadata = ttnn.experimental.deepseek_prefill.dispatch_fabric2d(
-                x_rm,
-                indices_rm,
-                all_offsets,
-                self.tt_dispatch_table,
-                counts,
-                region_offsets,
-                padding_config=padding_config,
-                experts_per_chip=self.experts_per_chip,
-                num_routed_experts=self.num_experts,
-                num_experts_per_tok=self.top_k,
-                metadata_len=plan.metadata_len,
-                max_dispatch_buffer_token_size=plan.max_buf,
-                seq_len_per_chip=S,
-                cluster_axis=self.dispatch_axis,
-                num_links=self.num_links,
-                topology=ttnn.Topology.Ring,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-        else:
-            buffer, metadata = plan.dispatch(
-                x_rm, weights_rm, indices_rm, offsets, self.tt_dispatch_table, padding_config=padding_config
-            )
+        buffer, metadata = plan.dispatch.op(
+            x_rm, indices_rm, offsets, self.tt_dispatch_table, padding_config=padding_config
+        )
         ttnn.deallocate(x_rm)
         ttnn.deallocate(offsets)
         expert_out = plan.geglu_op(ttnn.reshape(buffer, (plan.max_buf, self.hidden)), counts, region_offsets)
         ttnn.deallocate(buffer)
         expert_out = ttnn.unsqueeze(ttnn.unsqueeze(expert_out, dim=0), dim=0)
-        if self.ring:
-            combined = plan.combine(expert_out, metadata, counts, region_offsets, all_offsets)  # [1,1,S,K,H]
-        else:
-            combined = plan.combine(expert_out, metadata, counts, region_offsets)  # [1,1,S,K,H] row-major
-        ttnn.deallocate(all_offsets)
+        combined = plan.combine.op(expert_out, metadata, counts, region_offsets)  # [1,1,S,K,H] row-major
         ttnn.deallocate(expert_out)
         ttnn.deallocate(metadata)
         ttnn.deallocate(counts)
@@ -747,11 +688,10 @@ class Gemma4DispatchExperts:
 
     def _small_rows_call(self, rows: int, sparse: bool) -> bool:
         """Whether a call of ``rows`` tokens takes the small-row expert path (GEMMA4_SMALL_ROW_EXPERTS=1, dense
-        routing, no ring, ``small_row_min_tokens() <= rows <= small_row_max_tokens()``)."""
+        routing, ``small_row_min_tokens() <= rows <= small_row_max_tokens()``)."""
         return (
             ExpertGatherSmall.enabled()
             and not sparse
-            and not self.ring
             and self.fit_chunk
             and small_rows_admit(rows, small_row_min_tokens(), small_row_max_tokens())
         )

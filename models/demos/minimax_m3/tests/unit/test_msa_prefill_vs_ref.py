@@ -29,7 +29,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_msa_test_utils import sparse_attention_ref_msa
+from tt_py_test_utils_common.sparse_sdpa_msa_test_utils import sparse_attention_ref_msa
 
 from ..test_factory import parametrize_mesh_with_fabric
 
@@ -67,7 +67,7 @@ def test_msa_prefill(mesh_device, device_params, S, T, reset_seeds):
         scale=HEAD_DIM**-0.5,
         num_groups=NGROUPS,
         block_size=BLOCK,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024),
     )
     bs = ttnn.to_torch(ttnn.get_device_tensors(block_scores)[0]).float()  # [1, NGROUPS, S, nblk]
     block_ids = bs.topk(TOPK_BLK, dim=-1).indices.to(torch.int32)  # [1, NGROUPS, S, 16]

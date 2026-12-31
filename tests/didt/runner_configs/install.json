@@ -1,0 +1,332 @@
+{
+  "version": 1,
+  "hang_secs": 30,
+  "reset": {
+    "cmd": "tt-smi -glx_reset_auto",
+    "tries": 3,
+    "timeout": 600
+  },
+  "smi": {
+    "cmd": "tt-smi -s --snapshot_no_tty",
+    "timeout": 120
+  },
+  "collect": {
+    "cmd": "pytest --collect-only -q -p no:benchmark",
+    "timeout": 600
+  },
+  "fallbacks": {
+    "throttle_hang": {
+      "env": {
+        "TT_MM_THROTTLE_PERF": "5",
+        "MATMUL_ITERS": "100"
+      },
+      "opts": [],
+      "on": [
+        "HANG"
+      ]
+    },
+    "throttle": {
+      "env": {
+        "TT_MM_THROTTLE_PERF": "5"
+      },
+      "opts": [],
+      "on": [
+        "HANG"
+      ]
+    },
+    "vf_sweep": {
+      "kind": "vf_sweep",
+      "freqs": [
+        800,
+        1000,
+        1200,
+        1350
+      ],
+      "sweep_iterations": null,
+      "margin": true,
+      "timeout": 3600,
+      "force": "failing",
+      "budget_s": 3600
+    },
+    "util_throttle": {
+      "env": {
+        "MAX_UTIL_FPU_UTILIZATION_PCT": "50"
+      },
+      "opts": []
+    },
+    "noc_every_tensix": {
+      "env": {
+        "NOC_TEST_EVERY_TENSIX": "1"
+      },
+      "opts": [
+        "--didt-workload-iterations=5"
+      ],
+      "on": [
+        "FAIL"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "key": "nd:ff1",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_ff1_matmul.py::test_ff1_matmul[blackhole-galaxy-without_gelu]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=50000",
+        "--determinism-check-interval=1",
+        "--timeout=0"
+      ],
+      "env": {
+        "DIDT_ND_QUEUE": "100"
+      },
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "FF1 matmul without gelu, every output checked by tile hash. 50000 matmuls, in each sweep point too: enough to see a chip that fails 1 in thousands, few enough for the sweep's budget_s"
+    },
+    {
+      "key": "nd:minimal",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=3000",
+        "--determinism-check-interval=1",
+        "--timeout=0"
+      ],
+      "env": {
+        "DIDT_ND_QUEUE": "10"
+      },
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "minimal matmul on all 32 chips, every output checked by tile hash"
+    },
+    {
+      "key": "nd:lm-head",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_lm_head_matmul.py::test_lm_head_matmul[blackhole-galaxy]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=1000",
+        "--determinism-check-interval=50",
+        "--timeout=0"
+      ],
+      "env": {},
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "LM head matmul; not in gwdt, iterations and interval as ff1"
+    },
+    {
+      "key": "nd:sdxl-conv-unet-resnet-2560x1280",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-galaxy-device_params0-unet_resnet_2560x1280]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=10000",
+        "--determinism-check-interval=500",
+        "--timeout=0"
+      ],
+      "env": {},
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "SDXL conv unet_resnet_2560x1280, same conv on all 32 chips at once (inputs replicated): highest conv FLOPs util (about 69 % HiFi2, 55 % of the chip) in 0.33 ms bursts"
+    },
+    {
+      "key": "nd:sdxl-conv-vae-upsample-512",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-galaxy-device_params0-vae_upsample_512]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=1000",
+        "--determinism-check-interval=50",
+        "--timeout=0"
+      ],
+      "env": {},
+      "timeout": null,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle",
+        "vf_sweep"
+      ],
+      "note": "SDXL conv vae_upsample_512, same conv on all 32 chips at once (inputs replicated): device busy about 96 % for 42 ms per call; sliced DRAM path (PaddedSlice, SliceWrite)"
+    },
+    {
+      "key": "nd:mcast-ack",
+      "runner": "each_chip",
+      "ids": [
+        "tests/didt/test_mm_mcast_write_ack_failure.py::test_mm_mcast_write_ack_failure_scan[blackhole-1x1]"
+      ],
+      "opts": [
+        "-p",
+        "no:cacheprovider",
+        "--timeout=0"
+      ],
+      "env": {
+        "MATMUL_ITERS": "10"
+      },
+      "timeout": 1800,
+      "check": "nd_report",
+      "fallbacks": [
+        "throttle_hang"
+      ],
+      "note": "one pytest per chip, all chips at once, wkv_b1 matmul"
+    },
+    {
+      "key": "maxutil:all-devices",
+      "runner": "gtest",
+      "ids": [
+        "build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"
+      ],
+      "opts": [],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1",
+        "MAX_UTIL_NUM_ITERATIONS": "2000"
+      },
+      "timeout": 1200,
+      "check": "gtest",
+      "fallbacks": [
+        "util_throttle"
+      ],
+      "note": "full-grid compute at 92 % FPU with active-ETH DRAM streaming on every chip, about 4 min; checks FPU utilization and bandwidth, not outputs. Slow dispatch: fast dispatch to active ETH is unsupported, so a hang ends as the wall timeout, not triage"
+    },
+    {
+      "key": "nd:mla-soak",
+      "runner": "pytest",
+      "ids": [
+        "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill[blackhole-sp_only-with_determinism-scalar-k3-deep-200k+5k-func-torus-xy-8x4]"
+      ],
+      "opts": [
+        "--mla-determinism-reps=2500",
+        "--mla-nd-localize",
+        "--timeout=0"
+      ],
+      "env": {},
+      "timeout": 3600,
+      "check": "mla_determinism",
+      "fallbacks": [],
+      "note": "Kimi K3 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep. --mla-nd-localize adds to the test's failure text, per chip that went wrong, the first matmul-family op whose output differed and its cores (tests/measure/nd_localize.py; the runner does not parse it into status.json yet); it hashes those ops' tensors tile by tile right after each op (ttnn.experimental.tile_hash, about 2.5% of the forward) and compares the hashes with run 0's between runs. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
+    },
+    {
+      "key": "nd:noc-from-eth-unicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromEthUnicast): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier single-type burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
+    },
+    {
+      "key": "nd:noc-from-tensix-unicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromTensixUnicast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep",
+        "noc_every_tensix"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromTensixUnicast; replaces the deployment C++ NOC test's Tensix case), every Tensix core as a source: 20 of them, two in every row on two diagonals with every column used, to every Tensix core, Ethernet L1 and DRAM bank, and where safe host memory, ARC and X280, on NOC0 and NOC1; every other core to every Ethernet core and the next core in its row. On NOC0 a request runs along its sender's row, then down the destination's column, and its response back along the destination's row (NOC1 the other way round), so the 20 turn at every router and use every link for requests and responses, and the next core in a row adds each core's own ways in and out that traffic to the Ethernet row never takes. All 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier corners-only burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for every pair of sender and destination; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
+    },
+    {
+      "key": "nd:noc-from-tensix-multicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromTensixMulticast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromTensixMulticast), multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), one core per row to its row, one per column down its column and one per two-row band to its band in four sweep launches, so every router splits a multicast and not only the corners' rows and columns, and the four corners to the grid, their own row and column and the opposite ones; no two multicasts of a launch share a router (Blackhole path-reservation bug: the hop chains and each sweep in router-disjoint launches, then each corner alone), both NOCs at once as the 2D matmul does; all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, each chain closed by a 4-byte flag and multicast atomic increments as production sends them, every receiver read back; each pass then runs the sweeps and the corners' fan-outs again back to back, several in flight and one barrier per chain, as kernels that send several multicasts before one barrier do; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
+    },
+    {
+      "key": "nd:noc-from-eth-multicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthMulticast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromEthMulticast), multicast from every Ethernet core (idle and active) to the whole Tensix grid: the only multicast traffic on the links under an Ethernet tile, harvested columns included (on k14u02 it catches SYS-5613); one Ethernet core at a time per chip, so no two multicasts share a router, both NOCs at once where each core has two RISCs; the 8 types without loopback, each chain closed by a 4-byte flag, multicast atomic increments, every receiver read back; each pass one at a time, then again back to back, several in flight and one barrier per chain, as fabric forwards; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+    },
+    {
+      "key": "nd:noc-from-host-multicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromHostMulticast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromHostMulticast), multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch messages: each pattern as a 4 KiB slice and a 4-byte flag to the Tensix grid and its first and last row and column, every core read back by the host; NOC0 (as firmware load uses it), then NOC1. No kernel runs. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND"
+    }
+  ]
+}

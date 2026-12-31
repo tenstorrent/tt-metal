@@ -3,10 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "device_fixture.hpp"
-#include "tt_metal.hpp"
+#include "tt-metalium/execution/slow_dispatch.hpp"
 #include "dm_common.hpp"
 
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
+
+#include <string>
+#include <unordered_map>
 
 namespace tt::tt_metal {
 
@@ -22,6 +25,7 @@ constexpr uint32_t START_ID = 202;
 struct TestConfig {
     uint32_t test_id = 0;
     std::vector<uint32_t> compile_args;
+    std::unordered_map<std::string, uint32_t> named_compile_args;
     std::vector<uint32_t> runtime_args;
     CoreCoord master_core_coord = {0, 0};
     NOC noc_id = NOC::NOC_0;
@@ -41,8 +45,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto writer_kernel = CreateKernel(
@@ -95,8 +99,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto writer_kernel = CreateKernel(
@@ -149,8 +153,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto reader_kernel = CreateKernel(
@@ -161,7 +165,7 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_1,
             .noc = NOC::RISCV_1_default,
-            .compile_args = test_config.compile_args});
+            .named_compile_args = test_config.named_compile_args});
 
     // Runtime Arguments
     SetRuntimeArgs(program, reader_kernel, master_core_set, test_config.runtime_args);
@@ -203,8 +207,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto reader_kernel = CreateKernel(
@@ -215,7 +219,7 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_1,
             .noc = NOC::RISCV_1_default,
-            .compile_args = test_config.compile_args});
+            .named_compile_args = test_config.named_compile_args});
 
     // Runtime Arguments
     SetRuntimeArgs(program, reader_kernel, master_core_set, test_config.runtime_args);
@@ -257,8 +261,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto reader_kernel = CreateKernel(
@@ -269,7 +273,7 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_1,
             .noc = NOC::RISCV_1_default,
-            .compile_args = test_config.compile_args});
+            .named_compile_args = test_config.named_compile_args});
 
     // Runtime Arguments
     SetRuntimeArgs(program, reader_kernel, master_core_set, test_config.runtime_args);
@@ -320,8 +324,8 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram();
-    auto& cq = mesh_device->mesh_command_queue();
+    Program program = CreateProgram(*mesh_device);
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
     auto reader_kernel = CreateKernel(
@@ -332,7 +336,7 @@ bool run_dm(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const T
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_1,
             .noc = NOC::RISCV_1_default,
-            .compile_args = test_config.compile_args});
+            .named_compile_args = test_config.named_compile_args});
 
     // Runtime Arguments
     SetRuntimeArgs(program, reader_kernel, master_core_set, test_config.runtime_args);
@@ -477,15 +481,16 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SDRAMInterleavedReaderTile) {
 
     // Parameters
     uint32_t test_id = unit_tests::dm::interleaved_to_sharded_hardcoded::START_ID + 2;
-    std::vector<uint32_t> compile_args;
     std::vector<uint32_t> runtime_args;
     CoreCoord master_core_coord = {0, 0};
 
-    compile_args.push_back(0);        // cb_id_in0
-    compile_args.push_back(1);        // num_readers
-    compile_args.push_back(2);        // isDram = true (args_config)
-    compile_args.push_back(tt::tile_size(tt::DataFormat::Float16_b));  // aligned_page_size
-    compile_args.push_back(test_id);  // test_id
+    std::unordered_map<std::string, uint32_t> named_compile_args = {
+        {"cb_id_in0", 0},
+        {"num_readers", 1},
+        {"is_dram", true},
+        {"page_size", tt::tile_size(tt::DataFormat::Float16_b)},
+        {"test_id", test_id},
+    };
 
     runtime_args.push_back(1024 * 1024);  // src_addr
     runtime_args.push_back(2);            // block_height_tiles
@@ -499,7 +504,7 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SDRAMInterleavedReaderTile) {
     // Test config
     unit_tests::dm::interleaved_to_sharded_hardcoded::TestConfig test_config = {
         .test_id = test_id,
-        .compile_args = compile_args,
+        .named_compile_args = named_compile_args,
         .runtime_args = runtime_args,
         .master_core_coord = master_core_coord,
         .input_data_format = tt::DataFormat::Float16_b};
@@ -519,15 +524,16 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SL1InterleavedReaderTile) {
 
     // Parameters
     uint32_t test_id = unit_tests::dm::interleaved_to_sharded_hardcoded::START_ID + 3;
-    std::vector<uint32_t> compile_args;
     std::vector<uint32_t> runtime_args;
     CoreCoord master_core_coord = {0, 0};
 
-    compile_args.push_back(0);        // cb_id_in0
-    compile_args.push_back(1);        // num_readers
-    compile_args.push_back(0);        // isDram = false (args_config)
-    compile_args.push_back(tt::tile_size(tt::DataFormat::Float16_b));  // aligned_page_size
-    compile_args.push_back(test_id);  // test_id
+    std::unordered_map<std::string, uint32_t> named_compile_args = {
+        {"cb_id_in0", 0},
+        {"num_readers", 1},
+        {"is_dram", false},
+        {"page_size", tt::tile_size(tt::DataFormat::Float16_b)},
+        {"test_id", test_id},
+    };
 
     runtime_args.push_back(1024);  // src_addr
     runtime_args.push_back(2);     // block_height_tiles
@@ -541,7 +547,7 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SL1InterleavedReaderTile) {
     // Test config
     unit_tests::dm::interleaved_to_sharded_hardcoded::TestConfig test_config = {
         .test_id = test_id,
-        .compile_args = compile_args,
+        .named_compile_args = named_compile_args,
         .runtime_args = runtime_args,
         .master_core_coord = master_core_coord,
         .input_data_format = tt::DataFormat::Float16_b};
@@ -561,18 +567,18 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SDRAMInterleavedReaderRowMajor) {
 
     // Parameters
     uint32_t test_id = unit_tests::dm::interleaved_to_sharded_hardcoded::START_ID + 4;
-    std::vector<uint32_t> compile_args;
     std::vector<uint32_t> runtime_args;
     CoreCoord master_core_coord = {0, 0};
     uint32_t num_trids = 4;
 
-    compile_args.push_back(0);        // input_cb_index
-    compile_args.push_back(1);        // scratch_cb_index
-    compile_args.push_back(2048);     // num_units_per_row (stick_size)
-    compile_args.push_back(2);        // isDram = true (args_config)
-    compile_args.push_back(2048);     // aligned_page_size (matches stick_size)
-    compile_args.push_back(test_id);  // test_id
-    compile_args.push_back(num_trids);  // num_trids
+    std::unordered_map<std::string, uint32_t> named_compile_args = {
+        {"cb_id_in0", 0},
+        {"cb_id_in1", 1},
+        {"is_dram", true},
+        {"page_size", 2048},
+        {"test_id", test_id},
+        {"num_trids", num_trids},
+    };
 
     runtime_args.push_back(2560032);  // src_buffer->address(),
     runtime_args.push_back(2048);     // num_units_per_row,
@@ -588,7 +594,7 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SDRAMInterleavedReaderRowMajor) {
     // Test config
     unit_tests::dm::interleaved_to_sharded_hardcoded::TestConfig test_config = {
         .test_id = test_id,
-        .compile_args = compile_args,
+        .named_compile_args = named_compile_args,
         .runtime_args = runtime_args,
         .master_core_coord = master_core_coord};
 
@@ -607,18 +613,18 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SL1InterleavedReaderRowMajor) {
 
     // Parameters
     uint32_t test_id = unit_tests::dm::interleaved_to_sharded_hardcoded::START_ID + 5;
-    std::vector<uint32_t> compile_args;
     std::vector<uint32_t> runtime_args;
     CoreCoord master_core_coord = {0, 0};
     uint32_t num_trids = 4;
 
-    compile_args.push_back(0);        // input_cb_index
-    compile_args.push_back(1);        // scratch_cb_index
-    compile_args.push_back(2048);     // num_units_per_row (stick_size)
-    compile_args.push_back(0);        // isDram = false (args_config)
-    compile_args.push_back(2048);     // aligned_page_size (matches stick_size)
-    compile_args.push_back(test_id);  // test_id
-    compile_args.push_back(num_trids);  // num_trids
+    std::unordered_map<std::string, uint32_t> named_compile_args = {
+        {"cb_id_in0", 0},
+        {"cb_id_in1", 1},
+        {"is_dram", false},
+        {"page_size", 2048},
+        {"test_id", test_id},
+        {"num_trids", num_trids},
+    };
 
     runtime_args.push_back(1024);  // src_buffer->address(),
     runtime_args.push_back(2048);  // num_units_per_row,
@@ -634,7 +640,7 @@ TEST_F(MeshDeviceFixture, TensixDataMovementI2SL1InterleavedReaderRowMajor) {
     // Test config
     unit_tests::dm::interleaved_to_sharded_hardcoded::TestConfig test_config = {
         .test_id = test_id,
-        .compile_args = compile_args,
+        .named_compile_args = named_compile_args,
         .runtime_args = runtime_args,
         .master_core_coord = master_core_coord};
 

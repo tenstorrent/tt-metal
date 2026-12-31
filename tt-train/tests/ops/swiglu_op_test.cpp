@@ -6,12 +6,18 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
 #include <xtensor-blas/xlinalg.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "core/random.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
+#include "test_utils/program_cache.hpp"
+#include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
 
 class SwiGLUForwardTest : public ::testing::Test {
@@ -177,16 +183,16 @@ static void CompareKernelVsReferenceWithShape(const std::vector<uint32_t>& input
 }
 
 std::pair<xt::xarray<float>, xt::xarray<float>> swiglu_elemwise_bw_reference(
-    const xt::xarray<float>& linear1, const xt::xarray<float>& gate, const xt::xarray<float>& dL_dprod) {
-    auto sigmoid = 1.0f / (1.0f + xt::exp(-linear1));
-    auto swished = linear1 * sigmoid;
+    const xt::xarray<float>& gate, const xt::xarray<float>& up, const xt::xarray<float>& dL_dh) {
+    auto sigmoid = 1.0f / (1.0f + xt::exp(-gate));
+    auto swished = gate * sigmoid;
 
-    xt::xarray<float> dL_dgate = swished * dL_dprod;
-    auto dL_dswished = gate * dL_dprod;
-    auto silu_grad = sigmoid * (1.0f + linear1 * (1.0f - sigmoid));
-    xt::xarray<float> dL_dlinear1 = dL_dswished * silu_grad;
+    xt::xarray<float> dup = swished * dL_dh;
+    auto dL_dswished = up * dL_dh;
+    auto silu_grad = sigmoid * (1.0f + gate * (1.0f - sigmoid));
+    xt::xarray<float> dgate = dL_dswished * silu_grad;
 
-    return {dL_dlinear1, dL_dgate};
+    return {dgate, dup};
 }
 
 struct SwigluBackwardReference {
@@ -300,8 +306,8 @@ void CompareSwiGLUBackwardAgainstReference(const std::vector<uint32_t>& input_sh
     auto gate_tt = core::from_xtensor(ref.gate, device);
     auto dL_dprod_tt = core::from_xtensor(ref.dL_dprod, device);
     auto elemwise_result = metal::swiglu_elemwise_bw(linear1_tt, gate_tt, dL_dprod_tt);
-    auto dL_dlinear1_kernel = core::to_xtensor(elemwise_result.dL_dlinear1);
-    auto dL_dgate_kernel = core::to_xtensor(elemwise_result.dL_dgate);
+    auto dL_dlinear1_kernel = core::to_xtensor(elemwise_result.dgate);
+    auto dL_dgate_kernel = core::to_xtensor(elemwise_result.dup);
 
     const float tol = 1e-2f;
     EXPECT_LT(test_utils::relative_l2(out_kernel, ref.out), tol) << "forward mismatch";
@@ -490,4 +496,213 @@ TEST_F(SwiGLUBackwardTest, NIGHTLY_ElemwiseBw_NonAlignedH_4x1x96x128) {
 }
 TEST_F(SwiGLUBackwardTest, NIGHTLY_ElemwiseBw_VeryLarge_1x1x1024x1024) {
     CompareSwiGLUBackwardAgainstReference({1, 1, 1024, 1024}, 1024);
+}
+
+// ============================================================================
+// Section 5: metal::swiglu_elemwise_bw program-cache hits
+// ============================================================================
+// A launch whose specs match a cached program reuses it, and only the buffer addresses of the new
+// tensors are patched in. Each test clears the cache so that its first launch is the miss, and keeps
+// every tensor of the earlier launches alive so that a later launch cannot land on a freed address:
+// the hit must read and write the new buffers and leave the earlier ones untouched. Production runs the
+// op in place (dgate overwrites gate, swiglu_op.cpp and moe_ffn_swiglu_op.cpp), so that pattern
+// is covered on its own, after launches that preallocate differently, and on a batched shape that leaves
+// most of the grid idle.
+// ============================================================================
+
+namespace {
+
+using ttml::test_utils::device_with_empty_program_cache;
+using ttml::test_utils::expect_unchanged;
+using ttml::test_utils::two_core_group_rows_shape;
+using ttml::test_utils::zeros_on_device;
+
+// The outputs a launch hands to the op instead of letting it allocate them.
+enum class ElemwiseBwOutputs { Allocated, InPlace, PreallocatedDGate, PreallocatedDUp, PreallocatedBoth };
+
+std::string to_string(ElemwiseBwOutputs outputs) {
+    switch (outputs) {
+        case ElemwiseBwOutputs::Allocated: return "allocated outputs";
+        case ElemwiseBwOutputs::InPlace: return "dgate in place over gate";
+        case ElemwiseBwOutputs::PreallocatedDGate: return "preallocated dgate";
+        case ElemwiseBwOutputs::PreallocatedDUp: return "preallocated dup";
+        case ElemwiseBwOutputs::PreallocatedBoth: return "both outputs preallocated";
+    }
+    return "unknown";
+}
+
+struct ElemwiseBwLaunch {
+    ElemwiseBwOutputs outputs = ElemwiseBwOutputs::Allocated;
+    ttnn::Tensor gate;
+    ttnn::Tensor up;
+    ttnn::Tensor dL_dh;
+    xt::xarray<float> gate_stored;  // what the kernels read: the values rounded to bf16
+    xt::xarray<float> up_stored;
+    xt::xarray<float> dL_dh_stored;
+    ttml::metal::SwigluElemwiseBwResult result;
+    xt::xarray<float> dgate_result;  // read back right after the launch
+    xt::xarray<float> dup_result;
+    size_t entries_added = 0;  // program-cache entries the launch added
+};
+
+// Launches swiglu_elemwise_bw on fresh inputs of `shape`, handing it the `outputs` pattern, and checks
+// both outputs against the reference.
+ElemwiseBwLaunch launch_elemwise_bw(
+    const std::vector<uint32_t>& shape, uint32_t seed, ElemwiseBwOutputs outputs, const std::string& label) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    ElemwiseBwLaunch launch;
+    launch.outputs = outputs;
+    launch.gate = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -3.0F, 3.0F, seed), device);
+    launch.up = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -2.0F, 2.0F, seed + 1U), device);
+    launch.dL_dh = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed + 2U), device);
+    launch.gate_stored = core::to_xtensor(launch.gate);
+    launch.up_stored = core::to_xtensor(launch.up);
+    launch.dL_dh_stored = core::to_xtensor(launch.dL_dh);
+
+    std::optional<ttnn::Tensor> preallocated_dgate;
+    std::optional<ttnn::Tensor> preallocated_dup;
+    if (outputs == ElemwiseBwOutputs::InPlace) {
+        preallocated_dgate = launch.gate;
+    }
+    if (outputs == ElemwiseBwOutputs::PreallocatedDGate || outputs == ElemwiseBwOutputs::PreallocatedBoth) {
+        preallocated_dgate = zeros_on_device(shape);
+    }
+    if (outputs == ElemwiseBwOutputs::PreallocatedDUp || outputs == ElemwiseBwOutputs::PreallocatedBoth) {
+        preallocated_dup = zeros_on_device(shape);
+    }
+
+    const auto entries_before = device->num_program_cache_entries();
+    launch.result = metal::swiglu_elemwise_bw(
+        launch.gate,
+        launch.up,
+        launch.dL_dh,
+        /*activation=*/{},
+        preallocated_dgate,
+        preallocated_dup);
+    launch.entries_added = device->num_program_cache_entries() - entries_before;
+
+    if (preallocated_dgate.has_value()) {
+        EXPECT_EQ(launch.result.dgate.buffer()->address(), preallocated_dgate->buffer()->address())
+            << label << ": dgate must be the preallocated tensor";
+    }
+    if (preallocated_dup.has_value()) {
+        EXPECT_EQ(launch.result.dup.buffer()->address(), preallocated_dup->buffer()->address())
+            << label << ": dup must be the preallocated tensor";
+    }
+    launch.dgate_result = core::to_xtensor(preallocated_dgate.value_or(launch.result.dgate));
+    launch.dup_result = core::to_xtensor(preallocated_dup.value_or(launch.result.dup));
+
+    const auto [expected_dgate, expected_dup] =
+        swiglu_elemwise_bw_reference(launch.gate_stored, launch.up_stored, launch.dL_dh_stored);
+    const float tol = 1e-2f;
+    EXPECT_LT(test_utils::relative_l2(launch.dgate_result, expected_dgate), tol) << label << ": dgate mismatch";
+    EXPECT_LT(test_utils::relative_l2(launch.dup_result, expected_dup), tol) << label << ": dup mismatch";
+    return launch;
+}
+
+// Every tensor of `launch` still holds what it held right after the launch.
+void expect_launch_unchanged(const ElemwiseBwLaunch& launch, const std::string& label) {
+    if (launch.outputs != ElemwiseBwOutputs::InPlace) {  // in place, gate is dgate, checked below
+        expect_unchanged(launch.gate, launch.gate_stored, label + " gate");
+    }
+    expect_unchanged(launch.up, launch.up_stored, label + " up");
+    expect_unchanged(launch.dL_dh, launch.dL_dh_stored, label + " dL_dh");
+    expect_unchanged(launch.result.dgate, launch.dgate_result, label + " dgate");
+    expect_unchanged(launch.result.dup, launch.dup_result, label + " dup");
+}
+
+void expect_distinct_buffers(const ElemwiseBwLaunch& a, const ElemwiseBwLaunch& b) {
+    EXPECT_NE(b.gate.buffer()->address(), a.gate.buffer()->address());
+    EXPECT_NE(b.up.buffer()->address(), a.up.buffer()->address());
+    EXPECT_NE(b.dL_dh.buffer()->address(), a.dL_dh.buffer()->address());
+    EXPECT_NE(b.result.dgate.buffer()->address(), a.result.dgate.buffer()->address());
+    EXPECT_NE(b.result.dup.buffer()->address(), a.result.dup.buffer()->address());
+}
+
+// Launches the patterns in order on fresh inputs of the same specs, every launch alive until the end. A
+// pattern that already ran in this sequence must hit its cached program; a new pattern may or may not,
+// depending on whether the cache keys on which outputs are preallocated, and must write its own outputs
+// either way.
+void run_elemwise_bw_pattern_sequence(const std::vector<ElemwiseBwOutputs>& patterns, uint32_t seed) {
+    device_with_empty_program_cache();
+    const auto shape = two_core_group_rows_shape(32U);
+
+    std::vector<ElemwiseBwLaunch> launches;
+    std::set<ElemwiseBwOutputs> launched;
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        const auto label = "launch " + std::to_string(i) + " (" + to_string(patterns[i]) + ")";
+        launches.push_back(launch_elemwise_bw(shape, seed + 10U * static_cast<uint32_t>(i), patterns[i], label));
+        if (i == 0U) {
+            ASSERT_GT(launches.back().entries_added, 0U) << "the first launch must compile a program";
+        } else {
+            expect_distinct_buffers(launches[i - 1U], launches[i]);
+            if (launched.contains(patterns[i])) {
+                EXPECT_EQ(launches.back().entries_added, 0U) << label << " must reuse the program of the same pattern";
+            }
+        }
+        launched.insert(patterns[i]);
+    }
+    for (size_t i = 0; i < launches.size(); ++i) {
+        expect_launch_unchanged(launches[i], "launch " + std::to_string(i));
+    }
+}
+
+// Launch A compiles the program of `outputs`; launch B, on new inputs of the same specs while launch A's tensors stay
+// alive, must reuse it.
+void run_hit_after_miss(
+    const std::vector<uint32_t>& shape, ElemwiseBwOutputs outputs, uint32_t seed_a, uint32_t seed_b) {
+    device_with_empty_program_cache();
+    const bool in_place = outputs == ElemwiseBwOutputs::InPlace;
+    const auto a = launch_elemwise_bw(shape, seed_a, outputs, in_place ? "launch A (in place)" : "launch A");
+    ASSERT_GT(a.entries_added, 0U) << "the first launch must compile a program";
+    const auto b = launch_elemwise_bw(
+        shape, seed_b, outputs, in_place ? "launch B (in place, cache hit)" : "launch B (cache hit)");
+    EXPECT_EQ(b.entries_added, 0U) << "launch B must reuse launch A's program";
+    expect_distinct_buffers(a, b);
+    expect_launch_unchanged(a, "launch A");
+}
+
+}  // namespace
+
+TEST_F(SwiGLUBackwardTest, ElemwiseBw_CacheHitReadsFreshBuffers_TwoCoreGroups) {
+    run_hit_after_miss(two_core_group_rows_shape(64U), ElemwiseBwOutputs::Allocated, 101U, 201U);
+}
+
+// The production call: dgate is written over gate, so gate's buffer appears twice among the
+// op's tensors.
+TEST_F(SwiGLUBackwardTest, ElemwiseBw_InPlaceCacheHit_TwoCoreGroups) {
+    run_hit_after_miss(two_core_group_rows_shape(64U), ElemwiseBwOutputs::InPlace, 301U, 401U);
+}
+
+// The production call on fewer tile-rows than any grid has cores: two batch entries of 71 rows pad to
+// 2 * 3 = 6 tile-rows, one per core. The hit must patch exactly those six cores; on the full-grid shapes
+// above, a walk over logical tile-rows (4 here), one batch entry (3) or tiles (12) patches the same cores.
+TEST_F(SwiGLUBackwardTest, ElemwiseBw_InPlaceCacheHit_BatchedPartialGrid) {
+    run_hit_after_miss({2U, 1U, 71U, 64U}, ElemwiseBwOutputs::InPlace, 701U, 801U);
+}
+
+// Allocated outputs first, then the production in-place call and every preallocation pattern. The last
+// two launches repeat the dup patterns, so that they hit the programs those patterns compiled when
+// the cache keys on which outputs are preallocated.
+TEST_F(SwiGLUBackwardTest, ElemwiseBw_PreallocatedOutputsAfterAllocatedOutputs_TwoCoreGroups) {
+    using enum ElemwiseBwOutputs;
+    run_elemwise_bw_pattern_sequence(
+        {Allocated,
+         InPlace,
+         InPlace,
+         PreallocatedDGate,
+         PreallocatedDUp,
+         PreallocatedBoth,
+         Allocated,
+         PreallocatedDUp,
+         PreallocatedBoth},
+        501U);
+}
+
+// A preallocated output first, then patterns that hand the op fewer or different tensors.
+TEST_F(SwiGLUBackwardTest, ElemwiseBw_AllocatedOutputsAfterPreallocatedOutputs_TwoCoreGroups) {
+    using enum ElemwiseBwOutputs;
+    run_elemwise_bw_pattern_sequence({PreallocatedDGate, Allocated, PreallocatedDUp, InPlace, PreallocatedDGate}, 601U);
 }

@@ -17,9 +17,14 @@ using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
-
 // Mask that keeps the low 16 bits (the UInt16 value) of a 32-bit dest word and clears the garbage high bits.
 constexpr std::uint16_t UINT16_LOW_MASK = 0xFFFF;
+
+// Largest UInt16 value: what an out-of-range unsigned input saturates to.
+constexpr std::uint16_t UINT16_SATURATE_VALUE = 0xFFFF;
+
+// Bit width of UInt16: a uint32 fits in it exactly when it has at least this many leading zeros.
+constexpr std::uint32_t UINT16_BIT_WIDTH = 16;
 
 // SFPSTORE mode that swaps the high and low 16 bits before writing, so a value computed in the low 16 bits
 // lands in the high 16 bits where the packer reads UInt16 out of a 32-bit dest word.
@@ -48,18 +53,27 @@ inline void disarm_sfploadmacro_misc() {
 #endif
 }
 
+// float -> uint16 truncates toward zero like the other integer destinations. SFP_STOCH_RND
+// rounds to nearest (ties away from zero), and max(0, x - 0.5) rounds to trunc(x) for every
+// finite x. The uint16 mode drops the sign, so the clamp is needed, and it must follow the
+// subtraction (max(0, x) - 0.5 rounds 0 to 1). Values from 65535 up saturate to 65535.
+// The plain loops need an SFPNOP after SFPADDI: SFPSWAP reads its operands before the SFPADDI
+// result is visible, and the hardware does not stall for it.
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_typecast_fp32_to_uint16() {
 #ifdef DISABLE_SFPLOADMACRO
-#pragma GCC unroll 0
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
+        TTI_SFPADDI(0xBF00, p_sfpu::LREG0, 0);  // -0.5
+        TTI_SFPNOP;
         TTI_SFPSWAP(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 9);
-        TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+        TTI_SFPNOP;  // SFPSWAP's second write can collide with the SFP_STOCH_RND write
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
         if (is_fp32_dest_acc_en) {
             TTI_SFPSTORE(p_sfpu::LREG0, SFPSTORE_MODE_SWAP_HI_LO16, ADDR_MOD_2, 0);
         } else {
-            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::LO16, ADDR_MOD_2, 0);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::UINT16, ADDR_MOD_2, 0);
         }
     }
 #else
@@ -68,26 +82,30 @@ inline void calculate_typecast_fp32_to_uint16() {
         //
         // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
         //
-        // t | Load | Simple            | MAD | Round            | Store   |
-        // - | ---- | ----------------- | --- | ---------------- | ------- |
-        // 0 | [v]  |                   |     |                  |         |
-        // 1 | nop  | [v] = max(v, 0.0) |     |                  |         |
-        // 0 | ...  | (must be idle)    |     | (must be idle)   |         |
-        // 1 | ...  |                   |     | [v] L16 = rnd(v) |         |
-        // 0 | ...  |                   |     |                  | [v] L16 |
+        // t | Load | Simple            | MAD            | Round            | Store   |
+        // - | ---- | ----------------- | -------------- | ---------------- | ------- |
+        // 0 | [v]  |                   |                |                  |         |
+        // 1 | nop  |                   | [v] = v - 0.5  |                  |         |
+        // 4 | ...  | [v] = max(v, 0.0) | (must be idle) |                  |         |
+        // 5 | ...  | (must be idle)    |                | (must be idle)   |         |
+        // 6 | ...  |                   |                | [v] L16 = rnd(v) |         |
+        // 7 | ...  |                   |                |                  | [v] L16 |
 
         // SFPLOADMACRO operand encoding: operand0 = (macro_select << 2) | (VD & 3) and the
         // trailing operand = VD >> 2, so the hardware reconstructs the value-register index
         // VD = (trailing << 2) | (operand0 & 3) -- a 3-bit index spanning LREG0..LREG7 -- while
-        // operand0[3:2] selects which armed macro fires. Here VD is 0/1 and macro_select 0, so
+        // operand0[3:2] selects which armed macro fires. Here VD is 0..3 and macro_select 0, so
         // the mask/shift are no-ops, but the same idiom addresses VD >= 4 elsewhere (e.g.
         // calculate_typecast_uint32_to_fp32 fires macro 2 with VD = LREG7).
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            int v = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
+            int v = d & 3;  // rotate over p_sfpu::LREG0..LREG3
             TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_2, v >> 2);
             TTI_SFPNOP;
         }
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
         TTI_SFPNOP;
         TTI_SFPNOP;
         TTI_SFPNOP;
@@ -96,11 +114,15 @@ inline void calculate_typecast_fp32_to_uint16() {
         // mode, so this case uses the plain loop. The init still armed the macro Misc word, so
         // disarm the leftover state first (WH hangs otherwise running a plain loop with it, #46751).
         disarm_sfploadmacro_misc();
-#pragma GCC unroll 0
+#pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
+            TTI_SFPADDI(0xBF00, p_sfpu::LREG0, 0);  // -0.5
+            TTI_SFPNOP;
             TTI_SFPSWAP(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 9);
-            TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+            TTI_SFPNOP;  // SFPSWAP's second write can collide with the SFP_STOCH_RND write
+            TTI_SFP_STOCH_RND(
+                0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
             TTI_SFPSTORE(p_sfpu::LREG0, SFPSTORE_MODE_SWAP_HI_LO16, ADDR_MOD_2, 0);
         }
     }
@@ -112,9 +134,9 @@ inline void calculate_typecast_uint16_to_fp16b() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::LO16, ADDR_MOD_3, 0);
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::UINT16, ADDR_MOD_3, 0);
         TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
     }
 #else
@@ -132,7 +154,7 @@ inline void calculate_typecast_uint16_to_fp16b() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         int v = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::LO16, ADDR_MOD_2, v >> 2);
+        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, v >> 2);
     }
     TTI_SFPNOP;
     TTI_SFPNOP;
@@ -152,7 +174,7 @@ inline void calculate_typecast_int32_to_fp16b() {
         TTI_SFPSETCC(0, p_sfpu::LREG1, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);  // cc = lreg[1] < 0
         TTI_SFPADDI(0xcf00, p_sfpu::LREG0, 0);                            // lreg[0] += -2**31
         TTI_SFPENCC(0, 0, 0, 0);                                          // restore cc
-        TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
     }
 #else
@@ -280,7 +302,7 @@ inline void calculate_typecast_fp32_to_fp16b() {
     // low 16 bits (&0xFFFF0000), and store FP32 for 32-bit-Dest correctness. The historical
     // macro relied on a FP16B store to truncate and does not reproduce the masked-FP32 result,
     // so it is not equivalent and is not restored here. See #46751.
-#pragma GCC unroll 0
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
         TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
@@ -305,7 +327,7 @@ inline void calculate_typecast_uint16_to_fp32() {
     }
 #else
     if constexpr (!is_fp32_dest_acc_en) {
-        // 16-bit Dest: SFPLOADMACRO fast path, throughput of 1 cycle per input row. The LO16 load
+        // 16-bit Dest: SFPLOADMACRO fast path, throughput of 1 cycle per input row. The UINT16 load
         // keeps only the low 16 bits (the UInt16 value), so casting it matches the plain loop's
         // INT32 load + 0xFFFF mask + cast.
         //
@@ -321,16 +343,16 @@ inline void calculate_typecast_uint16_to_fp32() {
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::LO16, ADDR_MOD_2, v >> 2);
+            TTI_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, v >> 2);
         }
         TTI_SFPNOP;
         TTI_SFPNOP;
     } else {
-        // 32-bit Dest: the macro's LO16 load cannot reproduce the INT32 + 0xFFFF mask path, so
+        // 32-bit Dest: the macro's UINT16 load cannot reproduce the INT32 + 0xFFFF mask path, so
         // this case uses the plain loop. The init still armed the macro Misc word, so disarm the
         // leftover state first (WH hangs otherwise running a plain loop with it, #46751).
         disarm_sfploadmacro_misc();
-#pragma GCC unroll 0
+#pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
             TTI_SFPAND(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
@@ -408,7 +430,7 @@ inline void calculate_typecast_uint32_to_fp16b() {
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
         TTI_SFPADDI(0x4f00, p_sfpu::LREG1, 0);  // 2^31
         TTI_SFPENCC(0, 0, 0, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_2, 0);
     }
 #else
@@ -518,7 +540,7 @@ inline void calculate_typecast_uint16_to_uint32() {
     }
 #else
     if constexpr (!is_fp32_dest_acc_en) {
-        // 16-bit Dest: SFPLOADMACRO fast path, throughput of 1 cycle per input row. The LO16 load
+        // 16-bit Dest: SFPLOADMACRO fast path, throughput of 1 cycle per input row. The UINT16 load
         // keeps only the low 16 bits (the UInt16 value) and zero-extends them, so the INT32 store
         // matches the plain loop's INT32 load + 0xFFFF mask.
         //
@@ -533,11 +555,11 @@ inline void calculate_typecast_uint16_to_uint32() {
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::LO16, ADDR_MOD_2, v >> 2);
+            TTI_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, v >> 2);
         }
         TTI_SFPNOP;
     } else {
-        // 32-bit Dest: the macro's LO16 load cannot reproduce the INT32 + 0xFFFF mask path, so
+        // 32-bit Dest: the macro's UINT16 load cannot reproduce the INT32 + 0xFFFF mask path, so
         // this case uses the plain loop. The init still armed the macro Misc word, so disarm the
         // leftover state first (WH hangs otherwise running a plain loop with it, #46751).
         disarm_sfploadmacro_misc();
@@ -553,20 +575,18 @@ inline void calculate_typecast_uint16_to_uint32() {
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_typecast_uint32_to_uint16() {
-    // Kept as a plain loop (no SFPLOADMACRO): #46231 rewrote this to shift the value right by 16
-    // and renormalize (2's-complement + shift + OR) before the swap-hi-lo16 store. The historical
-    // macro used a LO16-load 2-macro pipeline on a different bit layout and computes a different
-    // result, so it is not equivalent and is not restored here. See #46751.
+    // Saturation: x >= 2^16 exactly when clz(x) < 16 (SFPLZ returns 32 for x == 0, and reads
+    // bit 31 as data), so those lanes are overwritten with 0xFFFF and the rest keep x, whose
+    // high half is already zero. The LO16 store (SFPSTORE mode 9) swaps the 16-bit halves, so
+    // the UInt16 result lands in the high half of the Dest word, where the packer reads it.
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
-        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
-        TTI_SFPSHFT((-16) & 0xFFF, 0, p_sfpu::LREG0, 1);
-        TTI_SFPIADD(
-            0, p_sfpu::LCONST_0, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_CC_NONE | sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST);
-        TTI_SFPSHFT((-16) & 0xFFF, 0, p_sfpu::LREG0, 1);
-        TTI_SFPOR(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
-        TTI_SFPSTORE(p_sfpu::LREG1, SFPSTORE_MODE_SWAP_HI_LO16, ADDR_MOD_2, 0);
+        sfpi::vUInt x = sfpi::dst_reg[0].template mode<sfpi::DataLayout::U32>(ADDR_MOD_3);
+        v_if(sfpi::lz(x) < UINT16_BIT_WIDTH) { x = sfpi::vUInt(UINT16_SATURATE_VALUE); }
+        v_endif;
+        // No dst_reg++: the ADDR_MOD_2 store (hardware slot 6, dest.incr = 2 from
+        // init_typecast_uint32_to_uint16) advances Dest to the next row.
+        sfpi::dst_reg[0].template mode<sfpi::DataLayout::LO16>(ADDR_MOD_2) = x;
     }
 }
 
@@ -578,7 +598,8 @@ inline void calculate_typecast_int32_to_uint16() {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
         TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, 0);
         TTI_SFPSWAP(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 9);
-        TTI_SFP_STOCH_RND(0, 0, 0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+        TTI_SFPNOP;  // SFPSWAP's second write can collide with the SFP_STOCH_RND write
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
         TTI_SFPSTORE(p_sfpu::LREG0, SFPSTORE_MODE_SWAP_HI_LO16, ADDR_MOD_2, 0);
     }
 #else
@@ -618,7 +639,6 @@ inline void calculate_typecast_int32_to_uint16() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_fp32_to_fp16b() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 1;
     sfpi::vConstIntPrgm1 = 0x7fff;
@@ -627,7 +647,6 @@ inline void init_typecast_fp32_to_fp16b() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint16_to_uint32() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifdef DISABLE_SFPLOADMACRO
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, UINT16_LOW_MASK);
@@ -640,7 +659,7 @@ inline void init_typecast_uint16_to_uint32() {
     // macro before its plain loop (see disarm_sfploadmacro_misc / #46751).
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, UINT16_LOW_MASK);
 
-    // Macro 0: store only (the LO16 load already zero-extends the UInt16 value).
+    // Macro 0: store only (the UINT16 load already zero-extends the UInt16 value).
     {
         constexpr std::uint32_t simple_bits = 0;
         constexpr std::uint32_t mad_bits = 0;
@@ -669,7 +688,6 @@ inline void preload_sign_magnitude_cast_fixup() { sfpi::vConstIntPrgm0 = -31; }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint32_to_fp32() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = -23;
     sfpi::vConstFloatPrgm1 = 8388608.0f;  // 2^23
@@ -711,7 +729,6 @@ inline void init_typecast_uint32_to_fp32() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int32_to_fp32() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     constexpr int t = p_sfpu::LREG4;
@@ -747,7 +764,6 @@ inline void init_typecast_int32_to_fp32() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int32_to_fp16b() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     constexpr int t = p_sfpu::LREG4;
@@ -786,7 +802,6 @@ inline void init_typecast_int32_to_fp16b() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint16_to_fp32() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifdef DISABLE_SFPLOADMACRO
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, UINT16_LOW_MASK);
@@ -825,7 +840,6 @@ inline void init_typecast_uint16_to_fp32() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint16_to_fp16b() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
@@ -857,7 +871,6 @@ inline void init_typecast_uint16_to_fp16b() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint32_to_fp16b() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     preload_sign_magnitude_cast_fixup();
@@ -894,25 +907,31 @@ inline void init_typecast_uint32_to_fp16b() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_fp32_to_uint16() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
-    // Programs the macro used by the 16-bit Dest (LO16 store) path of
+    // Programs the macro used by the 16-bit Dest (UINT16 store) path of
     // calculate_typecast_fp32_to_uint16. The 32-bit Dest path uses the plain loop and
     // disarms this macro first (the init cannot see is_fp32_dest_acc_en; see #46751).
 
     // InstructionTemplate[0]
-    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, 0xf);  // L[VD] = max(0, L[VD])
+    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, sfpi::SFPSWAP_MOD1_VEC_MAX_MIN);  // L[VD] = max(0, L[VD])
+    TTI_SFPNOP;  // The instruction after a template SFPSWAP executes twice
 
     // InstructionTemplate[1]
     TTI_SFP_STOCH_RND(0, 0, 0, 0, 13, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
 
-    // Macro 0
+    // InstructionTemplate[2]
+    TTI_SFPADDI(0xBF00, 14, 0);  // L[VD] += -0.5
+
+    // Macro 0, one load every 2 cycles: MAD x - 0.5 at delay 0, Simple max(0, .) at 3, Round at
+    // 5, Store at 6. The swap lands on a cycle with no MAD and is followed by one with no Simple
+    // or Round. [v] is live for 7 cycles, so VD rotates over four LRegs and the loop ends with
+    // six SFPNOPs to drain the last macro.
     {
-        constexpr std::uint32_t simple_bits = 0x80 | 0x00 | (0 << 3) | (4 + 0);
-        constexpr std::uint32_t mad_bits = 0;
-        constexpr std::uint32_t round_bits = 0x00 | 0x40 | (2 << 3) | (4 + 1);
-        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (3 << 3) | 3;
+        constexpr std::uint32_t simple_bits = 0x80 | 0x00 | (3 << 3) | (4 + 0);
+        constexpr std::uint32_t mad_bits = 0x00 | 0x00 | (0 << 3) | (4 + 2);
+        constexpr std::uint32_t round_bits = 0x00 | 0x40 | (5 << 3) | (4 + 1);
+        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (6 << 3) | 3;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
@@ -920,27 +939,26 @@ inline void init_typecast_fp32_to_uint16() {
     }
 
     // Misc: {
-    //   StoreMod0: LO16,
+    //   StoreMod0: UINT16,
     //   UsesLoadMod0ForStore: {0},
     //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1)
     // }
-    TTI_SFPCONFIG(0x100 | InstrModLoadStore::LO16, 8, 1);
+    TTI_SFPCONFIG(0x100 | InstrModLoadStore::UINT16, 8, 1);
 #endif
 }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint32_to_uint16() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int32_to_uint16() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
-    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, 0xf);  // L[VD] = max(0, L[VD])
+    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, sfpi::SFPSWAP_MOD1_VEC_MAX_MIN);  // L[VD] = max(0, L[VD])
+    TTI_SFPNOP;  // The instruction after a template SFPSWAP executes twice
 
     // InstructionTemplate[1]
     TTI_SFP_STOCH_RND(0, 0, 0, 0, 13, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
@@ -958,8 +976,7 @@ inline void init_typecast_int32_to_uint16() {
     }
 
     // Misc: {
-    //   StoreMod0: SFPSTORE_MODE_SWAP_HI_LO16 (swap hi/lo 16 before write; changed from the
-    //              historical LO16 to match the plain loop's swap-hi-lo16 store),
+    //   StoreMod0: SFPSTORE_MODE_SWAP_HI_LO16 (swap hi/lo 16 before write),
     //   UsesLoadMod0ForStore: {0},
     //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1)
     // }
@@ -1004,19 +1021,15 @@ inline void calculate_typecast_fp32_to_uint8() {
     }
 }
 
+// The uint8 wrap of any 32-bit input is its low byte: (x + 256) & 0xFF == x & 0xFF (adding 256
+// never touches bits 7:0, mod-2^32 wrap included) and (x & 0xFFFF) & 0xFF == x & 0xFF, so neither a
+// bias nor a UInt16 pre-mask is needed; `u16` is kept for the dispatchers but selects nothing.
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool u16 = false>
 inline void calculate_typecast_uint_to_uint8() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; ++d) {
-        if constexpr (u16) {
-            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
-            TTI_SFPAND(0, p_sfpu::LREG13, p_sfpu::LREG0, 0);
-        } else {
-            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
-        }
-        TTI_SFPIADD(256, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
-        TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG0, 0);
-        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_2, 0);
+        sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_3);
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_2) = x & sfpi::vConstIntPrgm0;
     }
 }
 
@@ -1109,29 +1122,24 @@ inline void calculate_typecast_int8_to_fp32() {
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_fp32_to_uint8() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 0xFF;
 }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint_to_uint8() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 0xFF;
-    sfpi::vConstIntPrgm1 = UINT16_LOW_MASK;
 }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int8_input() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = INT8_SIGN_MASK;
 }
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int8_to_fp32() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = INT8_SIGN_MASK;
 #ifndef DISABLE_SFPLOADMACRO

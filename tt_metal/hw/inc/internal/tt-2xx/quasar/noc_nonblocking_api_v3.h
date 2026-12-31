@@ -434,8 +434,9 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline(
     // instruction. LEN is the transfer size. The INLINE_WR/BYTE_ENABLE MISC bits
     // with a byte-enable mask in LEN never complete on this NIU (no ack, no
     // data), and one such issue wedges every later barrier on the core.
-    // Quasar-only: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
+    // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint32_t num_dests = 1;
     uint32_t mcast_coord = 0;
     if (mcast) {
@@ -500,8 +501,9 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_multicast(
     // Same recipe as noc_fast_write_dw_inline (see there); the caller supplies
     // the destination count. The sender is not included, so a rectangle that
     // contains it has one destination fewer than its area.
-    // Quasar-only: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
+    // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint32_t mcast_coord = 0;
     if (mcast) {
         const noc_att::NocMulticastAddress mcast_target =
@@ -815,7 +817,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_set_state(
     uint32_t noc, uint32_t cmd_buf, uint64_t dest_addr, uint32_t be, uint32_t static_vc, uint32_t val = 0) {
     // Reference recipe (cmdbuff_api.hpp): plain write, LEN = dword; see
     // noc_fast_write_dw_inline for why the INLINE_WR/BYTE_ENABLE form is wrong.
-    // Quasar-only: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
+    // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
     if constexpr (set_val) {
         noc_v3_inline_write_state_val = val;
@@ -845,7 +847,8 @@ template <
     bool update_val = false,
     bool posted = false,
     bool update_counter = true,
-    InlineWriteDst dst_type = InlineWriteDst::DEFAULT>
+    InlineWriteDst dst_type = InlineWriteDst::DEFAULT,
+    bool skip_cmdbuf_chk = false>  // as on Wormhole and Blackhole; the simple command buffer has no ready wait here
 inline __attribute__((always_inline)) void noc_fast_write_dw_inline_with_state(
     uint32_t noc, uint32_t cmd_buf, uint32_t val = 0, uint64_t dest_addr = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
@@ -1236,7 +1239,8 @@ template <
     enum CQNocSend send = CQ_NOC_SEND,
     enum CQNocWait wait = CQ_NOC_WAIT,
     bool update_counter = true,
-    bool posted = false>
+    bool posted = false,
+    bool update_addr_mid = true>  // accepted (unused) so callers written for Blackhole compile
 inline __attribute__((always_inline)) void noc_wwrite_with_state(
     uint32_t noc, uint32_t src_addr, uint32_t dst_noc_addr, uint64_t dst_addr, uint32_t size = 0, uint32_t ndests = 1) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
@@ -1289,8 +1293,8 @@ template <uint32_t cmd_buf, enum CQNocCmdFlags cmd_flags = CQ_NOC_mkp>
 inline __attribute__((always_inline)) void noc_inline_dw_write_init_state(uint32_t noc, uint32_t vc) {
     static_assert(cmd_buf <= 2, "Qsr has 2 complex cmd buffers (0,1) and one simple (2) command buffer");
     (void)noc;
-    static_assert(
-        (cmd_flags & CQ_NOC_CMD_FLAG_MCAST) == 0, "inline-write multicast is not implemented under ATT (V3 traps)");
+    // AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes.
+    static_assert((cmd_flags & CQ_NOC_CMD_FLAG_MCAST) == 0, "inline-write multicast is not supported on Quasar");
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS | ((cmd_flags & CQ_NOC_CMD_FLAG_POSTED) ? CMD_BUF_MISC_POSTED : 0);
 
     if constexpr (cmd_buf == 2) {
@@ -1341,7 +1345,7 @@ inline __attribute__((always_inline)) void noc_inline_dw_write_with_state(
         }
     }
     if constexpr (flags & CQ_NOC_INLINE_FLAG_BE) {
-        // Quasar-only: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
+        // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
         ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
     }
     if constexpr (send) {

@@ -19,6 +19,7 @@ file(
     clone/device/kernels/*.cpp
     concat/device/kernels/*.cpp
     concat/device/kernels/*.hpp
+    concat/codegen/kernels/*.cpp
     common/kernels/*.hpp
     common/kernels/codegen/*.cpp
     common/kernels/codegen/*.h
@@ -60,7 +61,6 @@ file(
     transpose/device/kernels/*.cpp
     untilize/device/kernels/*.cpp
     untilize/codegen/kernels/*.cpp
-    untilize/codegen/kernels/*.h
     untilize_with_unpadding/device/kernels/*.cpp
 )
 target_sources(
@@ -112,7 +112,6 @@ target_sources(
             concat/device/concat_device_operation.hpp
             concat/device/concat_device_operation_types.hpp
             concat/device/concat_program_factory.hpp
-            concat/device/concat_s2i_program_factory.hpp
             concat/device/concat_s2s_multi_program_factory.hpp
             concat/device/concat_block_sharded_program_factory.hpp
             concat/device/concat_s2s_rm_program_factory.hpp
@@ -162,6 +161,7 @@ target_sources(
             # move/
             move/move.hpp
             move/move_nanobind.hpp
+            move/device/move_bank_split_program_factory.hpp
             move/device/move_device_operation_types.hpp
             move/device/move_overlap_program_factory.hpp
             move/device/move_program_factory.hpp
@@ -176,7 +176,6 @@ target_sources(
             pad/pad_nanobind.hpp
             pad/device/pad_device_operation.hpp
             pad/device/pad_device_operation_types.hpp
-            pad/device/pad_rm_reader_writer_multi_core_program_factory.hpp
             pad/device/pad_rm_reader_writer_multi_core_default_program_factory.hpp
             pad/device/pad_rm_reader_writer_program_factory.hpp
             pad/device/pad_rm_sharded_height_only_program_factory.hpp

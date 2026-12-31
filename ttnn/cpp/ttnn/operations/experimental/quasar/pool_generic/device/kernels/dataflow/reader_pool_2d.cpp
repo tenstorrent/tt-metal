@@ -80,22 +80,16 @@ ALWI void read_kernel_with_top_left_index(
         // FACE_WIDTH < kernel_size_hw < TILE_HEIGHT), the rows in
         // [total_elems_to_reduce, num_tilized_rows) are never overwritten by the async_reads
         // below and would otherwise contribute junk to the reduce. Fill only that tail region
-        // with the init value -- the leading rows will be fully overwritten by process_h().
-        if constexpr (!is_large_kernel) {
-            if constexpr (num_tilized_rows > total_elems_to_reduce) {
+        // with the init value -- the leading rows will be fully overwritten by process_h(). The start-up
+        // clear already set them in every in_cb entry, so refill only after zero_out_page wiped them.
+        if constexpr (!is_large_kernel && zero_pages && last_tile_is_partial) {
+            if (num_tilized_rows > total_elems_to_reduce && c_i == in_nblocks_c - 1) {
                 constexpr uint32_t row_stride_elems =
                     wide_reduction ? (MAX_TILES_PER_REDUCTION * TILE_WIDTH) : (in_ntiles_c * TILE_WIDTH);
                 constexpr uint32_t tail_offset_bytes = total_elems_to_reduce * row_stride_elems * BYTES_PER_ELEM;
                 constexpr uint32_t tail_elems = (num_tilized_rows - total_elems_to_reduce) * row_stride_elems;
                 fill_with_val(
                     in_cb.get_write_ptr() + tail_offset_bytes, tail_elems, static_cast<uint16_t>(bf16_init_value));
-#ifdef ARCH_QUASAR
-                // Quasar sim coherency: write back the CPU-store tail fill so compute's TL1 read of in_cb's
-                // pad rows sees the init value (not stale L1). Same reason as the window-copy write-back.
-                flush_l2_cache_range(
-                    static_cast<uintptr_t>(in_cb.get_write_ptr() + tail_offset_bytes),
-                    static_cast<size_t>(tail_elems) * 2);
-#endif
             }
         }
         for (uint32_t h = 0; h < kernel_h; ++h) {
@@ -103,34 +97,12 @@ ALWI void read_kernel_with_top_left_index(
                 const uint32_t stick_offset = ind + w_offset + h * dilation_h * in_w_padded;
                 const uint32_t read_offset =
                     in_l1_read_base_addr + (stick_offset * shard_width_bytes + c_i * MAX_BYTES_PER_REDUCTION);
-#ifdef ARCH_QUASAR
-                // Quasar sim: a local self-loopback NOC read (self_ep, src_coord==dst_coord) into in_cb drops
-                // data / reads stale SRAM. The window gather is a same-core L1->L1 copy, so do it with a direct
-                // RISC copy for reliable data. read_offset and the in_cb write ptr are L1-aligned (>=16B) and
-                // read_bytes is L1-aligned, so a uint32 word copy is safe. (NOTE: the 64c-after-32c failure is
-                // NOT this path -- CPU and NOC reads BOTH see the same wrong TL1 data at base, so the input
-                // tensor's L1 data is genuinely stale after 32c, a host-upload/L1-alloc issue, not the gather.)
-                {
-                    volatile tt_l1_ptr uint32_t* rp_src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(read_offset);
-                    volatile tt_l1_ptr uint32_t* rp_dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in_cb.get_write_ptr() + write_offset);
-                    const uint32_t rp_nwords = (read_bytes * w_multiple) >> 2;
-                    for (uint32_t rp_i = 0; rp_i < rp_nwords; ++rp_i) {
-                        rp_dst[rp_i] = rp_src[rp_i];
-                    }
-                    // Write back the CPU-store copy to TL1 so the compute unpack (which reads in_cb from TL1)
-                    // sees it. Without this, compute reduces stale/zero in_cb.
-                    flush_l2_cache_range(
-                        reinterpret_cast<uintptr_t>(rp_dst), static_cast<size_t>(read_bytes * w_multiple));
-                }
-#else
                 noc.async_read(
                     self_ep,
                     in_cb,
                     read_bytes * w_multiple,
                     experimental::local_addr(read_offset),
                     {.offset_bytes = write_offset});
-#endif
                 // if compute is using tilize_reconfig we will only untilize the needed number of tiles rather
                 // than the entire MAX_TILES_PER_REDUCTION, thus we use a different offset for the write address
                 if constexpr (tilize_reconfig) {
@@ -287,44 +259,38 @@ void kernel_main() {
     DataflowBuffer in_shard_cb(in_shard_cb_id);
     DataflowBuffer scratch_cb(scratch_cb_id);      // [DEBUG scratch->DM]
     DataflowBuffer out_shard_cb(out_shard_cb_id);  // [DEBUG scratch->out] borrowed OUTPUT view (NoC dest)
-    // Compute reserves/pushes the WHOLE scratch CB per output stick; wait/pop the same whole-CB count so
-    // the single-tile scratch serializes and we never read a partially/overlapping-written tile.
     constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
     DataflowBuffer reader_indices_cb(in_reader_indices_cb_id);
 #ifdef HAS_CONFIG
     DataflowBuffer config_cb(config_cb_id);
 #endif
 
-    // QSR max_pool fix: for a partial-face window (face_r_dim < 16, e.g. 3x3 -> 9), need_to_initialize_in_cb
-    // is false, but the quasar reduce reads the FULL 16-row face while the reader fills only the populated
-    // rows -> the unwritten face rows leak stale L1 into the max (value inflation; masked only when the L1
-    // residue happens to be <= the data). Force the -inf pre-clear for MAX pool. -inf is the max identity,
-    // so pre-clearing can never change a correct max; the once-at-init clear persists across the in_cb ring
-    // because the reader never overwrites those rows. (Real fix: make the quasar reduce respect face_r_dim.)
+    // Max pool: the reduce reads the whole in_cb page, but parts of it are never written with data (the
+    // columns past a c-block narrower than its tiles, and the tail rows of a large window's partial chunk).
+    // They must hold -inf (the max identity) or stale L1 leaks into the max, so always pre-clear the ring for
+    // MAX pool; need_to_initialize_in_cb does not cover every such case.
     constexpr bool force_max_clear = !is_avg_pool;
     // fill the clear cb (every reader thread fills and reads back its own lane's copy at its write
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
         fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-#ifdef ARCH_QUASAR
-        // CPU-store fill; clear_out_tiles later NoC-reads this tile from SRAM — write it back
-        // (same as the scalar init below).
-        flush_l2_cache_range(
-            static_cast<uintptr_t>(clear_value_cb.get_write_ptr()), static_cast<size_t>(TILE_HEIGHT * TILE_WIDTH) * 2);
-#endif
-        // for average pool the boundary fill in the large-kernel loop covers it, no need to initialize here
-        if constexpr (!is_avg_pool || !is_large_kernel) {
-            // Clear the WHOLE in_cb ring with the pool identity (-inf for max, 0 for avg — a zero
-            // fill is only valid for non-negative inputs). A thread's ring entries are strided, so
-            // every thread recovers the ring base and idempotently fills it all. Direct CPU fill +
-            // flush: clear_out_tiles' NoC self-loopback read is unreliable on the Quasar sim.
-            const uint32_t icb_base = in_cb.get_write_ptr() - get_my_thread_id() * in_cb.get_entry_size();
-            const uint32_t clear_bytes = in_cb.get_entry_size() * multi_buffering_factor * get_num_threads();
-            fill_with_val(icb_base, clear_bytes / 2, bf16_init_value);
-#ifdef ARCH_QUASAR
-            flush_l2_cache_range(static_cast<uintptr_t>(icb_base), static_cast<size_t>(clear_bytes));
-#endif
+        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
+        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
+        // clear_value_cb tile over the NoC: DM-core stores to L1 are slow on Quasar. Large avg windows need this
+        // too: with a c-block narrower than its tiles (e.g. 16 channels), each chunk writes only part of its entry.
+        // The fence makes the clear_value_cb stores visible to the NoC, which reads L1 directly on Quasar.
+        asm volatile("fence" ::: "memory");
+        Noc noc;
+        UnicastEndpoint self_ep;
+        constexpr uint32_t clear_tile_bytes = TILE_HEIGHT * TILE_WIDTH * 2;
+        const auto clear_src = experimental::local_addr(clear_value_cb.get_write_ptr(), noc.get_noc_id());
+        for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
+            for (uint32_t b = 0; b < in_cb.get_entry_size(); b += clear_tile_bytes) {
+                noc.async_read(
+                    self_ep, in_cb, clear_tile_bytes, clear_src, {.offset_bytes = k * in_cb.get_stride_size() + b});
+            }
         }
+        noc.async_read_barrier();
     }
 
     // initialize the scalar CB: each reader thread pushes one copy into its lane (feeds its NEO).
@@ -333,11 +299,6 @@ void kernel_main() {
         // values for the remaining faces will be reused from the first one. This is safe here because there’s no
         // difference between the first and second face.
         fill_with_val(in_scalar_cb.get_write_ptr(), FACE_WIDTH, bf16_scalar >> 16);
-#ifdef ARCH_QUASAR
-        // Quasar sim coherency: the reduce scalar is a CPU-store fill through the DM L1/L2 cache, but the
-        // compute reduce reads it directly from TL1; write back so compute doesn't multiply by a STALE scalar.
-        flush_l2_cache_range(static_cast<uintptr_t>(in_scalar_cb.get_write_ptr()), static_cast<size_t>(FACE_WIDTH) * 2);
-#endif
         in_scalar_cb.push_back(1);
     }
     const uint32_t core_nhw_index = get_arg(args::core_nhw_index);
@@ -413,6 +374,30 @@ void kernel_main() {
     // in-order lane pushes deliver exactly those sticks to its paired NEO.
     uint32_t stick_idx = 0;
 
+#ifndef OUTPUT_TILED
+    // Copy each output stick out only after the next window is pushed, so the second in_cb entry
+    // (multi_buffering_factor) gathers window n+1 while compute reduces window n. Chunks and c-blocks within a
+    // window already overlapped; the scratch wait after each window's last one did not. Not needed once compute
+    // packs straight into out_cb.
+    bool stick_pending = false;
+    uint32_t pending_stick = 0;
+    Noc out_noc;
+    UnicastEndpoint out_self_ep;
+    auto write_out_stick = [&](uint32_t global_stick) __attribute__((always_inline)) {
+        scratch_cb.wait_front(1);
+        // Untilized row 0 = the result. Scratch and the borrowed output shard are both local L1: copy the row with a
+        // local NoC read (DM-core loads and stores are slow on Quasar).
+        out_noc.async_read(
+            out_self_ep,
+            out_shard_cb,
+            out_row_bytes,
+            experimental::local_addr(scratch_cb.get_read_ptr(), out_noc.get_noc_id()),
+            {.offset_bytes = global_stick * out_row_bytes - my_lane * out_shard_cb.get_entry_size()});
+        out_noc.async_read_barrier();
+        scratch_cb.pop_front(1);
+    };
+#endif  // !OUTPUT_TILED
+
     while (num_segments--) {
         uint32_t start_end_segment = reader_indices_ptr[segments_counter++];
         uint16_t start = start_end_segment & 0xffff;
@@ -468,9 +453,9 @@ void kernel_main() {
 #endif
             // [DEBUG scratch->out workaround] We just fed the input for this output stick; compute reduces
             // it and packs the CORRECT full-tile reduced DEST into our scratch CB (row 0 = all channels).
-            // wait_front blocks until that push (ordering for free via the SPSC credit). Then, from this DM
-            // core (the only reliable L1 path on the sim), NoC-copy scratch row 0 -> the output tensor at
-            // this stick's row, bypassing the broken narrow pack entirely. Then release the scratch page.
+            // write_out_stick (for the previous stick) wait_fronts that push (ordering for free via the SPSC
+            // credit), then, from this DM core (the only reliable L1 path on the sim), copies scratch row 0 ->
+            // the output tensor at that stick's row, bypassing the broken narrow pack entirely, and releases it.
             //
             // OUTPUT_TILED (TILE output layout): compute packs straight into the real out_cb (borrowed
             // from the output tensor, via pre_tilize_cb -> tilize_block -> out_cb) and never produces
@@ -479,59 +464,18 @@ void kernel_main() {
             // ROW_MAJOR path's broken narrow pack, so it must be skipped here -- otherwise this wait_front
             // blocks forever on a push that will never come (the actual bug behind this fix).
 #ifndef OUTPUT_TILED
-            scratch_cb.wait_front(1);
-            {
-                const uint32_t global_stick = stick_idx;
-                const uint32_t scratch_row0_addr = scratch_cb.get_read_ptr();  // untilized row 0 = the result
-                // Scratch and the borrowed output shard are BOTH local L1 on this core, so the reduced row 0
-                // -> output-stick copy is a local L1->L1 move. Do it with a direct pointer copy rather than a
-                // NoC self-loopback async_read: on HW both are correct, but the sim's per-stick self-loopback
-                // read under multi-core load silently drops/duplicates sticks (the zero-write + adjacent-dup
-                // artifacts). A straight L1 copy is race-free and HW-faithful.
-                //
-                // COHERENCY: the compute packer wrote this stick's reduced row directly to Tensix L1 (TL1),
-                // bypassing this DM core's private L1 D$ / shared L2. The scratch CB is single-buffered, so
-                // its L1 line address is constant across sticks: after the first read caches it, every later
-                // read hits the STALE cached copy (all sticks would read stick 0's result). On HW the reader
-                // must invalidate any address another agent wrote before reading it (invalidate_l1_cache() is
-                // a no-op on Quasar DM). Invalidate the scratch row's L2+L1D lines so the load re-fetches the
-                // freshly packed data from TL1. The prior NoC-read path avoided this because the NoC engine
-                // reads TL1 directly (non-snooping), never through the DM cache. Arch-split: Quasar (tt-2xx)
-                // has invalidate_l2_cache_range; WH/BH have no L2, so invalidate_l1_cache() (equivalent effect).
-#ifdef ARCH_QUASAR
-                invalidate_l2_cache_range(scratch_row0_addr, out_row_bytes);
-#else
-                invalidate_l1_cache();
-#endif
-                const uint32_t out_dst_addr = out_shard_cb.get_write_ptr() - my_lane * out_shard_cb.get_entry_size() +
-                                              global_stick * out_row_bytes;
-                volatile tt_l1_ptr uint32_t* src_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_row0_addr);
-                volatile tt_l1_ptr uint32_t* dst_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_dst_addr);
-                for (uint32_t w = 0; w < out_row_bytes >> 2; ++w) {
-                    dst_w[w] = src_w[w];
-                }
-                // Write-back the copied output row to TL1 so the host device->host read-back (and any NoC
-                // consumer) sees it, not this DM core's cached copy. Without this the output stick keeps its
-                // pre-kernel stale L1 -> the got.max=2.0 leak. Write-side analog of the scratch invalidate
-                // above and the in_cb write-back in read_kernel_with_top_left_index. (Quasar tt-2xx L2; WH/BH
-                // have no L2 so the write is already visible to the NoC engine.)
-#ifdef ARCH_QUASAR
-                flush_l2_cache_range(reinterpret_cast<uintptr_t>(dst_w), static_cast<size_t>(out_row_bytes));
-#endif
-                // limited to the first few global sticks to avoid flooding/crashing the dprint server.
-                // Distinct sensible values per stick => compute/reduce/pack is fine and the bug is in the
-                // out-copy/assembly; constant/garbage (e.g. 2.0) => compute-side or a fixed/stale read.
-                if (global_stick < 4u) {
-                    volatile tt_l1_ptr uint16_t* rp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch_row0_addr);
-                    for (uint32_t j = 0; j < 8; ++j) {
-                    }
-                    for (uint32_t j = 60; j < 64; ++j) {
-                    }
-                }
+            if (stick_pending) {
+                write_out_stick(pending_stick);
             }
-            scratch_cb.pop_front(1);
+            stick_pending = true;
+            pending_stick = stick_idx;
 #endif  // !OUTPUT_TILED
             stick_idx++;
         }
     }
+#ifndef OUTPUT_TILED
+    if (stick_pending) {
+        write_out_stick(pending_stick);
+    }
+#endif  // !OUTPUT_TILED
 }  // kernel_main()

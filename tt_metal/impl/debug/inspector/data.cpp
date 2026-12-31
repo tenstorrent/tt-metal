@@ -6,18 +6,21 @@
 #include "data.hpp"
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include "rpc_server_controller.hpp"
 #include "logger.hpp"
 #include <tt-metalium/experimental/inspector_config.hpp>
 #include "context/metal_context.hpp"
+#include "context/metal_env_accessor.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include <program_cache.hpp>
-#include <system_mesh.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include "jit_build/build_env_manager.hpp"
 #include "device/device_manager.hpp"
+#include "impl/kernels/kernel.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include <fmt/format.h>
 
@@ -40,10 +43,13 @@ std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) 
     return std::string(buf.data(), buf.size());
 }
 
-Data::Data(std::optional<int> rank, ContextId context_id) :
-    context_id(context_id), logger(MetalContext::instance().rtoptions().get_inspector_log_path(), rank) {
+Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
+    context_(context),
+    env_(MetalEnvAccessor(context.get_env()).impl()),
+    logger(env_.get_rtoptions().get_inspector_log_path(), rank, env_.get_rtoptions()),
+    fw_compile_hash(fw_hash) {
     // Initialize RPC server if enabled
-    const auto& rtoptions = MetalContext::instance().rtoptions();
+    const auto& rtoptions = env_.get_rtoptions();
     mesh_buffer_logging_enabled = rtoptions.get_inspector_log_mesh_buffers();
     mesh_socket_logging_enabled = rtoptions.get_inspector_log_mesh_sockets();
     runtime_entries_logging_enabled = rtoptions.get_inspector_log_runtime_entries();
@@ -77,14 +83,21 @@ Data::Data(std::optional<int> rank, ContextId context_id) :
             get_rpc_server().setGetConfigurationCallback([this](auto result) { this->rpc_get_configuration(result); });
             get_rpc_server().setGetSystemMeshCallback([this](auto result) { this->rpc_get_system_mesh(result); });
         } catch (const std::exception& e) {
-            TT_INSPECTOR_THROW("Failed to start Inspector RPC server: {}", e.what());
+            if (rtoptions.get_inspector_initialization_is_important()) {
+                TT_THROW("Failed to start Inspector RPC server: {}", e.what());
+            }
+            log_warning(tt::LogInspector, "Failed to start Inspector RPC server: {}", e.what());
         }
     }
+    on_session_created();
 }
 
 Data::~Data() {
     rpc_server_controller.stop();
+    on_session_destroyed(context_.get_context_id());
 }
+
+const llrt::RunTimeOptions& Data::rtoptions() const { return env_.get_rtoptions(); }
 
 RpcServer& Data::get_rpc_server() {
     return rpc_server_controller.get_rpc_server();
@@ -122,16 +135,7 @@ void Data::rpc_get_programs(rpc::Inspector::GetProgramsResults::Builder& results
         auto kernels_list = program.initKernels(program_data.kernels.size());
         j = 0;
         for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
-            auto kernel = kernels_list[j++];
-            kernel.setWatcherKernelId(kernel_data.watcher_kernel_id);
-            kernel.setName(kernel_data.name);
-            kernel.setPath(kernel_data.path);
-            kernel.setSource(kernel_data.source);
-            kernel.setProgramId(program_id);
-            auto elf_paths_list = kernel.initProcessorElfPaths(kernel_data.processor_elf_paths.size());
-            for (size_t k = 0; k < kernel_data.processor_elf_paths.size(); ++k) {
-                elf_paths_list.set(k, kernel_data.processor_elf_paths[k]);
-            }
+            populate_kernel(kernels_list[j++], kernel_data, program_id);
         }
 
         auto semaphores_list = program.initSemaphores(program_data.semaphores.size());
@@ -185,6 +189,7 @@ void Data::rpc_get_sockets(rpc::Inspector::GetSocketsResults::Builder& results) 
     for (const auto& [config_buffer, socket_data] : mesh_sockets_data) {
         auto socket = sockets[i++];
         socket.setIsSender(socket_data.is_sender);
+        socket.setPeerIsHost(socket_data.peer_is_host);
         socket.setConfigBufferAddress(socket_data.config_buffer_address);
         socket.setDataBufferAddress(socket_data.data_buffer_address);
         socket.setFifoSize(socket_data.fifo_size);
@@ -267,7 +272,7 @@ void Data::rpc_get_mesh_workload_runtime_entries(
 
 void Data::rpc_get_devices_in_use(rpc::Inspector::GetDevicesInUseResults::Builder& results) {
     // Get all active device ids
-    auto device_ids = tt_metal::MetalContext::instance().device_manager()->get_all_active_device_ids();
+    auto device_ids = context_.device_manager()->get_all_active_device_ids();
 
     // Write result
     auto result_device_ids = results.initMetalDeviceIds(device_ids.size());
@@ -293,17 +298,7 @@ void Data::rpc_get_kernel(rpc::Inspector::GetKernelParams::Reader params, rpc::I
     if (kernel_data_it == program_data->second.kernels.end()) {
         throw std::runtime_error("Kernel not found inside the program");
     }
-    auto& kernel_data = kernel_data_it->second;
-    auto kernel = results.initKernel();
-    kernel.setWatcherKernelId(kernel_data.watcher_kernel_id);
-    kernel.setName(kernel_data.name);
-    kernel.setPath(kernel_data.path);
-    kernel.setSource(kernel_data.source);
-    kernel.setProgramId(program_id);
-    auto elf_paths_list = kernel.initProcessorElfPaths(kernel_data.processor_elf_paths.size());
-    for (size_t k = 0; k < kernel_data.processor_elf_paths.size(); ++k) {
-        elf_paths_list.set(k, kernel_data.processor_elf_paths[k]);
-    }
+    populate_kernel(results.initKernel(), kernel_data_it->second, program_id);
 }
 
 // Get build environment information for all devices
@@ -315,12 +310,11 @@ void Data::rpc_get_kernel(rpc::Inspector::GetKernelParams::Reader params, rpc::I
 void Data::rpc_get_all_build_envs(rpc::Inspector::GetAllBuildEnvsResults::Builder results) {
     // Get build environment info for all devices in this Inspector's owning MetalContext.
     // Calls to BuildEnvManager::get_all_build_envs_info are thread-safe as it's protected by an internal mutex.
-    const auto& build_envs_info = BuildEnvManager::get_instance(context_id).get_all_build_envs_info();
+    const auto& build_envs_info = context_.build_env_manager().get_all_build_envs_info();
     // Populate RPC response with build environment info for all devices
     auto result_build_envs = results.initBuildEnvs(build_envs_info.size());
-    const auto fw_compile_hash = this->fw_compile_hash.load(std::memory_order_acquire);
-    const auto tensix_fw_launch_addr_value = [] {
-        const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    const auto& hal = env_.get_hal();
+    const auto tensix_fw_launch_addr_value = [&hal] {
         const auto tensix_core_type_idx = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
         return hal.get_jit_build_config(tensix_core_type_idx, 0, 0).fw_launch_addr_value;
     }();
@@ -336,8 +330,7 @@ void Data::rpc_get_all_build_envs(rpc::Inspector::GetAllBuildEnvsResults::Builde
         build_info.setFwCompileHash(fw_compile_hash);
         // Surface whether DRAM programmable RISC cores are enabled (Blackhole only).
         // Reflects what the HAL registered at init; see MetalEnvImpl for the enable conditions.
-        build_info.setDramProgrammableCoresEnabled(
-            tt::tt_metal::MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM));
+        build_info.setDramProgrammableCoresEnabled(hal.has_programmable_core_type(HalProgrammableCoreType::DRAM));
         build_info.setTensixFwLaunchAddrValue(tensix_fw_launch_addr_value);
     }
 }
@@ -346,14 +339,13 @@ void Data::rpc_get_all_build_envs(rpc::Inspector::GetAllBuildEnvsResults::Builde
 // Do an on-demand snapshot of the command queue event info
 // Populate the results with the dispatch core info and corresponding cq_id event info
 void Data::rpc_get_all_dispatch_core_infos(rpc::Inspector::GetAllDispatchCoreInfosResults::Builder results) {
-    if (!tt_metal::MetalContext::instance().rtoptions().get_fast_dispatch()) {
+    if (!env_.get_rtoptions().get_fast_dispatch()) {
         // Fast dispatch is not enabled, no dispatch core info to return
         results.initCoresByCategory(0);
         return;
     }
     // This returns a map of command queue id to event id for all active devices
-    auto cq_to_event_by_device =
-        tt_metal::MetalContext::instance().device_manager()->get_all_command_queue_event_infos();
+    auto cq_to_event_by_device = context_.device_manager()->get_all_command_queue_event_infos();
     // In a single lock, get the number of non-empty categories and initialize the results
     std::scoped_lock locks(dispatch_core_info_mutex, dispatch_s_core_info_mutex, prefetcher_core_info_mutex);
 
@@ -394,9 +386,10 @@ void Data::rpc_get_all_dispatch_core_infos(rpc::Inspector::GetAllDispatchCoreInf
 }
 
 void Data::rpc_get_blocks_by_type(rpc::Inspector::GetBlocksByTypeResults::Builder results) {
-    auto& control_plane = tt_metal::MetalContext::instance().get_control_plane();
-    auto& cluster = tt_metal::MetalContext::instance().get_cluster();
-    auto device_ids = tt_metal::MetalContext::instance().device_manager()->get_all_active_device_ids();
+    auto& control_plane = env_.get_control_plane();
+    auto& cluster = env_.get_cluster();
+    const auto& hal = env_.get_hal();
+    auto device_ids = context_.device_manager()->get_all_active_device_ids();
 
     auto chips_builder = results.initChips(device_ids.size());
     size_t chip_idx = 0;
@@ -435,7 +428,7 @@ void Data::rpc_get_blocks_by_type(rpc::Inspector::GetBlocksByTypeResults::Builde
         // available. get_metal_dram_cores omits the syseng-owned NOC0 worker endpoints (CMFW DRAM
         // telemetry), where Metal runs no DRISC firmware, so tools dump only these cores.
         std::vector<std::pair<uint32_t, uint32_t>> dram_cores_xy;
-        if (MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
             for (const auto& dram_core :
                  cluster.get_soc_desc(device_id).get_metal_dram_cores(CoordSystem::TRANSLATED)) {
                 dram_cores_xy.emplace_back(dram_core.x, dram_core.y);
@@ -446,8 +439,8 @@ void Data::rpc_get_blocks_by_type(rpc::Inspector::GetBlocksByTypeResults::Builde
 }
 
 void Data::rpc_get_metal_device_id_mappings(rpc::Inspector::GetMetalDeviceIdMappingsResults::Builder results) {
-    // Get cluster descriptor from MetalContext
-    auto& cluster = MetalContext::instance().get_cluster();
+    // Get cluster descriptor from the MetalEnv
+    auto& cluster = env_.get_cluster();
     const auto& chip_id_to_unique_id = cluster.get_cluster_desc()->get_chip_unique_ids();
 
     // Populate RPC response
@@ -472,6 +465,106 @@ rpc::BinaryStatus Data::convert_binary_status(ProgramBinaryStatus status) {
         default:
             return rpc::BinaryStatus::NOT_SENT;
     }
+}
+
+void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kernel_data, uint64_t program_id) {
+    auto fill = [](auto list, const auto& values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            list.set(i, values[i]);
+        }
+    };
+    out.setWatcherKernelId(kernel_data.watcher_kernel_id);
+    out.setName(kernel_data.name);
+    out.setPath(kernel_data.path);
+    out.setSource(kernel_data.source);
+    out.setProgramId(program_id);
+    fill(out.initProcessorElfPaths(kernel_data.processor_elf_paths.size()), kernel_data.processor_elf_paths);
+
+    // program_destroyed erases this entry before the program's kernels are destroyed.
+    const auto kernel = kernel_data.kernel.lock();
+    std::vector<std::string> compile_time_arg_names(kernel->compile_time_args().size());
+    const auto named = kernel->named_compile_time_args();
+    std::map<std::string, uint32_t> named_compile_time_args(named.begin(), named.end());
+    // Metal 2.0 names words as the kernel does: by arg name, tensor::<accessor> or scratch::<accessor>.
+    // Varargs have no name.
+    auto rta_names = kernel->get_runtime_arg_names();
+    rta_names.resize(kernel->get_rta_layout().vararg_section_offset);
+    auto crta_names = kernel->get_common_runtime_arg_names();
+    crta_names.resize(kernel->get_crta_layout().vararg_section_offset);
+    for (const auto& binding : kernel->tensor_binding_handles()) {
+        const std::string name = "tensor::" + binding.accessor_name;
+        // A tensor's CTA words run up to the next tensor's.
+        auto cta_end = static_cast<uint32_t>(compile_time_arg_names.size());
+        for (const auto& other : kernel->tensor_binding_handles()) {
+            if (other.cta_offset > binding.cta_offset) {
+                cta_end = std::min(cta_end, other.cta_offset);
+            }
+        }
+        for (uint32_t i = binding.cta_offset; i < cta_end; i++) {
+            compile_time_arg_names.at(i) = fmt::format("{}[{}]", name, i - binding.cta_offset);
+        }
+        if (binding.is_per_node) {
+            rta_names.at(binding.addr_rta_offset / sizeof(uint32_t)) = name;
+            continue;
+        }
+        const uint32_t word = binding.addr_crta_offset / sizeof(uint32_t);
+        crta_names.at(word) = name;
+        for (uint32_t i = 0; i < binding.num_runtime_field_crta_words; i++) {
+            crta_names.at(word + 1 + i) =
+                binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
+        }
+    }
+    for (const auto& scratchpad : kernel->scratchpad_binding_handles()) {
+        crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
+    }
+
+    // Blaze-only experimental named args (removal tracked by issue #50953)
+    for (const auto& [ns, fields] : kernel->named_ct_arg_namespaces()) {
+        for (const auto& [field, value] : fields) {
+            named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
+        }
+    }
+    for (const auto& [ns, entries] : kernel->named_runtime_arg_namespaces()) {
+        for (const auto& entry : entries) {
+            auto& names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
+            const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
+            names.resize(std::max<size_t>(names.size(), entry.index + entry.length));
+            for (uint32_t i = 0; i < entry.length; i++) {
+                names[entry.index + i] = entry.length == 1 ? name : fmt::format("{}[{}]", name, i);
+            }
+        }
+    }
+
+    auto compile_time_args = out.initCompileTimeArgs(compile_time_arg_names.size() + named_compile_time_args.size());
+    uint32_t i = 0;
+    for (const uint32_t value : kernel->compile_time_args()) {
+        auto compile_time_arg = compile_time_args[i];
+        compile_time_arg.setName(compile_time_arg_names[i]);
+        compile_time_arg.setValue(value);
+        i++;
+    }
+    for (const auto& [name, value] : named_compile_time_args) {
+        auto compile_time_arg = compile_time_args[i++];
+        compile_time_arg.setName(name);
+        compile_time_arg.setValue(value);
+    }
+
+    auto runtime_args = out.initRuntimeArgs();
+    fill(runtime_args.initNames(rta_names.size()), rta_names);
+    const auto& cores = kernel->cores_with_runtime_args();
+    auto counts = runtime_args.initCounts(cores.size());
+    i = 0;
+    for (const auto& core : cores) {
+        auto runtime_arg_count = counts[i++];
+        auto logical_core = runtime_arg_count.initCore();
+        logical_core.setX(core.x);
+        logical_core.setY(core.y);
+        runtime_arg_count.setCount(kernel->logical_runtime_arg_count(core));
+    }
+
+    auto common_runtime_args = out.initCommonRuntimeArgs();
+    fill(common_runtime_args.initNames(crta_names.size()), crta_names);
+    common_runtime_args.setCount(kernel->logical_common_runtime_arg_count());
 }
 
 // Helper function to populate the core info
@@ -657,7 +750,7 @@ void collect_rtoptions_entries(std::vector<ConfigurationEntry>& entries, const t
     RT(fabric_trimming_override_path);
     RT(enable_fabric_vc2);
     RT(enable_fabric_mesh_pass_through);
-    RT(fabric_router_sync_timeout_ms);
+    RT(fabric_pre_router_sync_barrier_timeout_ms);
     RT(fabric_kernel_opt_level);
     RT(reliability_mode);
 
@@ -725,6 +818,7 @@ void collect_rtoptions_entries(std::vector<ConfigurationEntry>& entries, const t
 
     // Dispatch data / testing
     RT(dispatch_data_collection_enabled);
+    RT(host_transfer_stats_enabled);
     RT(test_mode_enabled);
 
     // DispatchCoreConfig
@@ -765,7 +859,7 @@ void collect_rtoptions_entries(std::vector<ConfigurationEntry>& entries, const t
 #undef RT_GUARDED
 
 void Data::rpc_get_system_mesh(rpc::Inspector::GetSystemMeshResults::Builder& results) {
-    auto& system_mesh = MetalContext::instance().get_system_mesh();
+    auto& system_mesh = env_.get_system_mesh();
     auto system_mesh_builder = results.initSystemMesh();
 
     const auto& global_shape = system_mesh.shape();
@@ -780,7 +874,7 @@ void Data::rpc_get_system_mesh(rpc::Inspector::GetSystemMeshResults::Builder& re
         local_shape_builder.set(i, local_shape[i]);
     }
 
-    const auto local_offset = MetalContext::instance().get_control_plane().get_local_mesh_offset();
+    const auto local_offset = env_.get_control_plane().get_local_mesh_offset();
     auto local_offset_builder = system_mesh_builder.initLocalOffset(local_offset.dims());
     for (size_t i = 0; i < local_offset.dims(); ++i) {
         local_offset_builder.set(i, local_offset[i]);
@@ -810,7 +904,7 @@ void Data::rpc_get_configuration(rpc::Inspector::GetConfigurationResults::Builde
     collect_environment_entries(all_entries);
 
     // 2. RtOptions
-    const auto& rt = MetalContext::instance().rtoptions();
+    const auto& rt = env_.get_rtoptions();
     collect_rtoptions_entries(all_entries, rt);
 
     // 3. External config providers (e.g. TTNN, registered at library load time)

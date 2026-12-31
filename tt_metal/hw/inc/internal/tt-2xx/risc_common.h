@@ -147,7 +147,7 @@ static_assert(
 
 // True when ACTIVITY_BASED_PLL_DROOP_CTRL_1 reads 0 on all four NEOs. Reads NEO MMIO: DM0 calls it at boot.
 inline bool droop_ctrl_at_reset() {
-    constexpr uintptr_t droop_ctrl_1_regs[] = {
+    static constexpr uintptr_t droop_ctrl_1_regs[] = {
         NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,
         NEO_REGS_1__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,
         NEO_REGS_2__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,
@@ -174,7 +174,8 @@ inline uint32_t special_mult(uint32_t a, uint32_t special_b) {
         return a * TILE_WORD_32_BIT;
     }
 
-    while (true);
+    while (true) {
+    }
     return 0;
 }
 
@@ -228,22 +229,22 @@ inline __attribute__((always_inline)) void invalidate_l1_cache() {
 // Writes back dirty data to L2 and invalidates the line.
 inline __attribute__((always_inline)) void flush_l1_dcache(uintptr_t addr) {
     if (addr) {
-        __asm__ __volatile__("tt.cache.cflush.d.l1 %0" ::"r"(addr) : "memory");
+        asm volatile("tt.cache.cflush.d.l1 %0" ::"r"(addr) : "memory");
     } else {
-        __asm__ __volatile__("tt.cache.cflush.d.l1 x0" ::: "memory");
+        asm volatile("tt.cache.cflush.d.l1 x0" ::: "memory");
     }
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 }
 
 // Invalidate L1 D$ line (or entire cache if addr=0) without writeback.
 // Discards dirty data - use only when data is known to be stale.
 inline __attribute__((always_inline)) void invalidate_l1_dcache(uintptr_t addr) {
     if (addr) {
-        __asm__ __volatile__("tt.cache.cdiscard.d.l1 %0" ::"r"(addr) : "memory");
+        asm volatile("tt.cache.cdiscard.d.l1 %0" ::"r"(addr) : "memory");
     } else {
-        __asm__ __volatile__("tt.cache.cdiscard.d.l1 x0" ::: "memory");
+        asm volatile("tt.cache.cdiscard.d.l1 x0" ::: "memory");
     }
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 }
 
 // -----------------------------------------------------------------------------
@@ -252,7 +253,7 @@ inline __attribute__((always_inline)) void invalidate_l1_dcache(uintptr_t addr) 
 
 // Invalidate entire L1 I$ using FENCE.I instruction.
 // Required after modifying instruction memory before jumping to new code.
-inline __attribute__((always_inline)) void invalidate_l1_icache() { __asm__ __volatile__("fence.i" ::: "memory"); }
+inline __attribute__((always_inline)) void invalidate_l1_icache() { asm volatile("fence.i" ::: "memory"); }
 
 // -----------------------------------------------------------------------------
 // L2 Cache Operations
@@ -260,13 +261,14 @@ inline __attribute__((always_inline)) void invalidate_l1_icache() { __asm__ __vo
 // L2 is controlled via memory-mapped registers in the cache controller.
 // See overlay_addresses.h for register definitions and geometry.
 
-// Invalidate a single 64B cache line from L2 without writeback.
-// Discards dirty data - use only when data is known to be stale.
+// Invalidate a single 64B cache line: written back to TL1 first if it is dirty, then dropped from L2 and every
+// core's L1 D$, so the next read comes from TL1. A dirty line is written back whole, over anything the NoC or host
+// wrote to the same line meanwhile, so callers must flush before handing a region to the NoC or host.
 inline __attribute__((always_inline)) void invalidate_l2_cache_line(uintptr_t addr) {
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
     volatile uint64_t* inv_reg = (volatile uint64_t*)L2_INVALIDATE_ADDR;
     *inv_reg = (uint64_t)addr;
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 }
 
 // Same as invalidate_l2_cache_line without the fences, so it returns before the line is dropped and is not
@@ -286,25 +288,25 @@ inline __attribute__((always_inline)) void invalidate_l2_cache_range(uintptr_t s
     uintptr_t aligned_start = start_addr & ~(uintptr_t)63;  // align to 64B
     uintptr_t end_addr = start_addr + size;
 
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
     volatile uint64_t* inv_reg = (volatile uint64_t*)L2_INVALIDATE_ADDR;
     for (uintptr_t addr = aligned_start; addr < end_addr; addr += 64) {
         *inv_reg = (uint64_t)addr;
     }
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 }
 
 // Flush entire L2 cache to TL1.
 // Iterates FLUSH64 over all cacheable TL1 addresses (4MB).
 inline void flush_l2_cache_full() {
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 
     volatile uint64_t* flush_reg = (volatile uint64_t*)L2_FLUSH_ADDR;
     for (uint32_t addr = 0; addr < MEMORY_PORT_CACHEABLE_MEM_PORT_MEM_SIZE; addr += L2_CACHE_LINE_SIZE) {
         *flush_reg = (uint64_t)addr;
     }
 
-    __asm__ __volatile__("fence" ::: "memory");
+    asm volatile("fence" ::: "memory");
 }
 
 // Coordinated L2 invalidation across all DM cores.
@@ -313,7 +315,8 @@ inline void flush_l2_cache_full() {
 inline void invalidate_l2_cache(uint32_t hartid) {
     volatile uint64_t* inv_reg = (volatile uint64_t*)L2_FULL_INVALIDATE_ADDR;
     *inv_reg = (uint64_t)(1 << hartid);
-    while (*inv_reg != 0);  // Wait for HW to complete and clear
+    while (*inv_reg != 0) {  // Wait for HW to complete and clear
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -339,11 +342,10 @@ inline void invalidate_cache_all(uint32_t hartid) {
 
 #endif  // ARCH_QUASAR && COMPILE_FOR_DM
 
-// Fallback for Quasar non-DM cores (TRISC) - no cache management needed
+// A fence request invalidates a TRISC's read cache of L1. Call this before reading an L1 word that another core
+// writes.
 #if defined(ARCH_QUASAR) && !defined(COMPILE_FOR_DM)
-inline __attribute__((always_inline)) void invalidate_l1_cache() {
-    // No-op for non-DM cores on Quasar
-}
+inline __attribute__((always_inline)) void invalidate_l1_cache() { asm volatile("fence" ::: "memory"); }
 #endif  // ARCH_QUASAR && !COMPILE_FOR_DM
 
 #include "api/debug/assert.h"
@@ -368,6 +370,23 @@ inline __attribute__((always_inline)) void set_l1_data_cache() {
             )ASM" ::
                 : "t1");
 #endif
+    } else {
+        asm(R"ASM(
+            fence
+            li t1, 0x8
+            csrrs zero, 0x7c0, t1
+             )ASM" ::
+                : "t1");
+    }
+#elif defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC)
+    // Each Quasar TRISC has the same non-snooped L1 read cache as Blackhole, on at reset, controlled by CSR 0x7C0
+    // bit 3 (set = disabled). MEM_L1_UNCACHED_BASE does not bypass it for TRISCs.
+    if constexpr (enable) {
+        asm(R"ASM(
+            li t1, 0x8
+            csrrc zero, 0x7c0, t1
+             )ASM" ::
+                : "t1");
     } else {
         asm(R"ASM(
             fence
@@ -412,6 +431,7 @@ constexpr uint32_t INTERRUPT_TABLE_BASE = MEM_INTERRUPT_TABLE_BASE;
 constexpr uint32_t SYNC_INTERRUPT_INDEX = 0;                // synchronized interrupts index
 constexpr uint32_t MACHINE_EXTERNAL_INTERRUPT_OFFSET = 11;  // machine external interrupt offset
 constexpr uint32_t ROCC_INTERRUPT_INDEX = 13;               // rocc interrupt index
+constexpr uint32_t MSTATUS_MIE = (1u << 3);                 // mstatus.MIE bit mask
 
 // Encodes a 21-bit byte offset into a RISC-V J-type immediate field
 inline __attribute__((always_inline)) uint32_t encode_j_immediate(int32_t offset) {
@@ -440,7 +460,8 @@ inline __attribute__((always_inline)) void register_handler_for_interrupt(uint32
     uint32_t encoded_offset =
         encode_j_immediate(int32_t(isr_address) - int32_t(INTERRUPT_TABLE_BASE + interrupt_index * sizeof(uint32_t)));
     uint32_t instruction = 0x0000006f | encoded_offset;  // create a jump instruction to the handler
-    *((uint32_t*)(INTERRUPT_TABLE_BASE) + interrupt_index) = instruction;
+    // Volatile, so the slot is written before any later CSR write that can make it reachable.
+    *((volatile uint32_t*)(INTERRUPT_TABLE_BASE) + interrupt_index) = instruction;
 }
 
 inline __attribute__((always_inline)) void setup_isr_csrs() {
@@ -450,50 +471,34 @@ inline __attribute__((always_inline)) void setup_isr_csrs() {
     // point mtvec to the interrupt table and verify it
     asm volatile("csrw mtvec, %0" : : "r"(INTERRUPT_TABLE_BASE | 1));
     uintptr_t check;
-    __asm__ volatile("csrr %0, mtvec" : "=r"(check));
+    asm volatile("csrr %0, mtvec" : "=r"(check));
     if ((check & ~0x3UL) != INTERRUPT_TABLE_BASE || (check & 0x3UL) != 0x1) {
         /* BASE wasn't 256-aligned, or MODE was rejected. Halt. */
         ASSERT(0 == 1, debug_assert_type_t::DebugAssertHwFault);
     }
 }
 
-inline __attribute__((always_inline)) void enable_dfb_tile_isr() {
-    // Enable ROCC interrupt in mie
-    asm volatile("csrrs zero, mie, %0" : : "r"(1 << 13));
-
-    // Enable MIE in mstatus
-    asm volatile("csrrs zero, mstatus, %0" : : "r"(1 << 3));
+// mie bit n gates the interrupt whose mcause code is n, which is also its vectored table slot.
+inline __attribute__((always_inline)) void enable_machine_interrupt(uint32_t interrupt_index) {
+    asm volatile("csrrs zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index) : "memory");
+    asm volatile("csrrs zero, mstatus, %0" : : "r"(MSTATUS_MIE) : "memory");
 }
 
-inline __attribute__((always_inline)) void disable_dfb_tile_isr() {
-    // Disable ROCC interrupt in mie
-    asm volatile("csrrc zero, mie, %0" : : "r"(1 << 13));
-    // Keep machine interrupts enabled so an FDS machine-external go interrupt can reach DM0.
+// mstatus.MIE stays set: other interrupts may still be enabled in mie.
+inline __attribute__((always_inline)) void disable_machine_interrupt(uint32_t interrupt_index) {
+    asm volatile("csrrc zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index) : "memory");
 }
+
+inline __attribute__((always_inline)) void enable_dfb_tile_isr() { enable_machine_interrupt(ROCC_INTERRUPT_INDEX); }
+
+inline __attribute__((always_inline)) void disable_dfb_tile_isr() { disable_machine_interrupt(ROCC_INTERRUPT_INDEX); }
 #else
-inline __attribute__((interrupt, hot)) void handle_interrupt() {
-    uint32_t trisc_id = internal_::get_trisc_id();
-    uint32_t error_code = RISC_PIC_BRISC_EX_REG_BASE(trisc_id)[HW_ERROR_INTERRUPT_INDEX] >> 8 & 0x3f;
-    if (error_code == trisc_id || (35 - error_code) == trisc_id ||
-        (error_code > 3 && error_code < 32 && trisc_id == 0)) {
-        ASSERT(0 == 1, debug_assert_type_t::DebugAssertHwFault);
-        uint32_t hirv = *(RISC_PIC_BRISC_HW_INT_REG(trisc_id));  // clears the interrupt after handling the error
-        (void)hirv;
-    } else {
-        uint32_t hirv = *(RISC_PIC_BRISC_HW_INT_REG(trisc_id));  // clears the interrupt
-        (void)hirv;
-        return;
-    }
-#if !defined(WATCHER_ENABLED)  // hang anyway
-    while (1) {
-        ;
-    }
-#endif
-}
+// HW error interrupt entry, in trisc.cc.
+extern "C" void trisc_irq_entry();
 
 inline __attribute__((always_inline)) void setup_isr_csrs() {
     uint32_t trisc_id = ckernel::csr_read<ckernel::CSR::TRISC_ID>();
-    RISC_PIC_BRISC_HW_IVT_BASE(trisc_id)[HW_ERROR_INTERRUPT_INDEX] = reinterpret_cast<uint32_t>(handle_interrupt);
+    RISC_PIC_BRISC_HW_IVT_BASE(trisc_id)[HW_ERROR_INTERRUPT_INDEX] = reinterpret_cast<uint32_t>(trisc_irq_entry);
     *(RISC_PIC_BRISC_HW_INT_EN(trisc_id)) = 1 << HW_ERROR_INTERRUPT_INDEX;
     RISCV_DEBUG_REGS->ERR_MASK = 0xFFFF;  // enable all errors
 }
@@ -524,12 +529,12 @@ inline __attribute__((always_inline)) void manually_flush_icache() {
 #ifdef ARCH_BLACKHOLE
 #pragma GCC unroll 2048
     for (int i = 0; i < 2048; i++) {
-        __asm__ volatile("nop");
+        asm volatile("nop");
     }
 #else
 #pragma GCC unroll 128
     for (int i = 0; i < 128; i++) {
-        __asm__ volatile("nop");
+        asm volatile("nop");
     }
 #endif
 }

@@ -13,7 +13,7 @@
 // DEST, floor it at CLAMP_BITS — the fp32 bit pattern of the lowest finite bf16
 // (0xFF7F0000, i.e. -3.3895313892515355e38; see the factory for the derivation and
 // topk.cpp's clamp-trick contract for why — then pack_untilize the block into one
-// output-CB page (32 sticks of bw*32 elements).
+// output-DFB entry (32 sticks of bw*32 elements).
 
 #include <cstdint>
 
@@ -22,16 +22,17 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"  // compute_kernel_lib::DEST_AUTO_LIMIT
 
 namespace {
 
 template <uint32_t bw, uint32_t cb_in, uint32_t cb_out, typename DFBIn, typename DFBOut>
 ALWI void clamp_untilize_block(DFBIn& dfb_in, DFBOut& dfb_out) {
-    dfb_out.reserve_back(1);  // one output page holds the whole untilized block
+    dfb_out.reserve_back(1);  // one output entry holds the whole untilized block
 
     tile_regs_acquire();
-    // Consume per tile at CB index 0: indexed reads past index 0 do NO wrap
+    // Consume per tile at DFB index 0: indexed reads past index 0 do NO wrap
     // arithmetic (llk_unpack_A computes rd_ptr + index*page and the front can
     // straddle fifo_limit once mixed bw_full/bw_last pops desynchronize the
     // read pointer on width_tiles % bw_full != 0 tensors) -- index 0 after a
@@ -56,18 +57,18 @@ ALWI void clamp_untilize_block(DFBIn& dfb_in, DFBOut& dfb_out) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t bw_full = get_compile_time_arg_val(0);
-    constexpr uint32_t bw_last = get_compile_time_arg_val(1);  // remainder block width, in [1, bw_full]
-    constexpr uint32_t cb_in = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(3);
+    constexpr uint32_t bw_full = get_arg(args::bw_full);
+    constexpr uint32_t bw_last = get_arg(args::bw_last);  // remainder block width, in [1, bw_full]
+    constexpr uint32_t cb_in = dfb::in;
+    constexpr uint32_t cb_out = dfb::out;
 
     // The factory sizes bw_full for bf16 half-sync DEST; keep it honest at compile time.
     static_assert(bw_full >= 1 && bw_full <= compute_kernel_lib::DEST_AUTO_LIMIT, "block width exceeds DEST capacity");
     static_assert(bw_last >= 1 && bw_last <= bw_full, "remainder block width out of range");
 
-    const uint32_t nblocks = get_arg_val<uint32_t>(0);
-    const uint32_t start_block = get_arg_val<uint32_t>(1);
-    const uint32_t nblocks_per_row = get_arg_val<uint32_t>(2);
+    const uint32_t nblocks = get_arg(args::nblocks);
+    const uint32_t start_block = get_arg(args::start_block);
+    const uint32_t nblocks_per_row = get_arg(args::nblocks_per_row);
 
     DataflowBuffer dfb_in(cb_in);
     DataflowBuffer dfb_out(cb_out);

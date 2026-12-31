@@ -9,6 +9,15 @@ chunks in pack order. At F = 1 its metadata is the single-chunk ``(slot_id, actu
 uint32, ``8 + 12 * F`` bytes; records past ``num_chunks`` are ``(INVALID_SLOT, 0, 0)``. Sentinels fill every word
 with ``SHUTDOWN_WORD`` / ``WARMUP_WORD``.
 
+With media (``max_refs`` > 0) the first rank's H2D metadata continues with ``n_refs`` (uint32) and ``max_refs``
+MediaRef records of ``REF_BYTES``: ``chunk_index``, ``start_pos``, ``end_pos`` (uint32) and a 32-byte
+``media_key``. Records past ``n_refs`` are zero; a sentinel fills these words too. ``max_refs`` = 0 keeps the bytes
+above unchanged.
+
+With ``rope_offset`` (M-RoPE models, one chunk per forward) the chunk record carries a fourth int32 word after
+``actual_end``: the engine's offset of the media before the chunk (its ``prefill_rope_offset``). The refs, if
+any, follow it.
+
 Pure Python: the runner and host tests import it without a device.
 """
 
@@ -23,6 +32,10 @@ SHUTDOWN_WORD = -1
 WARMUP_WORD = -2
 # The KV-cache writer's tile grid: a chunk starts on a tile row.
 CHUNK_START_ALIGN = 32
+MEDIA_KEY_BYTES = 32
+_REF_COUNT = struct.Struct("<I")
+_MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
+REF_BYTES = _MEDIA_REF.size
 
 
 @dataclass(frozen=True)
@@ -46,12 +59,39 @@ class PrefillChunk:
 EMPTY_CHUNK = PrefillChunk(0, 0, 0)
 
 
-def metadata_size_bytes(forward_chunks: int) -> int:
+@dataclass(frozen=True)
+class MediaRef:
+    """A media item's tokens [start_pos, end_pos), half-open, in absolute KV positions of the slot of chunk
+    ``chunk_index`` of the forward. Names the whole item, also when only part of it falls in that chunk."""
+
+    chunk_index: int
+    start_pos: int
+    end_pos: int
+    media_key: bytes
+
+    @property
+    def num_tokens(self) -> int:
+        return self.end_pos - self.start_pos
+
+
+def media_refs_size_bytes(max_refs: int) -> int:
+    return _REF_COUNT.size + max_refs * REF_BYTES if max_refs else 0
+
+
+def media_refs_capacity(forward_chunks: int, page_bytes: int, rope_offset: bool = False) -> int:
+    """Most refs whose H2D metadata fits ``page_bytes``, the socket page it must fit."""
+    return max(0, (page_bytes - metadata_size_bytes(forward_chunks, 0, rope_offset) - _REF_COUNT.size) // REF_BYTES)
+
+
+def metadata_size_bytes(forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> int:
     if forward_chunks < 1:
         raise ValueError(
             f"a forward of {forward_chunks} chunks; PREFILL_FORWARD_TOKENS_BUDGET must be >= the chunk size"
         )
-    return CHUNK_BYTES if forward_chunks == 1 else 4 * (HEADER_WORDS + CHUNK_WORDS * forward_chunks)
+    if rope_offset and forward_chunks != 1:
+        raise ValueError(f"a chunk record carries rope_offset at one chunk per forward, not {forward_chunks}")
+    text = CHUNK_BYTES if forward_chunks == 1 else 4 * (HEADER_WORDS + CHUNK_WORDS * forward_chunks)
+    return text + 4 * rope_offset + media_refs_size_bytes(max_refs)
 
 
 def pad_chunks(chunks, forward_chunks: int) -> list:
@@ -88,16 +128,41 @@ def _pack_words(words) -> bytes:
     return struct.pack(f"<{len(words)}i", *words)
 
 
-def pack_forward_metadata(chunks, forward_chunks: int) -> bytes:
-    return _pack_words(forward_metadata_words(chunks, forward_chunks))
+def pack_media_refs(refs, max_refs: int) -> bytes:
+    if len(refs) > max_refs:
+        raise ValueError(f"{len(refs)} media refs, the metadata holds {max_refs}")
+    if not max_refs:
+        return b""
+    out = bytearray(media_refs_size_bytes(max_refs))
+    _REF_COUNT.pack_into(out, 0, len(refs))
+    for i, r in enumerate(refs):
+        if len(r.media_key) != MEDIA_KEY_BYTES:
+            raise ValueError(f"media key of {len(r.media_key)} B, want {MEDIA_KEY_BYTES}")
+        _MEDIA_REF.pack_into(out, _REF_COUNT.size + i * REF_BYTES, r.chunk_index, r.start_pos, r.end_pos, r.media_key)
+    return bytes(out)
 
 
-def sentinel_words(word: int, forward_chunks: int) -> list:
-    return [word] * (metadata_size_bytes(forward_chunks) // 4)
+def pack_forward_metadata(
+    chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0, rope_offset: int | None = None
+) -> bytes:
+    """``rope_offset``: the chunk record's offset word, or None for a record without one."""
+    metadata_size_bytes(forward_chunks, rope_offset=rope_offset is not None)
+    if chunks and chunks[0].is_sentinel:
+        if media_refs:
+            raise ValueError("a sentinel carries no media refs")
+        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs, rope_offset is not None)
+    words = forward_metadata_words(chunks, forward_chunks)
+    if rope_offset is not None:
+        words.append(rope_offset)
+    return _pack_words(words) + pack_media_refs(media_refs, max_media_refs)
 
 
-def sentinel_metadata(word: int, forward_chunks: int) -> bytes:
-    return _pack_words(sentinel_words(word, forward_chunks))
+def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> list:
+    return [word] * (metadata_size_bytes(forward_chunks, max_refs, rope_offset) // 4)
+
+
+def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0, rope_offset: bool = False) -> bytes:
+    return _pack_words(sentinel_words(word, forward_chunks, max_refs, rope_offset))
 
 
 def decode_forward_metadata(words, forward_chunks: int) -> list:
@@ -119,10 +184,104 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     records = [
         words[HEADER_WORDS + CHUNK_WORDS * k : HEADER_WORDS + CHUNK_WORDS * (k + 1)] for k in range(forward_chunks)
     ]
+    for k in range(num_chunks):
+        if records[k][2] & 0xFFFFFFFF <= records[k][1] & 0xFFFFFFFF:  # positions are uint32 on the wire
+            raise ValueError(f"record {k} of num_chunks={num_chunks} is {records[k]}: a real chunk needs end > start")
     for k in range(num_chunks, forward_chunks):
         if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:] != [0, 0]:
             raise ValueError(f"record {k} past num_chunks={num_chunks} is {records[k]}, not an unused record")
     return [PrefillChunk(*r) for r in records[:num_chunks]] + [EMPTY_CHUNK] * (forward_chunks - num_chunks)
+
+
+def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int, rope_offset: bool = False) -> list:
+    """The MediaRefs of a forward's metadata bytes; not for a sentinel."""
+    if not max_refs:
+        return []
+    offset = metadata_size_bytes(forward_chunks, 0, rope_offset)
+    need = metadata_size_bytes(forward_chunks, max_refs, rope_offset)
+    if len(raw) < need:
+        raise ValueError(f"metadata of {len(raw)} B, {max_refs} media refs need {need}")
+    (count,) = _REF_COUNT.unpack_from(raw, offset)
+    if count > max_refs:
+        raise ValueError(f"n_refs={count}, the metadata holds {max_refs}")
+    offset += _REF_COUNT.size
+    return [MediaRef(*_MEDIA_REF.unpack_from(raw, offset + i * REF_BYTES)) for i in range(count)]
+
+
+def media_grid_word_count(max_refs: int) -> int:
+    return 1 + 3 * max_refs if max_refs else 0
+
+
+def media_grid_words(grids, max_refs: int) -> list:
+    """A chunk's image grids, ``(start, rows, columns)`` each, as words: their count, then the grids, zero-padded to
+    ``max_refs`` grids; none for ``max_refs`` = 0."""
+    if len(grids) > max_refs:
+        raise ValueError(f"{len(grids)} image grids, the record holds {max_refs}")
+    if not max_refs:
+        return []
+    words = [len(grids), *(int(v) for g in grids for v in g)]
+    return words + [0] * (media_grid_word_count(max_refs) - len(words))
+
+
+def decode_media_grids(words) -> tuple:
+    """media_grid_words' inverse."""
+    count, room = int(words[0]), (len(words) - 1) // 3
+    if not 0 <= count <= room:
+        raise ValueError(f"{count} image grids, the record holds {room}")
+    return tuple(tuple(int(w) for w in words[1 + 3 * i : 4 + 3 * i]) for i in range(count))
+
+
+def validate_media_refs(refs, chunks) -> None:
+    """Each ref names a non-empty chunk of the forward and overlaps its tokens. Refs come in chunk order, then position
+    order, and refs of one chunk do not overlap, so runtimes may rely on that order."""
+    prev = None
+    for r in refs:
+        if not 0 <= r.chunk_index < len(chunks) or chunks[r.chunk_index].is_empty:
+            raise ValueError(f"{r}: no non-empty chunk {r.chunk_index} in the forward")
+        c = chunks[r.chunk_index]
+        if r.end_pos <= r.start_pos or not (r.start_pos < c.actual_end and r.end_pos > c.actual_start):
+            raise ValueError(f"{r}: does not overlap {c}")
+        if prev is not None and prev.chunk_index > r.chunk_index:
+            raise ValueError(f"{r}: comes after a ref of chunk {prev.chunk_index}")
+        if prev is not None and prev.chunk_index == r.chunk_index and prev.end_pos > r.start_pos:
+            raise ValueError(f"{r}: overlaps or precedes {prev}")
+        prev = r
+
+
+def max_live_chunks(cfg) -> int:
+    """Each user can supply at most one contiguous run fitting in its KV slot."""
+    return min(cfg.forward_chunks, cfg.num_users * (cfg.max_seq_len // cfg.chunk_size))
+
+
+def partial_chunk_counts(cfg) -> range:
+    """Reachable occupancies needing a shape in addition to the full-capacity fallback."""
+    return range(1, min(cfg.forward_chunks, max_live_chunks(cfg) + 1))
+
+
+def packed_warmup_plan(cfg, *, specialize: bool) -> list:
+    """Warm initial fill, cache read, ragged end and each other reachable specialized height."""
+    chunk, capacity = cfg.chunk_size, cfg.forward_chunks
+    per_slot = cfg.max_seq_len // chunk
+    top = max_live_chunks(cfg)
+    if top < 1:
+        raise ValueError("Packed prefill requires space for at least one chunk")
+
+    def fill(count):
+        chunks = []
+        for k in range(count):
+            slot, offset = divmod(k, per_slot)
+            chunks.append(PrefillChunk(slot, offset * chunk, (offset + 1) * chunk))
+        return chunks + [EMPTY_CHUNK] * (capacity - count)
+
+    plan = [fill(top)]
+    start = chunk if per_slot >= 2 else 0
+    for length in (chunk, chunk // 2):
+        single = [PrefillChunk(0, start, start + length)] + [EMPTY_CHUNK] * (capacity - 1)
+        if single not in plan:
+            plan.append(single)
+    if specialize:
+        plan.extend(fill(count) for count in range(2, top))
+    return plan
 
 
 def validate_chunks(chunks, *, chunk_size: int, forward_chunks: int, num_users: int, max_seq_len: int) -> None:
@@ -174,26 +333,58 @@ def packed_forward_refusals(
     use_trace: bool = False,
     d2h_acks: bool = False,
     indexer_indices: bool = False,
+    traced_forward: bool = False,
+    forward_d2h_acks: bool = False,
+    forward_indexer_indices: bool = False,
+    forward_mtp: bool = False,
+    forward_dflash: bool = False,
 ) -> list:
-    """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can)."""
+    """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can).
+
+    The ``forward_*`` flags are the adapter's packed-forward capabilities:
+
+    - ``traced_forward`` (supports_packed_forward_trace): its prefill_forward stages each chunk's inputs before a
+      trace replay.
+    - ``forward_d2h_acks`` (supports_packed_forward_d2h_acks): it sends one 12-byte D2H ack record per chunk per
+      KV-writing layer.
+    - ``forward_indexer_indices`` (supports_packed_forward_indexer_indices): it takes and leaves a pipeline
+      boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
+      indexer_indices_shape().
+    - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
+      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``).
+    - ``forward_dflash`` (supports_packed_forward_dflash): a traced forward passes a packed FC partial
+      between pipeline ranks and writes the drafter cache with per-chunk metadata."""
     if forward_chunks == 1:
         return []
     reasons = []
-    if not supports_packed_forward:
-        reasons.append("the model adapter does not set supports_packed_forward")
-    if mtp_levels:
+    if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
-    if dflash:
+    can_pack_dflash = supports_packed_forward and forward_dflash and use_trace and mtp_levels == 0
+    if dflash and not can_pack_dflash:
         reasons.append("PREFILL_DFLASH=1")
-    if use_trace:
+    if use_trace and not (supports_packed_forward and traced_forward):
         reasons.append("PREFILL_USE_TRACE=1 (per-chunk arguments are not trace inputs)")
-    if d2h_acks:
-        reasons.append("PREFILL_LAYER_ACK_D2H=1")
-    if indexer_indices:
+    if d2h_acks and supports_packed_forward and not forward_d2h_acks:
+        reasons.append("PREFILL_LAYER_ACK_D2H=1 with the adapter's prefill_forward")
+    if indexer_indices and not (supports_packed_forward and forward_indexer_indices):
         reasons.append(
-            "a multi-rank runtime passes indexer indices between ranks, which a packed forward does not carry"
+            "a multi-rank runtime passes indexer indices between ranks, which this adapter's packed forward does not "
+            "carry"
         )
     return reasons
+
+
+def packed_forward_capabilities(adapter) -> dict:
+    """The adapter's packed-forward capabilities as packed_forward_refusals() keywords, so every call site passes all
+    of them."""
+    return {
+        "supports_packed_forward": adapter.supports_packed_forward,
+        "traced_forward": adapter.supports_packed_forward_trace,
+        "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
+        "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,
+        "forward_mtp": adapter.supports_packed_forward_mtp,
+        "forward_dflash": getattr(adapter, "supports_packed_forward_dflash", False),
+    }
 
 
 def check_packed_forward_support(forward_chunks: int, **kwargs) -> None:

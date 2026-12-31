@@ -7,14 +7,13 @@
 #include <filesystem>
 #include <numeric>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -111,6 +110,7 @@ ttnn::device_operation::ProgramArtifacts NdReshardCopyLocalShardFactory<local_is
         {"src_width", source_width},
         {"dst_width", destination_width},
         {"transfer_size", base_page_size},
+        {"page_to_page", static_cast<uint32_t>(input.layout() == Layout::TILE)},
     };
 
     const std::filesystem::path kernel_source(

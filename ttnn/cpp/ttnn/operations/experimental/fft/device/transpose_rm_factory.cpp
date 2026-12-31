@@ -17,8 +17,8 @@
 
 #include <cstdint>
 
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "stockham_host.hpp"  // pick_batch_grid, max_cores_for_grid, batch_logical_core
@@ -97,11 +97,12 @@ ttnn::device_operation::ProgramArtifacts TransposeRmFactory::create_program_arti
     KernelSpec reader{
         .unique_id = TR_READER,
         .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/dataflow/transpose_rm_reader.cpp",
-        .dfb_bindings = {DFBBinding{
-            .dfb_spec_name = TR_BLOCK,
-            .accessor_name = "block",
-            .endpoint_type = DFBEndpointType::PRODUCER,
-        }},
+        .dfb_bindings =
+            {DFBBinding{
+                .dfb_spec_name = TR_BLOCK,
+                .accessor_name = "block",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = TR_INPUT, .accessor_name = "src"}},
         .compile_time_args = {{"a_tiles", A_tiles}, {"c_tiles", C_tiles}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
@@ -111,11 +112,12 @@ ttnn::device_operation::ProgramArtifacts TransposeRmFactory::create_program_arti
     KernelSpec writer{
         .unique_id = TR_WRITER,
         .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/dataflow/transpose_rm_writer.cpp",
-        .dfb_bindings = {DFBBinding{
-            .dfb_spec_name = TR_BLOCK,
-            .accessor_name = "block",
-            .endpoint_type = DFBEndpointType::CONSUMER,
-        }},
+        .dfb_bindings =
+            {DFBBinding{
+                .dfb_spec_name = TR_BLOCK,
+                .accessor_name = "block",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = TR_OUTPUT, .accessor_name = "dst"}},
         .compile_time_args = {{"a_tiles", A_tiles}, {"c_tiles", C_tiles}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},

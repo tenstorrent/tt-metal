@@ -5,14 +5,12 @@
 #include "ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.hpp"
 #include "ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation.hpp"
 
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -22,9 +20,9 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// Work distribution shared between create_descriptor (cache miss) and override_runtime_arguments
+// Work distribution shared between create_program_artifacts (cache miss) and override_runtime_arguments
 // (cache hit).  Keeping this in one place guarantees the cache-hit path targets exactly the same
-// cores/kernel arg slots the miss path built, so the re-applied decode offsets can't drift from the
+// cores the miss path built, so the re-applied decode offsets can't drift from the
 // program layout.  `Wt` is the per-row tile count (1 on the single-tile path).
 struct RotaryWorkSplit {
     bool row_major = true;
@@ -84,17 +82,44 @@ RotaryWorkSplit compute_rotary_work_split(const Tensor& input, const Tensor& out
 // inter-tile half-swap + scalar negation, which collapses when Wt == 1 (half_Wt
 // == 0). Here we instead use matmul_tiles(input, trans_mat) with an in-L1
 // transformation matrix that encodes [[0, I], [-I, 0]].
-ProgramDescriptor create_single_tile_descriptor(
+ttnn::device_operation::ProgramArtifacts create_single_tile_artifacts(
     const RotaryEmbeddingParams& operation_attributes,
     const RotaryEmbeddingInputs& tensor_args,
     Tensor& tensor_return_value) {
-    ProgramDescriptor desc;
+    // Spec resource names (function-local: other ops' factories share this unity translation unit).
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE_G1{"compute_g1"};
+    const KernelSpecName COMPUTE_G2{"compute_g2"};
+    const DFBSpecName INPUT_DFB{"input"};                                // c_0
+    const DFBSpecName TRANS_MAT_DFB{"trans_mat"};                        // c_1
+    const DFBSpecName COS_DFB{"cos"};                                    // c_2
+    const DFBSpecName SIN_DFB{"sin"};                                    // c_3
+    const DFBSpecName ROTATED_INPUT_INTERM_DFB{"rotated_input_interm"};  // c_24
+    const DFBSpecName COS_INTERM_DFB{"cos_interm"};                      // c_25
+    const DFBSpecName SIN_INTERM_DFB{"sin_interm"};                      // c_26
+    const DFBSpecName OUTPUT_DFB{"output"};                              // c_16
+    const DFBSpecName UNTILIZED_COS_DFB{"untilized_cos"};                // c_27
+    const DFBSpecName UNTILIZED_COS_SYNC_DFB{"untilized_cos_sync"};      // c_5
+    const DFBSpecName UNTILIZED_SIN_DFB{"untilized_sin"};                // c_28
+    const DFBSpecName UNTILIZED_SIN_SYNC_DFB{"untilized_sin_sync"};      // c_6
+    const DFBSpecName RETILIZED_COS_DFB{"retilized_cos"};                // c_29
+    const DFBSpecName RETILIZED_SIN_DFB{"retilized_sin"};                // c_30
+    const TensorParamName INPUT{"input"};
+    const TensorParamName COS{"cos"};
+    const TensorParamName SIN{"sin"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input = tensor_args.input;
     const auto& cos = tensor_args.cos;
     const auto& sin = tensor_args.sin;
     auto& output = tensor_return_value;
     const auto& token_idx = operation_attributes.token_idx;
+
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& cos_mesh_tensor = cos.mesh_tensor();
+    const auto& sin_mesh_tensor = sin.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
 
     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
@@ -127,7 +152,6 @@ ProgramDescriptor create_single_tile_descriptor(
     uint32_t num_cores = work.num_cores;
     uint32_t num_rows_per_core_group_1 = work.num_rows_per_core_group_1;
     uint32_t num_rows_per_core_group_2 = work.num_rows_per_core_group_2;
-    CoreRangeSet all_cores = work.all_cores;
     CoreRangeSet core_group_1 = work.core_group_1;
     CoreRangeSet core_group_2 = work.core_group_2;
     bool in_sharded = work.in_sharded;
@@ -135,287 +159,381 @@ ProgramDescriptor create_single_tile_descriptor(
     uint32_t num_input_tiles = work.num_input_tiles;
     uint32_t num_output_tiles = work.num_output_tiles;
 
-    constexpr uint8_t input_cb_index = tt::CBIndex::c_0;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_input_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-        .buffer = in_sharded ? input.buffer() : nullptr,
+    Group<DataflowBufferSpec> dataflow_buffers;
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INPUT_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = input_cb_data_format,
+        .borrowed_from = in_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
     });
 
-    // trans_mat CB at the slot the Wt>=2 path uses for "rotated input".
-    constexpr uint8_t trans_mat_cb_index = tt::CBIndex::c_1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = trans_mat_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = trans_mat_cb_index,
-            .data_format = trans_mat_cb_data_format,
-            .page_size = trans_mat_single_tile_size,
-        }}},
+    // trans_mat DFB in place of the Wt>=2 path's "rotated input" DFB.
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = TRANS_MAT_DFB,
+        .entry_size = trans_mat_single_tile_size,
+        .num_entries = 1,
+        .data_format_metadata = trans_mat_cb_data_format,
     });
 
     uint32_t num_cos_sin_tiles = token_idx.has_value() ? Wt : 2 * Wt;
-    constexpr uint8_t cos_cb_index = tt::CBIndex::c_2;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * cos_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COS_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = cos_cb_data_format,
     });
 
-    constexpr uint8_t sin_cb_index = tt::CBIndex::c_3;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * sin_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SIN_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = sin_cb_data_format,
     });
 
     uint32_t num_interm_tiles = 1;
-    constexpr uint8_t rotated_input_interm_cb_index = tt::CBIndex::c_24;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = rotated_input_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = ROTATED_INPUT_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     });
 
     // Keep sin/cos intermediates at input format regardless of sincos format.
     // The packer format stays stable across matmul / mul / add, avoiding
     // fragile pack_reconfig sequences after the matmul init for mixed precision.
-    constexpr uint8_t cos_interm_cb_index = tt::CBIndex::c_25;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COS_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     });
 
-    constexpr uint8_t sin_interm_cb_index = tt::CBIndex::c_26;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SIN_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     });
 
-    constexpr uint8_t output_cb_index = tt::CBIndex::c_16;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_output_tiles * output_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index,
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
-        .buffer = out_sharded ? output.buffer() : nullptr,
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = output_cb_data_format,
+        .borrowed_from = out_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,
     });
 
     tt::DataFormat scalar_cb_data_format = tt::DataFormat::Float16_b;
     uint32_t scalar_single_tile_size = tt::tile_size(scalar_cb_data_format);
-    constexpr uint8_t untilized_cos_interm_cb_index = tt::CBIndex::c_27;
-    constexpr uint8_t untilized_cos_sync_cb_index = tt::CBIndex::c_5;
-    constexpr uint8_t untilized_sin_interm_cb_index = tt::CBIndex::c_28;
-    constexpr uint8_t untilized_sin_sync_cb_index = tt::CBIndex::c_6;
-    constexpr uint8_t retilized_cos_cb_index = tt::CBIndex::c_29;
-    constexpr uint8_t retilized_sin_cb_index = tt::CBIndex::c_30;
-    KernelDescriptor::Defines reader_kernel_defines, writer_kernel_defines, compute_kernel_defines;
+    KernelSpec::CompilerOptions::Defines reader_kernel_defines, writer_kernel_defines, compute_kernel_defines;
     if (token_idx.has_value()) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * cos_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = retilized_cos_cb_index,
-                .data_format = cos_cb_data_format,
-                .page_size = cos_single_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RETILIZED_COS_DFB,
+            .entry_size = cos_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = cos_cb_data_format,
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * sin_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = retilized_sin_cb_index,
-                .data_format = sin_cb_data_format,
-                .page_size = sin_single_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RETILIZED_SIN_DFB,
+            .entry_size = sin_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = sin_cb_data_format,
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * scalar_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{
-                CBFormatDescriptor{
-                    .buffer_index = untilized_cos_interm_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-                CBFormatDescriptor{
-                    .buffer_index = untilized_cos_sync_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-            }},
+        // Aliased pair sharing one L1 region; compute and the writer both bind the untilized DFB.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_COS_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_COS_SYNC_DFB}, .allow_instance_multi_binding = true},
+        });
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_COS_SYNC_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_COS_DFB}},
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * scalar_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{
-                CBFormatDescriptor{
-                    .buffer_index = untilized_sin_interm_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-                CBFormatDescriptor{
-                    .buffer_index = untilized_sin_sync_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-            }},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_SIN_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_SIN_SYNC_DFB}, .allow_instance_multi_binding = true},
         });
-        reader_kernel_defines.emplace_back("DECODE_MODE", "1");
-        writer_kernel_defines.emplace_back("DECODE_MODE", "1");
-        compute_kernel_defines.emplace_back("DECODE_MODE", "1");
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_SIN_SYNC_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_SIN_DFB}},
+        });
+        reader_kernel_defines.emplace("DECODE_MODE", "1");
+        writer_kernel_defines.emplace("DECODE_MODE", "1");
+        compute_kernel_defines.emplace("DECODE_MODE", "1");
     }
 
-    auto* src_buffer = input.buffer();
-    auto* cos_buffer = cos.buffer();
-    auto* sin_buffer = sin.buffer();
-    auto* dst_buffer = output.buffer();
-
-    std::vector<uint32_t> reader_compile_time_args;
+    KernelSpec::CompileTimeArgs reader_compile_time_args;
+    Group<TensorBinding> reader_tensor_bindings;
+    Group<std::string> reader_runtime_arg_names;
     if (in_sharded) {
         reader_compile_time_args = {
-            (std::uint32_t)input_cb_index,
-            (std::uint32_t)cos_cb_index,
-            (std::uint32_t)sin_cb_index,
-            (std::uint32_t)trans_mat_cb_index,
-            (std::uint32_t)Ht,
-            (std::uint32_t)HtWt,
+            {"Ht", Ht},
+            {"HtWt", HtWt},
         };
-        tt::tt_metal::TensorAccessorArgs(*cos_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*sin_buffer).append_to(reader_compile_time_args);
+        reader_tensor_bindings = {
+            TensorBinding{.tensor_parameter_name = COS, .accessor_name = "cos"},
+            TensorBinding{.tensor_parameter_name = SIN, .accessor_name = "sin"},
+        };
+        reader_runtime_arg_names = {"num_rows", "start_row_id", "cos_sin_start_id"};
     } else {
         reader_compile_time_args = {
-            (std::uint32_t)input_cb_index,
-            (std::uint32_t)cos_cb_index,
-            (std::uint32_t)sin_cb_index,
-            (std::uint32_t)trans_mat_cb_index,
-            (std::uint32_t)Ht,
-            (std::uint32_t)HtWt,
+            {"Ht", Ht},
+            {"HtWt", HtWt},
         };
-        tt::tt_metal::TensorAccessorArgs(*src_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*cos_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*sin_buffer).append_to(reader_compile_time_args);
+        reader_tensor_bindings = {
+            TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+            TensorBinding{.tensor_parameter_name = COS, .accessor_name = "cos"},
+            TensorBinding{.tensor_parameter_name = SIN, .accessor_name = "sin"},
+        };
+        reader_runtime_arg_names = {"num_rows", "start_id", "start_row_id", "cos_sin_start_id"};
     }
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)output_cb_index};
-    tt::tt_metal::TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
+    Group<DFBBinding> writer_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = OUTPUT_DFB, .accessor_name = "output", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
     if (token_idx.has_value()) {
-        writer_compile_time_args.insert(
-            writer_compile_time_args.end(),
-            {untilized_cos_interm_cb_index,
-             untilized_cos_sync_cb_index,
-             untilized_sin_interm_cb_index,
-             untilized_sin_sync_cb_index});
+        writer_dfb_bindings.insert(
+            writer_dfb_bindings.end(),
+            {
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_SYNC_DFB,
+                    .accessor_name = "untilized_cos_sync",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_SYNC_DFB,
+                    .accessor_name = "untilized_sin_sync",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            });
     }
     if (out_sharded) {
-        writer_kernel_defines.emplace_back("OUT_SHARDED", "1");
+        writer_kernel_defines.emplace("OUT_SHARDED", "1");
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        in_sharded ? "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-                     "reader_rotary_embedding_single_tile_interleaved_start_id_sharded.cpp"
-                   : "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-                     "reader_rotary_embedding_single_tile_interleaved_start_id.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.defines = std::move(reader_kernel_defines);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-        "writer_rotary_embedding_interleaved_start_id.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.defines = std::move(writer_kernel_defines);
-    writer_desc.config = WriterConfigDescriptor{};
-
-    std::vector<uint32_t> compute_kernel_args_group_1 = {
-        (std::uint32_t)input_cb_index,
-        (std::uint32_t)cos_cb_index,
-        (std::uint32_t)sin_cb_index,
-        (std::uint32_t)trans_mat_cb_index,
-        (std::uint32_t)rotated_input_interm_cb_index,
-        (std::uint32_t)cos_interm_cb_index,
-        (std::uint32_t)sin_interm_cb_index,
-        (std::uint32_t)output_cb_index,
-        (std::uint32_t)num_rows_per_core_group_1};
-    if (token_idx.has_value()) {
-        compute_kernel_args_group_1.insert(
-            compute_kernel_args_group_1.end(),
-            {(std::uint32_t)untilized_cos_interm_cb_index,
-             (std::uint32_t)untilized_cos_sync_cb_index,
-             (std::uint32_t)untilized_sin_interm_cb_index,
-             (std::uint32_t)untilized_sin_sync_cb_index,
-             (std::uint32_t)retilized_cos_cb_index,
-             (std::uint32_t)retilized_sin_cb_index});
-    }
-
-    KernelDescriptor compute_desc_g1;
-    compute_desc_g1.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/"
-        "rotary_embedding_single_tile.cpp";
-    compute_desc_g1.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc_g1.core_ranges = core_group_1;
-    compute_desc_g1.compile_time_args = compute_kernel_args_group_1;
-    compute_desc_g1.defines = compute_kernel_defines;
-    compute_desc_g1.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = in_sharded ? std::filesystem::path(
+                                   "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/"
+                                   "dataflow/reader_rotary_embedding_single_tile_interleaved_start_id_sharded.cpp")
+                             : std::filesystem::path(
+                                   "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/"
+                                   "dataflow/reader_rotary_embedding_single_tile_interleaved_start_id.cpp"),
+        .compiler_options = {.defines = std::move(reader_kernel_defines)},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = TRANS_MAT_DFB,
+                    .accessor_name = "trans_mat",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = COS_DFB,
+                    .accessor_name = "cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = SIN_DFB,
+                    .accessor_name = "sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = std::move(reader_runtime_arg_names)},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    std::optional<KernelDescriptor> compute_desc_g2;
-    if (!core_group_2.ranges().empty()) {
-        std::vector<uint32_t> compute_kernel_args_group_2 = compute_kernel_args_group_1;
-        compute_kernel_args_group_2[8] = num_rows_per_core_group_2;
-        KernelDescriptor g2;
-        g2.kernel_source =
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
+            "writer_rotary_embedding_interleaved_start_id.cpp"),
+        .compiler_options = {.defines = std::move(writer_kernel_defines)},
+        .dfb_bindings = std::move(writer_dfb_bindings),
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id", "cos_sin_offset", "Wt", "Wbytes"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    Group<DFBBinding> compute_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = INPUT_DFB, .accessor_name = "input", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = TRANS_MAT_DFB,
+            .accessor_name = "trans_mat",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{.dfb_spec_name = COS_DFB, .accessor_name = "cos", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = SIN_DFB, .accessor_name = "sin", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_INTERM_DFB,
+            .accessor_name = "rotated_input_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_INTERM_DFB,
+            .accessor_name = "rotated_input_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{
+            .dfb_spec_name = COS_INTERM_DFB,
+            .accessor_name = "cos_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = COS_INTERM_DFB,
+            .accessor_name = "cos_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{
+            .dfb_spec_name = SIN_INTERM_DFB,
+            .accessor_name = "sin_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = SIN_INTERM_DFB,
+            .accessor_name = "sin_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{.dfb_spec_name = OUTPUT_DFB, .accessor_name = "output", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+    if (token_idx.has_value()) {
+        compute_dfb_bindings.insert(
+            compute_dfb_bindings.end(),
+            {
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_SYNC_DFB,
+                    .accessor_name = "untilized_cos_sync",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_SYNC_DFB,
+                    .accessor_name = "untilized_sin_sync",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_COS_DFB,
+                    .accessor_name = "retilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_COS_DFB,
+                    .accessor_name = "retilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_SIN_DFB,
+                    .accessor_name = "retilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_SIN_DFB,
+                    .accessor_name = "retilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            });
+    }
+
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+    };
+    // Float32 DFBs consumed with a 32-bit dest need an explicit unpack mode (UnpackToSrc, the default).
+    if (fp32_dest_acc_en && input_cb_data_format == tt::DataFormat::Float32) {
+        for (const auto& name : {INPUT_DFB, ROTATED_INPUT_INTERM_DFB, COS_INTERM_DFB, SIN_INTERM_DFB}) {
+            compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+        }
+    }
+    if (fp32_dest_acc_en && cos_cb_data_format == tt::DataFormat::Float32) {
+        compute_hw_config.unpack_modes.emplace(COS_DFB, UnpackMode::UnpackToSrc);
+        if (token_idx.has_value()) {
+            compute_hw_config.unpack_modes.emplace(RETILIZED_COS_DFB, UnpackMode::UnpackToSrc);
+        }
+    }
+    if (fp32_dest_acc_en && sin_cb_data_format == tt::DataFormat::Float32) {
+        compute_hw_config.unpack_modes.emplace(SIN_DFB, UnpackMode::UnpackToSrc);
+        if (token_idx.has_value()) {
+            compute_hw_config.unpack_modes.emplace(RETILIZED_SIN_DFB, UnpackMode::UnpackToSrc);
+        }
+    }
+
+    KernelSpec compute_spec_g1{
+        .unique_id = COMPUTE_G1,
+        .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/"
-            "rotary_embedding_single_tile.cpp";
-        g2.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        g2.core_ranges = core_group_2;
-        g2.compile_time_args = std::move(compute_kernel_args_group_2);
-        g2.defines = compute_kernel_defines;
-        g2.config = ComputeConfigDescriptor{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-        };
-        compute_desc_g2 = std::move(g2);
+            "rotary_embedding_single_tile.cpp"),
+        // KernelSpec defaults to O2; compute kernels build at O3.
+        .compiler_options = {.defines = compute_kernel_defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args = {{"num_rows", num_rows_per_core_group_1}},
+        .hw_config = compute_hw_config,
+    };
+
+    std::optional<KernelSpec> compute_spec_g2;
+    if (!core_group_2.ranges().empty()) {
+        KernelSpec g2 = compute_spec_g1;
+        g2.unique_id = COMPUTE_G2;
+        g2.compile_time_args["num_rows"] = num_rows_per_core_group_2;
+        compute_spec_g2 = std::move(g2);
     }
 
     uint32_t cos_sin_offset = 0;
@@ -428,8 +546,8 @@ ProgramDescriptor create_single_tile_descriptor(
     uint32_t g1_numcores = core_group_1.num_cores();
     const auto& cores = work.cores;
 
-    reader_desc.runtime_args.reserve(num_cores);
-    writer_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     for (uint32_t i = 0, num_tiles_written = 0; i < num_cores; ++i) {
         const CoreCoord& core = cores.at(i);
@@ -438,46 +556,106 @@ ProgramDescriptor create_single_tile_descriptor(
             cos_sin_start_id = num_tiles_written % HtWt;
         }
         if (in_sharded) {
-            reader_desc.emplace_runtime_args(
-                core, {cos_buffer, sin_buffer, num_rows_per_core, num_tiles_written / Wt % Ht, cos_sin_start_id});
-        } else {
-            reader_desc.emplace_runtime_args(
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
                 core,
-                {src_buffer,
-                 cos_buffer,
-                 sin_buffer,
-                 num_rows_per_core,
-                 num_tiles_written,
-                 num_tiles_written / Wt % Ht,
-                 cos_sin_start_id});
+                {{"num_rows", num_rows_per_core},
+                 {"start_row_id", num_tiles_written / Wt % Ht},
+                 {"cos_sin_start_id", cos_sin_start_id}});
+        } else {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_rows", num_rows_per_core},
+                 {"start_id", num_tiles_written},
+                 {"start_row_id", num_tiles_written / Wt % Ht},
+                 {"cos_sin_start_id", cos_sin_start_id}});
         }
 
-        writer_desc.emplace_runtime_args(
-            core, {dst_buffer, num_rows_per_core * Wt, num_tiles_written, cos_sin_offset, Wt, Wbytes});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_tiles", num_rows_per_core * Wt},
+             {"start_id", num_tiles_written},
+             {"cos_sin_offset", cos_sin_offset},
+             {"Wt", Wt},
+             {"Wbytes", Wbytes}});
         num_tiles_written += num_rows_per_core * Wt;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc_g1));
-    if (compute_desc_g2.has_value()) {
-        desc.kernels.push_back(std::move(*compute_desc_g2));
+    Group<KernelSpec> kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec_g1)};
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{.name = "core_group_1", .kernels = {READER, WRITER, COMPUTE_G1}, .target_nodes = core_group_1},
+    };
+    if (compute_spec_g2.has_value()) {
+        kernels.push_back(std::move(*compute_spec_g2));
+        work_units.push_back(WorkUnitSpec{
+            .name = "core_group_2", .kernels = {READER, WRITER, COMPUTE_G2}, .target_nodes = core_group_2});
     }
 
-    return desc;
+    ProgramSpec spec{
+        .name = "rotary_embedding_single_tile",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = COS, .spec = cos_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = SIN, .spec = sin_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()},
+            },
+        .work_units = std::move(work_units),
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args.emplace(INPUT, input_mesh_tensor);
+    run_args.tensor_args.emplace(COS, cos_mesh_tensor);
+    run_args.tensor_args.emplace(SIN, sin_mesh_tensor);
+    run_args.tensor_args.emplace(OUTPUT, output_mesh_tensor);
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-ProgramDescriptor create_multi_tile_descriptor(
+ttnn::device_operation::ProgramArtifacts create_multi_tile_artifacts(
     const RotaryEmbeddingParams& operation_attributes,
     const RotaryEmbeddingInputs& tensor_args,
     Tensor& tensor_return_value) {
-    ProgramDescriptor desc;
+    // Spec resource names (function-local: other ops' factories share this unity translation unit).
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE_G1{"compute_g1"};
+    const KernelSpecName COMPUTE_G2{"compute_g2"};
+    const DFBSpecName INPUT_DFB{"input"};                                // c_0
+    const DFBSpecName ROTATED_INPUT_DFB{"rotated_input"};                // c_1
+    const DFBSpecName COS_DFB{"cos"};                                    // c_2
+    const DFBSpecName SIN_DFB{"sin"};                                    // c_3
+    const DFBSpecName SCALAR_DFB{"scalar"};                              // c_4
+    const DFBSpecName ROTATED_INPUT_INTERM_DFB{"rotated_input_interm"};  // c_24
+    const DFBSpecName COS_INTERM_DFB{"cos_interm"};                      // c_25
+    const DFBSpecName SIN_INTERM_DFB{"sin_interm"};                      // c_26
+    const DFBSpecName OUTPUT_DFB{"output"};                              // c_16
+    const DFBSpecName UNTILIZED_COS_DFB{"untilized_cos"};                // c_27
+    const DFBSpecName UNTILIZED_COS_SYNC_DFB{"untilized_cos_sync"};      // c_5
+    const DFBSpecName UNTILIZED_SIN_DFB{"untilized_sin"};                // c_28
+    const DFBSpecName UNTILIZED_SIN_SYNC_DFB{"untilized_sin_sync"};      // c_6
+    const DFBSpecName RETILIZED_COS_DFB{"retilized_cos"};                // c_29
+    const DFBSpecName RETILIZED_SIN_DFB{"retilized_sin"};                // c_30
+    const TensorParamName INPUT{"input"};
+    const TensorParamName COS{"cos"};
+    const TensorParamName SIN{"sin"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input = tensor_args.input;
     const auto& cos = tensor_args.cos;
     const auto& sin = tensor_args.sin;
     auto& output = tensor_return_value;
     const auto& token_idx = operation_attributes.token_idx;
+
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& cos_mesh_tensor = cos.mesh_tensor();
+    const auto& sin_mesh_tensor = sin.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
 
     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
@@ -509,7 +687,6 @@ ProgramDescriptor create_multi_tile_descriptor(
     uint32_t num_cores = work.num_cores;
     uint32_t num_rows_per_core_group_1 = work.num_rows_per_core_group_1;
     uint32_t num_rows_per_core_group_2 = work.num_rows_per_core_group_2;
-    CoreRangeSet all_cores = work.all_cores;
     CoreRangeSet core_group_1 = work.core_group_1;
     CoreRangeSet core_group_2 = work.core_group_2;
     bool in_sharded = work.in_sharded;
@@ -517,310 +694,409 @@ ProgramDescriptor create_multi_tile_descriptor(
     uint32_t num_input_tiles = work.num_input_tiles;
     uint32_t num_output_tiles = work.num_output_tiles;
 
-    constexpr uint8_t input_cb_index = tt::CBIndex::c_0;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_input_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-        .buffer = in_sharded ? input.buffer() : nullptr,
+    Group<DataflowBufferSpec> dataflow_buffers;
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INPUT_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = input_cb_data_format,
+        .borrowed_from = in_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
     });
 
-    constexpr uint8_t rotated_input_cb_index = tt::CBIndex::c_1;
     uint32_t num_rotated_input_tiles = 2 * Wt;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_rotated_input_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = rotated_input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = ROTATED_INPUT_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_rotated_input_tiles,
+        .data_format_metadata = input_cb_data_format,
     });
 
     uint32_t num_cos_sin_tiles = token_idx.has_value() ? Wt : 2 * Wt;
-    constexpr uint8_t cos_cb_index = tt::CBIndex::c_2;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * cos_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COS_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = cos_cb_data_format,
     });
 
-    constexpr uint8_t sin_cb_index = tt::CBIndex::c_3;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * sin_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SIN_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = sin_cb_data_format,
     });
 
     // Used for bcast scalar
-    constexpr uint8_t src_scalar_cb_index = tt::CBIndex::c_4;
     uint32_t num_scalar_tiles = 1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_scalar_tiles * scalar_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = src_scalar_cb_index,
-            .data_format = scalar_cb_data_format,
-            .page_size = scalar_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SCALAR_DFB,
+        .entry_size = scalar_single_tile_size,
+        .num_entries = num_scalar_tiles,
+        .data_format_metadata = scalar_cb_data_format,
     });
 
     uint32_t num_interm_tiles = 1;
-    constexpr uint8_t rotated_input_interm_cb_index = tt::CBIndex::c_24;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = rotated_input_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = ROTATED_INPUT_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     });
 
-    constexpr uint8_t cos_interm_cb_index = tt::CBIndex::c_25;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * cos_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_interm_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COS_INTERM_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = cos_cb_data_format,
     });
 
-    constexpr uint8_t sin_interm_cb_index = tt::CBIndex::c_26;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * sin_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_interm_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SIN_INTERM_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = sin_cb_data_format,
     });
 
-    constexpr uint8_t output_cb_index = tt::CBIndex::c_16;  // output operands start at index 16
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_output_tiles * output_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index,
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
-        .buffer = out_sharded ? output.buffer() : nullptr,
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = output_cb_data_format,
+        .borrowed_from = out_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,
     });
 
-    constexpr uint8_t untilized_cos_interm_cb_index = tt::CBIndex::c_27;
-    constexpr uint8_t untilized_cos_sync_cb_index = tt::CBIndex::c_5;
-    constexpr uint8_t untilized_sin_interm_cb_index = tt::CBIndex::c_28;
-    constexpr uint8_t untilized_sin_sync_cb_index = tt::CBIndex::c_6;
-    constexpr uint8_t retilized_cos_cb_index = tt::CBIndex::c_29;
-    constexpr uint8_t retilized_sin_cb_index = tt::CBIndex::c_30;
-    KernelDescriptor::Defines reader_kernel_defines, writer_kernel_defines, compute_kernel_defines;
+    KernelSpec::CompilerOptions::Defines reader_kernel_defines, writer_kernel_defines, compute_kernel_defines;
     if (token_idx.has_value()) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * cos_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = retilized_cos_cb_index,
-                .data_format = cos_cb_data_format,
-                .page_size = cos_single_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RETILIZED_COS_DFB,
+            .entry_size = cos_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = cos_cb_data_format,
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * sin_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = retilized_sin_cb_index,
-                .data_format = sin_cb_data_format,
-                .page_size = sin_single_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RETILIZED_SIN_DFB,
+            .entry_size = sin_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = sin_cb_data_format,
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * scalar_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{
-                CBFormatDescriptor{
-                    .buffer_index = untilized_cos_interm_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-                CBFormatDescriptor{
-                    .buffer_index = untilized_cos_sync_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-            }},
+        // Aliased pair sharing one L1 region; compute and the writer both bind the untilized DFB.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_COS_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_COS_SYNC_DFB}, .allow_instance_multi_binding = true},
+        });
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_COS_SYNC_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_COS_DFB}},
         });
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = Wt * scalar_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{
-                CBFormatDescriptor{
-                    .buffer_index = untilized_sin_interm_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-                CBFormatDescriptor{
-                    .buffer_index = untilized_sin_sync_cb_index,
-                    .data_format = scalar_cb_data_format,
-                    .page_size = scalar_single_tile_size,
-                },
-            }},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_SIN_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_SIN_SYNC_DFB}, .allow_instance_multi_binding = true},
         });
-        reader_kernel_defines.emplace_back("DECODE_MODE", "1");
-        writer_kernel_defines.emplace_back("DECODE_MODE", "1");
-        compute_kernel_defines.emplace_back("DECODE_MODE", "1");
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_SIN_SYNC_DFB,
+            .entry_size = scalar_single_tile_size,
+            .num_entries = Wt,
+            .data_format_metadata = scalar_cb_data_format,
+            .advanced_options = {.alias_with = {UNTILIZED_SIN_DFB}},
+        });
+        reader_kernel_defines.emplace("DECODE_MODE", "1");
+        writer_kernel_defines.emplace("DECODE_MODE", "1");
+        compute_kernel_defines.emplace("DECODE_MODE", "1");
     }
 
     const uint16_t bfloat16_scalar = std::bit_cast<uint16_t>(bfloat16(-1.0f));
 
-    auto* src_buffer = input.buffer();
-    auto* cos_buffer = cos.buffer();
-    auto* sin_buffer = sin.buffer();
-    auto* dst_buffer = output.buffer();
-
-    std::vector<uint32_t> reader_compile_time_args;
+    KernelSpec::CompileTimeArgs reader_compile_time_args;
+    Group<TensorBinding> reader_tensor_bindings;
+    Group<std::string> reader_runtime_arg_names;
     if (in_sharded) {
         reader_compile_time_args = {
-            (std::uint32_t)input_cb_index,
-            (std::uint32_t)rotated_input_cb_index,
-            (std::uint32_t)cos_cb_index,
-            (std::uint32_t)sin_cb_index,
-            (std::uint32_t)src_scalar_cb_index,
-            (std::uint32_t)bfloat16_scalar,
-            (std::uint32_t)Ht,
-            (std::uint32_t)Wt,
-            (std::uint32_t)HtWt,
-            (std::uint32_t)half_Wt * input_single_tile_size,
+            {"scalar_value", bfloat16_scalar},
+            {"Ht", Ht},
+            {"Wt", Wt},
+            {"HtWt", HtWt},
+            {"half_Wt_size", half_Wt * input_single_tile_size},
         };
-        tt::tt_metal::TensorAccessorArgs(*cos_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*sin_buffer).append_to(reader_compile_time_args);
+        reader_tensor_bindings = {
+            TensorBinding{.tensor_parameter_name = COS, .accessor_name = "cos"},
+            TensorBinding{.tensor_parameter_name = SIN, .accessor_name = "sin"},
+        };
+        reader_runtime_arg_names = {"num_rows", "start_row_id", "cos_sin_start_id"};
     } else {
         reader_compile_time_args = {
-            (std::uint32_t)input_cb_index,
-            (std::uint32_t)rotated_input_cb_index,
-            (std::uint32_t)cos_cb_index,
-            (std::uint32_t)sin_cb_index,
-            (std::uint32_t)src_scalar_cb_index,
-            (std::uint32_t)bfloat16_scalar,
-            (std::uint32_t)Ht,
-            (std::uint32_t)Wt,
-            (std::uint32_t)HtWt,
-            (std::uint32_t)half_Wt,
+            {"scalar_value", bfloat16_scalar},
+            {"Ht", Ht},
+            {"Wt", Wt},
+            {"HtWt", HtWt},
+            {"half_Wt", half_Wt},
         };
-        tt::tt_metal::TensorAccessorArgs(*src_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*cos_buffer).append_to(reader_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*sin_buffer).append_to(reader_compile_time_args);
+        reader_tensor_bindings = {
+            TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+            TensorBinding{.tensor_parameter_name = COS, .accessor_name = "cos"},
+            TensorBinding{.tensor_parameter_name = SIN, .accessor_name = "sin"},
+        };
+        reader_runtime_arg_names = {"num_rows", "start_id", "start_row_id", "cos_sin_start_id"};
     }
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)output_cb_index};
-    tt::tt_metal::TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
+    Group<DFBBinding> writer_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = OUTPUT_DFB, .accessor_name = "output", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
 
     if (token_idx.has_value()) {
-        writer_compile_time_args.insert(
-            writer_compile_time_args.end(),
-            {untilized_cos_interm_cb_index,
-             untilized_cos_sync_cb_index,
-             untilized_sin_interm_cb_index,
-             untilized_sin_sync_cb_index});
+        writer_dfb_bindings.insert(
+            writer_dfb_bindings.end(),
+            {
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_SYNC_DFB,
+                    .accessor_name = "untilized_cos_sync",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_SYNC_DFB,
+                    .accessor_name = "untilized_sin_sync",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            });
     }
 
     if (out_sharded) {
-        writer_kernel_defines.emplace_back("OUT_SHARDED", "1");
+        writer_kernel_defines.emplace("OUT_SHARDED", "1");
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        in_sharded ? "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-                     "reader_rotary_embedding_interleaved_start_id_sharded.cpp"
-                   : "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-                     "reader_rotary_embedding_interleaved_start_id.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.defines = std::move(reader_kernel_defines);
-    reader_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = in_sharded ? std::filesystem::path(
+                                   "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/"
+                                   "dataflow/reader_rotary_embedding_interleaved_start_id_sharded.cpp")
+                             : std::filesystem::path(
+                                   "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/"
+                                   "dataflow/reader_rotary_embedding_interleaved_start_id.cpp"),
+        .compiler_options = {.defines = std::move(reader_kernel_defines)},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = ROTATED_INPUT_DFB,
+                    .accessor_name = "rotated_input",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = COS_DFB,
+                    .accessor_name = "cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = SIN_DFB,
+                    .accessor_name = "sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = SCALAR_DFB,
+                    .accessor_name = "scalar",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = std::move(reader_runtime_arg_names)},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
-        "writer_rotary_embedding_interleaved_start_id.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.defines = std::move(writer_kernel_defines);
-    writer_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/"
+            "writer_rotary_embedding_interleaved_start_id.cpp"),
+        .compiler_options = {.defines = std::move(writer_kernel_defines)},
+        .dfb_bindings = std::move(writer_dfb_bindings),
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id", "cos_sin_offset", "Wt", "Wbytes"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    std::vector<uint32_t> compute_kernel_args_group_1 = {
-        (std::uint32_t)input_cb_index,
-        (std::uint32_t)rotated_input_cb_index,
-        (std::uint32_t)cos_cb_index,
-        (std::uint32_t)sin_cb_index,
-        (std::uint32_t)src_scalar_cb_index,
-        (std::uint32_t)rotated_input_interm_cb_index,
-        (std::uint32_t)cos_interm_cb_index,
-        (std::uint32_t)sin_interm_cb_index,
-        (std::uint32_t)output_cb_index,
-        (std::uint32_t)num_rows_per_core_group_1,
-        (std::uint32_t)Wt,
-        (std::uint32_t)half_Wt,
-        (std::uint32_t)token_idx.has_value()};
+    Group<DFBBinding> compute_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = INPUT_DFB, .accessor_name = "input", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_DFB,
+            .accessor_name = "rotated_input",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{.dfb_spec_name = COS_DFB, .accessor_name = "cos", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = SIN_DFB, .accessor_name = "sin", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = SCALAR_DFB, .accessor_name = "scalar", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_INTERM_DFB,
+            .accessor_name = "rotated_input_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_INTERM_DFB,
+            .accessor_name = "rotated_input_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{
+            .dfb_spec_name = COS_INTERM_DFB,
+            .accessor_name = "cos_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = COS_INTERM_DFB,
+            .accessor_name = "cos_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{
+            .dfb_spec_name = SIN_INTERM_DFB,
+            .accessor_name = "sin_interm",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        },
+        DFBBinding{
+            .dfb_spec_name = SIN_INTERM_DFB,
+            .accessor_name = "sin_interm",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        },
+        DFBBinding{.dfb_spec_name = OUTPUT_DFB, .accessor_name = "output", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
     if (token_idx.has_value()) {
-        compute_kernel_args_group_1.insert(
-            compute_kernel_args_group_1.end(),
-            {(std::uint32_t)untilized_cos_interm_cb_index,
-             (std::uint32_t)untilized_cos_sync_cb_index,
-             (std::uint32_t)untilized_sin_interm_cb_index,
-             (std::uint32_t)untilized_sin_sync_cb_index,
-             (std::uint32_t)retilized_cos_cb_index,
-             (std::uint32_t)retilized_sin_cb_index});
+        compute_dfb_bindings.insert(
+            compute_dfb_bindings.end(),
+            {
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_DFB,
+                    .accessor_name = "untilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_COS_SYNC_DFB,
+                    .accessor_name = "untilized_cos_sync",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_DFB,
+                    .accessor_name = "untilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = UNTILIZED_SIN_SYNC_DFB,
+                    .accessor_name = "untilized_sin_sync",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_COS_DFB,
+                    .accessor_name = "retilized_cos",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_COS_DFB,
+                    .accessor_name = "retilized_cos",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_SIN_DFB,
+                    .accessor_name = "retilized_sin",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = RETILIZED_SIN_DFB,
+                    .accessor_name = "retilized_sin",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            });
     }
 
-    KernelDescriptor compute_desc_g1;
-    compute_desc_g1.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/"
-        "rotary_embedding.cpp";
-    compute_desc_g1.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc_g1.core_ranges = core_group_1;
-    compute_desc_g1.compile_time_args = compute_kernel_args_group_1;
-    compute_desc_g1.defines = compute_kernel_defines;
-    // NOTE: legacy create() left math_fidelity/fp32_dest_acc_en unset for the g1
-    // ComputeConfig in the multi-tile path; preserve those defaults here.
-    compute_desc_g1.config = ComputeConfigDescriptor{};
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+    };
+    // Float32 DFBs consumed with a 32-bit dest need an explicit unpack mode (UnpackToSrc, the default).
+    if (fp32_dest_acc_en && input_cb_data_format == tt::DataFormat::Float32) {
+        for (const auto& name : {INPUT_DFB, ROTATED_INPUT_DFB, ROTATED_INPUT_INTERM_DFB}) {
+            compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+        }
+    }
+    if (fp32_dest_acc_en && cos_cb_data_format == tt::DataFormat::Float32) {
+        compute_hw_config.unpack_modes.emplace(COS_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(COS_INTERM_DFB, UnpackMode::UnpackToSrc);
+        if (token_idx.has_value()) {
+            compute_hw_config.unpack_modes.emplace(RETILIZED_COS_DFB, UnpackMode::UnpackToSrc);
+        }
+    }
+    if (fp32_dest_acc_en && sin_cb_data_format == tt::DataFormat::Float32) {
+        compute_hw_config.unpack_modes.emplace(SIN_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(SIN_INTERM_DFB, UnpackMode::UnpackToSrc);
+        if (token_idx.has_value()) {
+            compute_hw_config.unpack_modes.emplace(RETILIZED_SIN_DFB, UnpackMode::UnpackToSrc);
+        }
+    }
 
-    std::optional<KernelDescriptor> compute_desc_g2;
-    if (!core_group_2.ranges().empty()) {
-        std::vector<uint32_t> compute_kernel_args_group_2 = compute_kernel_args_group_1;
-        compute_kernel_args_group_2[9] = num_rows_per_core_group_2;
-        KernelDescriptor g2;
-        g2.kernel_source =
+    KernelSpec compute_spec_g1{
+        .unique_id = COMPUTE_G1,
+        .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/"
-            "rotary_embedding.cpp";
-        g2.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        g2.core_ranges = core_group_2;
-        g2.compile_time_args = std::move(compute_kernel_args_group_2);
-        g2.defines = compute_kernel_defines;
-        g2.config = ComputeConfigDescriptor{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-        };
-        compute_desc_g2 = std::move(g2);
+            "rotary_embedding.cpp"),
+        // KernelSpec defaults to O2; compute kernels build at O3.
+        .compiler_options = {.defines = compute_kernel_defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args =
+            {
+                {"num_rows", num_rows_per_core_group_1},
+                {"Wt", Wt},
+                {"half_Wt", half_Wt},
+                {"decode_mode", static_cast<uint32_t>(token_idx.has_value())},
+            },
+        .hw_config = compute_hw_config,
+    };
+
+    std::optional<KernelSpec> compute_spec_g2;
+    if (!core_group_2.ranges().empty()) {
+        KernelSpec g2 = compute_spec_g1;
+        g2.unique_id = COMPUTE_G2;
+        g2.compile_time_args["num_rows"] = num_rows_per_core_group_2;
+        compute_spec_g2 = std::move(g2);
     }
 
     uint32_t cos_sin_offset = 0;
@@ -834,8 +1110,8 @@ ProgramDescriptor create_multi_tile_descriptor(
 
     const auto& cores = work.cores;
 
-    reader_desc.runtime_args.reserve(num_cores);
-    writer_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     for (uint32_t i = 0, num_tiles_written = 0; i < num_cores; ++i) {
         const CoreCoord& core = cores.at(i);
@@ -850,93 +1126,116 @@ ProgramDescriptor create_multi_tile_descriptor(
             cos_sin_start_id = num_tiles_written % HtWt;
         }
         if (in_sharded) {
-            reader_desc.emplace_runtime_args(
-                core, {cos_buffer, sin_buffer, num_rows_per_core, num_tiles_written / Wt % Ht, cos_sin_start_id});
-        } else {
-            reader_desc.emplace_runtime_args(
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
                 core,
-                {src_buffer,
-                 cos_buffer,
-                 sin_buffer,
-                 num_rows_per_core,
-                 num_tiles_written,
-                 num_tiles_written / Wt % Ht,
-                 cos_sin_start_id});
+                {{"num_rows", num_rows_per_core},
+                 {"start_row_id", num_tiles_written / Wt % Ht},
+                 {"cos_sin_start_id", cos_sin_start_id}});
+        } else {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_rows", num_rows_per_core},
+                 {"start_id", num_tiles_written},
+                 {"start_row_id", num_tiles_written / Wt % Ht},
+                 {"cos_sin_start_id", cos_sin_start_id}});
         }
 
-        writer_desc.emplace_runtime_args(
-            core, {dst_buffer, num_rows_per_core * Wt, num_tiles_written, cos_sin_offset, Wt, Wbytes});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_tiles", num_rows_per_core * Wt},
+             {"start_id", num_tiles_written},
+             {"cos_sin_offset", cos_sin_offset},
+             {"Wt", Wt},
+             {"Wbytes", Wbytes}});
         num_tiles_written += num_rows_per_core * Wt;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc_g1));
-    if (compute_desc_g2.has_value()) {
-        desc.kernels.push_back(std::move(*compute_desc_g2));
+    Group<KernelSpec> kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec_g1)};
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{.name = "core_group_1", .kernels = {READER, WRITER, COMPUTE_G1}, .target_nodes = core_group_1},
+    };
+    if (compute_spec_g2.has_value()) {
+        kernels.push_back(std::move(*compute_spec_g2));
+        work_units.push_back(WorkUnitSpec{
+            .name = "core_group_2", .kernels = {READER, WRITER, COMPUTE_G2}, .target_nodes = core_group_2});
     }
 
-    return desc;
+    ProgramSpec spec{
+        .name = "rotary_embedding",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = COS, .spec = cos_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = SIN, .spec = sin_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()},
+            },
+        .work_units = std::move(work_units),
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args.emplace(INPUT, input_mesh_tensor);
+    run_args.tensor_args.emplace(COS, cos_mesh_tensor);
+    run_args.tensor_args.emplace(SIN, sin_mesh_tensor);
+    run_args.tensor_args.emplace(OUTPUT, output_mesh_tensor);
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace
 
-ProgramDescriptor RotaryEmbeddingProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts RotaryEmbeddingProgramFactory::create_program_artifacts(
     const RotaryEmbeddingParams& operation_attributes,
     const RotaryEmbeddingInputs& tensor_args,
     Tensor& tensor_return_value) {
     if (tensor_args.input.padded_shape()[-1] / TILE_WIDTH == 1) {
-        return create_single_tile_descriptor(operation_attributes, tensor_args, tensor_return_value);
+        return create_single_tile_artifacts(operation_attributes, tensor_args, tensor_return_value);
     }
-    return create_multi_tile_descriptor(operation_attributes, tensor_args, tensor_return_value);
+    return create_multi_tile_artifacts(operation_attributes, tensor_args, tensor_return_value);
 }
 
-void RotaryEmbeddingProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+tt::tt_metal::ProgramRunArgs RotaryEmbeddingProgramFactory::override_runtime_arguments(
     const RotaryEmbeddingParams& operation_attributes,
     const RotaryEmbeddingInputs& tensor_args,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // Patch the cached program in place: only buffer addresses (never hashed) and the token_idx-derived
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName COS{"cos"};
+    const TensorParamName SIN{"sin"};
+    const TensorParamName OUTPUT{"output"};
+
+    // Refresh the cached program: only buffer addresses (never hashed) and the token_idx-derived
     // decode scalars (deliberately hash-excluded) can change across a cache hit.  Everything else is a
     // function of the shapes / memory configs / seq_len that compute_program_hash keys on, so it is
-    // identical by construction.  Rebuilding the descriptor here would pay the whole cache-miss host
-    // cost (work split, CoreRangeSet, arch queries, TensorAccessorArgs, per-core arg vectors) on every
-    // dispatch.
-    //
-    // Kernel push order in create_*_descriptor: reader(0), writer(1), compute g1(2)[, compute g2(3)].
-    // Compute kernels carry compile-time args only.
-    constexpr uint32_t kReaderKernelIdx = 0;
-    constexpr uint32_t kWriterKernelIdx = 1;
-    // Writer runtime args (both descriptor variants): {dst, num_rows*Wt, num_tiles_written,
-    // cos_sin_offset, Wt, Wbytes}.
-    constexpr uint32_t kWriterDstArgIdx = 0;
-    constexpr uint32_t kWriterCosSinOffsetArgIdx = 3;
-
+    // identical by construction.  Rebuilding the artifacts here would pay the whole cache-miss host
+    // cost (work split, CoreRangeSet, arch queries, per-core arg tables) on every dispatch.
     const auto& input = tensor_args.input;
     // Wt == 1 on the single-tile path (X == TILE_WIDTH); this expression yields 1 there too.  Both
-    // descriptor variants share the reader/writer runtime-arg layouts below.
+    // program variants share the reader/writer runtime-arg names below.
     const uint32_t Wt = input.padded_shape()[-1] / TILE_WIDTH;
     const auto work = compute_rotary_work_split(input, output, Wt);
     const auto& cores = work.cores;
 
-    // Interleaved reader args: {src, cos, sin, num_rows, num_tiles_written, start_row_id,
-    // cos_sin_start_id}.  The sharded reader drops src -- it arrives on CB c_0 -- so every later index
-    // shifts down by one: {cos, sin, num_rows, start_row_id, cos_sin_start_id}.
-    auto* src_buffer = input.buffer();
-    auto* dst_buffer = output.buffer();
-    const auto src_addr = static_cast<uint32_t>(src_buffer->address());
-    const auto cos_addr = static_cast<uint32_t>(tensor_args.cos.buffer()->address());
-    const auto sin_addr = static_cast<uint32_t>(tensor_args.sin.buffer()->address());
-    const auto dst_addr = static_cast<uint32_t>(dst_buffer->address());
-    const uint32_t reader_cos_sin_start_id_arg_idx = work.in_sharded ? 4 : 6;
+    // Buffer addresses, including the borrowed sharded DFBs, ride on the tensor arguments.
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
+    run_args.tensor_args.emplace(COS, tensor_args.cos.mesh_tensor());
+    run_args.tensor_args.emplace(SIN, tensor_args.sin.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
 
     // Decode mode (token_idx set) derives cos_sin_start_id / cos_sin_offset from token_idx, which
     // compute_program_hash deliberately excludes so successive decode positions cache-hit the same
     // program.  Without re-applying them the cached program keeps the first token's offsets and every
     // later token reads the wrong cos/sin rows.  Both are core-invariant.  Prefill instead derives
     // cos_sin_start_id from the hashed work split (num_tiles_written % HtWt) and leaves cos_sin_offset
-    // at 0, so neither slot is touched there.
+    // at 0, so neither argument is touched there.
     const auto& token_idx = operation_attributes.token_idx;
     uint32_t cos_sin_offset = 0;
     uint32_t cos_sin_start_id = 0;
@@ -944,42 +1243,17 @@ void RotaryEmbeddingProgramFactory::override_runtime_arguments(
         const uint32_t Wbytes = input.padded_shape()[-1] * sizeof(bfloat16);
         cos_sin_offset = token_idx.value() % TILE_HEIGHT * Wbytes;
         cos_sin_start_id = token_idx.value() / TILE_HEIGHT * Wt;
+
+        KernelRunArgs reader_run_args{.kernel = READER};
+        KernelRunArgs writer_run_args{.kernel = WRITER};
+        for (const auto& core : cores) {
+            AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"cos_sin_start_id", cos_sin_start_id}});
+            AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"cos_sin_offset", cos_sin_offset}});
+        }
+        run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
     }
 
-    for (const auto& core : cores) {
-        auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx, core);
-        if (work.in_sharded) {
-            reader_args[0] = cos_addr;
-            reader_args[1] = sin_addr;
-        } else {
-            reader_args[0] = src_addr;
-            reader_args[1] = cos_addr;
-            reader_args[2] = sin_addr;
-        }
-        auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx, core);
-        writer_args[kWriterDstArgIdx] = dst_addr;
-        if (token_idx.has_value()) {
-            reader_args[reader_cos_sin_start_id_arg_idx] = cos_sin_start_id;
-            writer_args[kWriterCosSinOffsetArgIdx] = cos_sin_offset;
-        }
-    }
-
-    // A sharded input/output carries its address on a globally-allocated CB (c_0 / c_16) instead of a
-    // runtime arg, so re-point those at the current buffers as well.  Matching by CBIndex rather than
-    // by position in desc.cbs keeps this correct for both descriptor variants, whose output CB sits at
-    // a different index.
-    if (work.in_sharded || work.out_sharded) {
-        for (const auto& cb : program.circular_buffers()) {
-            if (!cb->globally_allocated()) {
-                continue;
-            }
-            if (cb->buffer_indices().contains(static_cast<uint8_t>(tt::CBIndex::c_0))) {
-                tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *src_buffer);
-            } else if (cb->buffer_indices().contains(static_cast<uint8_t>(tt::CBIndex::c_16))) {
-                tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *dst_buffer);
-            }
-        }
-    }
+    return run_args;
 }
 
 }  // namespace ttnn::experimental::prim

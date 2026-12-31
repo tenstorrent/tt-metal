@@ -100,6 +100,12 @@ class RMSNorm(nn.Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        self.decode_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
+        )
         # Decode width-sharded fast path. The plain (interleaved) rms_norm runs
         # the RMS reduction over the full hidden width on few cores — ~76 us for
         # a single-token [1,1,32,hidden] norm on Gemma4-31B (hidden=5376). Width-
@@ -155,6 +161,7 @@ class RMSNorm(nn.Module):
             weight=self.tt_weight,
             epsilon=self.eps,
             program_config=self._sharded_cfg[1],
+            compute_kernel_config=self.decode_compute_kernel_config,
         )
         x_sh.deallocate(True)
         out_interleaved = ttnn.sharded_to_interleaved(out, ttnn.DRAM_MEMORY_CONFIG)
@@ -166,15 +173,21 @@ class RMSNorm(nn.Module):
         the output left in that layout (no S2I; the DRAM-sharded decode matmul reads it without its own reshard)."""
         x_sh = ttnn.to_memory_config(x, mem)
         out = ttnn.rms_norm(
-            x_sh, weight=self.tt_weight, epsilon=self.eps, program_config=program_config, memory_config=mem
+            x_sh,
+            weight=self.tt_weight,
+            epsilon=self.eps,
+            program_config=program_config,
+            memory_config=mem,
+            compute_kernel_config=self.decode_compute_kernel_config,
         )
         x_sh.deallocate(True)
         return out
 
-    def forward(self, x, out_memory_config=None):
+    def forward(self, x, out_memory_config=None, prefill=False):
         """``out_memory_config``: a width-sharded decode-matmul activation layout for the decode norm's output: the
         fused decode norm (GEMMA4_NORM_FUSED=2) writes it; the native width-sharded LayerNorm runs on its grid when
-        ``sharded_layout_program_config`` accepts it; the other paths ignore it (interleaved output)."""
+        ``sharded_layout_program_config`` accepts it; the other paths ignore it (interleaved output). ``prefill``: a
+        tile-sized prefill (32-token prompt) takes the fp32 prefill path instead of the bf16 decode paths."""
         if self.is_distributed:
             activation_grid_bounding_box_size = x.memory_config().shard_spec.grid.bounding_box().grid_size()
             shard_height, shard_width = x.memory_config().shard_spec.shape
@@ -221,8 +234,11 @@ class RMSNorm(nn.Module):
             # Prefill (height > 32) and the no-weight per-head norms keep the
             # plain path. Sharded config is dim-specific, so rebuild if the
             # activation width ever changes.
+            # ``prefill`` keeps a tile-sized prefill (32-token prompt) on the FP32 prefill
+            # path below instead of these bf16-accumulating decode fast paths.
             if (
-                len(x.shape) == 4
+                not prefill
+                and len(x.shape) == 4
                 and x.shape[0] == 1
                 and x.shape[1] == 1
                 and 1 <= x.shape[-2] <= ttnn.TILE_SIZE
@@ -235,7 +251,8 @@ class RMSNorm(nn.Module):
                 gamma = self.tt_weight_full if self.with_scale else None
                 return FusedNormDecode.op(x, [gamma], self.eps, out_memory_configs=[out_memory_config])[0]
             if (
-                self.with_scale
+                not prefill
+                and self.with_scale
                 and self.tt_weight is not None
                 and len(x.shape) == 4
                 and 1 <= x.shape[-2] <= ttnn.TILE_SIZE
@@ -254,8 +271,10 @@ class RMSNorm(nn.Module):
                 if self._sharded_cfg:
                     return self._forward_sharded(x)
 
-            is_prefill = len(x.shape) == 4 and x.shape[-2] > ttnn.TILE_SIZE
-            compute_kernel_config = self.prefill_compute_kernel_config if is_prefill else None
+            is_prefill = prefill or (len(x.shape) == 4 and x.shape[-2] > ttnn.TILE_SIZE)
+            compute_kernel_config = (
+                self.prefill_compute_kernel_config if is_prefill else self.decode_compute_kernel_config
+            )
             weight = self.tt_weight_tile if is_prefill and self.tt_weight_tile is not None else self.tt_weight
             if self.with_scale:
                 tt_output = ttnn.rms_norm(

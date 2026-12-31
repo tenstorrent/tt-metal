@@ -16,6 +16,7 @@ M3 stores three cache tensors (`k`, `v`, `index_k`). `k`/`v` are TP-head-sharded
 |------|----------------|-------|
 | **0 — standalone PCC** | Prefill writes correct K / V / index_k vs golden | tt-metal tree only |
 | **1 — mock migration** | The 9-config address table is correct, read device-lessly | tt-metal tree only |
+| **1P — packed mock migration** | Gate 1 with 4 chunks per forward from both slots | tt-metal tree only |
 | **2 — loopback migration** | The real DRAM → DCN → DRAM copy, and migrated-KV accuracy | + tt-llm-engine migration layer |
 | **P0 — merged-table unit test** | The multi-stage merge's address math, device-free | tt-metal tree only, no device |
 | **P1 — pipeline mock migration** | The MERGED 60-layer table over 2 stages, read device-lessly | tt-metal tree only |
@@ -33,6 +34,8 @@ M3 stores three cache tensors (`k`, `v`, `index_k`). `k`/`v` are TP-head-sharded
 | `manifests/m3_binding_mock_migration_1rank.yaml` | Gate 1 runner: 1-rank topology + mock-migration env |
 | `manifests/m3_binding_loopback_migration_1rank.yaml` | Gate 2 runner: 1-rank topology + real-migration env |
 | `manifests/m3_producer_mock_migration.yaml` | Gate 1 producer: 2 slots × 2 chunks, golden PCC |
+| `manifests/m3_binding_mock_migration_packed_1rank.yaml` | Gate 1P runner: Gate 1 at 1024-token chunks, 4096-token forwards |
+| `manifests/m3_producer_mock_migration_packed.yaml` | Gate 1P producer: 2 slots × 10 chunks, 4 per forward, golden PCC |
 | `manifests/m3_producer_loopback_migration.yaml` | Gate 2 driver: prefill 0,1 → migrate to 2,3 |
 | `manifests/m3_binding_mock_migration_intragalaxy_2rank.yaml` | Gate P1 runner: 2-stage intragalaxy + merged mock |
 | `manifests/m3_binding_loopback_migration_intragalaxy_2rank.yaml` | Gate P2 runner: 2-stage intragalaxy + real migration |
@@ -127,6 +130,24 @@ The runner's request loop is unbounded, so it stays up after the producer exits 
 often as you like, then stop it with Ctrl-C, or set `PREFILL_SEND_SHUTDOWN: "1"` in the producer manifest's
 `env:` block for a graceful drain-and-exit on the last push.
 
+### Gate 1P — packed forwards
+
+Gate 1 with `PREFILL_CHUNK_SIZE=1024` and `PREFILL_FORWARD_TOKENS_BUDGET=4096`: each forward carries up to 4
+chunks (`TtPrefillRuntime.prefill_forward`), and the last one carries both slots. The budget must match on both
+sides. Layer acks go through the host callback (`PREFILL_LAYER_ACK_D2H=0`): a D2H ack record names one chunk.
+
+```bash
+# ---- Terminal 1 — runner ----
+$RUN $M3/m3_binding_mock_migration_packed_1rank.yaml $HOST:1
+
+# ---- Terminal 2 — producer ----
+python -m models.demos.common.prefill.runners.prefill_producer \
+  --manifest $M3/m3_producer_mock_migration_packed.yaml
+```
+
+**Expect:** as Gate 1, with `[producer] layer acks 1200/1200` (2 slots × 10 chunks × 60 layers) and the same
+per-slot PCC pass.
+
 ---
 
 ## Gate 2 — full loopback migration (endpoint + runner + driver)
@@ -146,10 +167,12 @@ rm -f /dev/shm/mig_ep1_* /dev/shm/ep_1_[ab]_* \
       /tmp/m3_kv_chunk_table.pb /tmp/m3_kv_device_map.json /tmp/m3_migration_done.sentinel
 
 # ---- Terminal A — migration endpoint (leave running) ----
-cd /data/philei/tt-metal && ./m3_gate2_endpoint.sh
+# m3_gate2_endpoint.sh and m3_gate2_check.sh are local wrapper scripts, not in this repo (see below):
+# cd to the directory that holds them first, or use the plain launch and checks in M3_MIGRATION_RUNBOOK.md §0.5
+./m3_gate2_endpoint.sh
 
 # ---- Gate check — must print READY before terminal B ----
-cd /data/philei/tt-metal && ./m3_gate2_check.sh
+./m3_gate2_check.sh
 
 # ---- Terminal B — runner ----
 $RUN $M3/m3_binding_loopback_migration_1rank.yaml $HOST:1
@@ -160,7 +183,11 @@ python -m models.demos.common.prefill.runners.migration_driver \
   --manifest $M3/m3_producer_loopback_migration.yaml
 ```
 
-`m3_gate2_endpoint.sh` wraps `launch_migration_endpoints.sh` with two things this cluster requires: the
+`m3_gate2_endpoint.sh` and `m3_gate2_check.sh` are local helper scripts that are not in this repo.
+Without them, use the endpoint launch and readiness checks in
+[§0.5 of the M3 migration runbook](../../docs/M3_MIGRATION_RUNBOOK.md#05-migration-endpoint-shared-by-1-and-2).
+
+`m3_gate2_endpoint.sh` wraps `launch_migration_endpoints.sh` (in `$ENGINE/disaggregation/migration`) with two things this cluster requires: the
 worker's `TT_METAL_HOME` (the engine's submodule, the tree it was built against), and a Slurm-detached
 `prte` — the endpoint's two workers need 2 launcher slots on the host, and Slurm advertises a whole galaxy
 as `CPUTot=1`, so `prte` must take its pool from `--host <node>:2` rather than from the allocation. It
@@ -333,11 +360,12 @@ Configuration notes:
 | sentinel | `/tmp/m3_migration_done.sentinel` | `MIGRATION_DONE_FILE` | `migration.done_file` |
 | queues | `/mig_ep1_*` | `PREFILL_MIGRATION_{CMD,TABLE,RESP}_QUEUE` | `migration.{cmd,table,resp}_queue` |
 | slot count | 4 (0,1 → 2,3) | `PREFILL_NUM_USERS` | `workload.num_users` = 2 src |
-| chunk budget | 4 | `PREFILL_STANDALONE_CHUNKED_NCHUNKS` | `num_users` × `chunks` |
 
-`PREFILL_STANDALONE_CHUNKED_NCHUNKS` is the one worth double-checking: the driver never sends a shutdown
-push, so the runner uses that count to know prefill is done before it polls the sentinel. Too low and it
-exits mid-prefill; too high and it blocks on chunks that never come — no PCC either way.
+There is no chunk-budget row: nothing reads `PREFILL_STANDALONE_CHUNKED_NCHUNKS`, and the runner's request
+loop runs until the stream closes. The driver closes it only with `PREFILL_SEND_SHUTDOWN=1`, sent after its
+read-backs; without it terminal B sits in `recv` until you stop it. See
+[Values that must agree across the three processes](../../../common/prefill/docs/PREFILL_MIGRATION_TESTING.md#values-that-must-agree-across-the-three-processes)
+in the common doc.
 
 ---
 

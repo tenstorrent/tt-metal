@@ -60,8 +60,8 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_prgm_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2
 }
 
 // Self-contained form: every constant is a literal, so it needs only sfpu_reciprocal_init's Prgm0 = 2.0f.
-// Not yet migrated to the row-loop form: calculate_clamped_silu_glu and the experimental clamped_silu /
-// silu_scaled kernels (they need only Prgm0).
+// Not yet migrated to the row-loop form: calculate_clamped_silu_glu, the experimental silu_scaled kernels and the SiTU
+// entries of the experimental clamped_silu (they need only Prgm0). The clamped_silu gate at fp32 DEST also reads Prgm1.
 template <bool is_fp32_acc_to_dest_mode = true>
 sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
     return _sfpu_sigmoid_core_<is_fp32_acc_to_dest_mode>(
@@ -70,19 +70,125 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sigmoid() {
-    if constexpr (!APPROXIMATION_MODE) {
-        // The exp's constants, loaded once and kept in LRegs for the whole loop; only the arm's own set is
-        // hoisted (the other stays a float). Nothing but the row is live, so every constant fits.
+    if constexpr (!APPROXIMATION_MODE && is_fp32_dest_acc_en) {
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            // Range reduction (20 insns / 2 rows):
+            TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+            TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+
+            TTI_SFPSETSGN(1, p_sfpu::LREG1, p_sfpu::LREG1, 1);
+            TTI_SFPSETSGN(1, p_sfpu::LREG4, p_sfpu::LREG4, 1);
+
+            TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG13, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
+
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                p_sfpu::LCONST_0,
+                p_sfpu::LREG2,
+                p_sfpu::LREG2,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                p_sfpu::LCONST_0,
+                p_sfpu::LREG5,
+                p_sfpu::LREG5,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+
+            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPCAST(p_sfpu::LREG5, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, Converter::as_uint(EXP_FP32_NEG_LN2_HI) & 0xFFFFu);
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, Converter::as_uint(EXP_FP32_NEG_LN2_HI) >> 16);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG6, p_sfpu::LREG4, p_sfpu::LREG4, 0);
+
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, Converter::as_uint(EXP_FP32_NEG_LN2_LO) & 0xFFFFu);
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, Converter::as_uint(EXP_FP32_NEG_LN2_LO) >> 16);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG6, p_sfpu::LREG4, p_sfpu::LREG4, 0);
+
+            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+            TTI_SFPCAST(p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+
+            // Horner polynomial (19 insns / 2 rows):
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_SHORT_P0_FP16A);
+            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_SHORT_P1_FP16A);
+            TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG4, p_sfpu::LREG7, p_sfpu::LREG3, 0);
+
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_SHORT_C2_FP16A);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpu::LREG3, 0);
+
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, Converter::as_uint(EXP_FP32_SHORT_C3) & 0xFFFFu);
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, Converter::as_uint(EXP_FP32_SHORT_C3) >> 16);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpu::LREG3, 0);
+
+            TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, EXP_FP32_SHORT_C4_FP16B);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpu::LREG3, 0);
+
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG3, 0);
+
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG4, 0);
+
+            // Exponent assembly (16 insns / 2 rows): e^-|x| <= 1, so only the underflow lanes are ever taken.
+            _sfpu_exp_fp32_assemble_<p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG6, p_sfpu::LREG7>();
+            _sfpu_exp_fp32_assemble_<p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LREG3, p_sfpu::LREG6, p_sfpu::LREG7>();
+
+            // Normalized cubic Newton reciprocal + sign select + store (22 insns / 2 rows):
+            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
+            TTI_SFPADD(p_sfpu::LREG3, p_sfpu::LCONST_1, p_sfpu::LCONST_1, p_sfpu::LREG7, 0);
+
+            TTI_SFPARECIP(0, p_sfpu::LREG6, p_sfpu::LREG1, sfpi::SFPARECIP_MOD1_RECIP);
+            TTI_SFPARECIP(0, p_sfpu::LREG7, p_sfpu::LREG4, sfpi::SFPARECIP_MOD1_RECIP);
+
+            TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG2, 1);
+            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, 1);
+
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG6, 0);
+            TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LREG7, 0);
+
+            TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG6, 0);
+            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LREG7, 0);
+
+            TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::LREG4, 0);
+
+            TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+            TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+
+            TTI_SFPSETCC(0, p_sfpu::LREG6, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
+            TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+            TTI_SFPENCC(0, 0, 0, 0);
+            TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+
+            TTI_SFPSETCC(0, p_sfpu::LREG7, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
+            TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+            TTI_SFPENCC(0, 0, 0, 0);
+            TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        }
+
+        if constexpr (ITERATIONS % 2 != 0) {
+            sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::vFloat result = _sfpu_sigmoid_prgm_<true>(val, 0.0f, 0.0f, 0.0f, EXP_FP32_NEG_LN2_HI, EXP_FP32_P0, EXP_FP32_P1);
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
+        }
+    } else if constexpr (!APPROXIMATION_MODE) {
         HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = EXP_21F_C1, c2 = EXP_21F_C2;
-        HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, p0 = EXP_FP32_P0, p1 = EXP_FP32_P1;
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vFloat val = sfpi::dst_reg[0];
-            sfpi::vFloat result = _sfpu_sigmoid_prgm_<is_fp32_dest_acc_en>(val, c0, c1, c2, neg_ln2_hi, p0, p1);
-            if constexpr (!is_fp32_dest_acc_en) {
-                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-            }
-
+            sfpi::vFloat result = _sfpu_sigmoid_prgm_<false>(val, c0, c1, c2, 0.0f, 0.0f, 0.0f);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             sfpi::dst_reg[0] = result;
             sfpi::dst_reg++;
         }
@@ -92,7 +198,7 @@ inline void calculate_sigmoid() {
 }
 
 // The exact path's init contract for calculate_sigmoid, and for calculate_silu (silu_init forwards here):
-//   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter)
+//   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter and in both arms of calculate_silu)
 //   Prgm1 = 1/ln2   (both exps read it; 0x3FB8AA3B)
 // Both must survive from this init to the calculate_* call. (clamped_silu_glu_init also forwards here, but
 // calculate_clamped_silu_glu uses the literal _sfpu_sigmoid_(x) and reads only Prgm0.)

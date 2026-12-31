@@ -59,6 +59,10 @@ class TileShape:
     def cpp_value(self) -> str:
         return f"ckernel::TensorShape{{{self.face_r_dim}, {self.face_c_dim}, {self.num_faces_r_dim}, {self.num_faces_c_dim}}}"
 
+    @property
+    def dst_tile_shape(self) -> str:
+        return f"ckernel::trisc::DstTileShape::Tile32x{self.total_tile_size() // 32}"
+
 
 def validate_tile_shape_tile_dependent_ops(tile_shape: TileShape) -> None:
     """
@@ -111,3 +115,24 @@ def cpp_tensor_shape(tile_shape: TileShape) -> str:
         f"{tile_shape.num_faces_r_dim}, "
         f"{tile_shape.num_faces_c_dim})"
     )
+
+
+def reduce_dense_output_tile_dims(
+    tile_dims: Tuple[int, int], reduce_dim
+) -> Tuple[int, int]:
+    """Tile dims of the tiny output tile of a reduce written with dense tiles (Quasar DENSE_TILES).
+
+    input                COL    ROW    SCALAR
+    1x32 .. 16x32        1x32   16x16  16x16
+    32x32                1x32   32x16  16x16
+    16x16                16x16  16x16  16x16
+    32x16                16x16  32x16  16x16
+    """
+    from .llk_params import ReduceDimension
+
+    rows, cols = tile_dims
+    if reduce_dim == ReduceDimension.Column:
+        return (1, 32) if cols > 16 else (16, 16)
+    if reduce_dim == ReduceDimension.Row:
+        return (32, 16) if rows > 16 else (16, 16)
+    return (16, 16)

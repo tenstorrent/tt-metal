@@ -20,6 +20,7 @@
 #include "internal/debug/stack_usage.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
 #include <kernel_includes.hpp>
 #include <stdint.h>
 
@@ -36,9 +37,15 @@ void _start() {
     }
 
     {
+        // A kernel whose zone can never reach a streaming trace defines ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE in its
+        // own source, which kernel_includes.hpp brings in above: the fabric router (fabric_erisc_router.cpp) does.
+#if !(defined(PROFILE_STREAMING) && defined(ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE))
         DeviceZoneScopedMainChildN("ERISC-KERNEL");
+#endif
         WAYPOINT("K");
+        RiscvPmcBegin();
         kernel_main();
+        RiscvPmcEnd();
         WAYPOINT("KD");
         if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
             WAYPOINT("NKFW");

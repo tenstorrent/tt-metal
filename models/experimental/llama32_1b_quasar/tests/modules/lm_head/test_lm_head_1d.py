@@ -23,7 +23,7 @@ from models.experimental.llama32_1b_quasar.auto_compose import to_torch_auto_com
 from models.experimental.llama32_1b_quasar.modules.lazy_weight import LazyWeight
 from models.experimental.llama32_1b_quasar.modules.lm_head.lm_head_1d import LMHead1D, LMHead1DConfig
 from models.experimental.llama32_1b_quasar.tensor_utils import TILE_SIZE
-from models.experimental.llama32_1b_quasar.utility_functions import comp_allclose, comp_pcc
+from models.experimental.llama32_1b_quasar.utility_functions import comp_allclose, comp_pcc, is_quasar
 
 # ============================================================================
 # Unit Tests - No device required
@@ -115,6 +115,33 @@ def test_from_model_args_rejects_galaxy(expect_error):
             weight_cache_path="",
             max_columns_per_device=32000,
         )
+
+
+@pytest.mark.parametrize(
+    "lm_head_dtype, logits_dtype",
+    [
+        (ttnn.mxint8, ttnn.bfloat16),
+        (ttnn.bfloat8_b, ttnn.bfloat8_b),
+        (ttnn.bfloat16, ttnn.bfloat16),
+    ],
+)
+def test_lm_head_1d_logits_dtype(monkeypatch, lm_head_dtype, logits_dtype):
+    """MX weights ask the matmul for bf16 logits; every other lm_head_dtype is also the logits dtype."""
+    from unittest.mock import MagicMock
+
+    from models.experimental.llama32_1b_quasar.modules.lm_head import lm_head_1d
+
+    linear = MagicMock()
+    monkeypatch.setattr(lm_head_1d, "linear", linear)
+    monkeypatch.setattr(lm_head_1d, "_load_input_device_tensor", lambda x, config: x)
+    monkeypatch.setattr(lm_head_1d, "_resolve_lm_head_1d_config", lambda config: config)
+    monkeypatch.setattr(ttnn, "concat", MagicMock())
+
+    config = LMHead1DConfig(output_weights=[MagicMock()], program_configs=[None], lm_head_dtype=lm_head_dtype)
+    LMHead1D.from_config(config).forward(MagicMock())
+
+    linear.assert_called_once()
+    assert linear.call_args.kwargs["dtype"] == logits_dtype
 
 
 # ============================================================================
@@ -314,6 +341,28 @@ def test_lm_head_1d_vs_reference(
     logger.info(f"LMHead1D vs reference: {pcc_message}")
     assert passing, f"LMHead1D output does not meet PCC {pcc}: {pcc_message}."
     logger.info(f"LMHead1D: PASSED for {hf_model_name} (mesh={mesh_shape}, devices={num_devices})")
+
+
+@pytest.mark.skipif(not is_quasar(), reason="MX weights are Quasar only")
+@pytest.mark.parametrize("ttnn_mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+def test_lm_head_1d_mx_weights_bf16_logits(ttnn_mesh_device: ttnn.MeshDevice):
+    """LMHead1D with MXINT8 weights returns bf16 logits that match torch."""
+    torch.manual_seed(42)
+    dim, vocab_size = 256, 512
+    weight = torch.randn(dim, vocab_size, dtype=torch.bfloat16)
+    torch_input = torch.randn(1, 1, TILE_SIZE, dim, dtype=torch.bfloat16)
+
+    splits = [
+        LazyWeight(source=w, dtype=ttnn.mxint8, device=ttnn_mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for w in weight.split(vocab_size // 2, dim=-1)
+    ]
+    tt_model = LMHead1D.from_config(LMHead1DConfig(output_weights=splits, lm_head_dtype=ttnn.mxint8))
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT).to(ttnn_mesh_device)
+    tt_output = tt_model.forward(tt_input)
+
+    assert tt_output.dtype == ttnn.bfloat16
+    passing, pcc_message = comp_pcc(torch_input.float() @ weight.float(), ttnn.to_torch(tt_output).float(), 0.999)
+    assert passing, f"LMHead1D with MXINT8 weights does not meet PCC 0.999: {pcc_message}"
 
 
 # ============================================================================

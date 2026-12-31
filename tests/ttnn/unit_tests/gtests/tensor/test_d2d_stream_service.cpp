@@ -30,39 +30,46 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
 
+#include <unistd.h>
+
 #include "gtest/gtest.h"
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <ttnn/api/ttnn/distributed/distributed_configs.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <internal/mesh_device.hpp>
 #include <tt_stl/small_vector.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/arch.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
 #include "ttnn/distributed/distributed_tensor.hpp"
+#include "ttnn/tensor/d2d_pipeline_descriptor.hpp"
 #include "ttnn/tensor/d2d_stream_service.hpp"
 #include "ttnn/services/h2d_socket_service.hpp"
 #include "ttnn/tensor/storage.hpp"
@@ -259,9 +266,9 @@ void verify_transfer(
     // Load the sender backing tensor on every participating coord and make sure
     // the writes land before we trigger the sender.
     for (const auto& coord : coords) {
-        WriteShard(sender_mesh->mesh_command_queue(), sender_mesh_buffer, iota, coord);
+        WriteShard(sender_mesh->mesh_command_queue(0), sender_mesh_buffer, iota, coord);
     }
-    Finish(sender_mesh->mesh_command_queue());
+    Finish(sender_mesh->mesh_command_queue(0));
 
     // Simulate the sender worker grid: write num_workers into each coord's
     // data_ready_counter so (cur - 0) == num_workers triggers exactly one
@@ -270,7 +277,7 @@ void verify_transfer(
     std::vector<uint32_t> trigger{num_workers};
     for (const auto& coord : coords) {
         tt::tt_metal::detail::WriteToDeviceL1(
-            sender_mesh->get_device(coord),
+            tt::tt_metal::internal::get_device(*sender_mesh, coord),
             sender->get_service_core(coord),
             static_cast<uint32_t>(sender->get_data_ready_counter_addr(coord)),
             trigger);
@@ -286,7 +293,7 @@ void verify_transfer(
         all_match = true;
         for (const auto& coord : coords) {
             readback.clear();
-            ReadShard(receiver_mesh->mesh_command_queue(), readback, receiver_mesh_buffer, coord);
+            ReadShard(receiver_mesh->mesh_command_queue(0), readback, receiver_mesh_buffer, coord);
             if (readback != iota) {
                 all_match = false;
                 break;
@@ -345,7 +352,7 @@ public:
         ++num_sent_;
         std::vector<uint32_t> trigger{num_sent_ * num_workers_};
         for (const auto& coord : coords_) {
-            auto* d = sender_mesh_->get_device(coord);
+            auto* d = tt::tt_metal::internal::get_device(*sender_mesh_, coord);
             tt::tt_metal::detail::WriteToDeviceL1(
                 d, sender_->get_service_core(coord), static_cast<uint32_t>(sender_->get_metadata_addr(coord)), md);
             tt::tt_metal::detail::WriteToDeviceL1(
@@ -360,7 +367,7 @@ public:
     uint32_t released(const MeshCoordinate& coord) const {
         std::vector<uint32_t> v;
         tt::tt_metal::detail::ReadFromDeviceL1(
-            receiver_mesh_->get_device(coord),
+            tt::tt_metal::internal::get_device(*receiver_mesh_, coord),
             receiver_->get_worker_cores().start_coord,
             static_cast<uint32_t>(receiver_->get_data_ready_sem_addr()),
             sizeof(uint32_t),
@@ -386,7 +393,7 @@ public:
         std::vector<uint32_t> value{num_consumed_ * num_workers_};
         for (const auto& coord : coords_) {
             tt::tt_metal::detail::WriteToDeviceL1(
-                receiver_mesh_->get_device(coord),
+                tt::tt_metal::internal::get_device(*receiver_mesh_, coord),
                 receiver_->get_service_core(coord),
                 static_cast<uint32_t>(receiver_->get_consumed_counter_addr(coord)),
                 value);
@@ -454,7 +461,8 @@ void verify_stage_gate_descriptor(
         }
         EXPECT_EQ(
             desc.service_core_noc,
-            receiver_mesh->get_device(coord)->worker_core_from_logical_core(receiver->get_service_core(coord)));
+            tt::tt_metal::internal::get_device(*receiver_mesh, coord)
+                ->worker_core_from_logical_core(receiver->get_service_core(coord)));
         EXPECT_EQ(desc.fabric_node_id, receiver_mesh->get_fabric_node_id(coord));
         for (uint32_t g = 0; g < kGateNumGates; ++g) {
             EXPECT_FALSE(receiver->is_stage_gate_open(coord, g)) << "gate " << g << " not CLOSED at " << coord;
@@ -560,7 +568,7 @@ MeshWorkload make_remote_gate_opener_workload(
     const auto links = tt::tt_fabric::get_forwarding_link_indices(*opener_mesh, src_node, dst_node);
     TT_FATAL(!links.empty(), "no fabric route from the opener chip to the gate's chip");
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*opener_mesh);
     auto kernel = CreateKernel(
         program,
         "tests/ttnn/unit_tests/gtests/tensor/kernels/stage_gate_remote_opener.cpp",
@@ -575,7 +583,8 @@ MeshWorkload make_remote_gate_opener_workload(
         *dst_node.mesh_id,
         static_cast<uint32_t>(ttnn::d2d_stream::GateState::Open),
     };
-    tt::tt_fabric::append_fabric_connection_rt_args(src_node, dst_node, links.front(), program, opener_core, rt);
+    tt::tt_fabric::append_fabric_connection_rt_args(
+        *opener_mesh, src_node, dst_node, links.front(), program, opener_core, rt);
     SetRuntimeArgs(program, kernel, opener_core, rt);
 
     MeshWorkload workload;
@@ -604,8 +613,8 @@ void verify_stage_gate_remote_opener(
         ASSERT_EQ(h.released(coord), expected) << "transfer for closed gate " << gate << " was released";
 
         auto workload = make_remote_gate_opener_workload(opener_mesh, desc, gate, mode);
-        EnqueueMeshWorkload(opener_mesh->mesh_command_queue(), workload, /*blocking=*/false);
-        Finish(opener_mesh->mesh_command_queue());
+        EnqueueMeshWorkload(opener_mesh->mesh_command_queue(0), workload, /*blocking=*/false);
+        Finish(opener_mesh->mesh_command_queue(0));
 
         ++expected;
         ASSERT_TRUE(h.wait_released(expected, kGateReleaseTimeout))
@@ -638,7 +647,7 @@ MeshWorkload make_sender_worker_workload(
 
     MeshWorkload workload;
     for (const auto& coord : coords) {
-        auto program = CreateProgram();
+        auto program = CreateProgram(*mesh);
 
         auto cb_cfg = CircularBufferConfig(tensor_page_size, {{kScratchCb, tt::DataFormat::UInt32}})
                           .set_page_size(kScratchCb, tensor_page_size);
@@ -666,7 +675,7 @@ MeshWorkload make_sender_worker_workload(
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = ct_args});
 
-        auto* device = mesh->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
         const auto service_phys = device->worker_core_from_logical_core(sender->get_service_core(coord));
         const uint32_t md_addr = metadata_enabled ? static_cast<uint32_t>(sender->get_metadata_addr(coord)) : 0u;
         for (const auto& wc : worker_cores) {
@@ -695,7 +704,7 @@ MeshWorkload make_receiver_worker_workload(
 
     MeshWorkload workload;
     for (const auto& coord : coords) {
-        auto program = CreateProgram();
+        auto program = CreateProgram(*mesh);
         std::vector<uint32_t> ct_args = {
             static_cast<uint32_t>(receiver->get_data_ready_sem_addr()),
             num_iters,
@@ -707,7 +716,7 @@ MeshWorkload make_receiver_worker_workload(
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = ct_args});
 
-        auto* device = mesh->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
         const auto service_phys = device->worker_core_from_logical_core(receiver->get_service_core(coord));
         const std::vector<uint32_t> rt_args = {
             static_cast<uint32_t>(receiver->get_consumed_counter_addr(coord)),
@@ -742,14 +751,14 @@ void verify_metadata_sender_write(
 
     auto sender_workload = make_sender_worker_workload(
         sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/kMdValue, /*metadata_size_bytes=*/md_bytes);
-    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
-    Finish(sender_mesh->mesh_command_queue());
+    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
+    Finish(sender_mesh->mesh_command_queue(0));
 
     std::vector<uint32_t> readback;
     for (const auto& coord : sender->get_backing_tensor().tensor_topology().mesh_coords()) {
         readback.clear();
         tt::tt_metal::detail::ReadFromDeviceL1(
-            sender_mesh->get_device(coord),
+            tt::tt_metal::internal::get_device(*sender_mesh, coord),
             sender->get_service_core(coord),
             static_cast<uint32_t>(sender->get_metadata_addr(coord)),
             md_bytes,
@@ -779,7 +788,7 @@ void expect_receiver_backing_iota(
     std::vector<uint32_t> readback;
     for (const auto& coord : receiver->get_backing_tensor().tensor_topology().mesh_coords()) {
         readback.clear();
-        ReadShard(mesh->mesh_command_queue(), readback, mesh_buffer, coord);
+        ReadShard(mesh->mesh_command_queue(0), readback, mesh_buffer, coord);
         EXPECT_EQ(readback, expected) << "receiver backing mismatch at " << coord << " (iota base " << base << ")";
     }
 }
@@ -802,14 +811,14 @@ void verify_handshake(
     auto sender_workload = make_sender_worker_workload(sender.get(), sender_mesh, num_iters, /*fill_base=*/1);
 
     // Launch receivers first so they're ready to ack, then the senders produce.
-    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
 
     // Wait for all num_iters on both sides. Finishing the receiver workers
     // guarantees the final transfer is durable in the backing tensor (the
     // service barriers its DRAM writes before mcasting data_ready_sem).
-    Finish(sender_mesh->mesh_command_queue());
-    Finish(receiver_mesh->mesh_command_queue());
+    Finish(sender_mesh->mesh_command_queue(0));
+    Finish(receiver_mesh->mesh_command_queue(0));
 
     expect_receiver_backing_iota(receiver.get(), receiver_mesh, num_iters);
 }
@@ -836,11 +845,11 @@ void verify_reuse(
         auto sender_workload =
             make_sender_worker_workload(sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/seed);
 
-        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
 
-        Finish(sender_mesh->mesh_command_queue());
-        Finish(receiver_mesh->mesh_command_queue());
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
 
         expect_receiver_backing_iota(receiver.get(), receiver_mesh, seed);
     }
@@ -872,8 +881,8 @@ void verify_fabric_lease(
         auto receiver_workload = make_receiver_worker_workload(receiver.get(), receiver_mesh, /*num_iters=*/1);
         auto sender_workload =
             make_sender_worker_workload(sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/seed);
-        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
 
         // Fence: each service must hand its link back (link_grant == 0) before the next
         // round grants again — in production this is the point a fabric op would launch.
@@ -882,8 +891,8 @@ void verify_fabric_lease(
         receiver->wait_for_fabric_links();
 
         // Drain both queues before the host reads the landed tensor back.
-        Finish(sender_mesh->mesh_command_queue());
-        Finish(receiver_mesh->mesh_command_queue());
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
 
         expect_receiver_backing_iota(receiver.get(), receiver_mesh, seed);
     };
@@ -919,15 +928,15 @@ void verify_fabric_lease_stress(
         auto receiver_workload = make_receiver_worker_workload(receiver.get(), receiver_mesh, /*num_iters=*/1);
         auto sender_workload =
             make_sender_worker_workload(sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/i + 1);
-        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
 
         // Fence this transfer, then drain both queues before the worker workloads (loop
         // locals) go out of scope.
         sender->wait_for_fabric_links();
         receiver->wait_for_fabric_links();
-        Finish(sender_mesh->mesh_command_queue());
-        Finish(receiver_mesh->mesh_command_queue());
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
     }
 
     expect_receiver_backing_iota(receiver.get(), receiver_mesh, num_iters);
@@ -946,14 +955,14 @@ void verify_fabric_lease_teardown_mid_transfer(
 
     receiver->release_fabric_links();
     sender->release_fabric_links();
-    Finish(receiver_mesh->mesh_command_queue());
-    Finish(sender_mesh->mesh_command_queue());
+    Finish(receiver_mesh->mesh_command_queue(0));
+    Finish(sender_mesh->mesh_command_queue(0));
 
     // Stand in for the sender workers: trigger one transfer.
     std::vector<uint32_t> trigger{core_range_volume(sender->get_worker_cores())};
     for (const auto& coord : coords) {
         tt::tt_metal::detail::WriteToDeviceL1(
-            sender_mesh->get_device(coord),
+            tt::tt_metal::internal::get_device(*sender_mesh, coord),
             sender->get_service_core(coord),
             static_cast<uint32_t>(sender->get_data_ready_counter_addr(coord)),
             trigger);
@@ -966,7 +975,7 @@ void verify_fabric_lease_teardown_mid_transfer(
         for (const auto& coord : coords) {
             v.clear();
             tt::tt_metal::detail::ReadFromDeviceL1(
-                receiver_mesh->get_device(coord),
+                tt::tt_metal::internal::get_device(*receiver_mesh, coord),
                 receiver->get_worker_cores().start_coord,
                 static_cast<uint32_t>(receiver->get_data_ready_sem_addr()),
                 sizeof(uint32_t),
@@ -985,7 +994,7 @@ void verify_fabric_lease_teardown_mid_transfer(
 
     // The sender gave its links back after shipping; the receiver still holds them.
     sender->wait_for_fabric_links();
-    Finish(sender_mesh->mesh_command_queue());
+    Finish(sender_mesh->mesh_command_queue(0));
     receiver->wait_for_fabric_links();
 
     // Must return: teardown hands the receiver's links back, which lets the wait finish.
@@ -1005,7 +1014,7 @@ void expect_metadata_on_receiver_workers(
     const CoreRange recv_workers = receiver->get_worker_cores();
     std::vector<uint32_t> rb;
     for (const auto& coord : receiver->get_backing_tensor().tensor_topology().mesh_coords()) {
-        auto* device = receiver_mesh->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*receiver_mesh, coord);
         for (const auto& wc : recv_workers) {
             rb.clear();
             tt::tt_metal::detail::ReadFromDeviceL1(device, wc, recv_md_addr, md_bytes, rb);
@@ -1030,7 +1039,7 @@ void expect_metadata_everywhere(
     for (const auto& coord : sender->get_backing_tensor().tensor_topology().mesh_coords()) {
         rb.clear();
         tt::tt_metal::detail::ReadFromDeviceL1(
-            sender_mesh->get_device(coord),
+            tt::tt_metal::internal::get_device(*sender_mesh, coord),
             sender->get_service_core(coord),
             static_cast<uint32_t>(sender->get_metadata_addr(coord)),
             md_bytes,
@@ -1112,8 +1121,8 @@ void verify_stage_gate_lease_mode(
     cfg.share_fabric_links = true;
     auto [sender, receiver] = D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(cfg));
     StageGateHarness h(sender.get(), receiver.get(), sender_mesh, receiver_mesh);
-    auto& receiver_cq = receiver_mesh->mesh_command_queue();
-    auto& sender_cq = sender_mesh->mesh_command_queue();
+    auto& receiver_cq = receiver_mesh->mesh_command_queue(0);
+    auto& sender_cq = sender_mesh->mesh_command_queue(0);
 
     receiver->release_fabric_links();
     sender->release_fabric_links();
@@ -1212,32 +1221,34 @@ public:
             tt::tt_metal::distributed::ReplicatedBufferConfig{.size = control_bytes}, local, mesh_.get());
         control_addr_ = static_cast<uint32_t>(control_buffer_->address());
         for (const auto& coord : coords_) {
-            tt::tt_metal::detail::WriteToDeviceL1(mesh_->get_device(coord), worker_, control_addr_, control);
+            tt::tt_metal::detail::WriteToDeviceL1(
+                tt::tt_metal::internal::get_device(*mesh_, coord), worker_, control_addr_, control);
         }
 
         auto workload = make_workload(sender, static_cast<uint32_t>(chunks.size()));
-        EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/false);
+        EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, /*blocking=*/false);
     }
 
     // Let the worker send chunks [0, n).
     void allow(uint32_t n) {
         std::vector<uint32_t> go{n};
         for (const auto& coord : coords_) {
-            tt::tt_metal::detail::WriteToDeviceL1(mesh_->get_device(coord), worker_, control_addr_, go);
+            tt::tt_metal::detail::WriteToDeviceL1(
+                tt::tt_metal::internal::get_device(*mesh_, coord), worker_, control_addr_, go);
         }
     }
 
     // Wait for the worker to finish every chunk.
-    void finish() { Finish(mesh_->mesh_command_queue()); }
+    void finish() { Finish(mesh_->mesh_command_queue(0)); }
 
     // If a test bails out early, stop the worker and drain it before freeing its control block.
     ~StageGateProducer() {
         std::vector<uint32_t> cancel{1u};
         for (const auto& coord : coords_) {
             tt::tt_metal::detail::WriteToDeviceL1(
-                mesh_->get_device(coord), worker_, control_addr_ + sizeof(uint32_t), cancel);
+                tt::tt_metal::internal::get_device(*mesh_, coord), worker_, control_addr_ + sizeof(uint32_t), cancel);
         }
-        Finish(mesh_->mesh_command_queue());
+        Finish(mesh_->mesh_command_queue(0));
     }
     StageGateProducer(const StageGateProducer&) = delete;
     StageGateProducer& operator=(const StageGateProducer&) = delete;
@@ -1250,7 +1261,7 @@ private:
 
         MeshWorkload workload;
         for (const auto& coord : coords_) {
-            auto program = CreateProgram();
+            auto program = CreateProgram(*mesh_);
             CreateCircularBuffer(
                 program,
                 CoreRange{worker_, worker_},
@@ -1280,8 +1291,8 @@ private:
                 CoreRange{worker_, worker_},
                 DataMovementConfig{
                     .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = ct_args});
-            const auto service =
-                mesh_->get_device(coord)->worker_core_from_logical_core(sender->get_service_core(coord));
+            const auto service = tt::tt_metal::internal::get_device(*mesh_, coord)
+                                     ->worker_core_from_logical_core(sender->get_service_core(coord));
             SetRuntimeArgs(
                 program,
                 kernel,
@@ -1454,10 +1465,10 @@ void verify_metadata_end_to_end(
     auto receiver_workload = make_receiver_worker_workload(receiver.get(), receiver_mesh, /*num_iters=*/1);
     auto sender_workload =
         make_sender_worker_workload(sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/kFillBase, md_bytes);
-    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
-    Finish(sender_mesh->mesh_command_queue());
-    Finish(receiver_mesh->mesh_command_queue());
+    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
+    Finish(sender_mesh->mesh_command_queue(0));
+    Finish(receiver_mesh->mesh_command_queue(0));
 
     expect_metadata_everywhere(sender.get(), receiver.get(), sender_mesh, receiver_mesh, expected_md);
 }
@@ -1483,10 +1494,10 @@ void verify_metadata_reuse(
         auto receiver_workload = make_receiver_worker_workload(receiver.get(), receiver_mesh, /*num_iters=*/1);
         auto sender_workload =
             make_sender_worker_workload(sender.get(), sender_mesh, /*num_iters=*/1, /*fill_base=*/fill_base, md_bytes);
-        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), receiver_workload, /*blocking=*/false);
-        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), sender_workload, /*blocking=*/false);
-        Finish(sender_mesh->mesh_command_queue());
-        Finish(receiver_mesh->mesh_command_queue());
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
 
         expect_metadata_everywhere(
             sender.get(), receiver.get(), sender_mesh, receiver_mesh, {static_cast<uint32_t>(-1), 0u, fill_base});
@@ -1522,7 +1533,7 @@ MeshWorkload make_receiver_consumer_workload(
 
     MeshWorkload workload;
     for (const auto& coord : coords) {
-        auto program = CreateProgram();
+        auto program = CreateProgram(*mesh);
 
         auto cb_cfg = CircularBufferConfig(page_size, {{kScratchCb, tt::DataFormat::UInt32}})
                           .set_page_size(kScratchCb, page_size);
@@ -1547,7 +1558,7 @@ MeshWorkload make_receiver_consumer_workload(
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = ct_args});
 
-        auto* device = mesh->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
         const auto service_phys = device->worker_core_from_logical_core(receiver->get_service_core(coord));
         for (const auto& wc : worker_cores) {
             const auto [start_page, end_page] =
@@ -1575,7 +1586,7 @@ void expect_output_tensor_iota(
     std::vector<uint32_t> readback;
     for (const auto& coord : output_tensor.tensor_topology().mesh_coords()) {
         readback.clear();
-        ReadShard(mesh->mesh_command_queue(), readback, mesh_buffer, coord);
+        ReadShard(mesh->mesh_command_queue(0), readback, mesh_buffer, coord);
         EXPECT_EQ(readback, expected) << "output tensor mismatch at " << coord << " (iota base " << base << ")";
     }
 }
@@ -1626,7 +1637,7 @@ MeshWorkload make_bridge_workload(
 
     MeshWorkload workload;
     for (const auto& coord : coords) {
-        auto program = CreateProgram();
+        auto program = CreateProgram(*mesh);
 
         auto cb_cfg = CircularBufferConfig(page_size, {{kScratchCb, tt::DataFormat::UInt32}})
                           .set_page_size(kScratchCb, page_size);
@@ -1655,7 +1666,7 @@ MeshWorkload make_bridge_workload(
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = ct_args});
 
-        auto* device = mesh->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
         const auto h2d_service_phys = device->worker_core_from_logical_core(upstream.get_service_core(coord));
         const auto d2d_service_phys = device->worker_core_from_logical_core(d2d_sender->get_service_core(coord));
         const uint32_t d2d_md_addr =
@@ -1766,8 +1777,8 @@ void verify_h2d_d2d_bridge(
     auto bridge_workload =
         make_bridge_workload(*h2d_service, sender.get(), sender_mesh, worker_cores, num_iters, metadata_size_bytes);
 
-    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), consumer_workload, /*blocking=*/false);
-    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), bridge_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), consumer_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), bridge_workload, /*blocking=*/false);
 
     const uint32_t num_u32 = static_cast<uint32_t>(global_shape.volume());
     for (uint32_t i = 0; i < num_iters; ++i) {
@@ -1783,8 +1794,8 @@ void verify_h2d_d2d_bridge(
         }
     }
     h2d_service->barrier();
-    Finish(sender_mesh->mesh_command_queue());
-    Finish(receiver_mesh->mesh_command_queue());
+    Finish(sender_mesh->mesh_command_queue(0));
+    Finish(receiver_mesh->mesh_command_queue(0));
 
     const uint32_t final_value = kFillBase + num_iters - 1;
     expect_output_tensor_iota(output_tensor, receiver_mesh, final_value);
@@ -1843,18 +1854,18 @@ void verify_three_stage_chain(
     auto stage0_workload =
         make_bridge_workload(*h2d_service, sender0.get(), stage0, worker_cores, num_iters, metadata_size_bytes);
 
-    EnqueueMeshWorkload(stage2->mesh_command_queue(), consumer_workload, /*blocking=*/false);
-    EnqueueMeshWorkload(stage1->mesh_command_queue(), middle_workload, /*blocking=*/false);
-    EnqueueMeshWorkload(stage0->mesh_command_queue(), stage0_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(stage2->mesh_command_queue(0), consumer_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(stage1->mesh_command_queue(0), middle_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(stage0->mesh_command_queue(0), stage0_workload, /*blocking=*/false);
 
     const uint32_t num_u32 = static_cast<uint32_t>(global_shape.volume());
     for (uint32_t i = 0; i < num_iters; ++i) {
         h2d_push_token_u32(*h2d_service, num_u32, kFillBase + i, metadata_size_bytes);
     }
     h2d_service->barrier();
-    Finish(stage0->mesh_command_queue());
-    Finish(stage1->mesh_command_queue());
-    Finish(stage2->mesh_command_queue());
+    Finish(stage0->mesh_command_queue(0));
+    Finish(stage1->mesh_command_queue(0));
+    Finish(stage2->mesh_command_queue(0));
 
     const uint32_t final_value = kFillBase + num_iters - 1;
     expect_output_tensor_iota(output_tensor, stage2, final_value);
@@ -1897,13 +1908,13 @@ void verify_h2d_d2d_bridge_reuse(
             make_receiver_consumer_workload(receiver.get(), receiver_mesh, output_tensor, /*num_iters=*/1);
         auto bridge_workload = make_bridge_workload(
             *h2d_service, sender.get(), sender_mesh, worker_cores, /*num_iters=*/1, metadata_size_bytes);
-        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(), consumer_workload, /*blocking=*/false);
-        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(), bridge_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), consumer_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), bridge_workload, /*blocking=*/false);
 
         h2d_push_token_u32(*h2d_service, num_u32, seed, metadata_size_bytes);
         h2d_service->barrier();
-        Finish(sender_mesh->mesh_command_queue());
-        Finish(receiver_mesh->mesh_command_queue());
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
 
         expect_output_tensor_iota(output_tensor, receiver_mesh, seed);
         if (metadata_enabled) {
@@ -2461,6 +2472,120 @@ TEST_F(D2DStreamServiceTest, ThreeStageChainOwnIteration) {
     verify_three_stage_chain(stage0, stage1, stage2, ttnn::Shape({1, 1, 32, 64}), kWorkerCores, /*num_iters=*/4);
 }
 
+// The same chain folded back on itself: stage1 sits at the end of the row, (0,0), with
+// stage0 at (0,2) and stage2 at (0,1). Both of stage1's routes leave east, so by default
+// the D2D0 receiver's credit-return connection (the first forwarding link toward stage0)
+// and the D2D1 sender's lane 0 (the first link toward stage2) would use the same ethernet
+// router. A router's worker channel serves one worker, so sharing one hangs the chain: the
+// second connection overwrites the first's worker record and the receiver never sees a
+// free slot (the 4-rank 4x4 prefill chain's hang, on three chips of one Galaxy).
+// D2DStreamService claims each service's routers per chip, so the receiver keeps its link
+// and the sender, created after it, runs on the rest.
+#define D2D_FOLDED_CHAIN_GUARD()                                                                         \
+    if (!service_cores_supported()) {                                                                    \
+        GTEST_SKIP() << "D2DStreamService service cores require Blackhole or UBB Galaxy.";               \
+    }                                                                                                    \
+    const auto shape = this->mesh_device_->shape();                                                      \
+    if (shape.dims() != 2 || shape[1] < 3) {                                                             \
+        GTEST_SKIP() << "Need a 2D mesh with >= 3 devices in a row; got " << shape;                      \
+    }                                                                                                    \
+    const MeshCoordinate upstream_coord(0, 2);                                                           \
+    const MeshCoordinate middle_coord(0, 0);                                                             \
+    const MeshCoordinate downstream_coord(0, 1);                                                         \
+    auto stage0 = this->mesh_device_->create_submesh(MeshShape(1, 1), upstream_coord);                   \
+    auto stage1 = this->mesh_device_->create_submesh(MeshShape(1, 1), middle_coord);                     \
+    auto stage2 = this->mesh_device_->create_submesh(MeshShape(1, 1), downstream_coord);                 \
+    const auto shared_links =                                                                            \
+        folded_middle_shared_links(*this->mesh_device_, middle_coord, upstream_coord, downstream_coord); \
+    if (shared_links < 2) {                                                                              \
+        GTEST_SKIP() << "the folded chain needs >= 2 links from the middle chip toward the other two";   \
+    }                                                                                                    \
+    static_assert(true, "require a semicolon after the macro")
+
+// Precondition of the folded layout: both of the middle chip's routes leave through the
+// same routers (identical forwarding link sets, first link on one ethernet core). Returns
+// how many links that direction has.
+size_t folded_middle_shared_links(
+    const MeshDevice& mesh,
+    const MeshCoordinate& middle_coord,
+    const MeshCoordinate& upstream_coord,
+    const MeshCoordinate& downstream_coord) {
+    const auto middle = mesh.get_fabric_node_id(middle_coord);
+    const auto upstream = mesh.get_fabric_node_id(upstream_coord);
+    const auto downstream = mesh.get_fabric_node_id(downstream_coord);
+    const auto ack_links = tt::tt_fabric::get_forwarding_link_indices(mesh, middle, upstream);
+    const auto send_links = tt::tt_fabric::get_forwarding_link_indices(mesh, middle, downstream);
+    EXPECT_EQ(ack_links, send_links) << "the middle chip's routes no longer leave the same way; the test is void";
+    if (ack_links.empty() || ack_links != send_links) {
+        return 0;
+    }
+    const auto ack_eth = tt::tt_fabric::get_forwarding_eth_core(mesh, middle, upstream, ack_links.front());
+    const auto send_eth = tt::tt_fabric::get_forwarding_eth_core(mesh, middle, downstream, send_links.front());
+    log_info(
+        tt::LogTest,
+        "folded chain: middle {} has {} links toward both peers; the first is eth {} toward stage0 and eth {} "
+        "toward stage2",
+        middle_coord,
+        ack_links.size(),
+        ack_eth,
+        send_eth);
+    EXPECT_EQ(ack_eth, send_eth) << "the middle chip's first links no longer share a router; the test is void";
+    return ack_eth == send_eth ? ack_links.size() : 0;
+}
+
+// The folded chain streams end to end: the middle chip's receiver and sender on disjoint
+// routers. Before the per-chip link claims this hung with the middle receiver parked in
+// wait_for_empty_write_slot.
+TEST_F(D2DStreamServiceTest, ThreeStageChainFoldedOwn) {
+    if (!h2d_host_pinning_supported()) {
+        GTEST_SKIP() << "H2D front-end host-DMA pinning requires a DMA-translation IOMMU (not iommu=pt).";
+    }
+    D2D_FOLDED_CHAIN_GUARD();
+    verify_three_stage_chain(stage0, stage1, stage2, ttnn::Shape({1, 1, 32, 64}), kWorkerCores, /*num_iters=*/4);
+}
+
+// Lane counts: in the folded layout the middle sender gives up the link the middle
+// receiver (created first) holds; stage0's sender, alone on its chip, keeps all of them.
+TEST_F(D2DStreamServiceTest, FoldedChainSenderSkipsReceiverLink) {
+    D2D_FOLDED_CHAIN_GUARD();
+    const ttnn::Shape global_shape({1, 1, 32, 64});
+    const MeshCoordinate local(0, 0);
+    auto cfg0 = make_config(stage0, global_shape);
+    const uint32_t max_lanes = cfg0.max_sender_lanes;
+    auto [sender0, receiver0] = D2DStreamService::create_pair(stage0, stage1, std::move(cfg0));
+    auto [sender1, receiver1] = D2DStreamService::create_pair(stage1, stage2, make_config(stage1, global_shape));
+    const auto stage0_links = tt::tt_fabric::get_forwarding_link_indices(
+        *this->mesh_device_,
+        this->mesh_device_->get_fabric_node_id(upstream_coord),
+        this->mesh_device_->get_fabric_node_id(middle_coord));
+    EXPECT_EQ(sender0->get_num_lanes(local), std::min<size_t>(max_lanes, stage0_links.size()));
+    EXPECT_EQ(sender1->get_num_lanes(local), std::min<size_t>(max_lanes, shared_links - 1));
+}
+
+// A chip's sender created before its receiver takes the links the receiver needs. Then
+// the receiver has no free router and creation fails, naming the order to use, instead
+// of hanging on device. Its claims, and the failed pair's, are released: rebuilding in
+// receiver-first order succeeds with the lane counts above.
+TEST_F(D2DStreamServiceTest, FoldedChainSenderFirstFailsCleanly) {
+    D2D_FOLDED_CHAIN_GUARD();
+    const ttnn::Shape global_shape({1, 1, 32, 64});
+    const MeshCoordinate local(0, 0);
+    {
+        auto [sender1, receiver1] = D2DStreamService::create_pair(stage1, stage2, make_config(stage1, global_shape));
+        if (sender1->get_num_lanes(local) < shared_links) {
+            GTEST_SKIP() << "the middle sender leaves a link free (" << shared_links
+                         << " links, max_sender_lanes below that); nothing to collide";
+        }
+        EXPECT_THROW(
+            (void)D2DStreamService::create_pair(stage0, stage1, make_config(stage0, global_shape)), std::exception);
+    }
+    auto [sender0, receiver0] = D2DStreamService::create_pair(stage0, stage1, make_config(stage0, global_shape));
+    auto [sender1, receiver1] = D2DStreamService::create_pair(stage1, stage2, make_config(stage1, global_shape));
+    EXPECT_EQ(
+        sender1->get_num_lanes(local),
+        std::min<size_t>(make_config(stage1, global_shape).max_sender_lanes, shared_links - 1));
+}
+
 // ---------------------------------------------------------------------------
 // Stage gate
 // ---------------------------------------------------------------------------
@@ -2475,6 +2600,83 @@ TEST_F(D2DStreamServiceTest, ThreeStageChainOwnIteration) {
     auto sender_mesh = this->mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(0, 0));      \
     auto receiver_mesh = this->mesh_device_->create_submesh(                                           \
         MeshShape(1, 1), (shape[1] >= 2) ? MeshCoordinate(0, 1) : MeshCoordinate(1, 0))
+
+// Lease groups (Config::fabric_link_group). Two lease-mode pairs between the same two chips:
+// each chip then hosts two services of one kind whose forwarding links are the same routers,
+// like a prefill stage's activation and index streams in one direction. In one group they
+// share the routers (each sender keeps every lane) and, granted turns one at a time, both
+// stream correctly.
+namespace {
+size_t pair_forwarding_links(const MeshDevice& sender_mesh, const MeshDevice& receiver_mesh) {
+    const MeshCoordinate local(0, 0);
+    return tt::tt_fabric::get_forwarding_link_indices(
+               sender_mesh, sender_mesh.get_fabric_node_id(local), receiver_mesh.get_fabric_node_id(local))
+        .size();
+}
+
+D2DStreamConfig make_lease_group_config(
+    const std::shared_ptr<MeshDevice>& sender_mesh, const ttnn::Shape& global_shape, const std::string& group) {
+    auto cfg = make_config(sender_mesh, global_shape, /*share_fabric_links=*/true);
+    cfg.fabric_link_group = group;
+    return cfg;
+}
+}  // namespace
+
+TEST_F(D2DStreamServiceTest, LeaseGroupPairsShareRouters) {
+    D2D_SINGLE_CHIP_PAIR_GUARD();
+    const ttnn::Shape global_shape({1, 1, 32, 64});
+    const MeshCoordinate local(0, 0);
+    const size_t links = pair_forwarding_links(*sender_mesh, *receiver_mesh);
+    auto [sender_a, receiver_a] = D2DStreamService::create_pair(
+        sender_mesh, receiver_mesh, make_lease_group_config(sender_mesh, global_shape, "lease-group-test"));
+    auto [sender_b, receiver_b] = D2DStreamService::create_pair(
+        sender_mesh, receiver_mesh, make_lease_group_config(sender_mesh, global_shape, "lease-group-test"));
+    const size_t max_lanes = make_config(sender_mesh, global_shape).max_sender_lanes;
+    EXPECT_EQ(sender_a->get_num_lanes(local), std::min(max_lanes, links));
+    EXPECT_EQ(sender_b->get_num_lanes(local), std::min(max_lanes, links));
+
+    // One transfer per pair, strictly in turn: grant, transfer, fence, then the other pair.
+    auto run_turn = [&](D2DStreamServiceSender* sender, D2DStreamServiceReceiver* receiver, uint32_t seed) {
+        receiver->release_fabric_links();
+        sender->release_fabric_links();
+        auto receiver_workload = make_receiver_worker_workload(receiver, receiver_mesh, /*num_iters=*/1);
+        auto sender_workload = make_sender_worker_workload(sender, sender_mesh, /*num_iters=*/1, /*fill_base=*/seed);
+        EnqueueMeshWorkload(receiver_mesh->mesh_command_queue(0), receiver_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(sender_mesh->mesh_command_queue(0), sender_workload, /*blocking=*/false);
+        sender->wait_for_fabric_links();
+        receiver->wait_for_fabric_links();
+        Finish(sender_mesh->mesh_command_queue(0));
+        Finish(receiver_mesh->mesh_command_queue(0));
+        expect_receiver_backing_iota(receiver, receiver_mesh, seed);
+    };
+    run_turn(sender_a.get(), receiver_a.get(), 0x1111u);
+    run_turn(sender_b.get(), receiver_b.get(), 0x2222u);
+    run_turn(sender_a.get(), receiver_a.get(), 0x3333u);
+}
+
+// Without a group, the second pair's sender finds every router held. OWN mode: the claims do
+// not depend on the mode, and an OWN-mode pair tears down without ever being granted a turn.
+TEST_F(D2DStreamServiceTest, NoLeaseGroupSecondSenderHasNoRouter) {
+    D2D_SINGLE_CHIP_PAIR_GUARD();
+    const ttnn::Shape global_shape({1, 1, 32, 64});
+    const size_t links = pair_forwarding_links(*sender_mesh, *receiver_mesh);
+    const size_t max_lanes = make_config(sender_mesh, global_shape).max_sender_lanes;
+    if (links > max_lanes) {
+        GTEST_SKIP() << "the first sender leaves a link free (" << links << " links); nothing to collide";
+    }
+    auto [sender_a, receiver_a] =
+        D2DStreamService::create_pair(sender_mesh, receiver_mesh, make_config(sender_mesh, global_shape));
+    EXPECT_THROW(
+        (void)D2DStreamService::create_pair(sender_mesh, receiver_mesh, make_config(sender_mesh, global_shape)),
+        std::exception);
+}
+
+TEST_F(D2DStreamServiceTest, LeaseGroupNeedsLeaseMode) {
+    D2D_SINGLE_CHIP_PAIR_GUARD();
+    auto cfg = make_config(sender_mesh, ttnn::Shape({1, 1, 32, 64}), /*share_fabric_links=*/false);
+    cfg.fabric_link_group = "own-mode-group";
+    EXPECT_THROW((void)D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(cfg)), std::exception);
+}
 
 #define D2D_ROW_PAIR_GUARD()                                                                      \
     if (!service_cores_supported()) {                                                             \
@@ -2647,6 +2849,170 @@ TEST_F(D2DStreamServiceTest, StageGateWorkerKeepOpenSingleChipPair) {
 TEST_F(D2DStreamServiceTest, StageGateWorkerKeepOpenRowPair) {
     D2D_ROW_PAIR_GUARD();
     verify_stage_gate_worker_keep_open(sender_mesh, receiver_mesh);
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline descriptor
+// ---------------------------------------------------------------------------
+
+TEST(D2DPipelineDescriptorTest, RoundTrip) {
+    using tt::tt_metal::distributed::MeshCoreCoord;
+    using ttnn::PCIeCoreLocation;
+    ttnn::D2DPipelineDescriptor desc;
+    // With `with_extras`, the receiver has metadata and stage gates; without, it has neither.
+    const auto receiver = [](int sender_rank, uint32_t pcie_device_id, uint32_t mesh_id, bool with_extras) {
+        const PCIeCoreLocation metadata_core{
+            .pcie_device_id = pcie_device_id,
+            .core = MeshCoreCoord(MeshCoordinate(0, 1), CoreCoord(0, 0)),
+            .virtual_core = CoreCoord(1, 2)};
+        return ttnn::D2DReceiverDescriptor{
+            .sender_rank = sender_rank,
+            .metadata_size_bytes = with_extras ? 20u : 0u,
+            .metadata_addr = with_extras ? 0x3000u : 0u,
+            .stage_gate =
+                with_extras
+                    ? ttnn::D2DStageGateConfig{.num_gates = 4, .slot_id_offset_bytes = 0, .gate_mode_offset_bytes = 16}
+                    : ttnn::D2DStageGateConfig{},
+            .stage_gate_stride_bytes = with_extras ? 16u : 0u,
+            .coords = {ttnn::D2DReceiverCoordDescriptor{
+                .service_core =
+                    PCIeCoreLocation{
+                        .pcie_device_id = pcie_device_id,
+                        .core = MeshCoreCoord(MeshCoordinate(0, 1), CoreCoord(2, 3)),
+                        .virtual_core = CoreCoord(18, 19)},
+                .fabric_node_id = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{mesh_id}, 3),
+                .sender_fabric_node_id = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{mesh_id - 1}, 3),
+                .backing_tensor_addr = 0x1'0000'0040ull,
+                .stage_gate_base_addr = with_extras ? 0x2000u : 0u,
+                .metadata_core = with_extras ? std::optional(metadata_core) : std::nullopt}}};
+    };
+    // Rank 0 receives nothing. Rank 1 receives from rank 0 over two channels, so its one boundary
+    // has two receivers. Rank 2 hosts two stages, so it has two boundaries.
+    desc.ranks.push_back(ttnn::D2DRankDescriptor{.rank = 0, .host_name = "host0"});
+    desc.ranks.push_back(ttnn::D2DRankDescriptor{
+        .rank = 1,
+        .host_name = "host1",
+        .boundaries = {{.receivers = {receiver(0, 7, 1, true), receiver(0, 7, 1, false)}}}});
+    desc.ranks.push_back(ttnn::D2DRankDescriptor{
+        .rank = 2,
+        .host_name = "host2",
+        .boundaries = {{.receivers = {receiver(1, 2, 2, true)}}, {.receivers = {receiver(2, 3, 3, false)}}}});
+    EXPECT_EQ(ttnn::D2DPipelineDescriptor::deserialize(desc.serialize()), desc);
+
+    const auto path = ttnn::d2d_pipeline_descriptor_path("gtest_round_trip_" + std::to_string(getpid()));
+    desc.write_to_file(path);
+    EXPECT_EQ(ttnn::D2DPipelineDescriptor::wait_and_read(path), desc);
+    std::filesystem::remove(path);
+    EXPECT_ANY_THROW((void)ttnn::D2DPipelineDescriptor::wait_and_read(path, /*timeout_ms=*/10));
+}
+
+// describe() reports the receiver's own addresses, and a single-rank export round-trips through the file.
+// A second pair on the same chips is a second channel across the same boundary. With
+// `second_sender_mesh`/`second_receiver_mesh` set, a pair on those chips stands in for a second
+// pipeline stage on this rank.
+void verify_pipeline_descriptor_export(
+    const std::shared_ptr<MeshDevice>& sender_mesh,
+    const std::shared_ptr<MeshDevice>& receiver_mesh,
+    const std::shared_ptr<MeshDevice>& second_sender_mesh = nullptr,
+    const std::shared_ptr<MeshDevice>& second_receiver_mesh = nullptr) {
+    // Both pairs on these chips share the fabric routers in one lease group, like the prefill
+    // runner's streams across one boundary. Without the group, the second sender finds every
+    // router held by the first.
+    const std::string link_group = "export-test";
+    auto gated_cfg = make_stage_gate_config(sender_mesh);
+    gated_cfg.share_fabric_links = true;
+    gated_cfg.fabric_link_group = link_group;
+    auto [sender, receiver] = D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(gated_cfg));
+    const auto rd = receiver->describe();
+    EXPECT_EQ(rd.metadata_size_bytes, kGateMetadataBytes);
+    EXPECT_EQ(
+        rd.stage_gate,
+        (ttnn::D2DStageGateConfig{
+            .num_gates = kGateNumGates,
+            .slot_id_offset_bytes = kGateSlotOffsetBytes,
+            .gate_mode_offset_bytes = kGateModeOffsetBytes}));
+    EXPECT_EQ(rd.metadata_addr, receiver->get_metadata_addr());
+    EXPECT_EQ(rd.stage_gate_stride_bytes, tt::tt_metal::hal::get_l1_alignment());
+    ASSERT_FALSE(rd.coords.empty());
+    for (const auto& rc : rd.coords) {
+        const auto& coord = rc.service_core.core.device_coord;
+        ASSERT_TRUE(rc.metadata_core.has_value());
+        EXPECT_EQ(rc.metadata_core->core, tt::tt_metal::distributed::MeshCoreCoord(coord, kWorkerCores.start_coord));
+        EXPECT_EQ(
+            rc.metadata_core->virtual_core, receiver_mesh->worker_core_from_logical_core(kWorkerCores.start_coord));
+        EXPECT_EQ(rc.fabric_node_id, receiver_mesh->get_fabric_node_id(coord));
+        EXPECT_EQ(rc.sender_fabric_node_id, sender_mesh->get_fabric_node_id(coord));
+        const auto gate = receiver->get_stage_gate_descriptor(coord);
+        EXPECT_EQ(rc.stage_gate_base_addr, gate.gate_base_addr);
+        EXPECT_EQ(rc.service_core.virtual_core, gate.service_core_noc);
+        EXPECT_EQ(
+            rc.service_core.virtual_core,
+            receiver_mesh->worker_core_from_logical_core(rc.service_core.core.core_coord));
+        EXPECT_EQ(
+            rc.backing_tensor_addr, receiver->get_backing_tensor().mesh_buffer().get_device_buffer(coord)->address());
+    }
+
+    // No metadata and no gates, so their fields come out empty.
+    const auto expect_plain = [](const ttnn::D2DReceiverDescriptor& d) {
+        EXPECT_EQ(d.metadata_addr, 0u);
+        EXPECT_EQ(d.stage_gate, ttnn::D2DStageGateConfig{});
+        EXPECT_EQ(d.stage_gate_stride_bytes, 0u);
+        for (const auto& rc : d.coords) {
+            EXPECT_FALSE(rc.metadata_core.has_value());
+            EXPECT_EQ(rc.stage_gate_base_addr, 0u);
+        }
+    };
+    auto side_cfg = make_config(sender_mesh, ttnn::Shape({1, 1, 32, 512}), /*share_fabric_links=*/true);
+    side_cfg.fabric_link_group = link_group;
+    auto [side_sender, side_receiver] = D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(side_cfg));
+    const auto side = side_receiver->describe();
+    expect_plain(side);
+    EXPECT_NE(side.coords.at(0).service_core, rd.coords.at(0).service_core);
+
+    std::vector<std::vector<const D2DStreamServiceReceiver*>> boundaries = {{receiver.get(), side_receiver.get()}};
+    std::vector<ttnn::D2DBoundaryDescriptor> expected = {{.receivers = {rd, side}}};
+    std::unique_ptr<D2DStreamServiceSender> second_sender;
+    std::unique_ptr<D2DStreamServiceReceiver> second_receiver;
+    if (second_sender_mesh) {
+        std::tie(second_sender, second_receiver) = D2DStreamService::create_pair(
+            second_sender_mesh, second_receiver_mesh, make_config(second_sender_mesh, ttnn::Shape({1, 1, 32, 512})));
+        const auto second = second_receiver->describe();
+        expect_plain(second);
+        boundaries.push_back({second_receiver.get()});
+        expected.push_back({.receivers = {second}});
+    }
+
+    // A file left by an earlier run is replaced, and the export's handle removes the file.
+    const auto path = ttnn::d2d_pipeline_descriptor_path("gtest_export_" + std::to_string(getpid()));
+    ttnn::D2DPipelineDescriptor{}.write_to_file(path);
+    auto file = D2DStreamService::export_pipeline_descriptor("gtest_export_" + std::to_string(getpid()), boundaries);
+    ASSERT_NE(file, nullptr);
+    EXPECT_EQ(file->path(), path);
+    const auto desc = ttnn::D2DPipelineDescriptor::wait_and_read(path);
+    ASSERT_EQ(desc.ranks.size(), 1u);
+    EXPECT_FALSE(desc.ranks[0].host_name.empty());
+    EXPECT_EQ(desc.ranks[0].boundaries, expected);
+    file.reset();
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(D2DStreamServiceTest, PipelineDescriptorExportSingleChipPair) {
+    D2D_SINGLE_CHIP_PAIR_GUARD();
+    if (shape[0] < 2 || shape[1] < 2) {
+        verify_pipeline_descriptor_export(sender_mesh, receiver_mesh);
+        return;
+    }
+    // The other row of the mesh carries a second stage.
+    verify_pipeline_descriptor_export(
+        sender_mesh,
+        receiver_mesh,
+        this->mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(1, 0)),
+        this->mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(1, 1)));
+}
+
+TEST_F(D2DStreamServiceTest, PipelineDescriptorExportRowPair) {
+    D2D_ROW_PAIR_GUARD();
+    verify_pipeline_descriptor_export(sender_mesh, receiver_mesh);
 }
 
 }  // namespace

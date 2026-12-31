@@ -16,12 +16,14 @@ import os
 
 from gate_slack_notify import (
     MODULE_KEY,
+    _bold,
     _config_of,
     _cycles,
     _emit_outputs,
     _escape,
     _pct,
     _subject,
+    payload,
     regression_body,
 )
 
@@ -67,6 +69,27 @@ def threshold_for(ctx, module):
         return None
 
 
+def _pct_short(value):
+    return f"{value * 100:g}%"
+
+
+def _rule(ctx):
+    """The threshold line of an arch's section; empty when no threshold was given."""
+    base = threshold_for(ctx, "")
+    if base is None:
+        return []
+    rule = f"slower by more than {_pct_short(base)}"
+    if ctx.get("min_cycles"):
+        rule += f" and by more than {_escape(ctx['min_cycles'])} cycles"
+    pairs = (ctx.get("module_thresholds") or "").split(",")
+    names = sorted({p.partition("=")[0].strip() for p in pairs} - {""})
+    if names:
+        rule += ", except " + ", ".join(
+            f"{_escape(m)} {_pct_short(threshold_for(ctx, m))}" for m in names
+        )
+    return [f"_Threshold: a point regresses when it is {rule}._"]
+
+
 def _elsewhere(row, others):
     """How the same point moved on the other arches, as one line."""
     bits = []
@@ -81,7 +104,9 @@ def _elsewhere(row, others):
             bits.append(f"{arch}: {what}")
             continue
         limit = threshold_for(ctx, row.get(MODULE_KEY) or "")
-        under = f", under its {limit:.0%} threshold" if limit is not None else ""
+        under = (
+            f", under its {_pct_short(limit)} threshold" if limit is not None else ""
+        )
         bits.append(f"{arch}: {what}{under}")
     return "same point on " + "; ".join(bits) if bits else ""
 
@@ -91,21 +116,26 @@ def _section(part, others):
     arch = (ctx.get("arch") or "?").capitalize()
     head = f"*{_escape(arch)}* · {_escape(ctx.get('run_types') or '?')}"
     note = [f":hourglass: {_escape(ctx['note'])}"] if ctx.get("note") else []
+    rule = _rule(ctx)
     status = part["status"]
     if status == "clean":
-        return [f"{head}: :white_check_mark: no point regressed.", *note]
+        return [f"{head}: :white_check_mark: no point regressed.", *rule, *note]
     if status == "skipped":
         reason = _escape(ctx.get("reason") or "The gate compared nothing.")
         return [f"{head}: :warning: *SKIPPED.* {reason}", *note]
     return [
         f"{head}: :rotating_light: regression",
+        *rule,
         *note,
         *regression_body(part["rows"], ctx, lambda row: _elsewhere(row, others)),
     ]
 
 
-def build_text(parts, points_by_arch):
-    """The one post. ``points_by_arch`` maps an arch to its ``.points.csv`` path."""
+def build_text(parts, points_by_arch, short=False):
+    """The one post. ``points_by_arch`` maps an arch to its ``.points.csv`` path.
+
+    ``short``: the first line of each arch only, for the channel; the full post then goes in a reply.
+    """
     parts = sorted(parts, key=lambda p: (_ORDER.get(p["status"], 9), p["ctx"]["arch"]))
     ctx = parts[0]["ctx"]
     subject, byline, _ = _subject(ctx)
@@ -122,9 +152,11 @@ def build_text(parts, points_by_arch):
         head = f":white_check_mark: *{gate} passed* {subject}"
     lines = [head, byline]
     if ctx.get("pr_title"):
-        lines.append(f"_{_escape(ctx['pr_title'])}_")
+        lines.append(_escape(_bold(ctx["pr_title"])))
     if worst == "skipped":
         lines.append("*A green check here does not mean anything was checked.*")
+    if short:
+        lines.append("")
 
     for part in parts:
         others = []
@@ -134,7 +166,10 @@ def build_text(parts, points_by_arch):
                     continue
                 path = points_by_arch.get(other["ctx"].get("arch"))
                 others.append((other, find_points(path, part["rows"])))
-        lines += ["", *_section(part, others)]
+        section = _section(part, others)
+        if short and part["status"] == "regressed":
+            section[0] += f", *{len(part['rows'])} point(s)*"
+        lines += section[:1] if short else ["", *section]
     return "\n".join(lines)
 
 
@@ -197,7 +232,14 @@ def main(argv=None):
     text = build_text(parts, points_by_arch)
     should_post = any(p.get("should_post") for p in parts)
     with open(a.out, "w") as fh:
-        json.dump({"channel": a.channel, "text": text}, fh)
+        if any(p["status"] == "regressed" for p in parts):
+            short = (
+                build_text(parts, points_by_arch, short=True)
+                + "\n_Details in the thread._"
+            )
+            json.dump(payload(a.channel, short, text.partition("\n\n")[2]), fh)
+        else:
+            json.dump(payload(a.channel, text), fh)
     _emit_outputs(should_post=str(should_post).lower())
     print(f"should_post={should_post}")
     print(text)

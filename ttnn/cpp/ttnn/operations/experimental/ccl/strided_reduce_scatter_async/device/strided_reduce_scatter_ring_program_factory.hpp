@@ -8,9 +8,10 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <vector>
 
 namespace ttnn::operations::experimental::ccl::strided_reduce_scatter_async::detail {
 
@@ -45,6 +46,16 @@ struct RingStridedReduceScatterMeshWorkloadFactory {
 // Defined in namespace ttnn (strided_reduce_scatter_async_program.cpp). The detail factory calls these.
 namespace ttnn {
 
+// A 2-device ring on an axis without wrap-around (a pair carved from a larger mesh) has one neighbour: both ring
+// directions then target it. Returns whether it copied the missing neighbour over. Both ops refuse Linear, so a pair
+// keeps Ring here instead of falling back to Linear as other CCL ops do.
+bool ring_pair_share_neighbour(
+    uint32_t ring_size, std::optional<MeshCoordinate>& forward_coord, std::optional<MeshCoordinate>& backward_coord);
+
+// The fabric link a pair's mux takes from pair_links (get_forwarding_link_indices toward the neighbour, not
+// necessarily dense): forward pair_links[link], backward pair_links[link + num_links], so each mux owns its own link.
+uint32_t ring_pair_mux_link(const std::vector<uint32_t>& pair_links, uint32_t link, bool forward, uint32_t num_links);
+
 // Builder function for ring topology - creates program artifacts
 operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts
 build_ring_strided_reduce_scatter_async_program_artifacts(
@@ -52,8 +63,8 @@ build_ring_strided_reduce_scatter_async_program_artifacts(
     const Tensor& input_tensor,
     const Tensor& intermediate_tensor,
     const MeshCoordinate& sender_device_coord,
-    const std::optional<MeshCoordinate>& forward_coord,
-    const std::optional<MeshCoordinate>& backward_coord,
+    const std::optional<MeshCoordinate>& forward_neighbour,
+    const std::optional<MeshCoordinate>& backward_neighbour,
     Tensor& output_tensor,
     uint32_t dim,
     uint32_t num_links,
@@ -90,23 +101,18 @@ build_ring_strided_reduce_scatter_async_program_artifacts(
     // Caller-owned scratch for the per-MM-core progress counters (fused MM->RS signaling only): uint32
     const std::optional<const Tensor>& mm_progress_counters = std::nullopt);
 
-// Override runtime arguments helper for ring topology
+// Cache-hit refresh (ring): rewrites the three kernels' common runtime args, nothing per core.
+// slice_Ht is the reduce-scattered height in tiles (the activations', not the windowed MM output's).
 void ring_strided_reduce_scatter_async_helper_override_runtime_arguments(
     tt::tt_metal::Program& program,
-    tt::tt_metal::KernelHandle reader_kernel_id,
-    tt::tt_metal::KernelHandle writer_kernel_id,
-    const std::vector<tt::tt_metal::CoreCoord>& all_cores,
-    uint32_t num_links,
-    uint32_t num_directions_per_link,
-    uint32_t num_workers_per_direction,
-    uint32_t num_mux_cores_per_direction_per_link,
-    uint32_t num_cores_per_link,
+    const operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts& artifacts,
     const std::optional<tt::tt_metal::GlobalSemaphore>& barrier_semaphore,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphore,
+    uint32_t slice_Ht,
     const Tensor& input,
     const Tensor& intermed,
     const Tensor& output,
-    uint32_t reader_addcmul_rt_arg_offset = 0,
+    std::optional<float> fused_ternary_scalar = std::nullopt,
     const std::optional<const Tensor>& addcmul_a = std::nullopt,
     const std::optional<const Tensor>& addcmul_b = std::nullopt);
 

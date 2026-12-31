@@ -81,23 +81,31 @@ private:
         ConditionalField<!DSpec::has_static_rank, uint32_t[tensor_accessor::MAX_RANK]> _page_coord;
 
 public:
+    /// A page size passed by the kernel is the size of each page transfer (see get_aligned_page_size() and
+    /// get_bank_page_stride()).
     template <typename DSpec_ = DSpec, std::enable_if_t<std::is_same_v<std::decay_t<DSpec_>, DSpec>, int> = 0>
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
         dspec_instance(std::forward<DSpec_>(dspec)),
         bank_base_address(bank_base_address_in),
-        aligned_page_size(page_size_in) {}
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     template <typename DSpec_ = DSpec, std::enable_if_t<DSpec_::is_static, int> = 0>
     TensorAccessor(const size_t bank_base_address_in = 0, uint32_t page_size_in = 0) :
-        bank_base_address(bank_base_address_in), aligned_page_size(page_size_in) {}
+        bank_base_address(bank_base_address_in),
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
         const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
         const size_t bank_base_address_in,
         const uint32_t page_size_in = TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::AlignedPageSize) :
-        dspec_instance(args), bank_base_address(bank_base_address_in), aligned_page_size(page_size_in) {}
+        dspec_instance(args),
+        bank_base_address(bank_base_address_in),
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
     // The token instance is emitted by host codegen into kernel_bindings_generated.h,
@@ -127,6 +135,16 @@ public:
     // This will never be run in runtime & NullTensorBindingToken is not constructible.
     explicit TensorAccessor(const tensor_accessor::NullTensorBindingToken&) : TensorAccessor(size_t{0}, uint32_t{0}) {}
 
+    // Exists only to turn a "no matching constructor" error into an actionable one.
+    template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+    explicit TensorAccessor(tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>) :
+        TensorAccessor(size_t{0}, uint32_t{0}) {
+        static_assert(
+            !std::is_same_v<DSpec, DSpec>,
+            "A per-node tensor binding cannot build a TensorAccessor: each node knows only its own address. "
+            "Use LocalTensorAccessor instead.");
+    }
+
     constexpr const auto& dspec() const {
         if constexpr (DSpec::is_static) {
             return StaticDspec::instance;
@@ -143,8 +161,15 @@ public:
         }
     }
 
+    /// The size of one page transfer: the page size the kernel passed, or the buffer's aligned page size by default.
+    /// Despite the name, a size passed by the kernel can be unaligned; step through a bank by get_bank_page_stride().
     FORCE_INLINE
-    const uint32_t get_aligned_page_size() const { return aligned_page_size; }
+    const uint32_t get_aligned_page_size() const { return page_size; }
+
+    /// Distance between consecutive pages in a bank: the page size rounded up to the allocator alignment. Equal to
+    /// get_aligned_page_size() unless the kernel passed an unaligned page size, such as a ROW_MAJOR row.
+    FORCE_INLINE
+    uint32_t get_bank_page_stride() const { return bank_page_stride; }
 
     // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
     // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
@@ -172,7 +197,8 @@ public:
 
     // Number of pages from page_id (inclusive) contiguous in memory: page ids page_id + k * contiguous_page_stride()
     // at get_noc_addr(page_id) + k * get_aligned_page_size(). A run stops at a shard edge, even if the next shard
-    // follows in the same bank, and at the tensor edge. Use shard_pages() to cover a whole shard.
+    // follows in the same bank, and at the tensor edge. Use shard_pages() to cover a whole shard. If the page size is
+    // not aligned, pages are get_bank_page_stride() apart instead, so every run is 1 page.
     FORCE_INLINE
     uint32_t num_contiguous_pages(uint32_t page_id) const {
         return num_contiguous_pages(page_id, dspec().tensor_volume());
@@ -182,6 +208,9 @@ public:
     uint32_t num_contiguous_pages(uint32_t page_id, uint32_t end_page_id) const {
         ASSERT(page_id < end_page_id);
         ASSERT(end_page_id <= dspec().tensor_volume());
+        if (page_size != bank_page_stride) {
+            return 1;
+        }
 
         const int d = contiguous_page_dim();
         const uint32_t stride = dspec().tensor_strides()[d];
@@ -362,8 +391,19 @@ public:
     }
 
 private:
+    static constexpr uint32_t align_to_bank(const uint32_t size) {
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        return align_power_of_2(size, interleaved_addr_gen::get_allocator_alignment<is_dram>());
+#else
+        // Host builds use the accessor's page mapping only; they have no allocator alignment.
+        return size;
+#endif
+    }
+
     const uint32_t bank_base_address = 0;
-    const uint32_t aligned_page_size = 0;
+    const uint32_t page_size = 0;
+    // Computed once, so that page addressing costs the same as with an aligned page size.
+    const uint32_t bank_page_stride = 0;
 
     // get_noc_addr / get_shard_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
     FORCE_INLINE
@@ -389,7 +429,7 @@ private:
         auto bank_y = get_bank_y(packed_xy_coords[page_mapping.bank_id]);
         auto bank_start = DSpec::is_dram ? tensor_accessor::get_dram_bank_base_offset(bank_x, noc)
                                          : noc_address_backend::worker_address(bank_x, bank_y, 0, noc);
-        return bank_start + bank_base_address + (page_mapping.bank_page_offset * aligned_page_size) + offset;
+        return bank_start + bank_base_address + (page_mapping.bank_page_offset * bank_page_stride) + offset;
     }
 
     struct BankShard {
@@ -479,7 +519,8 @@ template <
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
     bool IsDram,
-    uint32_t BindingId>
+    uint32_t BindingId,
+    uint32_t PageSizeCT>
 struct TensorAccessor<tensor_accessor::DistributionSpec<
     RankCT,
     NumBanksCT,
@@ -489,7 +530,8 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     /* IsInterleaved */ true,
     IsDram,
     /* IsShardContiguous */ false,
-    BindingId>> : public InterleavedAddrGen<IsDram> {
+    BindingId,
+    PageSizeCT>> : public InterleavedAddrGen<IsDram> {
     using DSpec = tensor_accessor::DistributionSpec<
         RankCT,
         NumBanksCT,
@@ -499,16 +541,35 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         /* IsInterleaved */ true,
         IsDram,
         /* IsShardContiguous */ false,
-        BindingId>;
+        BindingId,
+        PageSizeCT>;
+
+    // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
+    // common runtime arg offset at runtime, which a default-constructed one doesn't know.
+    template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
+    TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const uint32_t bank_base_address_in) :
+        InterleavedAddrGen<IsDram>(
+            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
+             .page_size = args.get_aligned_page_size()}),
+        aligned_page_size(args.get_aligned_page_size()) {
+        static_assert(
+            PageSizeCT == 0 || PageSizeCT == TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::PageSizeCT,
+            "The accessor type's compile-time page size must be these args' page size");
+    }
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
-        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
+        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& /*args*/,
         const uint32_t bank_base_address_in,
-        const uint32_t page_size_in = TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>{}.get_aligned_page_size()) :
+        const uint32_t page_size_in) :
         InterleavedAddrGen<IsDram>(
             {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
-        aligned_page_size(page_size_in) {}
+        aligned_page_size(page_size_in) {
+        static_assert(
+            PageSizeCT == 0,
+            "This accessor type has its page size fixed at compile time (it was deduced from a binding token); "
+            "deduce the type from (args, address, page_size) to pass a page size");
+    }
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
     // (See the sharded specialization for the binding's CRTA section layout and the alignment rationale.)
@@ -528,11 +589,28 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
         InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
-        aligned_page_size(page_size_in) {}
+            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
+             .page_size = PageSizeCT != 0 ? PageSizeCT : page_size_in}),
+        aligned_page_size(PageSizeCT != 0 ? PageSizeCT : page_size_in) {
+        // A compile-time page size wins. A caller that reuses an accessor's type at another base address passes that
+        // accessor's page size, which must be the same.
+        ASSERT(PageSizeCT == 0 || page_size_in == 0 || page_size_in == PageSizeCT);
+    }
 
     FORCE_INLINE
-    const uint32_t get_aligned_page_size() const { return aligned_page_size; }
+    const uint32_t get_aligned_page_size() const {
+        if constexpr (PageSizeCT != 0) {
+            return PageSizeCT;
+        } else {
+            return aligned_page_size;
+        }
+    }
+
+    /// Distance between consecutive pages in a bank: the page size rounded up to the allocator alignment, as
+    /// InterleavedAddrGen addresses them. Equal to get_aligned_page_size() unless the kernel passed an unaligned page
+    /// size, such as a ROW_MAJOR row.
+    FORCE_INLINE
+    uint32_t get_bank_page_stride() const { return InterleavedAddrGen<IsDram>::aligned_page_size; }
 
     // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
     // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
@@ -552,12 +630,12 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     uint32_t contiguous_page_stride() const { return IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS; }
 
     // As for the sharded accessor, but end_page_id is required and is the only run bound.
-    // Bank pages sit InterleavedAddrGen::aligned_page_size apart; if the ctor's page size is not
-    // aligned, they are not get_aligned_page_size() apart, so every run is 1 page.
+    // Bank pages sit get_bank_page_stride() apart; if the ctor's page size is not aligned, they are not
+    // get_aligned_page_size() apart, so every run is 1 page.
     FORCE_INLINE
     uint32_t num_contiguous_pages(uint32_t page_id, uint32_t end_page_id) const {
         ASSERT(page_id < end_page_id);
-        if (aligned_page_size != InterleavedAddrGen<IsDram>::aligned_page_size) {
+        if (aligned_page_size != get_bank_page_stride()) {
             return 1;
         }
         const uint32_t stride = contiguous_page_stride();
@@ -636,10 +714,19 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
 private:
     const uint32_t aligned_page_size = 0;
 
-    // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
+    // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr). With a compile-time page
+    // size, the address comes from a local InterleavedAddrGen whose page size the compiler sees, so the page offset
+    // is a shift (or a few) rather than a multiply by a page size reloaded from memory, and accessors of one page size
+    // share it for the same page id.
     FORCE_INLINE
     std::uint64_t transfer_noc_addr(const uint32_t id, const uint32_t offset, uint8_t noc) const {
-        return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+        if constexpr (PageSizeCT != 0) {
+            const InterleavedAddrGen<IsDram> addrgen{
+                .bank_base_address = this->bank_base_address, .page_size = PageSizeCT};
+            return addrgen.get_noc_addr(id, offset, noc);
+        } else {
+            return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+        }
     }
 
     friend struct tensor_accessor::detail::TransferAccess;
@@ -702,9 +789,17 @@ TensorAccessor(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>
            binding's base-address word in the CRTA -- identifies the binding, threaded into the type so it
            survives to the NoC call site (see api/dataflow/buf_rw_note.h). The host resolves it straight to
            the bound buffer: the runtime wrote that buffer's address into this very CRTA word at enqueue. */
-        ADDR_CRTA_OFFSET>>;
+        ADDR_CRTA_OFFSET,
+        /* PageSizeCT: the page size is the args' own */
+        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::PageSizeCT>>;
 
 TensorAccessor(const tensor_accessor::NullTensorBindingToken&) -> TensorAccessor<tensor_accessor::NullDSpec>;
+
+// Lets the static_assert in the matching ctor fire: without a guide, deduction fails first with an
+// opaque "no matching function" error. NullDSpec is arbitrary; the ctor never compiles.
+template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+TensorAccessor(tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>)
+    -> TensorAccessor<tensor_accessor::NullDSpec>;
 
 template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
 TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t, uint32_t)
@@ -882,6 +977,26 @@ struct PageView {
     }
 };
 
+template <typename T>
+struct noc_traits_t;
+template <typename Accessor>
+struct ShardView;
+
+namespace tensor_accessor::detail {
+// ShardView<Accessor>::ResolvedShard (see there). Only ShardView makes one and only the NoC traits read it.
+template <typename Accessor>
+class ShardEndpoint {
+    friend struct ShardView<Accessor>;
+    friend struct ::noc_traits_t<ShardEndpoint>;
+    ShardEndpoint(uint64_t noc_addr, uint8_t noc) : noc_addr_(noc_addr), noc_(noc) {}
+    uint64_t noc_addr_;
+    uint8_t noc_;
+};
+}  // namespace tensor_accessor::detail
+
+// Addresses a sharded tensor by shard: `{.shard_id, .offset_bytes}` names a byte range inside shard shard_id, which may
+// be part of a page or span pages (a shard is contiguous on its core). For kernels built around shard ownership
+// (gathering from or scattering to the shards' cores); kernels that work in pages address the tensor by page id.
 template <typename Accessor>
 struct ShardView {
     const Accessor& accessor;
@@ -890,6 +1005,15 @@ struct ShardView {
     bool is_local_shard(uint32_t shard_id, uint8_t noc) const { return accessor.is_local_shard(shard_id, noc); }
     uint64_t get_noc_addr(uint32_t shard_id, uint32_t offset, uint8_t noc) const {
         return accessor.get_shard_noc_addr(shard_id, offset, noc);
+    }
+
+    // The shard's resolved NoC address, looked up once. Transfers take `{.offset_bytes}` into the shard.
+    // A kernel that moves many pieces of one shard pays the shard lookup once per shard instead of once per transfer.
+    // Valid only on the NoC it was looked up for.
+    using ResolvedShard = tensor_accessor::detail::ShardEndpoint<Accessor>;
+    // The lookup is in software: it runs once per shard, so there is nothing for the address generator to walk.
+    ResolvedShard shard(uint32_t shard_id, uint8_t noc) const {
+        return ResolvedShard(tensor_accessor::detail::TransferAccess::shard(accessor, shard_id, 0, noc), noc);
     }
 };
 

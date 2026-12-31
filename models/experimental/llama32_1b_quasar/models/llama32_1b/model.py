@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, List
 
@@ -84,6 +84,11 @@ class TransformerBlock1DConfig:
     decode_residual_memcfg: ttnn.MemoryConfig | None = None
     prefill_residual_memcfg: ttnn.MemoryConfig | None = None
     activation_dtype: ttnn.DataType | None = None
+
+
+# Share of each Quasar core's 4 MB L1 the two live [rows, dim] residual tensors of a prefill layer may take; the
+# rest stays free for the circular buffers of the ops in between.
+QUASAR_PREFILL_RESIDUAL_L1_BYTES_PER_CORE = 1024 * 1024
 
 
 class TransformerBlock1D(LightweightModule):
@@ -165,9 +170,10 @@ class TransformerBlock1D(LightweightModule):
             chunk_start_idx=chunk_start_idx,
             batch_size=batch_size,
         )
-        attn_out = ttnn.to_memory_config(attn_out, self.prefill_residual_memcfg)
+        attn_out = ttnn.to_memory_config(attn_out, ttnn.DRAM_MEMORY_CONFIG)
 
-        hidden_states = ttnn.add(residual, attn_out, memory_config=self.prefill_residual_memcfg)
+        residual_memcfg = self._prefill_residual_memcfg(x)
+        hidden_states = ttnn.add(residual, attn_out, memory_config=residual_memcfg)
         residual = hidden_states
         x.deallocate(True)
 
@@ -179,10 +185,20 @@ class TransformerBlock1D(LightweightModule):
         out = ttnn.add(
             residual,
             hidden_states,
-            memory_config=self.prefill_residual_memcfg,
+            memory_config=residual_memcfg,
             dtype=self.activation_dtype or ttnn.bfloat16,
         )
         return out
+
+    def _prefill_residual_memcfg(self, x: ttnn.Tensor) -> ttnn.MemoryConfig:
+        """The configured prefill residual placement; DRAM when it is L1 and the residual and the add output do not
+        fit the per-core L1 budget."""
+        if self.prefill_residual_memcfg.buffer_type != ttnn.BufferType.L1:
+            return self.prefill_residual_memcfg
+        grid = self.attention.config.mesh_device.compute_with_storage_grid_size()
+        live_bytes = 2 * math.prod(x.shape) * x.element_size()
+        fits = live_bytes <= grid.x * grid.y * QUASAR_PREFILL_RESIDUAL_L1_BYTES_PER_CORE
+        return self.prefill_residual_memcfg if fits else ttnn.DRAM_MEMORY_CONFIG
 
     def forward(
         self,
@@ -287,6 +303,28 @@ LLAMA32_1B_PERFORMANCE = Llama32_1BPrecisionConfig(
     mlp_w1_w3_dtype=ttnn.bfloat4_b,
     mlp_ff1_3_compute_kernel_cfg=_LOFI_COMPUTE_KERNEL_CFG,
 )
+
+
+def _quasar_precision(precision: Llama32_1BPrecisionConfig) -> Llama32_1BPrecisionConfig:
+    """Map the block-float dtypes of a recipe to formats Quasar has.
+
+    Quasar has no bf8_b / bf4_b (a Gen2 DFB rejects them, TT_FATAL); its block formats are MX. The matmul weights
+    become MXINT8 (8-bit mantissas sharing one scale per 32 values), which halves their DRAM reads against bf16; the
+    KV cache becomes bf16. A recipe without bf4_b w1 / w3 (``LLAMA32_1B_ACCURACY``) keeps w2 in bf16: with w2 in MXINT8
+    the model is less accurate than with bf8_b weights, because bf8_b shares its exponent over 16 values, not 32.
+    """
+    block_float = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+    bf16_fields = {"kv_cache_dtype"}
+    if precision.mlp_w1_w3_dtype != ttnn.bfloat4_b:
+        bf16_fields.add("mlp_w2_dtype")
+    return replace(
+        precision,
+        **{
+            f.name: ttnn.bfloat16 if f.name in bf16_fields else ttnn.mxint8
+            for f in fields(precision)
+            if getattr(precision, f.name) in block_float
+        },
+    )
 
 
 # =============================================================================
@@ -563,11 +601,13 @@ def _build_decoder_layer(
             # mcast does not post receiver DFB credits; repro: test_quasar_sharded_rmsnorm_mcast_fault.py).
             # decode_in_sharded=False + decode_out_sharded=False -> RMSNorm1D._decode_local_interleaved
             # (program_config=None, no mcast). Safe here because the decode residual is already
-            # DRAM-interleaved (decode_residual_memcfg=DRAM) and _all_gather_rmsnorm_tensor is a no-op on
+            # L1-interleaved (decode_residual_memcfg=L1) and _all_gather_rmsnorm_tensor is a no-op on
             # 1 device. The (unused) sharded program/memory configs are dropped.
             extra = {k: v for k, v in extra.items() if k not in ("decode_program_config", "decode_memory_config")}
             extra["decode_in_sharded"] = False
             extra["decode_out_sharded"] = False
+            # The prefill residual may be in L1; keep the norm output, the attention / MLP input, in DRAM.
+            extra["prefill_memory_config"] = ttnn.DRAM_MEMORY_CONFIG
         return RMSNorm1D.from_config(
             RMSNorm1DConfig(
                 weight=lw,
@@ -593,7 +633,9 @@ def _build_decoder_layer(
         ff_norm=ff_norm,
         feed_forward=mlp,
         decode_residual_memcfg=decode_residual_memcfg,
-        prefill_residual_memcfg=ttnn.DRAM_MEMORY_CONFIG,
+        # Quasar: keep the prefill residual stream in L1 when it fits, so the residual adds and the norms do not
+        # read and write it in DRAM.
+        prefill_residual_memcfg=ttnn.L1_MEMORY_CONFIG if is_quasar() else ttnn.DRAM_MEMORY_CONFIG,
         activation_dtype=None,
     )
 
@@ -751,28 +793,12 @@ class Llama32_1BTransformer1D(LightweightModule):
         ttnn.SetDefaultDevice(mesh_device)
         cache_path = Path(cache_dir) if cache_dir else None
         if is_quasar():
-            # Quasar HW does not support the legacy block-float formats bf8_b / bf4_b (it uses MX formats).
-            # A bf8_b/bf4_b tensor cannot live in a Quasar Gen2 DFB (is_data_format_supported == false ->
-            # TT_FATAL). Upload every block-float weight as bf16 (a supported format) for bring-up. Also
-            # bypass the LazyWeight cache: its key does not encode the dtype, so a cached bf8_b tensor would
-            # reload as bf8_b regardless of this override.
-            import dataclasses as _dc
-
-            _bf = (ttnn.bfloat8_b, ttnn.bfloat4_b)
-            _repl = {f.name: ttnn.bfloat16 for f in _dc.fields(precision) if getattr(precision, f.name, None) in _bf}
-            if _repl:
-                precision = _dc.replace(precision, **_repl)
-                logger.info(
-                    f"[quasar] block-float weight dtypes -> bf16 (bf8_b/bf4_b unsupported on Quasar): {sorted(_repl)}"
-                )
+            precision = _quasar_precision(precision)
+            logger.info(f"[quasar] precision: {precision}")
             if cache_path is not None:
-                # The LazyWeight cache key does not encode the dtype, so reusing the existing (bf8_b) cache
-                # would reload bf8_b and defeat the override. Give Quasar its OWN bf16 cache subdir instead
-                # of disabling the cache: the first run uploads fresh + caches the bf16 weights, later runs
-                # load them from cache (a fresh weight upload is ~70s on the functional sim, so caching
-                # matters). The bf8_b cache (WH/BH) is left untouched.
-                cache_path = cache_path / "quasar_bf16"
-                logger.info(f"[quasar] using Quasar bf16 weight cache subdir: {cache_path}")
+                # Quasar keeps its own weight cache subdir, apart from the WH/BH one.
+                cache_path = cache_path / "quasar_mx"
+                logger.info(f"[quasar] using Quasar weight cache subdir: {cache_path}")
         num_dev = mesh_device.get_num_devices()
         tt_ccl = get_tt_ccl(mesh_device) if num_dev > 1 else None
         topology = default_topology(mesh_device)
@@ -849,6 +875,8 @@ class Llama32_1BTransformer1D(LightweightModule):
         )
 
         wh = _resolve_llama32_1b_wh_tuning(num_dev=num_dev, max_batch_size=max_batch_size, mesh_device=mesh_device)
+        # Quasar: keep the decode residual stream in L1, so the residual adds do not read and write DRAM.
+        decode_residual_memcfg = ttnn.L1_MEMORY_CONFIG if wh.is_quasar else ttnn.DRAM_MEMORY_CONFIG
 
         layers: list[TransformerBlock1D] = [
             _build_decoder_layer(
@@ -866,7 +894,7 @@ class Llama32_1BTransformer1D(LightweightModule):
                 paged_max_blocks=max_num_blocks,
                 cache_path=cache_path,
                 wh=wh,
-                decode_residual_memcfg=ttnn.DRAM_MEMORY_CONFIG,
+                decode_residual_memcfg=decode_residual_memcfg,
             )
             for idx in range(n_layers)
         ]
@@ -885,7 +913,16 @@ class Llama32_1BTransformer1D(LightweightModule):
                 tt_ccl=tt_ccl,
                 # Quasar interleaved-decode: route the final RMSNorm off the sharded mcast path too
                 # (see _build_norm above / test_quasar_sharded_rmsnorm_mcast_fault.py).
-                **({"decode_in_sharded": False, "decode_out_sharded": False} if is_quasar() else {}),
+                # Prefill: the LM head input stays in DRAM when the residual is in L1.
+                **(
+                    {
+                        "decode_in_sharded": False,
+                        "decode_out_sharded": False,
+                        "prefill_memory_config": ttnn.DRAM_MEMORY_CONFIG,
+                    }
+                    if is_quasar()
+                    else {}
+                ),
             )
         )
 
@@ -900,6 +937,7 @@ class Llama32_1BTransformer1D(LightweightModule):
         del hf
 
         model = cls(mcfg, embedding, rope_setup, layers, final_norm, lm, mesh_device)
+        model.decode_residual_memcfg = decode_residual_memcfg
         if executor_mode:
             model.model_args = Llama32_1BExecutorRuntimeConfig(
                 n_layers=n_layers,
@@ -943,6 +981,8 @@ class Llama32_1BTransformer1D(LightweightModule):
             x = layer.decode_forward(x, current_pos, rot_mats, page_table)
             x = pcc_log.log_op(f"layer{i}.decode", x, self.mesh_device)
 
+        # Quasar: the LM head matmul rounds differently for an L1 input; keep the final norm input in DRAM.
+        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
         x = _all_gather_rmsnorm_tensor(self.norm, x, memory_config=self.norm.config.decode_memory_config)
         x = self.norm.decode_forward(x)
         x = pcc_log.log_op("norm.decode", x, self.mesh_device)

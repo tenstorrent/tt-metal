@@ -1,0 +1,19 @@
+---
+# Bake target dev on Ubuntu 22.04: the image the Merge Gate's Release-build
+# test jobs run in. Direct egress until the mirror covers its hosts (#1754).
+jobs:
+  - id: dev-image-2204
+    name: Dev image (Ubuntu 22.04)
+    description: Build the tt-metal dev image (bake target dev, Ubuntu 22.04) as a chain image
+    runs-on:
+      os: linux
+      arch: amd64
+    temporary-direct-egress: "#1754"
+    images:
+      resolve-tags: 14d
+      bake:
+        file: dockerfile/docker-bake.hcl
+        targets: [dev]
+        variables:
+          UBUNTU_VERSION: '22.04'
+          PYTHON_VERSION: '3.10'

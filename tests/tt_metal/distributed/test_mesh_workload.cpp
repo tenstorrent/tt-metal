@@ -5,12 +5,12 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -26,26 +26,26 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_constants.h>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include "env_lib.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include "common/env_lib.hpp"
 #include "gmock/gmock.h"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/runtime_args_data.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include "impl/buffers/semaphore.hpp"
 #include "impl/program/dispatch.hpp"
 #include "impl/program/program_impl.hpp"
@@ -54,7 +54,7 @@
 #include <tt_stl/span.hpp>
 #include "tests/tt_metal/distributed/utils.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <distributed/mesh_device_impl.hpp>
 
@@ -104,8 +104,8 @@ void initialize_dummy_kernels(Program& program, const CoreRangeSet& cr_set) {
     CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", cr_set, ComputeConfig{});
 }
 
-std::shared_ptr<Program> initialize_dummy_program(CoreCoord worker_grid_size) {
-    std::shared_ptr<Program> program = std::make_shared<Program>();
+std::shared_ptr<Program> initialize_dummy_program(distributed::MeshDevice& mesh_device, CoreCoord worker_grid_size) {
+    std::shared_ptr<Program> program = std::make_shared<Program>(CreateProgram(mesh_device));
     CoreRange cr = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
     CoreRangeSet cr_set({cr});
 
@@ -232,7 +232,7 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsEmptyWorkload) {
         ThrowsMessage<std::runtime_error>(HasSubstr("Cannot prepare a MeshWorkload that has no programs")));
 
     // The rejected call must leave the workload open, so the caller can add a program and retry.
-    Program program = CreateProgram();
+    Program program = CreateProgram(*this->mesh_device_);
     CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", CoreCoord{0, 0}, ComputeConfig{});
     EXPECT_NO_THROW(workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program)));
     EXPECT_NO_THROW(experimental::program_preparation::prepare(*mesh_device_, workload));
@@ -252,7 +252,7 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
     auto submeshes = mesh_device_->create_submeshes(*sub_shape);
     ASSERT_EQ(submeshes.size(), 2u);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*this->mesh_device_);
     CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", CoreCoord{0, 0}, ComputeConfig{});
     MeshWorkload workload;
     workload.add_program(MeshCoordinateRange(*sub_shape), std::move(program));
@@ -290,7 +290,7 @@ TEST_F(MeshWorkloadTest4x8, UnusedDeviceKernelConfigNotOverwritten) {
     const MeshCoordinate victim_coord(last_row, last_col);
     const MeshCoordinateRange victim_range(victim_coord, victim_coord);
     const MeshCoordinateRange other_devices(MeshCoordinate(0, 0), MeshCoordinate(last_row, last_col - 1));
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     auto* victim = mesh_device_->impl().get_device(victim_coord);
 
     // Program circular buffers start at the unreserved base and grow up, so the flags go just past the probe's.
@@ -344,7 +344,7 @@ TEST_F(MeshWorkloadTest4x8, UnusedDeviceKernelConfigNotOverwritten) {
 
     // Holds the victim's worker until the host releases it. Two kernels make it half the ring, so the filler that later
     // reuses that space covers only half of it and leaves room for the probe.
-    Program wait_program;
+    Program wait_program = CreateProgram(*this->mesh_device_);
     add_padded_kernel(
         wait_program,
         "tests/tt_metal/tt_metal/test_kernels/dataflow/wait_for_host_l1_write.cpp",
@@ -356,7 +356,7 @@ TEST_F(MeshWorkloadTest4x8, UnusedDeviceKernelConfigNotOverwritten) {
 
     // The probe is the workload whose config would land on the held worker's region: small enough to fit the freed
     // space without a wait of its own, and its circular buffer is the pattern the host looks for in L1.
-    Program probe_program;
+    Program probe_program = CreateProgram(*this->mesh_device_);
     initialize_dummy_circular_buffers(
         probe_program,
         core_set,
@@ -376,7 +376,7 @@ TEST_F(MeshWorkloadTest4x8, UnusedDeviceKernelConfigNotOverwritten) {
     // Fillers skip the victim and are half the held workload's size, so a few of them use up the ring.
     std::vector<MeshWorkload> fillers(max_fillers);
     for (uint32_t i = 0; i < max_fillers; i++) {
-        Program filler_program;
+        Program filler_program = CreateProgram(*this->mesh_device_);
         add_padded_kernel(filler_program, blank_kernel, DataMovementProcessor::RISCV_0, {i + 1});
         fillers[i].add_program(other_devices, std::move(filler_program));
     }
@@ -490,7 +490,7 @@ TEST_P(MeshWorkloadTestSuiteSubmeshFixture, QuiesceSubmeshesAllowsAlternatingWor
     auto& submesh = submeshes[submesh_index];
 
     // Single-core no-op program for submesh
-    Program submesh_program = CreateProgram();
+    Program submesh_program = CreateProgram(*this->mesh_device_);
     CoreCoord single_core = {0, 0};
     CreateKernel(
         submesh_program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", single_core, ComputeConfig{});
@@ -498,30 +498,30 @@ TEST_P(MeshWorkloadTestSuiteSubmeshFixture, QuiesceSubmeshesAllowsAlternatingWor
     submesh_workload.add_program(MeshCoordinateRange(submesh->shape()), std::move(submesh_program));
 
     // Single-core no-op program for parent mesh
-    Program parent_program = CreateProgram();
+    Program parent_program = CreateProgram(*this->mesh_device_);
     CreateKernel(
         parent_program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", single_core, ComputeConfig{});
     MeshWorkload parent_workload;
     parent_workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(parent_program));
 
     // 1) Run on submesh (non-blocking)
-    EnqueueMeshWorkload(submesh->mesh_command_queue(), submesh_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(submesh->mesh_command_queue(0), submesh_workload, /*blocking=*/false);
 
     // Enqueue a record event to ensure the last event ID is higher on the submesh than on the parent mesh.
-    submesh->mesh_command_queue().enqueue_record_event();
+    submesh->mesh_command_queue(0).enqueue_record_event();
 
     // 2) Quiesce all submeshes from the parent
     mesh_device_->quiesce_devices();
 
     // 3) Run on parent (non-blocking)
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), parent_workload, /*blocking=*/false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), parent_workload, /*blocking=*/false);
 
     // 4) Quiesce again
     mesh_device_->quiesce_devices();
 
     // 5) Run again on the same submesh (non-blocking) and finish to ensure completion
-    EnqueueMeshWorkload(submesh->mesh_command_queue(), submesh_workload, /*blocking=*/false);
-    Finish(submesh->mesh_command_queue());
+    EnqueueMeshWorkload(submesh->mesh_command_queue(0), submesh_workload, /*blocking=*/false);
+    Finish(submesh->mesh_command_queue(0));
 }
 
 INSTANTIATE_TEST_SUITE_P(QuiesceSubmeshIndex, MeshWorkloadTestSuiteSubmeshFixture, ::testing::Values(0, 1));
@@ -558,13 +558,13 @@ TEST_F(MeshWorkloadTestSuite, SubmeshAndParentAlternationRunsEveryProgramOnce) {
         mesh_device_.get());
     const uint32_t counter_addr = counters->address();
     EnqueueWriteMeshBuffer(
-        mesh_device_->mesh_command_queue(),
+        mesh_device_->mesh_command_queue(0),
         counters,
         std::vector<uint32_t>(num_cores * page_words, 0),
         /*blocking=*/true);
 
     auto make_counter_workload = [&](const MeshShape& shape) {
-        Program program = CreateProgram();
+        Program program = CreateProgram(*mesh_device_);
         CreateKernel(
             program,
             "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/local_counter_increment.cpp",
@@ -588,11 +588,11 @@ TEST_F(MeshWorkloadTestSuite, SubmeshAndParentAlternationRunsEveryProgramOnce) {
         const uint32_t runs = round + 1;
         runs_per_mesh += runs;
         for (uint32_t i = 0; i < runs; ++i) {
-            EnqueueMeshWorkload(submesh->mesh_command_queue(), submesh_workload, /*blocking=*/false);
+            EnqueueMeshWorkload(submesh->mesh_command_queue(0), submesh_workload, /*blocking=*/false);
         }
         mesh_device_->quiesce_devices();
         for (uint32_t i = 0; i < runs; ++i) {
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), parent_workload, /*blocking=*/false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), parent_workload, /*blocking=*/false);
         }
         mesh_device_->quiesce_devices();
     }
@@ -602,7 +602,7 @@ TEST_F(MeshWorkloadTestSuite, SubmeshAndParentAlternationRunsEveryProgramOnce) {
     for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
         const uint32_t expected = runs_per_mesh * (coord == submesh_coord ? 2 : 1);
         std::vector<uint32_t> pages;
-        ReadShard(mesh_device_->mesh_command_queue(), pages, counters, coord);
+        ReadShard(mesh_device_->mesh_command_queue(0), pages, counters, coord);
         ASSERT_EQ(pages.size(), num_cores * page_words);
         for (uint32_t i = 0; i < num_cores; ++i) {
             EXPECT_EQ(pages[i * page_words], expected) << "chip " << coord << " counter page " << i;
@@ -624,11 +624,15 @@ TEST_F(MeshWorkloadTestSuite, TestMeshWorkloadOnActiveEth) {
             if (mesh_device_->impl().is_local(device_coord)) {
                 IDevice* device = mesh_device_->impl().get_device(device_coord);
                 auto programs = utils::create_random_programs(
-                    1, mesh_device_->compute_with_storage_grid_size(), seed, device->get_active_ethernet_cores(true));
+                    *this->mesh_device_,
+                    1,
+                    mesh_device_->compute_with_storage_grid_size(),
+                    seed,
+                    device->get_active_ethernet_cores(true));
                 workload->add_program(MeshCoordinateRange(device_coord, device_coord), std::move(*programs[0]));
             }
         }
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         workloads.push_back(workload);
     }
     for (int i = 0; i < num_iters; i++) {
@@ -636,17 +640,20 @@ TEST_F(MeshWorkloadTestSuite, TestMeshWorkloadOnActiveEth) {
             log_info(tt::LogTest, "Run MeshWorkloads for iteration {}", i);
         }
         for (auto& workload : workloads) {
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         }
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 TEST_F(MeshWorkloadTestSuite, OverlappingProgramRanges) {
     MeshWorkload workload;
 
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        /*num_programs=*/2, mesh_device_->compute_with_storage_grid_size(), /*seed=*/0);
+        *this->mesh_device_,
+        /*num_programs=*/2,
+        mesh_device_->compute_with_storage_grid_size(),
+        /*seed=*/0);
     auto mesh_workload = MeshWorkload();
 
     MeshCoordinate zero_coord = MeshCoordinate::zero_coordinate(mesh_device_->shape().dims());
@@ -670,7 +677,7 @@ TEST_F(MeshWorkloadTest2x4, SimultaneousMeshWorkloads) {
     log_info(tt::LogTest, "Create MeshWorkloads with multiple programs each");
 
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
     std::vector<std::shared_ptr<MeshWorkload>> mesh_workloads = {};
 
     log_info(tt::LogTest, "Compile and load {} MeshWorkloads", num_programs);
@@ -687,11 +694,11 @@ TEST_F(MeshWorkloadTest2x4, SimultaneousMeshWorkloads) {
             random_workload->add_program(devices_0, std::move(*programs[i]));
             random_workload->add_program(devices_1, std::move(*programs[i + 1]));
         }
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
     programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
     for (int i = 0; i < num_programs; i += 4) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
         MeshCoordinateRange devices_0(MeshCoordinate{0, 0}, MeshCoordinate{1, 0});
@@ -702,11 +709,11 @@ TEST_F(MeshWorkloadTest2x4, SimultaneousMeshWorkloads) {
         random_workload->add_program(devices_1, std::move(*programs[i + 1]));
         random_workload->add_program(devices_2, std::move(*programs[i + 2]));
         random_workload->add_program(devices_3, std::move(*programs[i + 3]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
     programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_heterogeneous_programs, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_heterogeneous_programs, mesh_device_->compute_with_storage_grid_size(), seed);
     for (int i = 0; i < num_heterogeneous_programs; i += 8) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
         MeshCoordinateRange devices_0(MeshCoordinate{0, 0}, MeshCoordinate{0, 0});
@@ -726,7 +733,7 @@ TEST_F(MeshWorkloadTest2x4, SimultaneousMeshWorkloads) {
         random_workload->add_program(devices_5, std::move(*programs[i + 5]));
         random_workload->add_program(devices_6, std::move(*programs[i + 6]));
         random_workload->add_program(devices_7, std::move(*programs[i + 7]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
 
@@ -735,10 +742,10 @@ TEST_F(MeshWorkloadTest2x4, SimultaneousMeshWorkloads) {
             log_info(tt::LogTest, "Run MeshWorkloads for iteration {}", i);
         }
         for (auto& workload : mesh_workloads) {
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         }
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 // 4x8 benchmark: 32 unique programs on 32 devices (1:1 mapping)
@@ -749,7 +756,7 @@ TEST_F(MeshDeviceFixture4x8DispatchAgnostic, ParallelizationBenchmark) {
     constexpr uint32_t num_devices = 32;
 
     auto programs = tt::tt_metal::distributed::test::utils::create_benchmark_programs(
-        num_programs, mesh_device_->compute_with_storage_grid_size(), true);
+        *this->mesh_device_, num_programs, mesh_device_->compute_with_storage_grid_size(), true);
 
     std::vector<MeshCoordinateRange> devices;
     devices.reserve(num_devices);
@@ -763,9 +770,9 @@ TEST_F(MeshDeviceFixture4x8DispatchAgnostic, ParallelizationBenchmark) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
     auto t1 = std::chrono::steady_clock::now();
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
     auto t2 = std::chrono::steady_clock::now();
 
     auto enqueue_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -793,7 +800,7 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
     log_info(tt::LogTest, "Compile and load {} MeshWorkloads", 2 * (num_programs_0 + num_programs_1));
 
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs_0, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs_0, mesh_device_->compute_with_storage_grid_size(), seed);
 
     for (int i = 0; i < num_programs_0; i += 2) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
@@ -801,12 +808,12 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
         MeshCoordinateRange devices_1(MeshCoordinate{2, 0}, MeshCoordinate{3, 7});
         random_workload->add_program(devices_0, std::move(*programs[i]));
         random_workload->add_program(devices_1, std::move(*programs[i + 1]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
 
     programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs_0, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs_0, mesh_device_->compute_with_storage_grid_size(), seed);
 
     for (int i = 0; i < num_programs_0; i += 2) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
@@ -814,12 +821,12 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
         MeshCoordinateRange devices_1(MeshCoordinate{0, 4}, MeshCoordinate{3, 7});
         random_workload->add_program(devices_0, std::move(*programs[i]));
         random_workload->add_program(devices_1, std::move(*programs[i + 1]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
 
     programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs_1, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs_1, mesh_device_->compute_with_storage_grid_size(), seed);
 
     for (int i = 0; i < num_programs_1; i += 4) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
@@ -832,12 +839,12 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
         random_workload->add_program(devices_1, std::move(*programs[i + 1]));
         random_workload->add_program(devices_2, std::move(*programs[i + 2]));
         random_workload->add_program(devices_3, std::move(*programs[i + 3]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
 
     programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs_1, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs_1, mesh_device_->compute_with_storage_grid_size(), seed);
     for (int i = 0; i < num_programs_1; i += 8) {
         std::shared_ptr<MeshWorkload> random_workload = std::make_shared<MeshWorkload>();
         MeshCoordinateRange devices_0(MeshCoordinate{0, 0}, MeshCoordinate{3, 0});
@@ -857,7 +864,7 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
         random_workload->add_program(devices_5, std::move(*programs[i + 5]));
         random_workload->add_program(devices_6, std::move(*programs[i + 6]));
         random_workload->add_program(devices_7, std::move(*programs[i + 7]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
     for (int i = 0; i < num_iterations; i++) {
@@ -865,10 +872,10 @@ TEST_F(MeshWorkloadTest4x8, SimultaneousMeshWorkloads) {
             log_info(tt::LogTest, "Run MeshWorkloads for iteration {}", i);
         }
         for (auto& workload : mesh_workloads) {
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         }
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkload) {
@@ -880,7 +887,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkload) {
     srand(seed);
     log_info(tt::LogTest, "Create {} MeshWorkloads", num_programs);
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> gen_col(1, mesh_device_->num_cols());
     std::uniform_int_distribution<int> gen_row(1, mesh_device_->num_rows());
@@ -894,7 +901,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkload) {
         MeshCoordinateRange device_range(MeshCoordinate{0, 0}, MeshCoordinate{gen_row(rng) - 1, gen_col(rng) - 1});
         auto random_workload = std::make_shared<MeshWorkload>();
         random_workload->add_program(device_range, std::move(*programs[i]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
         mesh_workloads.push_back(random_workload);
     }
     for (int i = 0; i < num_iterations; i++) {
@@ -902,11 +909,11 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkload) {
             log_info(tt::LogTest, "Run MeshWorkloads for iteration {}", i);
         }
         for (auto& workload : mesh_workloads) {
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         }
     }
     log_info(tt::LogTest, "Calling Finish");
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 TEST_F(MeshWorkloadTestSuite, EltwiseBinaryMeshWorkload) {
@@ -937,15 +944,15 @@ TEST_F(MeshWorkloadTestSuite, EltwiseBinaryMeshWorkload) {
     for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
         for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
             EnqueueWriteMeshBuffer(
-                mesh_device_->mesh_command_queue(), src0_bufs[(col_idx * worker_grid_size.y) + row_idx], src0_vec);
+                mesh_device_->mesh_command_queue(0), src0_bufs[(col_idx * worker_grid_size.y) + row_idx], src0_vec);
             EnqueueWriteMeshBuffer(
-                mesh_device_->mesh_command_queue(), src1_bufs[(col_idx * worker_grid_size.y) + row_idx], src1_vec);
+                mesh_device_->mesh_command_queue(0), src1_bufs[(col_idx * worker_grid_size.y) + row_idx], src1_vec);
         }
     }
 
     // Run workload multiple times
     for (int i = 0; i < 1000; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
     }
 
     for (const auto& device_coord : MeshCoordinateRange(mesh_device_->shape())) {
@@ -953,7 +960,7 @@ TEST_F(MeshWorkloadTestSuite, EltwiseBinaryMeshWorkload) {
             for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
                 std::vector<bfloat16> dst_vec = {};
                 ReadShard(
-                    mesh_device_->mesh_command_queue(),
+                    mesh_device_->mesh_command_queue(0),
                     dst_vec,
                     output_bufs[(col_idx * worker_grid_size.y) + row_idx],
                     device_coord);
@@ -999,7 +1006,7 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSanity) {
     }
 
     // Create MeshWorkload
-    Program program = CreateProgram();
+    Program program = CreateProgram(*this->mesh_device_);
     auto full_grid = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
     auto reader_writer_kernel = CreateKernel(
         program,
@@ -1034,7 +1041,7 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSanity) {
             CreateCircularBuffer(program, curr_core, cb_src0_config);
         }
     }
-    auto program_1 = initialize_dummy_program(worker_grid_size);
+    auto program_1 = initialize_dummy_program(*this->mesh_device_, worker_grid_size);
     auto mesh_workload = MeshWorkload();
     MeshCoordinateRange devices_0(MeshCoordinate{0, 0}, MeshCoordinate{0, mesh_device_->num_cols() - 1});
     MeshCoordinateRange devices_1(MeshCoordinate{1, 0}, MeshCoordinate{1, mesh_device_->num_cols() - 1});
@@ -1046,7 +1053,7 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSanity) {
     for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
         for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
             EnqueueWriteMeshBuffer(
-                mesh_device_->mesh_command_queue(), input_buffers[(col_idx * worker_grid_size.y) + row_idx], src_vec);
+                mesh_device_->mesh_command_queue(0), input_buffers[(col_idx * worker_grid_size.y) + row_idx], src_vec);
         }
     }
 
@@ -1059,13 +1066,13 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSanity) {
                 rtas[core.x][core.y].at(4) = ((iter % 2) + 1) * add_factor;
             }
         }
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
         for (const auto& device_coord : devices_0) {
             for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
                 for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
                     std::vector<bfloat16> dst_vec = {};
                     ReadShard(
-                        mesh_device_->mesh_command_queue(),
+                        mesh_device_->mesh_command_queue(0),
                         dst_vec,
                         output_buffers[(col_idx * worker_grid_size.y) + row_idx],
                         device_coord);
@@ -1083,7 +1090,7 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSanity) {
 }
 
 TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
-    std::shared_ptr<Program> program = std::make_shared<Program>();
+    std::shared_ptr<Program> program = std::make_shared<Program>(CreateProgram(*this->mesh_device_));
     CoreCoord worker_grid_size = mesh_device_->compute_with_storage_grid_size();
     CoreRange cr = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
     CoreRangeSet cr_set({cr});
@@ -1116,8 +1123,8 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
     MeshCoordinateRange devices(mesh_device_->shape());
 
     mesh_workload.add_program(devices, std::move(*program));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
     verify_cb_config(mesh_device_, mesh_workload, cb_config_vector, cr_set);
     verify_cb_config_report(mesh_device_, cr_set, report_addr, cb_config_vector[updated_cb_index]);
 
@@ -1128,15 +1135,15 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
         const uint32_t cb_size = cb_config.num_pages * cb_config.page_size;
         UpdateCircularBufferTotalSize(mesh_workload.get_programs().at(devices), cb_handles[cb_id], cb_size);
     }
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
     verify_cb_config(mesh_device_, mesh_workload, updated_cb_config_vector, cr_set);
     verify_cb_config_report(mesh_device_, cr_set, report_addr, updated_cb_config_vector[updated_cb_index]);
 
     // Populate the trace command cache before updating page size so the update must refresh both command caches.
-    const MeshTraceId initial_trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue());
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(), initial_trace_id);
+    const MeshTraceId initial_trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), initial_trace_id);
     mesh_device_->release_mesh_trace(initial_trace_id);
 
     CBConfig& updated_cb_config = updated_cb_config_vector[updated_cb_index];
@@ -1146,17 +1153,17 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
     UpdateCircularBufferPageSize(
         workload_program, cb_handles[updated_cb_index], updated_cb_config.cb_id, updated_cb_config.page_size);
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
     verify_cb_config(mesh_device_, mesh_workload, updated_cb_config_vector, cr_set);
     verify_cb_config_report(mesh_device_, cr_set, report_addr, updated_cb_config);
 
-    const MeshTraceId updated_trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue());
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(), updated_trace_id);
+    const MeshTraceId updated_trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), updated_trace_id);
     clear_cb_config_report(mesh_device_, cr_set, report_addr);
-    mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(), updated_trace_id, false);
-    Finish(mesh_device_->mesh_command_queue());
+    mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), updated_trace_id, false);
+    Finish(mesh_device_->mesh_command_queue(0));
     verify_cb_config_report(mesh_device_, cr_set, report_addr, updated_cb_config);
     mesh_device_->release_mesh_trace(updated_trace_id);
 
@@ -1176,8 +1183,8 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
         // First dispatch refreshes the payload; the second reuses the unchanged generation.
         for (int repeat = 0; repeat < 2; ++repeat) {
             clear_cb_config_report(mesh_device_, cr_set, report_addr);
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-            Finish(mesh_device_->mesh_command_queue());
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+            Finish(mesh_device_->mesh_command_queue(0));
             verify_cb_config_report(mesh_device_, cr_set, report_addr, updated_cb_config, expected_address);
         }
     };
@@ -1251,7 +1258,7 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
 TEST_F(MeshWorkloadTestSuite, MeshWorkloadSemaphoreSanity) {
     auto worker_grid_size = mesh_device_->compute_with_storage_grid_size();
     auto full_grid = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
-    Program program;
+    Program program = CreateProgram(*this->mesh_device_);
     std::vector<uint32_t> expected_semaphore_values;
 
     for (uint32_t sem = 0; sem < NUM_SEMAPHORES; sem++) {
@@ -1261,8 +1268,8 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSemaphoreSanity) {
     auto mesh_workload = MeshWorkload();
     MeshCoordinateRange devices(mesh_device_->shape());
     mesh_workload.add_program(devices, std::move(program));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
 
     for (auto* const device : mesh_device_->impl().get_devices()) {
         validate_sems(mesh_device_, device, full_grid, mesh_workload, expected_semaphore_values);
@@ -1275,8 +1282,8 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSemaphoreDifferentPrograms) {
     }
     auto worker_grid_size = mesh_device_->compute_with_storage_grid_size();
     auto full_grid = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
-    Program program0;
-    Program program1;
+    Program program0 = CreateProgram(*this->mesh_device_);
+    Program program1 = CreateProgram(*this->mesh_device_);
     std::vector<uint32_t> expected_semaphore_values_0;
     std::vector<uint32_t> expected_semaphore_values_1;
 
@@ -1295,8 +1302,8 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadSemaphoreDifferentPrograms) {
 
     mesh_workload.add_program(devices_0, std::move(program0));
     mesh_workload.add_program(devices_1, std::move(program1));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
 
     for (const auto& device_coord : devices_0) {
         if (!mesh_device_->impl().is_local(device_coord)) {
@@ -1328,7 +1335,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkloadMultiThread) {
     for (int thread_idx = 0; thread_idx < 2; thread_idx += 1) {
         threads.push_back(std::thread([&, thread_idx]() {
             auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-                num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
+                *this->mesh_device_, num_programs, mesh_device_->compute_with_storage_grid_size(), seed);
             std::mt19937 rng(seed);
             std::uniform_int_distribution<int> gen_col(1, mesh_device_->num_cols());
             std::uniform_int_distribution<int> gen_row(1, mesh_device_->num_rows());
@@ -1343,7 +1350,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkloadMultiThread) {
                     MeshCoordinate{0, 0}, MeshCoordinate{gen_row(rng) - 1, gen_col(rng) - 1});
                 auto random_workload = std::make_shared<MeshWorkload>();
                 random_workload->add_program(device_range, std::move(*programs[i]));
-                EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *random_workload, false);
+                EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *random_workload, false);
                 mesh_workloads.push_back(random_workload);
             }
             for (int i = 0; i < num_iterations; i++) {
@@ -1351,7 +1358,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkloadMultiThread) {
                     log_info(tt::LogTest, "Run MeshWorkloads thread {} for iteration {}", thread_idx, i);
                 }
                 for (auto& workload : mesh_workloads) {
-                    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+                    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
                 }
             }
         }));
@@ -1361,7 +1368,7 @@ TEST_F(MeshWorkloadTestSuite, RandomizedMeshWorkloadMultiThread) {
     }
 
     log_info(tt::LogTest, "Calling Finish");
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 }  // namespace

@@ -4,14 +4,14 @@
 
 #pragma once
 
-#include <cstddef>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <hal_types.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 
 namespace tt::tt_metal::allocator {
 
@@ -33,6 +33,11 @@ public:
     DeviceAddr align(DeviceAddr address) const {
         DeviceAddr factor = (address + alignment_ - 1) / alignment_;
         return factor * alignment_;
+    }
+
+    // Bytes a request of size_bytes reserves: at least the minimum allocation size, rounded up to the alignment.
+    DeviceAddr allocation_size(DeviceAddr size_bytes) const {
+        return this->align(std::max(size_bytes, min_allocation_size_));
     }
 
     DeviceAddr max_size_bytes() const { return max_size_bytes_; }

@@ -4,17 +4,22 @@
 
 #pragma once
 
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/float8.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
 #include <vector>
+
+namespace tt::tt_metal {
+class HostTensor;
+class MeshTensor;
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::tensor_impl {
 
@@ -35,11 +40,20 @@ struct LocalHostShard {
 struct LocalHostShards {
     ttsl::SmallVector<LocalHostShard> shards;
     size_t size_bytes = 0;
+    size_t max_shard_bytes = 0;
 };
 
 // Host presence does not imply destination ownership on a mesh shared by multiple processes.
 LocalHostShards select_local_host_shards(
     const DistributedHostBuffer& host_buffer, const distributed::MeshDevice& mesh_device);
+
+/// Throws unless `host_tensor` has the logical shape, dtype, page config and padded shape of `device_tensor`, which a
+/// write into the device tensor's buffer requires.
+void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor);
+
+/// Re-encodes `tensor` with `spec`, which has the same logical shape but other padding, such as the padding a memory
+/// config adds when the tensor is written to a device.
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec);
 
 // Converts logical data into physical data based on tensor spec
 // - Logical data: Flat container of row major data corresponding to some ND logical shape
@@ -94,6 +108,8 @@ std::vector<T> to_tile_major_layout(const Shape2D& shape, const Tile& tile, ttsl
 // Empty structs to facilitate Tensor template logic.
 struct bfloat4_b {};
 struct bfloat8_b {};
+// One tag for all MX formats (packed MX tiles); the concrete format comes from the runtime DataType.
+struct mx_tiles {};
 
 // Utility to convert runtime DataType to compile-time constant and dispatch the function call
 template <typename Func, typename... Args>
@@ -118,6 +134,15 @@ auto dispatch(DataType dtype, Func&& func, Args&&... args) {
             return (std::forward<Func>(func)).template operator()<bfloat4_b>(std::forward<Args>(args)...);
         case DataType::FP8_E4M3:
             return (std::forward<Func>(func)).template operator()<float8_e4m3>(std::forward<Args>(args)...);
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2:
+            return (std::forward<Func>(func)).template operator()<mx_tiles>(std::forward<Args>(args)...);
         default: TT_THROW("Unsupported data type");
     }
 }

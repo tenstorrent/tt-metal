@@ -24,16 +24,21 @@ provides an init.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM, round_to_dest_width
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import format_dict
 from helpers.param_config import input_output_formats, parametrize
+from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import CLAMPED_SILU_PARAMS, TILE_COUNT
-from helpers.utils import passed_test
+from helpers.test_variant_parameters import (
+    CLAMPED_SILU_PARAMS,
+    CLAMPED_SILU_RUNTIME_SCALARS,
+    LOOP_FACTOR,
+    TILE_COUNT,
+)
+from helpers.utils import passed_test, result_tensor
 
 # Same format in and out, as these are activations applied in place on Pack.
 FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True)
@@ -110,13 +115,19 @@ def _clamped_silu_golden(x, op, scalar0, scalar1, dest_acc):
     return round_to_dest_width(y, dest_acc)
 
 
-def _valid_dest_acc(formats):
-    if formats.input.is_32_bit():
-        return [DestAccumulation.Yes]
-    return get_valid_dest_accumulation_modes(formats)
-
-
-def _run(formats, dest_acc, op, scalars, input_range):
+def _run(
+    formats,
+    dest_acc,
+    op,
+    scalars,
+    input_range,
+    *,
+    runtime_scalars=False,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
     scalar0, scalar1 = scalars
 
     low, high = input_range
@@ -130,38 +141,52 @@ def _run(formats, dest_acc, op, scalars, input_range):
 
     golden = _clamped_silu_golden(src_A, op, scalar0, scalar1, dest_acc)
 
-    configuration = TestConfig(
-        "sources/sfpu_clamped_silu_test.cpp",
-        formats,
-        templates=[
-            CLAMPED_SILU_PARAMS(clamped_silu_op=op, scalar0=scalar0, scalar1=scalar1),
-        ],
-        runtimes=[
-            TILE_COUNT(1),
-        ],
-        variant_stimuli=StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=1,
-            tile_count_B=1,
-            tile_count_res=1,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        test_config_kwargs=dict(
+            test_name="sources/sfpu_clamped_silu_test.cpp",
+            formats=formats,
+            templates=[
+                LOOP_FACTOR(1),
+                CLAMPED_SILU_PARAMS(
+                    clamped_silu_op=op,
+                    clamped_silu_scalar0=scalar0,
+                    clamped_silu_scalar1=scalar1,
+                ),
+            ]
+            + ([CLAMPED_SILU_RUNTIME_SCALARS()] if runtime_scalars else []),
+            runtimes=[
+                TILE_COUNT(1),
+            ],
+            variant_stimuli=StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=1,
+                tile_count_B=1,
+                tile_count_res=1,
+            ),
+            dest_acc=dest_acc,
+            unpack_to_dest=formats.input_format.is_32_bit(),
         ),
-        dest_acc=dest_acc,
-        unpack_to_dest=formats.input_format.is_32_bit(),
     )
+    if is_perf:
+        return
 
-    res_from_L1 = configuration.run().result
-    res = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
+    res_from_L1 = outcome.result
+    res = result_tensor(res_from_L1, formats.output_format)
     return res.to(torch.float32), golden, src_A.to(torch.float32)
 
 
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=lambda formats: _valid_dest_acc(formats),
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     op=ALL_OPS,
     scalars=lambda op: _op_scalars(op),
     input_range=lambda op: _op_ranges(op),
@@ -213,3 +238,45 @@ def test_sfpu_clamped_silu(formats, dest_acc, op, scalars, input_range):
                 f"must stay on x * sigmoid(alpha * x), got "
                 f"{res[below][:4].tolist()} against {expected[:4].tolist()}"
             )
+
+
+# (op, (limit, alpha), input range) cells the sweep above leaves out. 7.3 has more mantissa
+# bits than bf16 holds, so its limit takes two loads. The last three keep |alpha * x| small
+# on a large negative x, where the result is x times an ordinary sigmoid value.
+SCALAR_CASES = [
+    (GATE, (7.3, 1.702), (-10.0, 10.0)),
+    (GATE, (7.0, -1.702), (-10.0, 10.0)),
+    (GATE, (7.3, -1.702), (-10.0, 10.0)),
+    (GATE, (7.0, 0.0), (-1e30, -1e29)),
+    (GATE, (7.0, 1e-30), (-1e30, -1e29)),
+    (GATE, (7.0, -1e-30), (-1e30, -1e29)),
+    (UP, (7.3, 1.0), (-10.0, 10.0)),
+    (CLAMP_ONLY, (7.3, 1.0), (-10.0, 10.0)),
+]
+
+
+# Measured on a p150b: at most 2.9e-7 for Float32 and 7.8e-3, one bf16 step, for Float16_b.
+SCALAR_RTOL = {DataFormat.Float32: 1e-6, DataFormat.Float16_b: 1e-2}
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
+    case=SCALAR_CASES,
+    runtime_scalars=[False, True],
+)
+def test_sfpu_clamped_silu_scalars(formats, dest_acc, case, runtime_scalars):
+    op, scalars, input_range = case
+    res, golden, _ = _run(
+        formats, dest_acc, op, scalars, input_range, runtime_scalars=runtime_scalars
+    )
+
+    rtol = SCALAR_RTOL[formats.output_format]
+    zero = golden == 0
+    assert bool((res[zero] == 0).all()), f"{op} {scalars}: x = 0 must give 0"
+    rel = ((res - golden)[~zero] / golden[~zero]).abs().max().item()
+    assert rel <= rtol, (
+        f"{op} {scalars}: max relative error {rel} over x in {input_range} "
+        f"exceeds {rtol}"
+    )

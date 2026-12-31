@@ -1,0 +1,128 @@
+Real logs the unit tests parse, cut to the lines they need. Runs live on /data/mbezulj.
+The NOC integrity logs come from tests/didt/test_noc_integrity.py and the C++ test tests/didt/noc_eth, which the tool
+tools/diagnostics/noc_integrity replaced; it prints the same lines (the C++ ones with tt-logger's prefix).
+
+crash_triage_chip5.csv
+  didt-nd/20261126_0935_bh-glx-120-c02u08_d9006726d27_mcast-ack-duty-triage-50/chips/chip5/crash_triage.csv
+  (dump_op_mesh.py and dump_running_operations.py sections, lines 1-8): a per-chip child with TT_VISIBLE_DEVICES=5
+  that triage calls Device 0, T1:N6, hung in MatmulDeviceOperation on 120 cores. 31 other chips ran at once, each
+  with its own inspector port and log path.
+
+crash_triage_hang.csv
+  galaxy-workload-deployment-test/LOG_2026_11_21_13_27_bh-glx-110-a06u02_734b76a2caa/matmul/minimal/crash_triage_01.csv
+  (dump_op_mesh.py and dump_running_operations.py sections, lines 1-16). Device 27 = T3:N4 hung in
+  MinimalMatmulDeviceOperation on 120 cores. Cells hold literal \n, quoted cells hold commas.
+
+nd_report.txt
+  NOT real: built from the f-strings in tt_py_test_utils_common/op_test_base.py (log_nd_cores, log_nd_core_summary),
+  in loguru's real line format. Only test_steps.py uses it, for a two-device ND (devices 19 and 26 fail, 18 passes);
+  no real run has more than one ND device yet. Parser tests use the real nd_*.log below.
+
+chips_c10u08.json
+  didt_runner_runs/LOG_2026_11_26_12_00_bh-glx-110-c10u08_b45441987a7/status.json chips[]: the host the nd_*.log
+  excerpts below ran on.
+
+nd_minimal_dev16.txt
+  didt_runner_runs/LOG_2026_11_26_12_00_bh-glx-110-c10u08_b45441987a7/nd/minimal/log lines 65750-65797, 66073-66075:
+  last iteration, 32 Chip map lines, ND report, ND summary of device 16 (2/20 checks, 24 cores, 8 core lines).
+
+nd_duty_dev16.txt
+  didt_runner_runs/LOG_2026_11_26_12_00_bh-glx-110-c10u08_b45441987a7/nd/duty-cycle-bursty-5/log lines 66-68,
+  248-250, 1288-1335, 1597-1599: Starting iterations, iterations 0 and 9 (loop 99.350 s), a per-check
+  "ND device 16 [...] pattern:" line, Chip map, ND summary of device 16 (3/10 checks, 108 cores).
+
+nd_write_ack_chip16.txt
+  didt_runner_runs/LOG_2026_11_26_12_33_bh-glx-110-c10u08_1fd640a5450/nd/mcast-ack-duty/chips/chip16/pytest.log
+  lines 79-80, 455-471, 687-688: a child run with TT_VISIBLE_DEVICES=16 that logs its chip as device 0
+  (3/10 checks, whole grid; loop 92.455 s).
+
+nd_pass_duty.txt
+  didt_runner_runs/repeat_nd_20261126_1501_bh-glx-110-c10u08/r2/duty/log lines 66-68, 1046-1082, 1123: a passing run,
+  Chip map lines and "ND report: 0 of 32", no summary (loop 96.517 s).
+
+iteration_loop.txt
+  didt_runner_runs/LOG_2026_11_26_12_00_bh-glx-110-c10u08_b45441987a7/nd/minimal/log: the "Starting iterations" line,
+  iterations 0, 1, 998, 999, and a traceback source line that also contains "Iteration =" (must not count).
+
+l1_ecc_minimal_k15u02.txt
+  yyz2 bh-glx-803-k15u02: didt_runner_runs_pr67629/LOG_2026_11_27_19_41_bh-glx-803-k15u02_7ff002c4f73/nd/minimal/log
+  lines 56, 327-330, 353-357, 373: metal's TT_THROW line, the E block and the short summary of an L1 double-bit error
+  halt on chip 9 core 11-7. The FAILED line itself carries only "TT_THROW @ <file>:101: tt::exception".
+
+l1_ecc_core_sweep_k15u02.txt
+  same run, nd/core-sweep/log lines 30-31, 41-43: the same chip 9 halt inside the sweep, which skips that window and
+  passes.
+
+probe_error_chip0_a08u14.txt
+  didt_runner_runs/pr67629_20261127_2303/LOG_2026_11_27_22_03_bh-glx-110-a08u14_7ff002c4f73/nd/mcast-ack/chips/chip0/
+  pytest.log lines 198, 205-207: a setup error every one of the 32 chips' children hit before touching a device.
+vf_sweep_c10u08.txt
+  bh-glx-110-c10u08, 2026-11-29, one chip (TT_VISIBLE_DEVICES=12, 0000:45:00.0), commit 7ff002c4f73:
+  test_minimal_matmul[blackhole-bf16_HiFi2-1chips] --didt-workload-iterations=100 --determinism-check-interval=50
+  --didt-vf-sweep=800,1350 --sweep-iterations=100 --enable-vdd-offsets; the VF sweep / summary lines and the pytest
+  summary (grep "VF sweep|MHz VDD|passed in|failed in"). No ND: tests with ND edit only the k in "ND k/n".
+gtest_l1_ecc_k15u02.json
+  bh-glx-803-k15u02, 2026-11-29 03:55, commit daf966039cb, didt_runner weekly maxutil:all-devices gtest.json: the test
+  entry with its failure text as written (backtrace cut after its first frame).
+config_every_kind.json
+  tests/didt/runner_configs/install.json at 7ff002c4f73, unchanged: every runner, check and fallback kind but vf_sweep
+  (run-to-run, core-sweep, mcast-ack-duty, pin_core). install has since become a copy of weekly.
+vf_sweep_mesh_c10u14.txt
+  bh-glx-110-c10u14, 2026-12-01, the full mesh with the simulated (5,3) push fault on every chip, PR head 7ff002c4f73
+  plus the working tree: runs/e2e3/LOG_2026_12_01_20_13_bh-glx-110-c10u14_7ff002c4f73/nd/minimal_vf_sweep/sweep/log,
+  test_minimal_matmul[galaxy] --didt-vf-sweep=800,1350 --sweep-iterations=20 --vf-sweep-devices=0,...,31 (every
+  device had ND). grep -E "VF sweep: step|VF sweep summary|MHz VDD \+ *[0-9]+ mV (all|dev)|failed in|passed in".
+
+noc_link_report_qbge20.txt
+  bh-qbge-20 (QuietBox, 2x p300c) /localdev/avelickov/noc-runs/20261207-140512-pra/inject-dram-txns.log lines 594-662:
+  tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns] on chip 0 alone, 20 passes, a check
+  every 5, with a test-only fault (NOC_TEST_INJECT_TXN=6 NOC_TEST_INJECT_DEST=65535-3: vc 2, linked, 2048 B into DRAM
+  bank 3). The last check's FAILURE SUMMARY (pass 20), Chip map, ND summary (5/5 checks), NOC link report, verdict.
+
+noc_link_report_all_fail_qbge20.txt
+  The same run dir, inject-all-tensix.log lines 5131-5150 and 5171-5173: [blackhole-1chips-tensix] with
+  NOC_TEST_INJECT_TXN=2 on every destination, so every pair fails: kinds, no endpoint lines.
+
+vf_sweep_noc_qbge20.txt
+  The same run dir, sweep-inject.log lines 692-743: [blackhole-1chips-eth_txns] with --didt-vf-sweep=800,1200
+  --sweep-iterations=10 --determinism-check-interval=5 and the eth_txns fault above: 3 checks per point (passes 0, 5
+  and 9 of each), the sweep summary, ND summary (6/6 checks) and the NOC link report.
+
+noc_hang_vf_sweep_qbge20.txt
+  The same run dir, sweep-wedge.log lines 35-59: [blackhole-1chips-tensix] with --didt-vf-sweep=1200
+  --sweep-iterations=5 --determinism-check-interval=5 and NOC_TEST_WAIT_S=0.2, so the launch watchdog names chip 0
+  wedged in step 1/1. The test's hang lines, the early summary (0 checks at the hung point), the forces released.
+
+noc_link_report_k15u08.txt
+  yyz2 bh-glx-803-k15u08 (known NOC faults, SYS-5493), 6eb179b6528 with the endpoint lines for 2 or more failing pairs:
+  /home/local-syseng/avelickov/runs/LOG_2026_12_08_12_42_bh-glx-803-k15u08_6eb179b6528/nd/noc-integrity-tensix/log
+  lines 5562-5577, 5612-5647, 5680-5691 and 6005-6007, the DIDT runner's nd:noc-integrity-tensix (install config), no
+  injected fault. Chips 2, 8 and 18 fail on NOC1 from 2 of the 4 Tensix corners into one Ethernet tile each, which the
+  other 2 corners reach without a failure. The last check's FAILURE SUMMARY (pass 20), Chip map, ND summary (5/5
+  checks), NOC link report, verdict.
+
+noc_mcast_link_report_qbge20.txt
+  bh-qbge-20 (QuietBox, 2x p300c) /localdev/avelickov/noc-runs/20261208-161540-mc/inject-loopback-2-2.log, the FAILURE
+  SUMMARY, Chip map, ND summary, NOC link report and verdict: tests/didt/test_noc_integrity.py::test_noc_integrity
+  [blackhole-1chips-tensix_mcast] on chip 0 alone, 1 pass, with a test-only fault on one multicast type
+  (NOC_TEST_INJECT_TXN=22: vc 4, loopback, linked, 2048 B) into core 2-2.
+
+Trailing spaces are stripped from the qbge20 and k15u08 files (pre-commit trailing-whitespace).
+
+noc_link_report_tool_qbge20.txt, gtest_noc_tool_qbge20.json
+  bh-qbge-20 (QuietBox, 2x p300c) /localdev/avelickov/diag-tool/runs/r1/chip0/tensix-uni-tool-one.log lines 69-135 and
+  its JSON report: the NOC integrity tool (tools/diagnostics/noc_integrity NocIntegrity.FromTensixUnicast, the local
+  branch's 92a2608cb43) on chip 0 alone, 1 pass, with a test-only fault (NOC_TEST_INJECT_TXN=6
+  NOC_TEST_INJECT_DEST=65535-3: vc 2, linked, 2048 B into DRAM bank 3): the last 8 failure lines, FAILURE SUMMARY,
+  Chip map, ND report and summary, NOC link report, gtest's verdict. Trailing spaces stripped.
+
+noc_link_report_cpp_k15u02.txt, gtest_noc_eth_k15u02.json
+  bh-glx-803-k15u02, ~/avelickov/eth-cpp/runs/LOG_2026_12_10_18_48_bh-glx-803-k15u02_0afe23148f8/nd/noc-integrity-eth-cpp:
+  log lines 110-152 and its gtest.json. The C++ NOC test (tests/didt/noc_eth NocEth.Eth, run as a gtest step next to
+  the Python one) on chip 9's L1 defect (Tensix 11-7, SYS-5574): 32 Chip map lines, ND report and summary, NOC link
+  report. Trailing spaces stripped.
+
+noc_hang_cpp_qbge20.txt
+  bh-qbge-20, /localdev/avelickov/eth-cpp/par/hang2-eth_txns-chip0.cpp.log lines 31-45: NocEth.EthTxns on chip 0
+  alone with NOC_TEST_WAIT_S=0.06, so the wait for the first launch times out: the timed-out line, one NOC hang line
+  per source, the wedged-chips line and the exit line.

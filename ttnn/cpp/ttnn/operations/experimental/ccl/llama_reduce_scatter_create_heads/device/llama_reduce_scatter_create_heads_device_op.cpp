@@ -12,7 +12,7 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::operations::experimental::ccl {
 void LlamaReduceScatterCreateHeadsDeviceOperation::validate_on_program_cache_miss(
@@ -26,6 +26,7 @@ void LlamaReduceScatterCreateHeadsDeviceOperation::validate_on_program_cache_mis
         "ring_devices must be 4 or 2, got {}",
         attributes.ring_devices);
     TT_FATAL(attributes.cross_device_semaphore.has_value(), "Cross device semaphore is not present");
+    TT_FATAL(attributes.num_links > 0, "num_links must be greater than 0");
 
     TT_FATAL(input_tensor.shard_spec().has_value(), "input_tensor must have a shard spec");
     TT_FATAL(
@@ -187,8 +188,13 @@ tt::tt_metal::operation::Hash LlamaReduceScatterCreateHeadsDeviceOperation::comp
         attributes.topology,
         attributes.use_noc1_only,
         attributes.use_optimal_ccl_for_llama,
-        tensor_args.input_tensor.dtype(),
-        tensor_args.input_tensor.memory_config(),
+        // qkv_memory_config sets the Q/K/V_OUTPUT_CORE_XY defines; subdevice_id picks the worker cores.
+        attributes.qkv_memory_config,
+        attributes.subdevice_id,
+        // The input's logical shape sets input_block_size and ncores_input, which size CBs and CTAs and pick
+        // the SCHEDULE define; the packet buffer's shard grid selects the packet-worker cores.
+        tensor_args.input_tensor.tensor_spec(),
+        tensor_args.intermediate_packet_buffer.tensor_spec(),
         tensor_args.input_tensor.device()->id());
 }
 

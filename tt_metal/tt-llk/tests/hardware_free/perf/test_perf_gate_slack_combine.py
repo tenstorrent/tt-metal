@@ -11,6 +11,7 @@ import sys
 _PERF = pathlib.Path(__file__).parents[3] / "perf"
 sys.path.insert(0, str(_PERF))
 from gate_slack_combine import build_text, main, threshold_for
+from gate_slack_notify import main as notify_main
 
 _ROW = {
     "marker": "TILE_LOOP",
@@ -86,6 +87,28 @@ def test_a_point_absent_on_the_other_arch_adds_no_line(tmp_path):
     assert "same point on" not in build_text(parts, points)
 
 
+def test_a_regression_posts_one_line_per_arch_and_the_rest_in_the_thread(
+    tmp_path, monkeypatch
+):
+    parts = [_part("blackhole", "regressed", [_ROW]), _part("wormhole", "clean")]
+    _run(tmp_path, monkeypatch, parts)
+    payload = json.loads((tmp_path / "payload.json").read_text())
+    assert "*Blackhole* · L1_TO_L1: :rotating_light: regression" in payload["text"]
+    assert "*Wormhole* · L1_TO_L1: :white_check_mark:" in payload["text"]
+    assert "Reproduce" not in payload["text"] and "Reproduce" in payload["thread"]
+
+
+def test_a_pass_or_skip_has_no_thread(tmp_path, monkeypatch):
+    _run(
+        tmp_path,
+        monkeypatch,
+        [_part("blackhole", "clean")],
+        "--expect",
+        "blackhole,wormhole",
+    )
+    assert "thread" not in json.loads((tmp_path / "payload.json").read_text())
+
+
 def test_a_module_threshold_overrides_the_arch_threshold():
     ctx = _ctx("wormhole")
     assert threshold_for(ctx, "perf_matmul") == 0.25
@@ -102,7 +125,11 @@ def _run(tmp_path, monkeypatch, parts, *extra):
         args += ["--part", str(path)]
     out = tmp_path / "payload.json"
     main([*args, *extra, "--channel", "C0TEST", "--out", str(out)])
-    return json.loads(out.read_text())["text"], output.read_text()
+    payload = json.loads(out.read_text())
+    return (
+        "\n\n".join(filter(None, (payload["text"], payload.get("thread")))),
+        output.read_text(),
+    )
 
 
 def test_two_passes_do_not_post(tmp_path, monkeypatch):
@@ -126,3 +153,31 @@ def test_no_part_at_all_still_posts_a_skip(tmp_path, monkeypatch):
     main(["--expect", "blackhole", "--channel", "C", "--out", str(out)])
     assert "should_post=true" in output.read_text()
     assert "*Blackhole*" in json.loads(out.read_text())["text"]
+
+
+def test_the_merge_gate_post_states_the_rule_of_a_regressed_arch(tmp_path, monkeypatch):
+    regressions = tmp_path / "regressions.csv"
+    with open(regressions, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(_ROW))
+        writer.writeheader()
+        writer.writerow(_ROW)
+    flag = tmp_path / "have_baseline.txt"
+    flag.write_text("true")
+    part = tmp_path / "part.json"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "notify.txt"))
+    notify_main(
+        [
+            *("--have-baseline", str(flag), "--report", str(flag)),
+            *("--exit-code", "1", "--regressions", str(regressions)),
+            *("--arch", "wormhole", "--threshold", "0.025", "--min-cycles", "30"),
+            *("--module-thresholds", "perf_matmul=0.25", "--part-out", str(part)),
+            *("--channel", "C0TEST", "--out", str(tmp_path / "notify.json")),
+        ]
+    )
+    parts = [json.loads(part.read_text())]
+    text, _ = _run(tmp_path, monkeypatch, parts, "--expect", "blackhole,wormhole")
+    assert text.count("Threshold:") == 1
+    assert (
+        ": :rotating_light: regression\n_Threshold: a point regresses when it is "
+        "slower by more than 2.5% and by more than 30 cycles, except perf_matmul 25%._"
+    ) in text

@@ -9,8 +9,8 @@
 #include <optional>
 #include <string>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <cstdint>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/data_movement/bcast/bcast_types.hpp"
@@ -20,7 +20,6 @@
 namespace ttnn::prim {
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 using namespace tt::constants;
 
 ttnn::device_operation::ProgramArtifacts BcastMultiCoreHWProgramFactory::create_program_artifacts(
@@ -92,7 +91,7 @@ ttnn::device_operation::ProgramArtifacts BcastMultiCoreHWProgramFactory::create_
     }
 
     // Legacy CB (c_0 / c_16) sizing: the HW factory used tt::tile_size directly for the page size in both
-    // interleaved and sharded configs (unlike the ShardedH factory's round_up_to_mul32) — preserved verbatim.
+    // interleaved and sharded configs (unlike the ShardedH factory's tt::round_up(..., 32)) — preserved verbatim.
     const std::uint32_t num_input_tiles_cb0 = src0_sharded ? num_tiles_per_shard : num_input_tiles;
     const std::uint32_t num_output_tiles = output_sharded ? num_tiles_per_shard : 2;
 
@@ -214,7 +213,7 @@ ttnn::device_operation::ProgramArtifacts BcastMultiCoreHWProgramFactory::create_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};  // legacy ComputeConfigDescriptor{} defaults
+    ComputeHardwareConfig compute_hw = make_bcast_compute_hw_config(a, b, output, IN0, IN1);
     KernelSpec compute{
         .unique_id = COMPUTE,
         // Rung-2 fork of the lent bcast_hw.cpp compute kernel (rotate_half still binds the legacy original).

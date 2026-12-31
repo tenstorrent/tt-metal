@@ -23,10 +23,10 @@ In terms of DRAM buffers, We just need a new buffer for a 2nd source, because we
 ```cpp
 constexpr int device_id = 0;
 auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 distributed::MeshWorkload workload;
 auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram();
+Program program = CreateProgram(*mesh_device);
 constexpr CoreCoord core = {0, 0};
 ```
 

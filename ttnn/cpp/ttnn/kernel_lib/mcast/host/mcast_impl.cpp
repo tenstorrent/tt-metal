@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <set>
 #include <utility>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include <tt_stl/assert.hpp>
 
@@ -502,6 +502,9 @@ void McastImpl::prepare_arguments_() const {
     layout_.sender_mcast_mode =
         uniform_sender_mcast_mode && first_sender_mcast_mode ? *first_sender_mcast_mode : SenderMcastMode::Unknown;
     prepared_arch_ = device_.get().arch();
+    TT_FATAL(
+        !(prepared_arch_ == tt::ARCH::QUASAR && cfg_.noc == tt::tt_metal::NOC::NOC_1),
+        "Quasar has one NoC; configure the multicast NoC as NOC_0");
     prepared_device_grid_ = device_.get().compute_with_storage_grid_size();
     generic_metadata_ = {.mcast = layout_};
     if (transfer_mode == TransferMode::Multicast) {
@@ -516,7 +519,7 @@ void McastImpl::prepare_arguments_() const {
 }
 
 void McastImpl::require_arguments_prepared_() const {
-    TT_FATAL(arguments_prepared_, "McastImpl: attach or call append_semaphores() before requesting arguments");
+    TT_FATAL(arguments_prepared_, "McastImpl: attach before requesting arguments");
 }
 const McastImpl::Group* McastImpl::group_for_core_(const CoreCoord& core) const {
     for (const auto& group : groups_) {
@@ -571,8 +574,11 @@ std::vector<uint32_t> McastImpl::compile_time_args_(
     const wire::CompileTimeLayout layout(wire::compile_time_control(metadata));
     std::vector<uint32_t> args(layout.words);
     wire::encode_compile_time_metadata(args, metadata);
+    std::set<uint32_t> bound;
     for (const auto role : {wire::DATA_READY, wire::CONSUMER_READY, wire::SIGNAL_SOURCE}) {
         if (const auto offset = layout.semaphore(role); offset != wire::OMITTED) {
+            TT_FATAL(ids[role] != UNUSED_SEM_ID, "Multicast semaphore role {} is unbound", uint32_t(role));
+            TT_FATAL(bound.insert(ids[role]).second, "Multicast semaphore roles must use distinct semaphores");
             args[offset] = ids[role];
         }
     }
@@ -600,7 +606,12 @@ CoreRangeSet McastImpl::sender_only_cores() const {
     return participating_.subtract(receivers_);
 }
 uint32_t McastImpl::required_semaphores_() const {
-    return wire::transfer_mode(layout_.flags) == TransferMode::ChainUnicast ? 3u : cfg_.handshake ? 2u : 1u;
+    // Roles are positional: SIGNAL_SOURCE implies a handshake, so its CONSUMER_READY slot is always present.
+    if (wire::uses_signal_source(layout_.flags, layout_.rotating_span != 0)) {
+        TT_FATAL(cfg_.handshake, "Mcast: a signal-source channel requires a consumer-ready handshake");
+        return 3u;
+    }
+    return cfg_.handshake ? 2u : 1u;
 }
 
 }  // namespace ttnn::kernel_lib::host

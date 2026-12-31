@@ -1,0 +1,16 @@
+# Datacopy of an Fp8_e4m3 input through the tilize unpacker: the BH unpacker tilizes 8-bit
+# datums itself, so the packer skips its tilize workaround.
+
+supported_archs: ["blackhole"]
+
+dest_acc: all
+
+operands:
+  - {name: "input_A", dims: [64, 128], format: "Fp8_e4m3"}
+  - {name: "datacopy_tilize_out", dims: [64, 128], format: "Float16_b"}
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerTilizeA", block_tiles: [1, 4]}
+    pack:
+      - {output: "datacopy_tilize_out", packer: "Packer", block_tiles: [1, 4]}

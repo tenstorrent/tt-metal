@@ -21,6 +21,12 @@
 #include <utility>
 
 namespace ttnn::operations::pool::quasar {
+
+// TILE output: the compute kernel untilize-packs each output stick into pre_tilize as a full 32x32 tile, since
+// the Quasar 1x32 pack_untilize misreads a 32x32-layout DEST (#64327; see compute_pool_2d.cpp). The pack of
+// stick s writes rows s..s+31, so the last stick of a tile row spills up to 31 rows past it: pre_tilize holds
+// two tile rows (64 sticks) and each round consumes all of it. The factory and the L1 estimates both use this.
+inline constexpr uint32_t QUASAR_POOL_PRE_TILIZE_TILE_ROWS = 2;
 // Generic pool uop -- called from the macro-ops
 struct Pool2D {
     struct operation_attributes_t {
@@ -33,7 +39,6 @@ struct Pool2D {
         bool count_include_pad_{};
         std::optional<int32_t> divisor_override_;
         bool return_indices_{};
-        uint32_t memory_used{};
         bool config_tensor_in_dram{};
     };
 
@@ -78,6 +83,5 @@ std::vector<ttnn::Tensor> pool2d(
     bool count_include_pad,
     std::optional<int32_t> divisor_override,
     bool return_indices,
-    uint32_t memory_used,
     bool config_tensor_in_dram);
 }  // namespace ttnn::prim::qsr

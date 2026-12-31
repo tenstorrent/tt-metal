@@ -2,8 +2,26 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from helpers.chip_architecture import ChipArchitecture
+from helpers.format_config import DataFormat
 from helpers.golden_generators import PackGolden
-from helpers.llk_params import L1Accumulation, PackerReluType, ReduceDimension
+from helpers.llk_params import (
+    DestAccumulation,
+    L1Accumulation,
+    PackerReluType,
+    ReduceDimension,
+)
+
+
+def relu_threshold_format(config, pack_node) -> DataFormat:
+    # A BH 32-bit Dst packed as FP16 goes through ReLU before its exponent is narrowed, so the threshold is BF16 bits
+    if (
+        config.architecture == ChipArchitecture.BLACKHOLE
+        and config.dest_acc == DestAccumulation.Yes
+        and pack_node.pack_src_format == DataFormat.Float16
+    ):
+        return DataFormat.Float16_b
+    return pack_node.pack_src_format
 
 
 def prepare_tile(src, state, pack_node, operation, config):
@@ -14,14 +32,11 @@ def prepare_tile(src, state, pack_node, operation, config):
     if reduce_dim in (ReduceDimension.Column, ReduceDimension.Scalar):
         tile[1:, :] = 0
     if pack_node.pack_relu != PackerReluType.NoRelu:
-        data_format = config.sentinel.golden_pack_src
-        key = (id(pack_node), data_format)
-        if key not in state.relu_configs:
-            state.relu_configs[key] = PackGolden.generate_relu_config(
-                pack_node.pack_relu, pack_node.relu_threshold, data_format
-            )
-        relu_config = state.relu_configs[key]
-        tile = PackGolden.apply_relu(tile, relu_config, data_format)
+        threshold_format = relu_threshold_format(config, pack_node)
+        relu_config = PackGolden.generate_relu_config(
+            pack_node.pack_relu, pack_node.relu_threshold, threshold_format
+        )
+        tile = PackGolden.apply_relu(tile, relu_config, threshold_format)
     return tile
 
 

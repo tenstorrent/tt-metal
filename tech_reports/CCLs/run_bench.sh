@@ -35,13 +35,14 @@ TEST=tests/ttnn/unit_tests/benchmarks/test_ccl_bandwidth.py
 CONFIGS="${REPORT_DIR}/data/ccl_bench_configs.jsonl"
 
 case "${1:-loudbox}" in
-    loudbox) MESH=1x8  SUBMESHES=1x2,1x4,1x8  AXIS=1 ;;
-    galaxy)  MESH=8x4  SUBMESHES=2x1,4x1,8x1  AXIS=0 ;;
+    loudbox) MESH=1x8  SUBMESHES=1x2,1x4,1x8  AXIS=1  MACHINE=loudbox ;;
+    galaxy)  MESH=8x4  SUBMESHES=2x1,4x1,8x1  AXIS=0  MACHINE=galaxy ;;
     *) echo "usage: $0 [loudbox|galaxy] [check]" >&2; exit 1 ;;
 esac
 export CCL_MESH=${CCL_MESH:-$MESH}
 export CCL_SUBMESHES=${CCL_SUBMESHES:-$SUBMESHES}
 export CCL_AXIS=${CCL_AXIS:-$AXIS}
+export CCL_MACHINE=${CCL_MACHINE:-$MACHINE}
 
 if [ "${2:-}" = "check" ]; then
     python -m pytest "${TEST}" -k test_correctness -x
@@ -61,7 +62,7 @@ bench() {
     rm -f "${CONFIGS}"
     # --check-exit-code makes tracy fail, without post-processing, when pytest fails
     # or crashes, so a partial run is never parsed.
-    if ! env "$@" python -m tracy --check-exit-code -o "${RUN_DIR}/profiler" -r -p -v -m pytest "${TEST}" -k test_perf > "${LOG}" 2>&1; then
+    if ! env "$@" python -m tracy --check-exit-code --no-web-server -o "${RUN_DIR}/profiler" -r -p -v -m pytest "${TEST}" -k test_perf > "${LOG}" 2>&1; then
         printf -- '\ntest run failed. Last 40 lines of %s:\n\n' "${LOG}"
         tail -40 "${LOG}"
         exit 1

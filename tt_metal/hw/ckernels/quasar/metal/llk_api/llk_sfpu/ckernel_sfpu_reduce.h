@@ -32,15 +32,15 @@ constexpr std::uint32_t REDUCE_ROWS_PER_LOAD = 4;  // face rows one SFPLOAD cove
 constexpr std::uint32_t REDUCE_QUADS_PER_FACE_PAIR = FACE_R_DIM / REDUCE_ROWS_PER_LOAD;
 constexpr std::uint32_t REDUCE_FACE_PAIRS = TILE_NUM_FACES / 2;
 constexpr std::uint32_t REDUCE_SFPU_COLUMNS = 8;         // SFPU column instances a row spans
+constexpr std::uint32_t REDUCE_COLUMN_PARITIES = 2;      // even and odd columns, one SFPLOAD each
 constexpr std::uint32_t REDUCE_COL_EXTENT = TILE_R_DIM;  // rows a column reduce collapses
 constexpr std::uint32_t REDUCE_COLS_PER_TILE = TILE_C_DIM;
 
 // Working registers. Only LREG0-7 are usable as destinations here: writing 12-15 captures the
 // instruction into a Load Macro register instead of executing it, while 9/10/11 hold the constants
-// 0.0, 1.0 and -1.0 - no ordinary SFPU instruction writes those, but SFPCONFIG can reprogram them
-// (see @ref init_reduce).
-constexpr std::uint32_t REDUCE_ACC_REG = p_sfpu::LREG4;    // row reduce: running per-row total
-constexpr std::uint32_t REDUCE_ROT_REG = p_sfpu::LREG5;    // row reduce: rotated copy of the accumulator
+// 0.0, 1.0 and -1.0, which no ordinary SFPU instruction writes.
+constexpr std::uint32_t REDUCE_ACC_REG = p_sfpu::LREG4;    // row reduce: running per-row total; scalar PROD: product
+constexpr std::uint32_t REDUCE_ROT_REG = p_sfpu::LREG5;    // row reduce and scalar PROD: rotated accumulator copy
 constexpr std::uint32_t REDUCE_RECIP_REG = p_sfpu::LREG6;  // row AVG: 1/num_cols, live for the whole block
 
 // bfloat16 encoding of 1/REDUCE_COL_EXTENT, the column-AVG divisor. A power of two, so the
@@ -70,17 +70,6 @@ constexpr std::uint32_t REDUCE_SWAP_IMM12_FP32 = 0x1;
 // columns at all, so it is the only way a row reduce can bring its 8 columns together.
 constexpr std::uint32_t REDUCE_SFPSHFT2_ROTATE = 3;
 
-/**
- * @brief SFPLOAD/SFPSTORE format-select code for @p FORMAT.
- *
- * Floats use DEFAULT, so one body serves every float format in either Dest width. Int32 is named
- * explicitly because implied formats are unreliable under unpack-to-dest (TEN-4674).
- */
-template <DataFormat FORMAT>
-inline constexpr std::uint32_t reduce_sfpmem_mode() {
-    return (FORMAT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
-}
-
 /** @brief Whether @p FORMAT reduces on the integer instruction path (SFPIADD, no float scaling). */
 template <DataFormat FORMAT>
 inline constexpr bool reduce_is_int_format() {
@@ -106,14 +95,19 @@ constexpr bool is_supported_reduce_format(DataFormat format) {
 /**
  * @brief Fold @p SRC into @p DST with the reduction's operator (AVG adds; its caller scales).
  *
- * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN/PROD>
  * @tparam IS_INT: Integer operands: selects the adder and the SFPSWAP compare domain
  * @tparam DST: LREG holding the running result; overwritten
  * @tparam SRC: LREG holding the incoming value; clobbered
  * @note MAX/MIN end in an SFPNOP: SFPSWAP takes 2 cycles and the next instruction must not read
  *       its result (SFPSWAP -> SFPSTORE auto-stall bug).
- * @note Floating-point MAX/MIN follows SFPSWAP's total order, so +NaN can win MAX and -NaN can
- *       win MIN. This differs from the NaN propagation of IEEE-style max/min helpers.
+ * @note Floating-point MAX/MIN uses SFPSWAP's fp32 compare, which never swaps when either operand
+ *       is NaN (see ckernel_sfpu_topk.h), so DST keeps its value: a NaN already in DST wins, and a
+ *       NaN arriving in SRC is dropped. A reduce therefore returns NaN only when the NaN is the
+ *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). A NaN elsewhere still
+ *       discards the values folded into it while it was DST, so MAX/MIN can miss the true extreme.
+ *       This is neither IEEE propagation nor the Wormhole/Blackhole total order. Observed on the
+ *       Quasar simulator and on ZeBu; silicon confirmation is pending (#69552).
  */
 template <PoolType POOL_TYPE, bool IS_INT, std::uint32_t DST, std::uint32_t SRC>
 inline void reduce_combine() {
@@ -131,6 +125,10 @@ inline void reduce_combine() {
             TTI_SFPSWAP(SWAP_IMM12, SRC, DST, p_sfpswap::ALL_ROWS_MAX);
         }
         TTI_SFPNOP(0 /* srcs_wr_done */, 0 /* srcs_rd_done */, 0 /* dest_done */);
+    } else if constexpr (POOL_TYPE == PoolType::PROD) {
+        static_assert(!IS_INT, "PROD reduces float operands only");
+        // SFPMUL is dest = a * b + c, so c = 0.0 makes it dest = DST * SRC.
+        TTI_SFPMUL(DST, SRC, p_sfpu::LCONST_0, DST, 0 /* instr_mod1: no negation */);
     } else if constexpr (IS_INT) {
         // SFPIADD raises CC off the result sign by default; the reduce never predicates on it.
         TTI_SFPIADD(0 /* imm12 */, SRC, DST, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);
@@ -174,62 +172,180 @@ inline void reduce_int_average_col() {
 // ============================================================================
 
 /**
- * @brief Reduce one column group - a top/bottom face pair at one column parity, 8 columns over
- *        all 32 rows.
+ * @brief Load one row group of a face into @p REG.
+ *
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
+ * @tparam REG: Destination LREG
+ * @tparam ADDR: Dest address of the row group
+ */
+template <std::uint32_t MODE, std::uint32_t REG, std::uint32_t ADDR>
+inline void reduce_col_load_row_group() {
+    static_assert(REG <= p_sfpu::LREG7, "the reduce works out of LREG0-7");
+    TTI_SFPLOAD(REG, MODE, ADDR_MOD_7, 0 /* done */, ADDR);
+}
+
+/**
+ * @brief Fold a face's four row groups down to @p BASE, issuing the next face's loads into the
+ *        registers the folds free.
+ *
+ * The three folds are strictly dependent: each reads what the previous wrote. For float SUM and
+ * AVG that is a stall per fold, because SFPADD's result is not ready for the next instruction
+ * (the same MAD interlock ckernel_sfpu_cumsum.h relies on), and those are the stalls the next
+ * face's loads fill: fold (BASE+2, BASE+3) frees BASE+3, fold (BASE+1, BASE+2) frees BASE+2, and
+ * fold (BASE, BASE+1) frees BASE+1, so each load lands in a register the chain has finished with.
+ *
+ * MAX/MIN gain nothing here: reduce_combine already emits the mandatory SFPNOP after each
+ * SFPSWAP, and the load is issued after it, so no slot is reclaimed. Their cost is unchanged.
+ *
+ * The loads neither read nor write the chain's registers before it is done with them, so every
+ * fold sees the same operands in the same order and results are bit-identical.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
- * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
  * @tparam IS_INT: Whether operands are integers
- * @tparam TOP_FACE_ADDR: Dest address of the pair's top face, values = <0/REDUCE_FACE_STRIDE>
- * @tparam COLUMN_OFFSET: Column parity selector, values = <EVEN_COL/ODD_COL>
- * @note Totals land in row 0 of the top face; rows 1-3 keep fold leftovers, which consumers of a
- *       column reduce never read.
+ * @tparam BASE: First of the four registers holding this face, values = <LREG0..LREG3>
+ * @tparam NEXT: First register of the next face, which must be BASE + 1: only then does each load
+ *         land in the register the preceding fold has just read for the last time. Loaded as
+ *         NEXT..NEXT+2 here; NEXT+3 has no free slot and is issued by the caller before the chain.
+ * @tparam NEXT_ADDR: Dest address of the next face's first row group
+ * @tparam HAS_NEXT: False on the last face, which has nothing to prefetch
  */
-template <PoolType POOL_TYPE, std::uint32_t MODE, bool IS_INT, std::uint32_t TOP_FACE_ADDR, std::uint32_t COLUMN_OFFSET>
-inline void reduce_col_group() {
-    constexpr std::uint32_t TOP = TOP_FACE_ADDR + COLUMN_OFFSET;
-    constexpr std::uint32_t BOT = TOP + REDUCE_FACE_PAIR_STRIDE;
+template <
+    PoolType POOL_TYPE,
+    std::uint32_t MODE,
+    bool IS_INT,
+    std::uint32_t BASE,
+    std::uint32_t NEXT,
+    std::uint32_t NEXT_ADDR,
+    bool HAS_NEXT>
+inline void reduce_col_fold_face_prefetching() {
+    static_assert(BASE <= p_sfpu::LREG3, "a face folds into a column register, which is LREG0-3");
+    static_assert(
+        !HAS_NEXT || NEXT == BASE + 1,
+        "the prefetch is only safe for the next face: its loads must land in the registers this "
+        "chain frees, in the order it frees them");
 
-    // Top face rows 0-15 into LREG0-3, the face below it into LREG4-7.
-    TTI_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_7, 0 /* done */, TOP + 0 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_7, 0 /* done */, TOP + 1 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_7, 0 /* done */, TOP + 2 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG3, MODE, ADDR_MOD_7, 0 /* done */, TOP + 3 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_7, 0 /* done */, BOT + 0 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_7, 0 /* done */, BOT + 1 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_7, 0 /* done */, BOT + 2 * REDUCE_ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_7, 0 /* done */, BOT + 3 * REDUCE_ROWS_PER_LOAD);
-
-    // Fold each bank down to its first register. The two chains are independent, so interleaving
-    // them means no fold ever immediately follows the one it depends on.
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG6, p_sfpu::LREG7>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG5, p_sfpu::LREG6>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG4, p_sfpu::LREG5>();
-
-    // Both faces together: every lane of LREG0 now carries a quarter of its column.
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG4>();
-
-    // Those four quarters are stacked in LREG0's four rows, and nothing can fold them in place.
-    // SFPTRANSP spreads them across row 0 of LREG0-3, where the ordinary fold reaches them.
-    TTI_SFPTRANSP;
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2>();
-    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1>();
-
-    if constexpr (POOL_TYPE == PoolType::AVG) {
-        // A column always spans exactly 32 rows, so the divisor is a compile-time power of two.
-        if constexpr (IS_INT) {
-            reduce_int_average_col();
-        } else {
-            // Fits in the SFPMULI immediate, so no constant register is tied up for it.
-            TTI_SFPMULI(REDUCE_RECIP_COL_EXTENT_FP16B, p_sfpu::LREG0, 0 /* instr_mod1 */);
-        }
+    reduce_combine<POOL_TYPE, IS_INT, BASE + 2, BASE + 3>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, NEXT + 2, NEXT_ADDR + 2 * REDUCE_ROWS_PER_LOAD>();
     }
+    reduce_combine<POOL_TYPE, IS_INT, BASE + 1, BASE + 2>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, NEXT + 1, NEXT_ADDR + 1 * REDUCE_ROWS_PER_LOAD>();
+    }
+    reduce_combine<POOL_TYPE, IS_INT, BASE + 0, BASE + 1>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, NEXT + 0, NEXT_ADDR + 0 * REDUCE_ROWS_PER_LOAD>();
+    }
+}
 
-    TTI_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_7, 0 /* done */, TOP);
+/**
+ * @brief Reduce all four top faces into their column registers, LREG0-3, overlapping each face's
+ *        fold chain with the next face's loads, and hand the first bottom face off the same way.
+ *
+ * Face g lands in LREG g and occupies LREG g..g+3 while it folds, so face g+1's registers are
+ * LREG g+1..g+4. Its highest register, LREG g+4, is outside face g's set and free before the
+ * chain starts, so it is loaded there; the other three go in the slots the chain frees.
+ *
+ * Face 3 is no exception. It sits in LREG3-6, so LREG7 is free for its whole chain, and its folds
+ * free LREG6, LREG5 and LREG4 in that order -- exactly the order bottom face 0 wants its row
+ * groups 2, 1 and 0. The bottom bank therefore starts loading here instead of paying four
+ * unoverlapped loads of its own.
+ *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
+ * @tparam IS_INT: Whether operands are integers
+ * @tparam TOP_0: Dest address of top face 0's first row group; TOP_1, TOP_2, TOP_3 likewise
+ * @tparam BOT_0: Dest address of bottom face 0's first row group, prefetched by face 3's chain
+ */
+template <
+    PoolType POOL_TYPE,
+    std::uint32_t MODE,
+    bool IS_INT,
+    std::uint32_t TOP_0,
+    std::uint32_t TOP_1,
+    std::uint32_t TOP_2,
+    std::uint32_t TOP_3,
+    std::uint32_t BOT_0>
+inline void reduce_col_top_faces_in_place() {
+    // Face 0 is the only one nothing prefetches for.
+    reduce_col_load_row_group<MODE, p_sfpu::LREG0, TOP_0 + 0 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_load_row_group<MODE, p_sfpu::LREG1, TOP_0 + 1 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_load_row_group<MODE, p_sfpu::LREG2, TOP_0 + 2 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_load_row_group<MODE, p_sfpu::LREG3, TOP_0 + 3 * REDUCE_ROWS_PER_LOAD>();
+
+    reduce_col_load_row_group<MODE, p_sfpu::LREG4, TOP_1 + 3 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1, TOP_1, true /*HAS_NEXT*/>();
+
+    reduce_col_load_row_group<MODE, p_sfpu::LREG5, TOP_2 + 3 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2, TOP_2, true /*HAS_NEXT*/>();
+
+    reduce_col_load_row_group<MODE, p_sfpu::LREG6, TOP_3 + 3 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3, TOP_3, true /*HAS_NEXT*/>();
+
+    // Face 3 prefetches bottom face 0 through the free LREG7 and the three registers it frees.
+    reduce_col_load_row_group<MODE, p_sfpu::LREG7, BOT_0 + 3 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, p_sfpu::LREG4, BOT_0, true /*HAS_NEXT*/>();
+}
+
+/**
+ * @brief Reduce one bottom face through LREG4-7, fold it into @p COL, and issue the next bottom
+ *        face's four loads in the slots this chain frees.
+ *
+ * Every bottom face uses the same four registers, so each chain frees them in turn for the next:
+ * fold (6,7) frees LREG7, fold (5,6) frees LREG6, fold (4,5) frees LREG5, and the fold into the
+ * column register frees LREG4.
+ *
+ * @tparam COL: The group's column register, values = <LREG0..LREG3>
+ * @tparam NEXT_BOT: Dest address of the next bottom face's first row group
+ * @tparam HAS_NEXT: False on the last face
+ */
+template <PoolType POOL_TYPE, std::uint32_t MODE, bool IS_INT, std::uint32_t COL, std::uint32_t NEXT_BOT, bool HAS_NEXT>
+inline void reduce_col_bottom_face_prefetching() {
+    static_assert(COL <= p_sfpu::LREG3, "a column register is LREG0-3; LREG4-7 are this helper's scratch");
+
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG6, p_sfpu::LREG7>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, p_sfpu::LREG7, NEXT_BOT + 3 * REDUCE_ROWS_PER_LOAD>();
+    }
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG5, p_sfpu::LREG6>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, p_sfpu::LREG6, NEXT_BOT + 2 * REDUCE_ROWS_PER_LOAD>();
+    }
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG4, p_sfpu::LREG5>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, p_sfpu::LREG5, NEXT_BOT + 1 * REDUCE_ROWS_PER_LOAD>();
+    }
+    reduce_combine<POOL_TYPE, IS_INT, COL, p_sfpu::LREG4>();
+    if constexpr (HAS_NEXT) {
+        reduce_col_load_row_group<MODE, p_sfpu::LREG4, NEXT_BOT + 0 * REDUCE_ROWS_PER_LOAD>();
+    }
+}
+
+/**
+ * @brief Reduce all four bottom faces into the column registers LREG0-3, overlapping each face's
+ *        fold chain with the next face's loads.
+ *
+ * @note Bottom face 0 is already in LREG4-7 on entry: reduce_col_top_faces_in_place loaded it in
+ *       top face 3's chain, so this runs no unoverlapped loads at all.
+ *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
+ * @tparam IS_INT: Whether operands are integers
+ * @tparam BOT_1: Dest address of bottom face 1's first row group; BOT_2, BOT_3 likewise
+ */
+template <
+    PoolType POOL_TYPE,
+    std::uint32_t MODE,
+    bool IS_INT,
+    std::uint32_t BOT_1,
+    std::uint32_t BOT_2,
+    std::uint32_t BOT_3>
+inline void reduce_col_bottom_faces_into() {
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, BOT_1, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, BOT_2, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, BOT_3, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, 0 /*NEXT_BOT*/, false /*HAS_NEXT*/>();
 }
 
 /**
@@ -243,15 +359,68 @@ inline void reduce_col_group() {
  */
 template <PoolType POOL_TYPE, DataFormat FORMAT>
 inline void reduce_col_tile() {
-    constexpr std::uint32_t MODE = reduce_sfpmem_mode<FORMAT>();
+    constexpr std::uint32_t MODE = trisc::sfpu_dest_sfpmem_mode<FORMAT>();
     constexpr bool IS_INT = reduce_is_int_format<FORMAT>();
     constexpr std::uint32_t FACE_0 = 0;
     constexpr std::uint32_t FACE_1 = REDUCE_FACE_STRIDE;
 
-    reduce_col_group<POOL_TYPE, MODE, IS_INT, FACE_0, p_sfpu::col_offset::EVEN_COL>();
-    reduce_col_group<POOL_TYPE, MODE, IS_INT, FACE_0, p_sfpu::col_offset::ODD_COL>();
-    reduce_col_group<POOL_TYPE, MODE, IS_INT, FACE_1, p_sfpu::col_offset::EVEN_COL>();
-    reduce_col_group<POOL_TYPE, MODE, IS_INT, FACE_1, p_sfpu::col_offset::ODD_COL>();
+    // Dest address of each group's top face; its bottom face sits one face pair below.
+    constexpr std::uint32_t TOP_0 = FACE_0 + p_sfpu::col_offset::EVEN_COL;
+    constexpr std::uint32_t TOP_1 = FACE_0 + p_sfpu::col_offset::ODD_COL;
+    constexpr std::uint32_t TOP_2 = FACE_1 + p_sfpu::col_offset::EVEN_COL;
+    constexpr std::uint32_t TOP_3 = FACE_1 + p_sfpu::col_offset::ODD_COL;
+
+    // Each group collects its partial in its own register, LREG0-3, so all four are live at once.
+    // Top faces first, in register order: the group owning LREG needs LREG..LREG+3 free. Each
+    // face's dependent fold chain carries the next face's loads in the slots it frees, and face 3
+    // carries bottom face 0's.
+    reduce_col_top_faces_in_place<
+        POOL_TYPE,
+        MODE,
+        IS_INT,
+        TOP_0,
+        TOP_1,
+        TOP_2,
+        TOP_3,
+        TOP_0 + REDUCE_FACE_PAIR_STRIDE>();
+
+    // Bottom faces next, all four through LREG4-7, each folded into its group's register. Face 0
+    // is already loaded.
+    reduce_col_bottom_faces_into<
+        POOL_TYPE,
+        MODE,
+        IS_INT,
+        TOP_1 + REDUCE_FACE_PAIR_STRIDE,
+        TOP_2 + REDUCE_FACE_PAIR_STRIDE,
+        TOP_3 + REDUCE_FACE_PAIR_STRIDE>();
+
+    // One cross-row reduce for the whole tile, not one per group. Each LREG now stacks its
+    // group's four quarters in its four rows. SFPTRANSP maps LREG a row b -> LREG b row a, so
+    // LREG b ends up holding every group's quarter b; the fold then leaves group a's total in
+    // LREG0 row a, all four in one register.
+    TTI_SFPTRANSP;
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3>();
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2>();
+    reduce_combine<POOL_TYPE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1>();
+
+    if constexpr (POOL_TYPE == PoolType::AVG) {
+        // All four totals are in LREG0, so one scaling covers the tile.
+        if constexpr (IS_INT) {
+            reduce_int_average_col();
+        } else {
+            TTI_SFPMULI(REDUCE_RECIP_COL_EXTENT_FP16B, p_sfpu::LREG0, 0 /* instr_mod1 */);
+        }
+    }
+
+    // The mirror transpose puts group a's total back in LREG a row 0, where its own store reaches
+    // it. LREG1-3 carry fold leftovers in rows 1-3, which consumers of a column reduce never read
+    // (and which reduce_int_average_col is free to have clobbered).
+    TTI_SFPTRANSP;
+
+    TTI_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_7, 0 /* done */, TOP_0);
+    TTI_SFPSTORE(p_sfpu::LREG1, MODE, ADDR_MOD_7, 0 /* done */, TOP_1);
+    TTI_SFPSTORE(p_sfpu::LREG2, MODE, ADDR_MOD_7, 0 /* done */, TOP_2);
+    TTI_SFPSTORE(p_sfpu::LREG3, MODE, ADDR_MOD_7, 0 /* done */, TOP_3);
 }
 
 // ============================================================================
@@ -263,10 +432,12 @@ inline void reduce_col_tile() {
  *
  * Each of the 8 columns holds a partial total, but the columns are independent lanes and
  * SFPSHFT2's rotate is the only way to move a value between them. So: rotate a copy by 4 and fold,
- * then by 2, then by 1. After three stages every column holds the total of all eight, so the store
- * that follows is correct whichever lane the packer reads.
+ * then by 2, then by 1. After three stages every column has folded in all eight partials, and
+ * column 0 (lane 0) is the one the row result is read from. The lanes need not agree: a
+ * floating-point MAX/MIN keeps a NaN that is already in DST (see reduce_combine), so a lane whose
+ * partial is NaN keeps it while lane 0 can end finite. Only lane 0 carries the result.
  *
- * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN/PROD>
  * @tparam IS_INT: Whether operands are integers
  * @note An SFPNOP separates each rotate from its reader: SFPSHFT2 takes 2 cycles and this kernel
  *       does not assume the pipeline interlocks a dependent read.
@@ -302,7 +473,7 @@ inline void reduce_row_fold_columns() {
  */
 template <PoolType POOL_TYPE, DataFormat FORMAT>
 inline void reduce_row_block(const std::uint32_t block_ct_dim, const std::uint32_t block_rt_dim) {
-    constexpr std::uint32_t MODE = reduce_sfpmem_mode<FORMAT>();
+    constexpr std::uint32_t MODE = trisc::sfpu_dest_sfpmem_mode<FORMAT>();
     constexpr bool IS_INT = reduce_is_int_format<FORMAT>();
 
     for (std::uint32_t rt = 0; rt < block_rt_dim; rt++) {
@@ -388,6 +559,75 @@ inline void reduce_row_load_reciprocal(const std::uint32_t num_cols) {
 }
 
 // ============================================================================
+// Scalar reduce (REDUCE_SCALAR, PROD only): collapse a whole tile onto element [0][0]
+// ============================================================================
+
+/**
+ * @brief Multiply one slice - one face at one column parity, 16 rows x 8 columns - into the lane
+ *        accumulators: LREG0 takes the slice's row groups 0 and 2, LREG4 its row groups 1 and 3.
+ *
+ * @tparam MODE: SFPLOAD format-select code, @ref trisc::sfpu_dest_sfpmem_mode
+ * @tparam SEED: First slice: write the accumulators instead of multiplying into them
+ * @param slice_addr: Dest address of the slice's first row group (face base + column parity)
+ */
+template <std::uint32_t MODE, bool SEED>
+inline void reduce_scalar_prod_slice(const std::uint32_t slice_addr) {
+    TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_7, 0 /* done */, slice_addr + 0 * REDUCE_ROWS_PER_LOAD);
+    TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_7, 0 /* done */, slice_addr + 1 * REDUCE_ROWS_PER_LOAD);
+    TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_7, 0 /* done */, slice_addr + 2 * REDUCE_ROWS_PER_LOAD);
+    TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_7, 0 /* done */, slice_addr + 3 * REDUCE_ROWS_PER_LOAD);
+
+    if constexpr (SEED) {
+        // SFPMUL is dest = a * b + c, so c = 0.0 makes it dest = a * b.
+        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* instr_mod1: no negation */);
+        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG4, 0 /* instr_mod1: no negation */);
+    } else {
+        reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG1, p_sfpu::LREG2>();
+        reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG5, p_sfpu::LREG6>();
+        reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG0, p_sfpu::LREG1>();
+        reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG4, p_sfpu::LREG5>();
+    }
+}
+
+/**
+ * @brief Multiply all 1024 values of one 32x32 Dest tile and store the product to its element [0][0].
+ *
+ * Every lane multiplies its share of the tile's 8 slices (4 faces x 2 column parities) into
+ * LREG0 / LREG4. The two accumulators then fold into LREG0, SFPTRANSP spreads its 4 rows across
+ * row 0 of LREG0-3 for the row fold, and @ref reduce_row_fold_columns folds the 8 columns. Every
+ * multiply stays in the fp32 lanes, so only the final store narrows; into a 16-bit Dest SFPSTORE
+ * truncates toward zero rather than rounding.
+ *
+ * @tparam FORMAT: Math-side data format of the operand
+ * @note Only element [0][0] is defined afterwards; rows 0-3 of face 0's even columns keep fold
+ *       leftovers.
+ */
+template <DataFormat FORMAT>
+inline void reduce_scalar_prod_tile() {
+    constexpr std::uint32_t MODE = trisc::sfpu_dest_sfpmem_mode<FORMAT>();
+    constexpr std::uint32_t SLICES = REDUCE_COLUMN_PARITIES * TILE_NUM_FACES;
+
+    reduce_scalar_prod_slice<MODE, true /* SEED */>(p_sfpu::col_offset::EVEN_COL);
+    for (std::uint32_t slice = 1; slice < SLICES; slice++) {
+        const std::uint32_t face = slice / REDUCE_COLUMN_PARITIES;
+        const std::uint32_t parity =
+            (slice % REDUCE_COLUMN_PARITIES == 0) ? p_sfpu::col_offset::EVEN_COL : p_sfpu::col_offset::ODD_COL;
+        reduce_scalar_prod_slice<MODE, false /* SEED */>(face * REDUCE_FACE_STRIDE + parity);
+    }
+
+    reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG0, p_sfpu::LREG4>();
+
+    TTI_SFPTRANSP;
+    reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG0, p_sfpu::LREG1>();
+    reduce_combine<PoolType::PROD, false /* IS_INT */, p_sfpu::LREG2, p_sfpu::LREG3>();
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, REDUCE_ACC_REG, 0 /* instr_mod1: no negation */);
+
+    reduce_row_fold_columns<PoolType::PROD, false /* IS_INT */>();
+
+    TTI_SFPSTORE(REDUCE_ACC_REG, MODE, ADDR_MOD_7, 0 /* done */, p_sfpu::col_offset::EVEN_COL);
+}
+
+// ============================================================================
 // Public API
 // ============================================================================
 
@@ -400,11 +640,7 @@ inline void reduce_row_load_reciprocal(const std::uint32_t num_cols) {
  * a programmable constant register or a replay slot, so this cannot disturb a neighbouring op's
  * setup.
  *
- * The reverse is not guaranteed. The folds read LCONST_0 / LCONST_1 (LREG9/10) at their reset
- * defaults, and SFPCONFIG can overwrite those - gelu_init in approximate mode does - while
- * @c _init_sfpu_config_reg_ restores only SFPU_CTRL and LREG11.
- *
- * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN/PROD>; PROD takes float formats only
  * @tparam FORMAT: Math-side data format of the operand
  * @tparam IS_FP32_DEST_ACC_EN: Whether Dest holds 32-bit words
  * @param block_ct_dim: Unused. Present so the signature matches Blackhole/Wormhole, which the
@@ -417,8 +653,10 @@ inline void init_reduce([[maybe_unused]] const std::uint32_t block_ct_dim = 1) {
         is_supported_reduce_format(FORMAT), "Unsupported reduce format: expected Float32, Float16_b, Float16 or Int32");
     static_assert(
         POOL_TYPE == PoolType::SUM || POOL_TYPE == PoolType::AVG || POOL_TYPE == PoolType::MAX ||
-            POOL_TYPE == PoolType::MIN,
-        "Unsupported pool_type: expected SUM, AVG, MAX or MIN");
+            POOL_TYPE == PoolType::MIN || POOL_TYPE == PoolType::PROD,
+        "Unsupported pool_type: expected SUM, AVG, MAX, MIN or PROD");
+    static_assert(
+        POOL_TYPE != PoolType::PROD || !reduce_is_int_format<FORMAT>(), "PROD reduce supports float formats only");
 
     // One-directional: a 32-bit datum cannot fit a 16-bit Dest word. The converse is legal - a
     // narrow format in a 32-bit Dest is what an FPU datacopy produces - so the reverse implication
@@ -437,8 +675,11 @@ inline void init_reduce([[maybe_unused]] const std::uint32_t block_ct_dim = 1) {
  * REDUCE_ROW folds a tile row's columns onto column 0. A row spans every tile in its tile row, so
  * call once for the whole block - which must be resident in Dest.
  *
- * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
- * @tparam reduce_dim: Axis to collapse, values = <REDUCE_COL/REDUCE_ROW>
+ * REDUCE_SCALAR (PROD only) multiplies all 1024 values of a tile onto element [0][0]; call once
+ * per tile.
+ *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN/PROD>
+ * @tparam reduce_dim: Axis to collapse, values = <REDUCE_COL/REDUCE_ROW/REDUCE_SCALAR>
  * @tparam FORMAT: Math-side data format of the operand
  * @tparam IS_FP32_DEST_ACC_EN: Whether Dest holds 32-bit words
  * @tparam DST_SYNC: Dest sync mode; with @p IS_FP32_DEST_ACC_EN it gives the Dest tile capacity
@@ -463,8 +704,10 @@ inline void calculate_reduce(
     static_assert(
         is_supported_reduce_format(FORMAT), "Unsupported reduce format: expected Float32, Float16_b, Float16 or Int32");
     static_assert(
-        reduce_dim == ReduceDim::REDUCE_COL || reduce_dim == ReduceDim::REDUCE_ROW,
-        "Unsupported reduce_dim: expected REDUCE_COL or REDUCE_ROW");
+        (POOL_TYPE == PoolType::PROD) == (reduce_dim == ReduceDim::REDUCE_SCALAR),
+        "PROD reduces the whole tile (REDUCE_SCALAR only), and REDUCE_SCALAR is supported for PROD only");
+    static_assert(
+        POOL_TYPE != PoolType::PROD || !reduce_is_int_format<FORMAT>(), "PROD reduce supports float formats only");
     static_assert(
         !reduce_is_32_bit_format<FORMAT>() || IS_FP32_DEST_ACC_EN,
         "a 32-bit reduce format requires a 32-bit Dest (IS_FP32_DEST_ACC_EN)");
@@ -477,7 +720,12 @@ inline void calculate_reduce(
         "Integer row AVG is not supported: the row divisor is a runtime column count. Integer AVG is "
         "column-only; reduce as a float format if you need the row axis.");
 
-    if constexpr (reduce_dim == ReduceDim::REDUCE_COL) {
+    if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
+        LLK_ASSERT(
+            block_ct_dim == 1 && block_rt_dim == 1,
+            "scalar reduce works a single tile (block_ct_dim == block_rt_dim == 1); call it once per tile");
+        reduce_scalar_prod_tile<FORMAT>();
+    } else if constexpr (reduce_dim == ReduceDim::REDUCE_COL) {
         LLK_ASSERT(
             block_ct_dim == 1 && block_rt_dim == 1,
             "column reduce works a single tile (block_ct_dim == block_rt_dim == 1); call it once per tile");

@@ -4,8 +4,8 @@
 
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -26,7 +26,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     const auto& beta = tensor_args.beta;
 
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Input must be on device");
-    TT_FATAL(input.buffer() != nullptr, "Input must be allocated");
+    TT_FATAL(input.is_allocated(), "Input must be allocated");
     TT_FATAL(input.layout() == Layout::TILE, "Input layout must be TILE, got {}", input.layout());
     TT_FATAL(input.dtype() == DataType::BFLOAT16, "Input dtype must be BFLOAT16 for v1, got {}", input.dtype());
     TT_FATAL(
@@ -71,8 +71,9 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     {
         const auto& mask = tensor_args.input_mask.value();
         TT_FATAL(mask.layout() == Layout::TILE, "input_mask layout must be TILE, got {}", mask.layout());
+        TT_FATAL(mask.physical_volume() > 0, "input_mask must be non-empty, got shape {}", mask.padded_shape());
         TT_FATAL(mask.storage_type() == StorageType::DEVICE, "input_mask must be on device");
-        TT_FATAL(mask.buffer() != nullptr, "input_mask must be allocated");
+        TT_FATAL(mask.is_allocated(), "input_mask must be allocated");
         TT_FATAL(input.device() == mask.device(), "input and input_mask must be on the same device");
         TT_FATAL(
             mask.padded_shape()[1] == args.num_groups,
@@ -97,7 +98,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     // Writer is the stock RM welford GN gamma/beta kernel: DRAM-packed row-major, last dim TILE_WIDTH.
     auto validate_affine = [&](const Tensor& t, const char* name) {
         TT_FATAL(t.storage_type() == StorageType::DEVICE, "{} must be on device", name);
-        TT_FATAL(t.buffer() != nullptr, "{} must be allocated", name);
+        TT_FATAL(t.is_allocated(), "{} must be allocated", name);
         TT_FATAL(input.device() == t.device(), "{} must be on the same device as input", name);
         TT_FATAL(
             t.dtype() == DataType::BFLOAT16 || t.dtype() == DataType::FLOAT32,
@@ -105,6 +106,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
             name,
             t.dtype());
         TT_FATAL(t.layout() == Layout::ROW_MAJOR, "{} layout must be ROW_MAJOR, got {}", name, t.layout());
+        TT_FATAL(t.physical_volume() > 0, "{} must be non-empty, got shape {}", name, t.padded_shape());
         TT_FATAL(
             t.padded_shape()[3] == TILE_WIDTH,
             "{} inner dim must equal TILE_WIDTH ({}), got {}",
@@ -125,9 +127,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     TT_FATAL(args.ring_size >= 1, "ring_size must be >= 1");
     TT_FATAL(args.cluster_axis < 2, "cluster_axis must be 0 or 1");
     if (args.ring_size > 1) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
 
     const auto sizing = compute_sizing(args, input);
@@ -143,7 +143,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
             e_shape[3]);
         const auto& buf = tensor_args.persistent_output_buffer.value();
         TT_FATAL(buf.storage_type() == StorageType::DEVICE, "persistent_output_buffer must be on device");
-        TT_FATAL(buf.buffer() != nullptr, "persistent_output_buffer must be allocated");
+        TT_FATAL(buf.is_allocated(), "persistent_output_buffer must be allocated");
         TT_FATAL(input.device() == buf.device(), "persistent_output_buffer must be on the same device as input");
         TT_FATAL(
             buf.tensor_spec() == expected_spec,
@@ -237,8 +237,14 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
-    auto kernel_config_val = init_device_compute_kernel_config(
-        mesh_device.arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4, false, true, false);
+    const auto arch = mesh_device.arch();
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+    const auto math_fidelity =
+        arch == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4;
+    ttnn::verify_numerical_configuration(arch, compute_kernel_config);
+    auto kernel_config_val =
+        init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
     const auto& mesh_view = mesh_device.get_view();
     const std::size_t num_devices = (cluster_axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols();
@@ -256,7 +262,7 @@ Tensor dit_fused_distributed_groupnorm(
         .cluster_axis = cluster_axis,
         .ring_size = static_cast<uint32_t>(num_devices),
         .topology = topology_,
-        .multi_device_global_semaphore = multi_device_global_semaphore,
+        .global_semaphores = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
 

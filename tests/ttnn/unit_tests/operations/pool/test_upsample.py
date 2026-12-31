@@ -643,3 +643,51 @@ def test_upsample_nearest_float_mixed_memory(
 
     assert list(output_torch.shape) == list(torch_result.shape)
     assert torch.equal(output_torch, torch_result)
+
+
+def test_upsample_nearest_float_rejects_empty_output(device, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 2, 2, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "output shape must be non-empty"):
+        ttnn.upsample(input_tensor, [0.25, 1.0], mode="nearest")
+
+
+def test_upsample_nearest_rejects_infinite_scale(device, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 2, 2, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "scale_factor_w must be positive and finite"):
+        ttnn.upsample(input_tensor, [1.0, float("inf")], mode="nearest")
+
+
+def test_upsample_nearest_float_rejects_uint32_overflow(device, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 2, 2, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "overflows uint32"):
+        ttnn.upsample(input_tensor, [1e10, 1.0], mode="nearest")
+
+
+# Bilinear mode builds a halo from the scale factors before the device operation validates them.
+@pytest.mark.parametrize(
+    "scale_factor, message",
+    [
+        (0, "scale_factor_h must be positive"),
+        (-1, "scale_factor_h must be positive"),
+        ((2, 0), "scale_factor_w must be positive"),
+        ([0.5, 1.0], "bilinear mode requires integer scale factors"),
+        (float("inf"), "scale_factor_h must be positive and finite"),
+        ([2.0, float("inf")], "scale_factor_w must be positive and finite"),
+        (float("nan"), "scale_factor_h must be positive and finite"),
+        (1e10, "the output is too large"),
+        (20000, "the output is too large"),
+    ],
+    ids=["zero", "negative", "zero_w", "fractional", "inf", "inf_w", "nan", "beyond_int", "beyond_pixel_count"],
+)
+def test_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_factor, message):
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 4, 4, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.upsample(input_tensor, scale_factor, mode="bilinear")

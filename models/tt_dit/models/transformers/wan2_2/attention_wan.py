@@ -122,6 +122,7 @@ class WanAttention(Module):
             q_chunk_size=256,
             k_chunk_size=256,
             exp_approx_mode=False,  # NOTE: False is more correct
+            min_blocked_pack_tiles=2,
         )
 
         self.sdpa_worker_grid = (full_grid.x - 1, full_grid.y)  # Reserve last column for CCL
@@ -140,10 +141,14 @@ class WanAttention(Module):
             q_chunk_size=ring_sdpa_chunk_size[0],
             k_chunk_size=ring_sdpa_chunk_size[1],
             exp_approx_mode=False,  # NOTE: False is more correct
+            min_blocked_pack_tiles=2,
         )
 
+        # exp_ring_joint_sdpa runs Ring only; an SP axis that doesn't ring uses ring_joint_sdpa.
         self.use_exp_ring_sdpa = (
-            self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
+            self.parallel_config.tensor_parallel.factor == 4
+            and self.parallel_config.sequence_parallel.factor == 32
+            and self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis) == ttnn.Topology.Ring
         )
 
         if self.use_exp_ring_sdpa:
@@ -152,6 +157,7 @@ class WanAttention(Module):
                 q_chunk_size=ring_sdpa_chunk_size[0],
                 k_chunk_size=ring_sdpa_chunk_size[1],
                 exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
             )
 
         self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
@@ -279,7 +285,7 @@ class WanAttention(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis),
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
@@ -311,7 +317,7 @@ class WanAttention(Module):
     def forward(
         self,
         spatial_1BND: ttnn.Tensor,
-        N: int,
+        N: int | ttnn.Tensor,
         prompt_1BLP: ttnn.Tensor | None = None,
         cross_attn_mask: ttnn.Tensor | None = None,
         rope_cos: ttnn.Tensor | None = None,
@@ -445,7 +451,7 @@ class WanAttention(Module):
                         num_links=self.ccl_manager.num_links,
                         cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                         mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.topology,
+                        topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
                         subdevice_id=self.ccl_manager.ccl_sub_device_id,
                         num_workers_per_link=5,
                         num_buffers_per_channel=32,
@@ -475,7 +481,7 @@ class WanAttention(Module):
                         num_links=self.ccl_manager.num_links,
                         cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                         mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.topology,
+                        topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
                         subdevice_id=self.ccl_manager.ccl_sub_device_id,
                         ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                         use_column_major_ccl=True,

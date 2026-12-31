@@ -1,16 +1,18 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "llk_device_fixture.hpp"
 
@@ -18,7 +20,12 @@ namespace tt::tt_metal {
 namespace {
 
 void run_custom_mm_operands(
-    distributed::MeshDevice& mesh, std::uint32_t rows, bool mixed, std::uint32_t mode, bool full_sync) {
+    distributed::MeshDevice& mesh,
+    std::uint32_t rows,
+    bool mixed,
+    std::uint32_t mode,
+    bool full_sync,
+    bool f32_weights = false) {
     constexpr std::uint32_t blocks = 3;
     const std::uint32_t input_block_tiles = mode == 1 ? 3 : 5;
     const std::uint32_t input_tiles = blocks * input_block_tiles;
@@ -28,11 +35,15 @@ void run_custom_mm_operands(
     const Tile tiny({rows, 32});
     const Tile full;
     const auto activation_format = tt::DataFormat::Float16_b;
-    const auto weight_format = mode == 1 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+    // f32_weights: Float32 weights at a 32-bit Dest (plain mode only).
+    auto weight_format = mode == 1 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+    if (f32_weights) {
+        weight_format = tt::DataFormat::Float32;
+    }
     const auto a_bytes = tiny.get_tile_size(activation_format);
     const auto b_bytes = full.get_tile_size(weight_format);
     const CoreCoord core{0, 0};
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh);
     auto buffer = [&](std::uint32_t bytes) {
         return distributed::MeshBuffer::create(
             distributed::ReplicatedBufferConfig{.size = bytes},
@@ -72,10 +83,11 @@ void run_custom_mm_operands(
         core,
         ComputeConfig{
             .math_fidelity = MathFidelity::LoFi,
-            .fp32_dest_acc_en = false,
+            .fp32_dest_acc_en = f32_weights,
             .dst_full_sync_en = full_sync,
             .math_approx_mode = false,
-            .compile_args = {blocks, rows, static_cast<std::uint32_t>(mixed), mode}});
+            .compile_args = {
+                blocks, rows, static_cast<std::uint32_t>(mixed), mode, static_cast<std::uint32_t>(f32_weights)}});
 
     std::vector<bfloat16> activations(input_tiles * rows * 32);
     std::vector<bfloat16> weights(input_tiles * 1024, bfloat16(0.0f));
@@ -116,10 +128,16 @@ void run_custom_mm_operands(
             }
         }
     }
-    auto& cq = mesh.mesh_command_queue();
+    auto& cq = mesh.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, a_buffer, pack_bfloat16_vec_into_uint32_vec(activations), true);
     auto packed_weights =
         mode == 1 ? pack_as_bfp8_tiles<bfloat16>(weights, false, false) : pack_bfloat16_vec_into_uint32_vec(weights);
+    if (f32_weights) {
+        packed_weights.resize(weights.size());
+        std::transform(weights.begin(), weights.end(), packed_weights.begin(), [](bfloat16 w) {
+            return std::bit_cast<std::uint32_t>(static_cast<float>(w));
+        });
+    }
     distributed::EnqueueWriteMeshBuffer(cq, b_buffer, packed_weights, true);
     SetRuntimeArgs(program, reader, core, {a_buffer->address(), 0, b_buffer->address(), 0, input_tiles});
     SetRuntimeArgs(program, writer, core, {result_buffer->address(), 0, output_tiles});
@@ -146,6 +164,8 @@ TEST_F(LLKBlackholeSingleCardFixture, CustomMatmulOperandOverloads) {
                     run_custom_mm_operands(*devices_.at(0), rows, mixed, mode, full_sync);
                 }
             }
+            SCOPED_TRACE(::testing::Message() << "rows=" << rows << ", mixed=" << mixed << ", Float32 weights");
+            run_custom_mm_operands(*devices_.at(0), rows, mixed, 0, false, true);
         }
     }
 }

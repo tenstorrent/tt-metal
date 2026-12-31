@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import torch_random
-from tests.ttnn.utils_for_testing import assert_allclose, assert_equal
+from tests.ttnn.utils_for_testing import assert_allclose, assert_equal, merge_gate_subset
 
 TEST_PADDING_VALUE = -42
 
@@ -63,10 +63,17 @@ def test_max_4d(device, batch_size1, batch_size2, h, w, dim):
     assert_equal(torch_output_tensor, output_tensor)
 
 
-@pytest.mark.merge_gate
-@pytest.mark.parametrize("h", [64, 15])
-@pytest.mark.parametrize("w", [64, 22])
-@pytest.mark.parametrize("dim", [-2, -1, 0, 1])
+# On 2D inputs dim=0 and dim=1 are exact aliases of -2 and -1, so only the negative dims are gated.
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {
+            "dim": [-2, -1, 0, 1],
+            "w": [64, 22],
+            "h": [64, 15],
+        },
+        keep=lambda dim, **_: dim < 0,
+    )
+)
 def test_max_2d(device, h, w, dim):
     torch.manual_seed(0)
 
@@ -152,7 +159,8 @@ def test_max_dim(device, input_shape_and_dim, keepdim):
 def test_max_fp32_fast_and_approximate_mode(device, input_shape, dim, scalar, fast_and_approximate_mode):
     """FLOAT32 max with both values of fast_and_approximate_mode.
     - False (default): accurate SFPU path - result matches torch exactly.
-    - True: faster FPU/TF32 path - result is approximate.
+    - True: faster FPU/TF32 path - result is approximate. A negative scalar computes scalar * min(x),
+      which runs on the SFPU regardless (except on Quasar), so it stays exact.
     """
     torch.manual_seed(1)
 
@@ -165,7 +173,7 @@ def test_max_fp32_fast_and_approximate_mode(device, input_shape, dim, scalar, fa
     output_tensor = ttnn.max(input_tensor, fast_and_approximate_mode=fast_and_approximate_mode, dim=dim, scalar=scalar)
     output_tensor = ttnn.to_torch(ttnn.from_device(output_tensor)).reshape(torch_output_tensor.shape)
 
-    if fast_and_approximate_mode or device.arch() == ttnn.device.Arch.QUASAR:
+    if (fast_and_approximate_mode and scalar > 0) or device.arch() == ttnn.device.Arch.QUASAR:
         assert_allclose(torch_output_tensor, output_tensor, rtol=1e-3, atol=1e-2)
     else:
         assert_equal(torch_output_tensor, output_tensor)
