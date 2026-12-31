@@ -1,6 +1,7 @@
 arch.dump
 sfpi/
 rust-toolchain/
+aeneas-toolchain/
 tt-smi/
 python_tests/test_tilize_max_pool.py
 sources/tilize_max_pool_test.cpp

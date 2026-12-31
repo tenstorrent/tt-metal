@@ -1,0 +1,11 @@
+_out/
+lean/.lake/
+lean/lake-manifest.json
+lean/translation.json
+# run.sh copies this from the installed Aeneas, whose Lean library names the Lean to use.
+lean/lean-toolchain
+# Aeneas writes these two from the probe crate (6,700 lines), and a template for each file of lean/Probe/Code
+# written by hand.
+lean/Probe/Code/Types.lean
+lean/Probe/Code/Funs.lean
+lean/Probe/Code/*_Template.lean

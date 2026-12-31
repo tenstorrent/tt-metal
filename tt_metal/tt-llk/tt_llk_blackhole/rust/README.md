@@ -19,6 +19,11 @@ State on 2026-12-31, on tt-metal main at `54d2f9e17c4`:
   per-face vector modes included.
 - Both files pass on a Blackhole card, and each thread of each launch issues the same Tensix instructions and
   register accesses as the C++ build of the same test (see [Verification](#verification)).
+- A first route from the kernels to Lean theorems is here, as a probe beside the kernels
+  ([From the kernels to Lean](#from-the-kernels-to-lean)): [Aeneas](https://github.com/AeneasVerif/aeneas)
+  translates two of the SFPU kernels, abs and fmod, and Lean checks three statements about them that hold for
+  every input. The kernels as they are in `src/` are not what is translated: the probe passes them the thread as
+  a value, which Aeneas needs.
 
 An operation is ported in the forms the test runs. Forms that no launch reaches are listed under
 [Forms that are not ported](#forms-that-are-not-ported). The other SFPU tests (binary, ternary, the BF16 sweeps) use
@@ -42,6 +47,8 @@ was found on the way, [what the compilers refused](#what-the-compilers-refused),
 | `riscv32im-tt-bh-trisc-none-elf.json` | The rustc target for a Blackhole TRISC |
 | `tests/sources/rust/*.rs` | The two test crates, and `helpers/mod.rs` with the harness's conventions |
 | `tests/sources/rust/sfpu_ops/<SfpuType>.rs` | One file per SFPU operation: how the SFPU test calls its kernel (the Rust form of its branches in `sfpu_operations.h`), with the test's constants named |
+| `aeneas/` | The probe of the route to Lean: two kernels through Aeneas, and Lean statements about them, with a README of its own |
+| `tests/aeneas-version`, `tests/install_aeneas.sh` | The Aeneas release the probe is pinned to, and the script that installs it with the Rust and the Lean it runs on |
 | `tests/sources/rust/eltwise_unary_{datacopy,sfpu}_test.cpp` | The Rust tests' C++ drivers: the harness compiles one in place of the C++ test of the same name, and it hands the variant's configuration to Rust. The C++ tests themselves (`tests/sources/*.cpp`) are as they are on main |
 
 About 17,800 lines of Rust kernels and helpers (14,900 of them the SFPU operations, 730 the LLK's
@@ -250,6 +257,41 @@ Consequences:
 - **The dispatch file holds the test's constants.** Where the C++ dispatcher passes a literal (a slope, a clamp
   bound, a divisor), the operation's file in `sfpu_ops/` names it as a constant, and the kernel takes it as an
   argument. Because the kernel is inlined into one build per operation, the constant folds as it does in C++.
+
+## From the kernels to Lean
+
+Rust was chosen for these kernels so that statements about them can be proved from their source.
+[Aeneas](https://github.com/AeneasVerif/aeneas) turns Rust into Lean definitions: a function becomes a pure
+function, and a theorem about it is a theorem about what the Rust does, for every input. `aeneas/` takes two
+kernels through that route, and [its README](aeneas/README.md) has the details.
+
+```sh
+tests/install_aeneas.sh                  # once: Aeneas, Charon, the Rust and Lean they run on, Mathlib (14 GB)
+tt_llk_blackhole/rust/build.sh           # once: puts tt-lab's isa.rs in _out/
+tt_llk_blackhole/rust/aeneas/run.sh      # the whole route: 30 seconds the first time, 8 after
+```
+
+What it shows:
+
+- **The route works.** Charon writes the crate as rustc compiles it, Aeneas writes that as Lean definitions, and
+  Lean checks statements about them. For abs and for fmod it is proved, for every thread state and every number
+  of vectors, that the kernel does not fail (every instruction field fits, no encoder's sum overflows) and issues
+  exactly the stated instruction words. For fmod it is also proved that its stream never pops the lane-flag stack
+  while it is empty and leaves it empty. The three theorems rest on Lean's own three axioms only.
+- **The kernels need one change first.** Aeneas reads safe Rust with no global state. The kernels in `src/` reach
+  the hardware as a global (`tti!` is inline assembly, `push` stores through a raw pointer, the thread's state is
+  in static variables), and on them Aeneas drops the body of every function that issues an instruction: 241 of
+  about 800 in a math thread. The probe's copy of the two kernels takes the thread as a value
+  (`thread: &mut Thread`), written from the real files by a script, the text otherwise unchanged. The hardware
+  layer stays one opaque function, and 28 lines of Lean written by hand say what it means: a thread is the list
+  of words it was issued.
+- **Statements and proofs can be generated.** fmod's Lean file is written by a script from Aeneas's output and
+  the words the translation issues when Lean evaluates it. One recipe covers it: a step per issued instruction,
+  one lemma for a counted loop, and a rule on words decided on one vector's words and carried over the loop.
+
+The theorems are about the Rust source as rustc sees it, and about which words a thread is issued: not about the
+compiled ELF, and not about what the instructions compute. One thread is modelled, with no semaphores and no reads
+from the hardware.
 
 ## What we found
 
@@ -616,6 +658,22 @@ ELFs of the build before it (same kernels, same card):
 
 Not run in this state: perf, profiler and coverage builds, a gathering build, and the accuracy test.
 
+### The Lean probe
+
+Run on 2026-12-31, on the probe in `aeneas/` (its kernels are written from `src/sfpu/abs.rs` and `fmod.rs`):
+
+| Check | Result |
+|---|---|
+| `aeneas/run.sh` from a clean checkout | Charon, Aeneas and Lean finish with no error: 30 seconds |
+| What the three theorems rest on (`#print axioms`) | `propext`, `Classical.choice`, `Quot.sound`: Lean's own, no `sorry` |
+| The Lean translation, evaluated, against the instructions the C++ build executes | Its words for 32 vectors are found whole in every recorded launch: fmod 8 of 8, abs 51 of 51 (26 with a 32-bit Dst, 25 in the BF16 form) |
+| Planted bugs in the probe's Rust | fmod's `SFPPOPC` removed, or issued twice: the stack rule fails, the rest is proved. The 12-bit mask taken off `SFPIADD`'s immediate: the translation fails on an overflow when evaluated, and the statements about the encoders are not proved |
+| The two written files after another run | `probe/src/sfpu.rs` and `lean/Probe/Properties/Fmod.lean` are the same bytes |
+| Aeneas on the test crates as they are | Charon and Aeneas finish; bodies dropped for inline assembly: 18 in the datacopy test's pack thread, 16 in its unpack thread, 241 in a math thread |
+| `tests/install_aeneas.sh` run again | Nothing is fetched |
+
+Not checked: whether passing the thread to the real kernels changes the code of the card's build.
+
 ## What still needs to be done
 
 Not covered yet:
@@ -650,6 +708,12 @@ Not covered yet:
   LLK accepts kernels whose streams differ from the C++ ones and checks them by results alone.
 - **A protocol check.** tt-lab's `fwcheck` can read the crates, but has no model of three TRISCs and their
   semaphores (finding 7).
+- **Proofs about the kernels themselves.** The Lean probe proves its statements about a copy of two kernels with
+  the thread passed along ([From the kernels to Lean](#from-the-kernels-to-lean)). For the real ones, `src/` has
+  to pass the thread the same way (every function that issues an instruction takes it, and the thread's static
+  variables move into it), and what that costs in the card's build has to be measured first. After that: the
+  proof generator for kernels other than fmod, the rules to prove stated on the instruction stream, the errors
+  Aeneas gives on a math thread as it is (ten, not looked into), and a model of more than one thread.
 
 Before this can merge:
 

@@ -1,0 +1,18 @@
+# What turns the LLK's Rust into Lean (install_aeneas.sh installs it).
+
+# Aeneas (https://github.com/AeneasVerif/aeneas): one of its nightly releases, which holds the aeneas binary, the
+# Charon it was built with (Rust to LLBC, the form Aeneas reads) and Aeneas's Lean library already compiled, and the
+# commit that release was built from, for the sources (documentation, tutorial, tests). x86-64 Linux hosts.
+aeneas_repo='https://github.com/AeneasVerif/aeneas'
+aeneas_release='nightly-2026.12.31-f06cd91'
+aeneas_commit='f06cd91e15348b9f52dd41a932ba96f5c3cfbb95'
+aeneas_sha256='e9972ba2e1ab3a93dc7fe93fe63b45a1e408c76436a005bed049377f5cb4511b'
+
+# rustup, which installs the nightly Rust that release's Charon runs on (the release names the nightly) and which
+# Charon starts its compiler driver through.
+rustup_version='1.29.4'
+rustup_sha256='dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13'
+
+# elan, which installs the Lean that release's Lean library names (its lean-toolchain file).
+elan_version='v4.5.0'
+elan_sha256='797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4'
