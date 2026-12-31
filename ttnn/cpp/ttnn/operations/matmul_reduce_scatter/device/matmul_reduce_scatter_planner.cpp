@@ -1405,14 +1405,17 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
             const Geo& g0 = sol.geo;
             const Geo& g1 = sol_ro->geo;
             const bool path_ok = (dr_req != 0 && g1.P <= DEST_RES_MAX_P) || uniform_kblock(g1, fidelity, half_ok, ov);
-            // The two regions stream every W window twice. That pays off where it makes the core block DEST-resident; a
-            // plain plan that already is gets no such gain (measured, deepseek_v3_o_proj and kimi_k31_o_proj:
-            // 239 and 185 us with the regions, 155 and 119 us without).
-            const bool plain_resident = dr_req != 0 && g0.P <= DEST_RES_MAX_P;
+            // The two regions stream every W window twice. That pays off where it makes the core block DEST-resident. A
+            // plain plan that already is gains only the busiest core's tile, so the regions stay out where reading a
+            // window twice takes longer than its math. Measured at N 7168, ring: without the regions -3 to -36 % on
+            // HiFi2 and HiFi3 (6.96 us of reads, 4.55 and 6.83 us of math), +1 to +2 % on HiFi4 (9.10 us).
+            const double read_twice = 2.0 * g0.CN * sol.kb * t_w / FEED_READ_BPS;
+            const double window_math = static_cast<double>(g0.P) * sol.kb * cycles_per_tile(fidelity) / AICLK_HZ;
+            const bool plain_better = dr_req != 0 && g0.P <= DEST_RES_MAX_P && read_twice > window_math;
             ok = sol.res_kt == Kt && path_ok && geo_busiest(g1, G, sd, bal) < geo_busiest(g0, G, sd, bal) &&
                  bal_estimate(g1, G, sd, bal, Kt, fidelity, L, max_pkt) <
                      bal_estimate(g0, G, sd, bal, Kt, fidelity, L, max_pkt);
-            if (ok && plain_resident) {
+            if (ok && plain_better) {
                 // The plain plan's narrower W window alone would turn the stagger off (kimi_k3_kda_o_proj_ring: 1 %
                 // slower without it); keep what the regions' plan had.
                 regions_staggered = stagger_for(*sol_ro);
