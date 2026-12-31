@@ -69,6 +69,15 @@ void MetalEnvImpl::postfork_parent_all() {
     }
 }
 
+void MetalEnvImpl::postfork_child_all() {
+    // No locks: another parent thread may have held them at the fork, and the child has only this thread.
+    for (auto* impl : s_registry_) {
+        if (impl->cluster_) {
+            impl->cluster_->drop_device_power_release_in_fork_child();
+        }
+    }
+}
+
 MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::move(descriptor)) {
     initialize_base_objects();
     verify_fw_capabilities();
@@ -87,7 +96,8 @@ MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::mov
     // Initialize distributed context
     distributed_context_ = distributed::multihost::DistributedContext::get_current_world();
 
-    std::call_once(s_atfork_registered_, []() { pthread_atfork(prefork_check_all, postfork_parent_all, nullptr); });
+    std::call_once(
+        s_atfork_registered_, []() { pthread_atfork(prefork_check_all, postfork_parent_all, postfork_child_all); });
 
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     s_registry_.insert(this);

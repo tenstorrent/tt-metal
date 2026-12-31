@@ -472,6 +472,12 @@ void Cluster::suspend_device_power_release() {
     power_release_deadline_ = deadline;
 }
 
+void Cluster::drop_device_power_release_in_fork_child() {
+    power_release_deadline_.reset();
+    power_release_hook_owner_ = nullptr;
+    power_release_hook_ = nullptr;
+}
+
 void Cluster::resume_device_power_release() {
     std::lock_guard thread_lock(power_release_thread_mutex_);
     std::optional<std::chrono::steady_clock::time_point> deadline;

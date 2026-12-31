@@ -442,6 +442,8 @@ public:
     // For fork(): pause a pending release, then resume it.
     void suspend_device_power_release();
     void resume_device_power_release();
+    // In a fork child: forgets the parent's pending release, without locking.
+    void drop_device_power_release_in_fork_child();
     // Clears `owner`'s hook, and runs `while_held` with no release in progress.
     void clear_power_release_hook(const void* owner, const std::function<void()>& while_held);
 
