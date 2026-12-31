@@ -327,17 +327,17 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">block_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">full_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">narrow_row  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">row_num_datums  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">dense  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">configure_remap  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_fp32_dest_acc_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_ct_dim  </span><span class="tt-api-param-desc">Width of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: 1 to max (see note)   · Required: False (default = 8)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">full_ct_dim  </span><span class="tt-api-param-desc">Width of a full input in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: Divisible by block_ct_dim   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">narrow_row  </span><span class="tt-api-param-desc">Whether the provided input is narrow  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">row_num_datums  </span><span class="tt-api-param-desc">Number of datums per row  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: &gt;= 1; &lt;= 16 if narrow_row   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dense  </span><span class="tt-api-param-desc">Packs two 2 face tiles in a single 4 face region  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False (default false)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">configure_remap  </span><span class="tt-api-param-desc">Whether to (re)configure BH DEST remap (BH only)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False (default true)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">DEST accumulation mode  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
+<p>NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.</p>
 <p>NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim; full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset is computed as block_c_index * block_ct_dim. </p>
 </dd>
 </dl>
@@ -362,12 +362,11 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">block_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">full_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_fp32_dest_acc_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_ct_dim  </span><span class="tt-api-param-desc">Width of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: 1 to max (see note)   · Required: False (default = 8)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">full_ct_dim  </span><span class="tt-api-param-desc">Width of a full input in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: Divisible by block_ct_dim   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">DEST accumulation mode  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">Input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 <p>NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim; full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset is computed as block_c_index * block_ct_dim. </p>
@@ -390,13 +389,12 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">block_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">full_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block_rt_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block_c_index  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_ct_dim  </span><span class="tt-api-param-desc">Width of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: 1 to max (see note)   · Required: False (default = 8)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">full_ct_dim  </span><span class="tt-api-param-desc">Width of a full input in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: Divisible by block_ct_dim   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">Input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_rt_dim  </span><span class="tt-api-param-desc">Height of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt;= 1   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_c_index  </span><span class="tt-api-param-desc">Index of the currently processed block  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to (full_ct_dim / block_ct_dim) - 1   · Required: False  </span></p>
 </div>
 
 <p>NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim; full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset is computed as block_c_index * block_ct_dim. </p>
@@ -419,20 +417,20 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">block_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">full_ct_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">diagonal  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">narrow_row  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">row_num_datums  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">tile_dst_ct_offset  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">dense  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block_rt_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block_c_index  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">tile_dst_offset  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_ct_dim  </span><span class="tt-api-param-desc">Width of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: 1 to max (see note)   · Required: False (default = 8)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">full_ct_dim  </span><span class="tt-api-param-desc">Width of a full input in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: Divisible by block_ct_dim   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">diagonal  </span><span class="tt-api-param-desc">Whether to use diagonal packing  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">narrow_row  </span><span class="tt-api-param-desc">Whether the provided input is narrow  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">row_num_datums  </span><span class="tt-api-param-desc">Number of datums per row  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: &gt;= 1; &lt;= 16 if narrow_row   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_dst_ct_offset  </span><span class="tt-api-param-desc">Compile time offset for the index of the tile in the dest from which to pack  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: uint32_t   · Valid Range: 0 to 7 (0 to 3 if fp32 dest is enabled)   · Required: False (default=0)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dense  </span><span class="tt-api-param-desc">Packs two 2 face tiles in a single 4 face region  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False (default false)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_rt_dim  </span><span class="tt-api-param-desc">Height of a single block in tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt;= 1   · Required: False (default=1)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block_c_index  </span><span class="tt-api-param-desc">Block column index (used when full_ct_dim &gt; block_ct_dim)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to (full_ct_dim / block_ct_dim) - 1   · Required: False (default=0)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_dst_offset  </span><span class="tt-api-param-desc">Runtime offset for the index of the tile in the dest from which to pack  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 7 (0 to 3 if fp32 dest is enabled)   · Required: False (default=0)  </span></p>
 </div>
 
+<p>NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.</p>
 <p>NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim; full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset is computed as block_c_index * block_ct_dim.</p>
 <p>NOTE: Face geometry (face_r_dim, num_faces) is derived from the output circular buffer metadata configured on the host via CircularBufferConfig::set_unpack_face_geometry / CBFormatDescriptor::face_geometry. </p>
 </dd>
@@ -448,8 +446,7 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>

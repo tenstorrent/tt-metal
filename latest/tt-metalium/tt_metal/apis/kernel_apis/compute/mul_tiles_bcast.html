@@ -316,10 +316,9 @@
 <p>With acc_to_dest, every following <em>mul_tiles_bcast_cols</em> accumulates into its destination tile rather than overwriting it: DST[idst] += A * column 0 of B. That makes a column-broadcast multiply a MAC, so a weighted sum over several input tiles lands in one DST tile without an intermediate CB.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcA (operand A)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcB (operand B, column 0 broadcast)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A * B + dst_tile_idx of mul_tiles_bcast_cols  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcA (operand A)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcB (operand B, column 0 broadcast)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A * B + dst_tile_idx of mul_tiles_bcast_cols  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: 0,1   · Required: False  </span></p>
 </div>
 
 </dd>

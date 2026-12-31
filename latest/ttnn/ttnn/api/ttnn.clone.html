@@ -507,8 +507,9 @@ give a <code class="docutils literal notranslate"><span class="pre">UINT32</span
 <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> output. Any other dtype change, such as between an integer and a float dtype or to or from
 <code class="docutils literal notranslate"><span class="pre">UINT16</span></code>, is rejected; use <code class="docutils literal notranslate"><span class="pre">ttnn.typecast</span></code> for it. A conversion can change values:</p>
 <ul class="simple">
-<li><p>A conversion between float dtypes turns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> into infinity and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> into <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, as measured on
-Wormhole (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/51557">https://github.com/tenstorrent/tt-metal/issues/51557</a>).</p></li>
+<li><p>A conversion between float dtypes rounds to nearest (ties away from zero), flushes a result below the
+<code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> min-normal to <code class="docutils literal notranslate"><span class="pre">+0.0</span></code>, and turns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> into infinity and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> into <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, as
+measured on Wormhole (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/51557">https://github.com/tenstorrent/tt-metal/issues/51557</a>).</p></li>
 <li><p>A conversion to <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> rounds each group of 16 values to a shared exponent, the
 exponent of the group’s largest value, so small values next to a large one can become <code class="docutils literal notranslate"><span class="pre">0.0</span></code>: <code class="docutils literal notranslate"><span class="pre">1.0</span></code>
 does next to <code class="docutils literal notranslate"><span class="pre">2**20</span></code>.</p></li>

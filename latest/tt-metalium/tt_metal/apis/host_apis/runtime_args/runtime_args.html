@@ -314,11 +314,10 @@
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::variant&lt;CoreCoord,CoreRange,CoreRangeSet&gt; &amp;   · Valid Range: Any logical Tensix core coordinate(s) on which the kernel is placed   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: ttsl::Span&lt;const uint32_t&gt;   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -333,11 +332,10 @@
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::variant&lt;CoreCoord,CoreRange,CoreRangeSet&gt; &amp;   · Valid Range: Any logical Tensix core coordinate(s) on which the kernel is placed   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: initializer_list&lt;uint32_t&gt;   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -352,11 +350,10 @@
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Location of Tensix core(s) where the runtime args will be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::vector&lt;CoreCoord&gt; &amp;   · Valid Range: Any set of logical Tensix core coordinates on which the kernel is placed   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::vector&lt; vector&lt;uint32_t&gt; &gt; &amp;   · Valid Range: Outer vector size must be equal to size of core_spec vector   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -371,10 +368,9 @@
 <p>Return value: uint32_t *</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">logical_core  </span><span class="tt-api-param-desc">The location of the Tensix core where the runtime args will be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">logical_core  </span><span class="tt-api-param-desc">The location of the Tensix core where the runtime args will be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const CoreCoord &amp;   · Valid Range: Any logical Tensix core coordinate   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -389,9 +385,8 @@
 <p>Return value: std::vector&lt; std::vector&lt; RuntimeArgsData &gt; &gt; &amp;</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -406,10 +401,9 @@
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: ttsl::Span&lt;const uint32_t&gt;   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -424,10 +418,9 @@
 <p>Return value: void</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">runtime_args  </span><span class="tt-api-param-desc">The runtime args to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Type: std::initializer_list&lt;uint32_t&gt;   · Required: Yes  </span></p>
 </div>
 
 </dd>
@@ -442,9 +435,8 @@
 <p>Return value: RuntimeArgsData &amp;</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program containing kernels, circular buffers, semaphores  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kernel_id  </span><span class="tt-api-param-desc">ID of the kernel that will receive the runtime args  </span><span class="tt-api-param-desc tt-api-param-meta">Type: KernelHandle (uint64_t)   · Required: Yes  </span></p>
 </div>
 
 </dd>

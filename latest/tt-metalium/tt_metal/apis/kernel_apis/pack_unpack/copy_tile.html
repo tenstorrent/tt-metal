@@ -318,10 +318,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">cbid  </span><span class="tt-api-param-desc">The identifier of the input circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">Flag to perform transpose on SrcA  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">transpose_within_16x16_face  </span><span class="tt-api-param-desc">Flag to perform transpose within 16x16 face  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">cbid  </span><span class="tt-api-param-desc">The identifier of the input circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">Flag to perform transpose on SrcA  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Any positive value will indicate transpose is set   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">transpose_within_16x16_face  </span><span class="tt-api-param-desc">Flag to perform transpose within 16x16 face  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Any positive value sets it; needs 16-row faces, no unpack to DST   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -336,10 +335,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in_cb_id  </span><span class="tt-api-param-desc">The identifier of the source circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in_tile_index  </span><span class="tt-api-param-desc">The index of the tile to copy from the input CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_tile_index  </span><span class="tt-api-param-desc">The index of the tile in the DST register  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in_cb_id  </span><span class="tt-api-param-desc">The identifier of the source circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in_tile_index  </span><span class="tt-api-param-desc">The index of the tile to copy from the input CB  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_tile_index  </span><span class="tt-api-param-desc">The index of the tile in the DST register  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Must be less than the size of the DST register (16)   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -355,11 +353,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in_cb_id  </span><span class="tt-api-param-desc">The identifier of the source circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_in_tile_index  </span><span class="tt-api-param-desc">The index of the first tile to copy from the input CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_dst_tile_index  </span><span class="tt-api-param-desc">The index of the first destination tile in the DST register  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tiles to copy  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in_cb_id  </span><span class="tt-api-param-desc">The identifier of the source circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_in_tile_index  </span><span class="tt-api-param-desc">The index of the first tile to copy from the input CB  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_dst_tile_index  </span><span class="tt-api-param-desc">The index of the first destination tile in the DST register  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Must be less than the size of the DST register (16)   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tiles to copy  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: start_dst_tile_index + ntiles &lt;= DST register size   · Required: True  </span></p>
 </div>
 
 </dd>

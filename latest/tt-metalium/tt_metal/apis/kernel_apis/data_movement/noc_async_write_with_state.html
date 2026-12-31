@@ -315,14 +315,13 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on source core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template argument)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template argument)  </span><span class="tt-api-param-desc">Whether to increment write counters  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template argument)  </span><span class="tt-api-param-desc">Skip the cmd buf ready poll on the first burst (Blackhole only)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on source core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template argument)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template argument)  </span><span class="tt-api-param-desc">Whether to increment write counters  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template argument)  </span><span class="tt-api-param-desc">Skip the cmd buf ready poll on the first burst (Blackhole only)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 <p>Set skip_cmdbuf_chk only when write_cmd_buf is known to be ready: on the first call after <em>noc_async_write_set_state</em> or <em>noc_async_write_set_pcie_state</em> (those wait for write_cmd_buf and then write registers that do not make it busy again), or after the caller’s own noc_cmd_buf_ready returned true with nothing issued on write_cmd_buf since. Otherwise the previous call wrote NOC_CMD_CTRL and the poll is required: skipping it corrupts the transaction already in flight. </p>

@@ -316,14 +316,13 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_base_addr  </span><span class="tt-api-param-desc">Base address on the source endpoint that the saved read state selects  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_addr  </span><span class="tt-api-param-desc">Byte offset added to <em>src_base_addr</em> (see the notes below)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dest_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">trid  </span><span class="tt-api-param-desc">Transaction id to throttle on before the read is issued (see the notes below)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">skip_ptr_update (template argument)  </span><span class="tt-api-param-desc">Leave the read out of the issued-read count (see the notes below)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template argument)  </span><span class="tt-api-param-desc">Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_base_addr  </span><span class="tt-api-param-desc">Base address on the source endpoint that the saved read state selects  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: See <em>src_addr</em> · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_addr  </span><span class="tt-api-param-desc">Byte offset added to <em>src_base_addr</em> (see the notes below)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: <em>src_base_addr</em> + <em>src_addr</em> is an address on the source endpoint   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dest_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">trid  </span><span class="tt-api-param-desc">Transaction id to throttle on before the read is issued (see the notes below)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0x0 - 0xF (0x0 - 0x7 on Quasar)   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">skip_ptr_update (template argument)  </span><span class="tt-api-param-desc">Leave the read out of the issued-read count (see the notes below)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template argument)  </span><span class="tt-api-param-desc">Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 <p>Notes:</p>

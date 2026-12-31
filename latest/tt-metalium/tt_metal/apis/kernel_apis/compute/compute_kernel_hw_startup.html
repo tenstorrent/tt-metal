@@ -318,11 +318,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">src_order  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb0  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb1  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_order  </span><span class="tt-api-param-desc">How icb0/icb1 map onto SrcA/SrcB (Regular or Reverse)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: SrcOrder   · Valid Range: N/A   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand A  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand B  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">The identifier of the output circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -336,9 +335,8 @@
 <p>Convenience overload for hardware initialization when only one input circular buffer is used. Both input operands (srcA and srcB) will be programmed using the same circular buffer identifier (<code class="docutils literal notranslate"><span class="pre">icb0</span></code>). Internally, this calls the three-parameter version with <code class="docutils literal notranslate"><span class="pre">icb0</span></code> passed for both input operands.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb0  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) used for both input ops  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">The identifier of the output circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>

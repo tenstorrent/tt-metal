@@ -325,9 +325,8 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">Value to fill tile with.  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">Value to fill tile with.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: float   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -343,9 +342,8 @@
 Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">Value to fill tile with (unsigned integer)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">Value to fill tile with (unsigned integer)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Required: True  </span></p>
 </div>
 
 <dl class="field-list simple">
@@ -367,9 +365,8 @@ Return value: None</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">The bit-cast representation of a floating-point value to be used as output  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">param0  </span><span class="tt-api-param-desc">The bit-cast representation of a floating-point value to be used as output  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must represent a valid bit-cast float value   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -384,11 +381,10 @@ Return value: None</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">row_begin  </span><span class="tt-api-param-desc">The first tile row to fill  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">row_end  </span><span class="tt-api-param-desc">One past the last tile row to fill  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">value  </span><span class="tt-api-param-desc">Value to fill the rows with  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">row_begin  </span><span class="tt-api-param-desc">The first tile row to fill  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31, less than row_end   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">row_end  </span><span class="tt-api-param-desc">One past the last tile row to fill  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: row_begin + 1 to 32   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">value  </span><span class="tt-api-param-desc">Value to fill the rows with  </span><span class="tt-api-param-desc tt-api-param-meta">Type: float   · Required: True  </span></p>
 </div>
 
 </dd>

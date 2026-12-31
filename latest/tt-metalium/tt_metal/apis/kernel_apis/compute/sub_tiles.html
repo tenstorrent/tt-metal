@@ -315,10 +315,9 @@
 <p>Paired init for two-operand element-wise subtraction (sub_tiles). Configures the unpacker and math pipeline so that SrcA &lt;- icb0 and SrcB &lt;- icb1. Call before sub_tiles. The one-time hardware configuration must already have been performed via compute_kernel_hw_startup(icb0, icb1, ocb) at the start of MAIN. For general information on init functions refer to any_init. For the dest-reuse variant (one operand from DST) use sub_reuse_dest_init&lt;reuse_dest&gt; below.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcA (operand A)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcB (operand B)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A - B + dst_tile_idx of sub_tiles  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcA (operand A)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">CB whose tile is unpacked into SrcB (operand B)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A - B + dst_tile_idx of sub_tiles  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: 0,1   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -333,12 +332,11 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">itile0  </span><span class="tt-api-param-desc">The index of tile A within the first CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">itile1  </span><span class="tt-api-param-desc">The index of tile B within the second CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG for the result C  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile0  </span><span class="tt-api-param-desc">The index of tile A within the first CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile1  </span><span class="tt-api-param-desc">The index of tile B within the second CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG for the result C  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -354,13 +352,12 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile0  </span><span class="tt-api-param-desc">The index of the first tile A within the first CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile1  </span><span class="tt-api-param-desc">The index of the first tile B within the second CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_idst  </span><span class="tt-api-param-desc">The index of the first tile in DST REG for the result C  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tile pairs to subtract  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile0  </span><span class="tt-api-param-desc">The index of the first tile A within the first CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile1  </span><span class="tt-api-param-desc">The index of the first tile B within the second CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_idst  </span><span class="tt-api-param-desc">The index of the first tile in DST REG for the result C  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tile pairs to subtract  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: start_idst + ntiles &lt;= acquired DST REG size   · Required: True  </span></p>
 </div>
 
 </dd>

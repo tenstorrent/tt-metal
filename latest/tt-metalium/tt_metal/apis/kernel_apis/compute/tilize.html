@@ -316,10 +316,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">Input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block  </span><span class="tt-api-param-desc">Size of tile block to work on  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt; 0   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -333,12 +332,11 @@
 <p>Short initializes the tilize operation with reduction.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">neginf_srcA  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">zero_srcA_reduce  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb0  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb1_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">neginf_srcA  </span><span class="tt-api-param-desc">NegInf source A flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">zero_srcA_reduce  </span><span class="tt-api-param-desc">Zero source A for reduce flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">Input circular buffer A identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1_scaler  </span><span class="tt-api-param-desc">Input circular buffer for scaler  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block  </span><span class="tt-api-param-desc">Size of tile block to work on  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt; 0   · Required: True  </span></p>
 </div>
 
 <p>Unpack face geometry for operand A comes from circular-buffer metadata (JIT unpack_tile_* arrays), e.g. set_unpack_face_geometry / set_tile_dims on the host. </p>
@@ -354,11 +352,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">old_icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">new_icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">old_icb  </span><span class="tt-api-param-desc">Previous input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">new_icb  </span><span class="tt-api-param-desc">New input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block  </span><span class="tt-api-param-desc">Size of tile block to work on  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt; 0   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -373,12 +370,11 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">input_tile_index  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">output_tile_index  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">Input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block  </span><span class="tt-api-param-desc">Size of tile block to work on  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt; 0   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">input_tile_index  </span><span class="tt-api-param-desc">Index of the input tile in the icb  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt;= 0   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">output_tile_index  </span><span class="tt-api-param-desc">Index of the output tile in the ocb  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt;= 0   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -393,15 +389,14 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">neginf_srcA  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reload_srcB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">zero_srcA  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">zero_srcA_reduce  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb0  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb1  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">block  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">tile_idx_b  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">neginf_srcA  </span><span class="tt-api-param-desc">NegInf source A flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reload_srcB  </span><span class="tt-api-param-desc">Reload source B flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: std::uint32_t   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">zero_srcA  </span><span class="tt-api-param-desc">Zero source A flag (false only on WH/QSR)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">zero_srcA_reduce  </span><span class="tt-api-param-desc">Zero source A for reduce flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">Input circular buffer A identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">Input circular buffer B identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">block  </span><span class="tt-api-param-desc">Size of tile block to work on  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt; 0   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_idx_b  </span><span class="tt-api-param-desc">Tile index for source B  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: &gt;= 0   · Required: True  </span></p>
 </div>
 
 <p>Operand A face geometry is read from circular-buffer unpack metadata. </p>
@@ -418,9 +413,8 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">Input circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">Output circular buffer identifier  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>

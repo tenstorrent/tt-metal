@@ -325,15 +325,14 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">L_FORMAT  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">L_NEGATED  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">L_CACHED  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_fp32_dest_acc_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">cb_l  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">l_tile_idx  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">idst_in  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">idst_out  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">L_FORMAT  </span><span class="tt-api-param-desc">Data format of the L tile in L1; must be cb_l’s data format  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: DataFormat   · Valid Range: Float32 (default), Float16_b   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">L_NEGATED  </span><span class="tt-api-param-desc">The tile holds -L below the diagonal  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true, false (default)   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">L_CACHED  </span><span class="tt-api-param-desc">Read L through the math RISC’s L1 data cache; switched for the duration of the call when that differs from the firmware’s setting  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true (default), false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">32-bit destination accumulation is enabled  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true (default: the kernel’s fp32_dest_acc_en)   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">cb_l  </span><span class="tt-api-param-desc">Circular buffer holding the L tile  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">l_tile_idx  </span><span class="tt-api-param-desc">Index of the L tile within cb_l, relative to its front  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Less than the number of front-waited tiles   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst_in  </span><span class="tt-api-param-desc">DST register index of the right-hand side  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst_out  </span><span class="tt-api-param-desc">DST register index that receives X  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Less than the size of the DST register buffer, not idst_in   · Required: True  </span></p>
 </div>
 
 </dd>

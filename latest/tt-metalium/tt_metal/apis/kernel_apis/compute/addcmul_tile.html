@@ -334,12 +334,11 @@
 <p>The DST register buffer must be in acquired state via <em>acquire_dst</em> call. This call is blocking and is only available on the compute engine.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst0  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (first input)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst1  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (second input)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst2  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (third input)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">value  </span><span class="tt-api-param-desc">Scalar constant multiplier  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">odst  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (output)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst0  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (first input)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst1  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (second input)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst2  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (third input)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">value  </span><span class="tt-api-param-desc">Scalar constant multiplier  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Any valid value   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">odst  </span><span class="tt-api-param-desc">Index of the tile in DST register buffer (output)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
 </div>
 
 </dd>

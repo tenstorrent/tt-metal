@@ -332,13 +332,12 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_type  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">dense_tiles  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ocb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_type  </span><span class="tt-api-param-desc">The type of reduce op - sum, average or maximum  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: PoolType   · Valid Range: {SUM, AVG, MAX}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_dim  </span><span class="tt-api-param-desc">The dimension of reduce op - row, column or both  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: ReduceDim   · Valid Range: {REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dense_tiles  </span><span class="tt-api-param-desc">Quasar only. Write the result in the compact Dest layout of the tiny output tile  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: {false, true}   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand A  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb_scaler  </span><span class="tt-api-param-desc">CB holding scaling factors (see above)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ocb  </span><span class="tt-api-param-desc">The identifier of the output circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -361,14 +360,13 @@
 <p>NOTE: Before the next operation is initialized, the <code class="docutils literal notranslate"><a class="reference internal" href="#namespaceckernel_1a31c2c228ba7835b076c39bd35984a36a"><span class="std std-ref"><span class="pre">reduce_uninit</span></span></a></code> function must be called to reset the packer state to default. NOTE: For SUM and AVG operations, the value in <code class="docutils literal notranslate"><span class="pre">icb_scaler</span></code> is a scaling factor of the final sum of values across rows/columns/both, so there is no real constraint in terms of it’s value. For MAX operation, maximum value will be obtained as expected, but it will be scaled by the values in <code class="docutils literal notranslate"><span class="pre">icb_scaler</span></code>. In any case, it is recommended to use the above-mentioned scaling factors to ensure that operations function as intended. Refer to ISA documentation for more details. NOTE: For other valid ways of populating the <code class="docutils literal notranslate"><span class="pre">icb_scaler</span></code>, refer to the ISA documentation. Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_type  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">itile  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">itile_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">idst  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_type  </span><span class="tt-api-param-desc">The type of reduce op - sum, average or maximum  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: PoolType   · Valid Range: {SUM, AVG, MAX}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_dim  </span><span class="tt-api-param-desc">The dimension of reduce op - row, column or both  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: ReduceDim   · Valid Range: {REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand A  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb_scaler  </span><span class="tt-api-param-desc">CB holding scaling factors (see above)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile  </span><span class="tt-api-param-desc">The index of the tile within the first CB  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile_scaler  </span><span class="tt-api-param-desc">The index of the tile within the scaling factor CB.  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG for the result  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -384,15 +382,14 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_type  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">reduce_dim  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">start_itile  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">itile_scaler  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">start_idst  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ntiles  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_type  </span><span class="tt-api-param-desc">The type of reduce op - sum, average or maximum  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: PoolType   · Valid Range: {SUM, AVG, MAX}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">reduce_dim  </span><span class="tt-api-param-desc">The dimension of reduce op - row, column or both  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: ReduceDim   · Valid Range: {REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR}   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand A  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb_scaler  </span><span class="tt-api-param-desc">CB holding scaling factors (see reduce_init/reduce_tile)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile  </span><span class="tt-api-param-desc">The index of the first tile within the first CB  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile_scaler  </span><span class="tt-api-param-desc">The index of the tile within the scaling factor CB  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_idst  </span><span class="tt-api-param-desc">The index of the first tile in DST REG for the result  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tiles to reduce  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: start_idst + ntiles &lt;= acquired DST REG size   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -407,8 +404,7 @@
 <p>NOTE: This function is slated for removal as part of tt-metal#22904.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing operand A (same as reduce_init)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: False  </span></p>
 </div>
 
 </dd>

@@ -321,11 +321,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">out_of_order_output  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ifrom_dst  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">output_tile_index  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">out_of_order_output  </span><span class="tt-api-param-desc">Whether to allow out-of-order output  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ifrom_dst  </span><span class="tt-api-param-desc">The index of the tile in the DEST register  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the DEST register (16)   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the output circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">output_tile_index  </span><span class="tt-api-param-desc">The index of the tile in the output CB to copy to  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -343,10 +342,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ifrom_dst  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">icb  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">ntiles  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ifrom_dst  </span><span class="tt-api-param-desc">The index of the first tile in the DEST register  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the DEST register (16)   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the output circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of tiles to copy from DEST to CB  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the size of the DEST register (16)   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -363,10 +361,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_tile_dim_reconfig_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_fp32_dest_acc_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">new_cb_id  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_tile_dim_reconfig_en  </span><span class="tt-api-param-desc">Toggle tile reconfiguration  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">FP32 dest accumulation mode  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">new_cb_id  </span><span class="tt-api-param-desc">New data format operand value  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Any   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -383,11 +380,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_tile_dim_reconfig_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Template  </span><span class="tt-api-param-desc">is_fp32_dest_acc_en  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">old_cb_id  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">new_cb_id  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_tile_dim_reconfig_en  </span><span class="tt-api-param-desc">Toggle tile reconfiguration  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">FP32 dest accumulation mode  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: bool   · Valid Range: true/false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">old_cb_id  </span><span class="tt-api-param-desc">Previous data format operand value  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Any   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">new_cb_id  </span><span class="tt-api-param-desc">New data format operand value  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Any   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -404,8 +400,7 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Param Type  </span><span class="tt-api-param-desc">Name  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">Function  </span><span class="tt-api-param-desc">l1_acc_en  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">l1_acc_en  </span><span class="tt-api-param-desc">L1 accumulation enable flag  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: 0 or 1   · Required: True  </span></p>
 </div>
 
 </dd>

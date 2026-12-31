@@ -314,14 +314,13 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Source address in local L1 memory  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_noc_addr_multicast  </span><span class="tt-api-param-desc">Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">num_dests  </span><span class="tt-api-param-desc">Number of destinations that the multicast source is targeting  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">linked  </span><span class="tt-api-param-desc">Whether the transaction is linked  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template argument)  </span><span class="tt-api-param-desc">NOC tracing enable  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Source address in local L1 memory  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_noc_addr_multicast  </span><span class="tt-api-param-desc">Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint64_t   · Valid Range: Results of <em>get_noc_multicast_addr</em> calls   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0..NOC_MAX_BURST_SIZE   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">num_dests  </span><span class="tt-api-param-desc">Number of destinations that the multicast source is targeting  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 1..(number of cores - 1)   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">linked  </span><span class="tt-api-param-desc">Whether the transaction is linked  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint8_t   · Valid Range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template argument)  </span><span class="tt-api-param-desc">NOC tracing enable  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>

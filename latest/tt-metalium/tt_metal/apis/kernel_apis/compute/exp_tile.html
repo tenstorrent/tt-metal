@@ -335,20 +335,20 @@
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
 <p class="tt-api-param-row"><span class="tt-api-param-name">Template Parameter  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">approx  </span><span class="tt-api-param-desc">Enable approximate mode.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">scale_en  </span><span class="tt-api-param-desc">Enable input scaling by a constant factor in approximate or non-approximate mode  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">input_clamping  </span><span class="tt-api-param-desc">If approx, controls whether very negative inputs are clamped to prevent incorrect outputs  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">iterations  </span><span class="tt-api-param-desc">Number of iterations over 32-SFPU lanes to run  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">Whether DEST holds float32 values  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">scale_dtype  </span><span class="tt-api-param-desc">Encoding of the scale argument (see ScaleDType)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">approx  </span><span class="tt-api-param-desc">Enable approximate mode.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true, false   · Default: false  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">scale_en  </span><span class="tt-api-param-desc">Enable input scaling by a constant factor in approximate or non-approximate mode  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true, false   · Default: false  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">input_clamping  </span><span class="tt-api-param-desc">If approx, controls whether very negative inputs are clamped to prevent incorrect outputs  </span><span class="tt-api-param-desc tt-api-param-meta">Type: InputClamping · Valid Range: ClampToNegative, None   · Default: ClampToNegative  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">iterations  </span><span class="tt-api-param-desc">Number of iterations over 32-SFPU lanes to run  </span><span class="tt-api-param-desc tt-api-param-meta">Type: int   · Valid Range: Positive integer   · Default: 8  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">Whether DEST holds float32 values  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true, false   · Default: DST_ACCUM_MODE  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">scale_dtype  </span><span class="tt-api-param-desc">Encoding of the scale argument (see ScaleDType)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: ScaleDType · Valid Range: Bf16, Fp32   · Default: Bf16  </span></p>
 </div>
 
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
 <p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">vector_mode  </span><span class="tt-api-param-desc">Specifies the vector mode for computation (default: VectorMode::RC)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">scale  </span><span class="tt-api-param-desc">Scale factor the input is multiplied by if scale_en is true, in the scale_dtype encoding (default: 1.0f)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">vector_mode  </span><span class="tt-api-param-desc">Specifies the vector mode for computation (default: VectorMode::RC)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: VectorMode   · Valid Range: Subject to specific hardware/kernel limits   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">scale  </span><span class="tt-api-param-desc">Scale factor the input is multiplied by if scale_en is true, in the scale_dtype encoding (default: 1.0f)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Bf16: bfloat16 bits in the low 16 bits; Fp32: float32 bits, not subnormal   · Required: False  </span></p>
 </div>
 
 <p>The input is multiplied by the scale before the exponential, so any rounding error in the scale is magnified in the result. With ScaleDType::Bf16 the scale is a bfloat16, usually a float32 with its low 16 bits dropped (<code class="docutils literal notranslate"><span class="pre">scale_fp32</span> <span class="pre">&gt;&gt;</span> <span class="pre">16</span></code>, which rounds towards zero); ScaleDType::Fp32 takes the float32 scale itself.</p>

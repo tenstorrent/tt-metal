@@ -326,15 +326,15 @@
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
 <p class="tt-api-param-row"><span class="tt-api-param-name">Template Parameter  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">Whether DST holds 32-bit data  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">vec_mode  </span><span class="tt-api-param-desc">The faces to compute (Quasar: RC only)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">iterations  </span><span class="tt-api-param-desc">Number of iterations over 32-SFPU lanes to run (8 = whole face)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">is_fp32_dest_acc_en  </span><span class="tt-api-param-desc">Whether DST holds 32-bit data  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: true, false   · Default: DST_ACCUM_MODE  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">vec_mode  </span><span class="tt-api-param-desc">The faces to compute (Quasar: RC only)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: VectorMode   · Valid Range: R, C, RC   · Default: RC  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">iterations  </span><span class="tt-api-param-desc">Number of iterations over 32-SFPU lanes to run (8 = whole face)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: int   · Valid Range: Even positive integer (Quasar: 8)   · Default: 8  </span></p>
 </div>
 
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
 <p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
 </div>
 
 </dd>

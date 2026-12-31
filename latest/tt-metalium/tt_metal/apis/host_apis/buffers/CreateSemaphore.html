@@ -320,10 +320,9 @@
 <p>Return value: Semaphore id (uint32_t). This can be used inside a kernel to extract the address using get_semaphore</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program to which semaphore will be added to  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Range of the Tensix coordinates using the semaphore  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">initial_value  </span><span class="tt-api-param-desc">Initial value of the semaphore  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program to which semaphore will be added to  </span><span class="tt-api-param-desc tt-api-param-meta">Type: Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Range of the Tensix coordinates using the semaphore  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::variant&lt;CoreRange,CoreRangeSet&gt; &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">initial_value  </span><span class="tt-api-param-desc">Initial value of the semaphore  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Required: Yes  </span></p>
 </div>
 
 </dd>

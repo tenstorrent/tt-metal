@@ -314,11 +314,10 @@
 <p>Return value: uint64_t</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc_x  </span><span class="tt-api-param-desc">Physical x coordinate of core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc_y  </span><span class="tt-api-param-desc">Physical y coordinate of core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc_x  </span><span class="tt-api-param-desc">Physical x coordinate of core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: WH: 0-9, BH: 0-16   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc_y  </span><span class="tt-api-param-desc">Physical y coordinate of core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: WH: 0-11, BH: 0-11   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
 </div>
 
 </dd>

@@ -315,8 +315,7 @@
 <p>Paired init function for transpose_tile. Must be preceded - exactly once, at the very top of the kernel - by compute_kernel_hw_startup(icb, ocb), which performs the one-time hardware configuration. <a class="reference internal" href="#namespaceckernel_1aec1149d2f93bd84605075911a2634b19"><span class="std std-ref">transpose_init()</span></a> then reconfigures the unpacker/math pipeline for the transpose op and is the function to call before <a class="reference internal" href="#namespaceckernel_1afee4b73efadcb636f4b3f7f481a4abb7"><span class="std std-ref">transpose_tile()</span></a> (including when switching to transpose from another op). For general information on init functions refer to any_init.</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing input  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing input  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -332,10 +331,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">itile  </span><span class="tt-api-param-desc">The index of tile A within the first CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG for the result B  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">itile  </span><span class="tt-api-param-desc">The index of tile A within the first CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG for the result B  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -351,11 +349,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile  </span><span class="tt-api-param-desc">The index of the first tile A within the CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">start_idst  </span><span class="tt-api-param-desc">The index of the first destination tile in DST REG  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tiles to transpose  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_itile  </span><span class="tt-api-param-desc">The index of the first tile A within the CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">start_idst  </span><span class="tt-api-param-desc">The index of the first destination tile in DST REG  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ntiles  </span><span class="tt-api-param-desc">The number of consecutive tiles to transpose  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: start_idst + ntiles &lt;= acquired DST REG size   · Required: True  </span></p>
 </div>
 
 </dd>

@@ -315,13 +315,12 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_noc_addr  </span><span class="tt-api-param-desc">Encoding of the source NOC location (x,y)+address  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">max_page_size (template argument)  </span><span class="tt-api-param-desc">Maximum size of a single transaction in bytes  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template argument)  </span><span class="tt-api-param-desc">NOC tracing enable  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_noc_addr  </span><span class="tt-api-param-desc">Encoding of the source NOC location (x,y)+address  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint64_t   · Valid range: Results of <em>get_noc_addr</em> calls   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data transfer in bytes  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">max_page_size (template argument)  </span><span class="tt-api-param-desc">Maximum size of a single transaction in bytes  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Any uint32_t number   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template argument)  </span><span class="tt-api-param-desc">NOC tracing enable  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>

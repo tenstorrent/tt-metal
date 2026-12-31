@@ -314,11 +314,10 @@
 <p>Return value: uint64_t</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">bank_id  </span><span class="tt-api-param-desc">DRAM/L1 bank id  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">bank_address_offset  </span><span class="tt-api-param-desc">DRAM/L1 bank address offset  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">DRAM (template argument)  </span><span class="tt-api-param-desc">Signifies if address is from DRAM or L1  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">bank_id  </span><span class="tt-api-param-desc">DRAM/L1 bank id  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Refer to relevant yaml in “tt_metal/soc_descriptors”   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">bank_address_offset  </span><span class="tt-api-param-desc">DRAM/L1 bank address offset  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">DRAM (template argument)  </span><span class="tt-api-param-desc">Signifies if address is from DRAM or L1  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: True or False   · Required: True  </span></p>
 </div>
 
 </dd>

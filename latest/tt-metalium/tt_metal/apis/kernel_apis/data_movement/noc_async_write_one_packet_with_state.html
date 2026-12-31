@@ -314,11 +314,10 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on source core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template argument)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on source core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory on destination core  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template argument)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>

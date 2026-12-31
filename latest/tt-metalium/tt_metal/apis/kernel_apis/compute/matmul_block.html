@@ -319,13 +319,12 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in0_cb_id  </span><span class="tt-api-param-desc">The identifier of the first input circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in1_cb_id  </span><span class="tt-api-param-desc">The identifier of the second input circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">The transpose flag for performing transpose operation on B  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ct_dim  </span><span class="tt-api-param-desc">The column dimension for the output block.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">rt_dim  </span><span class="tt-api-param-desc">The row dimension for the output block.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kt_dim  </span><span class="tt-api-param-desc">The inner dimension.  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in0_cb_id  </span><span class="tt-api-param-desc">The identifier of the first input circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in1_cb_id  </span><span class="tt-api-param-desc">The identifier of the second input circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">The transpose flag for performing transpose operation on B  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Any positive value will indicate transpose is set   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ct_dim  </span><span class="tt-api-param-desc">The column dimension for the output block.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block B column dimension; 1 to 8 in half-sync mode, 1 to 16 in full-sync mode   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">rt_dim  </span><span class="tt-api-param-desc">The row dimension for the output block.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block A row dimension; 1 to 8 in half-sync mode, 1 to 16 in full-sync mode   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kt_dim  </span><span class="tt-api-param-desc">The inner dimension.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block A column dimension   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -342,16 +341,15 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in0_cb_id  </span><span class="tt-api-param-desc">The identifier of the first input circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in1_cb_id  </span><span class="tt-api-param-desc">The identifier of the second input circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in0_tile_index  </span><span class="tt-api-param-desc">The index of the tile in block A from the first input CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">in1_tile_index  </span><span class="tt-api-param-desc">The index of the tile in block B from the second input CB  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG to which the result C will be written.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">The transpose flag for performing transpose operation on tiles in B.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ct_dim  </span><span class="tt-api-param-desc">The column dimension for the output block.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">rt_dim  </span><span class="tt-api-param-desc">The row dimension for the output block.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">kt_dim  </span><span class="tt-api-param-desc">The inner dimension.  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in0_cb_id  </span><span class="tt-api-param-desc">The identifier of the first input circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in1_cb_id  </span><span class="tt-api-param-desc">The identifier of the second input circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in0_tile_index  </span><span class="tt-api-param-desc">The index of the tile in block A from the first input CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">in1_tile_index  </span><span class="tt-api-param-desc">The index of the tile in block B from the second input CB  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the CB   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST REG to which the result C will be written.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">transpose  </span><span class="tt-api-param-desc">The transpose flag for performing transpose operation on tiles in B.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: Must be true or false   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ct_dim  </span><span class="tt-api-param-desc">The column dimension for the output block.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block B column dimension   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">rt_dim  </span><span class="tt-api-param-desc">The row dimension for the output block.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block A row dimension   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">kt_dim  </span><span class="tt-api-param-desc">The inner dimension.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be equal to block A column dimension   · Required: True  </span></p>
 </div>
 
 </dd>

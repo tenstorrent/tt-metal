@@ -315,10 +315,9 @@
 <p>Template for initializing element-wise binary operations. Template parameters: full_init: if true, the full init is performed (unpack+math), otherwise only math init is performed eltwise_binary_type: the binary operation type</p>
 <p>Function </p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A [+,-,x] B + dst_tile_idx of *_tiles, depending on the eltwise_binary_type  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb0  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing A  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">icb1  </span><span class="tt-api-param-desc">The identifier of the circular buffer (CB) containing B  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">acc_to_dest  </span><span class="tt-api-param-desc">If true, operation = A [+,-,x] B + dst_tile_idx of *_tiles, depending on the eltwise_binary_type  </span><span class="tt-api-param-desc tt-api-param-meta">Type: bool   · Valid Range: 0,1   · Required: False  </span></p>
 </div>
 
 </dd>

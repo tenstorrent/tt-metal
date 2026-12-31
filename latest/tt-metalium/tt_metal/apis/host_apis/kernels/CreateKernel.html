@@ -318,11 +318,10 @@
 <p>Return value: Kernel ID (uintptr_t)</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program to which this kernel will be added to  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">file_name  </span><span class="tt-api-param-desc">Path to kernel src. Assumed to be absolute/relative to CWD, but will fall back to relative path from TT_METAL_HOME/TT_METAL_KERNEL_PATH.  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Either a single logical core, a range of logical cores or a set of logical core ranges that indicate which cores kernel is placed on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">config  </span><span class="tt-api-param-desc">Config for data movement or compute kernel  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">program  </span><span class="tt-api-param-desc">The program to which this kernel will be added to  </span><span class="tt-api-param-desc tt-api-param-meta">Type: Program &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">file_name  </span><span class="tt-api-param-desc">Path to kernel src. Assumed to be absolute/relative to CWD, but will fall back to relative path from TT_METAL_HOME/TT_METAL_KERNEL_PATH.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::string &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">core_spec  </span><span class="tt-api-param-desc">Either a single logical core, a range of logical cores or a set of logical core ranges that indicate which cores kernel is placed on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::variant&lt;CoreCoord, CoreRange, CoreRangeSet&gt; &amp;   · Required: Yes  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">config  </span><span class="tt-api-param-desc">Config for data movement or compute kernel  </span><span class="tt-api-param-desc tt-api-param-meta">Type: const std::variant&lt;DataMovementConfig, ComputeConfig&gt; &amp;   · Required: Yes  </span></p>
 </div>
 
 </dd>

@@ -325,10 +325,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">vector_mode  </span><span class="tt-api-param-desc">The faces to compute (default: VectorMode::RC, the whole tile)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">ITERATIONS  </span><span class="tt-api-param-desc">Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar.  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">idst  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">vector_mode  </span><span class="tt-api-param-desc">The faces to compute (default: VectorMode::RC, the whole tile)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: VectorMode   · Valid Range: Subject to specific hardware/kernel limits   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">ITERATIONS  </span><span class="tt-api-param-desc">Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar.  </span><span class="tt-api-param-desc tt-api-param-meta">Type: int   · Valid Range: 1 to 8   · Required: False (8)  </span></p>
 </div>
 
 </dd>

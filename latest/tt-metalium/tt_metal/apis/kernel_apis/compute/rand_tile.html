@@ -325,10 +325,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in the DST register buffer  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">from  </span><span class="tt-api-param-desc">FP32 bit pattern for the inclusive lower bound  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">scale  </span><span class="tt-api-param-desc">FP32 bit pattern producing [from, from + scale], inclusively  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in the DST register buffer  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">from  </span><span class="tt-api-param-desc">FP32 bit pattern for the inclusive lower bound  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Any supported FP32 value   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">scale  </span><span class="tt-api-param-desc">FP32 bit pattern producing [from, from + scale], inclusively  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be non-negative; zero produces a constant tile   · Required: True  </span></p>
 </div>
 
 </dd>

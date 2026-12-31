@@ -314,16 +314,15 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">id  </span><span class="tt-api-param-desc">Page id  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">addrgen  </span><span class="tt-api-param-desc">Address generator object  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data in bytes  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">offset  </span><span class="tt-api-param-desc">Custom address offset  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">AddrGen (template parameter)  </span><span class="tt-api-param-desc">Address generator class  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template parameter)  </span><span class="tt-api-param-desc">NOC tracing enable  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">id  </span><span class="tt-api-param-desc">Page id  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Any uint32_t number   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">addrgen  </span><span class="tt-api-param-desc">Address generator object  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: AddrGen   · Valid range: N/A   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">src_local_l1_addr  </span><span class="tt-api-param-desc">Address in local L1 memory  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..L1 size   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">size  </span><span class="tt-api-param-desc">Size of data in bytes  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..NOC_MAX_BURST_SIZE MB   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">offset  </span><span class="tt-api-param-desc">Custom address offset  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">Which NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">AddrGen (template parameter)  </span><span class="tt-api-param-desc">Address generator class  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: typename   · Valid range: Any AddrGen class in <em>dataflow_api_addrgen.h</em> · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">enable_noc_tracing (template parameter)  </span><span class="tt-api-param-desc">NOC tracing enable  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the write is posted (i.e. no ack required)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>

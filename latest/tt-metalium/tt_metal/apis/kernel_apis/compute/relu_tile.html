@@ -323,8 +323,7 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -358,10 +357,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">upper_limit  </span><span class="tt-api-param-desc">Upper limit of relu_min  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">upper_limit  </span><span class="tt-api-param-desc">Upper limit of relu_min  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Greater than 0   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -395,10 +393,9 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">lower_limit  </span><span class="tt-api-param-desc">Upper limit of relu_min  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">lower_limit  </span><span class="tt-api-param-desc">Upper limit of relu_min  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Greater than 0   · Required: True  </span></p>
 </div>
 
 </dd>
@@ -432,10 +429,28 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">slope  </span><span class="tt-api-param-desc">slope used in leaky relu - will reinterpret unsigned int to float  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">tile_index  </span><span class="tt-api-param-desc">The index of the tile in DST register buffer to perform the computation on  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Must be less than the size of the DST register buffer   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">slope  </span><span class="tt-api-param-desc">slope used in leaky relu - will reinterpret unsigned int to float  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: Greater than 0   · Required: True  </span></p>
+</div>
+
+</dd>
+</dl>
+
+<dl class="cpp function">
+<dt class="sig sig-object cpp" id="_CPPv4I_11TensorShape_N3llk4sfpu15PaddingAgnosticEEN7ckernel15leaky_relu_tileEv8uint32_t8uint32_t8uint32_t">
+<span class="k"><span class="pre">template</span></span><span class="p"><span class="pre">&lt;</span></span><span class="n"><span class="pre">TensorShape</span></span><span class="w"> </span><span class="sig-name descname"><span class="n"><span class="pre">shape</span></span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="n"><span class="pre">llk</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">sfpu</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">PaddingAgnostic</span></span><span class="w"> </span><span class="sig-name descname"><span class="n"><span class="pre">padding</span></span></span><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="n"><span class="pre">llk</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">sfpu</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">PaddingAgnostic</span></span><span class="p"><span class="pre">::</span></span><span class="n"><span class="pre">Yes</span></span><span class="p"><span class="pre">&gt;</span></span><br><span class="target" id="namespaceckernel_1a34db45deec82cbba369de33266276133"></span><span class="kt"><span class="pre">void</span></span><span class="w"> </span><span class="sig-prename descclassname"><span class="n"><span class="pre">ckernel</span></span><span class="p"><span class="pre">::</span></span></span><span class="sig-name descname"><span class="n"><span class="pre">leaky_relu_tile</span></span></span><span class="sig-paren">(</span><span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">output</span></span>, <span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">input</span></span>, <span class="n"><span class="pre">uint32_t</span></span><span class="w"> </span><span class="n sig-param"><span class="pre">slope</span></span><span class="sig-paren">)</span><a class="headerlink" href="#_CPPv4I_11TensorShape_N3llk4sfpu15PaddingAgnosticEEN7ckernel15leaky_relu_tileEv8uint32_t8uint32_t8uint32_t" title="Permalink to this definition"></a><br>
+</dt>
+<dd>
+<p>Performs element-wise computation of output = input &lt; 0 ? input * slope : input on the region <em>shape</em> of the tiles in DST register. Out of place; pass the same index for output and input to operate in place. The DST register buffer must be in acquired state via <em>acquire_dst</em> call. This call is blocking and is only available on the compute engine.</p>
+<p>Return value: None</p>
+<p></p>
+<div class="tt-api-param-list colwidths-auto docutils container">
+<p class="tt-api-param-row"><span class="tt-api-param-name">shape  </span><span class="tt-api-param-desc">Region of the tiles to process  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: TensorShape   · Valid Range: At most 2x2 faces of at most 16x16   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">padding  </span><span class="tt-api-param-desc">Whether the call may compute on lanes outside <em>shape</em></span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Template   · Type: PaddingAgnostic   · Valid Range: Yes (default) or No   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">output  </span><span class="tt-api-param-desc">The index of the tile in DST REG the result is written to  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">input  </span><span class="tt-api-param-desc">The index of the tile in DST REG that is read  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Must be less than the acquired size of DST REG   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">slope  </span><span class="tt-api-param-desc">fp32 bits of the factor applied to negative inputs  </span><span class="tt-api-param-desc tt-api-param-meta">Param Type: Function   · Type: uint32_t   · Valid Range: Any   · Required: True  </span></p>
 </div>
 
 </dd>

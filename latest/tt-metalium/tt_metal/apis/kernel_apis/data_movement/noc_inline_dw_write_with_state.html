@@ -316,18 +316,17 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">val  </span><span class="tt-api-param-desc">The value to be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">The low address (update_addr_lo) or the node (update_addr_hi)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">cmd_buf  </span><span class="tt-api-param-desc">Command buffer to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_lo (template parameter)  </span><span class="tt-api-param-desc">Whether to update the lower 32 bits of the address  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template parameter)  </span><span class="tt-api-param-desc">Whether to update the write counters (always on Blackhole)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the call is posted (i.e. ack requirement)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_hi (template parameter)  </span><span class="tt-api-param-desc">Whether to update the upper 32 bits of the address (the node)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_val (template parameter)  </span><span class="tt-api-param-desc">Whether to set the value to be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_type (template parameter)  </span><span class="tt-api-param-desc">Whether the write is targeting L1 or a Stream Register  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template parameter)  </span><span class="tt-api-param-desc">Whether to skip the command buffer wait (caller saw it ready)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">val  </span><span class="tt-api-param-desc">The value to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Any uint32_t   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">The low address (update_addr_lo) or the node (update_addr_hi)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: 0..1MB, or node: noc_addr &gt;&gt; NOC_ADDR_COORD_SHIFT   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">cmd_buf  </span><span class="tt-api-param-desc">Command buffer to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0-3   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_lo (template parameter)  </span><span class="tt-api-param-desc">Whether to update the lower 32 bits of the address  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template parameter)  </span><span class="tt-api-param-desc">Whether to update the write counters (always on Blackhole)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the call is posted (i.e. ack requirement)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_hi (template parameter)  </span><span class="tt-api-param-desc">Whether to update the upper 32 bits of the address (the node)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_val (template parameter)  </span><span class="tt-api-param-desc">Whether to set the value to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_type (template parameter)  </span><span class="tt-api-param-desc">Whether the write is targeting L1 or a Stream Register  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: InlineWriteDst   · Valid range: DEFAULT, L1, REG   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template parameter)  </span><span class="tt-api-param-desc">Whether to skip the command buffer wait (caller saw it ready)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>
@@ -343,19 +342,18 @@
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">val  </span><span class="tt-api-param-desc">The value to be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">The low address of the destination  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">cmd_buf  </span><span class="tt-api-param-desc">Command buffer to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">NOC to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_noc_addr  </span><span class="tt-api-param-desc">The node of the destination  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_lo (template parameter)  </span><span class="tt-api-param-desc">Whether to update the lower 32 bits of the address  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template parameter)  </span><span class="tt-api-param-desc">Whether to update the write counters (always on Blackhole)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the call is posted (i.e. ack requirement)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_hi (template parameter)  </span><span class="tt-api-param-desc">Whether to update the upper 32 bits of the address (the node)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">update_val (template parameter)  </span><span class="tt-api-param-desc">Whether to set the value to be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">dst_type (template parameter)  </span><span class="tt-api-param-desc">Whether the write is targeting L1 or a Stream Register  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template parameter)  </span><span class="tt-api-param-desc">Whether to skip the command buffer wait (caller saw it ready)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">val  </span><span class="tt-api-param-desc">The value to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Any uint32_t   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">addr  </span><span class="tt-api-param-desc">The low address of the destination  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: Any uint32_t   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">cmd_buf  </span><span class="tt-api-param-desc">Command buffer to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0-3   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">NOC to use for the transaction  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint8_t   · Valid range: 0 to NUM_NOCS - 1   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_noc_addr  </span><span class="tt-api-param-desc">The node of the destination  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: uint32_t   · Valid range: noc_addr &gt;&gt; NOC_ADDR_COORD_SHIFT   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_lo (template parameter)  </span><span class="tt-api-param-desc">Whether to update the lower 32 bits of the address  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_counter (template parameter)  </span><span class="tt-api-param-desc">Whether to update the write counters (always on Blackhole)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the call is posted (i.e. ack requirement)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_addr_hi (template parameter)  </span><span class="tt-api-param-desc">Whether to update the upper 32 bits of the address (the node)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">update_val (template parameter)  </span><span class="tt-api-param-desc">Whether to set the value to be written  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">dst_type (template parameter)  </span><span class="tt-api-param-desc">Whether the write is targeting L1 or a Stream Register  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: InlineWriteDst   · Valid range: DEFAULT, L1, REG   · Required: False  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">skip_cmdbuf_chk (template parameter)  </span><span class="tt-api-param-desc">Whether to skip the command buffer wait (caller saw it ready)  </span><span class="tt-api-param-desc tt-api-param-meta">Data type: bool   · Valid range: true or false   · Required: False  </span></p>
 </div>
 
 </dd>

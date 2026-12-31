@@ -315,9 +315,8 @@
 <p>Return value: true if the specified number of pages are available</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
-<p class="tt-api-param-row"><span class="tt-api-param-name">Argument  </span><span class="tt-api-param-desc">Description  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">cb_id  </span><span class="tt-api-param-desc">The index of the circular buffer (CB)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">num_tiles  </span><span class="tt-api-param-desc">The number of tiles to check for  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">cb_id  </span><span class="tt-api-param-desc">The index of the circular buffer (CB)  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: 0 to 31   · Required: True  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">num_tiles  </span><span class="tt-api-param-desc">The number of tiles to check for  </span><span class="tt-api-param-desc tt-api-param-meta">Type: uint32_t   · Valid Range: It must be less or equal than the size of the CB (the total number of tiles that fit into the CB)  </span></p>
 </div>
 
 </dd>
