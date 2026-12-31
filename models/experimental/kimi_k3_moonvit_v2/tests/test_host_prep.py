@@ -28,7 +28,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     HOST_PREP_IMAGES_AND_VIDEOS,
     HOST_PREP_VIDEOS,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import TILE_SIZE, select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import TILE_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import rot_transformation_mat
 
 

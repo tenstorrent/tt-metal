@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device: each `RMSNorm` of the model, built by its production module (output dtype and memory config as in
-the model) and fed the dtype it reads there, against its `nn.RMSNorm` of the reference, at the row count it
-sees in the model.
+the model) and fed the dtype it reads there, from the memory config it reads it from, against its `nn.RMSNorm`
+of the reference, at the row count it sees in the model.
 
 The encoder norms have `eps=None`, which torch resolves to float32's epsilon, also for bf16 input; the
 golden runs in bf16 and the TT norm uses the same value, `config.norm_eps`.
@@ -42,17 +42,21 @@ RELATIVE_RMSE = 0.01
 
 # Per-layer norms, under `vision_tower.encoder.blocks.0`.
 ENCODER_NORMS = pytest.mark.parametrize("name", ["norm0", "norm1"])
+# Their inputs, by their field of the bucket's `MemoryConfigs`.
+ENCODER_NORM_INPUTS = {"norm0": "residual", "norm1": "post_attention_residual"}
 
 
-def check_rms_norm(mesh_device, tt: RMSNorm, torch_norm, rows: ChipRows, input_dtype) -> None:
-    """`tt` is the production module's norm; `input_dtype` is what it reads in the model."""
+def check_rms_norm(
+    mesh_device, tt: RMSNorm, torch_norm, rows: ChipRows, input_dtype, input_memory_config: ttnn.MemoryConfig
+) -> None:
+    """`tt` is the production module's norm; `input_dtype` and `input_memory_config` are its input's in the model."""
     tt.load_torch_state_dict(torch_norm.state_dict())
 
     x = random_tensor(rows.n, torch_norm.normalized_shape[0])
     with torch.no_grad():
         golden = torch_norm(rows.real_rows(x))
 
-    out = tt(rows.shard(x, mesh_device, dtype=input_dtype))
+    out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device, dtype=input_dtype), input_memory_config))
     assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=RELATIVE_RMSE)
 
 
@@ -70,7 +74,8 @@ def check_encoder_rms_norm(mesh_device, config, reference, name, bucket, grid) -
     )
     ((_, h, w),) = grid
     rows = ChipRows(h * w, bucket.padded_length)
-    check_rms_norm(mesh_device, getattr(block, name), torch_norm, rows, ttnn.float32)
+    input_memory_config = getattr(bucket.op_configs.memory_configs, ENCODER_NORM_INPUTS[name])
+    check_rms_norm(mesh_device, getattr(block, name), torch_norm, rows, ttnn.float32, input_memory_config)
 
 
 def check_final_rms_norm(mesh_device, config, reference, bucket, grid) -> None:
@@ -87,7 +92,8 @@ def check_final_rms_norm(mesh_device, config, reference, bucket, grid) -> None:
     )
     ((_, h, w),) = grid
     rows = ChipRows(h * w, bucket.padded_length)
-    check_rms_norm(mesh_device, encoder.final_layernorm, torch_norm, rows, ttnn.float32)
+    residual = bucket.op_configs.memory_configs.residual
+    check_rms_norm(mesh_device, encoder.final_layernorm, torch_norm, rows, ttnn.float32, residual)
 
 
 def check_projector_rms_norm(mesh_device, config, reference, bucket, grid) -> None:
@@ -102,7 +108,8 @@ def check_projector_rms_norm(mesh_device, config, reference, bucket, grid) -> No
     )
     ((_, h, w),) = grid
     rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
-    check_rms_norm(mesh_device, projector.post_norm, torch_norm, rows, ttnn.bfloat16)
+    projector_output = bucket.op_configs.memory_configs.projector_output
+    check_rms_norm(mesh_device, projector.post_norm, torch_norm, rows, ttnn.bfloat16, projector_output)
 
 
 @P150

@@ -34,6 +34,7 @@ def check_vision_block(mesh_device, config, reference, layer, bucket, grid, **kw
             x, cu_seqlens, max_seqlen, rope_freqs_cis=rope
         ),
         input_dtype=ttnn.float32,
+        input_memory_config=bucket.op_configs.memory_configs.residual,
         relative_rmse=RELATIVE_RMSE,
         **kwargs,
     )

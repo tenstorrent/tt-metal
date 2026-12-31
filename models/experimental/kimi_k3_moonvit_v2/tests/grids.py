@@ -22,12 +22,12 @@ from typing import NamedTuple
 import pytest
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import GALAXY_SHAPE, LOUDBOX_SHAPE
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
-    BUCKETS,
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS, BucketConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import (
     LONGEST_BUCKET_LENGTH,
-    BucketConfig,
+    MAX_FRAME_PATCHES,
+    MAX_PROCESSOR_PATCHES,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.host_config import MAX_FRAME_PATCHES, MAX_PROCESSOR_PATCHES
 
 
 def bucket_id(bucket: BucketConfig) -> str:
