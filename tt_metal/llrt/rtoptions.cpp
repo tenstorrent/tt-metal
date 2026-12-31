@@ -1156,7 +1156,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Seconds from the last device close to releasing the chips' power, or 0/off/false/no to hold it until process
         // exit. Opening a device in the meantime cancels the release. Blackhole silicon only; skipped while watcher,
         // DPRINT, the device profiler or the NoC debug dump is on.
-        // Default: 5
+        // Default: 4
         // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=30, or =off
         case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: {
             std::string delay = trim_copy(value);

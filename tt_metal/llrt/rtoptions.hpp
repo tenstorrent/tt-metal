@@ -364,7 +364,7 @@ class RunTimeOptions {
     bool force_context_reinit = false;
     // Milliseconds from the last device close to releasing the chips' power (0: at once, on the closing thread), or
     // nullopt for never (TT_METAL_RELEASE_POWER_ON_CLOSE).
-    std::optional<uint32_t> release_power_after_close_ms = 5000;
+    std::optional<uint32_t> release_power_after_close_ms = 4000;
     // Comma-separated list of device IDs to make visible to the runtime
     std::string visible_devices;
 
