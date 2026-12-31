@@ -11,6 +11,7 @@ TT_METAL_CACHE so the kernels can be counted.
 H3_SCRATCH_CASES: comma-separated `W:HxFRAMES` (default below). H3_SCRATCH_STEPS: denoising steps (default 3).
 """
 
+import gc
 import os
 import time
 from pathlib import Path
@@ -50,6 +51,71 @@ def _dram_mb(device: ttnn.MeshDevice) -> float:
     return view.total_bytes_allocated_per_bank * view.num_banks / 1e6
 
 
+def _live_device_tensors() -> dict[int, ttnn.Tensor]:
+    """Every Python-reachable ttnn.Tensor that holds a device buffer, by id."""
+    live = {}
+    for obj in gc.get_objects():
+        if isinstance(obj, ttnn.Tensor):
+            try:
+                if obj.storage_type() == ttnn.StorageType.DEVICE and obj.is_allocated():
+                    live[id(obj)] = obj
+            except Exception:  # noqa: BLE001 - a dead or host tensor
+                pass
+    return live
+
+
+def _owner(obj) -> str:
+    """Where a tensor is held: the attribute or dict key that refers to it, one or two levels up."""
+    names = []
+    for ref in gc.get_referrers(obj):
+        if isinstance(ref, dict):
+            key = next((k for k, v in ref.items() if v is obj), None)
+            holders = [r for r in gc.get_referrers(ref) if hasattr(r, "__dict__") and r.__dict__ is ref]
+            if holders:
+                names.append(f"{type(holders[0]).__name__}.{key}")
+            else:
+                outer = [
+                    f"{type(h).__name__}.{k}"
+                    for h in gc.get_referrers(ref)
+                    if hasattr(h, "__dict__")
+                    for k, v in vars(h).items()
+                    if v is ref
+                ]
+                names.append(f"{outer[0] if outer else 'dict'}[{key!r}]")
+        elif isinstance(ref, (list, tuple)):
+            names.append(type(ref).__name__)
+    return ", ".join(names[:3]) or "?"
+
+
+def _census_diff(before: dict[int, ttnn.Tensor]) -> str:
+    after = _live_device_tensors()
+    new = [t for i, t in after.items() if i not in before]
+    gone = sum(1 for i in before if i not in after)
+    rows = sorted(((t.volume() * t.element_size(), tuple(t.shape), str(t.dtype), _owner(t)) for t in new), reverse=True)
+    lines = [f"  +{size} B {shape} {dtype} held by {owner}" for size, shape, dtype, owner in rows[:12]]
+    return f"{len(new)} new live device tensors, {gone} gone\n" + "\n".join(lines)
+
+
+_PEAK = {"mb": 0.0, "free_mb": 0.0}
+
+
+def _watch_stitch_peak(device: ttnn.MeshDevice) -> None:
+    """Record DRAM when the gather stitch starts, the point where all waves' gathered tiles are live."""
+    from models.tt_dit.models.vae.minimax_h3.stitch_device_minimax_h3 import DeviceTileStitcher
+
+    original = DeviceTileStitcher.stitch
+
+    def stitch(self, *args, **kwargs):
+        view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        used = view.total_bytes_allocated_per_bank * view.num_banks / 1e6
+        if used > _PEAK["mb"]:
+            _PEAK["mb"] = used
+            _PEAK["free_mb"] = view.largest_contiguous_bytes_free_per_bank * view.num_banks / 1e6
+        return original(self, *args, **kwargs)
+
+    DeviceTileStitcher.stitch = stitch
+
+
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize(
     ("mesh_device", "device_params"), [MESH_4X8_RING, MESH_4X32_RING], indirect=["mesh_device", "device_params"]
@@ -68,8 +134,12 @@ def test_h3_first_request(mesh_device: ttnn.MeshDevice) -> None:
         f"DRAM/chip {_dram_mb(mesh_device):.0f} MB",
         flush=True,
     )
+    _watch_stitch_peak(mesh_device)
     for size, label, frames in _cases():
         for run in ("first", "repeat"):
+            gc.collect()
+            census = _live_device_tensors()
+            _PEAK["mb"] = 0.0
             e0, k0, d0 = mesh_device.num_program_cache_entries(), _kernels(kernel_root), _dram_mb(mesh_device)
             t = time.perf_counter()
             pipe(CALIBRATED_FOX_PROMPT, num_frames=frames, num_inference_steps=steps, seed=0, **size)
@@ -80,6 +150,9 @@ def test_h3_first_request(mesh_device: ttnn.MeshDevice) -> None:
             print(
                 f"H3 {label} x{frames} {run} ({steps} steps): {dt:.2f} s, "
                 f"{mesh_device.num_program_cache_entries() - e0} entries, {_kernels(kernel_root) - k0} kernels, "
-                f"misses {misses}, DRAM/chip {d0:.0f} -> {d1:.0f} MB ({round((d1 - d0) * 1e6):+d} bytes)",
+                f"misses {misses}, DRAM/chip {d0:.0f} -> {d1:.0f} MB ({round((d1 - d0) * 1e6):+d} bytes), "
+                f"stitch peak {_PEAK['mb']:.0f} MB with {_PEAK['free_mb']:.0f} MB contiguous free",
                 flush=True,
             )
+            gc.collect()
+            print(f"H3 {label} x{frames} {run} census: {_census_diff(census)}", flush=True)
