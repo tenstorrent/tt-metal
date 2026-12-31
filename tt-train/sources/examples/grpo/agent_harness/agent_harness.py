@@ -87,12 +87,16 @@ def safe_eval_calc(expression: str) -> str:
                     if left.bit_length() * right > _MAX_POW_RESULT_BITS:
                         raise ValueError("exponentiation result exceeds magnitude limit")
             out = _BIN_OPS[type(node.op)](left, right)
+            if isinstance(out, complex):
+                raise ValueError("expression produced a complex result")
             if isinstance(out, float) and not math.isfinite(out):
                 raise ValueError("expression produced a non-finite result")
             return out
         raise ValueError(f"unsupported expression element: {type(node).__name__}")
 
     result = _eval(tree)
+    if isinstance(result, complex):
+        raise ValueError("expression produced a complex result")
     if isinstance(result, float):
         if not math.isfinite(result):
             raise ValueError("expression produced a non-finite result")
@@ -236,7 +240,11 @@ class AgentHarnessRuntime:
             sess = self._sessions.pop(session_id, None)
         if sess is None:
             raise KeyError(f"unknown session_id {session_id!r}")
-        return {"status": "closed", "session_id": session_id, "steps": sess.step_count}
+        # Reward-producing harnesses should return a finite float ``"reward"`` here on
+        # session termination so every episode in a batch (including 0-tool-call episodes)
+        # yields an explicit float; the reference calculator env leaves scoring to host
+        # reward_funcs by returning ``reward=None``.
+        return {"status": "closed", "session_id": session_id, "steps": sess.step_count, "reward": None}
 
 
 def make_harness_handler(runtime: AgentHarnessRuntime):

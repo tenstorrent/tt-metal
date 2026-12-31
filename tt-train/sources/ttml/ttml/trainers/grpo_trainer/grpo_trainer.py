@@ -305,7 +305,13 @@ def _parse_weight_sync_config(raw: Any) -> DisaggregatedWeightSyncConfig:
 
 @dataclass
 class HttpRolloutConfig:
-    """HTTP rollout server settings and nested weight-sync configuration."""
+    """HTTP rollout server settings and nested weight-sync configuration.
+
+    ``agent_orchestrator_url``, ``env_id``, and ``max_turns`` configure external
+    HTTP agent-orchestrator multi-turn episodes (independent of
+    :class:`MultiTurnConfig`, which is exclusive to in-trainer ``ttt_remote_*``
+    rollouts with local Python ``tools``).
+    """
 
     worker_url: str
     weight_sync: Any
@@ -1732,19 +1738,44 @@ class GRPOTrainer:
         reward_func: Optional[Callable[..., List[float]]],
         reward_funcs: Optional[List[Callable[..., List[float]]]],
     ) -> None:
-        """Validate reward inputs (exactly one of ``reward_func`` /
-        ``reward_funcs`` must be provided) and normalize onto a list.
+        """Validate reward inputs and normalize onto a list.
+
+        Normally exactly one of ``reward_func`` or non-empty ``reward_funcs``
+        must be provided. When an external HTTP agent orchestrator is
+        configured (``config.http_rollout.agent_orchestrator_url``), both may
+        be omitted (or ``reward_funcs=[]``) because rewards can come directly
+        from ``RolloutBatch.rewards`` (``env_reward``).
 
         When ``reward_funcs`` is given, per-completion rewards from each
         function are summed element-wise at train time; per-component means
         are logged separately under ``{fn.__name__}_mean`` keys.
         """
-        if (reward_func is None) == (reward_funcs is None):
+        allows_env_rewards = (
+            getattr(self, "config", None) is not None
+            and getattr(self.config, "http_rollout", None) is not None
+            and self.config.http_rollout.agent_orchestrator_url is not None
+        )
+        if reward_func is not None and reward_funcs is not None:
+            raise ValueError(
+                "GRPOTrainer: pass exactly one of 'reward_func' (single callable) "
+                "or 'reward_funcs' (non-empty list of callables)."
+            )
+        if reward_func is None and reward_funcs is None:
+            if allows_env_rewards:
+                self.reward_funcs = []
+                self.reward_func = None
+                self._reward_func_names = []
+                return
             raise ValueError(
                 "GRPOTrainer: pass exactly one of 'reward_func' (single callable) "
                 "or 'reward_funcs' (non-empty list of callables)."
             )
         if reward_funcs is not None and not reward_funcs:
+            if allows_env_rewards:
+                self.reward_funcs = []
+                self.reward_func = None
+                self._reward_func_names = []
+                return
             raise ValueError("GRPOTrainer: 'reward_funcs' must be a non-empty list.")
 
         self.reward_funcs = list(reward_funcs) if reward_funcs is not None else [reward_func]

@@ -57,6 +57,7 @@ Async worker contract (``check_version_match=False``, used by ``http_remote_asyn
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -73,6 +74,35 @@ from .http_rollout_codec import generate_tokens_with_mask, resolve_protocol, ser
 logger = logging.getLogger(__name__)
 
 _RECOVERY_RESUME_TIMEOUT_S: float = 10.0
+
+
+def _pause_orchestrator_episodes(orchestrator_url: str, *, timeout_s: float) -> Dict[str, Any]:
+    resp = http_json(
+        f"{orchestrator_url}/pause_episodes",
+        {"timeout_s": float(timeout_s)},
+        method="POST",
+        timeout_s=timeout_s,
+        strict_json=True,
+    )
+    if resp.get("status") != "ok":
+        raise RuntimeError(f"/pause_episodes did not succeed: {resp!r}")
+    return resp
+
+
+def _resume_orchestrator_episodes(orchestrator_url: str, *, timeout_s: float) -> None:
+    http_json(
+        f"{orchestrator_url}/resume_episodes",
+        {},
+        method="POST",
+        timeout_s=timeout_s,
+    )
+
+
+def _resume_orchestrator_episodes_best_effort(orchestrator_url: str, *, timeout_s: float) -> None:
+    try:
+        _resume_orchestrator_episodes(orchestrator_url, timeout_s=timeout_s)
+    except BaseException as resume_exc:  # noqa: BLE001
+        logger.warning("Best-effort /resume_episodes after failed weight sync also failed: %s", resume_exc)
 
 
 @dataclass
@@ -188,12 +218,7 @@ class DisaggregatedHttpWeightSync:
                 # Mark paused BEFORE issuing /pause_episodes so a client timeout or error still
                 # issues idempotent /resume_episodes rather than leaving the orchestrator paused.
                 episodes_paused = True
-                http_json(
-                    f"{self.agent_orchestrator_url}/pause_episodes",
-                    {},
-                    method="POST",
-                    timeout_s=self._request_timeout_s,
-                )
+                _pause_orchestrator_episodes(self.agent_orchestrator_url, timeout_s=self._request_timeout_s)
             pause_resp = http_json(
                 f"{self.control_url}/pause_generation",
                 {},
@@ -273,17 +298,7 @@ class DisaggregatedHttpWeightSync:
                             "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
                         )
                 if episodes_paused and self.agent_orchestrator_url is not None:
-                    try:
-                        http_json(
-                            f"{self.agent_orchestrator_url}/resume_episodes",
-                            {},
-                            method="POST",
-                            timeout_s=recovery_timeout,
-                        )
-                    except BaseException as resume_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Best-effort /resume_episodes after failed weight sync also failed: %s", resume_exc
-                        )
+                    _resume_orchestrator_episodes_best_effort(self.agent_orchestrator_url, timeout_s=recovery_timeout)
             else:
                 logger.error(
                     "Weight version %d (wire=%d) commit was attempted before failure; "
@@ -302,12 +317,7 @@ class DisaggregatedHttpWeightSync:
             timeout_s=self._request_timeout_s,
         )
         if self.agent_orchestrator_url is not None:
-            http_json(
-                f"{self.agent_orchestrator_url}/resume_episodes",
-                {},
-                method="POST",
-                timeout_s=self._request_timeout_s,
-            )
+            _resume_orchestrator_episodes(self.agent_orchestrator_url, timeout_s=self._request_timeout_s)
         resume_s = time.perf_counter() - t0
         return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
 
@@ -518,6 +528,8 @@ class HttpRolloutClient:
                 raise RuntimeError(f"/v1/rollout/episode returned invalid env_reward={raw_env_reward!r}")
             else:
                 env_reward = float(raw_env_reward)
+                if not math.isfinite(env_reward):
+                    raise RuntimeError(f"/v1/rollout/episode returned non-finite env_reward={raw_env_reward!r}")
             return output_ids, logprobs, raw_ver, loss_mask, env_reward
 
         ids, lps, ver, mask = generate_tokens_with_mask(
@@ -568,10 +580,10 @@ class HttpRolloutClient:
         self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
     ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
         """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``."""
+        self.last_batch_rewards = None
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
-            self.last_batch_rewards = None
             return [], [], self._last_logical_version, ([] if self.agent_orchestrator_url is not None else None)
 
         max_workers = min(total, self._max_workers)
@@ -629,17 +641,19 @@ class HttpRolloutClient:
             else [(m if m is not None else [1.0] * len(c)) for m, c in zip(raw_masks, completions)]
         )
         raw_env_rewards = [r[4] for r in results]
+        batch_rewards: Optional[np.ndarray]
         if all(rw is None for rw in raw_env_rewards):
-            self.last_batch_rewards = None
+            batch_rewards = None
         elif any(rw is None for rw in raw_env_rewards):
             raise RuntimeError(
                 "Agent orchestrator returned env_reward on only a subset of episodes in the batch; "
                 "either every episode must report env_reward or all must omit it."
             )
         else:
-            self.last_batch_rewards = np.asarray(raw_env_rewards, dtype=np.float32)
+            batch_rewards = np.asarray(raw_env_rewards, dtype=np.float32)
 
         if not check_version_match:
+            self.last_batch_rewards = batch_rewards
             return completions, token_logprobs, min(logical_versions), loss_mask
 
         unique_versions = set(logical_versions)
@@ -655,6 +669,7 @@ class HttpRolloutClient:
                 f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
                 f"(wire={self._last_wire_version})"
             )
+        self.last_batch_rewards = batch_rewards
         return completions, token_logprobs, batch_version, loss_mask
 
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
@@ -664,15 +679,29 @@ class HttpRolloutClient:
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
+        manage_episodes = self.agent_orchestrator_url is not None and not (
+            isinstance(self.weight_sync, DisaggregatedHttpWeightSync)
+            and self.weight_sync.agent_orchestrator_url is not None
+        )
         try:
+            if manage_episodes:
+                _pause_orchestrator_episodes(self.agent_orchestrator_url, timeout_s=self._request_timeout_s)
             result = self.weight_sync.send_weights(hf_dict, version=version)
         except BaseException:
+            if manage_episodes and self.agent_orchestrator_url is not None:
+                _resume_orchestrator_episodes_best_effort(
+                    self.agent_orchestrator_url,
+                    timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
+                )
             if isinstance(self.weight_sync, DisaggregatedHttpWeightSync) and self.weight_sync._pushed_once:
                 self._record_committed_version(
                     logical_version=self.weight_sync._last_logical_version,
                     wire_version=self.weight_sync._last_wire_version,
                 )
             raise
+
+        if manage_episodes and self.agent_orchestrator_url is not None:
+            _resume_orchestrator_episodes(self.agent_orchestrator_url, timeout_s=self._request_timeout_s)
 
         wire_version = _extract_wire_version(result)
         self._record_committed_version(logical_version=version, wire_version=wire_version)

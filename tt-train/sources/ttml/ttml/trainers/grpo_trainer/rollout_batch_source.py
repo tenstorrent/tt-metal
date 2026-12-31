@@ -167,6 +167,11 @@ def score_rollout(
             generation_time_s=generation_time_s,
             reward_time_s=time.perf_counter() - start,
         )
+    if not reward_funcs:
+        raise RuntimeError(
+            "score_rollout received RolloutBatch.rewards=None with no host reward_funcs configured; "
+            "either configure host reward_funcs or have the agent orchestrator return env_reward."
+        )
     columns_x = {k: repeat_interleave(col, g) for k, col in extra_columns.items()}
     columns_x["tool_responses"] = tool_response_texts(tokenizer, rollout.completions, rollout.loss_mask)
     if rollout.loss_mask is not None:
