@@ -78,7 +78,9 @@ class TestBusbarPlan(unittest.TestCase):
 
     def test_daily_is_the_parts_only_with_their_math_checks(self):
         daily = {st.name: st for st in BUSBAR_STEPS["daily"]}
-        self.assertEqual(list(daily), ["part_qb", "part_mix", "part_step", "part_heavy"])
+        self.assertEqual(
+            list(daily), [*("part_qb", "part_mix", "part_step", "part_heavy"), "part_l1_read", "part_math_same"]
+        )
         self.assertEqual(_opt(daily["part_step"], "--numeric-every"), "500")
         self.assertEqual(_opt(daily["part_heavy"], "--heavy-check-each"), "1")
         self.assertLessEqual(sum(s.quiet_s + s.load_s for s in daily.values()), 15 * 60)

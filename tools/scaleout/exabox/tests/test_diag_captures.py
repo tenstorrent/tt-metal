@@ -659,6 +659,15 @@ class TestLoadLow(unittest.TestCase):
         for status, n in (("pass", 1), ("fail", 0), ("skip", 0)):
             self.assertEqual(len(self.f.run("after", "mix", status)), n, status)
 
+    def test_core_checks_have_no_load_to_reach(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(100, t0=0)
+        for step, n in (("part_heavy", 1), *((c, 0) for c in captures.CORE_CHECKS)):
+            stage = {"t0": 0, "part": [step, 0], "last": {}, "since": "x", "pset": {}, "chips": self.chips}
+            (self.d / "state.json").write_text(json.dumps({"run": {}, "dropped": [], "stage": stage}))
+            self.assertEqual(len(self.f.run("after", step, "pass")), n, step)
+
     def test_a_chip_with_no_samples_is_not_judged_and_said(self):
         for b in self.chips:
             self.limit(b, 200)

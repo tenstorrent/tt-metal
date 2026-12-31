@@ -383,6 +383,7 @@ FEED_GAP_V = 0.25  # a feed's loaded VIN median this far under the other feeds' 
 PEAK_PCT = 20  # a feed's peak this far over the median of the others: WARN
 OC_LIMIT_A = (50, 1000)  # a plausible IOUT_OC limit; outside: not read
 POWER_S = 2  # power poll period
+CORE_CHECKS = ("part_l1_read", "part_math_same")  # short checks of every core, no planned load to reach
 LOAD_LOW, LOAD_SKIP_S, LOAD_MIN_N = (
     0.80,
     5,
@@ -1239,7 +1240,8 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     _drops(bmc, st, d, step, status, args)
     out = _guard(st, d, step, args)
     part = (s or {}).get("part")
-    return out + (load_low(d, part[1], step) if part and part[0] == step and status == "pass" else [])
+    judged = part and part[0] == step and status == "pass" and step not in CORE_CHECKS
+    return out + (load_low(d, part[1], step) if judged else [])
 
 
 def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:

@@ -287,14 +287,17 @@ Each tier runs the load at its own length, `load_mode` in `tiers.py`:
 
 | Tier | Length | Bus-bar steps, planned | What runs |
 |---|---|---|---|
-| `daily` | `daily` | about 14 min | the four `galaxy/` parts: `part_qb` (two cycles of a 60 s clock-checked quiet and a 30 s matmul burst), `part_mix` (CCL-mix chunks of 1, 2 and 3 min, a math check on each), `part_step` (10 s quiet, then 90 s of step-load bursts, a math check every 500), `part_heavy` (90 s of DIDT ops plus 10 s of extra ops, math checked) |
+| `daily` | `daily` | about 14 min | the six `galaxy/` parts: `part_qb` (two cycles of a 60 s clock-checked quiet and a 30 s matmul burst), `part_mix` (CCL-mix chunks of 1, 2 and 3 min, a math check on each), `part_step` (10 s quiet, then 90 s of step-load bursts, a math check every 500), `part_heavy` (90 s of DIDT ops plus 10 s of extra ops, math checked), `part_l1_read` (every core reads its whole L1, ECC counters checked), `part_math_same` (the same matmul on every core, results compared bit by bit) |
 | `weekly` | `weekly` | about 36 min | metal's loads first: two DIDT bursts (60 s quiet, 30 s burst), max-util chunks of 1, 2, 3 and 4 min, the step load, the all-gather matmul (120 s) and PCIe bandwidth; then `daily`'s parts, `part_mix` with a 4 min chunk too |
-| `full` | `full` | about 104 min | as `weekly`, with a 25 min max-util chunk and a 1 min one after it (60 s quiets) in place of the 4 min one, a 25 min `part_mix` chunk, and the heavy chunk and its extra ops 750 s each |
+| `full` | `full` | about 105 min | as `weekly`, with a 25 min max-util chunk and a 1 min one after it (60 s quiets) in place of the 4 min one, a 25 min `part_mix` chunk, and the heavy chunk and its extra ops 750 s each, `part_math_same` 60 s |
 | any, under `smoke` | `smoke` | about 1 min | `weekly`'s steps at 1 s quiets and loads of a few seconds: checks that the loads run |
 
 The daily list is the shortest that covers every fault the load has caught on
 real boxes (the table is `CATCHES` in `tests/test_diag_busbar_plan.py`); none of them
-fell in a max-util, CCL or PCIe bandwidth step alone. The max-util steps' math
+fell in a max-util, CCL or PCIe bandwidth step alone.
+The two core checks are newer than that table: the L1 read has found a known weak
+L1 core, the math check so far only planted errors. Neither covers the cores that
+metal keeps for dispatch. The max-util steps' math
 check is a vote across chips: every worker core prints its output hash, and a
 chip outvoted on a core that at least 3 chips report, by a majority of them, is
 a numeric FAIL naming its BDF and tray. Before each step every chip's AICLK
@@ -324,7 +327,12 @@ part_qb    190 s  10 s quiet + 2 x (60 s clock-checked quiet + 30 s matmul burst
 part_mix   400 s  10 s quiet + CCL-mix chunks of 1, 2 and 3 min, 10 s apart, each math-checked
 part_step  110 s  10 s quiet + 10 s quiet + 90 s step-load bursts, a math check every 500
 part_heavy 120 s  10 s quiet + 90 s DIDT ops + 10 s extra ops, math-checked
+part_l1_read 18 s  10 s quiet + 8 s: every core reads its whole L1 over and over and looks at its ECC counters
+part_math_same 20 s 10 s quiet + 10 s: the same matmul on every core of every chip, all results compared bit by bit
 ```
+
+The two core checks take about 65 s each in a daily run: opening the mesh, building the kernels and the checks around
+a step come on top of the planned time.
 
 The eth deployment tests are registered as `TensixDeploymentEthernet<NN><Name>`
 (e.g. `TensixDeploymentEthernet00LinkUp`, `TensixDeploymentEthernet01Bandwidth`,
@@ -606,7 +614,7 @@ The `load` event also fires, with the step's seconds, for a step whose load is a
 (after its quiet). The power capture judges the load from it: a passed step's tray whose chips drew, at the 75th
 percentile of their samples after the first 5 s, under 80% of the sum of their own power limits (read, never written) gets a
 `LOAD LOW WARN tray N (BDFs)`: the planned load was not reached there, so that tray's result is not a clean pass (a WARN,
-never a FAIL). A tray with a chip whose limit cannot be read, or with fewer than 3 samples a chip, is not judged and the log says so.
+never a FAIL). `part_l1_read` and `part_math_same` are not judged: they plan no load. A tray with a chip whose limit cannot be read, or with fewer than 3 samples a chip, is not judged and the log says so.
 
 ## Triage phase
 
@@ -1581,8 +1589,10 @@ hand.
 
 `galaxy/` holds the single-galaxy device programs the suite itself runs: the links stage's
 pair all-gather (`fabric_repro.py`, with its data pattern `link_pattern.py` and stop flag
-`stop_signal.py`), the end open's per-core NOC walk (`noc_walk.py` over `noc_a2a.py`) and the
-firmware reads (`fw_reads.py`). Each runs as a script from `galaxy/` or imports by its flat name
+`stop_signal.py`), the end open's per-core NOC walk (`noc_walk.py` over `noc_a2a.py`), the
+firmware reads (`fw_reads.py`) and the galaxy load's core checks (`l1_read.py` and
+`math_same.py` with their kernels, over `mesh_check.py`).
+Each runs as a script from `galaxy/` or imports by its flat name
 with `galaxy/` on `sys.path`; imports stay inside `galaxy/`, the standard library and the
 device stack, except `noc_walk.py`, which takes `parse_bdf_physical` from `diag/galaxy.py`. A
 caller's own load programs live in its `galaxy_dir` (stage config) and run as `part` steps of

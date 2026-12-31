@@ -28,11 +28,12 @@ class Step(NamedTuple):
 # hashes voted across chips), a DIDT step, the CCL mix, the PCIe bandwidth reads, then the galaxy/ programs (parts):
 # qb (two quiet-then-burst cycles), mix (chunks of CCL, matmul, SFPU, DRAM and PCIe load, a math check on every chip
 # in every chunk), step (a quiet then 8-step load bursts, a math check every 500 iterations) and heavy (DIDT ops,
-# then extra ops). Daily runs the parts alone, with mix's chunks at 1, 2 and 3 min: that set holds every step that
-# has caught a known fault (tests/test_diag_busbar_plan.py's catch table). Each step starts from a quiet with every
-# chip's AICLK at or under 800 MHz, the HSCs are read every 2 s through the stage, and the chips are recounted after
-# each step. A caller's own loads come through its stage config: busbar_steps in place of these, busbar_extra after
-# them.
+# then extra ops), and two short checks of every core: l1_read (its whole L1, over and over, for ECC errors) and
+# math_same (the same matmul on all of them). Daily runs the parts alone, with mix's chunks at 1, 2 and 3 min: that set
+# holds every step that has caught a known fault (tests/test_diag_busbar_plan.py's catch table). Each step starts from a
+# quiet with every chip's AICLK at or under 800 MHz, the HSCs are read every 2 s through the stage, and the chips are
+# recounted after each step. A caller's own loads come through its stage config: busbar_steps in place of these,
+# busbar_extra after them.
 SMOKE_S = 2
 # A part runs through galaxy/part.py (its readbacks and FAIL lines), by its full path: a caller's galaxy_dir holds
 # only the caller's own part programs.
@@ -70,12 +71,13 @@ def _loads(mode: str) -> tuple[Step, ...]:
 
 
 def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
-    """The galaxy/ program steps of *mode*: qb, mix (its chunks *chunks_s* long), step and heavy. Smoke runs each
-    for SMOKE_S; full runs heavy and its extra ops 750 s each."""
+    """The galaxy/ program steps of *mode*: qb, mix (its chunks *chunks_s* long), step, heavy, l1_read and
+    math_same. Smoke runs each for SMOKE_S; full runs heavy and its extra ops 750 s each, and math_same 60 s."""
     s = (
         lambda plain, full=None: min(SMOKE_S, plain) if mode == "smoke" else full if mode == "full" and full else plain
     )  # noqa: E731
     qq, qb, gap, sq, sb, hv = s(60), s(30), s(10), s(10), s(90), s(90, 750)
+    l1, same = s(8), s(10, 60)
     xs, q = min(s(10, 750), hv), 1 if mode == "smoke" else 10
     chunks = tuple(s(c) for c in chunks_s)
     rows = ("--gap-s", str(gap), "--rows", "{out}/rows.jsonl", "--beat", "{out}/beat")
@@ -97,6 +99,9 @@ def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
             "{out}/telem.csv",
         )
 
+    def cores(prog: str, wall_s: int) -> tuple[str, ...]:
+        return (prog, "--wall-s", str(wall_s), "--beat", "{out}/beat")
+
     mins = ",".join(f"{c / 60:g}" for c in chunks)
     mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), "--heavy-check-each", "1")
     mix += ("--heavy-cols-rotate", "512,511", *rows)
@@ -107,6 +112,8 @@ def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
         Step("part_mix", q, "part", sum(chunks) + gap * len(chunks), argv=mix),
         Step("part_step", q, "part", sq + sb, argv=ub0(sq, sb, "--numeric-every", "500")),
         Step("part_heavy", q, "part", hv + xs + gap, argv=heavy),
+        Step("part_l1_read", q, "part", l1, argv=cores("l1_read.py", l1)),
+        Step("part_math_same", q, "part", same, argv=cores("math_same.py", same)),
     )
     return tuple(st._replace(argv=(*PART_WRAPPER, *st.argv)) for st in steps)
 
