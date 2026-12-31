@@ -12,6 +12,7 @@
 #include "ttnn/operations/conv/conv2d/conv2d_op_program_factory_common.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_op_width_sharded_program_factory.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_op_sharded_program_factory.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
@@ -137,8 +138,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dWidthShardedProgramFactory::creat
     uint32_t out_subblock_w_ntiles = block_config.out_subblock_w_ntiles;
 
     const tt::DataFormat tilized_act_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
-
-    auto packer_l1_acc = compute_kernel_config.packer_l1_acc;
 
     TT_FATAL(
         out_block_h_ntiles >= act_block_h_ntiles,
@@ -381,6 +380,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dWidthShardedProgramFactory::creat
     if (fused_activation.has_value() && !pack_relu) {
         compute_defines.merge(ttnn::operations::unary::utils::get_defines(
             fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i"));
+        to_sfpu_activation_defines(fused_activation.value(), output.dtype(), compute_defines);
     }
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
         device->arch(), output_cores.num_cores(), compute_defines, ttnn::get_throttle_level(compute_kernel_config));
@@ -618,16 +618,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dWidthShardedProgramFactory::creat
                 {"partials_cb_uses_output", (uint32_t)partials_cb_uses_output},
                 {"in0_nblocks_w_tilize", input_num_cores},
                 {"pack_relu", (uint32_t)pack_relu},
-                {"packer_untilize", (uint32_t)(weight_block_w_ntiles <= 8)},
-                {"packer_l1_acc", (uint32_t)packer_l1_acc},
-                {"fuse_bias", (uint32_t)has_bias},
-                {"split_reader", 0u},
-                {"activation_reuse", 0u},
-                {"image_width_in_tiles", 0u},
-                {"window_reuse_offset", 0u},
-                {"tilized_cb_row_offset", 0u},
-                {"tilized_cb_second_reader_offset", 0u},
-                {"split_reader_cb_shared", 0u},
             },
         .hw_config = std::move(compute_hw_config),
     };
