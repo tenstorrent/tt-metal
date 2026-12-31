@@ -8,11 +8,16 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
+#include <llrt/tt_cluster.hpp>
 #include "tt_metal/distributed/mesh_command_queue_base.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
+#include "tt_metal/impl/context/metal_env_accessor.hpp"
+#include "tt_metal/impl/context/metal_env_impl.hpp"
+#include "tt_metal/impl/dispatch/dispatch_core_common.hpp"
 
 namespace tt::tt_metal::internal {
 
@@ -64,6 +69,20 @@ void release_completed_workloads(distributed::MeshDevice& mesh_device, distribut
 std::size_t num_held_workloads(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
     return queue_base(mesh_device, mesh_cq).num_held_workloads();
+}
+
+// TEMPORARY (PR #69935, tt-metal#63377; tracked in .github/deprecations.json as
+// open-mesh-device-options-dispatch-core-config).
+DispatchCoreConfig resolve_board_dispatch_core_config(
+    MetalEnv& env, std::optional<DispatchCoreType> requested_type, std::optional<DispatchCoreAxis> requested_axis) {
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    const auto& cluster = env_impl.get_cluster();
+    return tt::tt_metal::resolve_board_dispatch_core_config(
+        cluster.arch(),
+        cluster.get_cluster_type(),
+        env_impl.get_fabric_settings().fabric_tensix_config,
+        requested_type,
+        requested_axis);
 }
 
 }  // namespace tt::tt_metal::internal

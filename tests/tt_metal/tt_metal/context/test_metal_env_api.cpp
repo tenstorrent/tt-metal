@@ -451,16 +451,24 @@ TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
         DispatchCoreConfig expected;
     };
     const Case cases[] = {
-        {"n150-default",
+        // Neither optional set -> legacy dispatch_core_config behavior during the four-week deprecation window after
+        // PR #69935 merges (tracked in .github/deprecations.json as open-mesh-device-options-dispatch-core-config).
+        {"n150-legacy-default",
          1,
          distributed::MeshShape{1u, 1u},
          {},
          DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
-        {"n300-default",
+        {"n300-legacy-default",
          2,
          distributed::MeshShape{1u, 2u},
          {},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n150-legacy-eth",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {.dispatch_core_config = DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
          DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        // Either optional set -> board-default resolution for the unset field.
         {"n300-worker",
          2,
          distributed::MeshShape{1u, 2u},
@@ -476,6 +484,12 @@ TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
          distributed::MeshShape{1u, 2u},
          {.dispatch_core_axis = DispatchCoreAxis::ROW},
          DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        // Both optionals set -> used verbatim.
+        {"n300-explicit-both",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_type = DispatchCoreType::WORKER, .dispatch_core_axis = DispatchCoreAxis::ROW},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
@@ -485,6 +499,17 @@ TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
         auto mesh = distributed::MeshDevice::open_mesh_device(env, config, c.options);
         EXPECT_EQ(mesh->impl().metal_context().get_dispatch_core_config(), c.expected);
         mesh->close();
+    }
+
+    // Mixing a non-default deprecated dispatch_core_config with the new optional fields is rejected.
+    {
+        MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+        const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 1u});
+        const distributed::OpenMeshDeviceOptions mixed_options{
+            .dispatch_core_config = DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW),
+            .dispatch_core_type = DispatchCoreType::WORKER,
+        };
+        EXPECT_THROW(distributed::MeshDevice::open_mesh_device(env, config, mixed_options), std::exception);
     }
 }
 

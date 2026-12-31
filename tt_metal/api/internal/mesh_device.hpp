@@ -5,12 +5,15 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 namespace tt::tt_metal {
 class IDevice;
+class MetalEnv;
 }  // namespace tt::tt_metal
 
 namespace tt::tt_metal::distributed {
@@ -66,5 +69,17 @@ void release_completed_workloads(distributed::MeshDevice& mesh_device, distribut
 // The number of workloads held for `mesh_cq`.
 std::size_t num_held_workloads(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq);
+
+// TEMPORARY (PR #69935, tt-metal#63377; tracked in .github/deprecations.json as
+// open-mesh-device-options-dispatch-core-config):
+// Resolves board-default dispatch core type/axis for `env` (ETH on N300/T3K/N300_2x2 when fabric tensix is DISABLED,
+// WORKER otherwise). TTNN's open_mesh_device(env=...) calls this so leaving both preferences unset still gets board
+// defaults while OpenMeshDeviceOptions keeps the deprecated dispatch_core_config fallback. Delete this helper and pass
+// dispatch_core_type / dispatch_core_axis directly once dispatch_core_config is removed (no earlier than four weeks
+// after PR #69935 merges).
+DispatchCoreConfig resolve_board_dispatch_core_config(
+    MetalEnv& env,
+    std::optional<DispatchCoreType> requested_type = std::nullopt,
+    std::optional<DispatchCoreAxis> requested_axis = std::nullopt);
 
 }  // namespace tt::tt_metal::internal

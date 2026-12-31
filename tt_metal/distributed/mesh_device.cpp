@@ -61,6 +61,7 @@
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
+#include <internal/mesh_device.hpp>
 #include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
@@ -84,7 +85,6 @@
 #include "mesh_device_view_impl.hpp"
 #include "dummy_mesh_command_queue.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#include "impl/dispatch/dispatch_core_common.hpp"
 
 namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
@@ -775,14 +775,19 @@ namespace {
 
 // Reads only the MetalEnv's own cluster, so it never touches the process-default context.
 DispatchCoreConfig resolve_open_dispatch_core_config(MetalEnv& env, const OpenMeshDeviceOptions& options) {
-    auto& env_impl = MetalEnvAccessor(env).impl();
-    const auto& cluster = env_impl.get_cluster();
-    return resolve_board_dispatch_core_config(
-        cluster.arch(),
-        cluster.get_cluster_type(),
-        env_impl.get_fabric_settings().fabric_tensix_config,
-        options.dispatch_core_type,
-        options.dispatch_core_axis);
+    // Deprecated fallback (PR #69935, tt-metal#63377; tracked in .github/deprecations.json as
+    // open-mesh-device-options-dispatch-core-config): once OpenMeshDeviceOptions::dispatch_core_config is removed,
+    // delete this legacy branch, resolve directly via resolve_board_dispatch_core_config(), and remove
+    // tt::tt_metal::internal::resolve_board_dispatch_core_config and its TTNN caller.
+    if (options.dispatch_core_type.has_value() || options.dispatch_core_axis.has_value()) {
+        TT_FATAL(
+            options.dispatch_core_config == DispatchCoreConfig{},
+            "Cannot specify both deprecated OpenMeshDeviceOptions::dispatch_core_config and "
+            "dispatch_core_type/dispatch_core_axis");
+        return internal::resolve_board_dispatch_core_config(
+            env, options.dispatch_core_type, options.dispatch_core_axis);
+    }
+    return options.dispatch_core_config;
 }
 
 }  // namespace

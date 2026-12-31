@@ -788,6 +788,14 @@ void py_module(nb::module_& mod) {
                 throw std::invalid_argument(
                     "num_command_queues must be at most " + std::to_string(std::numeric_limits<uint8_t>::max()));
             }
+            // TEMPORARY (PR #69935, tt-metal#63377; tracked in .github/deprecations.json as
+            // open-mesh-device-options-dispatch-core-config):
+            // Leaving both optionals unset on OpenMeshDeviceOptions still hits the legacy WORKER fallback during the
+            // four-week deprecation window after PR #69935 merges, so resolve board defaults here and pass explicit
+            // type/axis. Delete this call and pass dispatch_core_type / dispatch_core_axis directly once
+            // dispatch_core_config is removed.
+            const auto resolved_dispatch =
+                tt::tt_metal::internal::resolve_board_dispatch_core_config(env, dispatch_core_type, dispatch_core_axis);
             return MeshDevice::open_mesh_device(
                 env,
                 tt::tt_metal::distributed::MeshDeviceConfig(mesh_shape, offset, physical_device_ids),
@@ -795,9 +803,9 @@ void py_module(nb::module_& mod) {
                     .l1_small_size = l1_small_size,
                     .trace_region_size = trace_region_size,
                     .num_command_queues = static_cast<uint8_t>(num_command_queues),
-                    .dispatch_core_type = dispatch_core_type,
-                    .dispatch_core_axis = dispatch_core_axis,
                     .worker_l1_size = worker_l1_size,
+                    .dispatch_core_type = resolved_dispatch.get_dispatch_core_type(),
+                    .dispatch_core_axis = resolved_dispatch.get_dispatch_core_axis(),
                 });
         },
         nb::kw_only(),
