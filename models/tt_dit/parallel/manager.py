@@ -172,6 +172,7 @@ class CCLManager:
         return_intermediate: bool = True,
         device_synchronize: bool = True,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=ttnn.bfloat16,
     ):
         """
         Get or create ping pong buffers for reduce scatter operations.
@@ -197,6 +198,7 @@ class CCLManager:
             return_intermediate,
             self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
             memory_config.buffer_type,
+            dtype,
         )
 
         # Create buffers if not cached
@@ -223,7 +225,7 @@ class CCLManager:
                 intermediate_buffer = (
                     ttnn.allocate_tensor_on_device(
                         ttnn.Shape(intermediate_buffer_shape),
-                        ttnn.bfloat16,
+                        dtype,
                         ttnn.TILE_LAYOUT,
                         self.mesh_device,
                         memory_config,
@@ -234,7 +236,7 @@ class CCLManager:
                 output_buffer = (
                     ttnn.allocate_tensor_on_device(
                         ttnn.Shape(output_buffer_shape),
-                        ttnn.bfloat16,
+                        dtype,
                         ttnn.TILE_LAYOUT,
                         self.mesh_device,
                         memory_config,
@@ -1078,7 +1080,13 @@ class CCLManager:
         tensor = ttnn.experimental.reduce_scatter_minimal_async(
             tensor,
             persistent_output_buffers=(
-                self.get_rs_ping_pong_buffer(tensor.shape, dim, mesh_axis, memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG)
+                self.get_rs_ping_pong_buffer(
+                    tensor.shape,
+                    dim,
+                    mesh_axis,
+                    memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+                    dtype=tensor.get_dtype(),
+                )
                 if use_persistent_buffer
                 else None
             ),
