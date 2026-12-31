@@ -108,6 +108,7 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
+    FACE_C_DIM,
     MAX_FACE_ELEMENTS,
     MAX_FACE_R_DIM,
     MAX_NUM_FACES,
@@ -493,7 +494,7 @@ def _assert_signed_zero_partition_valid():
     """
     fixed_or_not_delivered = {
         MathOperation.Sign: (
-            "sign(-0.0) returns 0 now. calculate_sign takes its zero arm on sfpi::abs(v), "
+            "sign(-0.0) returns 0 now. llk::sfpu::Sign takes its zero arm on sfpi::abs(v), "
             "which puts -0.0 inside the documented SFPSETCC contract, so this was fixed rather than "
             "reclassified -- an entry here means the kernel regressed."
         ),
@@ -2058,7 +2059,8 @@ def _sign_bit_golden(src_A, input_bits, input_format, dest_acc):
         InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     ],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    # One call over the tile, and sign_tile's per-face walk.
+    # One call over the tile, and sign_tile's per-face walk; the harness maps both to RC at 8
+    # per face.
     vector_mode=[VectorMode.None_, VectorMode.RC],
     iterations=lambda vector_mode: [32] if vector_mode == VectorMode.None_ else [8],
 )
@@ -2436,7 +2438,7 @@ def test_eltwise_unary_sfpu_vector_mode(
 
 
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu, MathOperation.Sign]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
@@ -2476,6 +2478,97 @@ def test_eltwise_unary_sfpu_out_of_place(
     # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
     # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
     assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
+def _written_lanes(num_elements, vector_mode, iterations):
+    """The lanes of tile _OUT_OF_PLACE_TILE that a call over *iterations* Dest vectors per face,
+    on the faces *vector_mode* selects, writes. A vector is four rows of every other column:
+    vector 2k is rows 4k..4k+3 at the even columns, 2k + 1 the odd ones."""
+    lane = torch.arange(num_elements)
+    in_face = lane % MAX_FACE_ELEMENTS
+    vector = in_face // (4 * FACE_C_DIM) * 2 + in_face % 2
+    face = lane % MAX_TILE_ELEMENTS // MAX_FACE_ELEMENTS
+    return (
+        (lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE)
+        & torch.isin(face, torch.tensor(_UNARY_FACES[vector_mode]))
+        & (vector < iterations)
+    )
+
+
+# What the output tile holds before sign writes it: no sign result, so a lane left unwritten shows.
+_SIGN_OUT_OF_PLACE_FILL = 5.0
+
+
+@skip_for_quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    ],
+    input_offset=[1, -1],
+    # The whole tile, the top half of the top two faces, and the left two faces.
+    vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C],
+    iterations=lambda vector_mode: [4] if vector_mode == VectorMode.R else [8],
+)
+def test_eltwise_unary_sfpu_sign_out_of_place_bit_patterns(
+    formats: InputOutputFormat,
+    input_offset: int,
+    vector_mode: VectorMode,
+    iterations: int,
+):
+    """sign out of place on the edge words, exactly: the tile input_offset away holds them, and
+    tile _OUT_OF_PLACE_TILE, which holds _SIGN_OUT_OF_PLACE_FILL, gets their sign on the lanes
+    the call covers and keeps _SIGN_OUT_OF_PLACE_FILL on the rest."""
+    dest_acc = dest_acc_for(formats.input_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    patterns = _compare_zero_bit_stimulus(formats.input_format, num_elements)
+    lane = torch.arange(num_elements)
+    input_tile = lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE + input_offset
+    src_A = torch.where(
+        input_tile, patterns, torch.full_like(patterns, _SIGN_OUT_OF_PLACE_FILL)
+    )
+    input_bits = src_A.view(
+        torch.int16 if src_A.dtype == torch.bfloat16 else torch.int32
+    )
+    sign_of_input = _sign_bit_golden(
+        src_A, input_bits, formats.input_format, dest_acc
+    ).roll(-input_offset * MAX_TILE_ELEMENTS)
+    written = _written_lanes(num_elements, vector_mode, iterations)
+    output_tile = lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.Sign,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        # raw words: the bf16 host packer would rewrite every NaN payload to 0x7FC0/0xFFC0
+        src_A=input_bits.numpy().tobytes(),
+        src_B=torch.zeros_like(src_A),
+        iterations=iterations,
+        vector_mode=vector_mode,
+        input_offset=input_offset,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.float32)
+    assert res_tensor.shape == written.shape, "Result and golden differ in length"
+    golden = torch.where(
+        written, sign_of_input, torch.full((num_elements,), _SIGN_OUT_OF_PLACE_FILL)
+    )
+    # By bit pattern: numeric equality would accept -0.0 where sign gives +0.0.
+    mismatch = torch.nonzero(
+        output_tile & (res_tensor.view(torch.int32) != golden.view(torch.int32))
+    ).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {MAX_TILE_ELEMENTS} output lanes differ; first: "
+        + ", ".join(
+            f"[{i}] got {res_tensor[i].item()} want {golden[i].item()}"
+            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+        )
+    )
 
 
 def eltwise_unary_sfpu(
