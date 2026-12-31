@@ -4,9 +4,11 @@
 
 from .grpo_trainer import (
     ROLLOUT_BACKENDS,
+    DisaggregatedWeightSyncConfig,
     GRPOConfig,
     GRPOMonitor,
     GRPOTrainer,
+    HttpRolloutConfig,
     MultiTurnConfig,
     RemoteRolloutConfig,
     RolloutBackend,

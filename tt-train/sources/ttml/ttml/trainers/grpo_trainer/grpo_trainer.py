@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, asdict
+import contextlib
 import csv
 import gc
 import inspect
@@ -16,8 +17,9 @@ import math
 import random
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 
 import os
 import numpy as np
@@ -107,18 +109,27 @@ class RolloutSampler(ABC):
 @dataclass(frozen=True)
 class RolloutBackend:
     sampler: str
-    in_process: bool
     weight_push_before_training: bool
+    transport: Literal["in_process", "mpi", "http"]
     num_command_queues: int = 1
+
+    @property
+    def in_process(self) -> bool:
+        return self.transport == "in_process"
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
+    "ttml_in_process_sync": RolloutBackend(sampler="ttml", weight_push_before_training=False, transport="in_process"),
+    "ttt_remote_sync": RolloutBackend(sampler="ttt", weight_push_before_training=True, transport="mpi"),
     "ttt_remote_async": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
+        sampler="ttt", weight_push_before_training=True, transport="mpi", num_command_queues=2
     ),
+    "http_remote_sync": RolloutBackend(sampler="http", weight_push_before_training=True, transport="http"),
 }
+
+
+_DEFAULT_REMOTE_TOP_K: int = 32
+_DEFAULT_REMOTE_TOP_P: float = 1.0
 
 
 def build_rollout_sampler(
@@ -133,6 +144,8 @@ def build_rollout_sampler(
     model_source: Optional[str] = None,
     mesh_device: Any = None,
     remote_rollout: Optional[RemoteRolloutConfig] = None,
+    top_k: Optional[int] = None,
+    top_p: Optional[float] = None,
     multi_turn: Optional[MultiTurnConfig] = None,
     tools: Sequence[Callable[..., str]] = (),
 ) -> RolloutSampler:
@@ -155,6 +168,16 @@ def build_rollout_sampler(
 
         if model_source is None or mesh_device is None or remote_rollout is None:
             raise ValueError("rollout sampler 'ttt' needs model_source, mesh_device and remote_rollout")
+        effective_top_k = (
+            top_k
+            if top_k is not None
+            else (remote_rollout.top_k if remote_rollout.top_k is not None else _DEFAULT_REMOTE_TOP_K)
+        )
+        effective_top_p = (
+            top_p
+            if top_p is not None
+            else (remote_rollout.top_p if remote_rollout.top_p is not None else _DEFAULT_REMOTE_TOP_P)
+        )
         stop_token_ids, pad_token_id = stop_and_pad(model_source)
         return TTTRolloutSampler(
             mesh_device=mesh_device,
@@ -168,8 +191,8 @@ def build_rollout_sampler(
             completions_per_prompt=completions_per_prompt,
             max_completion_length=max_completion_length,
             temperature=temperature,
-            top_k=remote_rollout.top_k,
-            top_p=remote_rollout.top_p,
+            top_k=effective_top_k,
+            top_p=effective_top_p,
             seed=remote_rollout.seed,
             dummy_weights=True,
             multi_turn=multi_turn,
@@ -185,8 +208,9 @@ class RemoteRolloutConfig:
     mesh_shape: List[int]
     max_batch_size: int
     max_seq_len: int
-    top_k: int = 32
-    top_p: float = 1.0
+    # Deprecated: set ``top_k`` / ``top_p`` on ``GRPOConfig`` instead.
+    top_k: Optional[int] = None
+    top_p: Optional[float] = None
     # ttt_remote_async: scored batches buffered on each rank.
     rollout_queue_capacity: int = 2
     # Seed of the on-device sampling; get_grpo_config sets training_config.seed when the yaml has no key.
@@ -207,6 +231,113 @@ class MultiTurnConfig:
             raise ValueError(
                 f"grpo_config.multi_turn: 'max_tool_response_chars' must be >= 1 (got {self.max_tool_response_chars})."
             )
+
+
+def _validate_http_url(url: Any, *, section: str, field_name: str) -> None:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{section}: '{field_name}' must be a non-empty string, got {url!r}")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{section}: '{field_name}' must be an http:// or https:// URL with a host, got {url!r}")
+
+
+@dataclass
+class DisaggregatedWeightSyncConfig:
+    """Disaggregated DRAM weight-transfer settings under ``http_rollout_config.weight_sync``."""
+
+    transfer_url: str
+    weight_table_path: str
+    manifest_path: Optional[str] = None
+    sender_id: str = "trainer-0"
+    receiver_id: Optional[str] = None
+    mesh_id: Optional[int] = None
+    max_chunk_bytes: int = 256 * 1024
+    type: Literal["disaggregated"] = "disaggregated"
+
+    def __post_init__(self) -> None:
+        from .remote_rollout.weight_table import BF16_TILE_BYTES
+
+        if self.type != "disaggregated":
+            raise ValueError(f"http_rollout_config.weight_sync: 'type' must be 'disaggregated', got {self.type!r}")
+        _validate_http_url(self.transfer_url, section="http_rollout_config.weight_sync", field_name="transfer_url")
+        for field_name in ("weight_table_path", "sender_id"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"http_rollout_config.weight_sync: '{field_name}' must be a non-empty string, got {val!r}"
+                )
+        for opt_field in ("manifest_path", "receiver_id"):
+            val = getattr(self, opt_field)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(
+                    f"http_rollout_config.weight_sync: '{opt_field}' must be a non-empty string when set, got {val!r}"
+                )
+        if self.mesh_id is not None and (
+            isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int) or self.mesh_id < 0
+        ):
+            raise ValueError(
+                f"http_rollout_config.weight_sync: 'mesh_id' must be a non-negative int or None, got {self.mesh_id!r}"
+            )
+        if (
+            isinstance(self.max_chunk_bytes, bool)
+            or not isinstance(self.max_chunk_bytes, int)
+            or self.max_chunk_bytes <= 0
+            or self.max_chunk_bytes % BF16_TILE_BYTES != 0
+        ):
+            raise ValueError(
+                f"http_rollout_config.weight_sync: 'max_chunk_bytes' must be a positive multiple of {BF16_TILE_BYTES}, "
+                f"got {self.max_chunk_bytes!r}"
+            )
+
+
+def _parse_weight_sync_config(raw: Any) -> DisaggregatedWeightSyncConfig:
+    if isinstance(raw, DisaggregatedWeightSyncConfig):
+        return raw
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "http_rollout_config: 'weight_sync' must be a mapping or DisaggregatedWeightSyncConfig, "
+            f"got {type(raw).__name__}"
+        )
+    ws_type = raw.get("type")
+    if ws_type == "disaggregated":
+        return DisaggregatedWeightSyncConfig(**raw)
+    raise ValueError(f"http_rollout_config.weight_sync: unsupported 'type'={ws_type!r}; expected 'disaggregated'.")
+
+
+@dataclass
+class HttpRolloutConfig:
+    """HTTP rollout server settings and nested weight-sync configuration."""
+
+    worker_url: str
+    weight_sync: Any
+    control_url: Optional[str] = None
+    protocol: str = "auto"
+    model_name: Optional[str] = None
+    ready_timeout_s: float = 180.0
+
+    def __post_init__(self) -> None:
+        from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS, resolve_protocol
+
+        _validate_http_url(self.worker_url, section="http_rollout_config", field_name="worker_url")
+        if self.control_url is not None:
+            _validate_http_url(self.control_url, section="http_rollout_config", field_name="control_url")
+        if self.model_name is not None and (not isinstance(self.model_name, str) or not self.model_name.strip()):
+            raise ValueError(
+                f"http_rollout_config: 'model_name' must be a non-empty string when set, got {self.model_name!r}"
+            )
+        if (
+            isinstance(self.ready_timeout_s, bool)
+            or not isinstance(self.ready_timeout_s, (int, float))
+            or not math.isfinite(float(self.ready_timeout_s))
+            or float(self.ready_timeout_s) <= 0
+        ):
+            raise ValueError(
+                f"http_rollout_config: 'ready_timeout_s' must be finite and > 0, got {self.ready_timeout_s!r}"
+            )
+        if str(self.protocol).lower().strip() not in VALID_PROTOCOLS:
+            raise ValueError(f"http_rollout_config: 'protocol' must be one of {VALID_PROTOCOLS}, got {self.protocol!r}")
+        resolve_protocol(self.worker_url.strip(), self.protocol)
+        self.weight_sync = _parse_weight_sync_config(self.weight_sync)
 
 
 @dataclass
@@ -285,6 +416,11 @@ class GRPOConfig:
     # ttt_remote_sync and ttt_remote_async: rollout rank settings, from the top-level
     # remote_rollout_config yaml section.
     remote_rollout: Optional[RemoteRolloutConfig] = None
+    http_rollout: Optional[HttpRolloutConfig] = None
+    # Sampling top-k / nucleus top-p for remote rollout backends (defaults to
+    # top_k=32, top_p=1.0 on remote backends; not supported on ttml_in_process_sync).
+    top_k: Optional[int] = None
+    top_p: Optional[float] = None
     # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
@@ -406,11 +542,82 @@ class GRPOConfig:
             raise ValueError(
                 f"grpo_config: 'multi_turn' needs a ttt_remote_* rollout_backend (got {self.rollout_backend!r})."
             )
-        if not self.backend.in_process and self.remote_rollout is None:
-            raise ValueError(
-                f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
-                "'remote_rollout_config' section."
-            )
+        if self.backend.transport == "mpi":
+            if not isinstance(self.remote_rollout, RemoteRolloutConfig):
+                raise ValueError(
+                    f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
+                    "'remote_rollout_config' section."
+                )
+            if self.http_rollout is not None:
+                raise ValueError(
+                    f"grpo_config: 'http_rollout_config' does not apply to rollout_backend={self.rollout_backend!r}."
+                )
+        elif self.backend.transport == "http":
+            if not isinstance(self.http_rollout, HttpRolloutConfig):
+                raise ValueError(
+                    f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
+                    "'http_rollout_config' section."
+                )
+            if self.remote_rollout is not None:
+                raise ValueError(
+                    f"grpo_config: 'remote_rollout_config' does not apply to rollout_backend={self.rollout_backend!r}."
+                )
+        else:
+            if self.remote_rollout is not None:
+                raise ValueError(
+                    f"grpo_config: 'remote_rollout_config' does not apply to rollout_backend={self.rollout_backend!r}."
+                )
+            if self.http_rollout is not None:
+                raise ValueError(
+                    f"grpo_config: 'http_rollout_config' does not apply to rollout_backend={self.rollout_backend!r}."
+                )
+
+        # Reconcile deprecated RemoteRolloutConfig.top_k / top_p onto GRPOConfig.
+        if self.remote_rollout is not None:
+            if self.remote_rollout.top_k is not None:
+                if self.top_k is not None and self.top_k != self.remote_rollout.top_k:
+                    raise ValueError(
+                        "grpo_config: both 'remote_rollout_config.top_k' (deprecated) and 'grpo_config.top_k' are set "
+                        f"with different values ({self.remote_rollout.top_k} vs {self.top_k}); keep only 'grpo_config.top_k'."
+                    )
+                if self.top_k is None:
+                    logging.warning(
+                        "remote_rollout_config: 'top_k' is deprecated; set 'top_k' under training_config.grpo_config instead."
+                    )
+                    self.top_k = self.remote_rollout.top_k
+            if self.remote_rollout.top_p is not None:
+                if self.top_p is not None and self.top_p != self.remote_rollout.top_p:
+                    raise ValueError(
+                        "grpo_config: both 'remote_rollout_config.top_p' (deprecated) and 'grpo_config.top_p' are set "
+                        f"with different values ({self.remote_rollout.top_p} vs {self.top_p}); keep only 'grpo_config.top_p'."
+                    )
+                if self.top_p is None:
+                    logging.warning(
+                        "remote_rollout_config: 'top_p' is deprecated; set 'top_p' under training_config.grpo_config instead."
+                    )
+                    self.top_p = self.remote_rollout.top_p
+
+        if self.top_k is not None:
+            if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or (self.top_k != -1 and self.top_k < 1):
+                raise ValueError(f"grpo_config: 'top_k' must be -1 or an int >= 1 (got {self.top_k!r}).")
+            if self.backend.in_process:
+                raise ValueError(
+                    f"grpo_config: 'top_k' is not supported on rollout_backend={self.rollout_backend!r} "
+                    f"(got {self.top_k!r})."
+                )
+        if self.top_p is not None:
+            if (
+                isinstance(self.top_p, bool)
+                or not isinstance(self.top_p, (int, float))
+                or not math.isfinite(float(self.top_p))
+                or not (0.0 < float(self.top_p) <= 1.0)
+            ):
+                raise ValueError(f"grpo_config: 'top_p' must be finite and in (0.0, 1.0] (got {self.top_p!r}).")
+            if self.backend.in_process:
+                raise ValueError(
+                    f"grpo_config: 'top_p' is not supported on rollout_backend={self.rollout_backend!r} "
+                    f"(got {self.top_p!r})."
+                )
 
         # ``report_to`` is intentionally a plain string in this framework
         # (unlike TRL, which accepts a list). Reject lists/tuples early so a
@@ -504,6 +711,10 @@ def get_grpo_config(yaml_config: dict) -> GRPOConfig:
     if remote_section is not None:
         remote_section = {"seed": TrainingConfig(yaml_config).seed, **remote_section}
         fields.setdefault("remote_rollout", RemoteRolloutConfig(**remote_section))
+
+    http_section = yaml_config.get("http_rollout_config")
+    if http_section is not None:
+        fields.setdefault("http_rollout", HttpRolloutConfig(**http_section))
 
     if "multi_turn" in fields:
         multi_turn = fields.pop("multi_turn")
@@ -1166,7 +1377,7 @@ def save_checkpoint(
 
 
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
-    if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
+    if config.backend.sampler in ("ttt", "http") and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} supports Llama and Qwen3 models only, "
             f"got model_type={transformer_config.model_type!r}."
@@ -1190,11 +1401,18 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
             "the weight push needs replicated parameters."
         )
-    if os.path.exists(model_source):
+    if config.backend.transport == "mpi" and os.path.exists(model_source):
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
             f"got local path {model_source!r}."
         )
+    if config.backend.transport == "http":
+        num_devices = device_config.total_devices()
+        if num_devices != 1:
+            raise NotImplementedError(
+                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} currently supports a single-device "
+                f"trainer mesh (got {num_devices} devices); multi-device meshes are tracked in #70992."
+            )
 
 
 class GRPOTrainer:
@@ -1264,6 +1482,7 @@ class GRPOTrainer:
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
+        self.transformer_config = transformer_config
         self.tools: List[Callable[..., str]] = tools
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
@@ -1340,10 +1559,12 @@ class GRPOTrainer:
             )
             self._setup(dataset_func())
         else:
-            # Rank 1 is blocked waiting for the handshake, terminating processes on a failure before handshake.
-            with exit_on_error():
+            use_mpi = cfg.backend.transport == "mpi"
+            ctx_mgr = exit_on_error() if use_mpi else contextlib.nullcontext()
+            with ctx_mgr:
                 autograd_ctx = ttml.autograd.AutoContext.get_instance()
-                autograd_ctx.initialize_distributed_context(*sys.argv)
+                if use_mpi:
+                    autograd_ctx.initialize_distributed_context(*sys.argv)
                 self.model, self.tokenizer = setup_ttml_model(
                     transformer_config,
                     device_config,
@@ -1360,18 +1581,20 @@ class GRPOTrainer:
                 raise
 
     def _build_rollout_client(self, mesh_device: Any) -> Any:
-        from .remote_rollout.async_rollout import AsyncRolloutClient
-        from .remote_rollout.mpi_rollout import MPIRolloutClient
-        from .remote_rollout.rollout_queue import RolloutQueue
-        from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
-        from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
-
         cfg = self.config
         match cfg.rollout_backend:
             case "ttt_remote_sync":
+                from .remote_rollout.mpi_rollout import MPIRolloutClient
+                from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
+
                 bridge = HostWeightBridge.init_sender(mesh=mesh_device, peer_rank=TTT_RANK)
                 return MPIRolloutClient(peer_rank=TTT_RANK, bridge=bridge)
             case "ttt_remote_async":
+                from .remote_rollout.async_rollout import AsyncRolloutClient
+                from .remote_rollout.rollout_queue import RolloutQueue
+                from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
+                from .remote_rollout.weight_bridge import TTT_RANK
+
                 return AsyncRolloutClient(
                     bridge=ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh_device),
                     queue=RolloutQueue.consumer(
@@ -1379,6 +1602,21 @@ class GRPOTrainer:
                         capacity=cfg.remote_rollout.rollout_queue_capacity,
                         num_generations=cfg.num_generations,
                     ),
+                )
+            case "http_remote_sync":
+                from .remote_rollout.http_rollout_factory import build_http_rollout_client
+
+                return build_http_rollout_client(
+                    cfg.http_rollout,
+                    self.model,
+                    mesh_device,
+                    model_source=self.model_source,
+                    num_generations=cfg.num_generations,
+                    max_completion_length=cfg.max_completion_length,
+                    max_sequence_length=getattr(getattr(self, "transformer_config", None), "max_sequence_length", None),
+                    temperature=cfg.temperature,
+                    top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
+                    top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
                 )
         raise ValueError(f"unsupported rollout_backend {cfg.rollout_backend!r}")
 
@@ -1398,6 +1636,8 @@ class GRPOTrainer:
             max_completion_length=cfg.max_completion_length,
             temperature=cfg.temperature,
             completions_per_prompt=cfg.num_generations,
+            top_k=cfg.top_k,
+            top_p=cfg.top_p,
             multi_turn=cfg.multi_turn,
             tools=self.tools,
         )

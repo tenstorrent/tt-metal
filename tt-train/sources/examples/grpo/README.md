@@ -299,8 +299,63 @@ until rank 0 pushes its weights as version 0, before the first batch.
 | `remote_rollout_config.mesh_shape` | Rank 1's parent mesh `[rows, cols]`, split into `rows * cols` `[1, 1]` submeshes that generate data-parallel. |
 | `remote_rollout_config.max_batch_size` | Per-submesh decode capacity. One tt-transformers call serves `max_batch_size * num_submeshes` completions; larger batches are split into several calls. |
 | `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. With `multi_turn`, it must hold the longest prompt + 2 × `max_completion_length`. |
-| `remote_rollout_config.top_k` / `top_p` | On-device sampling settings (defaults 32 / 1.0). |
+| `grpo_config.top_k` / `top_p` | On-device sampling settings for remote backends (defaults 32 / 1.0; `remote_rollout_config.top_k` / `top_p` is deprecated). |
 | `remote_rollout_config.seed` | Seed of the on-device sampling (default `training_config.seed`; `null` for a random seed). With the same seeds, a `ttt_remote_sync` run repeats; a `ttt_remote_async` run does not, because the weight version of each batch depends on timing. |
+
+---
+
+## Zero-MPI HTTP remote rollout (`http_remote_sync`, experimental)
+
+> **Experimental:** `http_remote_sync` targets an external HTTP rollout worker
+> and weight-transfer service (not bundled in this repository). Until a public
+> reference server is available, the wire contract below specifies every
+> endpoint and payload field needed to run or implement a compatible server.
+
+To drive an external HTTP rollout worker without MPI / `tt-run`, set
+`grpo_config.rollout_backend: "http_remote_sync"` and add a top-level
+`http_rollout_config:` section with rollout server settings at the top level
+and weight-sync transport settings nested under `weight_sync:`. See
+[`grpo_boolq_llama_1b_http_rollout.yaml`](../../../configs/training_configs/grpo_boolq_llama_1b_http_rollout.yaml):
+
+```bash
+python3 tt-train/sources/examples/grpo/boolq/boolq_training_example.py \
+    --config tt-train/configs/training_configs/grpo_boolq_llama_1b_http_rollout.yaml
+```
+
+### HTTP rollout config fields
+
+| Field | Description |
+| ----- | ----------- |
+| `http_rollout_config.worker_url` | Rollout generation endpoint (e.g. `http://127.0.0.1:30000` or `http://127.0.0.1:30000/v1`). `/v1/chat/completions` is rejected because the codec sends token-ID prompts. |
+| `http_rollout_config.control_url` | Optional control plane URL for `/pause_generation`, `/commit_weights`, `/resume_generation` (defaults to the service root of `worker_url`). |
+| `http_rollout_config.protocol` | `"auto"` (default: `"openai"` if `worker_url` ends with `/v1` or `/v1/completions`, else `"sglang"`), `"sglang"`, or `"openai"`. |
+| `http_rollout_config.model_name` | Optional model ID sent on OpenAI `/v1/completions` requests (required when resuming from a local checkpoint directory against a multi-model OpenAI server). |
+| `http_rollout_config.ready_timeout_s` | Startup readiness timeout in seconds (default `180.0`). |
+| `http_rollout_config.weight_sync.type` | Weight-sync backend type; currently `"disaggregated"`. |
+| `http_rollout_config.weight_sync.transfer_url` | Disaggregated weight-transfer service URL exposing `GET /health`, `POST /migrate`, and `GET /migrations/{id}`. |
+| `http_rollout_config.weight_sync.weight_table_path` | Path where the trainer atomically exports its `KvChunkAddressTable` protobuf (`train_weights.pb`). |
+| `http_rollout_config.weight_sync.manifest_path` | Optional path to atomically export the sorted weight manifest JSON. |
+| `http_rollout_config.weight_sync.sender_id` / `receiver_id` | Peer host names in the weight-transfer service (default `sender_id: "trainer-0"`). |
+| `http_rollout_config.weight_sync.mesh_id` | Optional integer mesh ID override for the exported weight table (default `null`, using hardware `MeshCoordinate` IDs). |
+| `http_rollout_config.weight_sync.max_chunk_bytes` | Largest chunk tier size in bytes (positive multiple of 2048; default `262144`). |
+
+### HTTP wire contract
+
+1. **Readiness & startup validation**
+   - `GET {transfer_url}/health` -> HTTP 200 JSON. If `weight_table_sha256` (or `train_weight_table_sha256`) is present, it must match the SHA-256 of the freshly exported `weight_table_path`.
+   - `GET {service_root(worker_url)}/health` (and `{service_root(control_url)}/health` when distinct) -> HTTP 200.
+   - `GET {service_root(control_url or worker_url)}/get_server_info` (optional; 404/405/501 falls back to OpenAI `GET {service_root(worker_url)}/v1/models`) -> HTTP 200 JSON. If table metadata (`num_chunks`, `total_bytes`, `weight_table_layout_digest` / `layout_digest`) is reported, the trainer validates exact chunk/byte counts and the canonical SHA-256 layout digest before any transfer. If `max_seq_len` is reported, it must be `>= max(max_sequence_length, max_completion_length)`. Model identity (`model_path` / `model` or `/v1/models`) must match `model_name` / `model_source`.
+2. **Generation**
+   - `protocol="sglang"`: `POST {worker_url}/generate` with `{"input_ids": [int, ...], "sampling_params": {"max_new_tokens", "temperature", "top_k", "top_p", "n": 1}, "return_logprob": true, "stream": false}`. Response must return `output_ids: [int, ...]`, `meta_info.output_token_logprobs` (same length; entries `[logprob, token_id?]` or scalar `logprob`; `null` logprobs are masked to `loss_mask=0.0`), and integer `meta_info.weight_version` (or top-level `weight_version`).
+   - `protocol="openai"`: `POST {worker_url}/v1/completions` with integer token-ID `prompt: [int, ...]`, `logprobs: 1`, `return_tokens_as_token_ids: true`, and `nvext` requesting token IDs and `weight_version`. Requires a server implementing RL vendor extensions returning integer token IDs (`choices[0].token_ids`, `logprobs.token_ids`, or `logprobs.tokens` as `"token_id:<id>"`) and integer `weight_version` (in `nvext.engine_data.rl.weight_version`, `nvext.weight_version`, `choices[0].weight_version`, `meta_info.weight_version`, `usage.weight_version`, or top-level `weight_version`).
+   - `weight_version` semantics: the trainer tracks a monotonic wire offset when attaching to a warm worker (`wire_version = logical_version + offset`). Under `http_remote_sync`, every completion in a batch must report the same version equal to the last pushed version.
+3. **Disaggregated weight sync (`weight_sync.type: "disaggregated"`)**
+   - `POST {control_url}/pause_generation` (`{}`) -> `{"landing_slot": <int>, "weight_version": <optional int>}`.
+   - `POST {transfer_url}/migrate` (`{"v": 1, "command_session_id", "command_id", "migration_id", "src_slot": 0, "dst_slot": landing_slot, "layer_begin": 0, "layer_end": 1, "src_position_begin": 0, "src_position_end": 1, "dst_position_begin": 0, "dst_position_end": 1, "report_timings": true, "receiver": <optional>}`) -> HTTP 200 `{"status": "SUCCESSFUL", "settled": true, "migration_id": <id>}`. On transport/timeout error or `settled: false`, the sender fences its staging DRAM pads until `GET {transfer_url}/migrations/{id}` confirms settlement.
+   - `POST {control_url}/commit_weights` (`{"slot": landing_slot, "weight_version": wire_version}`) -> HTTP 200 without `"status": "error"` or `"ok": false`.
+   - `POST {service_root(worker_url)}/flush_cache` (`{}`) -> HTTP 200 without `"status": "error"` or `"ok": false`.
+   - `POST {control_url}/resume_generation` (`{}`) -> HTTP 200.
+   - Failure semantics: if any step fails **before** `/commit_weights` is sent, the client issues a best-effort `/resume_generation` before raising so the worker is not stuck paused. Once `/commit_weights` is attempted, any commit or `/flush_cache` failure intentionally leaves the worker **paused** (no `/resume_generation`) to avoid serving new or partially committed weights against a stale KV cache.
 
 ### Adapting the rank bindings to other hardware
 
