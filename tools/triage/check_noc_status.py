@@ -11,6 +11,12 @@ Description:
     This script checks if there are any mismatches between values of number of NOC transactions stored in global
     variables from risc firmware and NOC status registers. These values should be in sync when the NoC is idle.
 
+    It covers BRISC and NCRISC on Tensix cores and every ERISC on idle and active ethernet cores (the fabric
+    routers). A RISC's counters come from its kernel ELF when the kernel defines them (NCRISC kernels do), else
+    from its firmware ELF. Each mismatch prints the register minus the variable: on a hung device, a response or
+    ack register behind its variable means requests still outstanding (a NoC or endpoint stall), and one ahead
+    means responses the software never counted (a counter bookkeeping bug).
+
 Owner:
     jbaumanTT
 """
@@ -29,6 +35,22 @@ from ttexalens.umd_device import TimeoutDeviceRegisterError
 script_config = ScriptConfig(
     depends=["run_checks", "dispatcher_data", "elfs_cache"],
 )
+
+
+def read_counter(var: str, kernel_elf, fw_elf, mem_access):
+    """Reads a NOC counter array from the kernel ELF when it defines it, else from the firmware ELF."""
+    if kernel_elf is not None:
+        try:
+            return kernel_elf.get_global(var, mem_access)
+        except Exception:
+            pass
+    return fw_elf.get_global(var, mem_access)
+
+
+def signed_delta(reg_val: int, var_val: int) -> int:
+    """Returns reg_val - var_val as a signed 32-bit difference."""
+    delta = (int(reg_val) - int(var_val)) & 0xFFFFFFFF
+    return delta - (1 << 32) if delta & 0x80000000 else delta
 
 
 def check_noc_status(
@@ -69,6 +91,8 @@ def check_noc_status(
             log_check_location(location, True, message)
             return
         noc_index = int(fw_elf.get_global("noc_index", loc_mem_access).read_value())
+    elif risc_name == "ncrisc" and kernel_elf is None:
+        return
     elif kernel_elf is not None:
         # On erisc, the firmware doesn't necessarily select a NOC, so we need to check the kernel ELF.
         noc_mode = kernel_elf.get_global("noc_mode", loc_mem_access).read_value()
@@ -99,7 +123,7 @@ def check_noc_status(
         # If reading fails, write error message and skip to next core
         try:
             reg_val = read_register(location=location, register=reg, noc_id=noc_id)
-            var_val = fw_elf.get_global(var, loc_mem_access)[noc_id.value]
+            var_val = read_counter(var, kernel_elf, fw_elf, loc_mem_access)[noc_id.value]
         except TimeoutDeviceRegisterError:
             raise
         except Exception as e:
@@ -109,7 +133,7 @@ def check_noc_status(
 
         if reg_val != var_val:
             # Store name of register and variable where mismatch occurred along side their values
-            message += f"    {reg} {var} {reg_val} {var_val}\n"
+            message += f"    {reg} {var} {reg_val} {var_val} (register - variable: {signed_delta(reg_val, var_val)})\n"
             passed = False
     if not passed:
         message = (
@@ -122,8 +146,8 @@ def check_noc_status(
 
 
 def run(args, context: Context):
-    BLOCK_TYPES_TO_CHECK = ["tensix", "idle_eth"]
-    RISC_CORES_TO_CHECK = ["brisc", "erisc", "erisc0", "erisc1"]
+    BLOCK_TYPES_TO_CHECK = ["tensix", "idle_eth", "active_eth"]
+    RISC_CORES_TO_CHECK = ["brisc", "ncrisc", "erisc", "erisc0", "erisc1"]
     # Dictionary of corresponding variables and registers to check
     VAR_TO_REG_MAP = {
         "noc_reads_num_issued": "NIU_MST_RD_RESP_RECEIVED",
