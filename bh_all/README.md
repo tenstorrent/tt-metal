@@ -4,18 +4,18 @@ One command measures, on a single Blackhole card, main against branch for:
 
 | Key | PR | Branch | Head |
 |---|---|---|---|
-| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `7978dfbfdc0` |
-| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `6bce8400d2c` |
-| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `16af896ab08` |
-| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `2584b86a43e` |
+| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `4b7e6ff1266` |
+| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `ba45aaf8be5` |
+| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `c17a826edad` |
+| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `38ecc1d85a7` |
 
 ## Prerequisites
 
 - **One Blackhole card**, with nothing else running on it. On a shared machine, set `LOCK` to the flock file the
   other jobs use (for example `/tmp/tt-llk-test-blackhole.lock`).
 - **A tt-metal checkout built with `./build_metal.sh`.** Keep the Tracy profiler on (the default; the kernel-time
-  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at main `8c74ac580a4` or at any of
-  the four branches: they change device code, tt-llk tests and docs only, so the host build is the same. It needs
+  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at main `428fe72ab20`, at `8c74ac580a4` (main's
+  commits between the two change no host code) or at any of the four branches: they change device code, tt-llk tests and docs only, so the host build is the same. It needs
   a clean tree: no local changes to host code. The script uses this checkout's git only. It fetches the four
   branches and adds detached worktrees under `OUT/work`. It never changes the checkout or its files.
 - **`git fetch` access to tenstorrent/tt-metal** as `origin` (set `REMOTE` if your remote has another name).

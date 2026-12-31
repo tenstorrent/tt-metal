@@ -31,7 +31,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 L=$HERE/lib
-MAIN=8c74ac580a4
+MAIN=428fe72ab20
 die() { echo "ERROR: $*" >&2; exit 2; }
 
 REPO=$(cd "${REPO:?set REPO to a tt-metal git checkout (see README.md)}" && pwd) || die "REPO not found"
@@ -63,7 +63,7 @@ declare -A NUM=([ln]=72052 [shift]=72055 [cmp]=72081 [sign]=72094)
 declare -A NAME=([ln]=logical_not [shift]="binary shifts" [cmp]="comparisons to zero" [sign]=sign)
 declare -A BRANCH=([ln]=virdhatchani/logical_not_sfpu_op_class [shift]=virdhatchani/binary_shift_sfpu_op_class
                    [cmp]=virdhatchani/zero_comparison_sfpu_op_class [sign]=virdhatchani/sign_sfpu_op_class)
-declare -A EXPECT=([ln]=7978dfbfdc0 [shift]=6bce8400d2c [cmp]=16af896ab08 [sign]=2584b86a43e)
+declare -A EXPECT=([ln]=4b7e6ff1266 [shift]=ba45aaf8be5 [cmp]=c17a826edad [sign]=38ecc1d85a7)
 # tt-llk perf slice: test module, selection, and the mathop names the report keeps
 declare -A LLK_TEST=([ln]=perf_eltwise_unary_sfpu.py [shift]=perf_eltwise_binary_sfpu.py
                      [cmp]=perf_eltwise_unary_sfpu.py [sign]=perf_eltwise_unary_sfpu.py)
