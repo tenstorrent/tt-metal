@@ -215,6 +215,10 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
  * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
  * relies on its own SFPLOADMACRO setup must run its init again after them.
+ *
+ * On Wormhole the ADDR_MOD field is 2 bits, so topk_xl programs only the physical
+ * slots ADDR_MOD_4..6 and reaches them as codes 0..2 under ADDR_MOD_SET_Base = 1.
+ * Slots 0..3 stay the FPU's and slot 7 keeps its +0 invariant.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {

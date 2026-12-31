@@ -12,10 +12,9 @@ namespace ckernel::sfpu
 {
 
 /**
- * @brief Configure the advancing output store for supplied-index packing.
- * @note Call after shared SFPU initialization and operand copy initialization, before
- *       @ref _topk_xl_pack_supplied_indices_. The store advances through the ADDR_MOD_6
- *       dest += 2 invariant that hw_configure establishes.
+ * @brief No-op, kept for API parity: supplied-index packing needs no setup of its own.
+ * @note The output store of @ref _topk_xl_pack_supplied_indices_ uses code ADDR_MOD_2 under the
+ *       SFPU's ADDR_MOD_SET_Base = 1, i.e. the slot-6 (dest += 2) invariant that hw_configure establishes.
  */
 inline void _topk_xl_pack_supplied_indices_init_()
 {
