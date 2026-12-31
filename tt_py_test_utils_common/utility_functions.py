@@ -908,15 +908,6 @@ def skip_with_llk_assert(reason_str="Test is not passing with LLK asserts enable
     return ti_skip(is_llk_assert_enabled(), reason=reason_str)
 
 
-def skip_perf_in_debug():
-    # Nightly debug sanity also runs without watcher or LLK asserts.
-    workflow = os.getenv("GITHUB_WORKFLOW_REF", "").partition("@")[0]
-    return ti_skip(
-        is_watcher_enabled() or is_llk_assert_enabled() or workflow.endswith("/sanity-tests-debug.yaml"),
-        reason="Performance checks are disabled in debug sanity and with watcher or LLK asserts enabled.",
-    )
-
-
 def run_for_blackhole(reason_str="only runs for Blackhole"):
     return ti_skip(not is_blackhole(), reason=reason_str)
 
