@@ -99,31 +99,54 @@ void apply_statistics_inplace(const uint32_t cb_attention_weights, const uint32_
     cb_push_back(cb_attention_weights, onetile);
 }
 
-// Applies softmax statistics (exp(S - lse)) directly on DST registers.
-// Scores must already be in DST[scores_reg] from the matmul + mask/scale.
-// lse is loaded from cb_intermediates with a column broadcast at full fp32: cb_intermediates is
-// UnpackToDestFp32, so unary_bcast takes the 32-bit path through DST. Through SrcB, lse would be truncated to
-// Tf32, and an lse of 8-16 can lose up to 2^-7, which scales its whole row of P by up to 0.8%.
-// The 32-bit broadcast reads the tile with unpacker A, so unpacker A is set to the lse format for it and set
-// back to cb_matmul_srca (the preceding matmul's SrcA operand) after it: left in the matmul's format, it reads
-// the fp32 words as 16-bit values and every gradient becomes inf/NaN.
-// Must be called inside a tile_regs_acquire/commit block, after matmul + mask.
+// Loads the row's lse tile into DST[lse_reg] at full fp32. The forward writes lse to every column of its tile and
+// cb_intermediates is UnpackToDestFp32, so copy_tile unpacks it straight into DST with no broadcast. Through SrcB,
+// lse would be truncated to Tf32, and an lse of 8-16 can lose up to 2^-7, which scales its whole row of P by up to
+// 0.8%.
+// The 32-bit copy reads the tile with unpacker A, so unpacker A is set to the lse format for it and set back to
+// cb_matmul_srca (the preceding matmul's SrcA operand) after it: left in the matmul's format, it reads the fp32
+// words as 16-bit values and every gradient becomes inf/NaN.
 // lse_tile_idx: the row's lse tile in cb_intermediates (a dQ work item keeps one per head fronted).
+void load_lse_on_dst(
+    const uint32_t lse_reg,
+    const uint32_t cb_intermediates,
+    const uint32_t cb_matmul_srca,
+    const uint32_t lse_tile_idx) {
+    reconfig_data_format_srca(cb_matmul_srca, cb_intermediates);
+    copy_init(cb_intermediates);
+    copy_tile(cb_intermediates, lse_tile_idx, lse_reg);
+    reconfig_data_format_srca(cb_intermediates, cb_matmul_srca);
+}
+
+// P = exp(S - lse) on DST, for scores already truncated, scaled and masked (apply_mask_on_reg).
+// Must be called inside a tile_regs_acquire/commit block.
 void apply_softmax_statistics_on_dst(
     const uint32_t scores_reg,
     const uint32_t cb_intermediates,
     const uint32_t cb_matmul_srca,
     const uint32_t lse_tile_idx = 0U) {
     const uint32_t lse_reg = scores_reg + 1U;
-
-    reconfig_data_format(cb_intermediates, cb_intermediates);
-    unary_bcast_init<BroadcastType::COL>(cb_intermediates);
-    unary_bcast<BroadcastType::COL>(cb_intermediates, lse_tile_idx, lse_reg);
-    unary_bcast_uninit<BroadcastType::COL>(cb_intermediates);
-    reconfig_data_format_srca(cb_intermediates, cb_matmul_srca);
+    load_lse_on_dst(lse_reg, cb_intermediates, cb_matmul_srca, lse_tile_idx);
 
     sub_binary_tile_init();
     sub_binary_tile(scores_reg, lse_reg, scores_reg);
+
+    sdpa_exp_tile_init();
+    sdpa_exp_tile(scores_reg);
+}
+
+// P = exp(trunc_tf32(S) * scale - lse) on DST, for unmasked raw scores straight from the QK^T matmul. The forward
+// reads S from an fp32 CB through SrcA, as Tf32, before its exp; truncating the recomputed S the same way builds P
+// from the same scores. Truncation, scale and subtraction run as one SFPU pass.
+// Must be called inside a tile_regs_acquire/commit block.
+template <uint32_t scaler_bits>
+void apply_softmax_statistics_on_raw_scores(
+    const uint32_t scores_reg,
+    const uint32_t cb_intermediates,
+    const uint32_t cb_matmul_srca,
+    const uint32_t lse_tile_idx = 0U) {
+    load_lse_on_dst(scores_reg + 1U, cb_intermediates, cb_matmul_srca, lse_tile_idx);
+    sdpa_truncate_scale_sub_next_tile<scaler_bits>(scores_reg);
 
     sdpa_exp_tile_init();
     sdpa_exp_tile(scores_reg);

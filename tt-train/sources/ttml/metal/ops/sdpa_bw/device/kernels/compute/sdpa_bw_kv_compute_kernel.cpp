@@ -188,27 +188,26 @@ FORCE_INLINE void process_item(uint32_t k_row_tile) {
                         /* tile_idx */ r * qk_tiles + tile_idx,
                         /* dst_reg_idx*/ matmul_accum_reg);
                 }
-                // The forward pass reads S back from an fp32 CB through SrcA, as Tf32, before its exp. Truncate the
-                // recomputed S the same way, so both passes build P from the same scores.
-                sdpa_truncate_to_tf32_tile(matmul_accum_reg);
-
 #ifdef CAUSAL_MASK
                 if (h == k_row_tile + r) {
+                    // The forward pass reads S back from an fp32 CB through SrcA, as Tf32, before its exp. Truncate the
+                    // recomputed S the same way, so both passes build P from the same scores.
+                    sdpa_truncate_to_tf32_tile(matmul_accum_reg);
                     apply_mask_on_reg(matmul_accum_reg, cb_attn_mask, scaler_bits, minus_one_bits, custom_inf_bits);
+                    apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates, /* cb_matmul_srca */ cb_key);
                 } else {
-                    binop_with_scalar_tile_init();
-                    mul_unary_tile(matmul_accum_reg, scaler_bits);
+                    apply_softmax_statistics_on_raw_scores<scaler_bits>(
+                        matmul_accum_reg, cb_intermediates, /* cb_matmul_srca */ cb_key);
                 }
 #elif defined(USE_ATTN_MASK)
+                sdpa_truncate_to_tf32_tile(matmul_accum_reg);  // as the forward reads S (see above)
                 apply_mask_on_reg(matmul_accum_reg, cb_attn_mask, scaler_bits, minus_one_bits, custom_inf_bits);
                 cb_pop_front(cb_attn_mask, onetile);
-#else
-                binop_with_scalar_tile_init();
-                mul_unary_tile(matmul_accum_reg, scaler_bits);
-#endif
-
-                // Fused softmax: apply exp(S - lse) directly on DST, with no CB roundtrip.
                 apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates, /* cb_matmul_srca */ cb_key);
+#else
+                apply_softmax_statistics_on_raw_scores<scaler_bits>(
+                    matmul_accum_reg, cb_intermediates, /* cb_matmul_srca */ cb_key);
+#endif
 
                 tile_regs_commit();
                 tile_regs_wait();
