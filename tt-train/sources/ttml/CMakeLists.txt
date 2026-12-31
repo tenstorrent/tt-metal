@@ -321,7 +321,7 @@ target_link_libraries(
         TT::Metalium
         TTNN::TTNN
         Python3::Python
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         enchantum::enchantum
         yaml-cpp::yaml-cpp
         xtensor
@@ -421,7 +421,7 @@ target_link_libraries(
         TT::Metalium
         TTNN::TTNN
         Python3::Python
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         nlohmann_json::nlohmann_json
         enchantum::enchantum
         yaml-cpp::yaml-cpp
@@ -516,7 +516,7 @@ nanobind_add_module(_ttml STABLE_ABI NB_STATIC ${TTML_SRC_NANOBIND})
 target_link_libraries(
     _ttml
     PRIVATE
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         TT::Metalium
         TTNN::TTNN
         Python3::Python

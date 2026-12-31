@@ -120,7 +120,7 @@ target_link_libraries(
     PUBLIC
         umd::tt-umd
         enchantum::enchantum
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         TracyClient
         nlohmann_json::nlohmann_json
         TT::Metalium::HostDevCommon

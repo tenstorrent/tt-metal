@@ -34,7 +34,7 @@ target_link_libraries(
     PRIVATE
         Tracy::TracyClient
         hw
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         umd::tt-umd
         TT::STL
         tt-logger::tt-logger
@@ -50,7 +50,7 @@ target_link_libraries(
     PUBLIC
         qa_hal
     PRIVATE
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         hw
         umd::tt-umd
         TT::STL
