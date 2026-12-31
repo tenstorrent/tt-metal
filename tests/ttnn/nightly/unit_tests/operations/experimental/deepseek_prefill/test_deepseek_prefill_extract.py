@@ -490,7 +490,7 @@ def test_extract_program_cache_hit_patches_addresses(device):
     global_rows = 160
     cases = (
         (0, [0, 32, 64, 96], [32, 32, 32, 32]),
-        (1, [16, 0, 64, 80], [48, 32, 32, 32]),
+        (1, [32, 0, 96, 128], [48, 32, 32, 32]),
     )
     retained = []
     snapshots = []
