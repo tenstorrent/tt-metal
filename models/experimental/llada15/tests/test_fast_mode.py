@@ -161,11 +161,10 @@ def write_answer(sampler, tokens):
 # Of the reuse of the prompt's keys and values, prompt_refresh above 1, only.
 MISSES_BAR = pytest.mark.xfail(
     strict=False,
-    reason="some of the 8 prompts miss the 99 % bar (250 to 256 of 256 predictions equal, 126 to 128 of 128): near-ties "
-    "that rounding flips. The full step with other matmul blocks differs from itself as much when all is masked, but "
-    "not when half is",
+    reason="some of the 8 prompts miss the 99 % bar (249 to 256 of 256 predictions equal): near-ties that rounding "
+    "flips. The full step with other matmul blocks differs from itself as much",
 )
-CASES = [pytest.param(GEN_LENGTH // 2, marks=MISSES_BAR), pytest.param(GEN_LENGTH, marks=MISSES_BAR)]
+CASES = [GEN_LENGTH // 2, pytest.param(GEN_LENGTH, marks=MISSES_BAR)]
 
 
 def predict(pipeline, ids, tokens, *, step, prompt_refresh):

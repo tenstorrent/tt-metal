@@ -45,7 +45,7 @@ class Precision:
 
 
 LOSSLESS = Precision()
-# 98.2 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless.
+# 98.3 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless.
 LOW_PRECISION = Precision(
     weights=ttnn.bfloat8_b,
     activations=ttnn.bfloat8_b,
