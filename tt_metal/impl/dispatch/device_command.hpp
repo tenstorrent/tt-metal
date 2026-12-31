@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -44,6 +45,14 @@ public:
     void* data() const;
 
     uint32_t write_offset_bytes() const;
+
+    template <bool hp_w = hugepage_write, typename std::enable_if_t<!hp_w, int> = 0>
+    void reset_in_place() noexcept {
+        if (this->cmd_region != nullptr && this->cmd_sequence_sizeB > 0) {
+            std::memset(this->cmd_region, 0, this->cmd_sequence_sizeB);
+        }
+        this->cmd_write_offsetB = 0;
+    }
 
     vector_aligned<uint32_t> cmd_vector() const;
 

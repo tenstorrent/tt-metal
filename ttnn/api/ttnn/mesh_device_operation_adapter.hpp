@@ -1942,30 +1942,68 @@ public:
     // prefix plus the tensor alias signature, which this adapter rather than the op folds into the
     // hash -- opting that op out of attribute-level collision resolution. The default
     // reflection-hash path is mirrored exactly.
+    // Populates `canonical_out` in place and returns a non-owning key view so cache hits perform
+    // zero key-string or coordinate-vector heap allocations.
+    static tt::tt_metal::program_cache::detail::ProgramCacheKeyView compute_mesh_workload_cache_key_into(
+        tt::tt_metal::distributed::MeshDevice* mesh_device,
+        std::string_view op_type_name,
+        const operation_attributes_t& attrs,
+        const tensor_args_t& tensor_args,
+        const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+        std::string& canonical_out) {
+        const auto alias_signature = tensor_alias_signature(tensors);
+
+        ttsl::hash::hash_t hash = compute_program_hash(attrs, tensor_args);
+        canonical_out.clear();
+        canonical_out.append(op_type_name);
+        if constexpr (!requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {
+            ttsl::hash::append_canonical_key(canonical_out, attrs, tensor_args);
+        }
+
+        // Fast path: when all tensors share the same coordinate count, read the first tensor's
+        // coordinate span directly without copying into a temporary std::vector<MeshCoordinate>.
+        bool uniform_coord_count = !tensors.empty();
+        std::span<const ttnn::MeshCoordinate> coords_span;
+        if (uniform_coord_count) {
+            coords_span = tensors.front().get().device_storage().get_coords();
+            for (std::size_t i = 1; i < tensors.size(); ++i) {
+                if (tensors[i].get().device_storage().get_coords().size() != coords_span.size()) {
+                    uniform_coord_count = false;
+                    break;
+                }
+            }
+        }
+        std::vector<ttnn::MeshCoordinate> owned_coords;
+        if (!uniform_coord_count) {
+            owned_coords = detail::extract_tensor_coordinates_impl(tensors, mesh_device);
+            coords_span = owned_coords;
+        }
+
+        for (const auto& coord : coords_span) {
+            hash = ttsl::hash::hash_objects(hash, coord);
+        }
+        if constexpr (!requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {
+            for (const auto& coord : coords_span) {
+                ttsl::hash::append_canonical_key(canonical_out, coord);
+            }
+        }
+        if (!alias_signature.empty()) {
+            hash = ttsl::hash::hash_objects(hash, alias_signature);
+            ttsl::hash::append_canonical_key(canonical_out, alias_signature);
+        }
+        return {hash, canonical_out};
+    }
+
     static tt::tt_metal::program_cache::detail::ProgramCacheKey compute_mesh_workload_cache_key(
         tt::tt_metal::distributed::MeshDevice* mesh_device,
         std::string_view op_type_name,
         const operation_attributes_t& attrs,
         const tensor_args_t& tensor_args) {
         const auto tensors = mesh_device_operation_utils::collect_tensors(tensor_args);
-        const auto coords = detail::extract_tensor_coordinates_impl(tensors, mesh_device);
-        const auto alias_signature = tensor_alias_signature(tensors);
-
-        ttsl::hash::hash_t hash = compute_program_hash(attrs, tensor_args);
-        std::string canonical{op_type_name};
-        std::for_each(
-            coords.begin(), coords.end(), [&](const auto& coord) { hash = ttsl::hash::hash_objects(hash, coord); });
-        if constexpr (!requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {
-            canonical += ttsl::hash::canonical_key(attrs, tensor_args);
-            std::for_each(coords.begin(), coords.end(), [&](const auto& coord) {
-                canonical += ttsl::hash::canonical_key(coord);
-            });
-        }
-        if (!alias_signature.empty()) {
-            hash = ttsl::hash::hash_objects(hash, alias_signature);
-            canonical += ttsl::hash::canonical_key(alias_signature);
-        }
-        return {hash, std::move(canonical)};
+        std::string canonical;
+        const auto view = compute_mesh_workload_cache_key_into(
+            mesh_device, op_type_name, attrs, tensor_args, tensors, canonical);
+        return {view.hash, std::move(canonical)};
     }
 
     static tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t> create_op_performance_model(

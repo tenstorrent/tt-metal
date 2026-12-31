@@ -413,8 +413,8 @@ void use_cached_mesh_workload(
     validate_on_cache_hit<mesh_device_operation_t>(operation_attributes, tensor_args);
 
     auto program_factory_index = cached_program_factory.program_factory_index;
-    auto program_factory = map_index_to_variant(
-        program_factory_index, mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args));
+    auto program_factory =
+        map_index_to_variant(program_factory_index, typename mesh_device_operation_t::program_factory_t{});
 
     // WorkloadFactory is unconstrained here because dispatch_to_mesh_workload_factory
     // already selects the correct adapted type via std::visit.
@@ -569,25 +569,42 @@ ProgramCacheKey compute_program_cache_key(
 
 struct ProgramCacheLookup {
     ProgramCacheKey key;
+    CachedProgramFactory* cached = nullptr;
+    uint64_t hash = 0;
     bool hit = false;
 };
 
 // Throws on a miss while cache misses are forbidden. With the cache disabled, returns an empty key and no hit.
+// On a cache hit, performs a single transparent lookup using a thread-local scratch buffer so no canonical key
+// std::string is heap-allocated and no second hash-table probe is needed.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 ProgramCacheLookup look_up_program_cache(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
+    const std::vector<std::reference_wrapper<const Tensor>>& input_tensors,
     ttnn::MeshDevice* mesh_device) {
     auto& program_cache = mesh_device->get_program_cache();
     ProgramCacheLookup lookup;
     if (!program_cache.is_enabled()) {
         return lookup;
     }
-    lookup.key = compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
-    lookup.hit = program_cache.contains(lookup.key);
-    if (!lookup.hit && !program_cache.cache_misses_allowed()) {
-        auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
-        TT_THROW("Device operation \"{}\": program cache miss occurred, but cache misses are forbidden", op_name);
+    static thread_local std::string canonical_scratch;
+    const auto key_view = mesh_device_operation_t::compute_mesh_workload_cache_key_into(
+        mesh_device,
+        ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>(),
+        operation_attributes,
+        tensor_args,
+        input_tensors,
+        canonical_scratch);
+    lookup.hash = key_view.hash;
+    lookup.cached = program_cache.find(key_view);
+    lookup.hit = lookup.cached != nullptr;
+    if (!lookup.hit) {
+        if (!program_cache.cache_misses_allowed()) {
+            auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
+            TT_THROW("Device operation \"{}\": program cache miss occurred, but cache misses are forbidden", op_name);
+        }
+        lookup.key = ProgramCacheKey{key_view.hash, std::string(key_view.canonical)};
     }
     return lookup;
 }
@@ -608,7 +625,7 @@ void use_mesh_workload(
     auto& program_cache = mesh_device->get_program_cache();
     if (lookup.hit) {
         use_cached_mesh_workload<mesh_device_operation_t>(
-            operation_attributes, tensor_args, tensor_return_value, program_cache.get(lookup.key), use_workload);
+            operation_attributes, tensor_args, tensor_return_value, *lookup.cached, use_workload);
     } else if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
         create_and_cache_mesh_workload_with_allocation_context<mesh_device_operation_t>(
             operation_attributes,
@@ -654,6 +671,7 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 void launch_operation_with_adapter(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
+    const std::vector<std::reference_wrapper<const Tensor>>& input_tensors,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     ttnn::MeshDevice* mesh_device,
     const CompiledLaunch* compiled = nullptr) {
@@ -669,6 +687,7 @@ void launch_operation_with_adapter(
     if (compiled != nullptr) {
         // The compiled program serves these arguments only if the program cache would have served them from it.
         lookup.key = compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
+        lookup.hash = lookup.key.hash;
         TT_FATAL(
             lookup.key == compiled->program.key(),
             "Device operation \"{}\" cannot run the program compiled from \"{}\": its arguments have a different "
@@ -677,11 +696,12 @@ void launch_operation_with_adapter(
             compiled->program.operation_name());
         lookup.hit = true;
     } else {
-        lookup = look_up_program_cache<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
+        lookup = look_up_program_cache<mesh_device_operation_t>(
+            operation_attributes, tensor_args, input_tensors, mesh_device);
     }
 
     log_operation<mesh_device_operation_t>(
-        mesh_device->id(), operation_attributes, tensor_args, lookup.key.hash, lookup.hit);
+        mesh_device->id(), operation_attributes, tensor_args, lookup.hash, lookup.hit);
 
     const auto enqueue = [&](tt::tt_metal::distributed::MeshWorkload& workload,
                              const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_variables) {
@@ -721,12 +741,15 @@ void launch_operation_with_adapter(
         std::size_t program_factory_index = 0;
         if (compiled != nullptr) {
             program_factory_index = compiled->program.program_factory_index();
+        } else if (lookup.cached != nullptr) {
+            program_factory_index = lookup.cached->program_factory_index;
         } else {
             auto& program_cache = mesh_device->get_program_cache();
             // Prefer the cached index; select only when the miss was not inserted (NO_DISPATCH).
+            auto* inserted = program_cache.is_enabled() ? program_cache.find(lookup.key) : nullptr;
             program_factory_index =
-                (program_cache.is_enabled() && program_cache.contains(lookup.key))
-                    ? program_cache.get(lookup.key).program_factory_index
+                inserted != nullptr
+                    ? inserted->program_factory_index
                     : mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args).index();
         }
         set_pending_program_factory<mesh_device_operation_t>(program_factory_index, lookup.hit);
@@ -737,6 +760,7 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 void prepare_operation_with_adapter(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
+    const std::vector<std::reference_wrapper<const Tensor>>& input_tensors,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     ttnn::MeshDevice* mesh_device) {
     if constexpr (HasSkipLaunch<mesh_device_operation_t>) {
@@ -746,7 +770,8 @@ void prepare_operation_with_adapter(
         }
     }
 
-    const auto lookup = look_up_program_cache<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
+    const auto lookup =
+        look_up_program_cache<mesh_device_operation_t>(operation_attributes, tensor_args, input_tensors, mesh_device);
     use_mesh_workload<mesh_device_operation_t>(
         operation_attributes,
         tensor_args,
@@ -816,6 +841,7 @@ typename device_operation_t::tensor_return_value_t launch_operation(
     const typename device_operation_t::tensor_args_t& tensor_args,
     const CompiledLaunch* compiled) {
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
+    input_tensors.reserve(4);
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);
 
@@ -860,7 +886,7 @@ typename device_operation_t::tensor_return_value_t launch_operation(
         operation_attributes, tensor_args, input_tensors, mesh_device, tensor_return_value);
 
     detail::launch_operation_with_adapter<MeshDeviceOperationAdapter<device_operation_t>>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device, compiled);
+        operation_attributes, tensor_args, input_tensors, tensor_return_value, mesh_device, compiled);
 
     tracked_function.end(tensor_return_value);
     return tensor_return_value;
@@ -892,6 +918,7 @@ void prepare(
     const typename device_operation_t::operation_attributes_t& operation_attributes,
     const typename device_operation_t::tensor_args_t& tensor_args) {
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
+    input_tensors.reserve(4);
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);
     detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
@@ -902,7 +929,7 @@ void prepare(
     detail::place_output_tensors<device_operation_t>(
         operation_attributes, tensor_args, input_tensors, mesh_device, tensor_return_value);
     detail::prepare_operation_with_adapter<MeshDeviceOperationAdapter<device_operation_t>>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device);
+        operation_attributes, tensor_args, input_tensors, tensor_return_value, mesh_device);
 }
 
 /**
@@ -921,6 +948,7 @@ CompiledProgram compile(
     const typename device_operation_t::tensor_args_t& tensor_args) {
     using mesh_device_operation_t = MeshDeviceOperationAdapter<device_operation_t>;
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
+    input_tensors.reserve(4);
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);
     detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
