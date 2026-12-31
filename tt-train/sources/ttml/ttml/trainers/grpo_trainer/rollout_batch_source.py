@@ -24,14 +24,14 @@ class ScoredRolloutBatch:
     generation_time_s: float
     reward_time_s: float
     rollouts_dropped: int = 0
+    advantages: Optional[np.ndarray] = None
 
 
 class RolloutBatchSource(ABC):
     """Yields scored rollout batches to the trainer and receives its weight updates."""
 
     @abstractmethod
-    def __iter__(self) -> Iterator[ScoredRolloutBatch]:
-        ...
+    def __iter__(self) -> Iterator[ScoredRolloutBatch]: ...
 
     @abstractmethod
     def update_weights(self, model: Any, step: int) -> float:
@@ -56,32 +56,53 @@ def validate_rollout_batch(
             f"logprobs must be a float32 array of shape [{B}, {max_completion_length}], "
             f"got {getattr(lp, 'dtype', type(lp))} {getattr(lp, 'shape', '')}"
         )
-    mask = rollout.loss_mask
-    if mask is not None and (not isinstance(mask, np.ndarray) or mask.shape != lp.shape or mask.dtype != np.float32):
-        raise RuntimeError(
-            f"loss_mask must be None or a float32 array of shape [{B}, {max_completion_length}], "
-            f"got {getattr(mask, 'dtype', type(mask))} {getattr(mask, 'shape', '')}"
-        )
+    lm = rollout.loss_mask
+    if lm is not None:
+        if not isinstance(lm, np.ndarray) or lm.shape != (B, max_completion_length) or lm.dtype != np.float32:
+            raise RuntimeError(
+                f"loss_mask must be None or a float32 array of shape [{B}, {max_completion_length}], "
+                f"got {getattr(lm, 'dtype', type(lm))} {getattr(lm, 'shape', '')}"
+            )
+        if not np.all((lm == 0.0) | (lm == 1.0)):
+            raise RuntimeError("loss_mask values must be binary (0.0 or 1.0)")
     for r, c in enumerate(rollout.completions):
         if len(c) > max_completion_length:
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {max_completion_length}")
         valid = lp[r, : len(c)]
-        if not np.all(np.isfinite(valid)) or np.any(valid > 1e-3):
+        if lm is not None:
+            valid = valid[lm[r, : len(c)] > 0]
+        if valid.size and (not np.all(np.isfinite(valid)) or np.any(valid > 1e-3)):
             raise RuntimeError(f"row {r}: invalid behavior log-probs (non-finite or > 0)")
+
+
+def _pad_per_token(
+    completions: List[List[int]],
+    rows: List[List[float]],
+    width: int,
+    *,
+    row_label: str,
+    entry_label: str,
+) -> np.ndarray:
+    if len(rows) != len(completions):
+        raise RuntimeError(f"{len(rows)} {row_label} for {len(completions)} completions")
+    out = np.zeros((len(completions), width), dtype=np.float32)
+    for r, (c, row) in enumerate(zip(completions, rows)):
+        if len(row) != len(c):
+            raise RuntimeError(f"row {r}: {len(row)} {entry_label} for {len(c)} tokens")
+        if len(c) > width:
+            raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
+        out[r, : len(c)] = row
+    return out
 
 
 def pad_logprobs(completions: List[List[int]], token_logprobs: List[List[float]], width: int) -> np.ndarray:
     """Pack ragged per-token log-probs into a zero-padded float32 [len(completions), width] array."""
-    if len(token_logprobs) != len(completions):
-        raise RuntimeError(f"{len(token_logprobs)} log-prob rows for {len(completions)} completions")
-    logprobs = np.zeros((len(completions), width), dtype=np.float32)
-    for r, (c, lp) in enumerate(zip(completions, token_logprobs)):
-        if len(lp) != len(c):
-            raise RuntimeError(f"row {r}: {len(lp)} log-probs for {len(c)} tokens")
-        if len(c) > width:
-            raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
-        logprobs[r, : len(c)] = lp
-    return logprobs
+    return _pad_per_token(completions, token_logprobs, width, row_label="log-prob rows", entry_label="log-probs")
+
+
+def pad_loss_mask(completions: List[List[int]], token_masks: List[List[float]], width: int) -> np.ndarray:
+    """Pack ragged per-token binary loss masks into a zero-padded float32 [len(completions), width] array."""
+    return _pad_per_token(completions, token_masks, width, row_label="loss-mask rows", entry_label="mask entries")
 
 
 def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:
@@ -103,11 +124,13 @@ def tokenize_prompts(
     """A "prompt" that is a list of chat messages gets the chat template, with the tool schemas in the system prompt."""
     dataset = dataset.select(range(num_prompts))
     prompts = [
-        tokenizer.apply_chat_template(
-            row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
+        (
+            tokenizer.apply_chat_template(
+                row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
+            )
+            if isinstance(row["prompt"], list)
+            else tokenizer.encode(row["prompt"], add_special_tokens=False)
         )
-        if isinstance(row["prompt"], list)
-        else tokenizer.encode(row["prompt"], add_special_tokens=False)
         for row in dataset
     ]
     extra_columns = {k: list(dataset[k]) for k in dataset.column_names if k != "prompt"}
