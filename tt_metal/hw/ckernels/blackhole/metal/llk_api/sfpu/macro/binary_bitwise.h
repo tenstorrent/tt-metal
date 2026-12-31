@@ -35,7 +35,7 @@ private:
     template <::DataFormat format>
     using vector_type = std::conditional_t<format == ::DataFormat::UInt16, sfpi::vUInt, sfpi::vInt>;
 
-    // 32-bit integers are two's complement in Dest; Wormhole's default int layout is sign-magnitude.
+    // sfpi's default int layout is I32 on BH and sign-magnitude on WH
     static constexpr sfpi::DataLayout layout(::DataFormat format) {
         return format == ::DataFormat::UInt16 ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
     }
