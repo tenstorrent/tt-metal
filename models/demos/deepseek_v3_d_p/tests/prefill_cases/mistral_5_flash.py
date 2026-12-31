@@ -162,7 +162,7 @@ def worker_state(monkeypatch, users):
     )
     monkeypatch.setattr(ttnn.experimental.disaggregation, "import_from_protobuf_file", lambda _: table)
     monkeypatch.setattr(ttnn, "synchronize_device", lambda _: None)
-    monkeypatch.setattr(migration, "_build_device_map", lambda *_: [(1, i, 900 + i) for i in range(16)])
+    monkeypatch.setattr(migration, "_enumerate_devices", lambda _: [(900 + i, 1, i) for i in range(16)])
     return SimpleNamespace(kda_states=slabs), [bytearray(layout.record_bytes(i)) for i in range(len(CONFIGS))]
 
 
