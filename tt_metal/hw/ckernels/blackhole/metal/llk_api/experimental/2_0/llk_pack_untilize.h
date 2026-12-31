@@ -34,10 +34,12 @@ template <
     std::uint32_t full_ct_dim = block_ct_dim,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense = false>
+    bool dense = false,
+    std::uint32_t relu_config = 0>
 inline void llk_pack_untilize_init(
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
-    // Packer output formats, then the untilize MOP/strides, then the untilize dest-offset registers.
+    // Packer ReLU, output formats, then the untilize MOP/strides, then the untilize dest-offset registers.
+    llk_pack_relu_config(ckernel::ReluConfig::from_packed(relu_config));
     llk_pack_reconfig_data_format<OUT_DESC, is_fp32_dest_acc_en>();
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     llk_pack_untilize_init_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(

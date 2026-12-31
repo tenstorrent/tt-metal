@@ -76,9 +76,9 @@ constexpr bool is_32x32(TensorShape s) {
 }
 
 /**
- * (internal) True iff `f` is a 32-bit data format: Float32, Int32, or UInt32 on an architecture that has it
- * (is_uint32_format is false where the DataFormat enum has no UInt32). One definition for every architecture; what
- * follows from it (which unpack path such a format takes) differs per architecture, see each llk_formats.h.
+ * (internal) True iff `f` is a 32-bit data format: Float32, Int32, or UInt32 where the architecture has it
+ * (is_uint32_format is false otherwise). Tf32 is not one. One definition for every architecture; which unpack path
+ * such a format takes differs per architecture, see each llk_formats.h.
  */
 constexpr bool is_32bit_format(DataFormat f) {
     return f == DataFormat::Float32 || f == DataFormat::Int32 || is_uint32_format(f);

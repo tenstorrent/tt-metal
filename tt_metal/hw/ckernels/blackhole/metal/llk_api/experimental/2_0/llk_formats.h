@@ -94,6 +94,13 @@ constexpr bool llk_transpose_supported() {
     return llk_src_path_format<F, is_fp32_dest_acc_en>();
 }
 
+// Dest-only transpose (transpose_dest_*): the 16-bit LLK form always swaps the faces too, so the in-face-only form
+// (transpose_of_faces false) exists only at a 32-bit Dest.
+template <bool transpose_of_faces, bool is_fp32_dest_acc_en>
+constexpr bool llk_transpose_dest_supported() {
+    return transpose_of_faces || is_fp32_dest_acc_en;
+}
+
 // Tile shapes the datapath handles for format F: sub-32-row (partial-height) block-float tiles produce garbage.
 template <DataFormat F, TensorShape S>
 constexpr bool llk_tile_supported() {
@@ -104,6 +111,13 @@ constexpr bool llk_tile_supported() {
 template <bool is_fp32_dest_acc_en, std::uint32_t ntiles>
 constexpr bool llk_block_fits_dest() {
     return ntiles <= get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
+}
+
+// Data / scaler L1 formats of a reduce that swaps its Src registers (row SUM / AVG): the Src formats are programmed
+// once at compute_kernel_hw_startup and not re-derived for the swap, so both operands need one format.
+template <DataFormat DF, DataFormat SF>
+constexpr bool llk_reduce_swap_formats() {
+    return DF == SF;
 }
 
 // Matmul in0 / in1 tile-shape pair and output block the LLK supports.

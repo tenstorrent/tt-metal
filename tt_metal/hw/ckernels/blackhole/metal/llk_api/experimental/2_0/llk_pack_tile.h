@@ -19,6 +19,9 @@
  * register format is derived HERE from DESC.format + the fp32-dest-acc flag and never exposed above the
  * LLK. Both overloads forward to the same unified cores as the CB-id API. The runtime write address
  * comes from the caller via cb_operand_helpers.h::cb_write_address (absolute/out-of-order) -- no fifo bookkeeping.
+ *
+ * Packer ReLU: every 2.0 pack / untilize init programs it (relu_config as ReluConfig::from_packed takes it, 0 =
+ * none), as the Quasar inits do, so the ReLU of one init never carries into the next op.
  *************************************************************************/
 
 template <
@@ -28,11 +31,11 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false,
-    bool relu_zero = false>
+    std::uint32_t relu_config = 0>
 inline void llk_pack_init(
     const std::uint32_t num_tiles = 1,
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
-    static_assert(!relu_zero, "Blackhole 2.0 llk_pack_init: packer ReLU is not supported.");
+    llk_pack_relu_config(ckernel::ReluConfig::from_packed(relu_config));
     static_assert(
         pack_mode != PackMode::Tilize,
         "single-descriptor llk_pack_init cannot do PackMode::Tilize -- the 8-bit tilize workaround needs the "
@@ -64,6 +67,7 @@ template <
 inline void llk_pack_init(
     const std::uint32_t num_tiles = 1,
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
+    llk_pack_relu_config(ckernel::ReluConfig::none());
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     constexpr bool is_input_8bit_format = IS_8BIT_FORMAT(static_cast<std::uint32_t>(IN_DESC.format));
     llk_pack_init_impl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
@@ -95,7 +99,13 @@ inline void llk_pack(std::uint32_t tile_index, std::uint32_t base_ptr) {  // Des
 // the packer formats are correct regardless of the prior op (the CB-id path calls reconfig for the same
 // reason). tile_size is the one-tile L1 size derived from the descriptor via tile_stride_words (the id-free
 // stand-in for fifo_page_size): geometry-exact for linear formats, exp section included for block floats.
-template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+// is_tile_dim_reconfig_en (the legacy pack_reconfig_data_format<true>): also reprogram the pack MOP and the packer
+// strides for DESC's tile shape, as the legacy llk_pack_init<PackMode::Default, false, true /*skip_addrmod_config*/>
+// does. Address modifiers and the packer ReLU stay as they are.
+template <
+    ckernel::experimental::LLKMemDescriptor DESC,
+    bool is_fp32_dest_acc_en = false,
+    bool is_tile_dim_reconfig_en = false>
 inline void llk_pack_reconfig_data_format() {
     SAN_HOOK(unsupported());
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
@@ -108,6 +118,15 @@ inline void llk_pack_reconfig_data_format() {
         DESC.shape.total_col_dim(),
         DESC.shape.total_num_faces(),
         false /* partial_face */);
+    if constexpr (is_tile_dim_reconfig_en) {
+        llk_pack_init_impl<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(
+            RegFmt,
+            DESC.shape.face_r_dim,
+            DESC.shape.total_col_dim(),
+            DESC.shape.total_num_faces(),
+            1 /* num_tiles */,
+            false /* is_input_8bit_format */);
+    }
 }
 
 // Tilize pack uninit: back to the default (non-tilize) pack config for OUT_DESC.

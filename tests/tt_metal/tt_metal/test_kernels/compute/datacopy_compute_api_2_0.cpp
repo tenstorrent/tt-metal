@@ -13,12 +13,19 @@
 // is a whole number of sections, so the block divides the full dim), mode: 0 = one run, 6 = three runs of 3, 5, 3
 // sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1, num_tiles / 2 each), 12 = early return by
 // runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after it, 3 = after one copied + packed section,
-// inside a second section after its copy; 0 = one run. 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one
+// inside a second section after its copy; 0 = one run. 20 = two runs of num_tiles / 2, the first packed with ReLU
+// (pack_init<Relu::Zero>; 22: Relu::MaxThreshold, 23: Relu::MinThreshold, both at 0.5), the second after a plain
+// pack_init, 21 = one
 // run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
 // 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
-// Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 42 = one run that
-// transposes each tile (tiles_per_section 1): transpose_init / transpose_tile, or for a Float32 input at a 32-bit Dest
-// the copy to Dest followed by the legacy Dest-only transpose_dest.
+// 42 = one run that transposes each tile (tiles_per_section 1): for a Float32 input at a 32-bit Dest the copy to Dest
+// followed by transpose_dest_init / transpose_dest_tile; else (Blackhole only) transpose_init / transpose_tile.
+// 44 = 42 with transpose_of_faces false: every 16x16 face transposed in place.
+// 45 / 46 = 42 / 44 with the Dest-only transpose for every input: the copy to Dest, then transpose_dest_init /
+// transpose_dest_tile at the kernel's Dest width.
+// Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 43 = one run with the
+// packer first set up for a 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings
+// it back to out0's shape.
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -33,10 +40,9 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
 #include "api/compute/experimental/2_0/tile_move_copy.h"
+#include "api/compute/experimental/2_0/transpose.h"
 #ifndef ARCH_QUASAR
 #include "api/compute/experimental/2_0/reconfig_data_format.h"
-#include "api/compute/experimental/2_0/transpose.h"
-#include "api/compute/transpose_dest.h"
 #endif
 #include "tests/tt_metal/tt_metal/test_kernels/compute/compute_api_2_0_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -50,7 +56,7 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t MODE = get_arg(args::mode);
 #ifdef ARCH_QUASAR
-static_assert(MODE != 41 && MODE != 42, "modes 41 and 42 are Blackhole-only: their bodies are empty on Quasar");
+static_assert(MODE != 41 && MODE != 43, "modes 41 and 43 are Blackhole-only: their bodies are empty on Quasar");
 #endif
 
 // N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
@@ -72,22 +78,28 @@ void copy_to_dest(In in) {
         }
         return;
     }
-#ifndef ARCH_QUASAR
-    if constexpr (MODE == 41) {
-        ex::reconfig_data_format_srca(in);
-    } else if constexpr (MODE == 42) {
+    if constexpr (MODE >= 42 && MODE <= 46 && MODE != 43) {
         static_assert(N == 1);
-        if constexpr (DIRECT<In>) {
+        constexpr bool faces = MODE == 42 || MODE == 45;  // transpose_of_faces
+        if constexpr (DIRECT<In> || MODE >= 45) {
             // A 32-bit register format does not fit SrcA: unpack to Dest, then transpose there. transpose_dest_init
             // reprograms math, so the copy is re-inited per tile.
             copy_init(in);
             copy_block<1>(in, 0);
-            transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
-            transpose_dest<true /*is_32bit*/, true /*transpose_of_faces*/>(0);
+            ex::transpose_dest_init<faces>();
+            ex::transpose_dest_tile<faces>(0);
         } else {
+#ifndef ARCH_QUASAR
             ex::transpose_tile(in, 0, 0);
+#else
+            static_assert(DIRECT<In>, "Quasar runs modes 42 and 44 only on a direct-path input (transpose in Dest)");
+#endif
         }
         return;
+    }
+#ifndef ARCH_QUASAR
+    if constexpr (MODE == 41) {
+        ex::reconfig_data_format_srca(in);
     }
 #endif
     copy_block<N>(in, 0);
@@ -125,24 +137,22 @@ template <
     std::uint32_t NumTiles,
     typename In,
     typename Out,
-    bool RELU = false,
+    ex::Relu RELU = ex::Relu::None,
     bool L1_ACC = false,
     typename DfbIn,
     typename DfbOut>
 void copy_sections(DfbIn& in, DfbOut& out) {
     static_assert(NumTiles % TPS == 0, "no tails: the section divides the run");
-    if constexpr (MODE == 42 && !DIRECT<In>) {
+    if constexpr ((MODE == 42 || MODE == 44) && !DIRECT<In>) {
 #ifndef ARCH_QUASAR
-        ex::transpose_init(in.template front<In>());
+        ex::transpose_init<MODE == 42 /*transpose_of_faces*/>(in.template front<In>());
 #endif
     } else {
         copy_init(in.template front<In>());
     }
-#ifdef ARCH_QUASAR  // packer ReLU is Quasar-only in 2.0 (Blackhole skips mode 20)
-    ex::pack_init<RELU ? ex::Relu::Zero : ex::Relu::None>(out.template back<Out>());
-#else
-    ex::pack_init(out.template back<Out>());
-#endif
+    // The threshold modes clamp at 0.5 (Float16_b 0x3f00).
+    ex::pack_init<RELU, (RELU == ex::Relu::MinThreshold || RELU == ex::Relu::MaxThreshold) ? 0x3f00 : 0>(
+        out.template back<Out>());
     for (std::uint32_t i = 0; i < NumTiles / TPS; ++i) {
         copy_section<TPS, In, Out, L1_ACC>(in, out);
     }
@@ -257,10 +267,24 @@ void kernel_main() {
             copy_section<TPS, MidIn, Out0>(mid_in, out0);
         }
 #endif
-    } else if constexpr (MODE == 20) {
-        copy_sections<num_tiles, In0, Out0, /*RELU=*/true>(in0, out0);
+    } else if constexpr (MODE == 20 || MODE == 22 || MODE == 23) {
+        constexpr ex::Relu RELU =
+            MODE == 20 ? ex::Relu::Zero : (MODE == 22 ? ex::Relu::MaxThreshold : ex::Relu::MinThreshold);
+        copy_sections<num_tiles / 2, In0, Out0, RELU>(in0, out0);
+        copy_sections<num_tiles / 2, In0, Out0>(in0, out0);  // its pack_init turns the ReLU off again
     } else if constexpr (MODE == 21) {
-        copy_sections<num_tiles, In0, Out0, /*RELU=*/false, /*L1_ACC=*/true>(in0, out0);
+        copy_sections<num_tiles, In0, Out0, ex::Relu::None, /*L1_ACC=*/true>(in0, out0);
+    } else if constexpr (MODE == 43) {
+#ifndef ARCH_QUASAR
+        // Without the tile-dimension part the pack MOP stays at two faces and half of every output tile is not packed.
+        using Half = ex::LLKOperand<Out0::descriptor.format, ckernel::TensorShape{16, 16, 1, 2}>;
+        copy_init(in0.template front<In0>());
+        ex::pack_init(Half{out0.template back<Out0>().l1_address});
+        ex::pack_reconfig_data_format<DST_ACCUM_MODE, true /*is_tile_dim_reconfig_en*/>(out0.template back<Out0>());
+        for (std::uint32_t i = 0; i < num_tiles / TPS; ++i) {
+            copy_section<TPS, In0, Out0>(in0, out0);
+        }
+#endif
     } else {
         copy_sections<num_tiles, In0, Out0>(in0, out0);
     }

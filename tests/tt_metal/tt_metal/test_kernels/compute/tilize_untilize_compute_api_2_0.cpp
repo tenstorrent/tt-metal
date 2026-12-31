@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // 2.0 tilize / untilize (Quasar and Blackhole) with only the id-free 2.0 compute API.
-// Compile-time args: op (0 = tilize, 1 = untilize, 2 = untilize from L1, Blackhole), rows (tile rows), block, full (row
+// Compile-time args: op (kind in bits 0-1: 0 = tilize, 1 = untilize, 2 = untilize from L1, Blackhole; + 4, untilize:
+// every tile row is reserved (from L1: and waited for) at once and each block is picked by the block op's tile
+// indices; + 8, untilize: packed with ReLU, the init's Relu::MaxThreshold at 0.5), rows (tile rows), block, full (row
 // width in tiles), entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows
 // per call; divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
@@ -34,7 +36,10 @@ namespace ex = ckernel::experimental;
 void kernel_main() {
     using In = LLKOperandFrom<dfb::in0>;
     using Out = LLKOperandFrom<dfb::out0>;
-    constexpr std::uint32_t op = get_arg(args::op);
+    constexpr std::uint32_t op = get_arg(args::op) & 3;
+    constexpr bool at_once = (get_arg(args::op) & 4) != 0;
+    constexpr ex::Relu relu = (get_arg(args::op) & 8) != 0 ? ex::Relu::MaxThreshold : ex::Relu::None;
+    constexpr std::uint32_t relu_threshold = relu == ex::Relu::None ? 0 : 0x3f00;  // Float16_b 0.5
     constexpr std::uint32_t rows = get_arg(args::rows);
     constexpr std::uint32_t block = get_arg(args::block);
     constexpr std::uint32_t full = get_arg(args::full);
@@ -73,9 +78,23 @@ void kernel_main() {
         ex::tilize_uninit(in.template front<In>(), out.template back<Out>());
     } else if constexpr (op == 1) {
         copy_init(in.template front<In>());
-        ex::pack_untilize_dest_init<block, full>(out.template back<Out>());
+        ex::pack_untilize_dest_init<
+            block,
+            full,
+            false /*diagonal*/,
+            false /*narrow_row*/,
+            TILE_C_DIM /*row_num_datums*/,
+            false /*dense*/,
+            true /*configure_remap*/,
+            relu,
+            relu_threshold>(out.template back<Out>());
+        if constexpr (at_once) {
+            out.reserve_back(rows * full / entry);
+        }
         for (std::uint32_t r = 0; r < rows; r += rt) {
-            out.reserve_back(rt * full / entry);
+            if constexpr (!at_once) {
+                out.reserve_back(rt * full / entry);
+            }
             for (std::uint32_t c = 0; c < full / block; ++c) {
                 in.wait_front(rt * block / entry);
                 ckernel::tile_regs_acquire();
@@ -90,24 +109,56 @@ void kernel_main() {
                     TILE_C_DIM /*row_num_datums*/,
                     off /*tile_dst_ct_offset*/,
                     false /*dense*/,
-                    rt /*block_rt_dim*/>(out.template back<Out>(), c, off /*tile_dst_rt_offset*/);
+                    rt /*block_rt_dim*/>(
+                    out.template back<Out>(),
+                    c /*block_c_index*/,
+                    off /*tile_dst_rt_offset*/,
+                    at_once ? r * full : 0 /*output_tile_index*/);
                 ckernel::tile_regs_release();
                 in.pop_front(rt * block / entry);
             }
-            out.push_back(rt * full / entry);
+            if constexpr (!at_once) {
+                out.push_back(rt * full / entry);
+            }
+        }
+        if constexpr (at_once) {
+            out.push_back(rows * full / entry);
         }
         ex::pack_untilize_uninit(out.template back<Out>());
     } else {
 #ifndef ARCH_QUASAR  // pack_untilize_src_to_dest_* is Blackhole-only
-        ex::pack_untilize_src_to_dest_init<block, full>(in.template front<In>(), out.template back<Out>());
+        ex::pack_untilize_src_to_dest_init<block, full, relu, relu_threshold>(
+            in.template front<In>(), out.template back<Out>());
+        if constexpr (at_once) {
+            in.wait_front(rows * full / entry);
+            out.reserve_back(rows * full / entry);
+        }
         for (std::uint32_t r = 0; r < rows; ++r) {
-            out.reserve_back(full / entry);
-            for (std::uint32_t c = 0; c < full / block; ++c) {
-                in.wait_front(block / entry);
-                ex::pack_untilize_src_to_dest_block<block, full>(in.template front<In>(), out.template back<Out>(), c);
-                in.pop_front(block / entry);
+            if constexpr (!at_once) {
+                out.reserve_back(full / entry);
             }
-            out.push_back(full / entry);
+            for (std::uint32_t c = 0; c < full / block; ++c) {
+                if constexpr (at_once) {
+                    ex::pack_untilize_src_to_dest_block<block, full>(
+                        in.template front<In>(),
+                        out.template back<Out>(),
+                        c /*block_c_index*/,
+                        r * full + c * block /*input_tile_index*/,
+                        r * full /*output_tile_index*/);
+                } else {
+                    in.wait_front(block / entry);
+                    ex::pack_untilize_src_to_dest_block<block, full>(
+                        in.template front<In>(), out.template back<Out>(), c);
+                    in.pop_front(block / entry);
+                }
+            }
+            if constexpr (!at_once) {
+                out.push_back(full / entry);
+            }
+        }
+        if constexpr (at_once) {
+            out.push_back(rows * full / entry);
+            in.pop_front(rows * full / entry);
         }
         ex::pack_untilize_uninit(out.template back<Out>());
 #endif

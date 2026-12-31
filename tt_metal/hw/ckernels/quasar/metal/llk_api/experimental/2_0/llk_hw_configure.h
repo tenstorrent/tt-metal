@@ -189,7 +189,8 @@ template <bool is_fp32_dest_acc_en, ckernel::experimental::LLKMemDescriptor OUT_
 inline void llk_pack_hw_configure() {
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
-        "compute_kernel_hw_startup (Quasar): unsupported output format (Float16_b, or Float32 at a 32-bit Dest).");
+        "compute_kernel_hw_startup (Quasar): unsupported output format (Float16_b, MX, or Float32 at a 32-bit "
+        "Dest).");
     LLK_COMPUTE_API_CLAIM(2_0, legacy);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         ckernel::experimental::llk_detail::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),

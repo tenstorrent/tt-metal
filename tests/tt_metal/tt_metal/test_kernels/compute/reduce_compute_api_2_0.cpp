@@ -9,6 +9,7 @@
 // per step.
 // tail = 1: no reduce_uninit; one more data tile is then copied and packed whole with the plain 2.0 copy and pack
 // inits, so that pack init is what clears the reduce edge mask.
+// relu_before = 1: a pack init with the packer ReLU runs before reduce_init; the reduce must not pack through it.
 
 #include <cstdint>
 
@@ -38,6 +39,9 @@ void kernel_main() {
     constexpr std::uint32_t n = get_arg(args::tiles_per_out);
     constexpr bool block = get_arg(args::block) != 0;
     constexpr bool tail = get_arg(args::tail) != 0;
+    constexpr bool relu_before = get_arg(args::relu_before) != 0;
+    // Output tiles of another shape than the data's: the reduce lays its result out as the output tile (dense_tiles).
+    constexpr bool dense = !(Out::descriptor.shape == Data::descriptor.shape);
     static_assert(!block || num_out % n == 0, "no tails: the block divides num_out");
     constexpr std::uint32_t steps = block ? num_out / n : num_out;
     constexpr std::uint32_t packed = block ? n : 1;
@@ -49,7 +53,11 @@ void kernel_main() {
         data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
 
     scaler.wait_front(1);
-    ex::reduce_init<P, D>(data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
+    if constexpr (relu_before) {
+        ex::pack_init<ex::Relu::Zero>(out.template back<Out>());
+    }
+    ex::reduce_init<P, D, dense>(
+        data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
     for (std::uint32_t s = 0; s < steps; ++s) {
         data.wait_front(n);
         out.reserve_back(packed);

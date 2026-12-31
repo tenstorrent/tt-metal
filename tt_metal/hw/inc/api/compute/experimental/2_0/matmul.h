@@ -31,8 +31,8 @@ namespace experimental {
 // Throttle is fixed (MM_THROTTLE); dynamic throttle is not part of this surface.
 // Quasar: the init programs the Unp1 (in0 -> SrcB) and Unp0 (in1 -> SrcA) buffer descriptors at the operands' bases,
 // their formats and the matmul MOPs; re-init when another op ran in between or the block shape changes (Quasar rule).
-// No uninit. Operands: Float16_b, Float32, MxFp8R, MxFp8P, MxInt8. Tile i of an operand is L1 tile
-// entry_idx + i * stride_tiles of its buffer.
+// No uninit. Operands: Float16_b, Float32, MX (Quasar: two MxFp4 operands run the 2x MOP, on 32x32 tiles only,
+// compile-time checked). Tile i of an operand is L1 tile entry_idx + i * stride_tiles of its buffer.
 
 // clang-format off
 /**
@@ -41,10 +41,15 @@ namespace experimental {
  * ct_dim / rt_dim / kt_dim are the output-block geometry (see matmul_block), compile-time; the register
  * formats + tile geometry are FORMAT-FREE and come from the two operand descriptors.
  *
+ * row_mop (Blackhole only, a build error on Quasar, as in the legacy API): run each reuse row of the output block as
+ * one math MOP instead of one MOP per tile. Bit-identical to the per-tile MOP. Full 32x32 in0 / in1 tiles only; every
+ * matmul_block after this init must pass the same row_mop, ct_dim and rt_dim.
+ *
  * | Function | in0 / in1 | Input operands (in0 -> SrcB, in1 -> SrcA) | LLKOperand | | True |
  * | Template | ct_dim    | Output block column dim (== B col dim)    | uint32_t   | | False |
  * | Template | rt_dim    | Output block row dim (== A row dim)       | uint32_t   | | False |
  * | Template | kt_dim    | Inner dim (== A col dim)                  | uint32_t   | | False |
+ * | Template | row_mop   | One math MOP per reuse row (Blackhole)    | bool       | {false, true} | False |
  * | Function | transpose | Transpose flag for tiles in B             | uint32_t   | | False |
  */
 // clang-format on
@@ -52,6 +57,7 @@ template <
     std::uint32_t ct_dim = 1,
     std::uint32_t rt_dim = 1,
     std::uint32_t kt_dim = 1,
+    bool row_mop = false,
     DataFormat F0,
     TensorShape S0,
     DataFormat F1,
@@ -69,7 +75,8 @@ ALWI void matmul_block_init(LLKOperand<F0, S0> in0, LLKOperand<F1, S1> in1, std:
           LLKOperand<F0, S0>::descriptor,
           LLKOperand<F1, S1>::descriptor,
           MATH_FIDELITY,
-          MM_THROTTLE>(transpose, ct_dim, rt_dim)));
+          MM_THROTTLE,
+          row_mop>(transpose, ct_dim, rt_dim)));
     UNPACK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         transpose, ct_dim, rt_dim, kt_dim, in0.l1_address, in1.l1_address)));
 }
@@ -93,12 +100,14 @@ ALWI void matmul_block_init(LLKOperand<F0, S0> in0, LLKOperand<F1, S1> in1, std:
  * | Template | ct_dim                          | Output block column dim (== B col dim)       | uint32_t   | | True |
  * | Template | rt_dim                          | Output block row dim (== A row dim)          | uint32_t   | | True |
  * | Template | kt_dim                          | Inner dim (== A col dim)                     | uint32_t   | | True |
+ * | Template | row_mop                         | As at matmul_block_init (must match it)      | bool       | {false, true} | False |
  */
 // clang-format on
 template <
     std::uint32_t ct_dim,
     std::uint32_t rt_dim,
     std::uint32_t kt_dim,
+    bool row_mop = false,
     DataFormat F0,
     TensorShape S0,
     DataFormat F1,
@@ -124,7 +133,7 @@ ALWI void matmul_block(
         rt_dim,
         kt_dim)));
     // Block execute takes no operand id; format-free, fixed MM_THROTTLE (no dynamic throttle).
-    MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+    MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim)));
 }
 
 // clang-format off

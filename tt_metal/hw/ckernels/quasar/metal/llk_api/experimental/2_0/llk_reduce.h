@@ -17,7 +17,7 @@
 
 /**
  * @brief Init for the reduce unpack: Unp0 (data) / Unp1 (scaler) descriptors at the bases, Src formats, MOP.
- * Float16_b data and scaler only.
+ * Data and scaler: any FPU operand format (llk_fpu_operand_format: Float16_b, Float32, MX), each its own.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DATA_DESC,
@@ -27,8 +27,10 @@ template <
 __attribute__((noinline)) void llk_unpack_AB_reduce_init(
     const std::uint32_t l1_base_data = 0, const std::uint32_t l1_base_scaler = 0) {
     static_assert(
-        DATA_DESC.format == DataFormat::Float16_b && SCALER_DESC.format == DataFormat::Float16_b,
-        "reduce (Quasar 2.0): Float16_b data and scaler only.");
+        ckernel::experimental::llk_fpu_operand_format<DATA_DESC.format, DST_ACCUM_MODE>() &&
+            ckernel::experimental::llk_fpu_operand_format<SCALER_DESC.format, DST_ACCUM_MODE>(),
+        "reduce (Quasar 2.0): unsupported data or scaler format; see llk_fpu_operand_format in "
+        "experimental/2_0/llk_formats.h.");
     namespace qd = ckernel::experimental::llk_detail;
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
         DATA_DESC.shape, l1_base_data, static_cast<std::uint32_t>(DATA_DESC.format));
@@ -56,14 +58,18 @@ inline void llk_unpack_AB_reduce(const std::uint32_t address_data, const std::ui
 #ifdef TRISC_MATH
 #include "llk_math_reduce_api.h"
 
-/** @brief Init for the reduce math (ALU formats + MOP); a reduce that moves Dest to Src uses the Dest-side formats. */
+/**
+ * @brief Init for the reduce math (ALU formats + MOP); a reduce that moves Dest to Src uses the Dest-side formats.
+ * @tparam dense_tiles: place the result in Dest as the tiny output tile instead of a full tile (as legacy).
+ */
 template <
     ckernel::experimental::LLKMemDescriptor DATA_DESC,
     ckernel::experimental::LLKMemDescriptor SCALER_DESC,
     PoolType type,
     ReduceDim dim,
     bool is_fp32_dest_acc_en,
-    MathFidelity math_fidelity>
+    MathFidelity math_fidelity,
+    bool dense_tiles = false>
 inline void llk_math_reduce_init() {
     namespace qd = ckernel::experimental::llk_detail;
     constexpr bool swap = reduce_swaps_operands<type, dim>();
@@ -76,7 +82,7 @@ inline void llk_math_reduce_init() {
     } else {
         qd::math_alu_formats<is_fp32_dest_acc_en>(srca, srcb);
     }
-    _llk_math_reduce_init_<type, dim, is_fp32_dest_acc_en, math_fidelity>(srca, srcb, DATA_DESC.shape);
+    _llk_math_reduce_init_<type, dim, is_fp32_dest_acc_en, math_fidelity, dense_tiles>(srca, srcb, DATA_DESC.shape);
 }
 
 /** @brief Reduce the unpacked tile into Dest tile `dst_index`. */
@@ -103,7 +109,7 @@ template <ckernel::experimental::LLKMemDescriptor OUT_DESC, ReduceDim dim>
 __attribute__((noinline)) void llk_pack_reduce_mask_config(const std::uint32_t l1_base_out = 0) {
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, DST_ACCUM_MODE>(),
-        "reduce (Quasar 2.0): output Float16_b, or Float32 at a 32-bit Dest.");
+        "reduce (Quasar 2.0): output Float16_b, MX, or Float32 at a 32-bit Dest.");
     namespace qd = ckernel::experimental::llk_detail;
     qd::packer_mode = qd::PackerMode::Default;  // the mask config below rewrites every field a clear would write
     llk_pack_init<OUT_DESC, DST_ACCUM_MODE>(1 /*num_tiles*/, l1_base_out);

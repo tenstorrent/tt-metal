@@ -21,13 +21,17 @@
 // within each face, then an FPU A2D datacopy; 8-bit integer formats use the int-FPU reconstruct). Takes a single
 // input LLKOperand (format + tile geometry as NTTPs). Blackhole only.
 //
-// A 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA. For it, unpack to
-// Dest under one borrow, then transpose in Dest with the legacy Dest-only op (api/compute/transpose_dest.h):
+// Dest-only transpose (both architectures): transpose_dest_init / transpose_dest_tile transpose a tile that already
+// sits in Dest, in place, at the kernel's Dest width (DST_ACCUM_MODE). It is the route for a format the unpacker
+// transpose does not take (the arch's llk_transpose_supported is false): unpack to Dest under one borrow, then
+// transpose there:
+//   copy_direct_to_dest_init(src);
 //   experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
 //   copy_direct_to_dest_block<ct_dim, rt_dim>(src, start_itile, start_idst);
 //   experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-//   transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
-//   transpose_dest<true, true>(idst);  // per Dest tile
+//   transpose_dest_init();
+//   transpose_dest_tile(idst);  // per Dest tile
+// and for a tile any math op left in Dest (the legacy transpose_wh_dest), e.g. after copy_src_to_dest_block.
 // =====================================================================================================
 
 namespace ckernel {
@@ -47,7 +51,7 @@ constexpr void transpose_check() {
         llk_transpose_supported<Format, DST_ACCUM_MODE>(),
         "transpose: not supported for this format on this architecture (llk_transpose_supported in its llk_formats.h). "
         "For a format that unpacks straight to Dest: copy_direct_to_dest_block under one "
-        "experimental::tile_regs_borrow, then transpose_dest (api/compute/transpose_dest.h).");
+        "experimental::tile_regs_borrow, then transpose_dest_tile.");
 }
 
 }  // namespace detail
@@ -59,19 +63,24 @@ constexpr void transpose_check() {
  * reconstruct. Takes an LLKOperand whose data format + tile geometry are NTTPs (deduced from the argument).
  * compute_kernel_hw_startup must already have run once.
  *
- * Any format whose register format is not 32-bit. A 32-bit register format (Float32 at fp32 Dest, Int32, UInt32)
- * does not fit the 19-bit SrcA and is rejected at compile time: use copy_direct_to_dest_block under one
- * experimental::tile_regs_borrow, then transpose_dest (see the file header). 32x32 or 16x16 tiles only (16-row
- * faces, 1 or 4 faces).
+ * Any format the arch's llk_transpose_supported accepts (see its llk_formats.h). Any other format is rejected at
+ * compile time; one that unpacks straight to Dest goes there instead (copy_direct_to_dest_block under one
+ * experimental::tile_regs_borrow) and is transposed with transpose_dest_tile (see the file header). 32x32 or 16x16
+ * tiles only (16-row faces, 1 or 4 faces).
+ *
+ * transpose_of_faces = false: every 16x16 face is transposed in place and the faces keep their positions (the legacy
+ * copy_init(cb, transpose = 0, transpose_within_16x16_face = true)). transpose_tile / transpose_block then run
+ * that form; the next init of unpacker A ends it.
  *
  * | Param Type | Name                | Description                                                  | Type        | Valid Range                | Required |
  * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|
- * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | Register format not 32-bit | True     |
+ * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)                | bool        | {true, false}              | False    |
+ * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | llk_transpose_supported    | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16               | True     |
  * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand  | N/A                        | True     |
  */
 // clang-format on
-template <DataFormat Format, TensorShape Shape>
+template <bool transpose_of_faces = true, DataFormat Format, TensorShape Shape>
 ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
     detail::transpose_check<Format, Shape>();
     // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
@@ -83,7 +92,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
             DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
+            EltwiseBinaryReuseDestType::NONE>(transpose_of_faces, true /*within_face_16x16_transpose*/)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
@@ -100,7 +109,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
  *
  * | Param Type | Name                | Description                                                   | Type        | Valid Range                                    | Required |
  * |------------|---------------------|---------------------------------------------------------------|-------------|------------------------------------------------|----------|
- * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument)  | DataFormat  | Register format not 32-bit                     | True     |
+ * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument)  | DataFormat  | llk_transpose_supported                        | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)          | TensorShape | 32x32, 16x16                                   | True     |
  * | Function   | src                 | The source L1 operand (format + shape + base address)         | LLKOperand  | N/A                                            | True     |
  * | Function   | itile               | Index of the tile A within `src`, relative to its base address| uint32_t    | N/A                                            | True     |
@@ -129,7 +138,7 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
  * | Param Type | Name                | Description                                                       | Type       | Valid Range                          | Required |
  * |------------|---------------------|-------------------------------------------------------------------|------------|--------------------------------------|----------|
  * | Template   | ct_dim / rt_dim     | Block columns / rows (tiles)                                      | uint32_t   | ct_dim * rt_dim <= acquired DST size | True     |
- * | Function   | src                 | The source L1 operand (format + shape + base address)             | LLKOperand | Register format not 32-bit           | True     |
+ * | Function   | src                 | The source L1 operand (format + shape + base address)             | LLKOperand | llk_transpose_supported              | True     |
  * | Function   | start_itile         | Index of the first tile A within `src`, relative to its base addr | uint32_t   | N/A                                  | True     |
  * | Function   | start_idst          | Index of the first destination tile in DST REG                    | uint32_t   | N/A                                  | False    |
  */
@@ -140,6 +149,52 @@ ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_iti
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         transpose_tile(src, start_itile + i, start_idst + i);
     }
+}
+
+// clang-format off
+/**
+ * Init for transpose_dest_tile: the in-place 32x32 transpose of a tile that already sits in DST, put there by
+ * copy_direct_to_dest_tile / _block (the formats transpose_init rejects) or by any math op (the legacy
+ * transpose_wh_dest_init_short). It takes no operand: the data width is the kernel's DST width (DST_ACCUM_MODE), and
+ * at either width the moves' formats are fixed (a 16-bit DST holds Float16_b for every format the kernel start-up
+ * accepts on Quasar; Blackhole's moves take no format). Int32 / UInt32 data therefore needs a 32-bit DST. It programs
+ * math only, so run it after the copies of the section (the copy init is not disturbed on Quasar; on Blackhole
+ * re-run the copy init before the next copy). The next math op's init ends it.
+ *
+ * transpose_of_faces = false: every 16x16 face is transposed in place and the faces keep their positions. Blackhole
+ * has that form only at a 32-bit DST (checked at compile time).
+ *
+ * | Param Type | Name                | Description                                    | Type | Valid Range   | Required |
+ * |------------|---------------------|------------------------------------------------|------|---------------|----------|
+ * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)  | bool | {true, false} | False    |
+ */
+// clang-format on
+template <bool transpose_of_faces = true>
+ALWI void transpose_dest_init() {
+    static_assert(
+        (llk_transpose_dest_supported<transpose_of_faces, DST_ACCUM_MODE>()),
+        "transpose_dest: this architecture has no in-face-only transpose (transpose_of_faces = false) at this DST "
+        "width; see llk_transpose_dest_supported in llk_formats.h.");
+    MATH((llk_math_transpose_dest_init<transpose_of_faces, DST_ACCUM_MODE>()));
+}
+
+// clang-format off
+/**
+ * Performs a 32x32 in-place transpose *B[w,h] = A[h,w]* of DST tile `idst`, at the kernel's DST width. Pair with
+ * transpose_dest_init (same transpose_of_faces). The tile must already be in DST and MATH must own DST: after a
+ * direct copy, call it after the experimental::tile_regs_return that ends the copies' loan, not inside it.
+ * Blocking; compute engine only.
+ *
+ * | Param Type | Name                | Description                                    | Type     | Valid Range                                    | Required |
+ * |------------|---------------------|------------------------------------------------|----------|------------------------------------------------|----------|
+ * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)  | bool     | {true, false}                                  | False    |
+ * | Function   | idst                | Index of the tile in DST REG to transpose      | uint32_t | Must be less than the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <bool transpose_of_faces = true>
+ALWI void transpose_dest_tile(std::uint32_t idst) {
+    UNPACK((llk_unpack_set_srcb_dummy_valid()));
+    MATH((llk_math_transpose_dest<transpose_of_faces, DST_ACCUM_MODE>(idst)));
 }
 
 }  // namespace experimental

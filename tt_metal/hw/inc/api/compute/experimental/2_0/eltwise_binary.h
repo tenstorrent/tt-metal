@@ -28,7 +28,7 @@ namespace experimental {
 // BroadcastType::NONE only (broadcast lives in bcast.h); dest-reuse (accumulation) variants are further down.
 // Quasar: each init programs the Unp0 (A) / Unp1 (B) buffer descriptors at the operands' bases, so both operands are
 // needed at init; re-init when another op ran in between (Quasar rule). No uninit. Tile i of an operand is L1 tile
-// entry_idx + i * stride_tiles of its buffer. Operands: Float16_b, Float32 and MxFp8R / MxFp8P / MxInt8 (Float32
+// entry_idx + i * stride_tiles of its buffer. Operands: Float16_b, Float32 and the MX formats (Float32
 // unpacks to Tf32 at a 32-bit Dest, Float16_b at a 16-bit Dest), the same tile shape.
 
 namespace detail {
@@ -148,11 +148,11 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
  * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
- * | Function   | acc_to_dest | Ignored for mul on Blackhole (ELWMUL never accumulates); Quasar accumulates | bool | N/A | False |
+ * | Function   | acc_to_dest | Quasar: true adds A * B onto what the section already put in that DST tile, false overwrites it. Blackhole: not used, the multiply always adds onto DST. Default true, as legacy mul_init | bool | N/A | False |
  */
 // clang-format on
 template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
-ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = false) {
+ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = true) {
     detail::binary_init<EltwiseBinaryType::ELWMUL>(a, b, acc_to_dest);
 }
 

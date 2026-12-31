@@ -26,7 +26,8 @@ template <
     ckernel::experimental::LLKMemDescriptor IN0_DESC,
     ckernel::experimental::LLKMemDescriptor IN1_DESC,
     MathFidelity math_fidelity,
-    int THROTTLE_LEVEL = 0>
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false>  // one math MOP per reuse row (legacy matmul_block_init<row_mop>)
 inline void llk_math_matmul_init(
     const std::uint32_t transpose = 0, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
     SAN_HOOK(unsupported());
@@ -37,7 +38,11 @@ inline void llk_math_matmul_init(
     // MATH-side rule == legacy (in0 tile_r < FACE_R_DIM). The UNPACK path uses the looser < TILE_R_DIM (see
     // llk_unpack_AB_matmul.h / llk_descriptor.h) -- the legacy MATH/UNPACK divergence, preserved.
     constexpr bool partial_face = in0_tile_r_dim < ckernel::FACE_R_DIM;
+    static_assert(
+        !ROW_MOP || (in0_tile_r_dim == TILE_R_DIM && in0_tile_c_dim == TILE_C_DIM && in1_tile_r_dim == TILE_R_DIM &&
+                     in1_tile_c_dim == TILE_C_DIM),
+        "matmul_block_init: the row MOP takes full 32x32 in0 / in1 tiles only.");
 
-    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL>(
+    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
         in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, transpose, ct_dim, rt_dim);
 }

@@ -113,23 +113,43 @@ ALWI void reconfig_data_format_srcb(LLKOperand<Format, Shape> /*new_b*/) {
 
 // clang-format off
 /**
- * Reprograms the packer output data format for a new output operand. Updates src/dst format registers and
- * tile geometry; does not reconfigure tile-dimension addrmod state (is_tile_dim_reconfig_en is not ported).
+ * Reprograms the packer output data format for a new output operand: the src/dst format registers and the tile
+ * geometry.
  *
  * Unlike every other 2.0 function, this one keeps is_fp32_dest_acc_en: a Blackhole op that switches the Dest
  * width for itself (tt-blaze matmul_fused_act: set_fp32_dest_acc<true>) must pack with that width, not the
  * kernel-wide DST_ACCUM_MODE.
  *
+ * is_tile_dim_reconfig_en (as in the legacy pack_reconfig_data_format): also reprograms the pack MOP and the packer
+ * strides for new_out's tile shape, for a packer that was last set up for another tile shape. Address modifiers and
+ * the packer ReLU stay as they are.
+ *
+ * Template order: is_fp32_dest_acc_en first, then is_tile_dim_reconfig_en. That is the reverse of the legacy
+ * buffer-id form (<is_tile_dim_reconfig_en, is_fp32_dest_acc_en>): this function first shipped with the Dest-mode
+ * argument alone, so pack_reconfig_data_format<true>(new_out) keeps meaning a 32-bit Dest. For the tile-dimension
+ * part write pack_reconfig_data_format<DST_ACCUM_MODE, true>(new_out).
+ *
+ * Blackhole only, like the rest of this file. Quasar: call pack_init before packing to another output (the legacy
+ * Quasar pack reconfig rejects is_tile_dim_reconfig_en for the same reason).
+ *
  * | Param Type | Name    | Description                                    | Type       | Valid Range | Required |
  * |------------|---------|-------------------------------------------------|------------|-------------|----------|
  * | Template   | is_fp32_dest_acc_en | Dest width the packer reads (32-bit when true) | bool | DST_ACCUM_MODE by default | False |
+ * | Template   | is_tile_dim_reconfig_en | Also reprogram the pack MOP / strides for new_out's tile shape | bool | {false, true} | False |
  * | Function   | new_out             | New output operand (format+shape are NTTPs)   | LLKOperand | N/A         | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool is_tile_dim_reconfig_en = false,
+    DataFormat Format,
+    TensorShape Shape>
 ALWI void pack_reconfig_data_format(LLKOperand<Format, Shape> /*new_out*/) {
     static_assert(is_legal_tile_shape(Shape), "pack_reconfig_data_format: illegal output tile shape.");
-    PACK((llk_pack_reconfig_data_format<LLKOperand<Format, Shape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK((llk_pack_reconfig_data_format<
+          LLKOperand<Format, Shape>::descriptor,
+          is_fp32_dest_acc_en,
+          is_tile_dim_reconfig_en>()));
 }
 
 }  // namespace experimental

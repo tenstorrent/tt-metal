@@ -8,6 +8,7 @@
 #include "api/compute/common_globals.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
+#include "api/compute/experimental/2_0/pack.h"  // Relu
 #include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
@@ -32,6 +33,8 @@ namespace detail {
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
+    Relu relu,
+    std::uint32_t relu_threshold,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
@@ -66,9 +69,15 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
     // PACK: (re)configure the DEST remap (Blackhole), then the packer output formats, untilize MOP/strides and the
     // untilize dest-offset registers (all inside llk_pack_untilize_init).
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK(
-        (llk_pack_untilize_init<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
-            out.l1_address)));
+    PACK((llk_pack_untilize_init<
+          LLKOperand<OutFormat, OutShape>::descriptor,
+          DST_ACCUM_MODE,
+          block_ct_dim,
+          full_ct_dim,
+          false /*narrow_row*/,
+          TILE_C_DIM /*row_num_datums*/,
+          false /*dense*/,
+          detail::relu_config<relu, relu_threshold>()>(out.l1_address)));
 }
 
 template <
@@ -80,7 +89,11 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_block(
-    LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
+    LLKOperand<InFormat, InShape> in,
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index,
+    std::uint32_t input_tile_index,
+    std::uint32_t output_tile_index) {
     static_assert(is_legal_tile_shape(InShape), "pack_untilize_block: illegal input tile shape.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_block: illegal output tile shape.");
     static_assert(
@@ -100,7 +113,7 @@ ALWI void pack_untilize_block(
                     DST_ACCUM_MODE,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, c), c)));
+                    EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, input_tile_index + c), c)));
             MATH((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
@@ -110,7 +123,7 @@ ALWI void pack_untilize_block(
         tile_regs_commit<DST_ACCUM_MODE>();
         tile_regs_wait();
         PACK((llk_pack_untilize<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
-            1 /*block_rt_dim*/, detail::tile_address(out, 0), block_c_index)));
+            1 /*block_rt_dim*/, detail::tile_address(out, output_tile_index), block_c_index)));
         tile_regs_release<DST_ACCUM_MODE>();
     }
 }
@@ -128,10 +141,12 @@ ALWI void pack_untilize_block(
  * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
  * The block form writes one contiguous row-major region: bind out's DFB BLOCKED or 1:1, since a multi-thread STRIDED
  * binding gives stride_tiles > 1.
+ * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize).
  *
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
  * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
  * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles   | uint32_t   |             | False    |
+ * | Template   | relu / relu_threshold    | Packer ReLU and its threshold, as pack_init | Relu / uint32_t |      | False    |
  * | Function   | in                       | Input operand (tilized; format+geometry)  | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (row-major destination)    | LLKOperand |             | True     |
  */
@@ -139,19 +154,22 @@ ALWI void pack_untilize_block(
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
+    Relu relu = Relu::None,
+    std::uint32_t relu_threshold = 0,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<block_ct_dim, full_ct_dim>(in, out);
+    detail::pack_untilize_init<block_ct_dim, full_ct_dim, relu, relu_threshold>(in, out);
 }
 
 // clang-format off
 /**
- * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
- * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
- * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
+ * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads
+ * the block_ct_dim tiles of in from tile input_tile_index on and writes the block's row-major rows from tile
+ * output_tile_index of out on (both count tiles from the operand's first tile; at 0 the block starts at the operand,
+ * as with a DFB front / back). block_rt_dim must be 1 (no in/out row stride). Blackhole only.
  * Contiguous out (stride 1, asserted): bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives
  * stride_tiles > 1.
  *
@@ -162,6 +180,8 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
  * | Function   | in                       | Input operand (tilized; unpack base)                 | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (first row-major tile address)        | LLKOperand |             | True     |
  * | Function   | block_c_index            | Block column index (when full_ct_dim > block_ct_dim) | uint32_t   | >= 0        | False    |
+ * | Function   | input_tile_index         | First tile of in to read                             | uint32_t   | >= 0        | False    |
+ * | Function   | output_tile_index        | Tile of out where the block's tile row starts        | uint32_t   | >= 0        | False    |
  */
 // clang-format on
 template <
@@ -173,8 +193,13 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_block(
-    LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
-    detail::pack_untilize_block<block_ct_dim, full_ct_dim, block_rt_dim>(in, out, block_c_index);
+    LLKOperand<InFormat, InShape> in,
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index = 0,
+    std::uint32_t input_tile_index = 0,
+    std::uint32_t output_tile_index = 0) {
+    detail::pack_untilize_block<block_ct_dim, full_ct_dim, block_rt_dim>(
+        in, out, block_c_index, input_tile_index, output_tile_index);
 }
 
 // clang-format off
@@ -185,7 +210,12 @@ ALWI void pack_untilize_src_to_dest_block(
  * from OUT. Pair with pack_untilize_dest_block / pack_untilize_uninit.
  * Quasar: programs a Pack0 buffer descriptor at out's base, the packer input format (Float32 with a 32-bit Dest),
  * L1 accumulation off, and the untilize strides + MOP. out's base is the DFB ring base, so one init serves every
- * back() of the ring. Re-init when another op ran in between (Quasar rule). 32x32 tiles; formats as pack_init.
+ * back() of the ring. Re-init when another op ran in between (Quasar rule). Formats as pack_init.
+ * Output tile shape (legacy: the output CB's face geometry): 32x32, or a tile of one face row (for example 1x32, one
+ * output row per tile): then only the first rows of each Dest tile are untilized. On Quasar Dest must hold tiles of
+ * out's shape, and an output tile of one face needs a 16-row face.
+ * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
+ * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
  * | Param Type | Name          | Description                                       | Type       | Valid Range               | Required              |
  * |------------|---------------|---------------------------------------------------|------------|---------------------------|-----------------------|
@@ -195,6 +225,9 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
  * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
+ * | Template   | configure_remap | (Re)configure the Blackhole Dest remap (as legacy; false skips it when an earlier init already did) | bool | true/false | False (default true) |
+ * | Template   | relu          | Packer ReLU, as pack_init                         | Relu       | None, Zero, MinThreshold, MaxThreshold | False (default None) |
+ * | Template   | relu_threshold| Threshold of the threshold modes, as pack_init    | uint32_t   | 0 unless a threshold mode | False (default 0)     |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
  */
 // clang-format on
@@ -205,6 +238,9 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
+    bool configure_remap = true,
+    Relu relu = Relu::None,
+    std::uint32_t relu_threshold = 0,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
@@ -213,7 +249,9 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_init: full_ct_dim must be a positive multiple of block_ct_dim.");
-    MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
+    if constexpr (configure_remap) {
+        MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
+    }
     PACK((llk_pack_untilize_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
           DST_ACCUM_MODE,
@@ -221,20 +259,23 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
           full_ct_dim,
           narrow_row,
           row_num_datums,
-          dense>(out.l1_address)));
+          dense,
+          detail::relu_config<relu, relu_threshold>()>(out.l1_address)));
 }
 
 // clang-format off
 /**
  * Id-free pack-untilize of a block whose source is DEST (not an L1 operand). Packs (untilizes)
  * block_rt_dim tile-rows already in DEST (selected by tile_dst_ct_offset / tile_dst_rt_offset) out to the
- * row-major output at out.l1_address.
+ * row-major output, from tile output_tile_index of out on (counted in tiles from out's first tile; at 0 the block
+ * starts at out, as with a DFB back, which is where the legacy pack_untilize_dest writes).
  *
  * There is no input LLKOperand. The caller owns DEST synchronization (tile_regs_acquire/commit/wait/release).
  * Per-tile-row output stride is derived from the output descriptor (one tile's L1 size). Pair with
  * pack_untilize_dest_init.
  * Quasar: tile row r of out starts full_ct_dim * r tiles after out's first tile. Contiguous out (stride 1, asserted):
  * bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives stride_tiles > 1.
+ * Tiles of out count in out's tile shape (with 1x32 tiles, output_tile_index counts output rows of one tile width).
  *
  * | Param Type | Name               | Description                                                    | Type       | Valid Range                             | Required              |
  * |------------|--------------------|----------------------------------------------------------------|------------|-----------------------------------------|-----------------------|
@@ -249,6 +290,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Function   | out                | Output operand (first row-major output tile address)          | LLKOperand |                                         | True                  |
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
+ * | Function   | output_tile_index  | Tile of out where the block's first tile row starts            | uint32_t   | >= 0                                    | False (default = 0)   |
  */
 // clang-format on
 template <
@@ -263,7 +305,10 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_block(
-    LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0, std::uint32_t tile_dst_rt_offset = 0) {
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index = 0,
+    std::uint32_t tile_dst_rt_offset = 0,
+    std::uint32_t output_tile_index = 0) {
     static_assert(diagonal == false, "pack_untilize_dest_block: diagonal is only supported on WH.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_dest_block: illegal output tile shape.");
     static_assert(
@@ -285,7 +330,7 @@ ALWI void pack_untilize_dest_block(
           narrow_row,
           row_num_datums,
           tile_dst_ct_offset,
-          dense>(block_rt_dim, detail::tile_address(out, 0), block_c_index, tile_dst_rt_offset)));
+          dense>(block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
 }
 
 // clang-format off

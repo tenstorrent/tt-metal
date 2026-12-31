@@ -15,9 +15,11 @@
 // tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait and
 // pop through the tile forms everywhere else.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
-// kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
-// Quasar-only for now (not yet run on Blackhole).
-// _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0) and L1 accumulation (each section packed twice,
+// kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _l1acc case is Quasar-only for
+// now (not yet run on Blackhole).
+// _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0 in the first half of the tiles; the second half is
+// packed after a plain pack_init, which turns the ReLU off; _relumax / _relumin: the threshold modes at 0.5, clamp to
+// [0, 0.5] and x <= 0.5 -> 0) and L1 accumulation (each section packed twice,
 // out = 2 x in).
 // _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
 // section deep so it wraps every section. _scratch: S2 (two sections) copied out of a compute Scratchpad the unpack
@@ -33,9 +35,12 @@
 //     Float16_b only).
 //   * _reconfig: S2 with reconfig_data_format_srca(in) before every section's copy (same format: the copy must
 //     survive).
-//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile; _fp32in (a 32-bit register
-//     format does not fit SrcA): copy_direct_to_dest_block under one Dest borrow, then the legacy Dest-only
-//     transpose_dest.
+//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile. _inface: transpose_init<false>,
+//     every 16x16 face transposed in place (bf16 at a 32-bit Dest).
+// Both architectures: _fp32in_transpose / _fp32in_inface (a 32-bit register format does not fit SrcA):
+// copy_direct_to_dest_block under one Dest borrow, then transpose_dest_init / transpose_dest_tile (_inface:
+// transpose_of_faces false). _transpose_dest / _inface_dest: the same Dest-only transpose of Float16_b tiles at a
+// 16-bit Dest, after copy_src_to_dest_block (_inface_dest is Quasar-only: Blackhole has no 16-bit in-face-only form).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -57,7 +62,9 @@ struct CopyCase {
     bool fp32;
     bool fp32_in = false;  // Float32 L1 in and out (fp32 Dest only)
     bool lta = false;      // operands via LocalTensorAccessor instead of DFBs
-    // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 = transpose
+    // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 =
+    // transpose, 43 = pack tile-dimension reconfig, 44 = transpose within the faces only, 45 / 46 = 42 / 44 with the
+    // Dest-only transpose
     std::uint32_t variant = 0;
     bool loop = false;     // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;  // source: a compute Scratchpad (no in DFB)
@@ -119,6 +126,10 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         name += "_lta";
     } else if (c.variant == 20) {
         name += "_relu";
+    } else if (c.variant == 22) {
+        name += "_relumax";
+    } else if (c.variant == 23) {
+        name += "_relumin";
     } else if (c.variant == 21) {
         name += "_l1acc";
     } else if (c.variant == 40) {
@@ -127,6 +138,14 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         name += "_reconfig";
     } else if (c.variant == 42) {
         name += "_transpose";
+    } else if (c.variant == 43) {
+        name += "_packdim";
+    } else if (c.variant == 44) {
+        name += "_inface";
+    } else if (c.variant == 45) {
+        name += "_transpose_dest";
+    } else if (c.variant == 46) {
+        name += "_inface_dest";
     } else if (c.loop) {
         name += "_loop";
     } else if (c.scratch) {
@@ -166,13 +185,18 @@ std::vector<CopyCase> copy_cases() {
             cases.push_back({.s = 0, .full_sync = false, .fp32 = false, .family = f, .r = t[0], .c = t[1], .w = t[2]});
         }
     }
-    for (std::uint32_t variant : {20u, 21u, 40u}) {
+    for (std::uint32_t variant : {20u, 21u, 22u, 23u, 40u}) {
         cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = variant});
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 40});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .loop = true});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .scratch = true});
     cases.push_back({.s = 7, .full_sync = false, .fp32 = true, .mix = true});
+    for (std::uint32_t variant : {42u, 44u}) {  // Float32 tiles transposed in Dest (44: within each face only)
+        cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = variant});
+        // and Float16_b tiles at a 16-bit Dest (45 / 46)
+        cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = variant == 42 ? 45u : 46u});
+    }
     return cases;
 }
 
@@ -180,7 +204,8 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.variant == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
+        if (c.family < 0 && c.s != 7 && (c.variant == 0 || c.variant == 20 || c.variant == 22 || c.variant == 23) &&
+            !c.loop && !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
@@ -197,8 +222,13 @@ std::vector<CopyCase> bh_copy_cases() {
         cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .variant = 40, .in_fmt = in, .out_fmt = out});
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 41});
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 43});
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .variant = 44});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
-    cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 42});
+    for (std::uint32_t variant : {42u, 44u}) {
+        cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = variant});
+    }
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 45});
     return cases;
 }
 
@@ -425,23 +455,31 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
                 }
                 want = hi;
             }
-            if (c.variant == 42) {  // every tile transposed
+            if (c.variant >= 42 && c.variant <= 46 && c.variant != 43) {  // every tile transposed
+                const bool faces = c.variant == 42 || c.variant == 45;    // else each 16x16 face in place
                 Tiles t(want.size());
                 for (std::size_t tile = 0; tile < want.size() / h / TILE_ELEMS; ++tile) {
                     for (std::uint32_t r = 0; r < 32; ++r) {
                         for (std::uint32_t col = 0; col < 32; ++col) {
                             for (std::uint32_t k = 0; k < h; ++k) {
+                                const std::uint32_t sr = faces ? col : (r & 16) | (col & 15);
+                                const std::uint32_t sc = faces ? r : (col & 16) | (r & 15);
                                 t[(tile * TILE_ELEMS + tile_elem(r, col)) * h + k] =
-                                    want[(tile * TILE_ELEMS + tile_elem(col, r)) * h + k];
+                                    want[(tile * TILE_ELEMS + tile_elem(sr, sc)) * h + k];
                             }
                         }
                     }
                 }
                 want = t;
             }
-            for (std::uint16_t& v : want) {
-                if (c.variant == 20 && (v & 0x8000)) {
-                    v = 0;  // ReLU
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                std::uint16_t& v = want[i];
+                const bool relu = (c.variant == 20 || c.variant == 22 || c.variant == 23) && i < want.size() / 2;
+                constexpr std::uint16_t HALF = 0x3F00;  // 0.5: positive bf16 patterns order like their values
+                if (relu && ((v & 0x8000) || (c.variant == 23 && v <= HALF))) {
+                    v = 0;  // ReLU; the min threshold also zeroes x <= 0.5
+                } else if (relu && c.variant == 22 && v > HALF) {
+                    v = HALF;  // the max threshold clamps
                 } else if (c.variant == 21) {
                     v = float_to_bf16(2.0f * bf16_to_float(v));  // exact: a doubling
                 }

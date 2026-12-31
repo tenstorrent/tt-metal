@@ -17,10 +17,25 @@
 namespace ckernel {
 namespace experimental {
 
-// Packer ReLU applied by pack_init's packer config: None, or Zero (max(x, 0)). Zero is Quasar only.
-enum class Relu : std::uint8_t { None, Zero };
+// Packer ReLU a pack / untilize init programs, the modes of the legacy ReluConfig: None; Zero: max(x, 0); MinThreshold:
+// x <= t ? 0 : x; MaxThreshold: min(max(x, 0), t). The threshold t is the init's relu_threshold: the 16-bit pattern of
+// the packer's float format, as legacy ReluConfig::min_threshold / max_threshold take it (Float16_b: 0x40c0 = 6.0, the
+// ReLU6 clamp). The legacy pack_relu_config is sticky state beside the inits; here every pack / untilize init programs
+// the ReLU of its op, on both architectures.
+enum class Relu : std::uint8_t { None, Zero, MinThreshold, MaxThreshold };
 
 namespace detail {
+// The packed ReLU config the LLK inits take (ReluConfig::from_packed: mode in the low bits, threshold in the high
+// half).
+template <Relu relu, std::uint32_t relu_threshold>
+constexpr std::uint32_t relu_config() {
+    static_assert(relu_threshold < (1u << 16), "relu_threshold: a 16-bit float pattern.");
+    static_assert(
+        relu_threshold == 0 || relu == Relu::MinThreshold || relu == Relu::MaxThreshold,
+        "relu_threshold applies to Relu::MinThreshold / MaxThreshold only.");
+    return static_cast<std::uint32_t>(relu) | (relu_threshold << 16);
+}
+
 // Output operand checks shared by pack_init / pack_tile / pack_block.
 template <DataFormat Format, TensorShape Shape>
 constexpr void pack_check() {
@@ -42,27 +57,29 @@ constexpr void pack_check() {
  * 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is the DFB ring
  * base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule) and before
  * packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the output base.
- * No uninit. Float16_b, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
- * programmed one. Blackhole: relu must be None.
+ * No uninit. Float16_b, an MX format, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
+ * programmed one. Blackhole: programs the packer ReLU `relu` (the legacy pack_relu_config(ReluConfig::zero() / none())
+ * before the pack), so the ReLU of an earlier init never carries into this one.
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
- * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero (Quasar) | False    |
- * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True |
+ * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero, MinThreshold, MaxThreshold | False |
+ * | Template   | relu_threshold      | Threshold of the threshold modes (16-bit float pattern) | uint32_t | 0 unless a threshold mode | False |
+ * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, MX, Float32 (32-bit Dest) | True |
  * | Function   | out                 | Output operand (e.g. DataflowBuffer::back)        | LLKOperand  | N/A                | True     |
  */
 // clang-format on
-template <Relu relu = Relu::None, DataFormat Format, TensorShape Shape>
+template <Relu relu = Relu::None, std::uint32_t relu_threshold = 0, DataFormat Format, TensorShape Shape>
 ALWI void pack_init(LLKOperand<Format, Shape> out) {
     detail::pack_check<Format, Shape>();
-    PACK(
-        (llk_pack_init < LLKOperand<Format, Shape>::descriptor,
-         DST_ACCUM_MODE,
-         PackMode::Default,
-         false /*zero_output*/,
-         false /*skip_addrmod_config*/,
-         false /*skip_packer_strides*/,
-         relu == Relu::Zero > (1 /*num_tiles*/, out.l1_address)));
+    PACK((llk_pack_init<
+          LLKOperand<Format, Shape>::descriptor,
+          DST_ACCUM_MODE,
+          PackMode::Default,
+          false /*zero_output*/,
+          false /*skip_addrmod_config*/,
+          false /*skip_packer_strides*/,
+          detail::relu_config<relu, relu_threshold>()>(1 /*num_tiles*/, out.l1_address)));
 }
 
 // clang-format off

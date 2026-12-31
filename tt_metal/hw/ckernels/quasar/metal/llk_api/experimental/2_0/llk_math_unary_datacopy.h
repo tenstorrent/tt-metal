@@ -10,11 +10,13 @@
 
 #include "experimental/2_0/llk_hw_configure.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_math_transpose_dest_api.h"  // llk_math_transpose_dest (takes no operand)
 #include "llk_math_unary_broadcast.h"
 
 /**
  * @brief Init for SrcA -> Dest datacopy of one tile of shape DESC.shape (ALU formats + MOP), or with a broadcast the
  * SrcB -> Dest broadcast copy (B2D) of one 32x32 tile.
+ * @tparam exact_col_bcast: no effect here, as in the legacy Quasar unary broadcast init.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
@@ -23,7 +25,8 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en = false,
     PackMode pack_mode = PackMode::Default,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool exact_col_bcast = false>
 inline void llk_math_eltwise_unary_datacopy_init() {
     static_assert(
         (type == DataCopyType::A2D) == (src_b_bcast_type == BroadcastType::NONE) && !is_int_fpu_en &&
@@ -40,8 +43,8 @@ inline void llk_math_eltwise_unary_datacopy_init() {
     }
 }
 
-/** @brief Quasar has no Src zero-substitution flag to program for a copy: nothing to do. */
-template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+/** @brief Quasar has no Src zero-substitution flag to program for a copy: nothing to do, whatever keep_zero_sign. */
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false, bool keep_zero_sign = true>
 inline void llk_math_eltwise_unary_datacopy_zero_flag_init() {}
 
 /** @brief Copy the SrcA tile (or with a broadcast the SrcB tile) into Dest tile `dst_index`. */
@@ -78,4 +81,17 @@ inline void llk_math_unpack_to_dest(const std::uint32_t dst_index) {
          ckernel::trisc::
              get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
         "copy: Dest tile exceeds the Dest section");
+}
+
+/**
+ * @brief Init of the Dest-only transpose at the Dest width EN_32BIT_DEST: the moves' ALU setup, then the LLK init. It
+ * takes no operand, because the moves' format is fixed by the Dest width: a 16-bit Dest holds Float16_b for every
+ * format the 2.0 start-up accepts (llk_detail::src_format / pack_src_format), and for a 32-bit Dest the LLK sets the
+ * formats itself. A following math init sees another tracked ALU state and programs its own.
+ */
+template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
+inline void llk_math_transpose_dest_init() {
+    constexpr DataFormat dest_format = EN_32BIT_DEST ? DataFormat::Float32 : DataFormat::Float16_b;
+    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(dest_format, dest_format);
+    _llk_math_transpose_dest_init_<transpose_of_faces, EN_32BIT_DEST>();
 }
