@@ -175,8 +175,9 @@ void py_module(nb::module_& m) {
             nb::arg("block_size"),
             nb::arg("group_size"),
             "Grouped dynamic causal convolution with autograd for all inputs, causal inside independent blocks of\n"
-            "block_size rows. All inputs are bf16 TILE; G = C / group_size groups, Gp = G rounded up to a multiple "
-            "of 32.\n"
+            "block_size rows. All inputs are bf16 or fp32 TILE; fp32 values are read at autograd's bf16 precision, so "
+            "the\n"
+            "output and the gradients are bf16. G = C / group_size groups, Gp = G rounded up to a multiple of 32.\n"
             "input:   [B, 1, S, C], S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
             "padding).\n"
             "dynamic_kernel: [B, 1, S, K * Gp]; column o * Gp + g is offset o, group g. Columns g >= G of each offset "

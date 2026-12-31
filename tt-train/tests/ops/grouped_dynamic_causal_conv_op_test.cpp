@@ -124,6 +124,7 @@ const std::string kFusedOp =
 struct RunOptions {
     bool composite = false;  // call grouped_dynamic_causal_conv_composite
     bool l1 = false;         // inputs interleaved in L1 instead of DRAM
+    bool fp32 = false;       // inputs stored as fp32 instead of bf16
 };
 
 class GroupedDynamicCausalConvTest : public ttml::test_utils::DeviceSuiteTest {
@@ -138,7 +139,8 @@ protected:
         const Problem p = random_problem(c, seed);
         const Reference ref = reference(c, p);
         const auto make = [&](const xt::xarray<float>& value) {
-            auto t = ttml::core::from_xtensor(value, device);
+            auto t = options.fp32 ? ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(value, device)
+                                  : ttml::core::from_xtensor(value, device);
             if (options.l1) {
                 t = ttnn::to_memory_config(t, ttnn::L1_MEMORY_CONFIG);
             }
@@ -152,6 +154,7 @@ protected:
             options.composite
                 ? ttml::ops::grouped_dynamic_causal_conv_composite(input, dynamic_kernel, base_kernel, c.block, c.group)
                 : ttml::ops::grouped_dynamic_causal_conv(input, dynamic_kernel, base_kernel, c.block, c.group);
+        EXPECT_EQ(out->get_value(ttml::autograd::PreferredPrecision::NATIVE).dtype(), ttnn::DataType::BFLOAT16);
         expect_close(ref.out, ttml::core::to_xtensor(out->get_value()), "out");
 
         out->set_grad(ttml::core::from_xtensor(p.grad_out, device));
@@ -219,6 +222,12 @@ TEST_F(GroupedDynamicCausalConvTest, L1InputsTakeComposite) {
     run({"FlatRows", 1, 64, 512, 2, 8, 16, true}, {.l1 = true});
 }
 
+// Autograd reads fp32 tensors at bf16, so they take the same paths and give bf16 results.
+TEST_F(GroupedDynamicCausalConvTest, Float32InputsComputeInBf16) {
+    run({"FlatRows", 1, 64, 512, 2, 8, 16, true}, {.fp32 = true});
+    run({"FlatRows", 1, 64, 512, 2, 8, 16, true}, {.composite = true, .fp32 = true});
+}
+
 TEST_F(GroupedDynamicCausalConvTest, RejectsBadInputs) {
     using ::testing::HasSubstr;
     using ::testing::ThrowsMessage;
@@ -246,12 +255,9 @@ TEST_F(GroupedDynamicCausalConvTest, RejectsBadInputs) {
     EXPECT_THAT(
         conv(x, make({1, 1, 64, 96}), make({1, 1, 3, 512}), 2, 16),
         ThrowsMessage<std::invalid_argument>(HasSubstr("with 0 < K <= block_size 2")));
-    const auto make_fp32 = [&](std::vector<size_t> shape) {
-        return ttml::autograd::create_tensor(ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(
-            xt::xarray<float>(xt::zeros<float>(shape)), device));
-    };
+    const auto block_float = ttml::autograd::create_tensor(ttnn::typecast(x->get_value(), ttnn::DataType::BFLOAT8_B));
     EXPECT_THAT(
-        conv(make_fp32({1, 1, 64, 512}), make_fp32({1, 1, 64, 64}), make_fp32({1, 1, 2, 512}), 8, 16),
+        conv(block_float, dynamic_kernel, base_kernel, 8, 16),
         ThrowsMessage<std::invalid_argument>(HasSubstr("must be bf16")));
 }
 

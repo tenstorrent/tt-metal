@@ -20,7 +20,8 @@ namespace ttml::ops {
 // boundary. `dynamic_kernel` varies per row (typically a linear projection of the rows) and `base_kernel` is shared
 // by every row.
 //
-// All three inputs are bf16 TILE device tensors:
+// All three inputs are bf16 or fp32 TILE device tensors. fp32 values are read at autograd's bf16 precision, so the
+// output and the gradients are bf16 either way:
 // input   [B, 1, S, C]     S a multiple of block_size. [1, 1, blocks * block_size, C] avoids tile padding
 //                          when block_size < 32 (b blocks of 8 rows as [b, 1, 8, C] pad every block to 32 rows).
 // dynamic_kernel [B, 1, S, K * Gp]  column o * Gp + g is offset o's kernel value for group g (a row-major [K, G]

@@ -115,11 +115,12 @@ Geometry validate(
             g.kernel_size * g.padded_groups,
             d));
     }
-    // Both paths compute in bf16 (the composite's constant 0/1 tiles are bf16 matmul operands), so fp32 inputs would
-    // come back with bf16 accuracy.
+    // Both paths compute in bf16. fp32 values never get here (autograd's get_value() reads them at bf16); this rejects
+    // the other dtypes, e.g. block floats.
     if (input.dtype() != ttnn::DataType::BFLOAT16 || dynamic_kernel.dtype() != ttnn::DataType::BFLOAT16 ||
         base_kernel.dtype() != ttnn::DataType::BFLOAT16) {
-        throw std::invalid_argument("grouped_dynamic_causal_conv: input, dynamic_kernel and base_kernel must be bf16");
+        throw std::invalid_argument(
+            "grouped_dynamic_causal_conv: input, dynamic_kernel and base_kernel must be bf16 or fp32");
     }
     return g;
 }
