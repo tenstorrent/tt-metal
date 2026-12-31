@@ -8,7 +8,8 @@
   prep's packed pages, value for value.
 * test_flat_gather_device: the device gather from bfp4 sources equals bank_sharded of the same weights, bit for bit.
 
-The GLM plan needs the 8x4 Galaxy (or the mock Galaxy for the layout test). Small gated and nongated layouts run on the host."""
+The GLM plan needs the 8x4 Galaxy (or the mock Galaxy for the layout test). Small gated and nongated layouts run on the host.
+"""
 
 import os
 
@@ -99,9 +100,11 @@ def test_flat_gather_layout(mesh):
     _check_layout(_lay(mesh), _weights())
 
 
-@pytest.mark.parametrize("nongated,units", [(False, 0), (False, 2), (True, 0)])
-def test_batch_sources(nongated, units):
-    # Two down workers per matrix, one bank each, without a K split.
+@pytest.mark.parametrize(
+    "nongated,units,split", [(False, 0, False), (False, 2, False), (True, 0, False), (True, 0, True)]
+)
+def test_batch_sources(nongated, units, split):
+    # The two down workers divide either the output columns or the intermediate axis.
     layout = dict(
         nongated=nongated,
         units_per_core=units,
@@ -118,6 +121,8 @@ def test_batch_sources(nongated, units):
         down_bank_patterns=[[0, 0], [1, 1]],
         down_weight_region_bases=[0, 0],
     )
+    if split:
+        layout.update(down_columns_per_core=[8, 8], down_first_columns=[0, 0], down_k_first=[0, 1], down_k_tiles=1)
     stride = 2 if nongated else 3
     # Check every value, including the order inside each face and the bank padding.
     values = torch.arange(1, 4 * stride * 256 * 64 + 1, dtype=torch.float32).view(4, stride, -1)
@@ -150,11 +155,7 @@ def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch, reques
         (real, op, source), layout = checkpoint(mesh, tmp_path, request)
 
         def sources():
-            return [
-                ttnn.to_torch(t).clone()
-                for s in op._host_sources([0], nongated=len(real[0]) == 2)
-                for t in ttnn.get_device_tensors(s)
-            ]
+            return [ttnn.to_torch(t).clone() for s in op._host_sources([0]) for t in ttnn.get_device_tensors(s)]
 
         cold = sources()
         with monkeypatch.context() as patch:

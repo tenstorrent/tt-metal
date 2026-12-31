@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import Fla
 
 def checkpoint_ids(moe):
     """Map the shared block's physical expert IDs back to checkpoint order."""
-    return torch.tensor([expert.expert for expert in moe.host_sd["routed_expert_weights"]])
+    return torch.tensor([expert.expert for expert in moe._host_experts])
 
 
 class StoredExperts(CheckpointExperts):
