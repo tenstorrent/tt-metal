@@ -409,19 +409,29 @@ void Cluster::schedule_device_power_release(uint32_t delay_ms) {
     if (this->target_type_ != TargetDevice::Silicon) {
         return;
     }
-    cancel_device_power_release();
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    cancel_device_power_release_locked();
+    schedule_device_power_release_locked(delay_ms);
+}
+
+void Cluster::schedule_device_power_release_locked(uint32_t delay_ms) {
     if (delay_ms == 0) {
         std::lock_guard lock(power_release_mutex_);
         run_power_release_locked();
         return;
     }
-    power_release_cancelled_ = false;  // no release thread is running now
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+    {
+        std::lock_guard lock(power_release_mutex_);
+        power_release_cancelled_ = false;
+        power_release_deadline_ = deadline;
+    }
     power_release_thread_ = std::thread([this, deadline] {
         std::unique_lock lock(power_release_mutex_);
         if (power_release_cv_.wait_until(lock, deadline, [this] { return power_release_cancelled_; })) {
             return;
         }
+        power_release_deadline_.reset();
         try {
             run_power_release_locked();
         } catch (const std::exception& e) {
@@ -439,9 +449,15 @@ void Cluster::run_power_release_locked() {
 }
 
 void Cluster::cancel_device_power_release() {
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    cancel_device_power_release_locked();
+}
+
+void Cluster::cancel_device_power_release_locked() {
     {
         std::lock_guard lock(power_release_mutex_);
         power_release_cancelled_ = true;
+        power_release_deadline_.reset();
     }
     power_release_cv_.notify_all();
     if (power_release_thread_.joinable()) {
@@ -449,13 +465,40 @@ void Cluster::cancel_device_power_release() {
     }
 }
 
-void Cluster::set_power_release_hook(const void* owner, std::function<bool()> hook) {
-    std::lock_guard lock(power_release_mutex_);
-    if (!hook && power_release_hook_owner_ != owner) {
+void Cluster::suspend_device_power_release() {
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    {
+        std::lock_guard lock(power_release_mutex_);
+        suspended_power_release_deadline_ = power_release_deadline_;
+    }
+    cancel_device_power_release_locked();
+}
+
+void Cluster::resume_device_power_release() {
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    if (!suspended_power_release_deadline_.has_value()) {
         return;
     }
-    power_release_hook_owner_ = hook ? owner : nullptr;
+    const auto remaining = *suspended_power_release_deadline_ - std::chrono::steady_clock::now();
+    suspended_power_release_deadline_.reset();
+    const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+    // At least 1 ms, so the release stays on the release thread rather than in the fork handler.
+    schedule_device_power_release_locked(static_cast<uint32_t>(std::max<int64_t>(remaining_ms, 1)));
+}
+
+void Cluster::set_power_release_hook(const void* owner, std::function<bool()> hook) {
+    std::lock_guard lock(power_release_mutex_);
+    power_release_hook_owner_ = owner;
     power_release_hook_ = std::move(hook);
+}
+
+void Cluster::clear_power_release_hook(const void* owner, const std::function<void()>& while_held) {
+    std::lock_guard lock(power_release_mutex_);
+    if (power_release_hook_owner_ == owner) {
+        power_release_hook_owner_ = nullptr;
+        power_release_hook_ = nullptr;
+    }
+    while_held();
 }
 
 void Cluster::claim_device_power() {

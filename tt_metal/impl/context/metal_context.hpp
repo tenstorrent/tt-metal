@@ -185,7 +185,8 @@ public:
     // Call once a mesh has closed its devices. With no device open on this context's cluster, schedules releasing the
     // chips' power after TT_METAL_RELEASE_POWER_ON_CLOSE seconds (Blackhole silicon): the release tears down the device
     // state and drops the power votes, keeping host-side state. Opening a device first cancels it; the next
-    // initialize() after a release claims the power back.
+    // initialize() after a release claims the power back. So after a close, only opening a device may use this
+    // context's device state (dispatch managers, firmware context, inspector): the release thread may tear it down.
     void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers

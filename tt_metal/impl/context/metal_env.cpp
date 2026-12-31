@@ -53,9 +53,18 @@ void MetalEnvImpl::prefork_check_all() {
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     for (auto* impl : s_registry_) {
         impl->check_use_count_zero();
-        // A scheduled power release runs on a thread the child wouldn't have; the chips stay powered instead.
+        // A scheduled power release runs on a thread the child wouldn't have, so stop it until after the fork.
         if (impl->cluster_) {
-            impl->cluster_->cancel_device_power_release();
+            impl->cluster_->suspend_device_power_release();
+        }
+    }
+}
+
+void MetalEnvImpl::postfork_parent_all() {
+    std::lock_guard<std::mutex> lock(s_registry_mutex_);
+    for (auto* impl : s_registry_) {
+        if (impl->cluster_) {
+            impl->cluster_->resume_device_power_release();
         }
     }
 }
@@ -78,7 +87,7 @@ MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::mov
     // Initialize distributed context
     distributed_context_ = distributed::multihost::DistributedContext::get_current_world();
 
-    std::call_once(s_atfork_registered_, []() { pthread_atfork(prefork_check_all, nullptr, nullptr); });
+    std::call_once(s_atfork_registered_, []() { pthread_atfork(prefork_check_all, postfork_parent_all, nullptr); });
 
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     s_registry_.insert(this);
@@ -88,6 +97,10 @@ MetalEnvImpl::~MetalEnvImpl() {
     {
         std::lock_guard<std::mutex> lock(s_registry_mutex_);
         s_registry_.erase(this);
+    }
+    // Nothing below should run with a release about to gate the chips.
+    if (cluster_) {
+        cluster_->cancel_device_power_release();
     }
     // NOTE: the env-owned context (see ensure_context_registered) is intentionally torn down earlier, in
     // MetalEnv::~MetalEnv(), before the MetalEnv::impl_ unique_ptr is reset. MetalContext::teardown()

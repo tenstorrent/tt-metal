@@ -12,6 +12,7 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -439,12 +440,19 @@ public:
     bool is_device_power_released() const { return device_power_released_; }
     // Calls release_device_power() after `delay_ms` on a background thread, unless claim_device_power() or another
     // schedule cancels it first; at once on this thread for 0. The hook set by set_power_release_hook() runs first,
-    // under the same lock, and can skip the release by returning false.
+    // under the release lock, and can skip the release by returning false. The hook must not call back into the
+    // schedule, cancel or claim functions.
     void schedule_device_power_release(uint32_t delay_ms);
     // Cancels a scheduled release and waits for its thread.
     void cancel_device_power_release();
-    // Sets the hook run before a scheduled release. Passing an empty hook clears it only if `owner` set it.
+    // Around fork(): suspend cancels a scheduled release and remembers its deadline; resume schedules it again.
+    void suspend_device_power_release();
+    void resume_device_power_release();
+    // Sets the hook run before a scheduled release.
     void set_power_release_hook(const void* owner, std::function<bool()> hook);
+    // Clears the hook if `owner` set it, and runs `while_held` under the release lock, so a release can't gate the
+    // chips while it runs.
+    void clear_power_release_hook(const void* owner, const std::function<void()>& while_held);
 
     const std::unordered_map<tt::tt_metal::CoreCoord, EthRouterMode>& get_eth_routing_info(ChipId chip_id) const {
         return this->device_eth_routing_info_.at(chip_id);
@@ -465,12 +473,18 @@ private:
     // Here, not in MetalContext: the cluster outlives contexts, and the next one to open a device must claim power.
     std::atomic<bool> device_power_released_ = false;
     // A scheduled release: the thread waits on the condition variable for the deadline or a cancel, then runs the hook
-    // and the release under the mutex.
+    // and the release under power_release_mutex_. power_release_thread_mutex_ (taken first) serialises starting and
+    // joining the thread.
     void run_power_release_locked();
+    void schedule_device_power_release_locked(uint32_t delay_ms);
+    void cancel_device_power_release_locked();
+    std::mutex power_release_thread_mutex_;
     std::mutex power_release_mutex_;
     std::condition_variable power_release_cv_;
     std::thread power_release_thread_;
     bool power_release_cancelled_ = false;
+    std::optional<std::chrono::steady_clock::time_point> power_release_deadline_;
+    std::optional<std::chrono::steady_clock::time_point> suspended_power_release_deadline_;
     const void* power_release_hook_owner_ = nullptr;
     std::function<bool()> power_release_hook_;
 

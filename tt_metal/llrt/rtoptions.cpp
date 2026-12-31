@@ -1153,17 +1153,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_FORCE_REINIT: this->force_context_reinit = true; break;
 
         // TT_METAL_RELEASE_POWER_ON_CLOSE
-        // Seconds from the last device close to releasing the chips' power, or "off" to hold it until process exit.
-        // Opening a device in the meantime cancels the release. Blackhole silicon only; skipped while watcher, DPRINT,
-        // the device profiler or the NoC debug dump is on.
+        // Seconds from the last device close to releasing the chips' power, or 0/off/false/no to hold it until process
+        // exit. Opening a device in the meantime cancels the release. Blackhole silicon only; skipped while watcher,
+        // DPRINT, the device profiler or the NoC debug dump is on.
         // Default: 5
-        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=0 (release at once), or =off
+        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=30, or =off
         case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: {
-            const std::string delay = trim_copy(value);
+            std::string delay = trim_copy(value);
+            std::transform(delay.begin(), delay.end(), delay.begin(), [](unsigned char c) { return std::tolower(c); });
             if (delay.empty()) {
                 break;
             }
-            if (delay == "off") {
+            if (delay == "off" || delay == "false" || delay == "no") {
                 this->release_power_after_close_ms = std::nullopt;
                 break;
             }
@@ -1174,9 +1175,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             } catch (const std::exception&) {
             }
             if (parse_pos != delay.size() || !(seconds >= 0 && seconds <= 3600)) {
-                TT_THROW("TT_METAL_RELEASE_POWER_ON_CLOSE must be a number of seconds (0 to 3600) or off: {}", value);
+                TT_THROW("TT_METAL_RELEASE_POWER_ON_CLOSE must be a number of seconds (up to 3600) or off: {}", value);
             }
-            this->release_power_after_close_ms = static_cast<uint32_t>(seconds * 1000);
+            if (seconds == 0) {
+                this->release_power_after_close_ms = std::nullopt;
+            } else {
+                // At least 1 ms: 0 ms is the in-process "release at once" setting tests use.
+                this->release_power_after_close_ms = std::max<uint32_t>(static_cast<uint32_t>(seconds * 1000), 1);
+            }
             break;
         }
 

@@ -453,7 +453,7 @@ bool MetalContext::any_device_open(const MetalEnv* env) {
         MetalContext* context = slot.load(std::memory_order_acquire);
         if (context != nullptr && context->env_ == env && context->device_manager_ &&
             context->device_manager_->is_initialized() &&
-            !context->device_manager_->get_all_active_devices().empty()) {
+            !context->device_manager_->get_all_active_device_ids().empty()) {
             return true;
         }
     }
@@ -606,9 +606,9 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 }
 
 MetalContext::~MetalContext() {
-    // Waits for a release hook that is running, so it can't race this teardown.
-    get_cluster().set_power_release_hook(this, nullptr);
-    teardown();
+    // Under the release lock: a scheduled release can't gate the chips while this teardown writes to them. It drops
+    // only the votes afterwards.
+    get_cluster().clear_power_release_hook(this, [this] { teardown(); });
     device_manager_.reset();
     if (env_owned_) {
         delete env_;

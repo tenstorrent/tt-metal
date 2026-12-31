@@ -237,6 +237,7 @@ private:
     static std::set<MetalEnvImpl*> s_registry_;
     static std::once_flag s_atfork_registered_;
     static void prefork_check_all();
+    static void postfork_parent_all();
 };
 
 }  // namespace tt::tt_metal
