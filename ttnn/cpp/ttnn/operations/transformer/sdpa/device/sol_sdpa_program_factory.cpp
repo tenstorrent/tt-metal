@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
@@ -603,17 +602,21 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
 
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
 
-    // Dynamic work queue knobs (see sol_sdpa_work.hpp). Teams of dyn_team_k consecutive cores share K/V multicast
-    // and claim contiguous Q-block items from a device-side counter.
-    const auto env_u32 = [](const char* name, uint32_t dflt) -> uint32_t {
-        const char* v = std::getenv(name);
-        return (v != nullptr && *v != '\0') ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : dflt;
-    };
-    const bool dyn_work = env_u32("SOL_DYN_WORK", 0u) != 0u && nb > 0u && num_cores >= 2u;
-    const uint32_t dyn_team_req = std::clamp(env_u32("SOL_DYN_TEAM", 2u), 1u, 8u);
-    const uint32_t dyn_slots_req = env_u32("SOL_DYN_SLOTS", 0u);        // 0 = resident_slots
-    const uint32_t dyn_frac_a_pct = std::min(env_u32("SOL_DYN_FRAC_A", 70u), 100u);
-    const uint32_t dyn_slots_b_req = env_u32("SOL_DYN_SLOTS_B", 0u);    // 0 = ceil(slots / 2)
+    // Dynamic work queue (see sol_sdpa_work.hpp): teams of dyn_team_req consecutive cores share K/V multicast and
+    // claim contiguous Q-block items from a device-side counter. Used on single chip only. Ring mode keeps the static
+    // plans: there every extra pass re-walks all ring shards and the 5s single-pass full head-group multicast is
+    // lost (measured 15s 8K +-1%, 10s +1-3%, 5s +41%). Forced-dense query rows (dense-prefix sinks, exact mask)
+    // cluster into one contiguous item and serialize on one team (10s dense_prefix 13.8 -> 24.0 ms).
+    const bool dyn_work = ring_size == 1u && nb > 0u && num_cores >= 2u && !has_exact_block_mask &&
+                          !(args.dense_prefix_queries && args.num_sinks() > 0u);
+    // bf16 K/V: 2-core multicast teams, last 15% of each head in half-size items. Compact (bf8) K/V: DRAM is cheap,
+    // solo cores with full-size items only.
+    const bool dyn_wide_kv = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_k.dtype())) >=
+                             tt::tile_size(tt::DataFormat::Float16_b);
+    const uint32_t dyn_team_req = dyn_wide_kv ? 2u : 1u;
+    const uint32_t dyn_slots_req = 0u;  // 0 = resident_slots
+    const uint32_t dyn_frac_a_pct = dyn_wide_kv ? 85u : 100u;
+    const uint32_t dyn_slots_b_req = 0u;  // 0 = ceil(slots / 2)
     const uint32_t dyn_union_slots = std::max(max_g_size, dyn_team_req);
     const uint32_t dyn_ret_offset = dyn_union_slots * 16u;
     const uint32_t mcast_union_bytes =
