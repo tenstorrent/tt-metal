@@ -78,8 +78,11 @@ To run some of the PRs only: `REPO=/path/to/tt-metal bash run_all.sh sign cmp`. 
    - `shift`: `perf_eltwise_binary_sfpu.py -k test_perf_eltwise_binary_sfpu_shift`
    - `cmp`: `perf_eltwise_unary_sfpu.py` with the six `*Zero` ops
    - `sign`: `perf_eltwise_unary_sfpu.py --op Sign`
-2. **ttnn kernel time** (`<pr>/ttnn_perf.md`): Tracy `DEVICE KERNEL DURATION`, as the median of 40 calls per
-   config. Each op and dtype runs 9 L1-sharded configs and 10 interleaved ones (5 shapes, DRAM and L1). Main's
+2. **ttnn kernel time** (`<pr>/ttnn_perf.md`): the first `-KERNEL` zone start to the last zone end of each
+   program, as the median of 40 calls per config. `lib/kspan.py` reads it from the raw device-profiler log and
+   measures it within each group of cores that share a timer: on the Blackhole p150b used so far, one column of
+   cores counts from another zero, which made Tracy's `DEVICE KERNEL DURATION` read ~1.6e12 ns. With one timer
+   group (Wormhole) the two are equal; the run log's `kspan:` line counts the programs with more than one group. Each op and dtype runs 9 L1-sharded configs and 10 interleaved ones (5 shapes, DRAM and L1). Main's
    device sources run against the branch's on the same host build, 3 runs per side in alternating order. The ops
    and dtypes are the ones each PR timed on Wormhole:
    - `ln`: `ttnn.logical_not` (bfloat16, int32), plus 11 fused uses (`ttnn.add` / `ttnn.multiply` activations,

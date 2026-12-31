@@ -8,6 +8,8 @@ import sys
 import torch
 import ttnn
 
+import kspan  # kernel time per core timer group, from the raw device log
+
 out_file = sys.argv[1]
 dtypes = sys.argv[2].split(",") if len(sys.argv) > 2 else ["bfloat16", "int32"]
 CALLS, READS, WARMUP = 10, 4, 2
@@ -47,7 +49,7 @@ def measure(device, tin):
         ttnn.synchronize_device(device)
         ttnn.ReadDeviceProfiler(device)
         data = ttnn.get_latest_programs_perf_data()
-        got = [p.program_analyses_results[KEY].duration for progs in data.values() for p in progs if KEY in p.program_analyses_results]
+        got = kspan.durations(data, KEY)
         assert len(got) == CALLS, f"expected {CALLS} programs, got {len(got)}"
         durations += got
     return durations

@@ -8,6 +8,8 @@ import sys
 import torch
 import ttnn
 
+import kspan  # kernel time per core timer group, from the raw device log
+
 CALLS, READS, WARMUP = 10, 4, 2
 KEY = "DEVICE KERNEL DURATION [ns]"
 SHAPES = [(1, 1, 32, 64), (1, 1, 32, 256), (1, 1, 32, 1024), (1, 1, 128, 256)]  # N, C, H, W
@@ -42,7 +44,7 @@ try:
                 ttnn.synchronize_device(device)
                 ttnn.ReadDeviceProfiler(device)
                 data = ttnn.get_latest_programs_perf_data()
-                got = [p.program_analyses_results[KEY].duration for progs in data.values() for p in progs if KEY in p.program_analyses_results]
+                got = kspan.durations(data, KEY)
                 assert len(got) == CALLS, f"expected {CALLS} programs, got {len(got)}"
                 d += got
         except Exception as ex:  # noqa: BLE001

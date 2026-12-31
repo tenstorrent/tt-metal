@@ -72,7 +72,8 @@ def fmt(xs):
 
 kinds = [kd for kd in ("sharded", "interleaved", "other") if any(per[c][kd] for c in combos)]
 lines = [f"## {title}", "", f"Median over {len(mains)} main and {len(branches)} branch runs (alternating order) of each run's "
-         "40-call median of `DEVICE KERNEL DURATION`. Means are plain means of the per-config % changes (count in brackets).", "",
+         "40-call median of the kernel time (first `-KERNEL` zone start to last end, within each core timer group; "
+         "`lib/kspan.py`). Means are plain means of the per-config % changes (count in brackets).", "",
          "| Op:dtype | " + " | ".join(f"{kd.capitalize()} mean" for kd in kinds) + " |", "|---|" + "---|" * len(kinds)]
 for c in combos:
     lines.append(f"| {c} | " + " | ".join(fmt(per[c][kd]) for kd in kinds) + " |")

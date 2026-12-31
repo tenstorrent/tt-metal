@@ -11,7 +11,7 @@
 # Per PR (README.md has the details):
 #   1. tt-llk perf: the op's slice of the LLK perf harness, the branch's first commit ("commit 0": main's kernel plus
 #      the new test cases) against its HEAD, interleaved runs; INIT and TILE_LOOP, L1_TO_L1 and MATH_ISOLATE.
-#   2. ttnn DEVICE KERNEL DURATION of the op and of the ops that fuse it, main's device sources against the branch's on
+#   2. ttnn kernel time (lib/kspan.py: per core timer group) of the op and of the ops that fuse it, main's device sources against the branch's on
 #      one host build, alternating runs, median of 40 calls per config per run.
 #   3. Bit-exactness of the same ttnn ops, main against branch.
 # Results: $OUT/<pr>/{llk_perf.md, ttnn_perf.md, bits.txt}, $OUT/SUMMARY.md and $OUT/results.tgz.
@@ -203,8 +203,9 @@ ttnn_py() {  # ttnn_py <perf|plain> <pr> <main|branch> <cache tag> <log> <python
         export TT_METAL_RUNTIME_ROOT=$tree TT_METAL_HOME=$tree ARCH_NAME=$ARCH_NAME TT_METAL_PROFILER_DIR=$prof \
                PYTHONPATH=$BUILD/ttnn:$BUILD:$BUILD/tools TT_METAL_CACHE=$CACHE/${pr}_${ctag}_$side
         if [[ $mode == perf ]]; then
-            export TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1 \
-                   TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1
+            # lib/kspan.py reads the raw device log after each read, so dumping to files stays on
+            export TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1
+            unset TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES
         fi
         cd "$tree" && card timeout -k 60 "$TTNN_TIMEOUT" "$PY" "$@"
     ) < /dev/null > "$lg" 2>&1
