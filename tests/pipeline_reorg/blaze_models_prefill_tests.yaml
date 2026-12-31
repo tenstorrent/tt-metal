@@ -2139,3 +2139,43 @@
   team: ttnn
   budget_type: demo
   sp_config: sc1
+
+
+# CI-only branch, not for merge: every MoE block test, each step runs whatever failed before it.
+- name: "MoE op unit tests, all accuracy, determinism, perf"
+  fabric_profile: torus_xy
+  cmd: |
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export LOGURU_LEVEL=INFO
+
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      export MESH_DEVICE=TG
+      export DS_PREFILL_REUSE_MODEL=1
+      O=tests/ttnn/unit_tests/operations/experimental/moe_block
+      T=models/demos/deepseek_v3_d_p/tests
+      M=$T/moe_block/test_moe_block_models.py
+      MOCK=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+      rc=0
+      step() { echo "=== MOE_STEP $*"; "$@"; local s=$?; echo "=== MOE_STEP_RC $s"; [ $s -eq 0 ] || rc=1; }
+      PT="python3 -m pytest -vv --tb=short -rA --maxfail=0"
+      step $PT $O/flat_routed_expert
+      step $PT $O/routed_experts_combine $O/sparse_dispatch_2d
+      step $PT $O/moe_tail $O/test_moe_head_lb.py $O/test_moe_tail_lb.py
+      [ $rc -eq 0 ] && echo MOE_GATE_OK
+      exit $rc
+    ' 2>&1 | tee /tmp/moe_gate_ops.out
+    # mpirun exits 0 when it loses its remote daemon: pass only on the marker.
+    grep -q MOE_GATE_OK /tmp/moe_gate_ops.out || { echo "::error::moe_gate_ops: a step failed or the marker is missing"; exit 1; }
+  test_type: moe_gate_ops
+  test_tags: [moe_gate]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
+      timeout: 110
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
