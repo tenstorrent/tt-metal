@@ -244,13 +244,9 @@ OPEN_LINE = re.compile(r"Opening local chip ids/PCIe ids: \{([0-9, ]*)\}/\[([0-9
 
 
 def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
-    """Triage chip id -> PCI address, from /dev/tenstorrent numbering.
-
-    The fallback for a read whose device_info table is missing or partial. UMD
-    numbers the chips 0, 1, 2 ... in /dev/tenstorrent order, skipping the gaps a
-    missing chip leaves.
-    """
-    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(dev_bdfs(sys_root).items()))}
+    """Triage chip id -> PCI address, for a read whose device_info table is missing
+    or partial: UMD numbers the chips that are there 0, 1, 2 ... by PCI address."""
+    return dict(enumerate(sorted(dev_bdfs(sys_root).values())))
 
 
 def log_chip_bdfs(text: str, nodes: dict[int, str]) -> dict[int, str]:
@@ -1150,7 +1146,7 @@ def run_eth_status(
     data["chips_mapped_by"] = "device_info"
     if not {l.dev for l in first.links.values()} <= chip_bdfs.keys():
         chip_bdfs = sysfs_chip_bdfs(sys_root)
-        data["chips_mapped_by"] = "/dev/tenstorrent order"
+        data["chips_mapped_by"] = "PCI address order"
     data["chip_bdfs"] = {str(k): v for k, v in sorted(chip_bdfs.items())}
 
     from .links import load_cabling  # here: links pulls in the busbar stage

@@ -46,7 +46,7 @@ ETH_HEADER = (
 ETH_COLS = ETH_HEADER.split(",")
 DEVICE_INFO_HEADER = "Tray/Board,Chip,ASIC,Arch,Board,Bus ID,PCI BDF,Unique ID,ARC FW,Postcode"
 
-# Chip ids as UMD hands them out: in /dev/tenstorrent order, which is PCI order.
+# Chip ids as UMD hands them out: in the order of their PCI addresses.
 SLOTS = sorted(((t, a) for t in range(1, 5) for a in range(1, 9)), key=lambda ta: expected_bdf(*ta))
 CHIP_OF = {slot: chip for chip, slot in enumerate(SLOTS)}
 CHIP_BDFS = {chip: expected_bdf(*slot) for slot, chip in CHIP_OF.items()}
@@ -347,7 +347,7 @@ def fake_sysfs(root: Path, bad: dict | None = None, count: int = 32, unreadable:
         else:
             config = vendor.to_bytes(2, "little") + b"\x40\xb1" + command.to_bytes(2, "little")
             (dev / "config").write_bytes(config[:3] if unreadable.get(bdf) == "short" else config)
-        node = root / "class" / "tenstorrent" / f"tenstorrent!{chip}"
+        node = root / "class" / "tenstorrent" / f"tenstorrent!{chip ^ 8}"  # not the order of the chip ids
         node.mkdir(parents=True)
         (node / "device").symlink_to(dev)
 
@@ -405,7 +405,7 @@ class TestPcieGate(unittest.TestCase):
             (Path(tmp) / "class" / "tenstorrent" / "tenstorrent!0").rmdir()
             order = sysfs_chip_bdfs(Path(tmp))
         self.assertEqual(len(order), 31)
-        self.assertEqual(order[0], CHIP_BDFS[1])
+        self.assertEqual((order[7], order[8]), (CHIP_BDFS[7], CHIP_BDFS[9]))  # chip 8 was /dev/tenstorrent/0
 
 
 # Stands in for tools/triage/triage.py: prints the read beside it, and leaves a
@@ -509,13 +509,13 @@ class TestRunEthStatus(unittest.TestCase):
         )
         self.assertFalse(self.ran.exists())
 
-    def test_falls_back_to_dev_tenstorrent_order_without_device_info(self):
+    def test_falls_back_to_pci_order_without_device_info(self):
         fake_sysfs(self.sys_root)
         (self.tt_metal / "tools" / "triage" / "read1.txt").write_text(
             triage_text(galaxy_rows(), with_device_info=False)
         )
         checks = self.run_phase()
-        self.assertEqual(checks["eth_status_read"].data["chips_mapped_by"], "/dev/tenstorrent order")
+        self.assertEqual(checks["eth_status_read"].data["chips_mapped_by"], "PCI address order")
         self.assertEqual(checks["eth_status_builtin_links"].status, PASS)
 
 

@@ -125,7 +125,12 @@ class HangStop(Exception):
         self.k, self.chips = k, chips
         super().__init__(
             "device timeout in chunk %d verify: %s"
-            % (k, ", ".join("%s (tray %s)" % (c.get("pci"), c.get("tray")) for c in chips))
+            % (
+                k,
+                ", ".join(
+                    "%s (tray %s)" % (c.get("pci") or f"metal{c.get('metal')}", c.get("tray") or "?") for c in chips
+                ),
+            )
         )
 
 

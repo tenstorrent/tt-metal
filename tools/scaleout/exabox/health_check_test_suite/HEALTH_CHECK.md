@@ -760,8 +760,8 @@ requirements, and WARNs naming the missing module if it cannot.
   chip is read whatever the caller left visible to metal.
 - **`device_info`** on the first read gives each triage chip id its PCI address,
   and from the bus byte its UBB and ASIC slot. If its table is missing or does
-  not cover every chip, the phase falls back to `/dev/tenstorrent` order, which
-  is how UMD numbers the chips; `eth_status_read` says which it used.
+  not cover every chip, the phase falls back to the order of the PCI addresses,
+  which is how UMD numbers the chips; `eth_status_read` says which it used.
 
 ### PCIe first
 
