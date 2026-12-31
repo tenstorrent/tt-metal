@@ -125,7 +125,7 @@ seconds spent pushing weights (`0.0` when no push was due or no weights moved).
 ## Importance sampling
 
 The rollout sampler and the trainer give different log-probs for the same token at the same weights. They use
-different kernels, precision and layouts. With `ttt_remote_async`, a batch can also come from older weights.
+different kernels, precision and layouts. With async backends (`ttt_remote_async`, `http_remote_async`), a batch can also come from older weights.
 `importance_sampling` selects how the loss corrects this gap. For background, read the verl page
 [Rollout Correction](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html) and the blog
 [Your Efficient RL Framework Secretly Brings You Off-Policy RL Training](https://fengyao.notion.site/off-policy-rl).
@@ -177,6 +177,8 @@ backends are the keys of `ROLLOUT_BACKENDS`:
 | `"ttml_in_process_sync"` | `python script.py` | One process. `TTMLRolloutSampler` generates with the trainer's own model. |
 | `"ttt_remote_sync"` | `tt-run --rank-binding ... python script.py` | Rank 0 trains. Rank 1 generates with `TTTRolloutSampler` (tt-transformers, traced decode) behind `MPIRolloutServer`. |
 | `"ttt_remote_async"` | `tt-run --rank-binding ... python script.py` | Rank 0 trains on the batches rank 1 sends. Rank 1 generates and scores continuously with `TTTRolloutSampler` behind `AsyncRolloutServer`, using the newest weights it has received. |
+| `"http_remote_sync"` | `python script.py` | Experimental zero-MPI HTTP backend. Trainer generates synchronously via an external HTTP rollout worker (`HttpRolloutClient`) and pushes weights through a pluggable `WeightSyncClient`. |
+| `"http_remote_async"` | `python script.py` | Experimental zero-MPI async HTTP backend. A credit-gated background producer generates and scores continuously via `AsyncHttpRolloutClient` while weight pushes stream overlapped in the background. |
 
 The user script is the same in both modes:
 
@@ -397,10 +399,12 @@ from ttml.trainers import GRPOConfig
 | `min_lr_rate` | `float \| None` | `None` | `lr_scheduler_kwargs={"min_lr_rate": ...}` | Final LR as a fraction of the base LR; required for `"cosine_with_min_lr"`, ignored otherwise. |
 | `use_clip_grad_norm` | `bool` | `False` | `max_grad_norm > 0` | Clip the gradient norm before `optimizer.step()`. TRL clips by default (`max_grad_norm=1.0`), so a ported config trains unclipped unless this is set. Clips after the gradient sync, by the norm of the whole model, FSDP shards included. |
 | `clip_grad_norm_max_norm` | `float` | `1.0` | `max_grad_norm` | Maximum gradient norm when `use_clip_grad_norm` is set. |
-| `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"` or `"ttt_remote_async"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
-| `max_staleness` | `int \| None` | `None` (`weight_sync_every`) | *(no direct equivalent)* | `ttt_remote_async` only: drop a batch generated with weights more than this many optimizer steps older than the policy. Must be >= `weight_sync_every - num_iterations`. |
-| `weight_sync_every` | `int` | `1` | *(no direct equivalent)* | `ttt_remote_sync` and `ttt_remote_async`: push the policy weights to the rollout rank at a generation-batch boundary once *N* optimizer steps have passed since the last push. On `ttt_remote_async`, must be a multiple of `num_iterations`. |
-| `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | Rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `top_k` (default 32), `top_p` (default 1.0), `rollout_queue_capacity` (`ttt_remote_async` only, default 2), `seed` (rollout sampling seed, default `training_config.seed`). |
+| `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"`, `"ttt_remote_async"`, `"http_remote_sync"`, or `"http_remote_async"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
+| `max_staleness` | `int \| None` | `None` (`weight_sync_every`) | *(no direct equivalent)* | Async backends (`ttt_remote_async`, `http_remote_async`): drop a batch generated with weights more than this many optimizer steps older than the policy. Must be >= `weight_sync_every - num_iterations`. |
+| `rollout_queue_capacity` | `int` | `2` | *(no direct equivalent)* | Async backends (`ttt_remote_async`, `http_remote_async`): max scored rollout batches buffered ahead of the trainer. Setting `remote_rollout_config.rollout_queue_capacity` is deprecated. |
+| `weight_sync_every` | `int` | `1` | *(no direct equivalent)* | Remote backends (`ttt_remote_*`, `http_remote_*`): push the policy weights to the rollout worker at a generation-batch boundary once *N* optimizer steps have passed since the last push. On async backends, must be a multiple of `num_iterations`. |
+| `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | MPI rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `seed` (rollout sampling seed, default `training_config.seed`). `top_k`, `top_p`, and `rollout_queue_capacity` here are deprecated (set them in `grpo_config`). |
+| `http_rollout` | `HttpRolloutConfig \| None` | `None` | *(no direct equivalent)* | HTTP rollout server and nested `weight_sync` settings, required for `http_remote_sync` and `http_remote_async`. `get_grpo_config` reads it from the top-level `http_rollout_config` YAML section. |
 | `precision` | `dict \| None` | `None` | *(no direct equivalent)* | The precision block (`master_dtype`, `reduce_dtype`), applied once right after the model is built (see [Precision](#precision)). `get_grpo_config` reads it from `training_config.precision`, not from `grpo_config`. `None` means no block. |
 | `multi_turn` | `MultiTurnConfig \| None` | `None` | `max_tool_calling_iterations` (`max_turns` = that value + 1) | Multi-turn tool-calling rollouts, `ttt_remote_sync` and `ttt_remote_async` only; needs `GRPOTrainer(tools=...)`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
 | `output_dir` | `str` | — | `output_dir` | Directory for logs, metrics CSV, and checkpoints. `get_grpo_config` takes it from the YAML; without it, `<TT_METAL_RUNTIME_ROOT>/generated/tt-train/grpo_run/<UTC time>`. |
@@ -575,8 +579,8 @@ logprob_mismatch_mean, logprob_mismatch_max, clip_frac
 weight push before the step's batch was generated (including the version-0 push
 before step 1), 0 when there was none; `rollout_weight_version` is the weight
 version that generated the step's batch; `rollouts_dropped` is the number of
-stale batches that rank 0 dropped before the step's batch (only
-`ttt_remote_async` drops batches; later mini-epochs report 0);
+stale batches that rank 0 dropped before the step's batch (only async backends —
+`ttt_remote_async` and `http_remote_async` — drop batches; later mini-epochs report 0);
 `rollout_staleness_mean` / `rollout_staleness_max` are the optimizer steps
 between the policy and that weight version; `logprob_mismatch_mean` /
 `logprob_mismatch_max` are `|log π − log π_old|` over completion tokens, with the

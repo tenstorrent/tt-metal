@@ -561,7 +561,11 @@ def test_disaggregated_weight_sender_timeout_fences_pads_until_settled(tmp_path,
         assert first_entered.is_set()
         assert sender.unsettled_migration_id is not None
 
-        # Retry with different weights is refused and leaves the pad contents bit-exact unchanged.
+        # Retry with different weights is refused (both pack_weights and send_weights)
+        # and leaves the staging pad contents bit-exact unchanged.
+        with expect_error(RuntimeError, "unsettled"):
+            sender.pack_weights({"w": w2})
+        assert torch.equal(ttnn.to_torch(sender.send_pads["w"]), exp1)
         with expect_error(RuntimeError, "unsettled"):
             sender.send_weights({"w": w2}, dst_slot=0)
         assert torch.equal(ttnn.to_torch(sender.send_pads["w"]), exp1)

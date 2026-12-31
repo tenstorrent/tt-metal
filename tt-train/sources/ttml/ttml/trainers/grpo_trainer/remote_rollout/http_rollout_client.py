@@ -35,15 +35,30 @@ Error recovery in :class:`DisaggregatedHttpWeightSync`:
     ``/resume_generation`` is intentionally **not** called (leaving the worker
     paused rather than serving new or partially committed weights against a
     stale KV cache).
+
+Async worker contract (``check_version_match=False``, used by ``http_remote_async``):
+  - ``remote_generate(..., check_version_match=False)`` returns
+    ``min(logical_versions)`` across the concurrent responses in a batch as a
+    conservative staleness bound. That bound is only sound when no single
+    ``/generate`` response mixes tokens from two weight versions under the
+    newer version tag.
+  - Workers serving ``http_remote_async`` **must** either:
+    1. Drain all running ``/generate`` requests to quiescence inside
+       ``POST /pause_generation`` before returning (so ``/commit_weights`` and
+       ``/flush_cache`` never overlap an active decode), **or**
+    2. If weights are ever swapped mid-request, re-prefill the sequence and
+       report the request's **first-token** (start-of-request) ``weight_version``.
 """
 
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 from ttml.common.utils import repeat_interleave
 
@@ -143,12 +158,22 @@ class DisaggregatedHttpWeightSync:
         self._last_wire_version: int = 0
         self.sync_history: List[HttpSyncStats] = []
 
-    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
-        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
+    def pause_commit_flush_resume(
+        self,
+        *,
+        version: int,
+        dst_slot: Optional[int] = None,
+        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+    ) -> Tuple[int, int, float, float, float, float, Any]:
+        """Run ``pause_generation -> [pre_commit_fn] -> commit_weights -> flush_cache -> resume_generation``.
+
+        Shared by sync :meth:`send_weights` and async overlapped publishing so
+        version-offset tracking, bounded pre-commit resume recovery, commit
+        error-payload checking, and post-commit ``/flush_cache`` no-resume
+        safety live in one place.
+        """
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
-
-        t_all = time.perf_counter()
 
         t0 = time.perf_counter()
         pause_resp = http_json(
@@ -162,11 +187,15 @@ class DisaggregatedHttpWeightSync:
 
         commit_attempted = False
         wire_version = version
+        pre_commit_result: Any = None
         try:
-            raw_slot = pause_resp.get("landing_slot")
-            if isinstance(raw_slot, bool) or raw_slot is None:
-                raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
-            landing_slot = int(raw_slot)
+            if dst_slot is None:
+                raw_slot = pause_resp.get("landing_slot")
+                if isinstance(raw_slot, bool) or raw_slot is None:
+                    raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
+                landing_slot = int(raw_slot)
+            else:
+                landing_slot = int(dst_slot)
 
             if not self._pushed_once:
                 remote_ver = pause_resp.get("weight_version")
@@ -182,7 +211,8 @@ class DisaggregatedHttpWeightSync:
                     pending_offset = self._last_wire_version + 1 - version
             wire_version = version + pending_offset
 
-            transfer_stats = self.weight_sender.send_weights(hf_dict, dst_slot=landing_slot)
+            if pre_commit_fn is not None:
+                pre_commit_result = pre_commit_fn(landing_slot)
 
             t0 = time.perf_counter()
             commit_attempted = True
@@ -243,7 +273,24 @@ class DisaggregatedHttpWeightSync:
             timeout_s=self._request_timeout_s,
         )
         resume_s = time.perf_counter() - t0
+        return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
 
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
+        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
+        t_all = time.perf_counter()
+        (
+            landing_slot,
+            wire_version,
+            pause_s,
+            commit_s,
+            flush_s,
+            resume_s,
+            transfer_stats,
+        ) = self.pause_commit_flush_resume(
+            version=version,
+            dst_slot=None,
+            pre_commit_fn=lambda slot: self.weight_sender.send_weights(hf_dict, dst_slot=slot),
+        )
         total_s = time.perf_counter() - t_all
         stats = HttpSyncStats(
             version=version,
@@ -372,24 +419,151 @@ class HttpRolloutClient:
             timeout_s=self._request_timeout_s,
         )
 
+    def _record_committed_version(self, *, logical_version: int, wire_version: int) -> None:
+        self._version_offset = wire_version - logical_version
+        self._last_logical_version = logical_version
+        self._last_wire_version = wire_version
+        self._pushed_once = True
+
+    def _pause_commit_flush_resume(
+        self,
+        *,
+        version: int,
+        dst_slot: Optional[int] = None,
+        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+    ) -> Tuple[int, int, float, float, float, float, Any]:
+        """Delegate pause -> commit -> flush -> resume to :class:`DisaggregatedHttpWeightSync`."""
+        if not isinstance(self.weight_sync, DisaggregatedHttpWeightSync):
+            raise RuntimeError(
+                "HttpRolloutClient._pause_commit_flush_resume requires a DisaggregatedHttpWeightSync weight_sync"
+            )
+        try:
+            res = self.weight_sync.pause_commit_flush_resume(
+                version=version,
+                dst_slot=dst_slot,
+                pre_commit_fn=pre_commit_fn,
+            )
+        except BaseException:
+            if self.weight_sync._pushed_once:
+                self._record_committed_version(
+                    logical_version=self.weight_sync._last_logical_version,
+                    wire_version=self.weight_sync._last_wire_version,
+                )
+            raise
+        self._record_committed_version(logical_version=version, wire_version=res[1])
+        return res
+
     def remote_generate(
-        self, prompts: List[List[int]]
+        self,
+        prompts: List[List[int]],
+        *,
+        check_version_match: bool = True,
+        daemon_threads: bool = False,
+        abort_event: Optional[threading.Event] = None,
     ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
-        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``."""
+        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``.
+
+        When ``check_version_match`` is ``True`` (sync mode), all sequences in
+        the batch must report the same logical version matching the last pushed
+        version. When ``False`` (async mode, where a background commit can land
+        between concurrent requests), returns ``min(logical_versions)`` as a
+        conservative staleness bound while still requiring every response to
+        carry a valid integer ``weight_version`` reflecting the request's
+        start-of-generation weights (see module docstring for the async worker
+        quiescence / first-token version contract).
+
+        When ``daemon_threads`` is ``True`` (used by async rollout producers),
+        generation requests run on at most ``max_workers`` daemon
+        ``threading.Thread`` workers pulling from a bounded work queue rather
+        than ``ThreadPoolExecutor`` so interpreter exit never hangs waiting on
+        an in-flight request against a paused worker, partial failures fail
+        fast on the first error, and queued requests stop firing after an error
+        or ``abort_event`` signal.
+        """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
             return [], [], self._last_logical_version, None
 
-        pool = ThreadPoolExecutor(max_workers=min(total, self._max_workers))
-        futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
-        try:
-            results = [f.result() for f in futures]
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+        max_workers = min(total, self._max_workers)
+        if daemon_threads:
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Rollout generation aborted")
+            work_q: "queue.SimpleQueue[Tuple[int, List[int]]]" = queue.SimpleQueue()
+            for idx, prompt_ids in enumerate(repeated_prompts):
+                work_q.put((idx, prompt_ids))
+
+            abort = threading.Event()
+            done = threading.Event()
+            state_lock = threading.Lock()
+            results_buf: List[Optional[Tuple[List[int], List[float], int, Optional[List[float]]]]] = [None] * total
+            first_error: List[BaseException] = []
+            remaining = [total]
+
+            def _is_aborted() -> bool:
+                return abort.is_set() or (abort_event is not None and abort_event.is_set())
+
+            def _worker() -> None:
+                while not _is_aborted():
+                    try:
+                        idx, prompt_ids = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    if _is_aborted():
+                        return
+                    try:
+                        res = self._generate_one(prompt_ids)
+                    except BaseException as exc:  # noqa: BLE001
+                        with state_lock:
+                            if not first_error:
+                                first_error.append(exc)
+                            abort.set()
+                            done.set()
+                        return
+                    with state_lock:
+                        if _is_aborted():
+                            return
+                        results_buf[idx] = res
+                        remaining[0] -= 1
+                        if remaining[0] == 0:
+                            done.set()
+
+            workers = [
+                threading.Thread(
+                    target=_worker,
+                    name=f"http-rollout-gen-{w}",
+                    daemon=True,
+                )
+                for w in range(max_workers)
+            ]
+            for t in workers:
+                t.start()
+            try:
+                if abort_event is None:
+                    done.wait()
+                else:
+                    while not done.wait(timeout=0.1):
+                        if abort_event.is_set():
+                            abort.set()
+                            raise RuntimeError("Rollout generation aborted")
+            except BaseException:
+                abort.set()
+                raise
+            if first_error:
+                raise first_error[0]
+            for t in workers:
+                t.join()
+            results = [r for r in results_buf if r is not None]
         else:
-            pool.shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
+            try:
+                results = [f.result() for f in futures]
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
@@ -400,6 +574,9 @@ class HttpRolloutClient:
             if all(m is None for m in raw_masks)
             else [(m if m is not None else [1.0] * len(c)) for m, c in zip(raw_masks, completions)]
         )
+
+        if not check_version_match:
+            return completions, token_logprobs, min(logical_versions), loss_mask
 
         unique_versions = set(logical_versions)
         if len(unique_versions) != 1:
@@ -427,17 +604,14 @@ class HttpRolloutClient:
             result = self.weight_sync.send_weights(hf_dict, version=version)
         except BaseException:
             if isinstance(self.weight_sync, DisaggregatedHttpWeightSync) and self.weight_sync._pushed_once:
-                self._version_offset = self.weight_sync._version_offset
-                self._last_logical_version = self.weight_sync._last_logical_version
-                self._last_wire_version = self.weight_sync._last_wire_version
-                self._pushed_once = True
+                self._record_committed_version(
+                    logical_version=self.weight_sync._last_logical_version,
+                    wire_version=self.weight_sync._last_wire_version,
+                )
             raise
 
         wire_version = _extract_wire_version(result)
-        self._version_offset = wire_version - version
-        self._last_logical_version = version
-        self._last_wire_version = wire_version
-        self._pushed_once = True
+        self._record_committed_version(logical_version=version, wire_version=wire_version)
         self.sync_history.append(result)
         return result
 

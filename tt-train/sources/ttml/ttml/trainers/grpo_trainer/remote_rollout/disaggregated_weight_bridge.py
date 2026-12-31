@@ -446,6 +446,11 @@ class DisaggregatedWeightSender:
     def _copy_to_pads(self, weights: Mapping[str, "ttnn.Tensor"]) -> float:
         if not self.send_pads:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
+        if self._unsettled_migration_id is not None:
+            raise RuntimeError(
+                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                f"{self._unsettled_migration_id} is unsettled"
+            )
 
         expected_keys = set(self.summary.keys)
         actual_keys = set(weights.keys())
@@ -472,14 +477,20 @@ class DisaggregatedWeightSender:
         ttnn.synchronize_device(self.mesh_device)
         return time.perf_counter() - t0
 
-    def send_weights(
+    def pack_weights(self, weights: Mapping[str, "ttnn.Tensor"]) -> float:
+        """Copy ``weights`` into the fixed staging DRAM pad and synchronize the device."""
+        return self._copy_to_pads(weights)
+
+    def migrate_packed(
         self,
-        weights: Mapping[str, "ttnn.Tensor"],
         *,
         dst_slot: int = 0,
         report_timings: bool = True,
+        pad_copy_s: float = 0.0,
     ) -> WeightTransferStats:
-        """Copy ``weights`` into the fixed publish pad and trigger a migration via ``transfer_client``."""
+        """Trigger ``POST /migrate`` for weights already packed in the staging DRAM pad."""
+        if not self.send_pads:
+            raise RuntimeError("DisaggregatedWeightSender has been closed")
         if isinstance(dst_slot, bool) or not isinstance(dst_slot, int) or dst_slot < 0:
             raise ValueError(f"dst_slot must be a non-negative int, got {dst_slot!r}")
         if self._unsettled_migration_id is not None:
@@ -487,9 +498,6 @@ class DisaggregatedWeightSender:
                 f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
                 f"{self._unsettled_migration_id} is unsettled"
             )
-
-        t_start = time.perf_counter()
-        pad_copy_s = self._copy_to_pads(weights)
 
         self._seq += 1
         cmd_id = self._session_id + self._seq
@@ -513,7 +521,7 @@ class DisaggregatedWeightSender:
             raise
         self._unsettled_migration_id = None
         migrate_rpc_s = time.perf_counter() - t_mig
-        total_s = time.perf_counter() - t_start
+        total_s = float(pad_copy_s) + migrate_rpc_s
         total_bytes = self.summary.total_bytes
         rpc_gbps = (total_bytes / 1e9) / migrate_rpc_s if migrate_rpc_s > 0 else 0.0
         effective_gbps = (total_bytes / 1e9) / total_s if total_s > 0 else 0.0
@@ -529,6 +537,19 @@ class DisaggregatedWeightSender:
             effective_gbps=effective_gbps,
             response=resp_json,
         )
+
+    def send_weights(
+        self,
+        weights: Mapping[str, "ttnn.Tensor"],
+        *,
+        dst_slot: int = 0,
+        report_timings: bool = True,
+    ) -> WeightTransferStats:
+        """Copy ``weights`` into the fixed publish pad and trigger ``POST /migrate``."""
+        if isinstance(dst_slot, bool) or not isinstance(dst_slot, int) or dst_slot < 0:
+            raise ValueError(f"dst_slot must be a non-negative int, got {dst_slot!r}")
+        pad_copy_s = self.pack_weights(weights)
+        return self.migrate_packed(dst_slot=dst_slot, report_timings=report_timings, pad_copy_s=pad_copy_s)
 
 
 class DisaggregatedWeightReceiver:
