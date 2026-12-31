@@ -1969,6 +1969,16 @@ class DEEPSEEK_MOE_GATE(TemplateParameter):
 
 
 @dataclass
+class GENERALIZED_MOE_GATE_LLK(TemplateParameter):
+    """Select generalized_moe_gate's eltwise LLK over deepseek_moe_gate's."""
+
+    generalized: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool GENERALIZED_MOE_GATE = {str(self.generalized).lower()};"
+
+
+@dataclass
 class HADAMARD(TemplateParameter):
     """Compile-time configuration for the H128 Hadamard test."""
 
