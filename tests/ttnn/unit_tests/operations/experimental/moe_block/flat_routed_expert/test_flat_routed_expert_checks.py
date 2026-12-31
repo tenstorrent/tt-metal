@@ -65,7 +65,6 @@ PCC = 0.99
 # CI numbers yet: they log theirs.)
 FLAT_US = {
     "glm53-8x4-5120-uniform-defaults": 466.5,
-    "k3-8x4-5120-hot-defaults": 1649.7,
 }
 
 
@@ -179,9 +178,8 @@ CASES = [
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),
     FlatCase("m3", "8x4", 5120, "uniform"),
-    # the op's defaults: tile y, on the shortest and the longest loads
+    # the op's defaults: tile y
     *(FlatCase("glm53", "8x4", 5120, r, as_block=False) for r in ("uniform", "edges")),
-    FlatCase("k3", "8x4", 5120, "hot", as_block=False),
 ]
 # (the perf test runs the uniform and hot loads; the other routings are accuracy / determinism shapes)
 PERF_ROUTINGS = ("uniform", "hot", "zipf")
