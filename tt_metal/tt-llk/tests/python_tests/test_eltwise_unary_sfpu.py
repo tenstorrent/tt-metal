@@ -1180,26 +1180,56 @@ def test_eltwise_unary_sfpu_bitwise(
 
 # The bitwise ops that are llk::sfpu op classes read one Dest tile and write another. Functional
 # only: test_perf_eltwise_unary_sfpu_bitwise already measures the same loop.
+_BITWISE_OUT_OF_PLACE_SWEEP = {
+    **UNARY_BITWISE_SWEEP,
+    # The tiles after and before the output. Before it, the row offset is negative and has to
+    # wrap around Dest.
+    "input_offset": [1, -1],
+}
+
+
 @skip_for_quasar
 @parametrize(
     **{
-        **UNARY_BITWISE_SWEEP,
-        # The tiles after and before the output. Before it, the row offset is negative and has to
-        # wrap around Dest.
-        "input_offset": [1, -1],
-        "vector_mode": [
-            VectorMode.RC,
-            VectorMode.R,
-            VectorMode.C,
-            VectorMode.None_,
-        ],
+        **_BITWISE_OUT_OF_PLACE_SWEEP,
+        "vector_mode": [VectorMode.RC],
+        "iterations": [8],
+    }
+)
+def test_eltwise_unary_sfpu_bitwise_out_of_place(
+    mathop: MathOperation,
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+    input_offset: int,
+):
+    _run_bitwise(
+        mathop,
+        formats,
+        dest_acc,
+        vector_mode,
+        iterations,
+        input_dimensions,
+        input_offset,
+    )
+
+
+# The same out-of-place calls over part of the tile. Nightly: the full matrix is 110 cases.
+@pytest.mark.nightly
+@skip_for_quasar
+@parametrize(
+    **{
+        **_BITWISE_OUT_OF_PLACE_SWEEP,
+        "vector_mode": [VectorMode.R, VectorMode.C, VectorMode.None_],
         # Fewer than 8 stop short of the face's last row.
         "iterations": lambda vector_mode: (
             [8, 4, 2] if vector_mode == VectorMode.R else [8]
         ),
     }
 )
-def test_eltwise_unary_sfpu_bitwise_out_of_place(
+def test_eltwise_unary_sfpu_bitwise_out_of_place_vector_modes(
     mathop: MathOperation,
     formats: InputOutputFormat,
     dest_acc: DestAccumulation,
