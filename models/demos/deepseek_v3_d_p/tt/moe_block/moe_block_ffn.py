@@ -423,10 +423,6 @@ class TtMoEBlockFfn:
                 res,
                 dtypes=dtypes,
                 max_tokens_per_expert=max(chunk, 256),
-                # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
-                # fitted into the combine's arena)
-                # (down_projection_k_split 0: from the model's shape)
-                layout=moe_block_utils.FlatLayoutOptions(down_projection_k_split=0),
                 combine=_combine_config(opts),
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")

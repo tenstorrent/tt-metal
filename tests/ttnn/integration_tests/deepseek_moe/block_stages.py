@@ -170,8 +170,7 @@ class BlockStages:
     and the kept head's shared expert output."""
 
     def __init__(self, mesh, case, cache, layout=None):
-        """layout: the flat expert's FlatLayoutOptions (e.g. h_bf16), None: what TtMoEBlockFfn runs (the plan's own down
-        projection K split)."""
+        """layout: the flat expert's FlatLayoutOptions (e.g. h_bf16), None: the block's default."""
         self.mesh, self.case = mesh, case
         model = MODELS[case.model]
         self.dims, self.act = moe_block_dims(model.cfg)
@@ -186,12 +185,7 @@ class BlockStages:
         cfg.words_slab_bytes = moe_block_words_slab(model.cfg)
         self.dtypes = moe_block_utils.MoEDtypes()
         self.res = moe_block_utils.MoEBlockResources(mesh, d, cfg, self.dtypes)
-        self.block = MoEBlock(
-            mesh,
-            self.res,
-            dtypes=self.dtypes,
-            layout=layout if layout is not None else moe_block_utils.FlatLayoutOptions(down_projection_k_split=0),
-        )
+        self.block = MoEBlock(mesh, self.res, dtypes=self.dtypes, layout=layout)
         kw = self.block.expert_kw
 
         # (the packed weights follow the flat plan, which the layout's x / h formats can change: one cache entry each)
