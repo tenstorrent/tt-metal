@@ -6,12 +6,12 @@
 //! tile in Dst, and the packer takes the result back to L1. python_tests/test_eltwise_unary_sfpu.py drives it and
 //! checks the result.
 //!
-//! This crate is the test's three kernels, one per TRISC; tt_llk_blackhole/rust/build.sh compiles it once for the
-//! unpack thread, once for the pack thread, and once per ported operation for the math thread (`cfg(trisc)`, and
-//! the operation's file in sfpu_ops/, named by the build). The harness builds sources/eltwise_unary_sfpu_test.cpp,
-//! which holds the C++ test as well: the operations with no file in sfpu_ops/ still run there. For the others the
-//! C++ side links the operation's build of this crate, hands the variant's configuration over as a `Config`, and
-//! calls `init` and `tile_loop` below, inside the harness's zones.
+//! This crate is the test's three kernels, one per TRISC; the harness compiles it once for the unpack thread, once
+//! for the pack thread, and once per ported operation for the math thread (`cfg(trisc)`, and the operation's file
+//! in sfpu_ops/, which the build names in LLK_RS_SFPU_OP: python_tests/helpers/rust_kernels.py). It links a
+//! variant's three builds with the driver beside this file, eltwise_unary_sfpu_test.cpp, which hands the variant's
+//! configuration over as a `Config` and calls `init` and `tile_loop` below, inside the harness's zones. An
+//! operation with no file in sfpu_ops/ runs the C++ test, the file of that name one directory up.
 #![no_std]
 #![deny(unsafe_code)] // allowed only in the LLK's hw.rs, the test helpers' calls into C++, and here for the names C++ calls
 
@@ -276,7 +276,7 @@ pub extern "C" fn llk_rs_sfpu_tile_loop(config: &Config) {
     kernel::tile_loop(config);
 }
 
-// The kernels have no panic path (build.sh checks); this only satisfies the language.
+// The kernels have no panic path (the build checks); this only satisfies the language.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     llk::helpers::hw::assert_failed()

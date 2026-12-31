@@ -1,0 +1,14 @@
+# What the LLK tests written in Rust are built with (install_rust.sh installs it, helpers/rust_kernels.py checks it).
+
+# Rust, from its own tarballs at https://static.rust-lang.org/dist/<rust_dist>/ (x86-64 Linux hosts).
+rust_version='1.100.1'
+rust_dist='2026-11-27'
+rust_rustc_sha256='e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e'
+rust_src_sha256='7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128'
+rust_rustfmt_sha256='26c96dbf9253c9be9c340233d91ca9e385095335fd8a97a2698373e188620461'
+
+# tt-lab, whose src/fw/isa.rs holds the instruction encodings the kernels use. The kernels were checked against the
+# file of this commit: to move to another, read what changed in isa.rs and put the new file's digest here.
+tt_lab_repo='https://github.com/tenstorrent/tt-lab'
+tt_lab_commit='a253259647201d11520d7a7bc26c9d6787940ae4'
+tt_lab_isa_sha256='b293886be9c074b56adbd40e2a72421a6ecd7aa2ee39ec29efdcca8859069864'

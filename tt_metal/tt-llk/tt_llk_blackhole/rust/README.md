@@ -1,11 +1,18 @@
 # Blackhole LLK kernels in Rust
 
 This directory holds Blackhole low-level kernels written in Rust, and `tests/sources/rust/` holds two LLK tests
-written in Rust on top of them. They run under the existing Python test harness, which is unchanged, and they are
-built with public tooling only: Rust 1.100.1 and the [tt-lab](https://github.com/tenstorrent/tt-lab) repository.
+written in Rust on top of them. They run under the existing Python test harness, which compiles them with rustc
+and links them into the tests' ELFs, and they are built with public tooling only: Rust 1.100.1 and the instruction
+encodings of the [tt-lab](https://github.com/tenstorrent/tt-lab) repository.
 
-State on 2026-12-24, on tt-metal main at `54d2f9e17c4`:
+State on 2026-12-31, on tt-metal main at `54d2f9e17c4`:
 
+- The harness builds the Rust itself: there is no step between editing a `.rs` file and running pytest, and
+  nothing generated in the source tree to keep up to date. The toolchain is one script away
+  (`tests/install_rust.sh`).
+- The C++ tests are untouched: `tests/sources/eltwise_unary_datacopy_test.cpp` and
+  `tests/sources/eltwise_unary_sfpu_test.cpp` are main's files. On Blackhole the harness compiles the Rust test of
+  the same name in their place.
 - The datacopy test (`test_eltwise_unary_datacopy.py`) runs entirely on Rust kernels on Blackhole.
 - The unary SFPU test (`test_eltwise_unary_sfpu.py`) runs entirely on Rust kernels on Blackhole: all 111
   operations it sweeps are ported, and all 2468 of its launches take the Rust path, integer data and the
@@ -29,11 +36,13 @@ was found on the way, [what the compilers refused](#what-the-compilers-refused),
 | `src/helpers/isa_llk.rs` | The 35 instructions the LLK issues that tt-lab's `isa.rs` has no struct for, and names for instruction modes |
 | `src/kernels/` | Unpack (`unpack_a`, `unpack_tilize`), math (`math_eltwise_unary_datacopy`, `math_eltwise_unary_sfpu`), pack (`pack`), and the three `*_common` modules |
 | `src/sfpu/` | The SFPU operations, one file per C++ header (`ckernel_sfpu_<name>.h` is `<name>.rs`), and in `mod.rs` what they share: Dst loads and stores, and sfpi's ways of loading a constant |
-| `rules.py`, `build.sh`, `asm_to_inc.sh`, `cfg_defines.awk`, `sfpu_ops.awk` | The build |
+| `tests/python_tests/helpers/rust_kernels.py` | The build, as the harness runs it: which tests are written in Rust, and how a crate becomes a library a TRISC's ELF links |
+| `tests/rust-version`, `tests/install_rust.sh` | The Rust release and the tt-lab commit the build is pinned to, and the script that installs them |
+| `build.sh` | The same build without pytest: every crate, or `--check` for the formatting |
 | `riscv32im-tt-bh-trisc-none-elf.json` | The rustc target for a Blackhole TRISC |
 | `tests/sources/rust/*.rs` | The two test crates, and `helpers/mod.rs` with the harness's conventions |
 | `tests/sources/rust/sfpu_ops/<SfpuType>.rs` | One file per SFPU operation: how the SFPU test calls its kernel (the Rust form of its branches in `sfpu_operations.h`), with the test's constants named |
-| `tests/sources/eltwise_unary_{datacopy,sfpu}_test.cpp` | The harness's entry points: they hand the variant's configuration to Rust |
+| `tests/sources/rust/eltwise_unary_{datacopy,sfpu}_test.cpp` | The Rust tests' C++ drivers: the harness compiles one in place of the C++ test of the same name, and it hands the variant's configuration to Rust. The C++ tests themselves (`tests/sources/*.cpp`) are as they are on main |
 
 About 17,800 lines of Rust kernels and helpers (14,900 of them the SFPU operations, 730 the LLK's
 instruction structs and mode names) and 2,700 lines of tests (2,000 of them the dispatch files).
@@ -119,25 +128,40 @@ instruction structs and mode names) and 2,700 lines of tests (2,000 of them the 
 ## Building and running
 
 ```sh
-git clone https://github.com/tenstorrent/tt-lab ~/tt-lab     # or anywhere, with TT_LAB_PATH set
-git -C ~/tt-lab checkout a253259647201d11520d7a7bc26c9d6787940ae4
-# Rust 1.100.1 into ~/rust-1.100.1: the tarball commands in tt-lab's README, section "Build"
+tests/install_rust.sh                     # once: the toolchain, into tests/rust-toolchain/
+```
 
-tt_llk_blackhole/rust/build.sh            # after every change to a .rs file, before pytest
+Then run the two test files the usual way. The harness compiles the crates a run needs and links them into the
+tests' ELFs, so an edited `.rs` file is picked up by the next run with nothing to do in between.
+`LLK_EXTRA_DEFINES=LLK_NO_RUST` in pytest's environment builds the C++ kernels alone on Blackhole, which is the
+reference for every comparison below.
+
+`install_rust.sh` unpacks three of Rust's own tarballs (`rustc`, `rust-src`, `rustfmt`; no installer, nothing
+written outside the directory) and fetches tt-lab's `src/fw/isa.rs`, each checked against the SHA-256 that
+`tests/rust-version` pins: a 93 MB download, 490 MB on disk. The harness looks for Rust at `LLK_RUST_ROOT`, then
+`tests/rust-toolchain/`, then `~/rust-1.100.1` (where tt-lab's README puts it), and for `isa.rs` in a tt-lab
+checkout at `TT_LAB_PATH`, then in the install, then in `~/tt-lab` or beside the tt-metal checkout. With no
+toolchain, a Blackhole build of the two tests stops with a message that names the script.
+
+To compile without running anything:
+
+```sh
+tt_llk_blackhole/rust/build.sh            # every crate, for every TRISC and every SFPU operation
 tt_llk_blackhole/rust/build.sh --check    # formatting
 ```
 
-`build.sh` looks for tt-lab at `TT_LAB_PATH`, then `~/tt-lab`, then beside the tt-metal checkout. A clean build
-takes 26 seconds on eight cores (Rust's `core` library, then one math build per SFPU operation), and a rebuild
-with nothing changed is immediate.
+That is the harness's own build, run by itself: 116 libraries in 19 seconds on eight cores, 6.5 of them Rust's
+`core` library for the TRISC target. A pytest session starts from an empty build directory, so each one that
+builds a Rust test compiles `core` once, and then only the crates its variants use. `build.sh` also takes
+library names, to build those alone: `build.sh eltwise_unary_sfpu_test_math_abs`.
 
-Then run the two test files the usual way. `LLK_EXTRA_DEFINES=LLK_NO_RUST` in pytest's environment builds the C++
-kernels alone on Blackhole, which is the reference for every comparison below.
+To work on a copy of the Rust without touching the tree, set `LLK_RUST_SOURCES` to a directory that holds the
+kernels and the crates under their paths here (`tt_llk_blackhole/rust/` with `src/`, the target file and `_out/`,
+and `tests/sources/rust/`). Both pytest and `build.sh` then take the Rust from it, and everything else from the
+tree.
 
-`build.sh` does not run from pytest, and the files it generates (`tests/sources/rust/gen/*.inc`) are not in the
-repository. Until it has run, the two tests stop on Blackhole at an `#error` that names the command. The harness's
-cache key for a variant does not include source content, so a stale `gen/*.inc` is used silently: rebuild after
-every `.rs` edit.
+Adding a test written in Rust is three things: its crate and its C++ driver in `tests/sources/rust/`, under the
+name of the C++ test it stands in for, and its line in `RUST_TESTS` (`tests/python_tests/helpers/rust_kernels.py`).
 
 ## What comes from tt-lab
 
@@ -145,18 +169,17 @@ The work depends on tt-lab at commit `a253259` (2026-12-24) and takes these piec
 
 | tt-lab piece | Use here |
 |---|---|
-| README's Rust recipe | The toolchain: `rustc`, `rust-src` and `rustfmt` 1.100.1 from Rust's own tarballs, no cargo, no installer |
-| `make.py` | Runs the build. `rules.py` here is written for it, in the form of tt-lab's own `rules.py` |
+| README's Rust recipe | The toolchain: `rustc`, `rust-src` and `rustfmt` 1.100.1 from Rust's own tarballs, no cargo, no installer (`tests/install_rust.sh`) |
 | `src/fw/isa.rs` | The instruction encodings, used as the file is. The build copies it to `_out/tt_lab/isa.rs` after checking its SHA-256, and `helpers/mod.rs` mounts it as the module `isa` |
-| `rustfmt.toml` | The formatting `build.sh --check` enforces |
+| `rustfmt.toml` | The formatting `build.sh --check` enforces: the file here has tt-lab's three settings |
 | `src/fw/hw.rs` | The model for `helpers/hw.rs`: the `Instruction` trait, `push`, `swizzle` and the `tti!` macro are the same |
 | `rules.py` | The model for the rustc command lines: `core` and `compiler_builtins` built from `rust-src` for a JSON target, `RUSTC_BOOTSTRAP=1` on a stable compiler |
 
-Each of these is in the public repository at that commit. `isa.rs` is read from the checkout at build time and is
-not in this tree. Three files here are written after their tt-lab counterparts and keep parts of them:
-`helpers/hw.rs` (the `Instruction` trait, `push`, `swizzle` and `tti!`), the target file (tt-lab's BRISC target
-with a TRISC's features and ABI) and `rustfmt.toml` (the same three settings). tt-lab is Apache-2.0, as this tree
-is.
+Each of these is in the public repository at that commit. `isa.rs` is read at build time, from the install or
+from a checkout, and is not in this tree. Three files here are written after their tt-lab counterparts and keep
+parts of them: `helpers/hw.rs` (the `Instruction` trait, `push`, `swizzle` and `tti!`), the target file (tt-lab's
+BRISC target with a TRISC's features and ABI) and `rustfmt.toml` (the same three settings). tt-lab is Apache-2.0,
+as this tree is.
 
 These pieces are not used, each for a stated reason:
 
@@ -167,6 +190,7 @@ These pieces are not used, each for a stated reason:
 | `src/fw/tensix.rs` | The firmware's own Tensix layer, tied to its layout and its one-BRISC-drives-everything model |
 | `tools/sfpu.py` | It refuses what the LLK's SFPU kernels need: see [tt-lab's SFPU kernel compiler](#tt-labs-sfpu-kernel-compiler) |
 | `tools/fwcheck` | Its model is of tt-lab's firmware: see [finding 7](#the-public-tooling-as-a-base-for-llk-kernels) |
+| `make.py` | It ran the first build of these crates (finding 6). The harness now runs rustc itself, where it knows the variant being built |
 
 ## Notices carried over from the C++ headers
 
@@ -180,31 +204,44 @@ function from:
   `_sfpu_exp_fp32_accurate_`, `ckernel_sfpu_exp.h`. The files are the ports of those four and the kernels that
   hold a copy of the logarithm or of that exponential.
 
-## How Rust gets through the unchanged harness
+## How the harness builds the Rust
 
-The harness hard-codes `riscv-tt-elf-g++` and compiles each test with one command per TRISC, feeding
-`#include <sources/X.cpp>` and `trisc.cpp` on stdin. It has no hook for another compiler.
+The harness compiles each test with one `riscv-tt-elf-g++` command per TRISC, which compiles
+`#include <sources/X.cpp>` and `trisc.cpp` from stdin and links the TRISC's ELF. For a test written in Rust
+(`RUST_TESTS` in `tests/python_tests/helpers/rust_kernels.py` lists them, by the C++ test each stands in for) it
+first compiles the test's crate for that TRISC:
 
-`build.sh` compiles each test crate once per TRISC (`--cfg trisc="unpack" | "math" | "pack"`), as a static library
-to RISC-V assembly; the SFPU test's math thread is compiled once per operation instead (see below).
-`asm_to_inc.sh` wraps the assembly as a C++ top-level `__asm__(R"(...)")` block in
-`tests/sources/rust/gen/<test>_<trisc>.inc`, less the directives that describe LLVM's own translation unit (GNU as
-takes LLVM's assembly as it is, with a warning about a second stack note). The test's `.cpp` includes that file,
-fills a `#[repr(C)]` configuration struct from the harness's generated headers and run-time arguments, and calls
-two or three `extern "C"` Rust functions inside the harness's own zones.
+1. rustc compiles the crate (`--cfg trisc="unpack" | "math" | "pack"`) to one object, against Rust's `core`
+   library, which the harness builds from `rust-src` for the TRISC target once a session.
+2. The object is refused if it can reach a panic (finding 9), and is put in a static library of its own.
+3. The unit is the Rust test's own driver, `sources/rust/X.cpp`, in place of `sources/X.cpp`, and the library
+   follows it on the TRISC's link line.
+
+The driver is the bridge: it fills a `#[repr(C)]` configuration struct from the harness's generated headers and
+run-time arguments and calls two or three `extern "C"` Rust functions inside the harness's own zones. The C++
+tests carry nothing of this: `sources/eltwise_unary_datacopy_test.cpp` and `sources/eltwise_unary_sfpu_test.cpp`
+are the files main has, and they are what every other architecture, and Blackhole under
+`LLK_EXTRA_DEFINES=LLK_NO_RUST`, compiles. The SFPU driver includes the C++ test for its fall-back kernels (next
+list). A library's name carries a digest of everything it is built from (every `.rs` file, `isa.rs`, the
+config register header's fields, the target, the compiler and its options), so the ELF caches of the harness,
+which key on the link line, see a changed kernel as a new input.
 
 Consequences:
 
-- **Template arguments become run-time arguments.** The C++ kernels take Dst sync mode, FP32 Dst, unpack-to-Dst and
-  the like as template arguments, known when a variant is compiled. The Rust is compiled before variants exist, so
-  one build serves every variant of a test and the kernels branch on these at run time.
-- **One math build per SFPU operation.** The exception is the operation itself. A build with every operation's
-  kernel in it would not fit a TRISC's 16 KB of code, and the harness links without `--gc-sections`. So the SFPU
-  test's math thread is compiled once per file of `tests/sources/rust/sfpu_ops/`, and the test's `.cpp` includes
-  each build's assembly inside a branch on the variant's `SFPU_UNARY_OPERATION`, in a function that is never
-  called: the C++ compiler keeps the assembly of the branch the variant's constants select and drops the rest.
-  Which operations have a build is found with `__has_include`, so adding an operation adds files and changes none.
-  A variant whose operation has no port carries no Rust at all.
+- **Template arguments are run-time arguments, by choice.** The C++ kernels take Dst sync mode, FP32 Dst,
+  unpack-to-Dst and the like as template arguments, known when a variant is compiled. The Rust kernels branch on
+  these at run time, so one build of a thread serves every variant of a test. The build is now made where the
+  variant is known, so a constant of the variant's `build.h` can be handed to the crate at compile time: that is
+  how the SFPU operation is chosen (next item), and the same way is open for any other.
+- **One math build per SFPU operation.** A build with every operation's kernel in it would not fit a TRISC's 16 KB
+  of code. So the SFPU test's math thread is compiled once per file of `tests/sources/rust/sfpu_ops/`: the harness
+  reads the variant's `SFPU_UNARY_OPERATION` from its `build.h` and names the operation's file to the crate
+  (`LLK_RS_SFPU_OP`, which the crate reads with `env!`). Adding an operation adds files and changes none. A
+  variant whose operation has no file is the C++ test, compiled as it always was.
+- **A library that is not called is not linked.** The linker takes a static library's object only for a symbol
+  something refers to. The SFPU driver includes the C++ test and calls its kernels in a build the Rust test does
+  not cover (next item); such a build calls nothing of the library, so its ELF holds the C++ test alone, with no
+  switch in the harness.
 - **A launch is all Rust or all C++.** The three threads decide from the same compile-time constants and run-time
   arguments. In the SFPU test the Rust path is taken when the operation has a port and the build is a plain
   functional one (no profiler, no speed-of-light, no `MM_THROTTLE`, no transpose of faces). A ported operation
@@ -235,12 +272,12 @@ Consequences:
    `SETC16`, `SETDMAREG`, `WRCFG`): a constant word that overflows fails the build, and a run-time one panics. A
    TRISC has 16 KB of code, so these crates build at `opt-level=s`, where LLVM left `SetAdcXx::word`, `WrCfg::word`
    and `PacrFields::word` out of line. Out of line, a check cannot be dropped even when every caller passes a
-   constant. `rules.py` therefore builds at `opt-level=s` with the inliner threshold of `-O2`
+   constant. The build is therefore at `opt-level=s` with the inliner threshold of `-O2`
    (`-C llvm-args=-inline-threshold=225`). All encoders then fold into their callers, and the code is smaller for
    it: 3,242 instructions over the six thread builds of the first port, against 3,419 with the default threshold.
    The cost is stack: see finding 8.
 
-4. **The field checks became a build-time guarantee.** `asm_to_inc.sh` refuses assembly that can reach a panic. With
+4. **The field checks became a build-time guarantee.** The build refuses an object that can reach a panic. With
    the encoders inlined, a checked field compiles only if the compiler can prove the value fits. Three run-time
    values needed an explicit mask for that: the X end of the whole-tile `SETADCXX` in the tilize unpack, the tile
    index of the pack's `SETADC`, and the Dst offset of the math `SETC16`. Without any one of them the build stops.
@@ -251,10 +288,10 @@ Consequences:
    minimum. The card agrees: `relu_max` and `hardsigmoid` here pass with `b` taking the minimum, and `relu_max`
    fails with the two exchanged. The encoding itself is right, and tt-lab's own `sfpu.py` uses it the right way.
 
-6. **`make.py` fits.** It is a generic build tool that reads a `rules.py`; nothing in it is specific to tt-lab's
-   firmware. It ran here on Python 3.10, though tt-lab's README asks for 3.12 or later. It requires outputs under
-   `_out/` beside `rules.py`, so the build tree is inside the source tree (ignored by a local `.gitignore`), and
-   `build.sh` copies the `.inc` files to where the C++ sources include them.
+6. **`make.py` fits, and is no longer used.** It is a generic build tool that reads a `rules.py`; nothing in it is
+   specific to tt-lab's firmware, and the first build of these crates ran on it (on Python 3.10, though tt-lab's
+   README asks for 3.12 or later). It builds ahead of pytest, though, and knows nothing of a test's variants. The
+   harness now runs the same rustc commands itself.
 
 7. **tt-lab's firmware checker reads these crates, but has no model for them.** `tools/fwcheck` replays tt-lab's
    firmware from its LLBC (rustc's MIR as JSON, written by [Charon](https://github.com/AeneasVerif/charon)) and
@@ -391,11 +428,13 @@ that (sfpi 8.7.0):
     hardware configure, op init. Its datacopy call always passes a four-face shape, and its pack configure leaves
     the face count at four whatever the variant's.
 
-27. **Profiler zone ids hash file and line.** The C++ half of a hybrid source therefore gets different zone ids
-    than the original file. This is the only difference between an `LLK_NO_RUST` build and the original C++ test.
+27. **Profiler zone ids hash file and line.** While the Rust tests shared a source file with the C++ ones, the
+    C++ tests' zones had other ids than on main for that reason alone. The Rust tests now have their own driver
+    files, and the C++ tests are main's files again.
 
 28. **`test_eltwise_unary_sfpu_bf16_<op>.py` use another source** (`eltwise_unary_sfpu_bf16_sweep_test.cpp`), so
-    they say nothing about the Rust kernels. `accuracy/test_sfpu_accuracy.py` does use the hybrid source.
+    they say nothing about the Rust kernels. `accuracy/test_sfpu_accuracy.py` does use the unary test's source,
+    and so the Rust test.
 
 29. **`tests/run_hardware_free.sh` calls plain `pytest`.** Put `tests/.venv/bin` first on `PATH`. It leaves three
     `pytest-report-hardware-free-*.xml` files in `tests/python_tests`.
@@ -442,7 +481,8 @@ the compiled kernel stays the same for another value was checked only where the 
 
 Four tools translate something on the way from a kernel's source to the card: tt-lab's SFPU kernel compiler, rustc
 with LLVM, the build around them, and the harness's `riscv-tt-elf-g++`. This is what each refused, with its message,
-and what was done about it. Every entry was reproduced on 2026-12-24.
+and what was done about it. Every entry was reproduced on 2026-12-24, and the build's own three on 2026-12-31,
+after the build moved into the harness.
 
 ### tt-lab's SFPU kernel compiler
 
@@ -502,22 +542,26 @@ flag stack, the lookup instructions, load macros, integer formats).
 
 | Refused | The message | Why |
 |---|---|---|
-| Assembly that can reach a panic | `eltwise_unary_sfpu_test.rs (unpack) reaches a panic path:` and the calls | `asm_to_inc.sh`: the panic is a call into Rust's core library, which the harness does not link (finding 9) |
-| An `isa.rs` other than the pinned commit's | `.../src/fw/isa.rs is not the isa.rs of tt-lab commit a253259... (rules.py)` | `rules.py`: the kernels were checked against that file |
-| A build step that prints anything | The step's output, and the build fails | `make.py`: with `-D warnings` on rustc, a warning is an error either way |
+| An object that can reach a panic | `eltwise_unary_datacopy_test.rs (pack) reaches a panic path:` and the symbol it calls (`..4core9panicking9panic_fmt`) | `rust_kernels.py`: the panic is a call into Rust's core library, which is not linked (finding 9). Tried with the mask of finding 4 taken off the pack's tile index |
+| An `isa.rs` other than the pinned commit's | `.../src/fw/isa.rs is not the isa.rs of tt-lab commit a253259... (tests/rust-version)` | `rust_kernels.py`: the kernels were checked against that file |
+| A build with no Rust toolchain | `No Rust toolchain (rustc and rust-src 1.100.1) at ...: run tests/install_rust.sh, or set LLK_RUST_ROOT. LLK_EXTRA_DEFINES=LLK_NO_RUST builds the C++ tests alone.` | `rust_kernels.py`: a Blackhole build of a test written in Rust does not fall back to the C++ test by itself |
 | The identifier `NUMER` <!-- codespell:ignore numer,inout --> | `FIXED:` and the commit fails | The repository's codespell hook runs with `-w` and rewrote it to `NUMBER` in the source. It also flags Rust's `inout`. Identifiers are named around it |
 
 ### Accepted without complaint
 
-- `riscv-tt-elf-g++` and GNU as take LLVM's RISC-V assembly inside a top-level asm block as it is, the Tensix
-  instruction words included (they are `.4byte` data to both compilers). With LLVM's own stack-note directive left
-  in, GNU as warns twice and goes on.
+- GNU ld links LLVM's RISC-V objects with GCC's as they are, the Tensix instruction words included (they are
+  `.4byte` data to both compilers), with no warning. The two compilers' attribute sections merge: an ELF with a
+  Rust library in it reports version 2.1 of the base instruction set where a C++ one reports 2.0, and the same
+  extensions.
+- `riscv-tt-elf-g++` and GNU as also take LLVM's RISC-V assembly inside a C++ top-level asm block, which is how the
+  first build brought the Rust in. With LLVM's own stack-note directive left in, GNU as warns twice and goes on.
 - Charon reads the test crates (finding 7).
 
 ## Verification
 
-Everything below was run on 2026-12-24 with the sources as they are here; the generated `.inc` files of a clean
-build are byte-identical to the ones that ran.
+The table below was run on 2026-12-24, on the kernels as they are here and the first build, which compiled the
+crates ahead of pytest and brought them into the C++ sources as assembly.
+[The build in the harness](#the-build-in-the-harness) is what was run again when the build moved.
 
 | Check | Result |
 |---|---|
@@ -538,8 +582,8 @@ launch. It does not show timing: the threads are emulated one at a time. Where t
 instructions through different paths (a word placed in the code stream in C++, written to the instruction buffer
 at run time in Rust), the comparison sees no difference and the timing on the card can differ.
 
-Two more checks were made on the first port, and the C++ halves of the two `.cpp` test sources have changed since
-only in which launches take the Rust path:
+Two more checks were made on the first port, when the Rust and the C++ test shared one source file (the C++ tests
+are now main's files, unchanged):
 
 - An `LLK_NO_RUST` build loads the same bytes as the original C++ test: all 1629 ELFs of the SFPU test, and 180
   of 183 of the datacopy test, the other three being the one profiler variant (finding 27).
@@ -547,6 +591,30 @@ only in which launches take the Rust path:
 
 Not repeated for this state: the accuracy test (`accuracy/test_sfpu_accuracy.py`), which passed for Hardsigmoid on
 the first port.
+
+### The build in the harness
+
+Run on 2026-12-31, after the build moved into the harness and the Rust tests got their own drivers, against the
+ELFs of the build before it (same kernels, same card):
+
+| Check | Result |
+|---|---|
+| `test_eltwise_unary_datacopy.py` on a Blackhole card | 1205 passed |
+| `test_eltwise_unary_sfpu.py` on the card | 2465 passed, 3 expected failures, 688 skipped, 0 failed |
+| Launches that run the Rust code on all three threads | Datacopy test: 1207 of 1207. SFPU test: 2468 of 2468 |
+| Tensix instructions and register accesses against the earlier build, raw | 0 of 1207 and 0 of 2468 launches differ, on all three threads |
+| Section sizes of the ELFs against the earlier build | Datacopy test: equal in all 183, but for 9 bytes of profiler metadata in the three of the profiler variant (the driver's longer file name). SFPU test: 4 bytes less code in each of the 1629 (the function that held the assembly), all else equal |
+| The C++ tests | `sources/eltwise_unary_datacopy_test.cpp` and `sources/eltwise_unary_sfpu_test.cpp` are the files of main at `54d2f9e17c4`, byte for byte |
+| A planted bug with no step between the edit and pytest | `relu_max`'s `SFPSWAP` operands exchanged: all 70 ReluMax tests fail on the card and the 53 Hardsigmoid ones pass; restored, all 123 pass |
+| A change to comments only | Every one of the 116 objects is byte-identical, under a new library name |
+| Another install of the pinned toolchain (`tests/install_rust.sh` into an empty directory) | All 116 libraries byte-identical |
+| `LLK_EXTRA_DEFINES=LLK_NO_RUST`, datacopy test | Compiles, no Rust symbol in the ELFs, and Rust is not looked for |
+| Wormhole compile-only builds of both tests | Compile, no Rust symbol in their 99 and 1692 ELFs |
+| The harness's object cache (`LLK_OBJ_CACHE`) | A datacopy variant built through it links the Rust library on all three threads |
+| Host-only suite (`tests/run_hardware_free.sh`) | As before: passes but for the wheel test that needs pip |
+| `build.sh --check` | Clean |
+
+Not run in this state: perf, profiler and coverage builds, a gathering build, and the accuracy test.
 
 ## What still needs to be done
 
@@ -585,16 +653,19 @@ Not covered yet:
 
 Before this can merge:
 
-- **CI.** The harness's build needs no Rust, but producing the `.inc` files does. Either CI gains the toolchain
-  (three tarballs and a tt-lab checkout; the build takes half a minute), or the generated `.inc` files are
-  committed. As it is, the two tests do not compile on Blackhole in CI.
-- **Harness integration.** `build.sh` runs by hand. A harness that compiled the Rust itself, and keyed its cache on
-  the result, would remove the stale-`.inc` trap.
+- **CI.** A Blackhole build of the two tests needs the Rust toolchain: `tests/install_rust.sh` in the job or in
+  its image (three tarballs and one file, 93 MB). As it is, the two tests stop on Blackhole in CI with the message
+  that names the script.
+- **The harness outside a checkout.** `rust_kernels.py` reads the kernels, the config register header and
+  `tests/rust-version` by their places in the tt-metal tree, and writes two source files the kernels mount by
+  path into `tt_llk_blackhole/rust/_out/` (`isa.rs` and the config register fields). The harness installed as a
+  wheel, or a read-only tree, is not covered.
 - **Where the instruction structs live.** `isa.rs` belongs to tt-lab, which takes no pull requests (its
   `CONTRIBUTING.md`). The 35 LLK structs are here, in a second file. Either tt-lab's file grows them, or the LLK
   keeps its own complete file and stops depending on tt-lab's.
-- **Checkout or copy.** The build reads `isa.rs`, `make.py` and `rustfmt.toml` from a tt-lab checkout at a pinned
-  commit. Copying them into tt-metal removes the second repository from the build (both are Apache-2.0; `make.py`
-  is MIT).
-- **The hybrid test sources.** The two `.cpp` files carry both tests so that the C++ reference stays one define
-  away. A merged version may want separate Rust tests instead.
+- **Fetch or copy.** The build reads `isa.rs` as tt-lab has it at a pinned commit: `install_rust.sh` fetches
+  that one file. Copying it into tt-metal removes the second repository from the build (both are Apache-2.0).
+- **The drivers.** A Rust test still has a C++ file: it reads the variant's constants from `build.h`, which is
+  C++, and holds the harness's perf zones, which are C++ macros. The SFPU one also includes the C++ test for the
+  builds the Rust test does not cover. A test with no C++ at all needs the harness to give the crate the variant's
+  constants directly.

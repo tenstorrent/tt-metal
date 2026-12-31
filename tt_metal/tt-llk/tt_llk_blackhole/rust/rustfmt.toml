@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-# tt-lab's settings (its rustfmt.toml), here for editors: `build.sh --check` formats with tt-lab's own file.
+# tt-lab's settings (its rustfmt.toml): what `build.sh --check` holds the Rust to, and what an editor formats with.
 
 edition = "2024"
 max_width = 120

@@ -37,7 +37,7 @@ from ttexalens.tt_exalens_lib import (
 
 from . import device as device_module
 from . import golden_generators as golden_generators_module
-from . import toolchain
+from . import rust_kernels, toolchain
 from .chip_architecture import (
     ChipArchitecture,
     get_chip_architecture,
@@ -1548,8 +1548,8 @@ class TestConfig:
             return ""
         return '#include "barrier.h"\n'
 
-    def _kernel_source_include(self) -> str:
-        """C++ snippet that pulls in this variant's driver.
+    def _kernel_source_include(self, source: str | None = None) -> str:
+        """C++ snippet that pulls in this variant's driver, or ``source`` in its place.
 
         Relative names keep the historical ``#include <sources/foo.cpp>`` form
         (resolved from ``tests/``). Absolute paths are quote-included so an
@@ -1559,7 +1559,7 @@ class TestConfig:
         (the fuser) assign ``test_name`` later and leave ``test_source_path``
         empty — fall back to ``test_name`` so ``#include <>`` is never emitted.
         """
-        source = str(self.test_source_path or self.test_name)
+        source = source or str(self.test_source_path or self.test_name)
         if os.path.isabs(source):
             TestConfig._reject_unsafe_cpp_include_path(source)
             return f'#include "{source}"\n'
@@ -2130,8 +2130,9 @@ class TestConfig:
                 source,
             )
             os.replace(partial, obj)
+        # What follows the unit on the command line: the libraries, a Rust test's among them, and the output.
         run_shell_command(
-            head + [str(obj), "-lc", "-lgcc", "-o", compile_command[-1]],
+            head + [str(obj)] + compile_command[compile_command.index("-") + 1 :],
             TestConfig.TESTS_WORKING_DIR,
         )
 
@@ -2433,6 +2434,20 @@ class TestConfig:
             return []
         return ["-include", header]
 
+    def _rust_builds(self, build_h: str):
+        """The Rust test that stands in for this variant's C++ one, and its builds by TRISC, or None.
+
+        Blackhole only: the kernels the crates are written on are tt_llk_blackhole/rust.
+        """
+        if (
+            TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE
+            or rust_kernels.disabled()
+        ):
+            return None
+        return rust_kernels.variant_builds(
+            TestConfig.LLK_ROOT, str(self.test_source_path or self.test_name), build_h
+        )
+
     def build_elfs(self):
         # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
         if TestConfig.HASH_ONLY:
@@ -2487,6 +2502,11 @@ class TestConfig:
                 self._extra_src_include_flag_lists()
             )
 
+            build_h = VARIANT_DIR / "build.h"
+            rust_builds = self._rust_builds(
+                build_h.read_text() if build_h.is_file() else ""
+            )
+
             def build_kernel_part(name: str):
                 # COMPILE_FOR_TRISC is the single source of truth for the compute thread id on every
                 # arch (unpack=0/math=1/pack=2/sfpu=3). Quasar also gets -DLLK_TRISC_<NAME> below, but the
@@ -2497,6 +2517,25 @@ class TestConfig:
 
                 if not self.compile_time_formats:
                     optional_kernel_flags += " -DRUNTIME_FORMATS"
+
+                # A test written in Rust: its own driver is compiled in place of the C++ test, and this TRISC's
+                # build of its crate, a static library, follows the unit in the link, so the linker takes it when
+                # the driver calls into it. `-x none`: it is not C++.
+                rust_driver, rust_library = None, []
+                if rust_builds is not None:
+                    rust_test, rust_envs = rust_builds
+                    rust_driver = rust_test.driver
+                    rust_library = [
+                        "-x",
+                        "none",
+                        str(
+                            rust_kernels.builder(
+                                TestConfig.LLK_ROOT,
+                                TestConfig.ARTEFACTS_DIR / "rust",
+                                TestConfig.TOOL_PATH,
+                            ).library(rust_test, name, rust_envs[name])
+                        ),
+                    ]
 
                 # Only TRISC0 has the vector unit on Quasar. The flag is after
                 # ARCH_COMPUTE so it overrides the march implied by -mcpu.
@@ -2595,18 +2634,25 @@ class TestConfig:
                     ),
                     # -lgcc pulls in libgcc soft-float/integer helpers (e.g. __mulsf3)
                     # that -nostdlib drops; only referenced helpers are linked.
-                    ["-x", "c++", "-", "-lc", "-lgcc", "-o"],
+                    ["-x", "c++", "-"],
+                    rust_library,
+                    ["-lc", "-lgcc", "-o"],
                     [str(VARIANT_ELF_DIR / f"{name}.elf")],
                 )
 
                 logger.trace(" ".join(shlex.quote(part) for part in compile_command))
 
+                source_include = (
+                    f"#include  <{rust_driver}>\n"
+                    if rust_driver
+                    else self._kernel_source_include()
+                )
                 self._compile_kernel_part(
                     name,
                     compile_command,
                     (
                         f"{self._barrier_reservation_include()}"
-                        f"{self._kernel_source_include()}#include  <trisc.cpp>\n"
+                        f"{source_include}#include  <trisc.cpp>\n"
                     ),
                 )
 

@@ -15,11 +15,12 @@
 //!
 //! A test crate mounts this file as its module `llk` (`#[path = ".../rust/src/lib.rs"] #[macro_use] mod llk;`: the
 //! kernels and the macros name each other as `crate::llk::..`), names the unsafe layer at its root as tt-lab's
-//! isa.rs does (`use llk::helpers::hw;`: that file's `crate::hw`), and is built by build.sh, which runs tt-lab's
-//! make.py on rules.py. helpers/hw.rs is the only file with `unsafe`.
+//! isa.rs does (`use llk::helpers::hw;`: that file's `crate::hw`), and is built by the test harness
+//! (tests/python_tests/helpers/rust_kernels.py), which links it into the test's ELFs. helpers/hw.rs is the only
+//! file with `unsafe`.
 //!
 //! What the C++ kernels take as template arguments (Dst sync mode, FP32 Dst, unpack to Dst, pack mode) are run-time
-//! arguments here: a test is compiled once, before its variants are known.
+//! arguments here: one build of a test serves all its variants.
 
 // A library: each test and each thread uses its part.
 #![allow(dead_code, unused_macros)]

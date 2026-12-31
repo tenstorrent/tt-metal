@@ -5,10 +5,12 @@
 //! The unary datacopy test: tiles go from L1 through the unpacker, the copy to Dst and the packer back to L1, with
 //! or without a tilize on the way. python_tests/test_eltwise_unary_datacopy.py drives it and checks the result.
 //!
-//! This crate is the test's three kernels, one per TRISC; tt_llk_blackhole/rust/build.sh compiles it once for each
-//! (`cfg(trisc)`). The harness builds sources/eltwise_unary_datacopy_test.cpp, which takes the variant's
-//! configuration from the harness's generated headers, hands it over as a `Config`, and calls `init`, `tile_loop` and
-//! `uninit` below from the harness's `run_kernel`, inside its perf zones.
+//! This crate is the test's three kernels, one per TRISC; the harness compiles it once for each (`cfg(trisc)`,
+//! python_tests/helpers/rust_kernels.py) and links each build with the driver beside this file,
+//! eltwise_unary_datacopy_test.cpp, which takes the variant's configuration from the harness's generated headers,
+//! hands it over as a `Config`, and calls `init`, `tile_loop` and `uninit` below from the harness's `run_kernel`,
+//! inside its perf zones. The C++ test this one stands in for on Blackhole is the file of that name one
+//! directory up.
 #![no_std]
 #![deny(unsafe_code)] // allowed only in the LLK's hw.rs, the test helpers' calls into C++, and here for the names C++ calls
 
@@ -343,7 +345,7 @@ pub extern "C" fn llk_rs_datacopy_uninit(config: &Config) {
     kernel::uninit(config);
 }
 
-// The kernels have no panic path (build.sh checks); this only satisfies the language.
+// The kernels have no panic path (the build checks); this only satisfies the language.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     llk::helpers::hw::assert_failed()

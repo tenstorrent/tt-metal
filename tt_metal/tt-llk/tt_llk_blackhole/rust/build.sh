@@ -3,60 +3,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Compiles the LLK tests written in Rust into something the LLK test harness's C++ build can take in.
+# Compiles the LLK tests written in Rust without running them: the quick check after an edit.
 #
-# The harness builds every test with one riscv-tt-elf-g++ command per TRISC, from the test's .cpp file. A Rust test
-# keeps a small .cpp of that name which hands the variant's configuration to the Rust code and includes the files
-# this script writes: the Rust crate compiled to RISC-V assembly, one file per TRISC, wrapped as a C++ top-level
-# asm block. So the harness needs no Rust toolchain and no change, but this script must run before pytest whenever
-# the Rust sources change.
-#
-#   build.sh            every test of rules.py
+#   build.sh            every test crate, for every TRISC and every SFPU operation
 #   build.sh --check    the Rust's formatting
 #
-# The SFPU test's math thread is built once per ported operation: the operations are the files of
-# tests/sources/rust/sfpu_ops, one per SfpuType enumerator.
-#
-# It needs two things, both public:
-#
-# - tt-lab (https://github.com/tenstorrent/tt-lab) at the commit rules.py names: its make.py runs the build
-#   (rules.py), its src/fw/isa.rs is the kernels' instruction encodings, and its rustfmt.toml is the formatting. It
-#   is looked for at TT_LAB_PATH, else at ~/tt-lab, else beside the tt-metal checkout.
-# - Rust 1.100.1 as tt-lab's README installs it (rustc, rust-src and, for --check, rustfmt, unpacked from Rust's own
-#   tarballs), at ~/rust-1.100.1 or RUST_PATH. No cargo: core is built from rust-src for the TRISC target
-#   (riscv32im-tt-bh-trisc-none-elf.json).
-#
-# The build's files are in _out/ here; the .inc files are then copied to gen/ beside the crate roots.
+# pytest needs neither: the test harness compiles the crates a run uses by itself and links them into the tests'
+# ELFs (tests/python_tests/helpers/rust_kernels.py, which is also what this script runs). The toolchain is the one
+# tests/rust-version pins; tests/install_rust.sh installs it. The libraries go to _out/build/ here.
 
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-tests_dir=$here/../../tests/sources/rust
-tt_lab=${TT_LAB_PATH:-$HOME/tt-lab}
-if [[ -z ${TT_LAB_PATH:-} && ! -d $tt_lab ]]; then
-    tt_lab=$(cd "$here/../../../../.." && pwd)/tt-lab
-fi
-rust_path=${RUST_PATH:-$HOME/rust-1.100.1}
-
-[[ -f $tt_lab/make.py && -f $tt_lab/src/fw/isa.rs ]] || {
-    echo "build.sh: no tt-lab checkout at $tt_lab: git clone https://github.com/tenstorrent/tt-lab, or set TT_LAB_PATH" >&2
-    exit 1
-}
-[[ -x $rust_path/bin/rustc && -d $rust_path/lib/rustlib/src/rust/library/core ]] || {
-    echo "build.sh: no rustc and rust-src under $rust_path: see tt-lab's README (Build), or set RUST_PATH" >&2
-    exit 1
-}
-
-target=:build
-[[ ${1:-} == --check ]] && target=:check
-sfpu_ops=$(cd "$tests_dir/sfpu_ops" && ls ./*.rs | sed 's|^\./||; s|\.rs$||' | paste -sd, -)
-
-cd "$here"
-python3 "$tt_lab/make.py" --env "TT_LAB_PATH=$tt_lab" --env "RUST_PATH=$rust_path" --env "SFPU_OPS=$sfpu_ops" "$target"
-
-[[ $target == :check ]] && exit 0
-mkdir -p "$tests_dir/gen"
-for inc in _out/tests/*.inc; do
-    cmp -s "$inc" "$tests_dir/gen/$(basename "$inc")" || cp "$inc" "$tests_dir/gen/"
-done
-echo "build.sh: tests/sources/rust/gen/ is up to date"
+exec python3 "$here/../../tests/python_tests/helpers/rust_kernels.py" "$@"
