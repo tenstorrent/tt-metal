@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: Use to debug compilation or runtime errors in LLK kernels. Infers architecture and kernel type from path, dispatches to llk-debugger.
+description: Use to debug compilation or runtime errors in LLK kernels.
 ---
 
 # Debug an LLK Kernel
@@ -14,4 +14,4 @@ This rule activates when:
 
 ## Workflow
 
-Read `.claude/skills/debug-kernel/SKILL.md` and follow it. Where it says "Agent tool", spawn `@.cursor/agents/llk-debugger.md` with the same prompt fields.
+Read `.claude/skills/debug-kernel/SKILL.md` and follow it.

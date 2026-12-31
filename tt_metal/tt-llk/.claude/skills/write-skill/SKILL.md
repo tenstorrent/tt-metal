@@ -25,7 +25,7 @@ the topic, extend the one an agent already reads while doing that task. Otherwis
 | A rule for every LLK task | `.claude/CLAUDE.md`; keep it short, because every tt-llk session loads it |
 | What the on-demand PR review (`/llk-review`) checks | `.claude/review-knowledge/`; once merged, it affects the reviews of all LLK PRs |
 | Script options and exit codes | the script's `--help`; if it has none, the skill that runs it |
-| An agent with its own tools and context | `.claude/agents/` |
+| An agent that has to work apart from the main session | `.claude/agents/`; only if a subagent told to read a skill is not enough, because a hand-off loses context |
 | A script or tool a skill runs | the skill's `scripts/`, or `.claude/scripts/` and `.claude/tools/` when shared |
 | Explanations for people | `docs/`, or a `README.md` next to the skill for using its script by hand |
 
@@ -82,8 +82,8 @@ contradict each other, ask. If nobody can answer, leave the text and report the 
 
 1. Add a row to the skill table in `.claude/CLAUDE.md`. The exception is a new race or
    hazard audit that `race-audit-all` runs: list it in that skill instead.
-2. For Cursor, add a short adapter in `.cursor/rules/` or `.cursor/agents/` only if it needs
-   its own triggers or agent dispatch. It holds the frontmatter, the triggers and "Read
+2. For Cursor, add a short adapter in `.cursor/rules/` only if it needs its own
+   triggers. It holds the frontmatter, the triggers and "Read
    `.claude/...` and follow it". Never copy content or scripts into `.cursor/`.
 3. When you rename or delete a file, search for its name with `git grep <name> -- :/`.
    Workflows and `docs/` refer to some of these files.

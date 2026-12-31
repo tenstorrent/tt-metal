@@ -34,19 +34,19 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 
 ## Skills & Agents
 
-**MANDATORY**: Before dispatching agents or taking action for the triggers below, you MUST first invoke the corresponding skill (or `Read` its `SKILL.md`) and follow the instructions inside it. Never manually dispatch sage agents without first loading the relevant skill — the skill defines the correct orchestration pattern, prompt structure, and quality checklist.
+**MANDATORY**: Before taking action for the triggers below, you MUST first invoke the corresponding skill (or `Read` its `SKILL.md`) and follow the instructions inside it.
 
 **Note:** Skills live in `.claude/skills/<name>/SKILL.md` relative to this file. Claude Code auto-discovers them when launched from inside `tt-llk/` (nested-subdirectory discovery). If the `Skill` tool doesn't list them, fall back to `Read(".claude/skills/<name>/SKILL.md")`.
 
 | Trigger | Skill | What it does |
 |---------|-------|--------------|
-| Architecture, instruction, or LLK questions | `arch-lookup` (`.claude/skills/arch-lookup/SKILL.md`) | Orchestrates sage agents in parallel, aggregates results |
+| Architecture, instruction, or LLK questions | `arch-lookup` (`.claude/skills/arch-lookup/SKILL.md`) | Picks the authoritative source per question and architecture, looks it up, compares architectures |
 | Planning, adding, changing, or reviewing anything under `tests/` | `test-development` (`.claude/skills/test-development/SKILL.md`) | Classifies the test type and architecture, inventories functional/perf coverage, and routes to the owning authoring and validation skills |
 | Creating, extending, repairing, or reviewing a functional test | `functional-test` (`.claude/skills/functional-test/SKILL.md`) | Covers new `test_*.py` + `*_test.cpp` pairs, new functions in existing modules, goldens/configs, and the required perf-coverage outcome |
-| Running tests | `run-test` (`.claude/skills/run-test/SKILL.md`) | Dispatches llk-test-runner with correct scenario flags |
-| Debugging kernel errors | `debug-kernel` (`.claude/skills/debug-kernel/SKILL.md`) | Dispatches llk-debugger with inferred arch/kernel type |
+| Running tests | `run-test` (`.claude/skills/run-test/SKILL.md`) | Runs `run_test.sh` with the right options and reads the result |
+| Debugging kernel errors | `debug-kernel` (`.claude/skills/debug-kernel/SKILL.md`) | Classifies the error, investigates by class, fixes and verifies |
 | Inspecting VCS/FSDB waves for a Quasar runtime failure | `llk-wave-debug` (`.claude/skills/llk-wave-debug/SKILL.md`) | Runs deterministic private waveform diagnosis and reports evidence (Quasar only) |
-| Porting kernels between architectures | `port-kernel` (`.claude/skills/port-kernel/SKILL.md`) | Launches source + target sages, reads test harness |
+| Porting kernels between architectures | `port-kernel` (`.claude/skills/port-kernel/SKILL.md`) | Studies source and target, reads test harness |
 | Choosing the sweep axes of a Quasar functional test | `quasar-test-coverage` (`.claude/skills/quasar-test-coverage/SKILL.md`) | Picks input dimensions (incl. dest bank switching), MX format pairs, and math fidelity so variants buy coverage; perf inherits the sweep |
 | Creating, unifying, repairing, or reviewing a perf test (any architecture) | `perf-test` (`.claude/skills/perf-test/SKILL.md`) | One kernel and one runner for functional and perf, isolates as slices of `L1_TO_L1`, dvalid accounting; per-architecture references and the shared perf facts. `quasar-perf-test` routes here |
 | Checking that sweeps line up (test vs perf, BH vs QSR) | `perf-coverage` (`.claude/skills/perf-coverage/SKILL.md`) | Runs `compare_test_and_perf.py`, classifies differences, unbundles composite axes |

@@ -98,8 +98,7 @@
 #      Silicon additionally runs llk_triage.py and tt-smi -r.
 #      See _watchdog_emu / _watchdog_silicon.
 #
-# Agents invoke this via the Bash tool with timeout: 1800000 (synchronous,
-# never run_in_background). The script blocks until completion and returns one
+# The script blocks until completion and returns one
 # of the exit codes above — the agent reads that code and decides the diagnosis
 # (PASS / compile error / test failure / ENV_ERROR / HANG) without parsing
 # internals. A HANG (exit 5) is the side-channel signal that the device or
@@ -416,7 +415,7 @@ _kill_tree() {
 }
 
 # Emit a single-line outcome marker at the very end of a phase so callers
-# (especially the llk-test-runner agent) can identify what happened by
+# (especially AI agents) can identify what happened by
 # tailing the output instead of scanning the full pytest stream. Goes to
 # stderr to stay distinct from pytest stdout.
 _emit_verdict() {

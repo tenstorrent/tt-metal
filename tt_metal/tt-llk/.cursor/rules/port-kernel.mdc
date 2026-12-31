@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: Use when porting an LLK kernel between architectures (WH ↔ BH ↔ QSR). Launches source + target sages in parallel and reads the test harness for the API contract.
+description: Use when porting an LLK kernel between architectures (WH ↔ BH ↔ QSR).
 ---
 
 # Port an LLK Kernel Between Architectures
@@ -16,4 +16,4 @@ port eltwise_binary from wormhole to blackhole
 
 ## Workflow
 
-Read `.claude/skills/port-kernel/SKILL.md` and follow it. Where it says "Agent tool", launch the source and target sages via `@.cursor/agents/sage-{arch}.md`, in parallel, in a single message with two tool calls.
+Read `.claude/skills/port-kernel/SKILL.md` and follow it.

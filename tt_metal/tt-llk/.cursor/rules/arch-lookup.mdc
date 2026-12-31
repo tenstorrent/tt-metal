@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: Use for Tensix architecture, instruction, or LLK implementation questions. Orchestrates sage agents (WH/BH/QSR) in parallel.
+description: Use for Tensix architecture, instruction, or LLK implementation questions.
 ---
 
 # Architecture Documentation Lookup
@@ -18,57 +18,4 @@ This rule activates when the user asks about:
 
 ## Workflow
 
-Read `.claude/skills/arch-lookup/SKILL.md` and follow it; it defines question classification, prompt construction, aggregation and the quality checklist. In Cursor:
-
-- Agents CANNOT call other agents. YOU (the master chat) are the orchestrator.
-- Where the skill says "Agent tool", launch `@.cursor/agents/sage-wormhole.md`, `@.cursor/agents/sage-blackhole.md` and `@.cursor/agents/sage-quasar.md` as needed, in parallel, in a SINGLE message with multiple tool calls.
-
-## Response Template
-
-```markdown
-## [Question Topic]
-
-### Summary
-[Direct answer in 2-3 sentences. State which architectures were analyzed.]
-
-### Hardware Rationale
-[The hardware constraints that drove this implementation]
-
-### Default Path vs Variants (if applicable)
-**Default behavior**: [Baseline case]
-**Variants**: [How each mode modifies the default]
-
-### Detailed Explanation
-[Combined explanation from sage findings]
-
-### Architecture Details
-
-#### Wormhole B0
-[Findings from sage-wormhole]
-
-#### Blackhole
-[Findings from sage-blackhole]
-
-#### Quasar
-[Findings from sage-quasar]
-
-### Edge Cases & Constraints
-- [Hardware limitations]
-- [Data format gotchas]
-
-### Code References
-| Architecture | File | Key Function |
-|--------------|------|--------------|
-| Wormhole B0 | `path/file.h:123` | `function_name()` |
-
-### Related Topics
-- [Related concepts]
-```
-
-## Forbidden Actions
-
-- NEVER launch more than 3 sage agents at once
-- NEVER explain code without hardware constraints
-- NEVER describe default as a variant
-- NEVER omit architecture-specific differences
-- NEVER guess instruction behavior without ISA documentation
+Read `.claude/skills/arch-lookup/SKILL.md` and follow it.
