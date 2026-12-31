@@ -316,8 +316,8 @@ ALWI void mul_unary_int32_tile_init() {
  * Out of place; pass the same index for output and input to operate in place.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine. Wormhole and Blackhole only.
- * Requires binop_with_scalar_tile_init, or mul_unary_int32_tile_init for Mul on Int32 or UInt32. Call it again after an
- * op that changes the SFPU config or the Dest counters.
+ * Requires binop_with_scalar_tile_init with the same mode and format. Call it again after an op that changes the SFPU
+ * config, the Dest counters or the programmable constants.
  * Each face is processed in whole groups of 4 rows and 16 columns; one column wide skips the last group's odd columns.
  * PaddingAgnostic::No therefore needs faces 16 columns wide and a multiple of 4 rows high.
  *
@@ -345,14 +345,19 @@ ALWI void binop_with_scalar_tile(uint32_t output, uint32_t input, uint32_t scala
 #endif  // !ARCH_QUASAR
 
 /**
- * Please refer to documentation for any_init.
+ * Please refer to documentation for any_init. Outside Quasar it takes the mode and format binop_with_scalar_tile is
+ * called with. The defaults cover every mode and format except Mul on Int32 or UInt32, which reads constants on
+ * Wormhole.
  */
-ALWI void binop_with_scalar_tile_init() {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(unused));
+ALWI void binop_with_scalar_tile_init() { MATH(SFPU_UNARY_INIT(unused)); }
 #else
-    MATH((llk::sfpu::BinopScalar::init()));
-#endif
+template <
+    llk::sfpu::BinopScalarMode mode = llk::sfpu::BinopScalarMode::Add,
+    DataFormat format = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b>
+ALWI void binop_with_scalar_tile_init() {
+    MATH((llk::sfpu::BinopScalar::init<mode, format>()));
 }
+#endif
 
 }  // namespace ckernel
