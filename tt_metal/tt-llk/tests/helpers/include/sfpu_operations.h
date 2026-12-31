@@ -247,6 +247,9 @@
     X(SQRT_BW, sqrt)                 \
     X(SQUARE_BW, square)             \
     X(TANH_BW, tanh)
+#elif defined(ARCH_WORMHOLE)
+// elu_bw_tile's kernel, which the binary SFPU tests also run on Wormhole.
+#include "llk_sfpu/ckernel_sfpu_elu_bw_bf16.h"
 #endif
 
 // Test-only SFPU loop/adapter wrappers (calculate_sqrt_custom, calculate_expm1_cw,
@@ -2048,6 +2051,12 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
             init_erf_bw_bf16();
         }
     }
+#elif defined(ARCH_WORMHOLE)
+    else if constexpr (BINOP == BinaryOp::ELU_BW)
+    {
+        // elu_bw_tile_init.
+        SFPU_UNARY_INIT(unused);
+    }
 #endif
     else if constexpr (BINOP == BinaryOp::LCM)
     {
@@ -2605,6 +2614,14 @@ void call_binary_sfpu_operation(
             dst_index_in1,
             dst_index_out,
             vector_mode);
+    }
+#elif defined(ARCH_WORMHOLE)
+    else if constexpr (BINOP == BinaryOp::ELU_BW)
+    {
+        // elu_bw_tile(idst), as on Blackhole above.
+        static_assert(!DST_ACCUM_MODE, "The fused backward kernels evaluate a BF16 Dest");
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "bw: x at in0, grad at in0 + 1, result in place");
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_elu_bw_bf16, (32 /*ITERATIONS*/), dst_index_in0, VectorMode::None);
     }
 #endif
     else if constexpr (BINOP == BinaryOp::LCM)
