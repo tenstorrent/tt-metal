@@ -475,7 +475,7 @@ def _make_rising_logit_qkv(H: int, seq_len: int, D: int, *, rise: float, seed: i
 
 
 @run_for_blackhole()
-@pytest.mark.parametrize("rise", [8.0, 24.0], ids=["rise8", "rise24"])
+@pytest.mark.parametrize("rise", [8.0, 60.0, 96.0], ids=["rise8", "rise60", "rise96"])
 @pytest.mark.parametrize("tau", [-1e4, 1.0], ids=["keep_all", "tau1"])
 def test_sol_sdpa_rising_logits(device, rise, tau):
     """Lossless accuracy when later exact key blocks raise the row max by far more than the lazy-rescale threshold
