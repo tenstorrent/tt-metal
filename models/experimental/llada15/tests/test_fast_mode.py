@@ -135,17 +135,24 @@ def test_threshold_above_one_is_reference(mesh_device):
             assert pipeline.forwards < GEN_LENGTH and MASK_TOKEN_ID not in quick
             assert pipeline.generate(ids, block_length=block_length) == expected
 
-        # Threshold 0 writes all 256 predictions in one step. With the prompt's keys and values just stored from the
-        # same input, a step over the generated positions alone must predict what the full step does.
-        def first_step(step):
-            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
-            pipeline.fast_step(step, prompt_refresh=2)
-            return pipeline._read_ids(pipeline.fast_sampler)
+        # Threshold 0 writes every prediction in one step. With the prompt's keys and values just stored from the same
+        # input, a step over the generated positions alone must predict what the full step does. Half of the answer is
+        # masked, as in the spec's forward check: on an empty answer, near-ties at confidence 0.1 flip with rounding.
+        half = torch.tensor(expected)
+        masked = torch.randperm(GEN_LENGTH, generator=torch.Generator().manual_seed(0))[: GEN_LENGTH // 2]
+        half[masked] = MASK_TOKEN_ID
 
-        full, short = first_step(0), first_step(1)
-        same = sum(a == b for a, b in zip(full, short))
-        logger.info(f"short step against full step: {same}/{GEN_LENGTH} predictions equal")
-        assert same >= 0.99 * GEN_LENGTH  # the spec's top-1 bar for a forward
+        def predict(step):
+            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
+            sampler = pipeline.fast_sampler
+            ttnn.copy_host_to_device_tensor(sampler._host_tensor(half), sampler.tokens)
+            pipeline.fast_step(step, prompt_refresh=2)
+            return torch.tensor(pipeline._read_ids(sampler))[masked]
+
+        full, short = predict(0), predict(1)
+        same = (full == short).sum().item()
+        logger.info(f"short step against full step: {same}/{len(masked)} predictions equal")
+        assert same >= 0.99 * len(masked)  # the spec's top-1 bar for a forward
         reused = pipeline.generate(ids, block_length=32, fast=FastMode(threshold=0.9, prompt_refresh=8))
         assert MASK_TOKEN_ID not in reused
         assert pipeline.generate(ids, block_length=32) == expected

@@ -31,4 +31,4 @@ class PromptKV:
                 _, heads, _, width = new.shape
                 ttnn.copy(ttnn.slice(new, [0, 0, 0, 0], [1, heads, self._prompt_length, width]), stored)
             return k, v
-        return tuple(ttnn.concat([stored, new], dim=2) for new, stored in zip((k, v), self._stored))
+        return tuple(ttnn.concat([stored, new], dim=2, memory_config=ttnn.L1_MEMORY_CONFIG) for new, stored in zip((k, v), self._stored))

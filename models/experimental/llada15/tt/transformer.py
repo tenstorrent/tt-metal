@@ -33,6 +33,7 @@ MATMUL_FIDELITY = ttnn.MathFidelity.HiFi3
 SDPA_FIDELITY = ttnn.MathFidelity.HiFi4
 
 # (rows, in, out) per chip on a 1x4 mesh with 768 tokens: qkv_proj, attn_out, up_gate, ff_out. Swept on a P300.
+# 256 rows: the fast mode's short step, which runs the generated positions only.
 register_matmul_configs(
     {
         "11x10": {
@@ -40,6 +41,10 @@ register_matmul_configs(
             (768, 1024, 4096): (3, 2, 6, (3, 1)),
             (768, 4096, 6144): (3, 4, 6, (3, 1)),
             (768, 3072, 4096): (3, 4, 6, (3, 1)),
+            (256, 4096, 3072): (1, 8, 6, (1, 3)),
+            (256, 1024, 4096): (1, 2, 12, (1, 4)),
+            (256, 4096, 6144): (1, 8, 6, (1, 3)),
+            (256, 3072, 4096): (1, 8, 4, (1, 4)),
             (256, 4096, 31616): (1, 4, 20, (1, 4)),  # LM head, DRAM-bound: any blocks do that fit beside L1 activations
         }
     }
@@ -51,8 +56,13 @@ REDUCE_SCATTER = {"chunks_per_sync": 16, "num_workers_per_link": 4, "num_buffers
 
 # Multiply this chip's part of the input while the other parts arrive.
 FUSED_GATHER = True
-# out width per chip: (K block, N block) on 11x8 cores, 3 rows of tiles per core
-FUSED_GATHER_BLOCKS = {3072: (4, 6), 6144: (4, 6)}
+# (rows, out width per chip): (M block, K block, N block, subblock) on 11x8 cores
+FUSED_GATHER_BLOCKS = {
+    (768, 3072): (3, 4, 6, (3, 1)),
+    (768, 6144): (3, 4, 6, (3, 1)),
+    (256, 3072): (1, 8, 6, (1, 3)),
+    (256, 6144): (1, 8, 6, (1, 3)),
+}
 
 # Finite, so that a row with every key masked cannot produce NaN.
 MASKED = -(2.0**127)
@@ -114,19 +124,19 @@ def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     out_width = layer.weight.data.padded_shape[-1]
     grid = x.device().compute_with_storage_grid_size()
     ring = ccl.get_topology(axis) == ttnn.Topology.Ring
-    swept = (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and out_width in FUSED_GATHER_BLOCKS
-    if not (FUSED_GATHER and ring and swept):
+    blocks = FUSED_GATHER_BLOCKS.get((x.shape[-2], out_width)) if (grid.x, grid.y) == (11, 10) else None
+    if not (FUSED_GATHER and ring and blocks):
         x = ccl.all_gather_persistent_buffer(
             x, dim=3, mesh_axis=axis, use_hyperparams=True, memory_config=ACTIVATION_MEMORY
         )
         return _matmul(layer, x)
-    k_block, n_block = FUSED_GATHER_BLOCKS[out_width]
+    m_block, k_block, n_block, (subblock_h, subblock_w) = blocks
     config = ttnn.MinimalMatmulConfig(
-        M_block_size=3,
+        M_block_size=m_block,
         K_block_size=k_block,
         N_block_size=n_block,
-        subblock_h=3,
-        subblock_w=1,
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
         compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),  # the gather's own cores take the other rows
     )
     return ttnn.experimental.all_gather_minimal_matmul_async(
