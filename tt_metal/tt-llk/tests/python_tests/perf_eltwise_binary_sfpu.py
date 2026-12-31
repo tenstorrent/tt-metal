@@ -510,6 +510,29 @@ def test_perf_eltwise_binary_sfpu_int(
 
 
 @pytest.mark.perf
+@skip_for_quasar
+@parametrize(
+    **_func.HARDSIGMOID_BW_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_hardsigmoid_bw(
+    perf_report,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_hardsigmoid_bw(
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
 @parametrize(
     **_func.BITWISE_SWEEP,
     **_PERF_AXES,

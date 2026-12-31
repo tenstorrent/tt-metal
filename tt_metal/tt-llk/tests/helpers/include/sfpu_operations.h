@@ -169,6 +169,9 @@
 #define SFPU_CUMSUM_COMPENSATED 0
 #endif
 
+// hardsigmoid_bw_tile's kernel: the binary SFPU tests run it on both architectures.
+#include "llk_sfpu/ckernel_sfpu_hardsigmoid_bw_bf16.h"
+
 #ifdef ARCH_BLACKHOLE
 // Fused BF16 backward kernels (<op>_bw_tile). Wormhole has its own copies, which no WH fuser
 // config reaches, so they are left out of the Wormhole build.
@@ -184,7 +187,6 @@
 #include "llk_sfpu/ckernel_sfpu_exp2_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_expm1_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_hardshrink_bw_bf16.h"
-#include "llk_sfpu/ckernel_sfpu_hardsigmoid_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_hardswish_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_hardtanh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_leaky_relu_bw_bf16.h"
@@ -223,7 +225,6 @@
     X(EXP2_BW, exp2)                 \
     X(EXPM1_BW, expm1)               \
     X(HARDSHRINK_BW, hardshrink)     \
-    X(HARDSIGMOID_BW, hardsigmoid)   \
     X(HARDSWISH_BW, hardswish)       \
     X(HARDTANH_BW, hardtanh)         \
     X(LEAKY_RELU_BW, leaky_relu)     \
@@ -2034,6 +2035,11 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // gcd_init records the per-iteration REPLAY buffer used by the binary-GCD loop.
         SFPU_BINARY_INIT_FN_NO_ARGS(add1, sfpu::calculate_sfpu_gcd_init);
     }
+    else if constexpr (BINOP == BinaryOp::HARDSIGMOID_BW)
+    {
+        // hardsigmoid_bw_tile_init.
+        SFPU_UNARY_INIT(unused);
+    }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
     {
@@ -2574,6 +2580,14 @@ void call_binary_sfpu_operation(
     {
         // int32 gcd via the binary-GCD REPLAY loop recorded in gcd_init.
         SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_gcd, (PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::HARDSIGMOID_BW)
+    {
+        // hardsigmoid_bw_tile(idst): one call per tile reads x from tile idst and grad from the tile after it,
+        // and writes grad * f'(x) over x.
+        static_assert(!DST_ACCUM_MODE, "hardsigmoid_bw_tile evaluates a BF16 Dest");
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "bw: x at in0, grad at in0 + 1, result in place");
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_hardsigmoid_bw_bf16, (32 /*ITERATIONS*/), dst_index_in0, VectorMode::None);
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (is_bw_bf16_binop(BINOP))
