@@ -95,12 +95,7 @@ def test_flat_routed_expert_pcc(device, model, chunk, requested_split, k_split):
     rows = max(c[0].shape[0] for c in calls)
     for call, (x, c_, r_, _, spans) in enumerate(calls):
         x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
-        y = op(
-            _rm(x, ttnn.bfloat16, device),
-            _rm(c_, ttnn.uint32, device),
-            _rm(r_, ttnn.uint32, device),
-            y_row_major=k_split > 1,
-        )
+        y = op(_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
         y = ttnn.to_torch(y).float()
         for e, (o, c) in enumerate(spans):
             if not c:

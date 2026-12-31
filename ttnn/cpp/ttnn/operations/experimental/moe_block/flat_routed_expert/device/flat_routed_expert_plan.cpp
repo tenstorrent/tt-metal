@@ -380,8 +380,8 @@ uint32_t even_down_core_load(const FlatRoutedExpertPlan& p, uint32_t free_cores)
 
 // The down projection K split of a plan whose gate/up side is set. A core's load is its tile products a row tile.
 // Automatic: the even split over the output columns stays while its busiest core has no more to do than a gate/up core
-// and each core has at least kMinSplitColumns columns; otherwise the teams that bring the busiest core down the most, then
-// the fewest cores, then the smallest team (fewer partials to exchange).
+// and each core has at least kMinSplitColumns columns; otherwise the teams that bring the busiest core down the most,
+// then the fewest cores, then the smallest team (fewer partials to exchange).
 DownProjectionKSplit choose_down_projection_k_split(
     const FlatRoutedExpertPlan& p, uint32_t requested, uint32_t free_cores) {
     if (requested == 1 || free_cores == 0) {
@@ -653,7 +653,8 @@ FlatRoutedExpertPlan make_plan(
     const DownProjectionKSplit split =
         choose_down_projection_k_split(p, cfg.layout.down_projection_k_split, free_cores);
     // A split that relays its columns takes 128 rows a sub-block in row passes: its large teams amortize their
-    // hand-offs, and each h buffer holds one small K slice only. Each pass stays within the half-sync destination limit.
+    // hand-offs, and each h buffer holds one small K slice only. Each pass stays within the half-sync destination
+    // limit.
     const bool long_blocks = split.writers < split.members && p.gate_up_row_passes &&
                              p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles;
     // Short passes feed the streaming combine earlier and leave more L1 for its rings. They also help

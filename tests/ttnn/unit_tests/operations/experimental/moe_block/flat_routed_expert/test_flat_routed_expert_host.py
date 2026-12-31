@@ -212,10 +212,10 @@ def test_flat_layout_options():
     a = moe_block_utils.FlatLayoutOptions(arena_bytes=40960)
     assert a.arena_bytes == 40960
     assert a == weights_py.flat_layout(dict(arena_bytes=40960))
-    # (arena_bytes, x_bf16, h_bf16)
-    assert list(a.key()) == [40960, 0, 0]
+    # (arena_bytes, x_bf16, h_bf16, down_projection_k_split: 0, from the shape)
+    assert list(a.key()) == [40960, 0, 0, 0]
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
-    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
+    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1, 0]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
     split = weights_py.flat_layout(a, down_projection_k_split=2)
-    assert a.down_projection_k_split == 1 and split != a and tuple(split.key()) != tuple(a.key())
+    assert a.down_projection_k_split == 0 and split != a and tuple(split.key()) != tuple(a.key())

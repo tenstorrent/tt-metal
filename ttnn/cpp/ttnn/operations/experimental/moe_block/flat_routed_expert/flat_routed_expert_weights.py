@@ -340,8 +340,8 @@ class FlatRoutedExpert:
         regions,
         token_index=None,
         x_pages_per_row=1,
-        y_row_major=False,
-        down_fp32=False,
+        y_row_major=True,
+        down_fp32=True,
         math_fidelity=0,
         output=None,
     ):

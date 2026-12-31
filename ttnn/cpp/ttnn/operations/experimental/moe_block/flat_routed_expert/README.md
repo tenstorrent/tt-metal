@@ -125,7 +125,8 @@ DOWN_PROJECTION_K_SPLIT: 2 (auto) - 16 teams x 2 cores, 7 output columns a team;
 
 The combine takes at most 32 y writers. With more down cores each member reduces one column, and half of
 them relay it to a partner that writes both. A split changes the packed down weights, so the packing keys include every
-core's first K tile and K length. It needs row-major y.
+core's first K tile and K length. It needs row-major y, the op's default; a call with tile y takes a layout with
+`down_projection_k_split` 1.
 
 ## The down weights' NoC
 
@@ -181,7 +182,7 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 |---|---|---|
 | `arena_bytes` | -1 (the L1 bank) | the arena's L1 budget a core (the MoE block: the combine's arena, when the plan does not fit it as it is) |
 | `x_bf16`, `h_bf16` | false | Use BF16 for the tilized input or intermediate. |
-| `down_projection_k_split` | 1 | Down cores in teams of this many that split the intermediate axis; 0: chosen from the shape (what the MoE block passes). |
+| `down_projection_k_split` | 0 (from the shape) | Down cores in teams of this many that split the intermediate axis; 1: no split. |
 
 ## Tests
 

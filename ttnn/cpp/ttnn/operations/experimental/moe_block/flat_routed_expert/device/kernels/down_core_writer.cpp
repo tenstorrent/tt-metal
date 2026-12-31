@@ -36,10 +36,10 @@
 //     = local_experts
 // RT: 0 h_all address, 1 predecessor xy (0: head), 2 successor xy (0: tail), 3 coordinator xy, 4 is coordinator,
 //     5 N_GU, 6 y DRAM address, 7 first y tile column, 8 address of the coordinator's per-down-core done words, 9 this
-//     core's index, 10.. the expert_schedule.hpp args, then (with the K split) the team args from team_arg_base, then the
-//     down weights' address, bank pattern and region offset from down_weight_arg_base. Common
-//     args: the N_GU gate/up core xy. "go" is released on the minimum of the done words (a summed count would let fast
-//     down cores stand in for a slow one); the coordinator zeroes them again at the end.
+//     core's index, 10.. the expert_schedule.hpp args, then (with the K split) the team args from team_arg_base, then
+//     the down weights' address, bank pattern and region offset from down_weight_arg_base. Common args: the N_GU
+//     gate/up core xy. "go" is released on the minimum of the done words (a summed count would let fast down cores
+//     stand in for a slow one); the coordinator zeroes them again at the end.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -53,8 +53,8 @@
 constexpr uint8_t h_vc = 0;
 
 void kernel_main() {
-    // The reads' transaction id is sticky across programs, and an earlier op may have left one set. If it is one of the h
-    // chain's ids (1..3), a forwarded h piece only counts as delivered once the weight read in flight has landed too:
+    // The reads' transaction id is sticky across programs, and an earlier op may have left one set. If it is one of the
+    // h chain's ids (1..3), a forwarded h piece only counts as delivered once the weight read in flight has landed too:
     // K3 at 10K was 11-20% slower that way.
     noc_async_read_set_trid(0);
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -155,8 +155,7 @@ void kernel_main() {
     };
     bool y_pending = false;
     while (out_done < num_v || done_sent < num_v || (sxy_e && h_fwd < num_v * h_pieces) ||
-           (is_coord && go_sent + 1 < num_v) || (relays && !team.relay_done()) ||
-           weight_block < weight_blocks) {
+           (is_coord && go_sent + 1 < num_v) || (relays && !team.relay_done()) || weight_block < weight_blocks) {
         invalidate_l1_cache();
         poll_weights();
         if constexpr (relays) {

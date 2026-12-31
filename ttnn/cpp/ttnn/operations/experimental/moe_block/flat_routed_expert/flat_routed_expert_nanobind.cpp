@@ -110,8 +110,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
-            down_projection_k_split (int): down cores in teams of this many that split the intermediate axis (1: none, the
-                default; 0: the plan's choice from the shape). Changes the packed weights; needs row-major y.
+            down_projection_k_split (int): down cores in teams of this many that split the intermediate axis (0, the default:
+                the plan's choice from the shape; 1: none). Changes the packed weights; a split needs row-major y.
     )doc")
         .def(
             "__init__",
@@ -130,7 +130,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
-            nb::arg("down_projection_k_split") = 1)
+            nb::arg("down_projection_k_split") = FlatLayoutOptions::kAutoDownProjectionKSplit)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
@@ -227,15 +227,16 @@ void bind_flat_routed_expert(nb::module_& mod) {
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.
             x_pages_per_row (int): x stores each token row as this many consecutive pages.
-            y_row_major (bool): y as row-major bf16 [rows, H], pack-untilized on the down cores.
-            down_fp32 (bool): accumulate the down projection in fp32 DEST.
+            y_row_major (bool): y as row-major bf16 [rows, H], pack-untilized on the down cores (the default; else bfp8
+                tiles, which a down projection K split cannot write).
+            down_fp32 (bool): accumulate the down projection in fp32 DEST (the default).
             math_fidelity (int): the expert matmuls' fidelity (0 LoFi: exact for bfp4 weights; 2 HiFi2 for bfp8).
             layout (FlatLayoutOptions): the layout / program choices; must match the plan the weights were laid out
                 with.
             output (ttnn.Tensor, optional): a preallocated y.
 
         Returns:
-            ttnn.Tensor: y [rows, H] bfp8 TILE (bf16 ROW_MAJOR with y_row_major), written at the active experts'
+            ttnn.Tensor: y [rows, H] bf16 ROW_MAJOR (bfp8 TILE without y_row_major), written at the active experts'
             rows.
         )doc",
         &flat_routed_expert,
@@ -253,8 +254,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("pin") = 1,
         nb::arg("token_index") = nb::none(),
         nb::arg("x_pages_per_row") = 1,
-        nb::arg("y_row_major") = false,
-        nb::arg("down_fp32") = false,
+        nb::arg("y_row_major") = true,
+        nb::arg("down_fp32") = true,
         nb::arg("math_fidelity") = 0,
         nb::arg("layout") = FlatLayoutOptions{},
         nb::arg("output") = nb::none());

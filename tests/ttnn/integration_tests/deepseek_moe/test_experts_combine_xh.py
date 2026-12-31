@@ -61,7 +61,7 @@ PARAMS = pytest.mark.parametrize(
 
 
 def _stages(mesh_device, case, h_bf16, host_weights):
-    layout = moe_block_utils.FlatLayoutOptions(h_bf16=h_bf16, down_projection_k_split=0)
+    layout = moe_block_utils.FlatLayoutOptions(h_bf16=h_bf16)
     op = BlockStages(mesh_device, case, host_weights, layout=layout)
     op.route("uniform")
     return op

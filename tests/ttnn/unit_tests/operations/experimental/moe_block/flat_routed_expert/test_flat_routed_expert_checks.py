@@ -5,10 +5,10 @@ determinism and device time, each its own test over the same cases.
 
 A case is a model config (flat_cases.MODELS: the expert shapes and activation) at a test config: the stage and chunk
 that set the chip's load (experts per chip, capacity), how the routing spreads the tokens over those experts, and the
-device time the op is expected to take there. The cases run the op as the MoE block does (BLOCK_CALL, BLOCK_LAYOUT:
-row-major y, fp32 accumulation in the down projection, the plan's own K split); a "-defaults" case runs it with the
-op's defaults (bfp8 tile y, no fp32, no split). Two things stay the op's own: x is bf16 rows (the block's packed BFP8 x
-is not in the op's Python interface) and the arena can take the whole L1 bank (the block shares it with the combine).
+device time the op is expected to take there. The cases run the op with its defaults, which are what the MoE block runs
+(row-major y, fp32 accumulation in the down projection, the plan's own K split); a "-tile_y" case takes y as bfp8 tiles.
+Two things differ from the block: x is bf16 rows (the block's packed BFP8 x is not in the op's Python interface) and
+the arena can take the whole L1 bank (the block shares it with the combine).
 
 * test_flat_expert_accuracy: every routed row against a torch reference of the bfp4-quantized weights.
 * test_flat_expert_determinism: CALLS calls on the same inputs, bit-identical on the device (op_checks.DeterminismMarker).
@@ -54,9 +54,6 @@ weights_py = _load(
 )
 
 FLAT_OPS = {"flat_routed_expert": "moe_block/flat_routed_expert/device/kernels"}
-# What the block sets (routed_experts_combine.cpp base_flat_config, and TtMoEBlockFfn's layout)
-BLOCK_CALL = dict(y_row_major=True, down_fp32=True)
-BLOCK_LAYOUT = dict(down_projection_k_split=0)
 CALLS = 10  # (determinism calls; perf: PERF_RUNS)
 PCC = 0.99
 # The op's device time (us; the median of PERF_RUNS calls) by case id, on one chip of a Blackhole Galaxy - gated there
@@ -92,7 +89,6 @@ FLAT_US = {
     "glm53_flash-8x4-5120-uniform": 342.6,
     "k27-8x4-5120-uniform": 713.7,
     "m3-8x4-5120-uniform": 356.8,
-    "glm53-8x4-5120-uniform-defaults": 440.0,
 }
 
 
@@ -167,15 +163,15 @@ class FlatCase:
     perf_margin: float = 0.05  # (over the baseline in FLAT_US)
     seed: int = 1
     marks: tuple = field(default=())
-    as_block: bool = True  # (BLOCK_CALL and BLOCK_LAYOUT; else the op's defaults)
+    tile_y: bool = False  # (y as bfp8 tiles, not row-major bf16)
 
     @property
     def id(self):
-        return f"{self.model}-{self.stage}-{self.chunk}-{self.routing}{'' if self.as_block else '-defaults'}"
+        return f"{self.model}-{self.stage}-{self.chunk}-{self.routing}{'-tile_y' if self.tile_y else ''}"
 
     @property
     def call(self):
-        return BLOCK_CALL if self.as_block else {}
+        return dict(y_row_major=False) if self.tile_y else {}
 
 
 CASES = [
@@ -206,15 +202,19 @@ CASES = [
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),
     FlatCase("m3", "8x4", 5120, "uniform"),
-    # the op's defaults: tile y
-    *(FlatCase("glm53", "8x4", 5120, r, as_block=False) for r in ("uniform", "edges")),
+    # y as tiles (accuracy / determinism only)
+    *(FlatCase("glm53", "8x4", 5120, r, tile_y=True) for r in ("uniform", "edges")),
 ]
 # (the perf test runs the uniform and hot loads; the other routings are accuracy / determinism shapes)
 PERF_ROUTINGS = ("uniform", "hot", "zipf")
 
 
 def _params(cases_, *, routings=None):
-    return [pytest.param(c, id=c.id, marks=list(c.marks)) for c in cases_ if routings is None or c.routing in routings]
+    return [
+        pytest.param(c, id=c.id, marks=list(c.marks))
+        for c in cases_
+        if routings is None or (c.routing in routings and not c.tile_y)
+    ]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -258,10 +258,8 @@ def _inputs(case):
 
 
 def _setup(case, device, layout=None):
-    """(op, device inputs, host inputs, weight sets). layout: FlatLayoutOptions fields (None: the case's)."""
+    """(op, device inputs, host inputs, weight sets). layout: FlatLayoutOptions fields (None: the defaults)."""
     md = cases.MODELS[case.model]
-    if layout is None and case.as_block:
-        layout = BLOCK_LAYOUT
     x, c_, r_, gids, spans = _inputs(case)
     wsets = cases.weight_sets(md["H"], md["I"])
     op = weights_py.FlatRoutedExpert(
@@ -403,7 +401,7 @@ def test_flat_expert_short_x_ring(device):
     current plan reaches: the cap only applies to loads of 24+ blocks (GLM-5.3), whose rings are at least 16. A small
     arena gives such a plan; accuracy, within the timeout, checks it."""
     _skip_unless_supported(device)
-    case = FlatCase("glm53", "4x4", 10240, "uniform", as_block=False)
+    case = FlatCase("glm53", "4x4", 10240, "uniform")
     md = cases.MODELS[case.model]
     _, _, _, gids, spans = _inputs(case)
     tried = []
@@ -436,7 +434,7 @@ def test_flat_expert_stream_ring(device):
     passes, M3 at shrunk arenas) and compute_sub_block_in_row_passes (H 3072, I 4096 bf8 with row passes)."""
     _skip_unless_supported(device)
     # 1. compute_sub_block with 1.5 and 1.25 stream rings (M3, 24 K blocks)
-    case = FlatCase("m3", "8x4", 5120, "uniform", as_block=False)
+    case = FlatCase("m3", "8x4", 5120, "uniform")
     md = cases.MODELS[case.model]
     _, _, _, gids, _ = _inputs(case)
     seen_ratios = set()

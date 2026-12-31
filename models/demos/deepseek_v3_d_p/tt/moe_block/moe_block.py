@@ -55,8 +55,7 @@ class MoEBlock:
     combine planner gives (moe_block_plan, which also picks the dispatch's row group);
     ``max_tokens_per_expert``: the flat routed experts' capacity (their activation is the resources' dims');
     ``layout`` / ``combine``: FlatLayoutOptions / CombineConfig (combine.accumulator_count is set to ``accumulators``).
-    Capacity defaults to max(chunk, 256), layout to FlatLayoutOptions with the plan's own down projection K split (a
-    layout given without down_projection_k_split has none) - the combine fits the flat plan into its arena (the largest
+    Capacity defaults to max(chunk, 256), layout to FlatLayoutOptions's own defaults - the combine fits the flat plan into its arena (the largest
     free L1 block less the static CBs below it; FlatLayoutOptions.arena_bytes).
 
     Row blocks: a chunk whose rows do not fit the MoE head's L1 at once runs as the head's row blocks - the head's own
@@ -89,7 +88,7 @@ class MoEBlock:
         self.sp_axis = int(resources.config.sp_axis)
         self.tp_axis = 1 - self.sp_axis
         if layout is None:
-            layout = moe_block_utils.FlatLayoutOptions(down_projection_k_split=0)  # (0: from the model's shape)
+            layout = moe_block_utils.FlatLayoutOptions()
         self.combine = combine if combine is not None else moe_block_utils.CombineConfig()
         accumulator_count = self.combine.accumulator_count
         ask = (accumulators, max_tokens_per_expert, layout)
@@ -132,9 +131,7 @@ class MoEBlock:
             max_tokens_per_expert=(
                 cap
                 if max_tokens_per_expert is None
-                else min(max_tokens_per_expert, cap)
-                if resources.config.chunk_splits > 1
-                else max_tokens_per_expert
+                else min(max_tokens_per_expert, cap) if resources.config.chunk_splits > 1 else max_tokens_per_expert
             ),
             layout=layout,
             combine=self.combine,

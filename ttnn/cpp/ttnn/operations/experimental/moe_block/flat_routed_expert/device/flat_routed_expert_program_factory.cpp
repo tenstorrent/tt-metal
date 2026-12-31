@@ -412,7 +412,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["reduce_depth"] = p.down_rs_depth;
     options["down_writes_y"] = 1;  // (the down kernels': their group's)
     options["down_writers"] = p.down_writers;
-    options["team_arg_base"] = 0;  // (with the split: where a data-movement kernel's team args start)
+    options["team_arg_base"] = 0;         // (with the split: where a data-movement kernel's team args start)
     options["down_weight_arg_base"] = 0;  // (where the down BRISC's weight args start)
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
@@ -530,7 +530,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     // row-major y (cfg.y_row_major): the down compute pack-untilizes, the writers send row segments (y_row_major.hpp)
     const bool yrm = cfg.y_row_major;
     sv.y_team_args = KS > 1 ? KS + 2 : 0;  // (a writer's team args, after its report: member, team, landing)
-    TT_FATAL(KS == 1 || yrm, "flat_routed_expert: a down projection K split needs row-major y");
+    TT_FATAL(
+        KS == 1 || yrm,
+        "flat_routed_expert: a down projection K split needs row-major y: pass y_row_major, or a layout with "
+        "down_projection_k_split 1 for tile y");
     // the row-major out CB (bf16 row tiles of PCD pages) takes what the down cores' arena holds after the out region's
     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
     // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
@@ -754,7 +757,11 @@ FlatProgramHandles add_flat_routed_expert_program(
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
                with_added(
-                   with(down_options, {{"down_columns", ow}, {"team_arg_base", KS > 1 ? relay_base : 0u}, {"down_weight_arg_base", weight_base}}),
+                   with(
+                       down_options,
+                       {{"down_columns", ow},
+                        {"team_arg_base", KS > 1 ? relay_base : 0u},
+                        {"down_weight_arg_base", weight_base}}),
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
                     {"h_all_cb", 2},
@@ -889,12 +896,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t rows = relays ? yrm_rows(pw) / MT * MT : yrm_rows(pw);
         TT_FATAL(rows >= 1, "flat_routed_expert: row-major y: no room for one {}", relays ? "sub-block" : "row tile");
         arena_cb(
-            16,
-            p.down_output_offset,
-            rows * pw * kBf16TileBytes,
-            cores,
-            tt::DataFormat::Float16_b,
-            kBf16TileBytes);
+            16, p.down_output_offset, rows * pw * kBf16TileBytes, cores, tt::DataFormat::Float16_b, kBf16TileBytes);
     };
     arena_cb(
         X_ROW_MAJOR_CB,
