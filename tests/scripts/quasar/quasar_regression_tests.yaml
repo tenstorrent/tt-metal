@@ -994,9 +994,25 @@ unit_tests_llk:
       TT_METAL_SLOW_DISPATCH_MODE: 1
       TT_METAL_LLK_ASSERTS: 1
 
-  # Unary SFPU on LLKMeshDeviceFixture, including approx, 32-bit dest, and
-  # the Int32 unary suite. On Quasar none of these ops take the arch skip.
-  - filter: "*SingleCoreSfpuCompute*"
+  # Unary SFPU on LLKMeshDeviceFixture, including 32-bit dest and the Int32
+  # unary suite. On Quasar the partial-iteration forms of the binary,
+  # copy_dest and band ops skip, since only their 8-iteration forms are ported.
+  # Every SingleCoreSfpuCompute fixture but the two approx ones is listed by
+  # name (a new fixture goes here too), since a negative pattern would turn the
+  # rest of the back2back batch into exclusions. The approx fixtures are in the
+  # next entry.
+  - filter: "SingleCoreSfpuCompute/*SfpuParameterizedFixture.*:SingleCoreSfpuCompute/*SfpuParameterized32BitDestFixture.*:SingleCoreSfpuCompute/*SfpuInt32UnaryParameterizedFixture.*:SingleCoreSfpuCompute/*SfpuEmaParameterizedFixture.*:SingleCoreSfpuCompute/*SfpuWelfordParameterizedFixture.*:SingleCoreSfpuCompute/*SfpuRandomParameterizedFixture.*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # The approx cases whose kernel differs from the precise one on Quasar. For
+  # every other op the approx and precise cases compile to the same TRISC code,
+  # because APPROX does not reach the op's Quasar SFPU kernel, so they would
+  # only repeat the entry above. Add an op here when APPROX starts to change its
+  # Quasar kernel.
+  - filter: "SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/i1_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/mish_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/polygamma_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/rdiv_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/softsign_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/reciprocal_*:SingleCoreSfpuCompute/*ApproxFixture.TensixSfpuCompute/rsqrt_*"
     config: 1x3
     back2back: true
     env:
@@ -1048,7 +1064,9 @@ unit_tests_llk:
   # Tilize / untilize on LLKMeshDeviceFixture. Exact ids so the Quasar skips
   # (UnpackTilizeA_B, PackUntilizeDstTinyTile) and the Blackhole format
   # sweeps stay out. Quasar-only untilize cases are on LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceFixture.TensixComputeUnpackTilize:LLKMeshDeviceFixture.TensixComputeFastTilize:LLKMeshDeviceFixture.TensixComputePackUntilize:LLKMeshDeviceFixture.TensixComputePackUntilizeDst:LLKMeshDeviceFixture.TensixComputeFastUntilize"
+  # TensixComputeFastTilize stays out: on Quasar fast_tilize_* calls tilize_*, so it would
+  # repeat TensixComputeUnpackTilize.
+  - filter: "LLKMeshDeviceFixture.TensixComputeUnpackTilize:LLKMeshDeviceFixture.TensixComputePackUntilize:LLKMeshDeviceFixture.TensixComputePackUntilizeDst:LLKMeshDeviceFixture.TensixComputeFastUntilize"
     config: 1x3
     back2back: true
     env:
@@ -1065,8 +1083,9 @@ unit_tests_llk:
 
   # Reduce on LLKMeshDeviceSingleCardFixture. Runs on Blackhole and Quasar,
   # including a row reduce of 16x32 tiles. MxFp4 column reduce is on
-  # LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWTinyTiles"
+  # LLKQuasarMeshDeviceSingleCardFixture. The *MathOnly variants stay out: on Quasar
+  # reduce_tile and the math-only sequence reach the same unpack and math calls.
+  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWTinyTiles"
     config: 1x3
     back2back: true
     env:
