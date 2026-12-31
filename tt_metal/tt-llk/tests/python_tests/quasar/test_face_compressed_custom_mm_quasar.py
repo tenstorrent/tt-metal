@@ -5,16 +5,18 @@
 
 Exercises _llk_unpack_face_compressed_custom_mm_ with the math of the tile version. This is the
 Quasar version of the Blackhole face_compressed_mm (test_matmul_face_compressed.py): in0
-[M, kt_dim * 32] with M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32], where every 16x16 face
-of an in1 tile has its own MX format and all-zero faces are not stored.
+[rt_dim, kt_dim] tiles of [M, 32] with M in {1, 2, 4, 8, 16, 32}, times in1
+[kt_dim * 32, ct_dim * 32], where every 16x16 face of an in1 tile has its own MX format and all-zero
+faces are not stored.
 
 The inputs, the golden, the result check and the test source are those of
 test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
-unpack kernel differ, and the sweep test puts the metadata one word into its buffer, see
-FACE_KERNEL_WORD_ALIGNED. As there, both tests run on a 16-bit and on a 32-bit Dest, each in both
-Dest sync modes, and split the K tiles over two calls of the op where kt_dim is even. The widest
-shape of the sweep is the one of the tile test whose output takes three Dest sections, run as one
-block of calls per section.
+unpack kernel differ, and the sweep tests put the metadata one word into its buffer, see
+FACE_KERNEL_WORD_ALIGNED. As there, all tests run on a 16-bit and on a 32-bit Dest, each in both
+Dest sync modes, and the sweeps split the K tiles over two calls of the op where kt_dim is even. The
+widest shape of the sweep is the one of the tile test whose output takes three Dest sections, run as
+one block of calls per section. The two in0 block tests have the [16, 32] and [32, 32] in0 tiles and
+the tile-rows of the in0 block tests there.
 """
 
 import pytest
@@ -38,10 +40,13 @@ from helpers.test_variant_parameters import COMPRESSED_MM_PER_FACE
 from quasar.test_compressed_custom_mm_quasar import (
     BFP_CODE_TO_MX,
     CALL_MODES,
+    COMPRESSED_CUSTOM_MM_DEEPSEEK_IN0_BLOCK_SWEEP,
+    COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP,
     DEEPSEEK_SHAPES,
     DEEPSEEK_STIMULI_SPEC,
     DEST_ACC_MODES,
     DEST_SYNC_MODES,
+    IN0_BLOCK_WEIGHT_ASSIGNMENTS,
     IN0_START_TILE,
     call_modes,
     run_compressed_custom_mm,
@@ -87,9 +92,9 @@ def _face_kernel(meta_offset_bytes):
     )
 
 
-# The DeepSeek test has the metadata at the start of its buffer. The sweep test has it one word in,
-# so the group loads and the tail loads of the kernel also read from an address that is not 16 B
-# aligned, for every tail length.
+# The DeepSeek tests have the metadata at the start of its buffer. The sweep test and the in0 block
+# test have it one word in, so the group loads and the tail loads of the kernel also read from an
+# address that is not 16 B aligned, for every tail length.
 FACE_KERNEL = _face_kernel(meta_offset_bytes=0)
 FACE_KERNEL_WORD_ALIGNED = _face_kernel(WORD_ALIGNED_META_OFFSET_BYTES)
 
@@ -139,7 +144,7 @@ def face_sweep_shapes(dest_acc, dest_sync):
     return sweep_shapes(dest_acc, dest_sync) + TAIL_SHAPES
 
 
-# The sweeps of the two tests, at module level as those of the tile test.
+# The sweeps of the tests, at module level as those of the tile test.
 FACE_COMPRESSED_CUSTOM_MM_SWEEP = dict(
     dest_acc=DEST_ACC_MODES,
     dest_sync=DEST_SYNC_MODES,
@@ -154,6 +159,17 @@ FACE_COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
     switch_mult=runtime(FACE_SWITCH_MULTS),
     calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
 )
+# The in0 blocks of the tile test, with its two weight mixes run on the face grid. The grid has two
+# face rows per K tile, so the zero_rows mix differs from the mixed one for every shape, also with one
+# K tile, where the tile test leaves it out.
+FACE_COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP = dict(
+    COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP,
+    weight_assignment=runtime(IN0_BLOCK_WEIGHT_ASSIGNMENTS),
+)
+# The DeepSeek in0 block test runs the sweep of the one in the tile test, at the densest of
+# FACE_SWITCH_MULTS. The formats of the faces go through the same unpack path whatever in0 is, so the
+# densities are not swept again.
+DEEPSEEK_IN0_BLOCK_SWITCH_MULT = max(FACE_SWITCH_MULTS)
 
 
 @pytest.mark.quasar
@@ -161,12 +177,12 @@ FACE_COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
 def test_face_compressed_custom_mm_quasar(
     dest_acc, dest_sync, weight_assignment, ct_kt_rows, calls
 ):
-    ct_dim, kt_dim, in0_rows = ct_kt_rows
+    ct_dim, kt_dim, in0_tile_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
         ct_dim,
         kt_dim,
-        in0_rows,
+        in0_tile_rows,
         assignment,
         dest_acc,
         dest_sync,
@@ -197,5 +213,50 @@ def test_face_compressed_custom_mm_quasar_deepseek(
         dest_sync,
         spec=DEEPSEEK_STIMULI_SPEC,
         **CALL_MODES[calls],
+        **FACE_KERNEL,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(**FACE_COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP)
+def test_face_compressed_custom_mm_quasar_in0_block(
+    dest_acc, dest_sync, ct_rt_kt_rows, weight_assignment, calls
+):
+    ct_dim, rt_dim, kt_dim, in0_tile_rows = ct_rt_kt_rows
+    assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
+    run_compressed_custom_mm(
+        ct_dim,
+        kt_dim,
+        in0_tile_rows,
+        assignment,
+        dest_acc,
+        dest_sync,
+        in0_start_tile=IN0_START_TILE,
+        rt_dim=rt_dim,
+        **CALL_MODES[calls],
+        **FACE_KERNEL_WORD_ALIGNED,
+    )
+
+
+# The DeepSeek weight grids under [32, 32] in0 tiles, in one and in two tile-rows, as in the tile test.
+@pytest.mark.quasar
+@parametrize(**COMPRESSED_CUSTOM_MM_DEEPSEEK_IN0_BLOCK_SWEEP)
+def test_face_compressed_custom_mm_quasar_deepseek_in0_block(
+    dest_acc, dest_sync, weight_grid, rt_dim
+):
+    K, N = weight_grid
+    in0_tile_rows = TILE_DIM
+    codes = generate_refined_face_assignment(
+        K, N, DEEPSEEK_T420, switch_mult=DEEPSEEK_IN0_BLOCK_SWITCH_MULT
+    )
+    run_compressed_custom_mm(
+        N // TILE_DIM,
+        K // TILE_DIM,
+        in0_tile_rows,
+        [BFP_CODE_TO_MX[code] for code in codes],
+        dest_acc,
+        dest_sync,
+        spec=DEEPSEEK_STIMULI_SPEC,
+        rt_dim=rt_dim,
         **FACE_KERNEL,
     )

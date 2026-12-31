@@ -6,6 +6,10 @@
 Both are described in tt_llk_quasar/llk_lib/experimental/llk_compressed_custom_mm_common.h, for the
 version that compresses the weights per tile and for the one that compresses them per face. The
 Blackhole counterpart, for BFP weights, is compressed_utils.py.
+
+The last three functions are for the tests of the op: the Dest rows of an output tile, how the test
+source splits an output that does not fit one Dest section, and in0 as a matrix from the L1 buffer
+it lies in.
 """
 
 import random
@@ -16,7 +20,7 @@ import torch
 from .format_config import QUASAR_DATA_FORMAT_ENUM_VALUES, DataFormat
 from .golden_generators import FACE_DIM, TILE_DIM
 from .pack import pack_mxint2, pack_mxint4, pack_mxint8
-from .tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
+from .tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM, get_tile_params
 from .tilize_untilize import tilize_block, untilize_block
 from .unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
@@ -55,6 +59,9 @@ _ASSIGNMENT_SEED = 0
 
 # The shared face of zeros is stored in the smallest format.
 _ZERO_FACE_FORMAT = DataFormat.MxInt2
+
+# A face takes its rows in Dest and never less than these, MAX_FPU_ROWS on the device.
+MIN_FACE_DEST_ROWS = 8
 
 
 # The three generators below fill a row-major rows x cols grid of units. The tile test passes the
@@ -232,3 +239,48 @@ def pack_face_compressed_in1(in1, kt_dim, ct_dim, assignment, ct_dim_per_block=N
         for face_col in range(MAX_NUM_FACES_C_DIM * c, MAX_NUM_FACES_C_DIM * (c + 1))
     ]
     return _pack_units(in1, faces, FACE_DIM, _pack_face, zero_entry, stream)
+
+
+def output_tile_dest_rows(in0_tile_rows):
+    """Dest rows of one output tile, which has the rows of an in0 tile and the 32 columns of in1.
+
+    16 rows up to [8, 32], 32 rows for [16, 32] and 64 rows for [32, 32].
+    """
+    face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
+        [in0_tile_rows, TILE_DIM]
+    )
+    return num_faces_r_dim * num_faces_c_dim * max(face_r_dim, MIN_FACE_DEST_ROWS)
+
+
+def columns_per_block(ct_dim, rt_dim, section_tiles):
+    """Columns of weight tiles that one call of the op takes in the test source.
+
+    A call writes rt_dim rows of output tiles and has to fit one Dest section of section_tiles
+    output tiles. The test source gives a call as many columns as fit, and a divisor of ct_dim, so
+    that every call takes the same number. compressed_mm_ct_dim_per_block of the test source is the
+    same rule, and the two have to agree: the stream and the metadata are packed in this order.
+    """
+    assert 1 <= rt_dim <= section_tiles, "one column of output tiles has to fit Dest"
+    columns = min(ct_dim, section_tiles // rt_dim)
+    while ct_dim % columns != 0:
+        columns -= 1
+    return columns
+
+
+def in0_from_buffer(in0_buffer, start_tile, rt_dim):
+    """in0 as the matrix the golden multiplies, [rt_dim * M, kt_dim * 32], from its L1 buffer.
+
+    Args:
+        in0_buffer: The buffer as one row of [M, 32] tiles, [M, tiles * 32], in the order the tiles
+            have in L1: start_tile tiles that are not part of in0, and then the tile-rows of in0
+            one after another.
+        start_tile: Tiles in front of in0.
+        rt_dim: Tile-rows of in0.
+    """
+    tile_rows = in0_buffer.shape[0]
+    in0_tiles = in0_buffer[:, start_tile * TILE_DIM :]
+    return (
+        in0_tiles.reshape(tile_rows, rt_dim, -1)
+        .permute(1, 0, 2)
+        .reshape(rt_dim * tile_rows, -1)
+    )

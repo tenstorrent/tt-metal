@@ -17,13 +17,12 @@
  *
  * @tparam DST_SYNC: Destination synchronization mode, values = <SyncHalf/SyncFull>
  * @tparam EN_32BIT_DEST: Whether the Dest register is in 32-bit mode
- * @tparam TILE_SHAPE: Dest footprint of one tile of the run, a 32x32 tile unless given.
  * @param tile_cnt: Tiles in the run; a run longer than one section must be a multiple of it.
  */
-template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST, ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32>
+template <ckernel::DstSync DST_SYNC, bool EN_32BIT_DEST>
 inline std::uint32_t tiles_per_dest_section(const std::uint32_t tile_cnt)
 {
-    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, TILE_SHAPE>();
+    constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, ckernel::trisc::DstTileShape::Tile32x32>();
     return tile_cnt < section_tiles ? tile_cnt : section_tiles;
 }
 
@@ -40,6 +39,23 @@ inline std::uint32_t dest_section_count(const std::uint32_t tile_cnt, const std:
 }
 
 /**
+ * @brief The largest divisor of count that is not above limit: the size of the parts when count items are split into
+ *        equal parts of at most limit items.
+ *
+ * @param count: Items to split.
+ * @param limit: Most items a part may have, values >= 1 when count is not 0.
+ */
+inline std::uint32_t largest_divisor_up_to(const std::uint32_t count, const std::uint32_t limit)
+{
+    std::uint32_t divisor = limit < count ? limit : count;
+    while (divisor > 1 && count % divisor != 0)
+    {
+        divisor--;
+    }
+    return divisor;
+}
+
+/**
  * @brief Matmul output rows per Dest section: the tallest divisor of rt_dim whose rows x ct_dim fit one section.
  *
  * @tparam DST_SYNC: Destination synchronization mode, values = <SyncHalf/SyncFull>
@@ -52,13 +68,7 @@ inline std::uint32_t matmul_rows_per_dest_section(const std::uint32_t rt_dim, co
 {
     constexpr std::uint32_t section_tiles = ckernel::trisc::get_dest_max_tiles<DST_SYNC, EN_32BIT_DEST, ckernel::trisc::DstTileShape::Tile32x32>();
     LLK_ASSERT(ct_dim <= section_tiles, "One matmul output row must fit a Dest section");
-    std::uint32_t rows = ct_dim == 0 ? rt_dim : section_tiles / ct_dim;
-    rows               = rows < rt_dim ? rows : rt_dim;
-    while (rows > 1 && rt_dim % rows != 0)
-    {
-        rows--;
-    }
-    return rows;
+    return largest_divisor_up_to(rt_dim /*count*/, ct_dim == 0 ? rt_dim : section_tiles / ct_dim /*limit*/);
 }
 
 inline void perf_unpack_set_srcb_once_then_srca_per_face(std::uint32_t srcb_once_count, std::uint32_t srca_per_face_count)
