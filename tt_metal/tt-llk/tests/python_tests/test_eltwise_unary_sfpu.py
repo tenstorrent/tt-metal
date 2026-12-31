@@ -2036,6 +2036,80 @@ def test_eltwise_unary_sfpu_compare_zero_bit_patterns(
     )
 
 
+def _sign_bit_golden(src_A, input_bits, input_format, dest_acc):
+    """sign of each word of *src_A* as the kernel sees it. The zero arm takes its zero test on
+    |x|, so both zeros give 0, and every other word gives +-1 by its sign bit: the infinities,
+    and the NaNs too. A path through SrcA flushes denormals to zero first."""
+    delivered = src_A
+    if not unpacks_to_dest(input_format, dest_acc):
+        tiny = torch.finfo(src_A.dtype).tiny
+        delivered = torch.where(src_A.abs() < tiny, torch.zeros_like(src_A), src_A)
+    ones = torch.ones(src_A.numel())
+    return torch.where(
+        delivered == 0,
+        torch.zeros(src_A.numel()),
+        torch.where(input_bits < 0, -ones, ones),
+    )
+
+
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    ],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    # One call over the tile, and sign_tile's per-face walk.
+    vector_mode=[VectorMode.None_, VectorMode.RC],
+    iterations=lambda vector_mode: [32] if vector_mode == VectorMode.None_ else [8],
+)
+def test_eltwise_unary_sfpu_sign_bit_patterns(
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+):
+    """sign on the comparison-to-zero edge words, exactly: +-0, denormals, +-1, the largest
+    finite, +-inf and NaNs of either sign with the smallest and largest payloads."""
+    _skip_bh_unless_fp32(formats, dest_acc)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    src_A = _compare_zero_bit_stimulus(formats.input_format, num_elements)
+    input_bits = src_A.view(
+        torch.int16 if src_A.dtype == torch.bfloat16 else torch.int32
+    )
+    golden = _sign_bit_golden(src_A, input_bits, formats.input_format, dest_acc)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.Sign,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        # raw words: the bf16 host packer would rewrite every NaN payload to 0x7FC0/0xFFC0
+        src_A=input_bits.numpy().tobytes(),
+        src_B=torch.zeros_like(src_A),
+        iterations=iterations,
+        vector_mode=vector_mode,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.float32)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    # By bit pattern: numeric equality would accept -0.0 where sign gives +0.0.
+    mismatch = torch.nonzero(
+        res_tensor.view(torch.int32) != golden.view(torch.int32)
+    ).flatten()
+    bits_mask = (1 << (8 * src_A.element_size())) - 1
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} lanes differ; first: " + ", ".join(
+        f"[{i}] in {int(input_bits[i]) & bits_mask:#x} got {res_tensor[i].item()} "
+        f"want {golden[i].item()}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
 @wormhole_only
 @pytest.mark.parametrize("mathop", ISINF_ISNAN_MATHOPS, ids=lambda op: op.name)
 def test_eltwise_unary_sfpu_isinf_isnan_mm_throttle(mathop: MathOperation):
@@ -2299,6 +2373,7 @@ _UNARY_VECTOR_MODES = {
     MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
     MathOperation.Rsqrt: [VectorMode.RC],
     MathOperation.Sigmoid: [VectorMode.RC, VectorMode.C, VectorMode.R],
+    MathOperation.Sign: [VectorMode.RC],
     MathOperation.Silu: [VectorMode.RC],
     MathOperation.Sqrt: [VectorMode.RC],
     MathOperation.Tanh: [VectorMode.RC],
