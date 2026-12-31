@@ -2,8 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-# Data-movement ops that convert FLOAT32 to BFLOAT16 on device must round to nearest instead of
-# truncating toward zero. The packer rounds ties away from zero; moreh_arange rounds ties to even.
+# Data-movement ops that convert FLOAT32 to BFLOAT16 on device round to nearest, ties to even, via the
+# SFPU typecast -- matching ttnn.typecast / moreh_arange / torch. The packer still narrows the rounded
+# result, so NaN becomes inf and -0.0 becomes +0.0 as a side effect.
 
 import pytest
 import torch
@@ -99,12 +100,6 @@ def _convert(op, x, device):
     raise ValueError(op)
 
 
-def _to_bf16_ties_away(x):
-    bits = (x.view(torch.int32).to(torch.int64) & 0xFFFFFFFF) + 0x8000
-    bits = (bits & 0xFFFF0000) - ((bits & 0x80000000) << 1)
-    return bits.to(torch.int32).view(torch.float32).to(torch.bfloat16)
-
-
 @pytest.mark.parametrize(
     "op",
     [
@@ -120,26 +115,24 @@ def _to_bf16_ties_away(x):
         "sharded_to_interleaved_partial",
     ],
 )
-def test_fp32_to_bf16_datacopy_rounds_ties_away(device, op):
+def test_fp32_to_bf16_datacopy_rounds_ties_to_even(device, op):
     if device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("fp32->bf16 32-bit-DEST rounding is WH/BH only; the Quasar path is unchanged")
     x = _fp32_input()
-    expected = _to_bf16_ties_away(x)
+    expected = x.to(torch.bfloat16)  # torch rounds ties to even
     got = ttnn.to_torch(_convert(op, x, device))
     assert got.dtype == torch.bfloat16
     mismatches = int((got != expected).sum())
-    assert mismatches == 0, f"{op}: {mismatches} of {x.numel()} values differ from round-to-nearest (ties away)"
-    ties = (x.view(torch.int32) & 0xFFFF) == 0x8000
-    assert torch.equal(got[~ties], x.to(torch.bfloat16)[~ties])
+    assert mismatches == 0, f"{op}: {mismatches} of {x.numel()} values differ from round-to-nearest (ties to even)"
 
 
 # clone forces the 32-bit DEST for fp32->bf16 even when the user passes fp32_dest_acc_en=False,
-# so the packer still rounds instead of the unpacker truncating.
+# so the SFPU typecast still rounds instead of the unpacker truncating.
 def test_clone_fp32_to_bf16_rounds_ignoring_fp32_dest_acc_en_false(device):
     if device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("fp32->bf16 32-bit-DEST rounding is WH/BH only; the Quasar path is unchanged")
     x = _fp32_input()
-    expected = _to_bf16_ties_away(x)
+    expected = x.to(torch.bfloat16)
     cfg = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)
     t = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     got = ttnn.to_torch(ttnn.clone(t, dtype=ttnn.bfloat16, compute_kernel_config=cfg))
@@ -147,21 +140,18 @@ def test_clone_fp32_to_bf16_rounds_ignoring_fp32_dest_acc_en_false(device):
 
 
 # experimental.typecast routes through prim::copy; a sharded->sharded copy hits SameMemoryConfig.
-# Compare only non-tie values so the check is independent of the packer's tie direction.
+# Both round ties to even, so the whole tensor must match torch.
 @pytest.mark.parametrize("op", ["typecast", "copy_sharded"])
 def test_fp32_to_bf16_extra_paths_round_to_nearest(device, op):
     if device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("fp32->bf16 32-bit-DEST rounding is WH/BH only; the Quasar path is unchanged")
     x = _fp32_input()
-    expected = _to_bf16_ties_away(x)
-    nonties = (x.view(torch.int32) & 0xFFFF) != 0x8000
+    expected = x.to(torch.bfloat16)
     got = ttnn.to_torch(_convert(op, x, device))
     assert got.dtype == torch.bfloat16
-    assert torch.equal(got[nonties], expected[nonties]), f"{op} truncated fp32->bf16 instead of rounding"
+    assert torch.equal(got, expected), f"{op} differs from round-to-nearest (ties to even)"
 
 
-# Behaviour change: the 32-bit DEST packer narrows NaN->inf and -0.0->+0.0; the pre-PR 16-bit-DEST
-# path truncated and kept NaN/-0.0. inf/-inf pass through unchanged either way.
 def _clone_special(device, vals):
     x = torch.zeros(SHAPE, dtype=torch.float32)
     x[0, 0, 0, : len(vals)] = torch.tensor(vals)
@@ -187,8 +177,9 @@ def test_fp32_to_bf16_datacopy_flushes_subnormal_results(device):
     assert not torch.signbit(flushed).any().item(), "flushed subnormals must be +0.0"
 
 
-# Pin the torch-correct result (NaN stays NaN, -0.0 stays -0.0) so a future packer/SFPU fix surfaces
-# as a loud XPASS instead of being frozen as inf.
+# The SFPU typecast only fixes the tie direction; the packer still narrows the result to bf16 and
+# saturates NaN->inf and -0.0->+0.0. Pin the torch-correct result as a strict xfail so a future packer
+# fix surfaces as a loud XPASS instead of being frozen as inf.
 @pytest.mark.xfail(reason="on-device fp32->bf16 narrows NaN->inf and -0.0->+0.0 via the packer", strict=True)
 def test_fp32_to_bf16_datacopy_nan_and_neg_zero_match_torch(device):
     if device.arch() == ttnn.device.Arch.QUASAR:
@@ -196,6 +187,20 @@ def test_fp32_to_bf16_datacopy_nan_and_neg_zero_match_torch(device):
     got = _clone_special(device, [float("nan"), -0.0])
     assert torch.isnan(got[0]).item(), "NaN input must stay NaN"
     assert got[1].item() == 0.0 and torch.signbit(got[1]).item(), "-0.0 input must stay -0.0"
+
+
+# calculate_typecast_fp32_to_fp16b rounds with integer adds, so a NaN whose low mantissa bits carry
+# (payloads >= 0x7FFF8000) overflows into the exponent and masks to signed zero instead of the inf that
+# canonical NaN narrows to. Shared with ttnn.typecast; tracked in #72048. Pin the inf result strict.
+@pytest.mark.xfail(reason="high-mantissa NaN payloads round to signed zero instead of inf (#72048)", strict=True)
+def test_fp32_to_bf16_datacopy_nan_payload_rounds_to_inf(device):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("fp32->bf16 32-bit-DEST rounding is WH/BH only; the Quasar path is unchanged")
+    payloads = [0x7FFF8000, 0x7FFFFFFF, 0xFFFFFFFF]
+    x = torch.zeros(SHAPE, dtype=torch.int32)
+    x[0, 0, 0, : len(payloads)] = torch.tensor([p - (1 << 32) if p >> 31 else p for p in payloads], dtype=torch.int32)
+    got = ttnn.to_torch(_convert("clone", x.view(torch.float32), device))[0, 0, 0, : len(payloads)].float()
+    assert torch.isinf(got).all().item(), "high-mantissa NaN payloads must narrow to inf like canonical NaN"
 
 
 # The 32-bit-DEST guard is keyed on fp32 -> bf16 only; other conversions stay lossless.

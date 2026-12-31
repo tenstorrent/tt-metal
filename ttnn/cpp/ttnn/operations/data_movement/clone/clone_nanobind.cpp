@@ -49,9 +49,9 @@ void bind_clone_operation(nb::module_& mod) {
             ``UINT32`` output. Any other dtype change, such as between an integer and a float dtype or to or from
             ``UINT16``, is rejected; use ``ttnn.typecast`` for it. A conversion can change values:
 
-            - A conversion between float dtypes rounds to nearest (ties away from zero), flushes a result below the
-              ``BFLOAT16`` min-normal to ``+0.0``, and turns ``NaN`` into infinity and ``-0.0`` into ``0.0``, as
-              measured on Wormhole (https://github.com/tenstorrent/tt-metal/issues/51557).
+            - Converting ``FLOAT32`` to ``BFLOAT16`` rounds to nearest, ties to even; narrowing to ``BFLOAT8_B`` /
+              ``BFLOAT4_B`` rounds ties away from zero. Either flushes a result below the ``BFLOAT16`` min-normal to
+              ``+0.0`` and turns ``NaN`` into infinity and ``-0.0`` into ``0.0`` on Wormhole (https://github.com/tenstorrent/tt-metal/issues/51557).
             - A conversion to ``BFLOAT8_B`` or ``BFLOAT4_B`` rounds each group of 16 values to a shared exponent, the
               exponent of the group's largest value, so small values next to a large one can become ``0.0``: ``1.0``
               does next to ``2**20``.

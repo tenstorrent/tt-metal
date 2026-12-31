@@ -107,9 +107,8 @@ inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataT
     return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
 }
 
-// fp32 -> bf16 datacopy: a 32-bit DEST makes the packer round to nearest instead of the 16-bit-DEST
-// unpacker truncating. Side effect: the packer saturates NaN -> inf and -0.0 -> +0.0 (SFPU typecast too).
-// TODO(#70123): packer rounds ties away from zero; unify with the ties-to-even of typecast/moreh_arange/host.
+// fp32 -> bf16 datacopy: keep full fp32 in a 32-bit DEST so the SFPU typecast rounds ties to even,
+// matching ttnn.typecast / moreh_arange / torch instead of truncating (#58371) or rounding ties away (#70123).
 inline bool datacopy_rounds_fp32_to_bf16(tt::ARCH arch, tt::DataFormat input_format, tt::DataFormat output_format) {
     return arch != tt::ARCH::QUASAR && input_format == tt::DataFormat::Float32 &&
            output_format == tt::DataFormat::Float16_b;
