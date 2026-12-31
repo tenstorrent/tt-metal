@@ -1015,23 +1015,6 @@ def _patch_risc_debug() -> None:
     BabyRiscDebugHardware.halt = patched_halt  # type: ignore[method-assign]
 
 
-def _ungate_trisc_clocks(context: Context) -> None:
-    """
-    Turns the Tensix clock gaters off on every Blackhole Tensix tile, so the debug interface can reach TRISCs parked
-    on their PC buffers: it can't reach a core whose clock is stopped (tt-isa-documentation Blackhole
-    DebugInterface.md, "Clock gating"). Writes 0 without reading first; the gaters stay off until the chip is reset.
-    Simulators are skipped: they don't gate clocks, and ttsim stops on a register write it doesn't model.
-    """
-    for device in context.devices.values():
-        if not device.is_blackhole() or context.umd_api.get_device(device.id).is_simulation:
-            continue
-        for location in device.get_block_locations("functional_workers"):
-            register_store = device.get_block(location).get_register_store()
-            address = register_store.get_register_noc_address("RISCV_DEBUG_REG_CG_CTRL_EN")
-            assert address is not None, "RISCV_DEBUG_REG_CG_CTRL_EN has no NOC address"
-            location.noc_write32(address, 0)
-
-
 def _init_ttexalens(args: ScriptArguments) -> Context:
     """Initialize the ttexalens context."""
     if args["--remote-exalens"]:
@@ -1043,7 +1026,6 @@ def _init_ttexalens(args: ScriptArguments) -> Context:
             context = init_ttexalens()
 
     _patch_risc_debug()
-    _ungate_trisc_clocks(context)
     return context
 
 
@@ -1104,8 +1086,6 @@ def run_script(
     if context is None:
         _enforce_dependencies(args)
         context = _init_ttexalens(args)
-    else:
-        _ungate_trisc_clocks(context)
 
     # Run scripts in order
     result: Any = None
