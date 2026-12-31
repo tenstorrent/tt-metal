@@ -962,7 +962,8 @@
 - name: GLM-5.4 media module unit tests (1-card)
   cmd: |
     # The encoder service's GLM-5.4 media module: HF Glm5NextImageProcessor parity and the stored value on host, encode
-    # against the GLM-5.3-Flash vision tower at 6144 on one chip. glm5_next needs Flash's transformers pin.
+    # against GLM-5.4's vision tower on one chip, on synthetic weights; the checkpoint's case runs in the Blaze leg
+    # "(GLM-5.4-744B) vision tower accuracy, real weights". glm5_next needs Flash's transformers pin.
     uv pip install -r models/demos/glm53_flash/requirements.txt
     pytest --timeout 600 models/demos/glm53_flash/tests/test_glm54_media.py
   model: glm54
