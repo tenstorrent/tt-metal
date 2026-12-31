@@ -32,7 +32,19 @@ namespace {
 // The KMD keeps one vote per open handle, and a fork() child shares this process's handles. After a fork, neither
 // process knows whether the other still writes, so neither drops a vote.
 std::atomic<bool> handles_shared_by_fork = false;
-void mark_handles_shared_by_fork() { handles_shared_by_fork = true; }
+
+// Never freed, so a writer destroyed during static destruction can still release its vote.
+std::mutex& vote_mutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+// Held across fork(), so the child doesn't inherit it locked by a thread it doesn't have.
+void lock_votes_for_fork() { vote_mutex().lock(); }
+void unlock_votes_after_fork() {
+    handles_shared_by_fork = true;
+    vote_mutex().unlock();
+}
 
 struct ChipPowerVote {
     int chip_id;
@@ -43,7 +55,6 @@ struct ChipPowerVote {
 // cluster opens each chip once, so the writers to a chip share one vote. The map and its lock are never freed, so a
 // writer destroyed during static destruction can still release its vote.
 std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cluster>& cluster, int chip_id) {
-    static auto* mutex = new std::mutex();
     static auto* votes = new std::unordered_map<int, std::weak_ptr<ChipPowerVote>>();
     // Allocated before taking the lock: if the allocation throws, shared_ptr runs the deleter at once.
     std::shared_ptr<ChipPowerVote> vote(new ChipPowerVote{chip_id}, [cluster](ChipPowerVote* released) {
@@ -53,7 +64,7 @@ std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cl
         if (!voted) {
             return;
         }
-        std::lock_guard lock(*mutex);
+        std::lock_guard lock(vote_mutex());
         const auto slot = votes->find(released_chip);
         if (slot != votes->end()) {
             if (!slot->second.expired()) {
@@ -71,7 +82,7 @@ std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cl
                 tt::LogMetal, "PCIeCoreWriter: releasing chip {}'s power vote failed: {}", released_chip, e.what());
         }
     });
-    std::lock_guard lock(*mutex);
+    std::lock_guard lock(vote_mutex());
     std::weak_ptr<ChipPowerVote>& slot = (*votes)[chip_id];
     if (auto existing = slot.lock()) {
         return existing;
@@ -134,7 +145,7 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::get_or_create_cluster() {
     if (!shared_cluster_) {
         static std::once_flag atfork_registered;
         std::call_once(atfork_registered, [] {
-            pthread_atfork(nullptr, mark_handles_shared_by_fork, mark_handles_shared_by_fork);
+            pthread_atfork(lock_votes_for_fork, unlock_votes_after_fork, unlock_votes_after_fork);
         });
         // No target_devices: it's a no-op for SILICON, so the ctor discovers all visible PCIe chips.
         // low_power skips discovery's power claim, but building each chip still claims it, so drop those claims:
