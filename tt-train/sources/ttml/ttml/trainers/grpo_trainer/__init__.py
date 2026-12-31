@@ -4,6 +4,7 @@
 
 from .grpo_trainer import (
     ROLLOUT_BACKENDS,
+    AdapterReloadWeightSyncConfig,
     DisaggregatedWeightSyncConfig,
     GRPOConfig,
     GRPOMonitor,

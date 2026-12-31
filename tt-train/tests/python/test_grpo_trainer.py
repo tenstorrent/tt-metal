@@ -3499,6 +3499,7 @@ def test_train_loop_host_wires_token_mean_kl_and_ratio_mask_metrics(monkeypatch)
         reward_funcs=[lambda completions, **_: list(_REWARDS)],
         optimizer_dict={"type": "AdamW"},
         callbacks=[monitor],
+        ref_model=SimpleNamespace(),
     ).train()
 
     # 2 mini-epochs x 2 micro-batches = 4 loss calls, but ref forward only runs on mini-epoch 0 (2 calls)!

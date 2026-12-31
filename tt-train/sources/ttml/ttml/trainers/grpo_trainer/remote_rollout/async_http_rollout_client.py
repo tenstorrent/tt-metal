@@ -254,6 +254,49 @@ class AsyncHttpRolloutClient:
             self._slots.release()
             return scored
 
+    @property
+    def uses_adapter_reload(self) -> bool:
+        return self._http_client.uses_adapter_reload
+
+    def send_model_weights(self, model: Any, *, version: int) -> None:
+        """Export a LoRA adapter on the trainer thread and reload it on the HTTP worker."""
+        from .http_rollout_client import AdapterReloadWeightSync
+
+        ws = self._http_client.weight_sync
+        if not isinstance(ws, AdapterReloadWeightSync):
+            raise RuntimeError("AsyncHttpRolloutClient.send_model_weights requires AdapterReloadWeightSync")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"version must be a non-negative int, got {version!r}")
+
+        self._raise_if_background_error()
+        if not self._initial_pushed:
+            stats = self._http_client.send_model_weights(model, version=version)
+            self._initial_pushed = True
+            with self._sync_lock:
+                self.sync_history.append(stats)
+            self._start_producer_if_needed()
+            return
+
+        self._join_inflight_sync()
+        adapter_path, export_s = ws.export_adapter(model, version=version)
+
+        def _bg_reload() -> None:
+            try:
+                stats = ws.reload_exported_adapter(adapter_path, version=version, export_s=export_s)
+                self._http_client._record_committed_version(logical_version=version, wire_version=stats.wire_version)
+                with self._sync_lock:
+                    self.sync_history.append(stats)
+            except BaseException as exc:  # noqa: BLE001
+                logger.exception("[http_rollout_async] background adapter reload v=%d failed", version)
+                self._sync_error = exc
+
+        self._sync_thread = threading.Thread(
+            target=_bg_reload,
+            name=f"http-async-adapter-v{version}",
+            daemon=True,
+        )
+        self._sync_thread.start()
+
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> None:
         """Push ``hf_dict`` as logical ``version`` (synchronous for initial push, overlapped thereafter)."""
         sender = self._http_client.weight_sender

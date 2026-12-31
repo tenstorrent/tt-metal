@@ -35,17 +35,18 @@ transport accepts it without changes.
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import gc
 import logging
 import os
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Iterator, Mapping, Optional, Tuple
 
 import torch
 import ttnn
 
 import ttml
-from ttml.checkpointing import load_checkpoint
+from ttml.checkpointing import _read_record0, load_checkpoint
 from ttml.common.config import DeviceConfig, TransformerConfig
 from ttml.common.utils import apply_precision, build_mesh
 from ttml.models import RunnerType, WeightTyingType
@@ -53,8 +54,10 @@ from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_si
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
 from ttml.modules.linear import row_segments
+from ttml.modules.lora import LoraConfig, LoraModel, merge_lora_weight
 
 from .distributed import resolve_batch_layout
+from .peft_export import resolve_lora_targets
 
 _SUPPORTED_KINDS = ("llama", "qwen3")
 
@@ -122,6 +125,23 @@ def load_hf_state_dict(model_source: str) -> dict:
 # --------------------------------------------------------------
 
 
+def _is_lora_legacy_checkpoint(checkpoint_path: str) -> bool:
+    """Return True if a legacy ``checkpoint.pkl`` file contains ``LoraModel/`` parameter keys."""
+    if not os.path.isfile(checkpoint_path):
+        return False
+    try:
+        with open(checkpoint_path, "rb") as f:
+            manifest = _read_record0(f).get("manifest", {})
+        model_skeleton = manifest.get("model", {})
+        if isinstance(model_skeleton, dict) and isinstance(model_skeleton.get("named_parameters"), dict):
+            model_keys = model_skeleton["named_parameters"]
+        else:
+            model_keys = model_skeleton
+        return any(str(k).startswith("LoraModel/") for k in model_keys)
+    except Exception:
+        return False
+
+
 def setup_ttml_model(
     transformer_config: TransformerConfig,
     device_config: DeviceConfig,
@@ -129,6 +149,7 @@ def setup_ttml_model(
     num_command_queues: int = 1,
     *,
     precision: Optional[dict] = None,
+    peft_config: Optional[LoraConfig] = None,
 ) -> Tuple[Any, Any]:
     """Open the device and build the ttml model and tokenizer.
 
@@ -142,6 +163,15 @@ def setup_ttml_model(
     weights or a trainer checkpoint load, so fp32 master weights get the loaded
     values unrounded; ``None`` means no block.
 
+    When ``peft_config`` is provided, the base model is built without promoting
+    frozen base weights to ``master_dtype``, wrapped with
+    :class:`~ttml.modules.lora.LoraModel` (resolving HF projection names via
+    ``ttml.formats.peft.lora_targets`` so fused layers get per-projection
+    :class:`~ttml.modules.LoraBlocks`), and ``precision`` is then applied once
+    to the wrapped model so only trainable adapter parameters receive FP32
+    master weights. If ``model_source`` is a legacy LoRA ``checkpoint.pkl``,
+    weights are restored after ``LoraModel`` wrapping.
+
     Returns:
         ``(model, tokenizer)``.
     """
@@ -151,9 +181,52 @@ def setup_ttml_model(
 
     _reject_old_checkpoint_format(model_source)
     open_device(model_kind, device_config, num_command_queues)
+
+    checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
+    defer_lora_ckpt = peft_config is not None and _is_lora_legacy_checkpoint(checkpoint_path)
+
+    # Under LoRA, base weights are frozen; omit master_dtype while building the base model so
+    # frozen base parameters stay BF16, then apply full precision after LoraModel wrapping.
+    base_precision = precision
+    if peft_config is not None and isinstance(precision, dict) and "master_dtype" in precision:
+        base_precision = {k: v for k, v in precision.items() if k != "master_dtype"} or None
+
     if model_kind == "llama":
-        return _build_llama(transformer_config, device_config, model_source, precision)
-    return _build_qwen3(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_llama(
+            transformer_config,
+            device_config,
+            model_source,
+            base_precision,
+            skip_weight_load=defer_lora_ckpt,
+        )
+    else:
+        tt_model, tokenizer = _build_qwen3(
+            transformer_config,
+            device_config,
+            model_source,
+            base_precision,
+            skip_weight_load=defer_lora_ckpt,
+        )
+
+    if peft_config is not None:
+        resolved_targets, resolved_blocks = resolve_lora_targets(
+            tt_model,
+            peft_config.target_modules,
+            existing_blocks=peft_config.target_blocks,
+        )
+        resolved_cfg = _dc_replace(
+            peft_config,
+            target_modules=resolved_targets,
+            target_blocks=resolved_blocks,
+        )
+        tt_model = LoraModel(tt_model, resolved_cfg)
+        if precision is not None:
+            apply_precision(tt_model, precision)
+        if defer_lora_ckpt:
+            logging.info("Loading LoRA ttml checkpoint: %s", checkpoint_path)
+            load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
+
+    return tt_model, tokenizer
 
 
 def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues: int = 1) -> Any:
@@ -182,7 +255,12 @@ def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues
 
 
 def _build_llama(
-    tf_config: TransformerConfig, device_config: DeviceConfig, model_source: str, precision: Optional[dict]
+    tf_config: TransformerConfig,
+    device_config: DeviceConfig,
+    model_source: str,
+    precision: Optional[dict],
+    *,
+    skip_weight_load: bool = False,
 ) -> Tuple[Any, Any]:
     from transformers import AutoTokenizer
 
@@ -207,21 +285,27 @@ def _build_llama(
         # NOTE: TP is intentionally disabled here. cross_entropy_loss assumes full-vocab logits.
         autograd_ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=True, enable_tp=False))
 
-    checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
-    if os.path.isfile(checkpoint_path):
-        logging.info("Loading ttml checkpoint: %s", checkpoint_path)
-        load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
-    else:
-        from .remote_rollout.weight_bridge import TTML_RANK
+    if not skip_weight_load:
+        checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
+        if os.path.isfile(checkpoint_path):
+            logging.info("Loading ttml checkpoint: %s", checkpoint_path)
+            load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
+        else:
+            from .remote_rollout.weight_bridge import TTML_RANK
 
-        logging.info("Loading HuggingFace weights from: %s", hf_path)
-        logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[TTML_RANK]))
+            logging.info("Loading HuggingFace weights from: %s", hf_path)
+            logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[TTML_RANK]))
 
     return tt_model, tokenizer
 
 
 def _build_qwen3(
-    tf_config: TransformerConfig, device_config: DeviceConfig, model_source: str, precision: Optional[dict]
+    tf_config: TransformerConfig,
+    device_config: DeviceConfig,
+    model_source: str,
+    precision: Optional[dict],
+    *,
+    skip_weight_load: bool = False,
 ) -> Tuple[Any, Any]:
     from transformers import AutoConfig, AutoTokenizer
 
@@ -251,7 +335,8 @@ def _build_qwen3(
         if fsdp_enabled:
             _fully_shard(tt_model, device_config.fsdp_replicate_params)
     apply_precision(tt_model, precision)
-    _load_qwen3_weights(tt_model, model_source, qwen_config, tie, sharded=fsdp_enabled)
+    if not skip_weight_load:
+        _load_qwen3_weights(tt_model, model_source, qwen_config, tie, sharded=fsdp_enabled)
 
     return tt_model, tokenizer
 
@@ -283,29 +368,118 @@ def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
 # --------------------------------------------------------------
 
 
-def weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
-    """HF-keyed on-device export of a ttml Llama or Qwen3 for tt-transformers'
-    ``Transformer.update_weights(hf_state_dict, hf_rope=False)``."""
-    if isinstance(model, Qwen3):
-        return _qwen3_weights_ref_hf_dict(model)
-    if isinstance(model, Llama):
-        return _llama_weights_ref_hf_dict(model)
+def _is_lora_layer(layer: Any) -> bool:
+    return hasattr(layer, "lora_A") and hasattr(layer, "lora_B") and hasattr(layer, "scaling")
+
+
+def _effective_layer_weight(layer: Any, fallback: ttnn.Tensor, *, merge_lora: bool = True) -> Tuple[ttnn.Tensor, bool]:
+    """Return ``(effective_weight, is_newly_allocated)`` for a linear layer.
+
+    When ``merge_lora=True`` and ``layer`` is LoRA-wrapped, computes
+    ``W + scaling * (B @ A)`` on device without mutating ``layer.weight``.
+    """
+    if merge_lora and _is_lora_layer(layer):
+        return merge_lora_weight(layer), True
+    return fallback, False
+
+
+class _StreamingHFWeights(Mapping[str, ttnn.Tensor]):
+    """Lazy ``Mapping[str, ttnn.Tensor]`` that merges LoRA projections one group at a time.
+
+    Prevents holding all layers' newly allocated merged ``(O, I)`` tensors live
+    simultaneously during weight sync (keeping peak extra DRAM to a single layer
+    instead of ~1× full model size across all layers).
+    """
+
+    def __init__(self, groups: list[Tuple[Tuple[str, ...], Callable[[], dict[str, ttnn.Tensor]]]]) -> None:
+        self._keys: list[str] = []
+        self._key_to_group: dict[str, int] = {}
+        self._groups = groups
+        for idx, (keys, _loader) in enumerate(groups):
+            for k in keys:
+                self._keys.append(k)
+                self._key_to_group[k] = idx
+        self._active_group: Optional[int] = None
+        self._active_tensors: dict[str, ttnn.Tensor] = {}
+
+    def __getitem__(self, key: str) -> ttnn.Tensor:
+        group_idx = self._key_to_group[key]
+        if self._active_group != group_idx:
+            # Release previous group's ephemeral merged/sliced tensors via ref-drop
+            # (safe with async command-queue copies since TT-Metal tensor destructors
+            # respect in-flight CQ liveness).
+            self._active_tensors.clear()
+            self._active_group = group_idx
+            self._active_tensors = self._groups[group_idx][1]()
+        return self._active_tensors[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def close(self) -> None:
+        self._active_tensors.clear()
+        self._active_group = None
+
+
+def weights_ref_hf_dict(model, *, merge_lora: bool = True) -> dict[str, ttnn.Tensor]:
+    """HF-keyed on-device export of a ttml Llama or Qwen3 (optionally wrapped in ``LoraModel``) for
+    tt-transformers' ``Transformer.update_weights(hf_state_dict, hf_rope=False)``.
+
+    Pass ``merge_lora=False`` when only tensor metadata (keys/shapes/dtypes/layouts)
+    is needed (e.g. startup manifest/pad extraction), avoiding any LoRA merge DRAM
+    allocations.
+    """
+    base = model.model if isinstance(model, LoraModel) else model
+    if isinstance(base, Qwen3):
+        return _qwen3_weights_ref_hf_dict(base, merge_lora=merge_lora)
+    if isinstance(base, Llama):
+        return _llama_weights_ref_hf_dict(base, merge_lora=merge_lora)
     raise TypeError(f"weights_ref_hf_dict supports ttml Llama and Qwen3 models, got {type(model).__name__}")
 
 
+def weights_ref_hf_view(model) -> Mapping[str, ttnn.Tensor]:
+    """Return a streaming ``Mapping[str, ttnn.Tensor]`` for ``LoraModel`` (or plain dict for dense models).
+
+    Streams LoRA merges one projection/fused-layer group at a time so weight sync
+    never allocates merged buffers for all layers simultaneously.
+    """
+    if not isinstance(model, LoraModel):
+        return weights_ref_hf_dict(model)
+    base = model.model
+    if isinstance(base, Qwen3):
+        return _qwen3_weights_ref_hf_stream(base)
+    if isinstance(base, Llama):
+        return _llama_weights_ref_hf_stream(base)
+    raise TypeError(f"weights_ref_hf_view supports ttml Llama and Qwen3 models, got {type(model).__name__}")
+
+
 def push_weights(client: Any, model: Any, version: int) -> float:
-    """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds."""
+    """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds.
+
+    When ``client`` supports runtime adapter reload (``uses_adapter_reload``),
+    delegates directly to ``client.send_model_weights(model, version=version)``
+    so only the PEFT LoRA adapter is exported and reloaded without merging base
+    weights.
+    """
     start = time.perf_counter()
-    hf_dict = weights_ref_hf_dict(model)
+    if getattr(client, "uses_adapter_reload", False):
+        client.send_model_weights(model, version=version)
+        return time.perf_counter() - start
+    hf_weights = weights_ref_hf_view(model)
     try:
-        client.send_weights(hf_dict, version=version)
+        client.send_weights(hf_weights, version=version)
     finally:
-        del hf_dict
+        if isinstance(hf_weights, _StreamingHFWeights):
+            hf_weights.close()
+        del hf_weights
         gc.collect()
     return time.perf_counter() - start
 
 
-def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
+def _llama_weights_ref_hf_dict(model, *, merge_lora: bool = True) -> dict[str, ttnn.Tensor]:
     """Export this ttml model's parameters as an HF-keyed dict of on-device
     ``ttnn.Tensor`` handles, shaped for tt-transformers'
     ``Transformer.update_weights(hf_state_dict, hf_rope=False)`` (HF
@@ -359,13 +533,6 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         return params[name].get_value()
 
     def rows(weight: ttnn.Tensor, start: int, end: int) -> ttnn.Tensor:
-        # Each call allocates a fresh device copy, and all of them (5 per layer, 80 in
-        # total, ~1.2 GB for Llama-3.2-1B) stay live until send_weights drops the dict,
-        # which happens only after the receiver has finished update_weights.
-        # Fine today: the sync runs after the optimizer step, when the chip holds ~2.3 GB
-        # of weights and ~4.6 GB of AdamW state out of 32 GB. If a bigger model ever OOMs
-        # here, cut the slices on access instead of up front: send_weights visits one key
-        # at a time, so only one slice would be live.
         return ttnn.slice(weight, [0, 0, start, 0], [1, 1, end, H])
 
     out: dict[str, ttnn.Tensor] = {}
@@ -391,31 +558,156 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     out["model.norm.weight"] = get("Llama/ln_fc/gamma")
 
     for i in range(len(model.blocks)):
+        block = model.blocks[i]
         p = f"Llama/blocks/{i}"
 
         out[f"model.layers.{i}.input_layernorm.weight"] = get(f"{p}/attention_norm/gamma")
         out[f"model.layers.{i}.post_attention_layernorm.weight"] = get(f"{p}/mlp_norm/gamma")
 
-        qkv = get(f"{p}/attention/qkv_linear/weight")
-        qkv_shape = tuple(qkv.shape)
-        assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
-            f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
+        qkv, qkv_owned = _effective_layer_weight(
+            block.attention.qkv_linear, get(f"{p}/attention/qkv_linear/weight"), merge_lora=merge_lora
         )
-        split_fused(qkv, model.blocks[i].attention.qkv_linear, f"model.layers.{i}.self_attn")
-        out[f"model.layers.{i}.self_attn.o_proj.weight"] = get(f"{p}/attention/out_linear/weight")
+        try:
+            qkv_shape = tuple(qkv.shape)
+            assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
+                f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
+            )
+            split_fused(qkv, block.attention.qkv_linear, f"model.layers.{i}.self_attn")
+        finally:
+            if qkv_owned:
+                ttnn.deallocate(qkv)
 
-        gate_up = get(f"{p}/mlp/w_gate_up/weight")
-        gate_up_shape = tuple(gate_up.shape)
-        assert gate_up_shape == (1, 1, 2 * intermediate, H), (
-            f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * intermediate}, {H})"
+        out[f"model.layers.{i}.self_attn.o_proj.weight"], _ = _effective_layer_weight(
+            block.attention.out_linear, get(f"{p}/attention/out_linear/weight"), merge_lora=merge_lora
         )
-        split_fused(gate_up, model.blocks[i].mlp.w_gate_up, f"model.layers.{i}.mlp")
-        out[f"model.layers.{i}.mlp.down_proj.weight"] = get(f"{p}/mlp/w2/weight")
+
+        gate_up, gate_up_owned = _effective_layer_weight(
+            block.mlp.w_gate_up, get(f"{p}/mlp/w_gate_up/weight"), merge_lora=merge_lora
+        )
+        try:
+            gate_up_shape = tuple(gate_up.shape)
+            assert gate_up_shape == (1, 1, 2 * intermediate, H), (
+                f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, "
+                f"expected (1, 1, {2 * intermediate}, {H})"
+            )
+            split_fused(gate_up, block.mlp.w_gate_up, f"model.layers.{i}.mlp")
+        finally:
+            if gate_up_owned:
+                ttnn.deallocate(gate_up)
+
+        out[f"model.layers.{i}.mlp.down_proj.weight"], _ = _effective_layer_weight(
+            block.mlp.w2, get(f"{p}/mlp/w2/weight"), merge_lora=merge_lora
+        )
 
     return out
 
 
-def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[bool] = None) -> dict[str, ttnn.Tensor]:
+def _llama_weights_ref_hf_stream(model) -> _StreamingHFWeights:
+    cfg = model.config
+    assert cfg.weight_tying == WeightTyingType.Enabled, (
+        "weights_ref_hf_view requires weight_tying=Enabled. " f"Got weight_tying={cfg.weight_tying!r}."
+    )
+    n_heads = cfg.num_attention_heads
+    n_kv = cfg.num_key_value_heads
+    H = cfg.hidden_size
+    head_dim = H // n_heads
+    kv_dim = n_kv * head_dim
+    intermediate = cfg.intermediate_size or compute_swiglu_intermediate_size(H)
+    params = model.parameters()
+
+    def get(name: str) -> ttnn.Tensor:
+        if name not in params:
+            raise RuntimeError(
+                f"ttml parameter {name!r} not found; available keys (first 10): {sorted(params.keys())[:10]}"
+            )
+        return params[name].get_value()
+
+    groups: list[Tuple[Tuple[str, ...], Callable[[], dict[str, ttnn.Tensor]]]] = []
+
+    def _add_direct(key: str, param_name: str, layer: Any = None) -> None:
+        if layer is not None and _is_lora_layer(layer):
+            groups.append(((key,), lambda _k=key, _l=layer: {_k: merge_lora_weight(_l)}))
+        else:
+            groups.append(((key,), lambda _k=key, _p=param_name: {_k: get(_p)}))
+
+    _add_direct("model.embed_tokens.weight", "Llama/fc/weight")
+    _add_direct("lm_head.weight", "Llama/fc/weight")
+    _add_direct("model.norm.weight", "Llama/ln_fc/gamma")
+
+    for i in range(len(model.blocks)):
+        block = model.blocks[i]
+        p = f"Llama/blocks/{i}"
+        _add_direct(f"model.layers.{i}.input_layernorm.weight", f"{p}/attention_norm/gamma")
+        _add_direct(f"model.layers.{i}.post_attention_layernorm.weight", f"{p}/mlp_norm/gamma")
+
+        qkv_segments = row_segments(block.attention.qkv_linear.weight)
+        assert qkv_segments is not None, f"qkv_linear missing fused_segments at layer {i}"
+        qkv_keys = tuple(f"model.layers.{i}.self_attn.{name}_proj.weight" for name, _ in qkv_segments)
+
+        def _load_qkv(
+            _layer=block.attention.qkv_linear,
+            _p=f"{p}/attention/qkv_linear/weight",
+            _segs=qkv_segments,
+            _pref=f"model.layers.{i}.self_attn",
+            _idx=i,
+        ) -> dict[str, ttnn.Tensor]:
+            qkv, owned = _effective_layer_weight(_layer, get(_p), merge_lora=True)
+            try:
+                assert tuple(qkv.shape) == (1, 1, H + 2 * kv_dim, H), (
+                    f"qkv_linear shape mismatch at layer {_idx}: got {tuple(qkv.shape)}, "
+                    f"expected (1, 1, {H + 2 * kv_dim}, {H})"
+                )
+                res: dict[str, ttnn.Tensor] = {}
+                start = 0
+                for name, size in _segs:
+                    res[f"{_pref}.{name}_proj.weight"] = ttnn.slice(qkv, [0, 0, start, 0], [1, 1, start + size, H])
+                    start += size
+                return res
+            finally:
+                if owned:
+                    ttnn.deallocate(qkv)
+
+        groups.append((qkv_keys, _load_qkv))
+        _add_direct(
+            f"model.layers.{i}.self_attn.o_proj.weight", f"{p}/attention/out_linear/weight", block.attention.out_linear
+        )
+
+        gu_segments = row_segments(block.mlp.w_gate_up.weight)
+        assert gu_segments is not None, f"w_gate_up missing fused_segments at layer {i}"
+        gu_keys = tuple(f"model.layers.{i}.mlp.{name}_proj.weight" for name, _ in gu_segments)
+
+        def _load_gu(
+            _layer=block.mlp.w_gate_up,
+            _p=f"{p}/mlp/w_gate_up/weight",
+            _segs=gu_segments,
+            _pref=f"model.layers.{i}.mlp",
+            _idx=i,
+        ) -> dict[str, ttnn.Tensor]:
+            gu, owned = _effective_layer_weight(_layer, get(_p), merge_lora=True)
+            try:
+                assert tuple(gu.shape) == (1, 1, 2 * intermediate, H), (
+                    f"w_gate_up shape mismatch at layer {_idx}: got {tuple(gu.shape)}, "
+                    f"expected (1, 1, {2 * intermediate}, {H})"
+                )
+                res: dict[str, ttnn.Tensor] = {}
+                start = 0
+                for name, size in _segs:
+                    res[f"{_pref}.{name}_proj.weight"] = ttnn.slice(gu, [0, 0, start, 0], [1, 1, start + size, H])
+                    start += size
+                return res
+            finally:
+                if owned:
+                    ttnn.deallocate(gu)
+
+        groups.append((gu_keys, _load_gu))
+        _add_direct(f"model.layers.{i}.mlp.down_proj.weight", f"{p}/mlp/w2/weight", block.mlp.w2)
+
+    return _StreamingHFWeights(groups)
+
+
+def _qwen3_weights_ref_hf_dict(
+    qwen3_model: Any, tie_word_embeddings: Optional[bool] = None, *, merge_lora: bool = True
+) -> dict[str, ttnn.Tensor]:
     """Export a ttml Qwen3 model's parameters as an HF-keyed dict of on-device
     ``ttnn.Tensor`` handles, shaped for tt-transformers'
     ``Transformer.update_weights(hf_state_dict, hf_rope=False)``.
@@ -447,6 +739,7 @@ def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[b
         qwen3_model: A ttml ``Qwen3`` instance (from ``ttml.models.qwen3``).
         tie_word_embeddings: Override for the tying flag. If ``None``, read
             from ``qwen3_model.config.weight_tying``.
+        merge_lora: When ``True`` (default), merge LoRA adapters on adapted projections.
 
     Returns:
         HF-keyed dict of live on-device ``ttnn.Tensor`` handles.
@@ -488,30 +781,124 @@ def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[b
     out["model.norm.weight"] = get(f"{root_prefix}/ln_fc/weight")
 
     for i in range(cfg.num_hidden_layers):
+        block = qwen3_model.blocks[i]
         tp = f"{root_prefix}/blocks/{i}"
         hp = f"model.layers.{i}"
 
-        out[f"{hp}.self_attn.q_proj.weight"] = get(f"{tp}/self_attn/q_proj/weight")
-        out[f"{hp}.self_attn.o_proj.weight"] = get(f"{tp}/self_attn/o_proj/weight")
+        out[f"{hp}.self_attn.q_proj.weight"], _ = _effective_layer_weight(
+            block.self_attn.q_proj, get(f"{tp}/self_attn/q_proj/weight"), merge_lora=merge_lora
+        )
+        out[f"{hp}.self_attn.o_proj.weight"], _ = _effective_layer_weight(
+            block.self_attn.o_proj, get(f"{tp}/self_attn/o_proj/weight"), merge_lora=merge_lora
+        )
         out[f"{hp}.self_attn.q_norm.weight"] = get(f"{tp}/self_attn/q_norm/weight")
         out[f"{hp}.self_attn.k_norm.weight"] = get(f"{tp}/self_attn/k_norm/weight")
 
-        kv = get(f"{tp}/self_attn/kv_proj/weight")
-        kv_shape = tuple(kv.shape)
-        assert kv_shape == (
-            1,
-            1,
-            2 * kv_dim,
-            H,
-        ), f"kv_proj shape mismatch at layer {i}: got {kv_shape}, expected (1, 1, {2 * kv_dim}, {H})"
-        out[f"{hp}.self_attn.k_proj.weight"] = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, kv_dim, H])
-        out[f"{hp}.self_attn.v_proj.weight"] = ttnn.slice(kv, [0, 0, kv_dim, 0], [1, 1, 2 * kv_dim, H])
+        kv, kv_owned = _effective_layer_weight(
+            block.self_attn.kv_proj, get(f"{tp}/self_attn/kv_proj/weight"), merge_lora=merge_lora
+        )
+        try:
+            kv_shape = tuple(kv.shape)
+            assert kv_shape == (
+                1,
+                1,
+                2 * kv_dim,
+                H,
+            ), f"kv_proj shape mismatch at layer {i}: got {kv_shape}, expected (1, 1, {2 * kv_dim}, {H})"
+            out[f"{hp}.self_attn.k_proj.weight"] = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, kv_dim, H])
+            out[f"{hp}.self_attn.v_proj.weight"] = ttnn.slice(kv, [0, 0, kv_dim, 0], [1, 1, 2 * kv_dim, H])
+        finally:
+            if kv_owned:
+                ttnn.deallocate(kv)
 
         out[f"{hp}.input_layernorm.weight"] = get(f"{tp}/input_layernorm/weight")
         out[f"{hp}.post_attention_layernorm.weight"] = get(f"{tp}/post_attention_layernorm/weight")
 
-        out[f"{hp}.mlp.gate_proj.weight"] = get(f"{tp}/mlp/gate_proj/weight")
-        out[f"{hp}.mlp.up_proj.weight"] = get(f"{tp}/mlp/up_proj/weight")
-        out[f"{hp}.mlp.down_proj.weight"] = get(f"{tp}/mlp/down_proj/weight")
+        out[f"{hp}.mlp.gate_proj.weight"], _ = _effective_layer_weight(
+            block.mlp.gate_proj, get(f"{tp}/mlp/gate_proj/weight"), merge_lora=merge_lora
+        )
+        out[f"{hp}.mlp.up_proj.weight"], _ = _effective_layer_weight(
+            block.mlp.up_proj, get(f"{tp}/mlp/up_proj/weight"), merge_lora=merge_lora
+        )
+        out[f"{hp}.mlp.down_proj.weight"], _ = _effective_layer_weight(
+            block.mlp.down_proj, get(f"{tp}/mlp/down_proj/weight"), merge_lora=merge_lora
+        )
 
     return out
+
+
+def _qwen3_weights_ref_hf_stream(qwen3_model: Any, tie_word_embeddings: Optional[bool] = None) -> _StreamingHFWeights:
+    cfg = qwen3_model.config
+    tie = cfg.weight_tying == WeightTyingType.Enabled if tie_word_embeddings is None else bool(tie_word_embeddings)
+    n_kv = cfg.num_key_value_heads
+    head_dim = cfg.head_dim
+    kv_dim = n_kv * head_dim
+    H = cfg.hidden_size
+    params = qwen3_model.parameters()
+    root_prefix = next(iter(params)).split("/")[0]
+
+    def get(name: str) -> ttnn.Tensor:
+        if name not in params:
+            raise RuntimeError(
+                f"ttml parameter {name!r} not found; available keys (first 10): {sorted(params.keys())[:10]}"
+            )
+        return params[name].get_value()
+
+    groups: list[Tuple[Tuple[str, ...], Callable[[], dict[str, ttnn.Tensor]]]] = []
+
+    def _add_direct(key: str, param_name: str, layer: Any = None) -> None:
+        if layer is not None and _is_lora_layer(layer):
+            groups.append(((key,), lambda _k=key, _l=layer: {_k: merge_lora_weight(_l)}))
+        else:
+            groups.append(((key,), lambda _k=key, _p=param_name: {_k: get(_p)}))
+
+    if tie:
+        _add_direct("model.embed_tokens.weight", f"{root_prefix}/fc/weight")
+        _add_direct("lm_head.weight", f"{root_prefix}/fc/weight")
+    else:
+        _add_direct("model.embed_tokens.weight", f"{root_prefix}/tok_emb/weight")
+        _add_direct("lm_head.weight", f"{root_prefix}/fc/weight")
+    _add_direct("model.norm.weight", f"{root_prefix}/ln_fc/weight")
+
+    for i in range(cfg.num_hidden_layers):
+        block = qwen3_model.blocks[i]
+        tp = f"{root_prefix}/blocks/{i}"
+        hp = f"model.layers.{i}"
+
+        _add_direct(f"{hp}.self_attn.q_proj.weight", f"{tp}/self_attn/q_proj/weight", block.self_attn.q_proj)
+        _add_direct(f"{hp}.self_attn.o_proj.weight", f"{tp}/self_attn/o_proj/weight", block.self_attn.o_proj)
+        _add_direct(f"{hp}.self_attn.q_norm.weight", f"{tp}/self_attn/q_norm/weight")
+        _add_direct(f"{hp}.self_attn.k_norm.weight", f"{tp}/self_attn/k_norm/weight")
+
+        kv_keys = (f"{hp}.self_attn.k_proj.weight", f"{hp}.self_attn.v_proj.weight")
+
+        def _load_kv(
+            _layer=block.self_attn.kv_proj,
+            _p=f"{tp}/self_attn/kv_proj/weight",
+            _hp=hp,
+            _idx=i,
+        ) -> dict[str, ttnn.Tensor]:
+            kv, owned = _effective_layer_weight(_layer, get(_p), merge_lora=True)
+            try:
+                assert tuple(kv.shape) == (
+                    1,
+                    1,
+                    2 * kv_dim,
+                    H,
+                ), f"kv_proj shape mismatch at layer {_idx}: got {tuple(kv.shape)}, expected (1, 1, {2 * kv_dim}, {H})"
+                return {
+                    f"{_hp}.self_attn.k_proj.weight": ttnn.slice(kv, [0, 0, 0, 0], [1, 1, kv_dim, H]),
+                    f"{_hp}.self_attn.v_proj.weight": ttnn.slice(kv, [0, 0, kv_dim, 0], [1, 1, 2 * kv_dim, H]),
+                }
+            finally:
+                if owned:
+                    ttnn.deallocate(kv)
+
+        groups.append((kv_keys, _load_kv))
+        _add_direct(f"{hp}.input_layernorm.weight", f"{tp}/input_layernorm/weight")
+        _add_direct(f"{hp}.post_attention_layernorm.weight", f"{tp}/post_attention_layernorm/weight")
+        _add_direct(f"{hp}.mlp.gate_proj.weight", f"{tp}/mlp/gate_proj/weight", block.mlp.gate_proj)
+        _add_direct(f"{hp}.mlp.up_proj.weight", f"{tp}/mlp/up_proj/weight", block.mlp.up_proj)
+        _add_direct(f"{hp}.mlp.down_proj.weight", f"{tp}/mlp/down_proj/weight", block.mlp.down_proj)
+
+    return _StreamingHFWeights(groups)

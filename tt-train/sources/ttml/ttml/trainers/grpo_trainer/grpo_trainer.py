@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 
 import os
+from pathlib import Path
 import numpy as np
 import torch
 import ttml
@@ -40,10 +41,12 @@ from ttml.common.utils import (
     validate_precision,
 )
 from ttml.modules import RunMode
+from ttml.modules.lora import LoraBlocks, LoraConfig, LoraModel
 
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
+from .peft_export import export_peft_adapter
 from .tool_calling import tool_response_texts
 
 if TYPE_CHECKING:
@@ -291,18 +294,65 @@ class DisaggregatedWeightSyncConfig:
             )
 
 
-def _parse_weight_sync_config(raw: Any) -> DisaggregatedWeightSyncConfig:
-    if isinstance(raw, DisaggregatedWeightSyncConfig):
+@dataclass
+class AdapterReloadWeightSyncConfig:
+    """Runtime PEFT adapter-reload weight-sync settings under ``http_rollout_config.weight_sync``.
+
+    Exports only the trained LoRA adapter (via :func:`ttml.formats.peft.export_peft`) to a
+    versioned directory under ``adapter_dir`` and reloads it in-place on serving backends that
+    support runtime LoRA (e.g. SGLang ``/load_lora_adapter`` or vLLM ``/v1/load_lora_adapter``).
+    """
+
+    adapter_dir: str
+    adapter_name: str = "grpo_lora"
+    reload_endpoint: Optional[str] = None
+    load_inplace: bool = True
+    keep_last: int = 3
+    type: Literal["adapter_reload"] = "adapter_reload"
+
+    def __post_init__(self) -> None:
+        if self.type != "adapter_reload":
+            raise ValueError(f"http_rollout_config.weight_sync: 'type' must be 'adapter_reload', got {self.type!r}")
+        for field_name in ("adapter_dir", "adapter_name"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"http_rollout_config.weight_sync: '{field_name}' must be a non-empty string, got {val!r}"
+                )
+        if self.reload_endpoint is not None and (
+            not isinstance(self.reload_endpoint, str) or not self.reload_endpoint.strip()
+        ):
+            raise ValueError(
+                "http_rollout_config.weight_sync: 'reload_endpoint' must be a non-empty string when set, "
+                f"got {self.reload_endpoint!r}"
+            )
+        if not isinstance(self.load_inplace, bool):
+            raise ValueError(
+                f"http_rollout_config.weight_sync: 'load_inplace' must be a bool, got {self.load_inplace!r}"
+            )
+        if isinstance(self.keep_last, bool) or not isinstance(self.keep_last, int) or self.keep_last < 1:
+            raise ValueError(
+                f"http_rollout_config.weight_sync: 'keep_last' must be an int >= 1, got {self.keep_last!r}"
+            )
+
+
+def _parse_weight_sync_config(raw: Any) -> DisaggregatedWeightSyncConfig | AdapterReloadWeightSyncConfig:
+    if isinstance(raw, (DisaggregatedWeightSyncConfig, AdapterReloadWeightSyncConfig)):
         return raw
     if not isinstance(raw, dict):
         raise ValueError(
-            "http_rollout_config: 'weight_sync' must be a mapping or DisaggregatedWeightSyncConfig, "
-            f"got {type(raw).__name__}"
+            "http_rollout_config: 'weight_sync' must be a mapping, DisaggregatedWeightSyncConfig, "
+            f"or AdapterReloadWeightSyncConfig, got {type(raw).__name__}"
         )
     ws_type = raw.get("type")
     if ws_type == "disaggregated":
         return DisaggregatedWeightSyncConfig(**raw)
-    raise ValueError(f"http_rollout_config.weight_sync: unsupported 'type'={ws_type!r}; expected 'disaggregated'.")
+    if ws_type == "adapter_reload":
+        return AdapterReloadWeightSyncConfig(**raw)
+    raise ValueError(
+        f"http_rollout_config.weight_sync: unsupported 'type'={ws_type!r}; "
+        "expected 'disaggregated' or 'adapter_reload'."
+    )
 
 
 @dataclass
@@ -451,9 +501,36 @@ class GRPOConfig:
     precision: Optional[dict] = None
     # Multi-turn tool-calling rollouts (ttt_remote_* only), from the grpo_config.multi_turn yaml section.
     multi_turn: Optional[MultiTurnConfig] = None
+    # Optional LoRA / PEFT configuration. When set, setup_ttml_model wraps the base model in LoraModel,
+    # freezes all base weights, restricts optimizer / grad sync / grad clipping to trainable adapter params,
+    # and enables zero-extra-VRAM KL-to-base via model.disable_adapters().
+    peft_config: Optional[LoraConfig] = None
+    # When True (default) and peft_config is enabled, each trainer checkpoint also writes a HuggingFace PEFT
+    # adapter directory at ``<ckpt_dir>/peft_adapter``.
+    export_peft_on_checkpoint: bool = True
 
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
+
+        if not isinstance(self.export_peft_on_checkpoint, bool):
+            raise TypeError(
+                f"grpo_config: 'export_peft_on_checkpoint' must be a bool, "
+                f"got {type(self.export_peft_on_checkpoint).__name__}."
+            )
+
+        if isinstance(self.peft_config, dict):
+            peft_dict = dict(self.peft_config)
+            raw_blocks = peft_dict.get("target_blocks")
+            if isinstance(raw_blocks, dict):
+                peft_dict["target_blocks"] = {
+                    k: (LoraBlocks(**v) if isinstance(v, dict) else v) for k, v in raw_blocks.items()
+                }
+            self.peft_config = LoraConfig(**peft_dict)
+        elif self.peft_config is not None and not isinstance(self.peft_config, LoraConfig):
+            raise TypeError(
+                f"grpo_config: 'peft_config' must be a LoraConfig, dict, or None, "
+                f"got {type(self.peft_config).__name__}."
+            )
 
         def _is_finite_num(v: Any) -> bool:
             return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
@@ -619,6 +696,10 @@ class GRPOConfig:
                 raise ValueError(
                     f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
                     "'http_rollout_config' section."
+                )
+            if isinstance(self.http_rollout.weight_sync, AdapterReloadWeightSyncConfig) and self.peft_config is None:
+                raise ValueError(
+                    "grpo_config: http_rollout_config.weight_sync.type='adapter_reload' requires 'peft_config' (LoRA)."
                 )
             if self.remote_rollout is not None:
                 raise ValueError(
@@ -803,6 +884,15 @@ def get_grpo_config(yaml_config: dict) -> GRPOConfig:
         if not isinstance(multi_turn, dict):
             raise ValueError("grpo_config: 'multi_turn' must be a section; remove it for single-turn rollouts.")
         fields["multi_turn"] = MultiTurnConfig(**multi_turn)
+
+    peft_section = yaml_config.get("peft_config")
+    if peft_section is not None:
+        if "peft_config" in fields and fields["peft_config"] is not None:
+            raise ValueError(
+                "grpo_config: 'peft_config' was set both at top-level and under training_config.grpo_config; "
+                "specify it in only one place."
+            )
+        fields["peft_config"] = peft_section
 
     return GRPOConfig(**fields)
 
@@ -1760,6 +1850,11 @@ class GRPOTrainer:
 
         if ref_model is not None and ref_model_factory is not None:
             raise ValueError("GRPOTrainer: pass at most one of 'ref_model' or 'ref_model_factory', not both.")
+        if config.kl_coef > 0.0 and ref_model is None and ref_model_factory is None and config.peft_config is None:
+            raise ValueError(
+                "GRPOTrainer: kl_coef > 0 requires either 'peft_config' (for zero-VRAM disable_adapters() "
+                "KL-to-base) or an explicit 'ref_model' / 'ref_model_factory'."
+            )
         if (ref_model is not None or ref_model_factory is not None) and config.kl_coef == 0.0:
             logging.warning(
                 "GRPOTrainer: ref_model/ref_model_factory was provided while config.kl_coef == 0.0; "
@@ -1825,7 +1920,11 @@ class GRPOTrainer:
 
         if cfg.backend.in_process:
             self.model, self.tokenizer = setup_ttml_model(
-                transformer_config, device_config, self.model_source, precision=self.config.precision
+                transformer_config,
+                device_config,
+                self.model_source,
+                precision=self.config.precision,
+                peft_config=self.config.peft_config,
             )
             self._batch_layout = resolve_batch_layout()
             self._init_ref_model()
@@ -1852,6 +1951,7 @@ class GRPOTrainer:
                     self.model_source,
                     cfg.backend.num_command_queues,
                     precision=self.config.precision,
+                    peft_config=self.config.peft_config,
                 )
                 self._batch_layout = resolve_batch_layout()
                 self._init_ref_model()
@@ -1869,11 +1969,24 @@ class GRPOTrainer:
         if ref_model is None and ref_model_factory is not None and self.config.kl_coef > 0.0:
             self._ref_model = ref_model_factory()
             ref_model = self._ref_model
-        if self.config.kl_coef > 0.0 and ref_model is None and not hasattr(self.model, "disable_adapters"):
-            raise ValueError(
-                "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
-                "or an explicit ref_model / ref_model_factory."
-            )
+        if self.config.kl_coef > 0.0 and ref_model is None:
+            if not hasattr(self.model, "disable_adapters"):
+                raise ValueError(
+                    "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
+                    "or an explicit ref_model / ref_model_factory."
+                )
+            if hasattr(self.model, "parameters"):
+                non_lora_trainable = [
+                    name
+                    for name, tensor in self.model.parameters().items()
+                    if tensor.get_requires_grad() and not (name.endswith("/lora_A") or name.endswith("/lora_B"))
+                ]
+                if non_lora_trainable:
+                    raise ValueError(
+                        "GRPOTrainer: kl_coef > 0 with disable_adapters() requires all non-LoRA parameters "
+                        f"to be frozen (otherwise the reference drifts during training); found trainable: "
+                        f"{non_lora_trainable[:4]}. Pass an explicit ref_model / ref_model_factory instead."
+                    )
 
     def _build_rollout_client(self, mesh_device: Any) -> Any:
         cfg = self.config
@@ -2531,29 +2644,36 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
+        needs_params = (
+            self._batch_layout.fsdp_enabled
+            or self._batch_layout.ddp_context_enabled
+            or self._batch_layout.ddp_enabled
+            or self.config.use_clip_grad_norm
+        )
+        params = self.model.parameters() if needs_params else None
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(params)
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
             # be a silent no-op here — it reduces over named mesh axes, and this
             # path opens no named mesh (``maybe_mesh()`` is None), so it would
             # leave gradients un-averaged.
-            ttml.core.distributed.synchronize_gradients(self.model.parameters())
+            ttml.core.distributed.synchronize_gradients(params)
         elif self._batch_layout.ddp_enabled:
             # Named-mesh DDP (Qwen3): no parallelism context exists,
             # so all-reduce + average grads over the "dp" mesh axis — the same
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(params)
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)
 
         if self.config.use_clip_grad_norm:
             ttml.core.clip_grad_norm(
-                self.model.parameters(),
+                params,
                 self.config.clip_grad_norm_max_norm,
             )
 
@@ -2590,6 +2710,23 @@ class GRPOTrainer:
         if self._monitor_cb is not None:
             self._time_callback(self._monitor_cb, "on_step_end", self, step, **self.metrics)
 
+    def export_peft(
+        self,
+        out_dir: str | os.PathLike,
+        *,
+        dtype: Any = np.float32,
+        base_model_name_or_path: Optional[str] = None,
+    ) -> Path:
+        """Export the policy's LoRA adapters in HuggingFace PEFT format (``adapter_config.json`` +
+        ``adapter_model.safetensors``). Callable after any optimizer step or from a callback."""
+        return export_peft_adapter(
+            self.model,
+            out_dir,
+            base_model_name_or_path=base_model_name_or_path or self.model_source,
+            lora_config=self.config.peft_config,
+            dtype=dtype,
+        )
+
     def _maybe_checkpoint(self) -> None:
         """Save a checkpoint on interval + fire ``on_save`` for non-monitor
         callbacks (their timings fold into ``self.metrics``).
@@ -2609,6 +2746,8 @@ class GRPOTrainer:
             learning_rate=self.metrics["lr"],
         )
         ckpt_dir = os.path.join(cfg.output_dir, "checkpoints", f"grpo_step_{step}")
+        if isinstance(self.model, LoraModel) and cfg.export_peft_on_checkpoint:
+            self.export_peft(os.path.join(ckpt_dir, "peft_adapter"))
         for cb in self.callbacks:
             if cb is self._monitor_cb:
                 continue

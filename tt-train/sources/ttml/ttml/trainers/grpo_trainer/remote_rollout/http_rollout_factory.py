@@ -18,7 +18,12 @@ from typing import Any, Dict, Optional
 from ..grpo_ttml_model import CHECKPOINT_FILE, weights_ref_hf_dict
 from .disaggregated_weight_bridge import DisaggregatedWeightSender
 from .http_client import http_json
-from .http_rollout_client import DisaggregatedHttpWeightSync, HttpRolloutClient, wait_for_worker_ready
+from .http_rollout_client import (
+    AdapterReloadWeightSync,
+    DisaggregatedHttpWeightSync,
+    HttpRolloutClient,
+    wait_for_worker_ready,
+)
 from .http_rollout_codec import service_root_url
 from .weight_table import verify_matching_weight_table_layout
 
@@ -197,11 +202,65 @@ def build_http_rollout_client(
     """Build and validate an :class:`HttpRolloutClient` from ``http_rollout_config``."""
     ws = hc.weight_sync
     ws_type = getattr(ws, "type", None)
+    if ws_type == "adapter_reload":
+        weight_sync: Any = AdapterReloadWeightSync(
+            worker_url=hc.worker_url,
+            adapter_dir=ws.adapter_dir,
+            base_model_name_or_path=model_source,
+            adapter_name=ws.adapter_name,
+            control_url=hc.control_url,
+            reload_endpoint=ws.reload_endpoint,
+            load_inplace=ws.load_inplace,
+            protocol=hc.protocol,
+            agent_orchestrator_url=hc.agent_orchestrator_url,
+            keep_last=ws.keep_last,
+        )
+        try:
+            wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
+            if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
+                wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
+            if hc.agent_orchestrator_url:
+                wait_for_worker_ready(hc.agent_orchestrator_url, timeout_s=hc.ready_timeout_s)
+            resolved_model_name = validate_http_worker_info(
+                hc.control_url or hc.worker_url,
+                sender=None,
+                model_source=model_source,
+                timeout_s=hc.ready_timeout_s,
+                max_completion_length=max_completion_length,
+                max_sequence_length=max_sequence_length,
+                expected_model_name=hc.model_name,
+            )
+            return HttpRolloutClient(
+                worker_url=hc.worker_url,
+                control_url=hc.control_url,
+                weight_sync=weight_sync,
+                num_generations=num_generations,
+                max_completion_length=max_completion_length,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                protocol=hc.protocol,
+                model_name=resolved_model_name,
+                agent_orchestrator_url=hc.agent_orchestrator_url,
+                env_id=hc.env_id,
+                max_turns=hc.max_turns,
+            )
+        except BaseException:
+            weight_sync.close()
+            raise
+
     if ws_type != "disaggregated":
-        raise ValueError(f"Unsupported http_rollout_config.weight_sync.type={ws_type!r}; expected 'disaggregated'.")
+        raise ValueError(
+            f"Unsupported http_rollout_config.weight_sync.type={ws_type!r}; "
+            "expected 'disaggregated' or 'adapter_reload'."
+        )
 
     os.makedirs(os.path.dirname(os.path.abspath(ws.weight_table_path)), exist_ok=True)
-    template_weights = weights_ref_hf_dict(model)
+    from ttml.modules.lora import LoraModel
+
+    template_weights = (
+        weights_ref_hf_dict(model, merge_lora=False) if isinstance(model, LoraModel) else weights_ref_hf_dict(model)
+    )
     try:
         sender = DisaggregatedWeightSender(
             mesh_device=mesh_device,

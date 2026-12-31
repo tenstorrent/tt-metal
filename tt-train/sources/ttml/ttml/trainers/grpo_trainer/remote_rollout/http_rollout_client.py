@@ -57,10 +57,14 @@ Async worker contract (``check_version_match=False``, used by ``http_remote_asyn
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import threading
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 import numpy as np
@@ -356,6 +360,275 @@ class DisaggregatedHttpWeightSync:
 
     def close(self) -> None:
         self.weight_sender.close()
+
+
+@dataclass(frozen=True)
+class AdapterReloadStats:
+    """Measured timings for one runtime PEFT adapter-reload sync."""
+
+    version: int
+    wire_version: int
+    adapter_name: str
+    adapter_path: str
+    export_s: float
+    reload_s: float
+    total_s: float
+
+
+def _is_optional_endpoint_unsupported(exc: RuntimeError) -> bool:
+    cause = exc.__cause__
+    return isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 405, 501)
+
+
+class AdapterReloadWeightSync:
+    """Adapter-only :class:`WeightSyncClient` for LoRA rollout workers.
+
+    Exports only the trained PEFT adapter to ``{adapter_dir}/v{version}`` via
+    :func:`~ttml.trainers.grpo_trainer.peft_export.export_peft_adapter` and
+    reloads it in place on the serving worker (defaulting to
+    ``/load_lora_adapter`` for SGLang or ``/v1/load_lora_adapter`` for
+    vLLM/OpenAI servers), avoiding full-model weight merges and transfers.
+    """
+
+    def __init__(
+        self,
+        *,
+        worker_url: str,
+        adapter_dir: str,
+        base_model_name_or_path: str,
+        adapter_name: str = "grpo_lora",
+        control_url: Optional[str] = None,
+        reload_endpoint: Optional[str] = None,
+        load_inplace: bool = True,
+        protocol: str = "auto",
+        request_timeout_s: float = 600.0,
+        agent_orchestrator_url: Optional[str] = None,
+        keep_last: int = 3,
+    ) -> None:
+        if float(request_timeout_s) <= 0:
+            raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
+        if not isinstance(adapter_dir, str) or not adapter_dir.strip():
+            raise ValueError(f"adapter_dir must be a non-empty string, got {adapter_dir!r}")
+        if not isinstance(adapter_name, str) or not adapter_name.strip():
+            raise ValueError(f"adapter_name must be a non-empty string, got {adapter_name!r}")
+        if isinstance(keep_last, bool) or not isinstance(keep_last, int) or keep_last < 1:
+            raise ValueError(f"keep_last must be an int >= 1, got {keep_last!r}")
+
+        self.worker_url = worker_url.rstrip("/")
+        self._worker_root_url = service_root_url(self.worker_url)
+        self.control_url = (control_url or self._worker_root_url).rstrip("/")
+        self.protocol = resolve_protocol(self.worker_url, protocol)
+        self.adapter_dir = os.path.abspath(adapter_dir)
+        self.adapter_name = adapter_name
+        self.base_model_name_or_path = base_model_name_or_path
+        if reload_endpoint is not None:
+            ep = reload_endpoint.strip()
+            self.reload_endpoint = ep if ep.startswith("/") else f"/{ep}"
+        else:
+            self.reload_endpoint = "/v1/load_lora_adapter" if self.protocol == "openai" else "/load_lora_adapter"
+        self.load_inplace = bool(load_inplace)
+        self.agent_orchestrator_url: Optional[str] = (
+            agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
+        )
+        self._request_timeout_s = float(request_timeout_s)
+        self._keep_last = keep_last
+
+        self._pushed_once: bool = False
+        self._version_offset: int = 0
+        self._last_logical_version: int = 0
+        self._last_wire_version: int = 0
+        self._written_dirs: List[Path] = []
+        self.sync_history: List[AdapterReloadStats] = []
+
+    def export_adapter(self, model: Any, *, version: int) -> Tuple[Path, float]:
+        """Export ``model``'s LoRA adapter to ``{adapter_dir}/v{version}`` and return ``(path, elapsed_s)``."""
+        from ..peft_export import export_peft_adapter
+
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"version must be a non-negative int, got {version!r}")
+        os.makedirs(self.adapter_dir, exist_ok=True)
+        out_dir = Path(self.adapter_dir) / f"v{version}"
+        t0 = time.perf_counter()
+        export_peft_adapter(model, out_dir, self.base_model_name_or_path)
+        return out_dir, time.perf_counter() - t0
+
+    def reload_exported_adapter(self, adapter_path: Path, *, version: int, export_s: float = 0.0) -> AdapterReloadStats:
+        """Notify the worker to load ``adapter_path`` in place (bracketing optional pause/flush/resume)."""
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"version must be a non-negative int, got {version!r}")
+
+        t_reload = time.perf_counter()
+        episodes_paused = False
+        generation_paused = False
+        reload_attempted = False
+        wire_version = version
+        try:
+            if self.agent_orchestrator_url is not None:
+                episodes_paused = True
+                http_json(
+                    f"{self.agent_orchestrator_url}/pause_episodes",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+            pause_resp: Optional[Dict[str, Any]] = None
+            try:
+                pause_resp = http_json(
+                    f"{self.control_url}/pause_generation",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                    strict_json=True,
+                )
+                generation_paused = True
+            except RuntimeError as exc:
+                if not _is_optional_endpoint_unsupported(exc):
+                    raise
+
+            if not self._pushed_once:
+                remote_ver = pause_resp.get("weight_version") if isinstance(pause_resp, dict) else None
+                if remote_ver is not None:
+                    if isinstance(remote_ver, bool):
+                        raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
+                    pending_offset = max(0, int(remote_ver) + 1 - version)
+                else:
+                    pending_offset = 0
+            else:
+                pending_offset = self._version_offset
+                if version + pending_offset <= self._last_wire_version:
+                    pending_offset = self._last_wire_version + 1 - version
+            wire_version = version + pending_offset
+
+            payload: Dict[str, Any] = {
+                "lora_name": self.adapter_name,
+                "lora_path": str(adapter_path),
+                "load_inplace": self.load_inplace,
+                "weight_version": wire_version,
+            }
+            reload_attempted = True
+            reload_resp = http_json(
+                f"{self.control_url}{self.reload_endpoint}",
+                payload,
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            if isinstance(reload_resp, dict) and (
+                reload_resp.get("status") == "error" or reload_resp.get("ok") is False
+            ):
+                raise RuntimeError(f"{self.reload_endpoint} reported failure: {reload_resp!r}")
+
+            self._version_offset = pending_offset
+            self._last_logical_version = version
+            self._last_wire_version = wire_version
+            self._pushed_once = True
+
+            try:
+                flush_resp = http_json(
+                    f"{self._worker_root_url}/flush_cache",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+                if isinstance(flush_resp, dict) and (
+                    flush_resp.get("status") == "error" or flush_resp.get("ok") is False
+                ):
+                    raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
+            except RuntimeError as exc:
+                if not _is_optional_endpoint_unsupported(exc):
+                    raise
+        except BaseException:
+            if not reload_attempted:
+                recovery_timeout = min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s)
+                if generation_paused:
+                    try:
+                        http_json(
+                            f"{self.control_url}/resume_generation",
+                            {},
+                            method="POST",
+                            timeout_s=recovery_timeout,
+                        )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_generation after failed adapter reload also failed: %s", resume_exc
+                        )
+                if episodes_paused and self.agent_orchestrator_url is not None:
+                    try:
+                        http_json(
+                            f"{self.agent_orchestrator_url}/resume_episodes",
+                            {},
+                            method="POST",
+                            timeout_s=recovery_timeout,
+                        )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_episodes after failed adapter reload also failed: %s", resume_exc
+                        )
+            raise
+
+        if generation_paused:
+            http_json(
+                f"{self.control_url}/resume_generation",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+        if episodes_paused and self.agent_orchestrator_url is not None:
+            http_json(
+                f"{self.agent_orchestrator_url}/resume_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+
+        reload_s = time.perf_counter() - t_reload
+        self._prune_old_adapters(adapter_path)
+        stats = AdapterReloadStats(
+            version=version,
+            wire_version=wire_version,
+            adapter_name=self.adapter_name,
+            adapter_path=str(adapter_path),
+            export_s=export_s,
+            reload_s=reload_s,
+            total_s=export_s + reload_s,
+        )
+        self.sync_history.append(stats)
+        logger.info(
+            "[http_adapter_reload] v=%d (wire=%d) adapter=%s path=%s export=%.3fs reload=%.3fs total=%.3fs",
+            version,
+            wire_version,
+            self.adapter_name,
+            adapter_path,
+            export_s,
+            reload_s,
+            stats.total_s,
+        )
+        return stats
+
+    def _prune_old_adapters(self, latest: Path) -> None:
+        if latest not in self._written_dirs:
+            self._written_dirs.append(latest)
+        while len(self._written_dirs) > self._keep_last:
+            old_dir = self._written_dirs.pop(0)
+            if old_dir != latest:
+                shutil.rmtree(old_dir, ignore_errors=True)
+
+    def send_model(self, model: Any, *, version: int) -> AdapterReloadStats:
+        """Export ``model``'s LoRA adapter and reload it on the rollout worker."""
+        adapter_path, export_s = self.export_adapter(model, version=version)
+        return self.reload_exported_adapter(adapter_path, version=version, export_s=export_s)
+
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> AdapterReloadStats:
+        """Implement :class:`WeightSyncClient` by accepting ``{'__model__': LoraModel}``."""
+        model = hf_dict.get("__model__")
+        if model is None:
+            raise TypeError(
+                "AdapterReloadWeightSync requires a LoraModel via send_model(model, version=...) "
+                "or push_weights(client, model, version)"
+            )
+        return self.send_model(model, version=version)
+
+    def close(self) -> None:
+        return None
 
 
 class HttpRolloutClient:
@@ -656,6 +929,28 @@ class HttpRolloutClient:
                 f"(wire={self._last_wire_version})"
             )
         return completions, token_logprobs, batch_version, loss_mask
+
+    @property
+    def uses_adapter_reload(self) -> bool:
+        return isinstance(self.weight_sync, AdapterReloadWeightSync)
+
+    def send_model_weights(self, model: Any, *, version: int) -> Any:
+        """Push a LoRA model's PEFT adapter directly when configured with :class:`AdapterReloadWeightSync`."""
+        if not isinstance(self.weight_sync, AdapterReloadWeightSync):
+            raise RuntimeError("HttpRolloutClient.send_model_weights requires AdapterReloadWeightSync")
+        try:
+            result = self.weight_sync.send_model(model, version=version)
+        except BaseException:
+            if self.weight_sync._pushed_once:
+                self._record_committed_version(
+                    logical_version=self.weight_sync._last_logical_version,
+                    wire_version=self.weight_sync._last_wire_version,
+                )
+            raise
+        wire_version = _extract_wire_version(result)
+        self._record_committed_version(logical_version=version, wire_version=wire_version)
+        self.sync_history.append(result)
+        return result
 
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
         """Delegate weight push for logical ``version`` to :attr:`weight_sync`."""

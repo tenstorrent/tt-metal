@@ -2,9 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -316,10 +317,13 @@ class LoraLinear(AbstractModuleBase):
         for axis_name in partial_axes(self.weight.tensor):
             mark_partial(self.lora_A, axis_name)
             mark_partial(self.lora_B, axis_name)
+        self._adapters_disabled = False
 
     def forward(self, x):
         bias = self.bias.tensor if self.bias is not None else None
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias)
+        if self._adapters_disabled:
+            return base
         lora_input = x
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
@@ -391,6 +395,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features, mapper=lora_B_mapper))
         # On a fused base layer lora_B's rows are in the same per-shard [Q_d | K_d | V_d] order as the base output's.
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
+        self._adapters_disabled = False
 
     def forward(self, x):
         bias_t = self.bias.tensor if self.bias is not None else None
@@ -399,6 +404,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
         if self.gather_output:
             base = gather_features(base, self.cluster_axis)
+        if self._adapters_disabled:
+            return base
         # lora_A is replicated so it operates on the full input; lora_B is
         # column-sharded, producing a sharded update that must be gathered
         # whenever the base path is gathered.
@@ -449,6 +456,7 @@ class LoraRowParallelLinear(AbstractModuleBase):
         if self.sequence_parallel:
             # It multiplies the sequence-sharded sum, so like the base bias it sees only this rank's tokens.
             mark_partial(self.lora_B, self.axis_name)
+        self._adapters_disabled = False
 
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
@@ -456,6 +464,8 @@ class LoraRowParallelLinear(AbstractModuleBase):
         base = sum_tp_partials(base, self.cluster_axis, self.sequence_parallel)
         if self.bias is not None:
             base = ttml.ops.binary.add(base, self.bias.tensor)
+        if self._adapters_disabled:
+            return base
         # lora_A is row-sharded (each device sees a slice of in_features), so its partial
         # projections are summed exactly like the base path's before the replicated lora_B.
         lora_input = x
@@ -488,6 +498,80 @@ def _is_unsupported_lora_parent(module: AbstractModuleBase) -> bool:
     return any((cls.__module__, cls.__qualname__) in _UNSUPPORTED_LORA_PARENTS for cls in type(module).__mro__)
 
 
+def merge_lora_weight(layer: AbstractModuleBase) -> ttnn.Tensor:
+    """Compute effective merged weight ``W + scaling * (lora_B @ lora_A)`` on device without mutating ``layer.weight``.
+
+    Handles ``LoraBlocks`` (block-diagonal fused adapters), FSDP-sharded base
+    weights (all-gathering base axes on which adapters are replicated), and
+    mixed-precision master weights. Scales the smaller low-rank factor prior to
+    matmul and deallocates all transient device buffers.
+    """
+    base_orig = layer.weight.tensor.get_value()
+    a_val = layer.lora_A.tensor.get_value()
+    b_val = layer.lora_B.tensor.get_value()
+    target_dtype = base_orig.dtype
+    transients: list[ttnn.Tensor] = []
+
+    try:
+        if a_val.dtype != target_dtype:
+            a_val = ttnn.typecast(a_val, target_dtype)
+            transients.append(a_val)
+        if b_val.dtype != target_dtype:
+            b_val = ttnn.typecast(b_val, target_dtype)
+            transients.append(b_val)
+
+        constants = getattr(layer, "_block_constants", None)
+        if constants is not None:
+            expand, mask = constants
+            if expand is not None:
+                expand_t = expand
+                if expand_t.dtype != target_dtype:
+                    expand_t = ttnn.typecast(expand_t, target_dtype)
+                    transients.append(expand_t)
+                expanded = ttnn.matmul(b_val, expand_t, transpose_b=True)
+                transients.append(expanded)
+            else:
+                expanded = b_val
+            mask_t = mask
+            if mask_t.dtype != target_dtype:
+                mask_t = ttnn.typecast(mask_t, target_dtype)
+                transients.append(mask_t)
+            b_val = ttnn.multiply(expanded, mask_t)
+            transients.append(b_val)
+
+        scaling = float(layer.scaling)
+        if scaling != 1.0:
+            if math.prod(b_val.shape) <= math.prod(a_val.shape):
+                b_val = ttnn.multiply(b_val, scaling)
+                transients.append(b_val)
+            else:
+                a_val = ttnn.multiply(a_val, scaling)
+                transients.append(a_val)
+
+        delta = ttnn.matmul(b_val, a_val)
+        transients.append(delta)
+
+        base_w = base_orig
+        if tuple(base_w.shape) != tuple(delta.shape):
+            base_sharding = ttml.Sharding(base_w)
+            delta_sharding = ttml.Sharding(delta)
+            for ax in range(len(base_sharding.placements)):
+                sdim = base_sharding.shard_dim(ax)
+                if sdim is not None and delta_sharding.shard_dim(ax) is None:
+                    base_w = ttml.core.distributed.all_gather(base_w, sdim, ax)
+                    transients.append(base_w)
+            if tuple(base_w.shape) != tuple(delta.shape):
+                raise ValueError(
+                    f"merge_lora_weight: base weight shape {tuple(base_w.shape)} != LoRA delta shape "
+                    f"{tuple(delta.shape)} after gathering FSDP axes"
+                )
+
+        return ttnn.add(base_w, delta)
+    finally:
+        for t in transients:
+            ttnn.deallocate(t)
+
+
 class LoraModel(AbstractModuleBase):
     """Wraps a model, freezes its parameters, and injects LoRA adapters.
 
@@ -500,6 +584,8 @@ class LoraModel(AbstractModuleBase):
     def __init__(self, model: AbstractModuleBase, config: LoraConfig) -> None:
         super().__init__()
         self.model = model
+        self.lora_config = config
+        self._lora_layers: list[AbstractModuleBase] = []
         verbose = config.verbose
 
         if verbose and not config.target_modules:
@@ -525,6 +611,7 @@ class LoraModel(AbstractModuleBase):
             tensor.set_requires_grad(False)
 
         injected = self._inject(model, "", patterns, blocks, config, shared={})
+        self.injected_modules: list[str] = list(injected)
         if verbose:
             print("[LoRA] Injecting LoRA")
             for name in injected:
@@ -594,6 +681,7 @@ class LoraModel(AbstractModuleBase):
                         f"ColumnParallelLinear, not '{type(child).__name__}'"
                     )
 
+                self._lora_layers.append(lora_layer)
                 if isinstance(module, ModuleList):
                     module[int(name)] = lora_layer
                 elif isinstance(module, ModuleDict):
@@ -604,6 +692,30 @@ class LoraModel(AbstractModuleBase):
             elif isinstance(child, AbstractModuleBase):
                 injected.extend(self._inject(child, full_name, patterns, blocks, config, shared))
         return injected
+
+    @contextlib.contextmanager
+    def disable_adapters(self) -> Iterator[None]:
+        """Temporarily bypass all LoRA adapter branches so forward runs the frozen base model.
+
+        Zero extra VRAM for reference/base log-probs (e.g. GRPO KL-to-base).
+        Re-entrant: nested calls restore each layer's prior state on exit.
+        """
+        prev = [layer._adapters_disabled for layer in self._lora_layers]
+        for layer in self._lora_layers:
+            layer._adapters_disabled = True
+        try:
+            yield
+        finally:
+            for layer, was_disabled in zip(self._lora_layers, prev):
+                layer._adapters_disabled = was_disabled
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        model = self.__dict__.get("model")
+        if model is not None:
+            return getattr(model, name)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     @staticmethod
     def _unfreeze_trainable(model: AbstractModuleBase, trainable_modules: list[str]) -> None:
