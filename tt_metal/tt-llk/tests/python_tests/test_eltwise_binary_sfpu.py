@@ -2602,6 +2602,72 @@ def test_eltwise_binary_sfpu_hardsigmoid_bw_edges():
     _assert_bw_words("hardsigmoid_bw edges", x_words, grad_words, result, expected)
 
 
+# Two Dest blocks of a 16-bit Dest.
+_HARDSIGMOID_BW_OUT_OF_PLACE_TILES = 16
+
+
+def _hardsigmoid_bw_out_of_place_words():
+    """Seeded words over (-4, 4) in every tile, with an edge word in every eighth lane; every tile differs, so a read
+    of the wrong tile shows."""
+    generator = np.random.default_rng(1)
+    lanes = _HARDSIGMOID_BW_OUT_OF_PLACE_TILES * _ELEMENTS_PER_TILE
+    values = generator.uniform(-4.0, 4.0, lanes).astype(np.float32)
+    words = (values.view(np.uint32) >> _BF16_FP32_SHIFT).astype(np.uint16)
+    edges = _HARDSIGMOID_BW_X_WORDS + _HARDSIGMOID_BW_GRAD_WORDS
+    edge = slice(None, None, _HARDSIGMOID_BW_EDGE_STRIDE)
+    words[edge] = generator.choice(np.array(edges, dtype=np.uint16), lanes)[edge]
+    return words
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "vector_mode,iterations",
+    # The whole tile, the face subsets, and faces of 8 and 4 rows: the coverage table's shapes.
+    [
+        (VectorMode.RC, _BW_WHOLE_TILE_ITERATIONS),
+        (VectorMode.R, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.C, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.None_, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.R, 4),
+        (VectorMode.R, 2),
+    ],
+)
+@pytest.mark.parametrize(
+    # The x and grad tiles' distance from the output tile, in a Dest block: both before it, one before and one after
+    # it, x on the output tile, grad on the output tile, and both from one tile.
+    "out_of_place",
+    [(-2, -1), (-2, 1), (0, 1), (1, 0), (-1, -1)],
+)
+def test_eltwise_binary_sfpu_hardsigmoid_bw_out_of_place(
+    out_of_place, vector_mode, iterations
+):
+    """hardsigmoid_bw_tile<shape>(output, input, grad): the lanes *vector_mode* and *iterations* walk in the output
+    tile hold the result, read from the x and grad tiles *out_of_place* away; every other lane keeps its input. In
+    place, a lane the op fails to store can still hold the right value."""
+    tiles = _hardsigmoid_bw_out_of_place_words().reshape(-1, _ELEMENTS_PER_TILE)
+    expected = _bf16_round_trip(tiles)
+    written = _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=False)
+    x_offset, grad_offset = out_of_place
+    _, block_tiles = _bw_bf16_blocks(tiles.shape[0])
+    for block in range(0, tiles.shape[0], block_tiles):
+        out = block + _OUT_OF_PLACE_TILE
+        value = _hardsigmoid_bw_golden(tiles[out + x_offset], tiles[out + grad_offset])
+        expected[out] = np.where(written, value, expected[out])
+    result = _run_bw_bf16_tiles(
+        MathOperation.SfpuHardsigmoidBw,
+        tiles,
+        vector_mode=vector_mode,
+        out_of_place=out_of_place,
+        iterations=iterations,
+    )
+    _assert_bw_tiles(
+        f"hardsigmoid_bw out of place {out_of_place} {vector_mode.name} {iterations}",
+        tiles,
+        result,
+        expected,
+    )
+
+
 @skip_for_quasar
 @pytest.mark.parametrize("operand", ["x", "grad"])
 def test_eltwise_binary_sfpu_hardsigmoid_bw_every_word(operand):
