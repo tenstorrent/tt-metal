@@ -78,7 +78,8 @@ void kernel_main() {
 
                 float value = bfloat16_to_float(write_output_l1_ptr[index_inside_tile]);
                 value -= scaler;
-                write_output_l1_ptr[index_inside_tile] = float_to_bfloat16(value);
+                // Round to nearest: truncating leaves the target entry one bf16 step short of -scaler.
+                write_output_l1_ptr[index_inside_tile] = fp32_bits_to_bfloat16_rne(__builtin_bit_cast(uint32_t, value));
                 ++target_indices_idx;
             }
 
