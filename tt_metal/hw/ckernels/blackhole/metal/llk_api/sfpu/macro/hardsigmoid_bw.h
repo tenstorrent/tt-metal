@@ -94,8 +94,7 @@ public:
                     const sfpi::vFloat g = quiet_nan(nan_masks, grad_in);
                     const sfpi::vFloat scaled = sfpi::convert<sfpi::vFloat16b>(g * factor, sfpi::RoundMode::Nearest);
                     sfpi::vFloat result = 0.0f;
-                    v_if(x <= lower) { result = 0.0f; }
-                    v_elseif(x < upper) { result = scaled; }
+                    v_if(x > lower && x < upper) { result = scaled; }
                     v_endif;
                     // Outside the v_if: every lane must be written, and the store is what advances Dest.
                     out = result;
