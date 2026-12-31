@@ -382,6 +382,7 @@ TEST_F(GraphFabricInterDomain, LeavesOutOnlyCoresThatLeadOutOfTheJob) {
     ASSERT_NO_FATAL_FAILURE(set_inter_domain_fabric_config());
     const auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
     auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     const auto& links_inside = cluster.get_ethernet_connections();
 
     size_t inside = 0, outside = 0;
@@ -390,6 +391,10 @@ TEST_F(GraphFabricInterDomain, LeavesOutOnlyCoresThatLeadOutOfTheJob) {
         const auto inactive = control_plane.get_inactive_ethernet_cores(chip);
         for (const auto& core : active) {
             const auto channel = cluster.get_soc_desc(chip).logical_eth_core_to_chan_map.at(core);
+            // Fabric between domains routes over the outward links, so none may be left out.
+            rtoptions.set_fabric_inter_domain(true);
+            EXPECT_FALSE(control_plane.ethernet_core_leads_out_of_job(chip, core));
+            rtoptions.set_fabric_inter_domain(false);
             const bool leads_out = control_plane.ethernet_core_leads_out_of_job(chip, core);
             EXPECT_NE(leads_out, links_inside.contains(chip) && links_inside.at(chip).contains(channel))
                 << "chip " << chip << " core " << core.str();

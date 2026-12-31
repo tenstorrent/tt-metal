@@ -796,8 +796,7 @@ bool return_to_base_firmware_and_wait_for_heartbeat(
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             if (link_down_timeout_ms && elapsed > *link_down_timeout_ms) {
                 uint32_t rx_link_up = 0;
-                cluster.read_reg(
-                    &rx_link_up, target, hal.get_eth_fw_mailbox_val(tt_metal::FWMailboxMsg::RX_LINK_UP));
+                cluster.read_reg(&rx_link_up, target, hal.get_eth_fw_mailbox_val(tt_metal::FWMailboxMsg::RX_LINK_UP));
                 if (rx_link_up == 0) {
                     return false;
                 }

@@ -3265,8 +3265,11 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_inactive_ethernet_
     return inactive_ethernet_cores;
 }
 
-bool ControlPlane::ethernet_core_leads_out_of_job(
-    ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) const {
+bool ControlPlane::ethernet_core_leads_out_of_job(ChipId chip_id, const tt::tt_metal::CoreCoord& logical_core) const {
+    // With inter-domain fabric on, the job routes over its outward links, so they are not unused.
+    if (this->rtoptions_.get().get_fabric_inter_domain()) {
+        return false;
+    }
     // With more than one process the other end can belong to another process of the job.
     if (*distributed_context_.get().size() != 1) {
         return false;
