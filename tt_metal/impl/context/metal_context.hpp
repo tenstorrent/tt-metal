@@ -180,7 +180,8 @@ public:
         const BankMapping& l1_bank_remap,
         size_t worker_l1_size,
         bool minimal = false);
-    void teardown();
+    // Returns false if a chip's cores failed to reset.
+    bool teardown();
 
     // Schedules a device power release if no device is open; opening one cancels it. After a close, only opening a
     // device may touch this context's device state.

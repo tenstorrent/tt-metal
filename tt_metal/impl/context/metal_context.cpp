@@ -351,7 +351,7 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
     reinitialize_dispatch_managers();
 }
 
-void MetalContext::teardown() {
+bool MetalContext::teardown() {
     ZoneScoped;
 
     // Host state can outlive initialized_ after a power release.
@@ -363,7 +363,7 @@ void MetalContext::teardown() {
             host_transfer_stats_->reset();
         }
     }
-    teardown_device_state();
+    return teardown_device_state();
 }
 
 bool MetalContext::teardown_device_state() {
@@ -432,7 +432,8 @@ void MetalContext::release_device_power_after_close() {
 }
 
 bool MetalContext::prepare_power_release() {
-    if (device_error_detected() || any_device_open(env_)) {
+    // No scan for open devices: other contexts may be mid-destruction, and opening one cancels the release first.
+    if (device_error_detected()) {
         return false;
     }
     // Reset the cores before gating: a read of a gated tile hangs the NoC.
@@ -602,7 +603,7 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 
 MetalContext::~MetalContext() {
     // Under the release lock, so a pending release can't gate the chips mid-teardown.
-    get_cluster().clear_power_release_hook(this, [this] { teardown(); });
+    get_cluster().clear_power_release_hook(this, [this] { return teardown(); });
     device_manager_.reset();
     if (env_owned_) {
         delete env_;

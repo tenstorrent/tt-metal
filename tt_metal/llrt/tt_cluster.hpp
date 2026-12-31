@@ -444,8 +444,9 @@ public:
     void resume_device_power_release();
     // In a fork child: forgets the parent's pending release, without locking.
     void drop_device_power_release_in_fork_child();
-    // Clears `owner`'s hook, and runs `while_held` with no release in progress.
-    void clear_power_release_hook(const void* owner, const std::function<void()>& while_held);
+    // Clears `owner`'s hook, and runs `while_held` with no release in progress. If it returns false, cancels a pending
+    // release.
+    void clear_power_release_hook(const void* owner, const std::function<bool()>& while_held);
 
     const std::unordered_map<tt::tt_metal::CoreCoord, EthRouterMode>& get_eth_routing_info(ChipId chip_id) const {
         return this->device_eth_routing_info_.at(chip_id);

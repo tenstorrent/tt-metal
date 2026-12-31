@@ -491,13 +491,20 @@ void Cluster::resume_device_power_release() {
     }
 }
 
-void Cluster::clear_power_release_hook(const void* owner, const std::function<void()>& while_held) {
-    std::lock_guard lock(power_release_mutex_);
-    if (power_release_hook_owner_ == owner) {
-        power_release_hook_owner_ = nullptr;
-        power_release_hook_ = nullptr;
+void Cluster::clear_power_release_hook(const void* owner, const std::function<bool()>& while_held) {
+    {
+        std::lock_guard lock(power_release_mutex_);
+        if (power_release_hook_owner_ == owner) {
+            power_release_hook_owner_ = nullptr;
+            power_release_hook_ = nullptr;
+        }
+        if (while_held()) {
+            return;
+        }
+        log_warning(tt::LogDevice, "Not releasing device power: resetting the cores failed during teardown");
+        power_release_deadline_.reset();
     }
-    while_held();
+    power_release_cv_.notify_all();
 }
 
 void Cluster::claim_device_power() {
