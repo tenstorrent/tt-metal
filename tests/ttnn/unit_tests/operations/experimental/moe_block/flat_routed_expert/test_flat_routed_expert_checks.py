@@ -5,7 +5,10 @@ determinism and device time, each its own test over the same cases.
 
 A case is a model config (flat_cases.MODELS: the expert shapes and activation) at a test config: the stage and chunk
 that set the chip's load (experts per chip, capacity), how the routing spreads the tokens over those experts, and the
-device time the op is expected to take there.
+device time the op is expected to take there. The cases run the op as the MoE block does (BLOCK_CALL, BLOCK_LAYOUT:
+row-major y, fp32 accumulation in the down projection, the plan's own K split); a "-defaults" case runs it with the
+op's defaults (bfp8 tile y, no fp32, no split). Two things stay the op's own: x is bf16 rows (the block's packed BFP8 x
+is not in the op's Python interface) and the arena can take the whole L1 bank (the block shares it with the combine).
 
 * test_flat_expert_accuracy: every routed row against a torch reference of the bfp4-quantized weights.
 * test_flat_expert_determinism: CALLS calls on the same inputs, bit-identical on the device (op_checks.DeterminismMarker).
@@ -51,31 +54,18 @@ weights_py = _load(
 )
 
 FLAT_OPS = {"flat_routed_expert": "moe_block/flat_routed_expert/device/kernels"}
+# What the block sets (routed_experts_combine.cpp base_flat_config, and TtMoEBlockFfn's layout)
+BLOCK_CALL = dict(y_row_major=True, down_fp32=True)
+BLOCK_LAYOUT = dict(down_projection_k_split=0)
 CALLS = 10  # (determinism calls; perf: PERF_RUNS)
 PCC = 0.99
 # The op's device time (us; the median of PERF_RUNS calls) by case id, on one chip of a Blackhole Galaxy - gated there
 # only (a p150's chip runs at its own clock: its numbers are logged, not checked). The moe_block CI leg's numbers
-# (bh_sc1_high_power), the mean of two runs, re-centred where a case moved 1% or more.
+# (bh_sc1_high_power), the mean of two runs, re-centred where a case moved 1% or more. (The block-setting cases have no
+# CI numbers yet: they log theirs.)
 FLAT_US = {
-    "dsv41_flash-8x4-10240-uniform": 629.4,
-    "dsv41_flash-8x4-5120-hot": 1357.7,
-    "dsv41_flash-8x4-5120-uniform": 567.0,
-    "dsv41_flash-8x4-5120-zipf": 593.5,
-    "glm53-4x4-5120-uniform": 883.8,
-    "glm53-4x4-7680-uniform": 958.3,
-    "glm53-8x4-10240-uniform": 570.2,
-    "glm53-8x4-10240-zipf": 602.5,
-    "glm53-8x4-5120-hot": 1188.8,
-    "glm53-8x4-5120-uniform": 466.5,
-    "glm53-8x4-5120-zipf": 464.5,
-    "glm53_flash-8x4-5120-uniform": 344.8,
-    "k27-8x4-5120-uniform": 728.0,
-    "k3-4x4-2560-uniform": 2239.7,
-    "k3-8x4-10240-uniform": 1283.6,
-    "k3-8x4-5120-hot": 1649.7,
-    "k3-8x4-5120-uniform": 1171.5,
-    "k3-8x4-5120-zipf": 1267.6,
-    "m3-8x4-5120-uniform": 357.4,
+    "glm53-8x4-5120-uniform-defaults": 466.5,
+    "k3-8x4-5120-hot-defaults": 1649.7,
 }
 
 
@@ -150,10 +140,15 @@ class FlatCase:
     perf_margin: float = 0.05  # (over the baseline in FLAT_US)
     seed: int = 1
     marks: tuple = field(default=())
+    as_block: bool = True  # (BLOCK_CALL and BLOCK_LAYOUT; else the op's defaults)
 
     @property
     def id(self):
-        return f"{self.model}-{self.stage}-{self.chunk}-{self.routing}"
+        return f"{self.model}-{self.stage}-{self.chunk}-{self.routing}{'' if self.as_block else '-defaults'}"
+
+    @property
+    def call(self):
+        return BLOCK_CALL if self.as_block else {}
 
 
 CASES = [
@@ -184,6 +179,9 @@ CASES = [
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),
     FlatCase("m3", "8x4", 5120, "uniform"),
+    # the op's defaults: tile y, on the shortest and the longest loads
+    *(FlatCase("glm53", "8x4", 5120, r, as_block=False) for r in ("uniform", "edges")),
+    FlatCase("k3", "8x4", 5120, "hot", as_block=False),
 ]
 # (the perf test runs the uniform and hot loads; the other routings are accuracy / determinism shapes)
 PERF_ROUTINGS = ("uniform", "hot", "zipf")
@@ -234,8 +232,10 @@ def _inputs(case):
 
 
 def _setup(case, device, layout=None):
-    """(op, device inputs, host inputs, weight sets). layout: FlatLayoutOptions fields (None: the defaults)."""
+    """(op, device inputs, host inputs, weight sets). layout: FlatLayoutOptions fields (None: the case's)."""
     md = cases.MODELS[case.model]
+    if layout is None and case.as_block:
+        layout = BLOCK_LAYOUT
     x, c_, r_, gids, spans = _inputs(case)
     wsets = cases.weight_sets(md["H"], md["I"])
     op = weights_py.FlatRoutedExpert(
@@ -251,6 +251,7 @@ def _setup(case, device, layout=None):
         layout=layout,
     )
     args = (_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
+    logger.info(f"{case.id}: {op.lay['down_projection_k_split_summary']}")
     logger.info(f"{case.id}: {len(gids)} experts, rows {[c for _, c in spans]} (total {sum(c for _, c in spans)})")
     return op, args, (x, spans), wsets
 
@@ -308,7 +309,7 @@ def test_flat_expert_accuracy(device, case):
 def _check_accuracy(case, device, layout=None):
     md = cases.MODELS[case.model]
     op, args, (x, spans), wsets = _setup(case, device, layout)
-    y = ttnn.to_torch(op(*args)).float()
+    y = ttnn.to_torch(op(*args, **case.call)).float()
     q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
     wq = [tuple(q(w) for w in ws) for ws in wsets]
     worst = (1.0, None)
@@ -376,7 +377,7 @@ def test_flat_expert_short_x_ring(device):
     current plan reaches: the cap only applies to loads of 24+ blocks (GLM-5.3), whose rings are at least 16. A small
     arena gives such a plan; accuracy, within the timeout, checks it."""
     _skip_unless_supported(device)
-    case = FlatCase("glm53", "4x4", 10240, "uniform")
+    case = FlatCase("glm53", "4x4", 10240, "uniform", as_block=False)
     md = cases.MODELS[case.model]
     _, _, _, gids, spans = _inputs(case)
     tried = []
@@ -409,7 +410,7 @@ def test_flat_expert_stream_ring(device):
     passes, M3 at shrunk arenas) and compute_sub_block_in_row_passes (H 3072, I 4096 bf8 with row passes)."""
     _skip_unless_supported(device)
     # 1. compute_sub_block with 1.5 and 1.25 stream rings (M3, 24 K blocks)
-    case = FlatCase("m3", "8x4", 5120, "uniform")
+    case = FlatCase("m3", "8x4", 5120, "uniform", as_block=False)
     md = cases.MODELS[case.model]
     _, _, _, gids, _ = _inputs(case)
     seen_ratios = set()
@@ -548,7 +549,7 @@ def test_flat_expert_determinism(device, case):
     # token count, even inside its last row tile: compare the token rows; the rest of y is whatever its allocation held)
     rows = [(o, o + c) for o, c in spans if c]
     for _ in range(CALLS):
-        y = op(*args)
+        y = op(*args, **case.call)
         det.add({f"r{a}": ttnn.slice(y, [a, 0], [b, y.shape[-1]]) for a, b in rows})
         ttnn.deallocate(y)
     det.assert_identical(f"flat expert {case.id}")
@@ -561,11 +562,11 @@ def test_flat_expert_determinism(device, case):
 def test_flat_expert_perf(device, case):
     _skip_unless_supported(device)
     op, args, _, _ = _setup(case, device)
-    ttnn.deallocate(op(*args))  # (warm: program build)
+    ttnn.deallocate(op(*args, **case.call))  # (warm: program build)
 
     def run():
         for _ in range(PERF_RUNS):
-            ttnn.deallocate(op(*args))
+            ttnn.deallocate(op(*args, **case.call))
 
     times = op_device_times(device, run, FLAT_OPS)
     t, other = times["flat_routed_expert"], times["other"]
