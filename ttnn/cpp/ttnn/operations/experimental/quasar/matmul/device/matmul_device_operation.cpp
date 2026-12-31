@@ -1336,6 +1336,12 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
                 chosen_program_config),
             "Untilize out is not supported for this program config: {}",
             typeid(chosen_program_config).name());
+        // Each core writes its untilized output block row-major, page by page, so the result is row-major only
+        // within a block. Only a sharded output stores those blocks as a row-major tensor.
+        TT_FATAL(
+            attributes.output_mem_config.is_sharded(),
+            "untilize_out requires a sharded output memory config, got {}",
+            attributes.output_mem_config.memory_layout());
     }
 
     using namespace tt;

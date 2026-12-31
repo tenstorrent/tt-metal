@@ -550,6 +550,14 @@ void validate_matmul_untilize_out(
         "{}: untilize_out is not supported for this program config, only supported for "
         "MatmulMultiCoreReuseMultiCast1DProgramConfig",
         config_name);
+    // Each core writes its untilized output block row-major, page by page, so the result is row-major only within a
+    // block. A sharded output stores those blocks as row-major shards; an interleaved output would need row-major
+    // pages spanning the whole tensor width, which the writer does not produce.
+    TT_FATAL(
+        attributes.output_mem_config.is_sharded(),
+        "{}: untilize_out requires a sharded output memory config, got {}",
+        config_name,
+        attributes.output_mem_config.memory_layout());
 }
 
 // PrefetcherPipe delivery: only the Mcast1D factory's mcast_in0 and gather_in0 paths read in1 from the
