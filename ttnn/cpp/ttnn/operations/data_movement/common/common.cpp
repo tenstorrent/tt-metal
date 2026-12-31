@@ -1153,14 +1153,19 @@ bool needs_interleaved_row_staging(
 }
 
 bool height_shard_wider_than_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t row_width) {
-    if (!memory_config.is_sharded() ||
-        memory_config.memory_layout() != tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED) {
+    using tt::tt_metal::TensorMemoryLayout;
+    if (!memory_config.is_sharded()) {
         return false;
     }
+    const auto layout = memory_config.memory_layout();
+    // An ND_SHARDED request that splits only the height normalizes to HEIGHT_SHARDED at allocation;
+    // its last-dim shard can still exceed the row, so treat it the same here (#69720).
     uint32_t shard_width = 0;
-    if (memory_config.shard_spec().has_value()) {
+    if (layout == TensorMemoryLayout::HEIGHT_SHARDED && memory_config.shard_spec().has_value()) {
         shard_width = memory_config.shard_spec()->shape[1];
-    } else if (memory_config.nd_shard_spec().has_value()) {
+    } else if (
+        (layout == TensorMemoryLayout::HEIGHT_SHARDED || layout == TensorMemoryLayout::ND_SHARDED) &&
+        memory_config.nd_shard_spec().has_value()) {
         shard_width = memory_config.nd_shard_spec()->shard_shape[-1];
     } else {
         return false;

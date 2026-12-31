@@ -263,3 +263,30 @@ def test_row_major_height_wider_prealloc_unaligned_shard(device):
     # shard width 81 -> 162 B rows are not L1-aligned; the detour must use the general copy
     # fallback that accepts them instead of interleaved_to_sharded (#69720 Copilot review).
     _run_prealloc_relu_wider(device, _hs_wider_config(w=81), ttnn.bfloat16)
+
+
+@pytest.mark.parametrize("op", ["add", "relu"])
+def test_row_major_nd_shard_normalized_to_hs_wider(device, op):
+    # ND shard (11,128) on row 64 normalizes to a wider-than-row HEIGHT_SHARDED output_spec; the
+    # detour predicate must read the normalized config, not the ND_SHARDED request (#69720 Copilot).
+    torch.manual_seed(0)
+    shape = (1, 1, 33, 64)
+    a = torch.randn(shape, dtype=torch.bfloat16)
+    b = torch.randn(shape, dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    b_t = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    banks = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})
+    out_config = ttnn.MemoryConfig(
+        ttnn.BufferType.L1,
+        ttnn.NdShardSpec(
+            ttnn.Shape([1, 1, 11, 128]),
+            banks,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+        ),
+    )
+    if op == "add":
+        out, expected = ttnn.add(a_t, b_t, memory_config=out_config), a.double() + b.double()
+    else:
+        out, expected = ttnn.relu(a_t, memory_config=out_config), torch.relu(a.double())
+    assert_close(expected, ttnn.to_torch(out))

@@ -131,6 +131,7 @@ Tensor unary_impl(
             tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         // A HEIGHT_SHARDED output wider than the row pads each row up to the shard width, so the pitch
         // isn't DRAM-aligned on BH; detour even when page units look aligned (clean-multiple shards, #69720).
+        // sharded_memory_config retains the ND_SHARDED request's shard spec, which the helper also covers.
         const bool hs_wider = ttnn::operations::data_movement::height_shard_wider_than_row(
             sharded_memory_config, input_tensor.logical_shape()[-1]);
         if (hs_wider || (!get_shard_specs(input_tensor.tensor_spec(), output_spec, l1_alignment).has_value() &&
