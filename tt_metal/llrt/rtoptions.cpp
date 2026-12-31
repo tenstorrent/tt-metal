@@ -1153,9 +1153,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_FORCE_REINIT: this->force_context_reinit = true; break;
 
         // TT_METAL_RELEASE_POWER_ON_CLOSE
-        // Seconds after the last device close before the chips' power is released; 0/off/false/no keeps it until exit.
-        // Opening a device cancels a pending release. Blackhole silicon only; skipped while watcher, DPRINT, the device
-        // profiler or the NoC debug dump is on.
+        // Seconds after the last device close before releasing device power; 0 or off disables it.
         // Default: 4
         // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=30, or =off
         case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: {
@@ -1180,7 +1178,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             if (seconds == 0) {
                 this->release_power_after_close_ms = std::nullopt;
             } else {
-                // Minimum 1 ms: 0 ms means "release at once", which only tests set.
+                // 0 ms (release at once) is for tests.
                 this->release_power_after_close_ms = std::max<uint32_t>(static_cast<uint32_t>(seconds * 1000), 1);
             }
             break;

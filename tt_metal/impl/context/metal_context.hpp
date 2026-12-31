@@ -182,11 +182,8 @@ public:
         bool minimal = false);
     void teardown();
 
-    // Call after a mesh closes its devices. If no device is open on this context's cluster, schedules a power release
-    // after TT_METAL_RELEASE_POWER_ON_CLOSE seconds (Blackhole silicon). The release tears down device state and drops
-    // the power votes; host state stays. Opening a device cancels it, and the next initialize() claims power back.
-    // After a close, only opening a device may touch this context's device state (dispatch managers, firmware
-    // context, inspector), since the release thread may tear it down.
+    // Schedules a device power release if no device is open; opening one cancels it. After a close, only opening a
+    // device may touch this context's device state.
     void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
@@ -265,9 +262,9 @@ private:
     // This updates cached dispatch/compute core allocations to match current dispatch mode
     void reinitialize_dispatch_managers();
     void teardown_dispatch_state();
-    // The device half of teardown(). Returns false if a chip's cores failed to reset.
+    // Device part of teardown(). Returns false if a reset failed.
     bool teardown_device_state();
-    // Release hook, run on the release thread: tears down device state, or returns false to skip the release.
+    // Release hook. Returns false to skip the release.
     bool prepare_power_release();
     // Whether any context on `env` has a device open.
     static bool any_device_open(const MetalEnv* env);

@@ -395,11 +395,11 @@ void Cluster::release_device_power() {
     if (this->target_type_ != TargetDevice::Silicon || device_power_released_) {
         return;
     }
-    // Set before voting, so the next claim still runs if a vote throws.
+    // Set first, so a partial release is still claimed back.
     device_power_released_ = true;
     for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
         umd::TTDevice* tt_device = this->driver_->get_chip(mmio_device_id)->get_tt_device();
-        // Clock first, so it is never at maximum with the domains off.
+        // Clock first: never at maximum clock with the domains off.
         tt_device->set_clock_state(umd::ClockState::IDLE);
         tt_device->set_power_state(umd::PowerState::LOW);
     }
@@ -410,7 +410,7 @@ void Cluster::schedule_device_power_release(uint32_t delay_ms) {
         return;
     }
     std::lock_guard thread_lock(power_release_thread_mutex_);
-    suspended_power_release_deadline_.reset();  // supersedes a release paused for fork
+    suspended_power_release_deadline_.reset();
     cancel_device_power_release_locked();
     schedule_device_power_release_locked(delay_ms);
 }
@@ -451,7 +451,7 @@ void Cluster::run_power_release_locked() {
 
 void Cluster::cancel_device_power_release() {
     std::lock_guard thread_lock(power_release_thread_mutex_);
-    suspended_power_release_deadline_.reset();  // and any paused for fork
+    suspended_power_release_deadline_.reset();
     cancel_device_power_release_locked();
 }
 
@@ -478,7 +478,7 @@ void Cluster::suspend_device_power_release() {
 
 void Cluster::resume_device_power_release() {
     std::lock_guard thread_lock(power_release_thread_mutex_);
-    // A schedule or claim during the fork superseded the paused release.
+    // Superseded during the fork.
     if (!suspended_power_release_deadline_.has_value() || power_release_thread_.joinable()) {
         suspended_power_release_deadline_.reset();
         return;
@@ -486,7 +486,7 @@ void Cluster::resume_device_power_release() {
     const auto remaining = *suspended_power_release_deadline_ - std::chrono::steady_clock::now();
     suspended_power_release_deadline_.reset();
     const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
-    // At least 1 ms, so the release runs on its own thread, not in the fork handler.
+    // Not 0, which would release here, in the fork handler.
     schedule_device_power_release_locked(static_cast<uint32_t>(std::max<int64_t>(remaining_ms, 1)));
 }
 
@@ -514,8 +514,7 @@ void Cluster::claim_device_power() {
         umd::Chip* chip = this->driver_->get_chip(mmio_device_id);
         umd::TTDevice* tt_device = chip->get_tt_device();
         tt_device->set_power_state(umd::PowerState::HIGH);
-        // The GDDR PHY was off: wait for each unharvested DRAM channel to retrain. Loop over physical channel ids, as
-        // the harvesting mask does; get_dram_cores() skips harvested channels.
+        // Wait for DRAM to retrain. Use physical channel ids: get_dram_cores() skips harvested ones.
         const size_t dram_harvesting_mask = chip->get_soc_descriptor().get_harvesting_masks().dram_harvesting_mask;
         const size_t num_dram_channels = tt_device->get_architecture_implementation()->get_dram_banks_number();
         for (size_t dram_channel = 0; dram_channel < num_dram_channels; dram_channel++) {
@@ -777,10 +776,8 @@ Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
     cancel_device_power_release();
     if (device_power_released_) {
-        // UMD's close may write to Tensix cores, and a write to a gated tile hangs the chip: power the domains (not the
-        // clock) back up first. UMD's close votes them down again.
+        // UMD's close may write to Tensix cores, and a write to a gated tile hangs the chip.
         for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
-            // Don't throw from a destructor, or let one chip's failure leave the rest gated.
             try {
                 this->driver_->get_chip(mmio_device_id)->get_tt_device()->set_power_state(umd::PowerState::HIGH);
             } catch (const std::exception& e) {

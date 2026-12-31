@@ -431,25 +431,22 @@ public:
     // Call after link retraining to allow continued operation without restarting the process.
     void rediscover_ethernet_links();
 
-    // Drops this process's power votes (GDDR, Tensix, L2CPU) and AICLK on its PCIe chips. Other processes' votes
-    // still count. Reset the Tensix cores first: a read of a gated tile hangs the NoC. Silicon only.
+    // Drops this process's power votes and lowers AICLK. Reset the Tensix cores first.
     void release_device_power();
-    // Cancels a pending release. After a release, claims power back, waits for DRAM training and raises AICLK.
+    // Cancels a pending release and undoes a completed one.
     void claim_device_power();
     bool is_device_power_released() const { return device_power_released_; }
-    // Calls release_device_power() after `delay_ms` on a background thread (0: now, on this thread). A claim or
-    // another schedule cancels it. The hook from set_power_release_hook() runs first, under the release lock, and
-    // returns false to skip the release; it must not call the schedule, cancel or claim functions.
+    // Runs the hook, then release_device_power(), after `delay_ms` (0: now) unless cancelled. The hook may return
+    // false to skip the release, and must not call back into these functions.
     void schedule_device_power_release(uint32_t delay_ms);
     // Cancels a scheduled release and waits for its thread.
     void cancel_device_power_release();
-    // Around fork(): suspend cancels a scheduled release and remembers its deadline; resume schedules it again.
+    // For fork(): pause a pending release, then resume it with the time left.
     void suspend_device_power_release();
     void resume_device_power_release();
     // Sets the hook run before a scheduled release.
     void set_power_release_hook(const void* owner, std::function<bool()> hook);
-    // Clears the hook if `owner` set it, and runs `while_held` under the release lock, so a release can't gate the
-    // chips while it runs.
+    // Clears `owner`'s hook, and runs `while_held` with no release in progress.
     void clear_power_release_hook(const void* owner, const std::function<void()>& while_held);
 
     const std::unordered_map<tt::tt_metal::CoreCoord, EthRouterMode>& get_eth_routing_info(ChipId chip_id) const {
@@ -468,10 +465,9 @@ private:
 
     // Apply the TT_METAL_TDP_LIMIT_WATTS override to every local ASIC. No-op when it is unset.
     void apply_tdp_limit_override();
-    // Here, not in MetalContext: the cluster outlives contexts, and the next one to open a device must claim power.
+    // On the cluster, which outlives contexts.
     std::atomic<bool> device_power_released_ = false;
-    // The release thread waits for the deadline or a cancel, then runs the hook and the release under
-    // power_release_mutex_. power_release_thread_mutex_, taken first, guards starting and joining the thread.
+    // power_release_thread_mutex_ (taken first) guards the thread; power_release_mutex_ the hook and the release.
     void run_power_release_locked();
     void schedule_device_power_release_locked(uint32_t delay_ms);
     void cancel_device_power_release_locked();

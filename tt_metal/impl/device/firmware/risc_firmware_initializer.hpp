@@ -42,7 +42,7 @@ public:
     void configure() override;
     void teardown(std::unordered_set<InitializerKey>& init_done) override;
     bool is_initialized() const override;
-    // False if the last teardown() failed to reset some chip's cores or its Ethernet routing.
+    // False if the last teardown() failed to reset a chip.
     bool last_teardown_was_clean() const { return last_teardown_was_clean_; }
 
     void run_async_build_phase(const std::set<tt::ChipId>& device_ids);

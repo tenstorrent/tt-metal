@@ -149,7 +149,7 @@ void MetalContext::initialize(
     bool minimal) {
     ZoneScoped;
 
-    // Before touching the chips: cancel a pending power release, or claim power back after one.
+    // Undo a pending or completed power release.
     get_cluster().claim_device_power();
 
     // Workaround for galaxy, need to always re-init
@@ -209,7 +209,6 @@ void MetalContext::initialize(
     clear_device_error();
 
     initialized_ = true;
-    // A first init (such as the one after a power release) also clears it.
     force_reinit_ = false;
 
     // Store the resolved config
@@ -280,7 +279,7 @@ void MetalContext::initialize(
         profiler_state_manager_ = std::make_unique<ProfilerStateManager>(*this);
     }
 
-    // Kept across a power release: callers may use its registrations (realtime profiler callbacks) until the next open.
+    // Survives a power release.
     if (!data_collector_) {
         data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
     }
@@ -355,7 +354,7 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
 void MetalContext::teardown() {
     ZoneScoped;
 
-    // Host state can outlive initialized_, because a power release tears down only device state.
+    // Host state can outlive initialized_ after a power release.
     if (data_collector_) {
         data_collector_->DumpData();
         data_collector_.reset();
@@ -411,12 +410,12 @@ bool MetalContext::teardown_device_state() {
 void MetalContext::release_device_power_after_close() {
     const auto& options = rtoptions();
     const std::optional<uint32_t> delay_ms = options.get_release_power_after_close_ms();
-    // After a device error, leave the chips as they are for re-init and triage.
+    // Leave the chips as they are after a device error.
     if (!delay_ms.has_value() || !initialized_ || device_error_detected()) {
         return;
     }
     auto& cluster = get_cluster();
-    // Blackhole only: the KMD has power votes only there. Galaxy keeps the GDDR PHY on anyway.
+    // Only Blackhole has power votes; Galaxy keeps DRAM powered regardless.
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
         cluster.is_ubb_galaxy()) {
         return;
@@ -424,13 +423,11 @@ void MetalContext::release_device_power_after_close() {
     if (any_device_open(env_)) {
         return;
     }
-    // Debug and profiling tools are read after a close, so keep power while they are on.
+    // Debug tools read device state after a close.
     if (options.get_watcher_enabled() || options.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
         options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
         return;
     }
-    // Runs on the release thread. initialize() cancels the release first and the destructor clears the hook, so
-    // nothing else uses the device state meanwhile.
     cluster.set_power_release_hook(this, [this] { return prepare_power_release(); });
     cluster.schedule_device_power_release(*delay_ms);
 }
@@ -439,8 +436,7 @@ bool MetalContext::prepare_power_release() {
     if (device_error_detected() || any_device_open(env_)) {
         return false;
     }
-    // Tear down while the chips are still powered: a read of a gated tile hangs the NoC. The next initialize() reloads
-    // the firmware.
+    // Reset the cores before gating: a read of a gated tile hangs the NoC.
     if (!teardown_device_state()) {
         log_warning(tt::LogMetal, "Not releasing device power: resetting the cores failed during close");
         return false;
@@ -606,8 +602,7 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 }
 
 MetalContext::~MetalContext() {
-    // Under the release lock, so a pending release can't gate the chips mid-teardown. A later release only drops the
-    // power votes.
+    // Under the release lock, so a pending release can't gate the chips mid-teardown.
     get_cluster().clear_power_release_hook(this, [this] { teardown(); });
     device_manager_.reset();
     if (env_owned_) {
