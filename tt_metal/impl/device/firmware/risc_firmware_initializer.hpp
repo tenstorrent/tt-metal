@@ -42,6 +42,8 @@ public:
     void configure() override;
     void teardown(std::unordered_set<InitializerKey>& init_done) override;
     bool is_initialized() const override;
+    // False if the last teardown() failed to reset some chip's cores or its Ethernet routing.
+    bool last_teardown_was_clean() const { return last_teardown_was_clean_; }
 
     void run_async_build_phase(const std::set<tt::ChipId>& device_ids);
     void run_launch_phase(const std::set<tt::ChipId>& device_ids);
@@ -131,6 +133,7 @@ private:
     std::unique_ptr<internal::DeviceEventListener> device_events_;
 
     bool initialized_ = false;
+    bool last_teardown_was_clean_ = true;
 };
 
 }  // namespace tt::tt_metal

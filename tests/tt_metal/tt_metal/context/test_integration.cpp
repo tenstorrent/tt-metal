@@ -464,7 +464,7 @@ void RunCoexistingSiliconAndMockDevice(bool expect_profiler) {
 // Why the power-release tests can't run here, or nullopt if they can.
 std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
-        cluster.is_galaxy_cluster()) {
+        cluster.is_ubb_galaxy()) {
         return "The power release is implemented for non-Galaxy Blackhole silicon only.";
     }
     if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||

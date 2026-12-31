@@ -327,6 +327,7 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
     device_events_.reset();
+    last_teardown_was_clean_ = true;
     auto all_devices = cluster_.all_chip_ids();
 
     if (!cluster_.is_mock_or_emulated()) {
@@ -340,6 +341,7 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
                 assert_cores(device_id);
                 cluster_.l1_barrier(device_id);
             } catch (const std::runtime_error& e) {
+                last_teardown_was_clean_ = false;
                 log_warning(
                     tt::LogMetal, "Skipping RISC reset on device {} during teardown: {}", device_id, e.what());
             }
@@ -356,6 +358,7 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
             try {
                 cluster_.set_internal_routing_info_for_ethernet_cores(this->get_control_plane_(), false);
             } catch (const std::runtime_error& e) {
+                last_teardown_was_clean_ = false;
                 log_warning(tt::LogMetal, "Skipping ethernet routing reset during teardown: {}", e.what());
             }
         }

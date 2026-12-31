@@ -412,12 +412,10 @@ void Cluster::claim_device_power() {
         umd::Chip* chip = this->driver_->get_chip(mmio_device_id);
         umd::TTDevice* tt_device = chip->get_tt_device();
         tt_device->set_power_state(umd::PowerState::HIGH);
-        // The release powered the GDDR PHY down: wait for DRAM to retrain, as UMD does at power-up.
-        const umd::SocDescriptor& soc_desc = chip->get_soc_descriptor();
-        const size_t dram_harvesting_mask = soc_desc.get_harvesting_masks().dram_harvesting_mask;
-        const size_t num_dram_channels = std::min(
-            static_cast<size_t>(tt_device->get_architecture_implementation()->get_dram_banks_number()),
-            soc_desc.get_dram_cores().size());
+        // The release powered the GDDR PHY down: wait for every unharvested DRAM channel to retrain. Loop over physical
+        // channel ids, which the harvesting mask uses (get_dram_cores() lists only unharvested channels).
+        const size_t dram_harvesting_mask = chip->get_soc_descriptor().get_harvesting_masks().dram_harvesting_mask;
+        const size_t num_dram_channels = tt_device->get_architecture_implementation()->get_dram_banks_number();
         for (size_t dram_channel = 0; dram_channel < num_dram_channels; dram_channel++) {
             if (dram_harvesting_mask & (size_t{1} << dram_channel)) {
                 continue;

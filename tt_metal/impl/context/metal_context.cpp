@@ -367,9 +367,9 @@ void MetalContext::teardown() {
     teardown_device_state();
 }
 
-void MetalContext::teardown_device_state() {
+bool MetalContext::teardown_device_state() {
     if (!initialized_) {
-        return;
+        return true;
     }
     initialized_ = false;
 
@@ -385,8 +385,10 @@ void MetalContext::teardown_device_state() {
     }
     watcher_server_.reset();
 
+    bool clean = true;
     if (risc_firmware_initializer_) {
         risc_firmware_initializer_->teardown(risc_fw_init_done_);
+        clean = risc_firmware_initializer_->last_teardown_was_clean();
         risc_firmware_initializer_.reset();
     }
     risc_fw_context_descriptor_.reset();
@@ -403,6 +405,7 @@ void MetalContext::teardown_device_state() {
     inspector_data_.reset();
 
     noc_debug_state_.reset();
+    return clean;
 }
 
 void MetalContext::release_device_power_after_close() {
@@ -414,7 +417,7 @@ void MetalContext::release_device_power_after_close() {
     auto& cluster = get_cluster();
     // Blackhole only: the KMD implements power votes only there, and a Galaxy keeps its GDDR PHY on regardless.
     if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
-        cluster.is_galaxy_cluster()) {
+        cluster.is_ubb_galaxy()) {
         return;
     }
     if (device_manager_ && !device_manager_->get_all_active_devices().empty()) {
@@ -427,7 +430,10 @@ void MetalContext::release_device_power_after_close() {
     }
     // A read of a gated tile hangs the NoC, so tear down the device state while the chips are still powered: it resets
     // the cores and stops the debug servers. The next initialize() loads the firmware from scratch.
-    teardown_device_state();
+    if (!teardown_device_state()) {
+        log_warning(tt::LogMetal, "Not releasing device power: resetting the cores failed during close");
+        return;
+    }
     cluster.release_device_power();
     log_info(tt::LogMetal, "Released device power after the last device closed (TT_METAL_RELEASE_POWER_ON_CLOSE=1)");
 }
