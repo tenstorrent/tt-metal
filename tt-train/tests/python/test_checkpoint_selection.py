@@ -646,3 +646,61 @@ def test_prepare_accepts_1d_ndarray_validation_split_with_checkpoints(tmp_path):
         assert prepared.checkpoints is not None and len(prepared.state.validation) == 2
     finally:
         restore_registries(saved)
+
+
+def test_rotate_checkpoints_protects_keep_across_symlink_parent_and_saver_gates_non_coordinator(
+    tmp_path, monkeypatch, caplog
+):
+    """rotate_checkpoints matches keep via realpath across symlinked parents, and DcpCheckpointing.saver skips the
+    first-save val_loss history scan and warning on non-coordinator ranks."""
+    from ttml.jobs.checkpoint import TRAINER_STATE
+    from ttml.trainers.dcp_checkpointing import rotate_checkpoints
+
+    real_root = tmp_path / "real_runs"
+    real_root.mkdir()
+    link_root = tmp_path / "link_runs"
+    link_root.symlink_to(real_root)
+
+    p1 = _write_job_ckpt(real_root, "ckpt-step-1", json.dumps({"metrics": {"val_loss": 0.9, "val_step": 1}}))
+    p2 = _write_job_ckpt(real_root, "ckpt-step-2", json.dumps({"metrics": {"val_loss": 0.1, "val_step": 2}}))
+    p3 = _write_job_ckpt(real_root, "ckpt-step-3", json.dumps({"metrics": {"val_loss": 0.8, "val_step": 3}}))
+    # step_paths go through symlinked parent while keep is canonical realpath (p1 < p3, so without realpath match p1
+    # would be deleted).
+    rotate_checkpoints(
+        [(1, link_root / "ckpt-step-1"), (2, link_root / "ckpt-step-2"), (3, link_root / "ckpt-step-3")],
+        keep_last=None,
+        keep_best=1,
+        best_metric="val_loss",
+        best_mode="min",
+        read_metrics=lambda p: json.loads((Path(p) / TRAINER_STATE).read_text())["metrics"],
+        keep=p1.resolve(),
+    )
+    assert sorted(p.name for p in real_root.iterdir()) == ["ckpt-step-1", "ckpt-step-2"]
+
+    # Non-coordinator rank skips _list_complete_checkpoints scan and warning in DcpCheckpointing.saver.
+    ckpt_dir = tmp_path / "non_coord"
+    ckpt_dir.mkdir()
+    io = DcpCheckpointing(keep_best=1, best_metric="val_loss", best_mode="min")
+    trainer = SimpleNamespace(
+        step=5,
+        metrics={},
+        eval_dataloader=None,
+        config=SimpleNamespace(
+            checkpoint_dir=str(ckpt_dir),
+            checkpoint_prefix="",
+            eval_interval=0,
+            eval_on_end=False,
+            save_interval=5,
+            save_on_end=False,
+            max_steps=10,
+        ),
+    )
+    monkeypatch.setattr(io, "_save_impl", lambda tr, _d: str(ckpt_dir / "step_5"))
+    monkeypatch.setattr("ttml.trainers.dcp_checkpointing._is_coordinator", lambda: False)
+    monkeypatch.setattr(
+        "ttml.trainers.dcp_checkpointing._list_complete_checkpoints",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("non-coordinator must not scan scan_dir")),
+    )
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        io.saver(trainer)
+    assert not caplog.records and io._metric_checked is False

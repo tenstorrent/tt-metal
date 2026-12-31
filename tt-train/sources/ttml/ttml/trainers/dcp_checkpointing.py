@@ -230,7 +230,7 @@ def rotate_checkpoints(
     _validate_selection_policy(keep_last, keep_best, best_mode)
     if keep_last is None and keep_best is None:
         return
-    keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
+    keep_real = os.path.realpath(os.fspath(keep)) if keep is not None else None
     remover = remove if remove is not None else (lambda p: shutil.rmtree(p, ignore_errors=True))
     paths: dict[int, list[str]] = {}
     metrics_by_step: dict[int, Optional[float]] = {}
@@ -245,8 +245,8 @@ def rotate_checkpoints(
         else:
             metrics_by_step.setdefault(step, None)
     keep_steps = (
-        {step for step, cands in paths.items() if any(os.path.abspath(p) == keep_abs for p in cands)}
-        if keep_abs is not None
+        {step for step, cands in paths.items() if any(os.path.realpath(p) == keep_real for p in cands)}
+        if keep_real is not None
         else set()
     )
     if keep_steps:
@@ -261,7 +261,7 @@ def rotate_checkpoints(
     for step, candidates in paths.items():
         if step not in selected:
             for path in candidates:
-                if keep_abs is None or os.path.abspath(path) != keep_abs:
+                if keep_real is None or os.path.realpath(path) != keep_real:
                     remover(path)
 
 
@@ -552,7 +552,7 @@ class DcpCheckpointing:
         rotate; returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
         directory named by the step."""
         directory = self._save_impl(trainer, _AUTO_DIR)
-        if self.keep_best is not None and not self._metric_checked:
+        if self.keep_best is not None and not self._metric_checked and _is_coordinator():
             self._metric_checked = True  # at the first save
             problem = unrecorded_metric(trainer, self.best_metric)
             if problem is None and self.best_metric == "val_loss":
