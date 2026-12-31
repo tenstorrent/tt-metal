@@ -52,6 +52,51 @@ inline uint32_t build_pass_qbs_direct(uint32_t w0, uint32_t w1, uint32_t& out_he
     return n_res;
 }
 
+// Dynamic work queue (dyn_work mode).
+// A team of team_k consecutive cores (one K/V multicast sub-group, or a single core) takes one item at a time.
+// An item is a contiguous Q-block range [lo, hi) of one head; team member j computes lo + j, lo + j + team_k, ...
+// so the team's exact-block union stays local while its members get near-equal shares.
+// Per head, items are laid out as n_a items of w_a blocks covering [0, n_a * w_a), then n_b near-equal items
+// covering the rest of the head. The queue runs all heads' A items first (head-major), then all B items, so the
+// smaller B items land at the end of the queue and even out the tail.
+// The descriptor handed from Reader to Compute/Writer is the same 2-word pass descriptor as the direct mode;
+// kDynSentinel in w0 ends the core's work.
+constexpr uint32_t kDynSentinel = 0xFFFFFFFFu;
+
+struct DynQueueParams {
+    uint32_t nb;
+    uint32_t team_k;
+    uint32_t n_a;
+    uint32_t w_a;
+    uint32_t n_b;
+    uint32_t total_items;
+};
+
+inline void dyn_item_to_pass(
+    const DynQueueParams& qp, uint32_t NH, uint32_t item, uint32_t member, uint32_t& w0, uint32_t& w1) {
+    const uint32_t items_a = NH * qp.n_a;
+    uint32_t head = 0u;
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+    if (item < items_a) {
+        head = item / qp.n_a;
+        lo = (item - head * qp.n_a) * qp.w_a;
+        hi = lo + qp.w_a;
+    } else {
+        const uint32_t ib = item - items_a;
+        head = ib / qp.n_b;
+        const uint32_t r = ib - head * qp.n_b;
+        const uint32_t base = qp.n_a * qp.w_a;
+        const uint32_t span = qp.nb - base;
+        lo = base + (r * span) / qp.n_b;
+        hi = base + ((r + 1u) * span) / qp.n_b;
+    }
+    const uint32_t len = hi - lo;
+    const uint32_t n_res = (len > member) ? (len - member + qp.team_k - 1u) / qp.team_k : 0u;
+    w0 = pack_pass_w0(head, n_res);
+    w1 = pack_pass_w1(lo + member, qp.team_k);
+}
+
 inline uint32_t build_pass_qbs_cyclic(
     uint32_t q_count, uint32_t g_idx, uint32_t g_size, uint32_t n_passes, uint32_t pass, uint16_t* out_qbs) {
     if (q_count == 0u || n_passes == 0u) {

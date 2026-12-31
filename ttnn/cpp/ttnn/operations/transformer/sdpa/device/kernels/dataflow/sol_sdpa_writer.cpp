@@ -74,6 +74,8 @@ void kernel_main() {
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
     constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
     constexpr bool use_direct_passes = get_named_compile_time_arg_val("use_direct_passes") == 1;
+    constexpr bool dyn_work = get_named_compile_time_arg_val("dyn_work") == 1;
+    constexpr uint32_t cb_work_w = get_named_compile_time_arg_val("cb_work_w");
 
     constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
     constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
@@ -97,7 +99,9 @@ void kernel_main() {
     [[maybe_unused]] uint32_t fb_head_stride = 1u;
     [[maybe_unused]] uint32_t fb_q_start = 0u;
     [[maybe_unused]] uint32_t fb_q_stride = 1u;
-    if constexpr (use_direct_passes) {
+    if constexpr (dyn_work) {
+        // Pass descriptors arrive from the Reader through cb_work_w.
+    } else if constexpr (use_direct_passes) {
         total_passes = get_arg_val<uint32_t>(argidx++);
         direct_rt_base = argidx;
     } else {
@@ -171,11 +175,24 @@ void kernel_main() {
 
     [[maybe_unused]] uint32_t fb_h = fb_head_start;
     [[maybe_unused]] uint32_t fb_pass = 0u;
-    for (uint32_t pidx_outer = 0; pidx_outer < total_passes; ++pidx_outer) {
+    for (uint32_t pidx_outer = 0; dyn_work || pidx_outer < total_passes; ++pidx_outer) {
         uint32_t h = 0u;
         uint16_t pass_qbs[32];
         uint32_t n_res = 0u;
-        if constexpr (use_direct_passes) {
+        if constexpr (dyn_work) {
+            CircularBuffer cb_wk(cb_work_w);
+            cb_wk.wait_front(1);
+            invalidate_l1_cache();
+            const volatile tt_l1_ptr uint32_t* p =
+                reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(cb_wk.get_read_ptr());
+            const uint32_t w0 = p[0];
+            const uint32_t w1 = p[1];
+            cb_wk.pop_front(1);
+            if (w0 == sol_work::kDynSentinel) {
+                break;
+            }
+            n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);
+        } else if constexpr (use_direct_passes) {
             const uint32_t w0 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer);
             const uint32_t w1 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer + 1u);
             n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);

@@ -380,6 +380,37 @@ struct McastSender {
     }
 };
 
+// NoC atomic fetch-and-add of 1 on the dyn-work counter semaphore (counter_xy = packed NoC x | y << 8);
+// returns the pre-increment value. The return word is written by the NoC response to ret_l1 (a private L1 word),
+// pre-filled with a value the counter never reaches so the read cannot race the response.
+static __attribute__((noinline)) uint32_t dyn_counter_fetch_add(uint32_t counter_xy, uint32_t sem_l1, uint32_t ret_l1) {
+    volatile tt_l1_ptr uint32_t* ret = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ret_l1);
+    *ret = 0xFFFFFFFFu;
+    const uint64_t dst = get_noc_addr(counter_xy & 0xFFu, (counter_xy >> 8u) & 0xFFu, sem_l1);
+    noc_fast_atomic_increment<noc_mode, /*program_ret_addr=*/true>(
+        noc_index, write_at_cmd_buf, dst, NOC_UNICAST_WRITE_VC, 1u, 31u, false, false, ret_l1);
+    noc_async_atomic_barrier();
+    // Restore the firmware default return address used by every other semaphore increment from this RISC.
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, MEM_NOC_ATOMIC_RET_VAL_ADDR);
+    uint32_t v;
+    do {
+        invalidate_l1_cache();
+        v = *ret;
+    } while (v == 0xFFFFFFFFu);
+    return v;
+}
+
+// Hand a 2-word pass descriptor to Compute or Writer through a 1-page CB.
+static __attribute__((noinline)) void publish_work_desc(uint32_t cb_id, uint32_t w0, uint32_t w1) {
+    CircularBuffer cb(cb_id);
+    cb.reserve_back(1);
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb.get_write_ptr());
+    p[0] = w0;
+    p[1] = w1;
+    (void)p[1];
+    cb.push_back(1);
+}
+
 }  // namespace sol_reader_detail
 
 void kernel_main() {
@@ -442,6 +473,11 @@ void kernel_main() {
     constexpr uint32_t mcast_recv_sem_id = get_named_compile_time_arg_val("mcast_recv_sem_id");
     constexpr uint32_t mcast_valid_sem_id = get_named_compile_time_arg_val("mcast_valid_sem_id");
     constexpr bool use_direct_passes = get_named_compile_time_arg_val("use_direct_passes") == 1;
+    constexpr bool dyn_work = get_named_compile_time_arg_val("dyn_work") == 1;
+    constexpr uint32_t cb_work_c = get_named_compile_time_arg_val("cb_work_c");
+    constexpr uint32_t cb_work_w = get_named_compile_time_arg_val("cb_work_w");
+    constexpr uint32_t dyn_counter_sem_id = get_named_compile_time_arg_val("dyn_counter_sem_id");
+    constexpr uint32_t dyn_ret_offset = get_named_compile_time_arg_val("dyn_ret_offset");
 
     constexpr uint32_t kC = C_t * 32;
     constexpr uint32_t num_pooled_chunks = (nb + kC - 1u) / kC;
@@ -505,7 +541,23 @@ void kernel_main() {
     [[maybe_unused]] uint32_t fb_head_stride = 1u;
     [[maybe_unused]] uint32_t fb_q_start = 0u;
     [[maybe_unused]] uint32_t fb_q_stride = 1u;
-    if constexpr (use_direct_passes) {
+    [[maybe_unused]] sol_work::DynQueueParams dyn_qp{};
+    [[maybe_unused]] uint32_t dyn_item = 0u;
+    [[maybe_unused]] uint32_t dyn_member = 0u;
+    [[maybe_unused]] uint32_t dyn_item_base = 0u;
+    [[maybe_unused]] uint32_t dyn_counter_xy = 0u;
+    if constexpr (dyn_work) {
+        dyn_item = get_arg_val<uint32_t>(argidx++);  // first item = team id (static)
+        dyn_member = get_arg_val<uint32_t>(argidx++);
+        dyn_item_base = get_arg_val<uint32_t>(argidx++);  // number of teams (first dynamic item)
+        dyn_counter_xy = get_arg_val<uint32_t>(argidx++);
+        dyn_qp.nb = nb;
+        dyn_qp.team_k = get_arg_val<uint32_t>(argidx++);
+        dyn_qp.n_a = get_arg_val<uint32_t>(argidx++);
+        dyn_qp.w_a = get_arg_val<uint32_t>(argidx++);
+        dyn_qp.n_b = get_arg_val<uint32_t>(argidx++);
+        dyn_qp.total_items = get_arg_val<uint32_t>(argidx++);
+    } else if constexpr (use_direct_passes) {
         total_passes = get_arg_val<uint32_t>(argidx++);
         direct_rt_base = argidx;
         argidx += 2u * total_passes;
@@ -666,11 +718,48 @@ void kernel_main() {
     uint32_t loaded_h = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t fb_h = fb_head_start;
     [[maybe_unused]] uint32_t fb_pass = 0u;
-    for (uint32_t pidx_outer = 0; pidx_outer < total_passes; ++pidx_outer) {
+    for (uint32_t pidx_outer = 0; dyn_work || pidx_outer < total_passes; ++pidx_outer) {
         uint32_t h = 0u;
         uint16_t pass_qbs[kMaxResidentSlots];
         uint32_t n_res = 0u;
-        if constexpr (use_direct_passes) {
+        if constexpr (dyn_work) {
+            if (pidx_outer > 0u) {
+                // Team leader (or solo core) claims the next item from the global counter; followers receive it
+                // over the same ack/relay handshake as the exact-union exchange (16 B at mcast_union_addr).
+                CoreLocalMem<volatile uint32_t> u_mem(mcast_union_addr);
+                if (!mcast_enabled || mcast_is_leader) {
+                    dyn_item = dyn_item_base + dyn_counter_fetch_add(
+                                                   dyn_counter_xy,
+                                                   get_semaphore(dyn_counter_sem_id),
+                                                   mcast_union_addr + dyn_ret_offset);
+                    if (mcast_enabled) {
+                        mcast_ack_sem.wait(mcast_n_followers);
+                        mcast_ack_sem.set(0u);
+                        u_mem[0] = dyn_item;
+                        const uint32_t i_flush = u_mem[0];
+                        (void)i_flush;
+                        mcast_sender.send(noc, mcast_union_addr, 16u);
+                    }
+                } else {
+                    mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
+                    mcast_recv_sem.wait(1u);
+                    mcast_recv_sem.set(0u);
+                    invalidate_l1_cache();
+                    dyn_item = u_mem[0];
+                }
+            }
+            uint32_t w0 = sol_work::kDynSentinel;
+            uint32_t w1 = 0u;
+            if (dyn_item < dyn_qp.total_items) {
+                sol_work::dyn_item_to_pass(dyn_qp, NH, dyn_item, dyn_member, w0, w1);
+            }
+            publish_work_desc(cb_work_c, w0, w1);
+            publish_work_desc(cb_work_w, w0, w1);
+            if (w0 == sol_work::kDynSentinel) {
+                break;
+            }
+            n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);
+        } else if constexpr (use_direct_passes) {
             const uint32_t w0 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer);
             const uint32_t w1 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer + 1u);
             n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);
