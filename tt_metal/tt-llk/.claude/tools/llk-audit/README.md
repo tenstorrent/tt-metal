@@ -206,10 +206,8 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    fields that don't resolve to an ADDR32 are reported `UNRESOLVED`. Whether a
    shared word actually races (bit-disjoint masking, mutex/semaphore ordering,
    value-invariance) is deferred.
-5. **Blackhole HAL** calls are lowered to the raw facts the checks read (above). What is
-   not covered: the `hal-coverage` findings (an operand that is a template parameter or a
-   run-time value, mostly inside `hal_lib` helpers and instruction-word tables), and the
-   gaps L16-L18 in `KNOWN_GAPS.md`.
+5. **Blackhole HAL** calls that `hal-coverage` lists, and the gaps L16-L18 in
+   `KNOWN_GAPS.md`.
 6. **Quasar** is validated. Its config-write idiom is `cfg_rmw(FIELD_RMW, …)`
    (the `_RMW` composite is captured at the preprocessor level so the field
    resolves). Its per-RISC **TTSync/AutoTTSync** HW-orders the RISC-write ->
@@ -223,16 +221,7 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
 Counts below are from a run on the LLK sources of commit `df72b2599d0` (2026-12-30); they
 move with the tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
 
-- **Blackhole HAL**: the port was checked against the tree before it (`40ff5a35bc2~1`),
-  audited by the tool as it was then. Findings before the port → now, without the lowering
-  in parentheses: `mmio-race` 123 → 166 (77), `tensix-risc-order` 43 → 66 (10),
-  `cfg-word-overlap` 72 → 82 (57), `semaphore-handshake` 9 → 13 (4), `reconfig-stall`
-  10 → 12 (4), `srcreg-bank` 28 → 27 (5), `mailbox-sync` 30 → 32 (6), `mop-replay`
-  303 → 261 (22), plus `hal-coverage` 62. The 7 cross-thread words and their `safety` are
-  the same. The rest differs because `hal_lib` holds second copies of functions still in
-  `common/inc`, an address selected at run time (`cfg[upk0_reg]`) is now one finding per
-  register, and code moved between functions. Where clang could evaluate an encoder call
-  to an instruction word, `hal.py`'s reading matched it in every operand a check reads.
+- `hal-coverage`: BH 62.
 - `mmio-race` (`NO_LOCAL_ORDERING`/`LOCALLY_ORDERED`): WH 90 = 67/23, BH 166 = 117/49,
   incl. WH `_llk_unpack_A_`→`LOCALLY_ORDERED` and the
   `THCON_SEC*_REG3_Base_address` writes in the unguarded WH configure fns

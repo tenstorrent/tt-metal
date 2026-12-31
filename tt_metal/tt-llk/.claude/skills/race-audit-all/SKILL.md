@@ -105,7 +105,7 @@ writes, stalls, semaphores, mailboxes, MOPs and replays through `llk_lib/hal/` a
 `llk_lib/hal_lib/` (`hal::cfg::write<…>`, `StateBank::write`, `hal::sync::…`,
 `hal::mop::…`, `hal::replay::…`). The tool reads these calls (`llkaudit/hal.py`) and its
 checks cover them. Two things stay manual. The `hal-coverage` findings list the HAL calls it
-could not resolve (62 today): read each for every class it touches, because the other checks
+could not resolve: read each for every class it touches, because the other checks
 saw it without that operand. And the `TTI_*` / `cfg[…]` greps in the sub-skills do not match
 HAL call sites, so when the tool did not run, enumerate the HAL calls by hand.
 

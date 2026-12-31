@@ -91,7 +91,8 @@
 #   2  Compile step failed (from compile and run)
 #   3  Environment error (flock timeout, venv missing)
 #   4  Usage / validation error (missing required options), no variants
-#      selected, or selected variants that were not compiled. With --perf also an invalid or already used --run-tag
+#      selected, or selected variants that were not compiled. With --perf also
+#      an invalid or already used --run-tag
 #   5  Hang detected by watchdog. Both modes watch the consumer's stdout
 #      cadence via a heartbeat file's mtime; if it goes quiet past the per-mode
 #      threshold (QSR=120s, silicon=300s) the watchdog kills the consumer tree.
@@ -388,9 +389,9 @@ _perf_env_prefix() {
 #     runs llk_triage.py (mailbox, RISC and Tensix CFG state, to stderr) and
 #     tt-smi -r afterwards.
 
-HANG_POLL_SECS="${HANG_POLL_SECS:-5}"
-HANG_STALL_QUASAR="${HANG_STALL_QUASAR:-120}"       # absorbs Zebu model-load quiet phases (~30s max)
-HANG_STALL_SILICON="${HANG_STALL_SILICON:-300}"      # loose: absorbs compile-consumer's quiet phases
+HANG_POLL_SECS=5
+HANG_STALL_QUASAR=120       # absorbs Zebu model-load quiet phases (~30s max)
+HANG_STALL_SILICON=300      # loose: absorbs compile-consumer's quiet phases
 LLK_TRIAGE_SCRIPT_REL=".claude/scripts/llk_triage.py"
 
 # Background ticker: prints a `[progress]` line to stderr every
@@ -714,7 +715,7 @@ _do_simulate() {
   fi
 
   # Remove temp scripts left by runs that died before their trap fired
-  find /tmp -maxdepth 1 \( -name 'llk_run_sim_*.sh' -o -name 'llk_run_sim_*.sh.tag-taken' -o -name 'llk_run_sim_*.sh.junit.xml' \) -mmin +60 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -name 'llk_run_sim_*' -mmin +60 -delete 2>/dev/null || true
 
   # Write the pytest invocation to a temp file so that:
   #   1. flock can use "flock LOCK bash SCRIPT" without inline quoting nightmares
@@ -751,20 +752,16 @@ _do_simulate() {
     fi
   fi
 
-  # Determine the test target (file, -k filter, or single variant by ID)
-  local pytest_target
+  # The test target: a single variant by ID, or the files with an optional -k
+  # filter. %q keeps quotes, brackets and spaces literal in the script.
+  local -a target=("${TEST_FILES[@]}")
   if [[ -n "$TEST_ID" ]]; then
-    # printf '%q' produces bash-safe quoting even for IDs with single-quotes
-    printf -v pytest_target '%q' "${TEST_ID}"
+    target=("$TEST_ID")
   elif [[ -n "$K_FILTER" ]]; then
-    local quoted_k
-    printf -v quoted_k '%q' "${K_FILTER}"
-    printf -v pytest_target '%q ' "${TEST_FILES[@]}"
-    pytest_target="-k ${quoted_k} ${pytest_target% }"
-  else
-    printf -v pytest_target '%q ' "${TEST_FILES[@]}"
-    pytest_target="${pytest_target% }"
+    target=(-k "$K_FILTER" "${TEST_FILES[@]}")
   fi
+  local pytest_target
+  printf -v pytest_target '%q ' "${target[@]}"
 
   # Write the consumer script. Simulator mode sets the TT_UMD_SIMULATOR_PATH
   # env var; hardware mode skips it since BH/WH run against silicon directly.
@@ -816,6 +813,7 @@ _do_simulate() {
       echo "ERROR: Could not acquire ${MODE} lock ${LOCKFILE} after ${LOCK_TIMEOUT}s" >&2
       echo "       Another agent is likely running on arch=${ARCH}. Retry or check for stale locks." >&2
       exec 9>&-
+      rm -f "${sim_script}" "${hang_log}" "${heartbeat}"
       return 3
     fi
   fi
@@ -827,18 +825,15 @@ _do_simulate() {
   # silicon watchdog has an mtime signal to poll. LOG_DIR adds an extra tee
   # target without disturbing the heartbeat path.
   local sim_exit consumer_pid watchdog_pid=""
+  local -a tee_files=("${heartbeat}")
   if [[ -n "$LOG_DIR" ]]; then
     mkdir -p "$LOG_DIR"
-    (
-      bash "${sim_script}"
-    ) > >(tee -a "${heartbeat}" "${LOG_DIR}/run.log") 2> >(tee -a "${heartbeat}" "${LOG_DIR}/run.log" >&2) &
-    consumer_pid=$!
-  else
-    (
-      bash "${sim_script}"
-    ) > >(tee -a "${heartbeat}") 2> >(tee -a "${heartbeat}" >&2) &
-    consumer_pid=$!
+    tee_files+=("${LOG_DIR}/run.log")
   fi
+  (
+    bash "${sim_script}"
+  ) > >(tee -a "${tee_files[@]}") 2> >(tee -a "${tee_files[@]}" >&2) &
+  consumer_pid=$!
 
   # Spawn the appropriate watchdog. Picked by MODE rather than ARCH so future
   # simulator/silicon arches inherit the right behaviour automatically.
