@@ -1830,8 +1830,12 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
     p.narrow = (vw != 0 && sd == -1 && fold == 0) ? ov.narrow.value_or(NARROW) : 0;
     p.fold = fold;
     p.compact = (vw != 0 && dest_res != 0) ? 1 : 0;
+    // No split fill with staggered senders: fs 2 gives the senders their own kernels, and a diagonal of them cuts both
+    // kernels' cores into many rectangles. Every call sends the common args once per rectangle
+    // (kimi_k3_dense_ffn_down_ring: 52, about 4.7 us of host time). Device time without the split: -1.8 to +1.3 % on ten
+    // shapes. fs 1 also gives one kernel, but its dynamic NoC mode on the senders cost up to 7.6 %.
     p.fs = (sd == -1 && sh_ahead == 0 && sol.res_kt > 0)
-               ? (ov.fs.has_value() ? *ov.fs : (fill_split_on(geo, sol.res_kt, Kt, t_a, t_w) ? FS : 0))
+               ? (ov.fs.has_value() ? *ov.fs : (!stagger && fill_split_on(geo, sol.res_kt, Kt, t_a, t_w) ? FS : 0))
                : 0;
     std::tie(p.fs_n, p.fs_d) = parse_fs_r(ov);
     p.ff = ff;
