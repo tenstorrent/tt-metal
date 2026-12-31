@@ -1795,8 +1795,12 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
     p.narrow = (vw != 0 && sd == -1 && fold == 0) ? ov.narrow.value_or(NARROW) : 0;
     p.fold = fold;
     p.compact = (vw != 0 && dest_res != 0) ? 1 : 0;
+    // No split fill with staggered senders: fs 2 gives the senders their own kernels, and a diagonal of them cuts both
+    // kernels' cores into many rectangles, each with its own launch message. That costs time between the ops, on the
+    // device's dispatcher and on the host, which kernel time does not show: without the split kernel time is -2 to +8 %
+    // but the time per traced call -9 to +2 % (13 shapes).
     p.fs = (sd == -1 && sh_ahead == 0 && sol.res_kt > 0)
-               ? (ov.fs.has_value() ? *ov.fs : (fill_split_on(geo, sol.res_kt, Kt, t_a, t_w) ? FS : 0))
+               ? (ov.fs.has_value() ? *ov.fs : (!stagger && fill_split_on(geo, sol.res_kt, Kt, t_a, t_w) ? FS : 0))
                : 0;
     std::tie(p.fs_n, p.fs_d) = parse_fs_r(ov);
     p.ff = ff;
