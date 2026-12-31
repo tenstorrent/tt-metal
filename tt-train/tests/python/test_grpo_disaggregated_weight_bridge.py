@@ -643,7 +643,7 @@ def test_disaggregated_weight_receiver_single_slot_default_validation_and_close(
             manifest=manifest,
             pb_path=str(tmp_path / "empty.pb"),
         )
-    with expect_error(NotImplementedError, "#70992"):
+    with expect_error(ValueError, "duplicate FabricNodeId"):
         bridge.DisaggregatedWeightReceiver(
             submeshes=[device, device],
             manifest=manifest,
@@ -735,24 +735,123 @@ def test_disaggregated_weight_receiver_ping_pong_slots_and_commit(monkeypatch, t
         receiver.close()
 
 
-def test_disaggregated_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_path, expect_error):
+def test_disaggregated_weight_bridge_multi_device_sharded_live_weights_and_host_tensors(
+    fresh_device_mesh, tmp_path, expect_error
+):
     with fresh_device_mesh((1, 2), ("dp", "tp"), what="disaggregated_bridge 1x2"):
         mesh_1x2 = _device()
-        src, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
-        manifest = weight_table.extract_weight_manifest({"w": src})
-        with expect_error(NotImplementedError, "#70992"):
-            bridge.DisaggregatedWeightSender(
-                mesh_device=mesh_1x2,
-                template_weights={"w": src},
-                transfer_url="http://127.0.0.1:1",
-                pb_path=str(tmp_path / "train_1x2.pb"),
+        torch.manual_seed(601)
+        full_w1 = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        full_w2 = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        t_sharded = ttnn.from_torch(
+            full_w1,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_1x2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_1x2, dim=3),
+        )
+        t_rm = ttnn.from_torch(
+            torch.randn((1, 1, 16, 64), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_1x2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        sender = bridge.DisaggregatedWeightSender(
+            mesh_device=mesh_1x2,
+            template_weights={"w_sharded": t_sharded, "w_rm": t_rm},
+            transfer_url="http://127.0.0.1:1",
+            pb_path=str(tmp_path / "train_1x2.pb"),
+            allow_sharded=True,
+            allow_row_major=True,
+        )
+        receiver = bridge.DisaggregatedWeightReceiver(
+            submeshes=[mesh_1x2],
+            live_weights=[{"w_sharded": t_sharded, "w_rm": t_rm}],
+            pb_path=str(tmp_path / "rollout_1x2.pb"),
+            allow_sharded=True,
+            allow_row_major=True,
+        )
+        try:
+            assert receiver.direct_dram is True
+            sender.verify_receiver_layout(receiver.layout_digest)
+
+            # Pack host torch.Tensor into sharded pad and verify both chips get their exact half.
+            rm_host = torch.randn((1, 1, 16, 64), dtype=torch.bfloat16)
+            sender.pack_weights({"w_sharded": full_w2, "w_rm": rm_host})
+            c0, c1 = ttnn.get_device_tensors(sender.send_pads["w_sharded"])
+            assert torch.equal(ttnn.to_torch(c0), full_w2[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(c1), full_w2[:, :, :, 64:])
+
+            # Pre-validation rejects bad host tensor BEFORE modifying any pad.
+            bad_rm = torch.randn((1, 1, 16, 32), dtype=torch.bfloat16)
+            with expect_error(ValueError, "host shape"):
+                sender.pack_weights({"w_sharded": full_w1, "w_rm": bad_rm})
+            c0_after, c1_after = ttnn.get_device_tensors(sender.send_pads["w_sharded"])
+            assert torch.equal(ttnn.to_torch(c0_after), full_w2[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(c1_after), full_w2[:, :, :, 64:])
+
+            # Pre-validation rejects shard-topology mismatch (replicated tensor with same local shape)
+            # and layout mismatch (TILE vs ROW_MAJOR with same shape) BEFORE modifying any pad.
+            t_rep_same_local = ttnn.from_torch(
+                full_w1[:, :, :, :64],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_1x2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_1x2),
             )
-        with expect_error(NotImplementedError, "#70992"):
-            bridge.DisaggregatedWeightReceiver(
-                submeshes=[mesh_1x2],
-                manifest=manifest,
-                pb_path=str(tmp_path / "rollout_1x2.pb"),
+            with expect_error(ValueError, "shard_dims"):
+                sender.pack_weights({"w_sharded": t_rep_same_local, "w_rm": t_rm})
+
+            t_tile_for_rm = ttnn.from_torch(
+                torch.randn((1, 1, 16, 64), dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_1x2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_1x2),
             )
+            with expect_error(ValueError, "layout"):
+                sender.pack_weights({"w_sharded": t_sharded, "w_rm": t_tile_for_rm})
+            c0_still, c1_still = ttnn.get_device_tensors(sender.send_pads["w_sharded"])
+            assert torch.equal(ttnn.to_torch(c0_still), full_w2[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(c1_still), full_w2[:, :, :, 64:])
+
+            # Closing a live_weights receiver must NOT deallocate the caller's live tensors.
+            receiver.close()
+            live_c0, live_c1 = ttnn.get_device_tensors(t_sharded)
+            assert torch.equal(ttnn.to_torch(live_c0), full_w1[:, :, :, :64])
+            assert torch.equal(ttnn.to_torch(live_c1), full_w1[:, :, :, 64:])
+        finally:
+            receiver.close()
+            sender.close()
+
+
+def test_disaggregated_weight_receiver_replicated_live_weights_matches_default_sender_digest(tmp_path):
+    """Replicated TILE live_weights with default flags produces the same v1 layout digest as default sender."""
+    device = _device()
+    w, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=711)
+    sender = bridge.DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights={"w": w},
+        transfer_url="http://127.0.0.1:1",
+        pb_path=str(tmp_path / "s_live.pb"),
+    )
+    receiver = bridge.DisaggregatedWeightReceiver(
+        submeshes=[device],
+        live_weights=[{"w": w}],
+        pb_path=str(tmp_path / "r_live.pb"),
+    )
+    try:
+        assert receiver.direct_dram is True
+        assert sender.layout_digest == receiver.layout_digest
+        sender.verify_receiver_layout(receiver.layout_digest)
+    finally:
+        receiver.close()
+        sender.close()
 
 
 def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(tmp_path, expect_error):

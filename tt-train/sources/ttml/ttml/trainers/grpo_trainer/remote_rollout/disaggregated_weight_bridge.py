@@ -5,26 +5,28 @@
 """Chip-to-chip weight transport over the disaggregated transfer HTTP API.
 
 Trainer side (:class:`DisaggregatedWeightSender`):
-  - Allocates 1 fixed-address DRAM publish pad (``slot 0``) on a single-device
-    trainer mesh and exports ``train_weights.pb`` once at startup.
+  - Allocates 1 fixed-address DRAM publish pad (``slot 0``) on the trainer mesh
+    (single-device or multi-device, replicated or sharded, tiled or 64B-aligned
+    row-major) and exports ``train_weights.pb`` once at startup.
   - On each ``send_weights(weights, dst_slot=...)``:
-      1. Validates keys, tensor contracts, and shapes upfront, then on-chip
-         copies ``weights[k]`` -> ``send_pads[k]`` (handling dynamic views such
-         as fused ``kv_proj`` split into ``k_proj`` / ``v_proj``) and
-         synchronizes the trainer device.
+      1. Validates keys, tensor contracts, layouts, shard placements, and shapes
+         upfront, then copies ``weights[k]`` -> ``send_pads[k]`` (handling
+         device ``ttnn.Tensor`` views as well as host ``torch.Tensor`` inputs)
+         and synchronizes the trainer device.
       2. Issues one HTTP ``POST /migrate`` moving ``layer [0, 1)``,
          ``positions [0, 1)`` (expanded by ``KvChunkTensorType.Snapshot`` to
          each tier's full chunk extent), ``src_slot=0 -> dst_slot``.
   - ``close()`` deallocates the staging DRAM pads.
 
 Rollout side (:class:`DisaggregatedWeightReceiver`):
-  - Allocates fixed-address DRAM staging pads on a single-device rollout mesh
-    (default ``num_slots=1``; pass ``num_slots >= 2`` for multi-slot staging)
-    and exports ``rollout_weights.pb`` once at startup.
+  - Allocates fixed-address DRAM staging pads on one or more rollout submeshes
+    (default ``num_slots=1``; pass ``num_slots >= 2`` for multi-slot staging),
+    or binds directly to caller-owned ``live_weights`` DRAM tensors, and
+    exports ``rollout_weights.pb`` once at startup.
   - ``slot_weight_dicts(slot)`` exposes per-submesh ``{hf_key: ttnn.Tensor}``
     views so callers can apply weights directly or via
     ``commit_slot(slot, *, sampler, version)``.
-  - ``close()`` deallocates all staging DRAM pads.
+  - ``close()`` deallocates owned staging DRAM pads (no-op for ``live_weights``).
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ import logging
 import time
 import urllib.error
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import ttnn
 
@@ -43,6 +45,9 @@ from .http_client import http_json, wait_for_http_health
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
+    _global_shape_from_local,
+    _mesh_mapper_for_shard_dims,
+    _tensor_shard_dims,
     allocate_weight_pads,
     build_weight_chunk_table,
     extract_weight_manifest,
@@ -51,6 +56,57 @@ from .weight_table import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _expected_host_shape_for_pad(dst_pad: "ttnn.Tensor", mesh_device: Any) -> Tuple[int, ...]:
+    """Return the global tensor shape expected for a host ``torch.Tensor`` copied into ``dst_pad``."""
+    chip_tensors = ttnn.get_device_tensors(dst_pad)
+    local_shape = [int(d) for d in (chip_tensors[0].shape if chip_tensors else dst_pad.shape)]
+    shard_dims = _tensor_shard_dims(dst_pad)
+    if shard_dims is not None and hasattr(mesh_device, "shape") and int(mesh_device.get_num_devices()) > 1:
+        mesh_shape = tuple(int(x) for x in mesh_device.shape)
+        return tuple(_global_shape_from_local(local_shape, mesh_shape, shard_dims))
+    return tuple(local_shape)
+
+
+def _validate_host_tensor_for_pad(key: str, src_torch: Any, dst_pad: "ttnn.Tensor", mesh_device: Any) -> None:
+    """Validate a host ``torch.Tensor`` before queuing any device copy."""
+    import torch
+
+    if not isinstance(src_torch, torch.Tensor):
+        raise TypeError(f"Weight '{key}': expected ttnn.Tensor or torch.Tensor, got {type(src_torch).__name__}")
+    if src_torch.is_complex() or src_torch.dtype == torch.bool:
+        raise ValueError(f"Weight '{key}': unsupported host tensor dtype {src_torch.dtype}")
+    expected_shape = _expected_host_shape_for_pad(dst_pad, mesh_device)
+    actual_shape = tuple(int(d) for d in src_torch.shape)
+    if actual_shape != expected_shape:
+        raise ValueError(f"Weight '{key}' host shape {actual_shape} does not match staging pad {expected_shape}")
+
+
+def _copy_host_tensor_to_pad(src_torch: Any, dst_pad: "ttnn.Tensor", mesh_device: Any) -> None:
+    """Copy a validated host ``torch.Tensor`` into an existing fixed-address DRAM pad tensor."""
+    import torch
+
+    torch_dtype = torch.float32 if dst_pad.dtype == ttnn.DataType.FLOAT32 else torch.bfloat16
+    t_cpu = src_torch.detach().to(dtype=torch_dtype, copy=False).contiguous()
+
+    shard_dims = _tensor_shard_dims(dst_pad)
+    if shard_dims is not None and hasattr(mesh_device, "shape") and int(mesh_device.get_num_devices()) > 1:
+        mapper = _mesh_mapper_for_shard_dims(mesh_device, shard_dims)
+    else:
+        mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+    tmp = ttnn.from_torch(
+        t_cpu,
+        dtype=dst_pad.dtype,
+        layout=dst_pad.layout,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=mapper,
+    )
+    try:
+        ttnn.copy(tmp, dst_pad)
+    finally:
+        ttnn.deallocate(tmp)
 
 
 @dataclass(frozen=True)
@@ -324,7 +380,8 @@ class DisaggregatedWeightSender:
         self,
         *,
         mesh_device: Any,
-        template_weights: Mapping[str, "ttnn.Tensor"],
+        template_weights: Optional[Mapping[str, "ttnn.Tensor"]] = None,
+        manifest: Optional[Sequence[Mapping[str, Any]]] = None,
         transfer_url: Optional[str] = None,
         transfer_client: Optional[TransferServiceClient] = None,
         host_name: str = "trainer-0",
@@ -333,12 +390,12 @@ class DisaggregatedWeightSender:
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         pb_path: str,
         http_timeout_s: float = 120.0,
+        allow_sharded: bool = False,
+        allow_row_major: bool = False,
+        pack_fn: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
-        if mesh_device.get_num_devices() != 1:
-            raise NotImplementedError(
-                f"DisaggregatedWeightSender currently supports a single-device mesh "
-                f"(got {mesh_device.get_num_devices()} devices); multi-device meshes are tracked in #70992."
-            )
+        if template_weights is None and manifest is None:
+            raise ValueError("DisaggregatedWeightSender requires either template_weights or manifest")
         if transfer_client is None:
             if not transfer_url:
                 raise ValueError("DisaggregatedWeightSender requires either transfer_client or transfer_url")
@@ -354,12 +411,28 @@ class DisaggregatedWeightSender:
         self.host_name = host_name
         self.receiver_id = receiver_id
         self.http_timeout_s = float(http_timeout_s)
+        self.allow_sharded = bool(allow_sharded)
+        self.allow_row_major = bool(allow_row_major)
+        self._pack_fn = pack_fn
         self._session_id: int = int(time.time_ns())
         self._seq: int = 0
         self._unsettled_migration_id: Optional[int] = None
 
-        self.manifest = extract_weight_manifest(template_weights)
-        self.send_pads: Dict[str, "ttnn.Tensor"] = allocate_weight_pads(self.manifest, mesh_device, num_slots=1)[0]
+        if manifest is not None:
+            self.manifest = [dict(e) for e in manifest]
+        else:
+            assert template_weights is not None
+            self.manifest = extract_weight_manifest(
+                template_weights,
+                allow_sharded=self.allow_sharded,
+                allow_row_major=self.allow_row_major,
+            )
+        self.send_pads: Dict[str, "ttnn.Tensor"] = allocate_weight_pads(
+            self.manifest,
+            mesh_device,
+            num_slots=1,
+            allow_row_major=self.allow_row_major,
+        )[0]
         try:
             self.table, summary = build_weight_chunk_table(
                 [self.send_pads],
@@ -368,6 +441,8 @@ class DisaggregatedWeightSender:
                 mesh_id_override=mesh_id_override,
                 max_chunk_bytes=max_chunk_bytes,
                 pb_path=pb_path,
+                allow_sharded=self.allow_sharded,
+                allow_row_major=self.allow_row_major,
             )
             self.summary: WeightTableSummary = summary
         except BaseException:
@@ -443,9 +518,18 @@ class DisaggregatedWeightSender:
     def wait_ready(self, timeout_s: float = 120.0) -> Dict[str, Any]:
         return self.transfer_client.wait_ready(timeout_s=timeout_s)
 
-    def _copy_to_pads(self, weights: Mapping[str, "ttnn.Tensor"]) -> float:
+    def _copy_to_pads(self, weights: Mapping[str, Any]) -> float:
         if not self.send_pads:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
+        if self._unsettled_migration_id is not None:
+            raise RuntimeError(
+                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                f"{self._unsettled_migration_id} is unsettled"
+            )
+
+        t0 = time.perf_counter()
+        if self._pack_fn is not None:
+            weights = self._pack_fn(weights)
 
         expected_keys = set(self.summary.keys)
         actual_keys = set(weights.keys())
@@ -454,21 +538,42 @@ class DisaggregatedWeightSender:
             extra = sorted(actual_keys - expected_keys)
             raise ValueError(f"Weight keys mismatch (missing={missing[:5]}, extra={extra[:5]})")
 
-        # Validate every source tensor before queuing any ttnn.copy so failures never leave torn pads.
+        # Validate every source tensor (ttnn or host torch) before queuing any copies so failures never leave torn pads.
         for key in self.summary.keys:
             src = weights[key]
-            validate_weight_tensor(key, src)
             dst = self.send_pads[key]
-            src_shape = (tuple(int(d) for d in src.shape), tuple(int(d) for d in src.padded_shape))
-            dst_shape = (tuple(int(d) for d in dst.shape), tuple(int(d) for d in dst.padded_shape))
-            if src_shape != dst_shape:
-                raise ValueError(
-                    f"Weight '{key}' shape/padded_shape {src_shape} does not match staging pad {dst_shape}"
+            if isinstance(src, ttnn.Tensor):
+                validate_weight_tensor(
+                    key,
+                    src,
+                    allow_sharded=self.allow_sharded,
+                    allow_row_major=self.allow_row_major,
                 )
+                if src.layout != dst.layout:
+                    raise ValueError(f"Weight '{key}' layout {src.layout} does not match staging pad {dst.layout}")
+                src_shape = (tuple(int(d) for d in src.shape), tuple(int(d) for d in src.padded_shape))
+                dst_shape = (tuple(int(d) for d in dst.shape), tuple(int(d) for d in dst.padded_shape))
+                if src_shape != dst_shape:
+                    raise ValueError(
+                        f"Weight '{key}' shape/padded_shape {src_shape} does not match staging pad {dst_shape}"
+                    )
+                if self.allow_sharded:
+                    src_shards = _tensor_shard_dims(src)
+                    dst_shards = _tensor_shard_dims(dst)
+                    if src_shards != dst_shards:
+                        raise ValueError(
+                            f"Weight '{key}' shard_dims {src_shards} does not match staging pad {dst_shards}"
+                        )
+            else:
+                _validate_host_tensor_for_pad(key, src, dst, self.mesh_device)
 
-        t0 = time.perf_counter()
         for key in self.summary.keys:
-            ttnn.copy(weights[key], self.send_pads[key])
+            src = weights[key]
+            dst = self.send_pads[key]
+            if isinstance(src, ttnn.Tensor):
+                ttnn.copy(src, dst)
+            else:
+                _copy_host_tensor_to_pad(src, dst, self.mesh_device)
         ttnn.synchronize_device(self.mesh_device)
         return time.perf_counter() - t0
 
@@ -554,31 +659,62 @@ class DisaggregatedWeightReceiver:
         self,
         *,
         submeshes: Sequence[Any],
-        manifest: Sequence[Mapping[str, Any]],
+        manifest: Optional[Sequence[Mapping[str, Any]]] = None,
+        live_weights: Optional[Sequence[Mapping[str, "ttnn.Tensor"]]] = None,
         host_name: str = "rollout-0",
         mesh_id_override: Optional[int] = None,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         pb_path: str,
         num_slots: int = 1,
+        allow_sharded: bool = False,
+        allow_row_major: bool = False,
     ) -> None:
         if isinstance(num_slots, bool) or not isinstance(num_slots, int) or num_slots < 1:
             raise ValueError(f"DisaggregatedWeightReceiver requires num_slots >= 1, got {num_slots!r}")
         self.submeshes = list(submeshes)
         if not self.submeshes:
             raise ValueError("DisaggregatedWeightReceiver requires at least one submesh")
-        if len(self.submeshes) != 1 or self.submeshes[0].get_num_devices() != 1:
-            raise NotImplementedError(
-                "DisaggregatedWeightReceiver currently supports a single single-device rollout mesh; "
-                "multi-device rollout meshes are tracked in #70992."
-            )
-        self.manifest = list(manifest)
+        if live_weights is None and manifest is None:
+            raise ValueError("DisaggregatedWeightReceiver requires either manifest or live_weights")
         self.host_name = host_name
-        self.num_slots = num_slots
+        self.direct_dram = live_weights is not None
+        self.allow_sharded = bool(allow_sharded)
+        self.allow_row_major = bool(allow_row_major)
+        self._owns_pads = not self.direct_dram
         self.active_slot: int = 0
 
-        self.slot_pads: List[Dict[str, List["ttnn.Tensor"]]] = allocate_weight_pads(
-            self.manifest, self.submeshes, num_slots=self.num_slots
-        )
+        if live_weights is not None:
+            if num_slots != 1:
+                raise ValueError(f"live_weights direct-DRAM mode requires num_slots=1, got {num_slots}")
+            live_list = [live_weights] if isinstance(live_weights, Mapping) else list(live_weights)
+            if len(live_list) != len(self.submeshes):
+                raise ValueError(f"live_weights has {len(live_list)} entries for {len(self.submeshes)} submeshes")
+            keys = sorted(live_list[0].keys())
+            for lw_idx, lw in enumerate(live_list[1:], start=1):
+                if sorted(lw.keys()) != keys:
+                    raise ValueError(f"live_weights[{lw_idx}] keys differ from live_weights[0]")
+            self.manifest = (
+                [dict(e) for e in manifest]
+                if manifest is not None
+                else extract_weight_manifest(
+                    live_list[0],
+                    allow_sharded=self.allow_sharded,
+                    allow_row_major=self.allow_row_major,
+                )
+            )
+            self.num_slots = 1
+            self.slot_pads: List[Dict[str, List["ttnn.Tensor"]]] = [{k: [lw[k] for lw in live_list] for k in keys}]
+        else:
+            assert manifest is not None
+            self.manifest = [dict(e) for e in manifest]
+            self.num_slots = num_slots
+            self.slot_pads = allocate_weight_pads(
+                self.manifest,
+                self.submeshes,
+                num_slots=self.num_slots,
+                allow_row_major=self.allow_row_major,
+            )
+
         try:
             self.table, summary = build_weight_chunk_table(
                 self.slot_pads,
@@ -587,6 +723,8 @@ class DisaggregatedWeightReceiver:
                 mesh_id_override=mesh_id_override,
                 max_chunk_bytes=max_chunk_bytes,
                 pb_path=pb_path,
+                allow_sharded=self.allow_sharded,
+                allow_row_major=self.allow_row_major,
             )
             self.summary: WeightTableSummary = summary
         except BaseException:
@@ -609,11 +747,12 @@ class DisaggregatedWeightReceiver:
         return self.summary.layout_digest
 
     def close(self) -> None:
-        """Deallocate all staging DRAM pads."""
-        for slot_pad in self.slot_pads:
-            for tensors in slot_pad.values():
-                for pad in tensors:
-                    ttnn.deallocate(pad)
+        """Deallocate owned staging DRAM pads (no-op for ``live_weights``)."""
+        if self._owns_pads:
+            for slot_pad in self.slot_pads:
+                for tensors in slot_pad.values():
+                    for pad in tensors:
+                        ttnn.deallocate(pad)
         self.slot_pads.clear()
 
     def next_landing_slot(self) -> int:

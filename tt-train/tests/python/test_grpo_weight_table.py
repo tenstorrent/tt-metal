@@ -559,3 +559,148 @@ def test_replicated_multi_chip_mesh_and_sharded_rejection(fresh_device_mesh, exp
             num_banks=weight_table._num_dram_banks(device),
         )
         assert torch.equal(reconstructed["w"], expected)
+
+
+def test_weight_table_sharded_1d_and_2d_placements_and_mesh_validation(fresh_device_mesh, expect_error):
+    with fresh_device_mesh((1, 2), ("dp", "tp"), what="weight_table sharded 1x2"):
+        device = _device()
+        full = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+
+        # 1-D ShardTensorToMesh on a 2-D (1, 2) mesh must uncollapse to [None, 3] and emit 2 distinct DeviceGroups.
+        t_1d = ttnn.from_torch(
+            full,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=3),
+        )
+        manifest_1d = weight_table.extract_weight_manifest({"w": t_1d}, allow_sharded=True)
+        assert manifest_1d[0]["shape"] == [1, 1, 64, 64]
+        assert manifest_1d[0]["global_shape"] == [1, 1, 64, 128]
+        assert manifest_1d[0]["shard_dims"] == [None, 3]
+
+        pads_1d = weight_table.allocate_weight_pads(manifest_1d, device, num_slots=1)
+        ttnn.copy(t_1d, pads_1d[0]["w"])
+        ttnn.synchronize_device(device)
+        table_1d, sum_1d = weight_table.build_weight_chunk_table(
+            pads_1d, devices=device, host_name="mesh-0", allow_sharded=True
+        )
+
+        # Collect distinct device groups across all positions in tier 0: must be 2 single-chip groups, NOT 1 collapsed group.
+        node0 = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 0))
+        node1 = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 1))
+        seen_groups = set()
+        for pos in range(sum_1d.tier_chunk_counts[0][1]):
+            loc = table_1d.lookup(layer=0, position=pos, slot=0, config_id=0)
+            g_nodes = tuple(
+                (int(n.mesh_id), int(n.chip_id))
+                for n in table_1d.get_device_group(loc.device_group_index).fabric_node_ids
+            )
+            seen_groups.add(g_nodes)
+        assert seen_groups == {
+            ((int(node0.mesh_id), int(node0.chip_id)),),
+            ((int(node1.mesh_id), int(node1.chip_id)),),
+        }
+
+        # 2-D ShardTensor2dMesh with identical layout must produce identical manifest & layout_digest.
+        t_2d = ttnn.from_torch(
+            full,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(device, mesh_shape=(1, 2), dims=(None, 3)),
+        )
+        manifest_2d = weight_table.extract_weight_manifest({"w": t_2d}, allow_sharded=True)
+        assert manifest_2d == manifest_1d
+        pads_2d = weight_table.allocate_weight_pads(manifest_2d, device, num_slots=1)
+        _, sum_2d = weight_table.build_weight_chunk_table(
+            pads_2d, devices=device, host_name="mesh-0", allow_sharded=True
+        )
+        assert sum_2d.layout_digest == sum_1d.layout_digest
+
+        # Mismatched global_shape vs mesh_shape must fail upfront in allocate_weight_pads.
+        bad_manifest = [dict(manifest_1d[0], global_shape=[1, 1, 64, 512])]
+        with expect_error(ValueError, "global_shape"):
+            weight_table.allocate_weight_pads(bad_manifest, device, num_slots=1)
+
+        # Wrong shard_dims length for mesh_shape or out-of-range shard_dim must fail upfront.
+        with expect_error(ValueError, "does not match mesh_shape"):
+            weight_table.allocate_weight_pads(
+                [dict(manifest_1d[0], shard_dims=[None, 3, 2])], device, num_slots=1
+            )
+        with expect_error(ValueError, "out of range"):
+            weight_table.allocate_weight_pads(
+                [dict(manifest_1d[0], shard_dims=[None, 9])], device, num_slots=1
+            )
+
+        # Mismatched shard placement across slots (sharded slot 0 vs replicated slot 1) must fail.
+        t_rep, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=77)
+        with expect_error(ValueError, "shard groups"):
+            weight_table.build_weight_chunk_table(
+                [{"w": t_1d}, {"w": t_rep}],
+                devices=device,
+                host_name="mesh-0",
+                allow_sharded=True,
+            )
+
+
+def test_allocate_weight_pads_rejects_sharded_manifest_on_single_device_mesh(expect_error):
+    device = _device()
+    with expect_error(ValueError, "global_shape"):
+        weight_table.allocate_weight_pads(
+            [
+                {"key": "a", "shape": [1, 1, 32, 32]},
+                {
+                    "key": "b",
+                    "shape": [1, 1, 64, 64],
+                    "shard_dims": [None, 3],
+                    "global_shape": [1, 1, 64, 128],
+                },
+            ],
+            device,
+            num_slots=1,
+        )
+    with expect_error(ValueError, "does not match mesh_shape"):
+        weight_table.allocate_weight_pads(
+            [{"key": "b", "shape": [1, 1, 64, 64], "shard_dims": [None, 3, 2]}],
+            device,
+            num_slots=1,
+        )
+    with expect_error(ValueError, "non-sharded manifest global_shape"):
+        weight_table.allocate_weight_pads(
+            [{"key": "b", "shape": [1, 1, 64, 64], "global_shape": [1, 1, 64, 128]}],
+            device,
+            num_slots=1,
+        )
+
+
+def test_weight_table_allow_row_major(expect_error):
+    device = _device()
+    rm_ok = ttnn.from_torch(
+        torch.randn((1, 1, 16, 64), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(ValueError, "TILE_LAYOUT"):
+        weight_table.validate_weight_tensor("rm", rm_ok, allow_row_major=False)
+
+    manifest = weight_table.extract_weight_manifest({"rm": rm_ok}, allow_row_major=True)
+    assert manifest[0]["layout"] == "ROW_MAJOR"
+    pads = weight_table.allocate_weight_pads(manifest, device, num_slots=1, allow_row_major=True)
+    _, summary = weight_table.build_weight_chunk_table(pads, devices=device, host_name="host-0", allow_row_major=True)
+    assert summary.total_bytes == 16 * 64 * 2
+    assert summary.layout_digest
+
+    rm_unaligned = ttnn.from_torch(
+        torch.randn((1, 1, 4, 16), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(ValueError, "64B-aligned"):
+        weight_table.validate_weight_tensor("rm_bad", rm_unaligned, allow_row_major=True)
