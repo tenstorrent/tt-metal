@@ -98,7 +98,8 @@ void kernel_main() {
 
     // Constant tiles generated once by Writer.
     CircularBuffer(cb_identity_scale_in).wait_front(1);
-    CircularBuffer(cb_col_identity).wait_front(1);
+    // Tile 0: +1 column (S6b row sums); tiles 1..neg_identity_tiles: -1 column (fused exact -m injection).
+    CircularBuffer(cb_col_identity).wait_front(1 + get_named_compile_time_arg_val("neg_identity_tiles"));
     CircularBuffer(cb_q_avg_row).wait_front(4);
 
     uint32_t logical_n = logical_n_ct;
