@@ -410,6 +410,7 @@ void Cluster::schedule_device_power_release(uint32_t delay_ms) {
         return;
     }
     std::lock_guard thread_lock(power_release_thread_mutex_);
+    suspended_power_release_deadline_.reset();  // a release suspended for a fork is superseded
     cancel_device_power_release_locked();
     schedule_device_power_release_locked(delay_ms);
 }
@@ -450,6 +451,7 @@ void Cluster::run_power_release_locked() {
 
 void Cluster::cancel_device_power_release() {
     std::lock_guard thread_lock(power_release_thread_mutex_);
+    suspended_power_release_deadline_.reset();  // and one suspended for a fork
     cancel_device_power_release_locked();
 }
 
@@ -476,7 +478,9 @@ void Cluster::suspend_device_power_release() {
 
 void Cluster::resume_device_power_release() {
     std::lock_guard thread_lock(power_release_thread_mutex_);
-    if (!suspended_power_release_deadline_.has_value()) {
+    // A schedule or claim on another thread during the fork has superseded the suspended release.
+    if (!suspended_power_release_deadline_.has_value() || power_release_thread_.joinable()) {
+        suspended_power_release_deadline_.reset();
         return;
     }
     const auto remaining = *suspended_power_release_deadline_ - std::chrono::steady_clock::now();
