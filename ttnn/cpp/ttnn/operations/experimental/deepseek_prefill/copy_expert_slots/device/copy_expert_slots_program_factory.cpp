@@ -18,6 +18,9 @@
 //      atomic that lands after every data packet of the connection.
 //   4. A lane ends once all chips behind it are done; later programs on its chip see whole copies.
 // Both words are subtracted, not cleared: a peer may already signal its next launch.
+//
+// NoCs: the reader reads DRAM on NOC_0 and the writer feeds the fabric on NOC_1 (the reader/writer defaults). Fabric
+// routers deliver every incoming packet into the chip's DRAM on NOC_1, so the reader's DRAM reads must stay off it.
 
 #include "copy_expert_slots_program_factory.hpp"
 
@@ -104,8 +107,7 @@ tt::tt_metal::ProgramDescriptor CopyExpertSlotsProgramFactory::create_descriptor
     writer.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer.core_ranges = lane_cores;
     writer.compile_time_args = compile_args;
-    writer.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default};
+    writer.config = tt::tt_metal::WriterConfigDescriptor{};
 
     tt::tt_metal::TensorAccessorArgs(*copies.buffer()).append_to(compile_args);
     tt::tt_metal::KernelDescriptor reader;
@@ -113,8 +115,7 @@ tt::tt_metal::ProgramDescriptor CopyExpertSlotsProgramFactory::create_descriptor
     reader.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader.core_ranges = lane_cores;
     reader.compile_time_args = compile_args;
-    reader.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::RISCV_1_default};
+    reader.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     const auto boundary = topology == ttnn::ccl::Topology::Ring ? ttnn::MeshCoordinate::BoundaryMode::WRAP
                                                                 : ttnn::MeshCoordinate::BoundaryMode::NONE;

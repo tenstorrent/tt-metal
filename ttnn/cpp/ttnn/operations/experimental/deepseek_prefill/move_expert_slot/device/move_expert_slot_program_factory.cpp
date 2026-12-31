@@ -17,6 +17,9 @@
 //   3. The sender streams the banks, then adds 1 to the receiver lane's DONE word with a flushing atomic: it
 //      lands after every data packet of the connection.
 //   4. The receiver waits for DONE, resets it and ends; later programs on its chip see the whole copy.
+//
+// NoCs: the reader reads DRAM on NOC_0 and the writer writes on NOC_1 (the reader/writer defaults). Fabric routers
+// deliver every incoming packet into the chip's DRAM on NOC_1, so the reader's DRAM reads must stay off it.
 
 #include "move_expert_slot_program_factory.hpp"
 
@@ -147,16 +150,14 @@ tt::tt_metal::ProgramDescriptor MoveExpertSlotProgramFactory::create_descriptor(
     reader.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader.core_ranges = lane_cores;
     reader.compile_time_args = {kStageCb, chunk_bytes, kChunksPerBatch};
-    reader.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::RISCV_1_default};
+    reader.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     tt::tt_metal::KernelDescriptor writer;
     writer.kernel_source = kWriterKernel;
     writer.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer.core_ranges = lane_cores;
     writer.compile_time_args = {kStageCb, chunk_bytes, kChunksPerBatch, static_cast<uint32_t>(!local)};
-    writer.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default};
+    writer.config = tt::tt_metal::WriterConfigDescriptor{};
 
     for (const auto& core : tt::tt_metal::corerange_to_cores(lane_cores, std::nullopt, true)) {
         const auto lane = static_cast<uint32_t>(core.x);
