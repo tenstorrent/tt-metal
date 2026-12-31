@@ -27,13 +27,16 @@ void bind_rotate(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): Input tensor of shape (N, H, W, C) in NHWC format
-            angle (float): Rotation angle in degrees. Positive values rotate counter-clockwise
+            angle (float): Rotation angle in degrees, finite. Positive values rotate counter-clockwise
 
         Keyword Args:
             center (Optional[Tuple[float, float]]): Rotation center point as (x, y) in pixel coordinates,
                                                     where x is the horizontal/width coordinate and y is
                                                     the vertical/height coordinate. Default: tensor center
-                                                    at ((W-1)/2, (H-1)/2)
+                                                    at ((W-1)/2, (H-1)/2). Raises if a pixel or
+                                                    source coordinate, or the offset of a pixel from the
+                                                    center (for "bilinear" also the rotated offset), is
+                                                    not within (-32767.5, 32767.5)
             fill (float): Fill value for areas outside the rotated tensor. Default: 0.0
             expand (bool): If True, return error. Only False is supported (same output dimensions). Default: False
             interpolation_mode (str): Interpolation method - "nearest" (sharp, faster) or "bilinear" (smooth, slower). Default: "nearest"

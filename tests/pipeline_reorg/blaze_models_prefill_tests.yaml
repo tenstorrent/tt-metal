@@ -1159,27 +1159,58 @@
 # test_vision.py's GLM-5.4 cases: per block and the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) vs HF fp32
 # with GLM-5.4's real vision weights, the traced tower vs the eager one bit for bit, plus the 6144 synthetic and config
 # checks. Its GLM-5.3-Flash checkpoint cases (the `ref` fixture's id flash_ckpt) are left out.
+# Then the encoder service's GLM54Media on the checkpoint (test_glm54_media.py): load compiles every tower call size,
+# and encode matches the tower bit for bit.
 # A skipped test fails the job.
-# About 3 min of pytest on one BH Galaxy, cold JIT, plus the pip install.
+# About 3 min of pytest on one BH Galaxy, cold JIT, plus the pip install, and about 10 min for GLM54Media's load.
 - name: "(GLM-5.4-744B) vision tower accuracy, real weights"
   cmd: |
-    timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 35m mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
       export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
       uv pip install -r models/demos/glm53_flash/requirements.txt
       python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -k "not flash_ckpt" -vvv --tb=short | tee /tmp/glm_vision.out
       ! grep -qE "[0-9]+ skipped" /tmp/glm_vision.out || { echo "::error::test_vision.py: tests were skipped"; exit 1; }
+      python3 -m pytest models/demos/glm53_flash/tests/test_glm54_media.py -k "test_encode_matches_the_tower and not synthetic" -vvv --tb=short | tee /tmp/glm_media.out
+      ! grep -qE "[0-9]+ skipped" /tmp/glm_media.out || { echo "::error::test_glm54_media.py: tests were skipped"; exit 1; }
     '
   test_type: glm54_vision_tower
   test_tags: [glm_5_4, accuracy]
   test_group: module
   skus:
     bh_sc1:
-      timeout: 15
+      timeout: 40
       tier: 2
       release_ready: false
   owner_id: U08C3TY65FC # Pavlo Hilei
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 prefill of a 10,240-token prompt with one image (1,914 tokens at 4,163, across the chunk boundary) against its
+# CPU KV golden (scripts/glm54_image_golden.py), all 106 layer passes on one rank: every pass's KVPE and indexer keys
+# before, at and after the image, and the M-RoPE tables after each chunk. Real weights, their TTNN cache and the golden
+# are on Weka. A skipped test fails the job. About 10 min of pytest on one BH Galaxy, warm JIT.
+- name: "(GLM-5.4-744B) prefill KV accuracy with an image 10k@5k"
+  fabric_profile: torus_xy
+  cmd: |
+    timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_image_golden.py -vvv --tb=short | tee /tmp/glm54_image_golden.out
+      ! grep -qE "[0-9]+ skipped" /tmp/glm54_image_golden.out || { echo "::error::test_glm54_image_golden.py was skipped"; exit 1; }
+    '
+  test_type: glm54_prefill_kv_golden_image
+  test_tags: [glm_5_4, transformer, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
   team: models
   budget_type: demo
   sp_config: sc1
@@ -1619,7 +1650,8 @@
 
 # Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
 # above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary). The launcher overrides the SC4
-# slot count for SC1. Both legs check finite output and gate throughput and TTFT at @1020k.
+# slot count for SC1. Both legs check finite output. SC1 gates throughput and TTFT at @1020k, SC4 those and chunk time
+# at every probe.
 - name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
   cmd: |
     set -euo pipefail
@@ -1644,6 +1676,35 @@
       release_ready: false
   owner_id: U04S2UV6L8N # Sofija Jovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 prefill runner with images on one Galaxy, traced with MTP and D2H layer acks (glm54_mtp_kv_share_media.json):
+# three stub images in a 10k prompt, one across the chunk boundary. The launcher checks that the runner spliced every
+# image and staged each chunk's M-RoPE positions from the producer's offset and the stored grids. No KV golden, no perf.
+- name: "(GLM-5.4-744B) prefill runner with images and M-RoPE positions 10k@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export PREFILL_STALL_SECS=300
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1_media
+  test_type: glm54_prefill_runner_media
+  test_tags: [glm_5_4, runner, mtp, media]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      # The bound is the slowest failing run: the launcher's 25 min readiness wait, <=1 min of request, 5.5 min for the
+      # stall watchdog (PREFILL_STALL_SECS=300, 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min) and summary (<=5 min): ~49 min. 55 min leaves 6 min over it.
+      timeout: 55
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
   budget_type: demo
   sp_config: sc1
 

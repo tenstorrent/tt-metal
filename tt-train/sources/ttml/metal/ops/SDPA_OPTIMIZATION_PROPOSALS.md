@@ -46,7 +46,7 @@ Tracking of completed, in-progress, and blocked work.
 | **F13** — Heavy Row First (LPT) | **Done** (in Phase A PR) | Swap heavy/light row processing order in balanced-parallelism mode so each core processes its longest row first. Applied to all 10 FW + BW kernel files (compute, reader, writer). Classic LPT scheduling reduces tail latency. |
 | **F1** — Fuse Scale into Exp (full) | **Done** (in Phase A PR) | Completes the partial F1 from [#41683](https://github.com/tenstorrent/tt-metal/pull/41683). Scale factor is now a compile-time `uint16_t` BF16 constant passed directly to the fused `exp_tile<false, true>(idx, VectorMode::RC, scaler_bf16)` intrinsic. Eliminates the separate `mul_unary_tile` SFPU pass entirely. Applied to `apply_exp_inplace_and_find_exp_sum` and `update_exp_max_diff`. |
 | **F3** — `recip_tile_first_column` | **Done** (in Phase A PR) | Custom SFPU intrinsic that processes only column 0 of a tile using `VectorMode::C` (2 faces) with 4 iterations per face and stride-2 access. 4x fewer SFPU iterations than full `recip_tile`. Used in `recip_tile_inplace` for softmax normalization. |
-| **F5** — `exp_tile_first_column` | **Done** (in Phase A PR) | Custom SFPU intrinsic for first-column-only fused scale+exp. Uses `_ckernel_sfpu_exp_accurate_` (same 7th-order Taylor series as `exp_tile<false>`) for training-grade accuracy. 4x fewer SFPU iterations. Used in `update_exp_max_diff` for max-correction factor. |
+| **F5** — `exp_tile_first_column` | **Reworked** | The Phase A Blackhole path ran the fast bf16 exp, which returns about 1.0017 at exp(0), so the LSE drifted with the K/V step count ([#64302](https://github.com/tenstorrent/tt-metal/issues/64302)); do not reapply it. `update_exp_max_diffs` now calls `sdpa_exp_tile_first_column_scaled` (`sdpa_compute_utils_common.hpp`): an FP32 scale multiply and the accurate exp that `exp_tile<false>` runs, on the left faces (`VectorMode::C`). On Blackhole with FP32 DEST that is `mul_unary_tile` and the replayed `_sfpu_exp_fp32_accurate_tti_` body on the even columns (`ADDR_MOD_6` stepping DEST by 4); elsewhere one sfpi pass over the even columns. |
 | **B5** — Eliminate redundant u_scalar | **Done** (merged [#39812](https://github.com/tenstorrent/tt-metal/pull/39812)) | Precomputed `u_scalar = rowsum(dO * O)` in a pre-pass kernel. Result stored as `(B, H, S, 32)` tensor. Eliminates O(S²) redundant recomputation in KV-kernel and removes the need to read O tensor in KV backward. ~1.4% step-time improvement. |
 | **Different head dim for QK and V** | **Done** (merged) | Support different last dimension for QK and V tensors in SDPA forward and backward. Infrastructure change enabling future head-dim optimizations. |
 | **F9** — Multi-tile K/V chunking (FW) | **Done** (branch `vmelnykov/sdpa_fw_multi_tile_kv_chunking`) | Forward inner-loop granularity is now `Sk_chunk_t` K/V tiles (`Sk_chunk_t = 4` for TinyLlama), reader pre-stages chunk-sized blocks in L1, online correction runs once per chunk instead of once per tile. ~9% step-time speedup on TinyLlama Shakespeare. |
@@ -861,19 +861,23 @@ garbage in columns 8:32. This function is identical on the valid columns.
 
 ### F5. exp_tile_first_column for Max Correction
 
-> **Status: DONE** (Phase A PR) — Implemented as custom SFPU intrinsic in
-> `sdpa_compute_utils.hpp`. Uses `_ckernel_sfpu_exp_accurate_` (same 7th-order Taylor
-> series as `exp_tile<false>`) for training-grade accuracy with fused scale. Combined
-> with `VectorMode::C` and stride-2 access, gives 4x fewer SFPU iterations. Replaces
-> the full-tile `exp_tile` in `update_exp_max_diff` via
-> `MATH((exp_tile_first_column<scaler_bf16>(exp_max_diff_dst_idx)))`.
+> **Status: REWORKED** — The Phase A version was not lossless on Blackhole: it ran the
+> fast bf16 exp (`_sfpu_exp_21f_bf16_tti_`), which returns about 1.0017 at exp(0), and
+> the LSE drifted with the K/V step count
+> ([#64302](https://github.com/tenstorrent/tt-metal/issues/64302)). Do not reapply it.
+> `sdpa_exp_tile_first_column_scaled` in `sdpa_compute_utils_common.hpp` is the current
+> form, called by `update_exp_max_diffs`: an FP32 scale multiply and the accurate exp
+> behind `exp_tile<false>` on the left faces (`VectorMode::C`). On Blackhole with FP32
+> DEST it runs `mul_unary_tile` and then the replayed `_sfpu_exp_fp32_accurate_tti_`
+> body on the even columns (`ADDR_MOD_6` stepping DEST by 4); elsewhere it runs
+> `_sfpu_exp_accurate_` in sfpi with stride-2 access.
 
 | | |
 |---|---|
 | **Source** | TTNN `compute_common.hpp:827-857` |
 | **Impact** | Medium |
 | **Effort** | Low |
-| **Accuracy** | **LOSSLESS** — same reasoning as F3; only valid first-column data is processed. Uses `_ckernel_sfpu_exp_accurate_` (not the polynomial approximation from TTNN inference) for identical accuracy to full `exp_tile<false>`. |
+| **Accuracy** | **LOSSLESS only with the accurate exp** — same reasoning as F3; only valid first-column data is processed. The Phase A Blackhole version used the fast bf16 exp and was not lossless (#64302). |
 
 **Implementation note:** TTNN's `exp_tile_first_column` uses `_calculate_exponential_piecewise_`
 (degree-4 polynomial), which is insufficient for training. Our implementation uses
@@ -1511,7 +1515,7 @@ This is the endgame optimization — maximum pipeline utilization.
 | **F1** | Fuse scale into exp | Medium | Low | LOSSLESS | — | **Done** (Phase A PR) |
 | **F2** | Approximate exp + ReLU | High | Very Low | MODERATE RISK | — | Not started |
 | **F3** | recip_tile_first_column | Medium | Low | LOSSLESS | — | **Done** (Phase A PR) |
-| **F5** | exp_tile_first_column | Medium | Low | LOSSLESS | — | **Done** (Phase A PR) |
+| **F5** | exp_tile_first_column | Medium | Low | LOSSLESS (accurate exp only) | — | **Reworked** (#64302: the Phase A BH version used the fast exp) |
 | **F7** | Conditional rescaling (eps=0) | High | Low | LOSSLESS | — | Not started |
 | **F8** | K/V sharing for balanced pairs | High | Medium | LOSSLESS | — | Not started |
 | **F13** | Heavy row first (LPT) | Low | Very Low | LOSSLESS | — | **Done** (Phase A PR) |
@@ -3074,7 +3078,7 @@ Always pair:
 
 | Risk Level | Optimizations | Guidance |
 |---|---|---|
-| **LOSSLESS** (zero risk) | F1, F3, F5, F7(eps=0), F8, F12, F13, F14, B5, B7, B8, B9, B10.1, B14, B16, B18 | Apply freely |
+| **LOSSLESS** (zero risk) | F1, F3, F5 (accurate exp only, see F5), F7(eps=0), F8, F12, F13, F14, B5, B7, B8, B9, B10.1, B14, B16, B18 | Apply freely |
 | **LOSSLESS to SLIGHTLY BETTER** | B17 (SFPU reduce avoids TF32 truncation) | Apply freely |
 | **SLIGHTLY BETTER** (improves precision) | F6, F9, F10, B6, B11, B13, B19 (full FP32 lse via unpack-to-dest) | Apply freely |
 | **NEGLIGIBLE** (BF16 rounding order) | F4, B10.2, B10-dK/dV-reduction, B12 | Apply freely |

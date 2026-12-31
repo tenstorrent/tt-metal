@@ -130,16 +130,35 @@ sfpi_inline sfpi::vFloat calculate_log_body(
     return result;
 }
 
+namespace detail {
+
+// The base scale as calculate_log_body takes it; the rows read it from vConstFloatPrgm3.
+struct LogSetup {
+    std::uint32_t log_base_scale_factor;
+};
+
+// setup() of LogMath: it takes the base scale only with HAS_BASE_SCALING.
+template <bool HAS_BASE_SCALING>
+struct LogSetupOf {
+    sfpi_inline static LogSetup setup() { return {0}; }
+};
+template <>
+struct LogSetupOf<true> {
+    sfpi_inline static LogSetup setup(const std::uint32_t log_base_scale_factor) {
+        // Prgm3 holds the base scale, 1 / ln(base) as fp32 bits, that calculate_log_body multiplies by.
+        sfpi::vConstFloatPrgm3 = sfpi::as<sfpi::vFloat>(sfpi::vUInt(log_base_scale_factor));
+        return {log_base_scale_factor};
+    }
+};
+
+}  // namespace detail
+
 // Log math (natural, with base, log2). With HAS_BASE_SCALING, setup() programs vConstFloatPrgm3 (LREG11): it holds the
 // base scale instead of -1.0 until _init_sfpu_config_reg_ runs again.
 template <bool FAST_APPROX, bool HAS_BASE_SCALING, bool IS_FP32, bool IS_BASE_TWO = false>
-struct LogMath {
+struct LogMath : detail::LogSetupOf<HAS_BASE_SCALING> {
     using value_type = sfpi::vFloat;
-
-    // The base scale as calculate_log_body takes it; the rows read it from vConstFloatPrgm3.
-    struct Setup {
-        std::uint32_t log_base_scale_factor;
-    };
+    using Setup = detail::LogSetup;
 
     static void init_op() {
         const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
@@ -158,21 +177,6 @@ struct LogMath {
             sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
             sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
         }
-    }
-
-    // Default of setup()'s parameter; only a call that passes no base scale instantiates it.
-    static constexpr std::uint32_t no_base_scale() {
-        static_assert(!HAS_BASE_SCALING, "a log with base scaling takes the base scale as a runtime parameter");
-        return 0;
-    }
-
-    // log_base_scale_factor: 1 / ln(base) as an fp32 bit pattern; unused without HAS_BASE_SCALING.
-    sfpi_inline static Setup setup(const std::uint32_t log_base_scale_factor = no_base_scale()) {
-        if constexpr (HAS_BASE_SCALING) {
-            // Prgm3 holds the base scale (1 / ln(base)) that calculate_log_body multiplies by.
-            sfpi::vConstFloatPrgm3 = sfpi::as<sfpi::vFloat>(sfpi::vUInt(log_base_scale_factor));
-        }
-        return {log_base_scale_factor};
     }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {

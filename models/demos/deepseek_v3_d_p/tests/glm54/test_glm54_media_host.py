@@ -7,11 +7,13 @@ refusals, the traced splice's staging, and a chunk whose rows cannot be served f
 from __future__ import annotations
 
 import importlib.util
+import json
 import runpy
 import sys
 import types
 from collections import Counter
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -73,6 +75,19 @@ def test_runner_starts_glm54_with_media(monkeypatch, tmp_path, mtp_levels):
     assert runner["ADAPTER"]._release_path is None
 
 
+def test_runner_starts_glm54_from_its_media_manifest(monkeypatch, tmp_path):
+    """The media manifest is the production one plus media refs, and passes the runner's import-time checks."""
+    manifests = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
+    base, media = (
+        json.loads((manifests / f"{name}.json").read_text())["env"]
+        for name in ("glm54_mtp_kv_share", "glm54_mtp_kv_share_media")
+    )
+    max_refs = media.pop("PREFILL_MEDIA_MAX_REFS")
+    assert media == base
+    runner = _runner_globals(monkeypatch, tmp_path, **media, PREFILL_MEDIA_MAX_REFS=max_refs)
+    assert (runner["MEDIA_MAX_REFS"], runner["ROPE_OFFSET"], runner["USE_TRACE"]) == (int(max_refs), True, True)
+
+
 @pytest.mark.parametrize("params", [_params(media_max_refs=0), _params(is_first_rank=False)])
 def test_no_reader_without_media_or_off_the_first_rank(monkeypatch, params):
     monkeypatch.setenv("PREFILL_MEDIA_STORE_MASTER", "master:50051")  # never read: no reader is opened
@@ -126,7 +141,9 @@ def _runtime(reader=True, **config):
     )
     runtime.media_embedding_reader = Mock() if reader else None
     runtime._media_tables = None
-    runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
+    runtime.model = Mock(
+        receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None, traces_media=False
+    )
     runtime.model.fetch_images.side_effect = lambda chunks, refs: (refs, "rows_of", ())
     return runtime
 
@@ -136,11 +153,14 @@ def _runtime(reader=True, **config):
     [
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
+        ({"use_trace": True}, "splice compiled into the trace"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
+    runtime = _runtime(**config)
     with expect_error(ValueError, match):
-        _runtime(**config).prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+        runtime.prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+    runtime.model.fetch_images.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -261,7 +281,6 @@ def test_traced_chunks_stage_their_refs_before_the_replay(monkeypatch):
 def test_a_traced_rank_without_media_stages_nothing(monkeypatch):
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: None)
     runtime = _runtime(use_trace=True, is_first_rank=False)
-    runtime.model.traces_media = False
     runtime.prefill_chunk(None, None, 3, 64, 96)
     runtime.model.stage_media.assert_not_called()
 

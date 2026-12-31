@@ -420,6 +420,8 @@ struct SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
     : SfpuSrcsOpBase<SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
     using OutLayout = Layout;
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this SrcS layout");
     static_assert(Layout::ops <= 4, "Replay cycles LREG0-3 (d & 3); >4 in-flight macros would reuse a live LREG");
 
     // The last macro's `done` bit hands both SrcS banks back.

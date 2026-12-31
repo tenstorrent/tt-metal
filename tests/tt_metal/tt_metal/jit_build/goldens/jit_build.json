@@ -14,10 +14,10 @@
     "wh_n300_civ2": {
       "metrics": {"compile_ms": {"aggregate": "min", "better": "lower", "unit": "ms"}},
       "repetitions": 3,
-      "provenance": {"commit": "5d845af94990a909397597683cd715ed147d630a", "date": "2026-10-06", "source": "CI run 37395653300"},
+      "provenance": {"commit": "7c2b43e4ad610a197d85bb7961e2b676949e3dba", "date": "2026-12-29", "source": "CI run 51894108405"},
       "context": {},
       "cases": {
-        "compile/num_kernels:300": {"compile_ms": 40560.0}
+        "compile/num_kernels:300": {"compile_ms": 43550.0}
       }
     }
   }

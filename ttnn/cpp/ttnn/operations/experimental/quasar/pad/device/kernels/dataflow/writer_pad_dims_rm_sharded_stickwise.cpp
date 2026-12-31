@@ -20,10 +20,15 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
+// ckernel.h is unusable from a Quasar DM build and Quasar has no load_blocking.
+#include "ckernel.h"
+#endif
 
-// Fill the pad stick with the padding value, viewing the scratchpad as elements of the padding value's size. The
-// scoped lock's release makes the stores visible to the NoC writes that copy the stick out: on Quasar DM they land in
-// the RISC's caches, and the release flushes them to L1 (it does nothing on WH/BH).
+// Fill the pad stick with the padding value, viewing the scratchpad as elements of the padding value's size. The NoC
+// writes that copy the stick out read it from L1, so the stores must reach L1 first. On Quasar DM the scoped lock's
+// release flushes them from the RISC's caches. On WH/BH a load waits for an earlier store only if it starts at the
+// same address, so the last element stored is read back at its own width.
 template <uint32_t padding_value_num_bytes, uint32_t num_bytes>
 FORCE_INLINE void fill_pad_with_padding_value(
     const ScratchpadBindingToken& pad_token, const uint32_t padding_value_as_u32) {
@@ -34,10 +39,15 @@ FORCE_INLINE void fill_pad_with_padding_value(
         num_bytes / padding_value_num_bytes;  // constexpr so that this division happens once on host
 
     const Scratchpad<volatile T> pad(pad_token);
-    const auto pad_lock = pad.scoped_lock(0, num_elts);
-    for (uint32_t i = 0; i < num_elts; i++) {
-        pad[i] = static_cast<T>(padding_value_as_u32);
+    {
+        const auto pad_lock = pad.scoped_lock(0, num_elts);
+        for (uint32_t i = 0; i < num_elts; i++) {
+            pad[i] = static_cast<T>(padding_value_as_u32);
+        }
     }
+#if !defined(ARCH_QUASAR)
+    (void)ckernel::load_blocking(&pad[num_elts - 1]);
+#endif
 }
 
 void kernel_main() {

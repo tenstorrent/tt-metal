@@ -22,12 +22,12 @@ void kernel_main() {
 #if HAS_ACTIVATIONS(LHS)
     constexpr auto cb_post_lhs_id = dfb::lhs;
 #else
-    constexpr auto cb_post_lhs_id = cb_pre_lhs_id;
+    [[maybe_unused]] constexpr auto cb_post_lhs_id = cb_pre_lhs_id;
 #endif
 #if HAS_ACTIVATIONS(RHS)
     constexpr auto cb_post_rhs_id = dfb::rhs;
 #else
-    constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
+    [[maybe_unused]] constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
 #endif
     DataflowBuffer cb_pre_lhs(cb_pre_lhs_id);
     DataflowBuffer cb_pre_rhs(cb_pre_rhs_id);

@@ -164,6 +164,7 @@ def prepare_conv_transpose2d_bias(
     kernel_size,
     stride,
     padding,
+    output_padding=(0, 0),
     dilation,
     groups,
     device,
@@ -192,6 +193,7 @@ def prepare_conv_transpose2d_bias(
         kernel_size (tuple[int, int]): the kernel height and width.
         stride (tuple[int, int]): the stride along the height and width.
         padding (tuple[int, int] or tuple[int, int, int, int]): [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
+        output_padding (tuple[int, int], optional): the size added to the bottom and the right of the output. It has to match the convolution's, which decides its sharding. Defaults to `(0, 0)`.
         dilation (tuple[int, int]): the spacing between kernel elements along the height and width.
         groups (int): the number of groups the input and output channels are split into.
         device (ttnn.MeshDevice): the device to prepare the bias on.
@@ -237,6 +239,7 @@ def prepare_conv_transpose2d_bias(
         kernel_size=kernel_size,
         stride=stride,
         padding=padding,
+        output_padding=output_padding,
         dilation=dilation,
         groups=groups,
         device=device,

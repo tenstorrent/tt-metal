@@ -596,29 +596,6 @@ ProgramArtifacts create_native_artifacts(
         compute_defines["WHERE_DST_SLOTS"] = std::to_string(kNativeWhereDstSlots);
     }
 
-    // --- The SFPU route of plain float32 and int32 add. SrcS: no chain, no held operand, no post activation or RELU.
-    // Mixed: a chain on exactly one operand, which is not VALUE. Dest: the rest. The gate admits int32 only where
-    // the route is SrcS. ---
-    // An activation that emits no text (IDENTITY) is no chain.
-    const auto emits_text = [](ttsl::Span<const unary::EltwiseUnaryWithParam> activations, DataType dtype) {
-        std::map<std::string, std::string> defines;
-        add_activation_defines(defines, activations, "OPERAND", dtype);
-        return !defines.at("PROCESS_OPERAND_ACTIVATIONS(i)").empty();
-    };
-    const bool lhs_chain = emits_text(op.lhs_activations, a_dtype) || op_config.process_lhs.has_value();
-    const bool rhs_chain = emits_text(op.rhs_activations, b_dtype) || op_config.process_rhs.has_value();
-    const bool post_chain = !op.post_activations.empty() || op_config.postprocess.has_value();
-    const bool sfpu_pipeline_ok = compute_defines.contains("BINARY_SFPU_OP_TAG") && !post_chain && !held_a && !held_b &&
-                                  a_df == b_df && (c_df == a_df || c_df == tt::DataFormat::Float16_b);
-    const bool one_chain = lhs_chain != rhs_chain;
-    const bool chain_on_value = lhs_chain ? value_a : value_b;
-    const SfpuRoute sfpu_route = !sfpu_pipeline_ok                ? SfpuRoute::kDest
-                                 : (one_chain && !chain_on_value) ? SfpuRoute::kMixed
-                                 : (!lhs_chain && !rhs_chain)     ? SfpuRoute::kSrcS
-                                                                  : SfpuRoute::kDest;
-    TT_FATAL(
-        a_df != tt::DataFormat::Int32 || sfpu_route == SfpuRoute::kSrcS, "int32 runs only on the SrcS route of add");
-
     // --- Activation assembly (faithful copy of the descriptor factory). ---
     {
         ttsl::SmallVector<unary::EltwiseUnaryWithParam> lhs_activations = op.lhs_activations;
@@ -651,9 +628,7 @@ ProgramArtifacts create_native_artifacts(
         // The unpacker and the packer convert MX, never a fused TYPECAST: its define carries host DataFormat values,
         // and the device numbers MxInt8, MxInt4 and MxInt2 differently.
         const bool involves_mx = is_mx(a_dtype) || is_mx(c_dtype);
-        // On SrcS and mixed packer 1 narrows the result.
-        if (binary::utils::is_typecast(a_dtype, c_dtype) && !is_integer_division && !involves_mx &&
-            sfpu_route == SfpuRoute::kDest) {
+        if (binary::utils::is_typecast(a_dtype, c_dtype) && !is_integer_division && !involves_mx) {
             post_activations.push_back({
                 unary::UnaryOpType::TYPECAST,
                 {static_cast<int>(a_dtype), static_cast<int>(c_dtype)},
@@ -683,8 +658,39 @@ ProgramArtifacts create_native_artifacts(
         }
     }
 
+    // The chains as the compute kernel sees them: an activation that emits no text (IDENTITY) is no chain.
     const bool has_lhs_act = !compute_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty();
     const bool has_rhs_act = !compute_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty();
+    const bool has_post_act =
+        !compute_defines["PROCESS_POST_ACTIVATIONS(i)"].empty() || compute_defines.contains("PACK_RELU");
+
+    // --- The SFPU route of an op type. SrcS: both operands and the output in float32, in bfloat16 or, for add, in
+    // int32, no chain, no held operand, no ROW operand to expand, no post activation or RELU. Mixed: the same, with a
+    // chain on exactly one operand, which is not VALUE and is a unless the op is commutative. Dest: the rest. The gate
+    // admits int32 only where the route is SrcS. ---
+    // In bfloat16 the compute expands a ROW operand into DST; in float32 the reader fills it.
+    const auto expands_row = [](OperandMode mode, tt::DataFormat df) {
+        return mode == OperandMode::ROW && df != tt::DataFormat::Float32;
+    };
+    // One format for both operands and the output. A float32 result with a bfloat16 output takes the Dest route, where
+    // the packer narrows it from the float32 Dest.
+    const bool srcs_formats =
+        a_df == b_df && c_df == a_df &&
+        (a_df == tt::DataFormat::Float32 || a_df == tt::DataFormat::Float16_b || a_df == tt::DataFormat::Int32);
+    const bool sfpu_pipeline_ok = compute_defines.contains("BINARY_SFPU_OP_TAG") && !has_post_act && !held_a &&
+                                  !held_b && !expands_row(modes[0], a_df) && !expands_row(modes[1], b_df) &&
+                                  srcs_formats;
+    const bool one_chain = has_lhs_act != has_rhs_act;
+    const bool chain_on_value = has_lhs_act ? value_a : value_b;
+    // The operand with the chain is input 0 of the mixed op, so a chain on b swaps the operands.
+    const bool mixed_ok = sfpu_pipeline_ok && one_chain && !chain_on_value &&
+                          (has_lhs_act || compute_defines.contains("BINARY_SFPU_COMMUTATIVE"));
+    const SfpuRoute sfpu_route = mixed_ok                                             ? SfpuRoute::kMixed
+                                 : (sfpu_pipeline_ok && !has_lhs_act && !has_rhs_act) ? SfpuRoute::kSrcS
+                                                                                      : SfpuRoute::kDest;
+    TT_FATAL(
+        a_df != tt::DataFormat::Int32 || sfpu_route == SfpuRoute::kSrcS, "int32 runs only on the SrcS route of add");
+
     // On the mixed route the chain's result stays in DST, so its operand has no post ring.
     const bool post_a = has_lhs_act && !held_a && sfpu_route != SfpuRoute::kMixed;
     const bool post_b = has_rhs_act && !held_b && sfpu_route != SfpuRoute::kMixed;
@@ -720,9 +726,7 @@ ProgramArtifacts create_native_artifacts(
     // other operand moves through its own sharding-aware TensorAccessor in the anchor's tile order, or, without
     // an anchor, over a linear page-id walk, which is correct for any mix. ---
     // An activation as the compute kernels' tail blocks see it: a chain on a, on b or on the result, or PACK_RELU.
-    const bool has_activations = has_lhs_act || has_rhs_act ||
-                                 !compute_defines["PROCESS_POST_ACTIVATIONS(i)"].empty() ||
-                                 compute_defines.contains("PACK_RELU");
+    const bool has_activations = has_lhs_act || has_rhs_act || has_post_act;
     const BorrowAnchor anchor = select_borrow_anchor(
         a,
         is_scalar ? nullptr : &*b_opt,
@@ -743,7 +747,8 @@ ProgramArtifacts create_native_artifacts(
     // The values this program runs with. Where both inputs are borrowed the reader runs one thread, and where
     // the output is borrowed the writer does; a borrowed ring's stride is then max(R, C) or max(C, W), which the
     // anchor's tile count divides.
-    // The SFPU kernel holds a tile in two DST slots only on the Dest route, and where in three.
+    // The SFPU kernel holds a tile in two DST slots only on the Dest route, and where in three. Its mixed route runs
+    // one tile at a time in slot 0, and its batch is sized with one slot per tile.
     const uint32_t dst_slots_per_tile = is_where                                      ? kNativeWhereDstSlots
                                         : (is_sfpu && sfpu_route == SfpuRoute::kDest) ? kNativeSfpuDstSlots
                                                                                       : kNativeFpuDstSlots;
@@ -753,8 +758,7 @@ ProgramArtifacts create_native_artifacts(
          .output = !c_borrowed,
          .dst_slots_per_tile = dst_slots_per_tile,
          .dst_32bit = fp32_dest_acc_en,
-         .srcs = sfpu_route == SfpuRoute::kSrcS,
-         .mixed = sfpu_route == SfpuRoute::kMixed});
+         .srcs = sfpu_route == SfpuRoute::kSrcS});
     const uint32_t reader_threads = cfg.reader_threads;
     // A held or VALUE operand needs each compute thread to own one tile counter of its input ring, as the gate checks.
     TT_FATAL(
@@ -1087,8 +1091,8 @@ ProgramArtifacts create_native_artifacts(
         }
     };
     // The rings the SFPU pipeline reads and writes (config_2xx); a listed ring takes no unpack mode.
-    const bool a_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && !lhs_chain);
-    const bool b_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && lhs_chain);
+    const bool a_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && !has_lhs_act);
+    const bool b_through_srcs = sfpu_route == SfpuRoute::kSrcS || (sfpu_route == SfpuRoute::kMixed && has_lhs_act);
     m2::ComputeHardwareConfig::Compute2XXConfig sfpu_pipeline;
     const auto consume = [&](const m2::DFBSpecName& dfb, tt::DataFormat df, bool through_srcs) {
         if (through_srcs) {

@@ -403,8 +403,8 @@ recorded as FAIL, the same trap as the zero-match gtest filters above.
 
 **The DIDT runner.** `daily` then runs `didt_runner_daily`, and `weekly` and `full` `didt_runner_weekly`, the last device test before
 the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config
-from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (3000 iterations on the full galaxy mesh,
+every output checked by tile hash); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
 (`nd:noc-from-*`, the gtests of the C++ tool `tools/diagnostics/noc_integrity`). A failing screen gets its
 fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
@@ -422,7 +422,7 @@ daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~49-50 min when
 every screen passes, 22.6-23.3 min of it the 5 NOC screens with their resets (a Prefill galaxy, 18 Dec: `nd:noc-from-eth-unicast` ~2 min, `nd:noc-from-tensix-unicast` ~8.5 min, `nd:noc-from-tensix-multicast` ~6 min, `nd:noc-from-eth-multicast` ~1.8 min, `nd:noc-from-host-multicast` ~4.9 min). A NOC
 hang adds up to ~5 min (the test's launch wait, or less when the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
-sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
+sweeping in the run stops at 60 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 daily 120 min, weekly and deploy 270, full 360) cover the runner's whole step timeout and the galaxy load after it.
 The fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's
 report is lost with the killed run.
@@ -514,7 +514,7 @@ Before each step every live chip gets the idle request (ARC 0x54, as `galaxy/qui
 process leaves its chips at full clock) and AICLK must fall to 800 MHz within 5 min: each quiet is a `busbar_quiet_clock`
 PASS with its settle time, or a WARN naming the chips still over it by BDF and tray. After it the chips are recounted (a loss FAILs and ends the
 stage), PCIe links, wrong output and the SEL re-read; a reboot or new SEL power line is a FAIL. A load past its length
-is a hang: SEL and kernel log captured, the chip named, its process group stopped.
+is a hang, unless its beat file (`--beat`) is under 5 min old: SEL and kernel log captured, the chip named, its process group stopped.
 
 ## Links stage
 

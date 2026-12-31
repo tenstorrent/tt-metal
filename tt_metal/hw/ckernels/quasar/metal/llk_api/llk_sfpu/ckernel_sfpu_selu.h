@@ -28,9 +28,13 @@ template <bool IS_FP32>
 struct SeluMath {
     using value_type = sfpi::vFloat;
 
-    // scale and scale * alpha, kept in registers across the rows.
+    // scale and scale * alpha, kept in registers across the rows; scale only in the bf16 arm (see calculate_selu).
     struct Setup {
+#ifdef INP_FLOAT32
+        float scale_val;
+#else
         sfpi::vFloat scale_val;
+#endif
         sfpi::vFloat scale_alpha;
     };
 
@@ -40,7 +44,9 @@ struct SeluMath {
     }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
-        sfpi::vFloat result = setup.scale_alpha * expm1_cw_clamped(x);
+        // Plain Horner: with the two setup values held in registers, the split of the FP32 polynomial runs out of
+        // LRegs when they are run-time arguments.
+        sfpi::vFloat result = setup.scale_alpha * expm1_cw_clamped<PolynomialEvaluator::NoSplit>(x);
 
         v_if(x >= 0.0f) { result = setup.scale_val * x; }
         v_endif;
@@ -60,7 +66,13 @@ struct math_for<op::Selu, LAYOUT> {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
+#ifdef INP_FLOAT32
+    // The fp32 arm's degree-5 expm1 polynomial leaves no LReg to hold scale across the loop ("too few lregs
+    // to hold live values"), so it is loaded per row where it is used.
+    const float scale_val = Converter::as_float(scale);
+#else
     const sfpi::vFloat scale_val = Converter::as_float(scale);
+#endif
     const sfpi::vFloat scale_alpha = Converter::as_float(scale) * Converter::as_float(alpha);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)

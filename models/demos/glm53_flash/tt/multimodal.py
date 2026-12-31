@@ -412,10 +412,10 @@ class TowerTraces:
 
     def run(self, S: int, windows: list[tuple[torch.Tensor, torch.Tensor]]) -> list[torch.Tensor]:
         """at most ``n_dev`` windows ``(pixel patches [n, patch_dim], grid row [1, 3])`` of the ``S``-row trace -> per
-        window its features ``[n / 4, 4096]`` fp32 holding bf16 values (``_tower_call``'s). Every input of every chip
-        is written right before the replay and the output read right after it: the persistent inputs and outputs may
-        lie in another trace's transients (the stack captures these after its own traces), so nothing a call leaves
-        on the device is read by the next one."""
+        window its features ``[n / 4, out_hidden_size]`` fp32 holding bf16 values (``_tower_call``'s). Every input of
+        every chip is written right before the replay and the output read right after it: the persistent inputs and
+        outputs may lie in another trace's transients (the stack captures these after its own traces), so nothing a call
+        leaves on the device is read by the next one."""
         if S not in self.tid:
             raise ValueError(f"no tower trace at {S} rows (captured: {self.rows if self.tid else 'none'})")
         if not 0 < len(windows) <= self.n_dev:
@@ -454,7 +454,7 @@ class TowerTraces:
 def _tower_call(
     tower: TtVisionTower, pixel_values: torch.Tensor, grid_rows: torch.Tensor, pad_to: int | None = None
 ) -> list[torch.Tensor]:
-    """One tower call over whole windows (``grid_rows`` ``[n, 3]`` with t == 1): per-window ``[h*w/4, 4096]``
+    """One tower call over whole windows (``grid_rows`` ``[n, 3]`` with t == 1): per-window ``[h*w/4, out_hidden_size]``
     host features (fp32 holding bf16 values). Every device temporary is freed before returning."""
     inputs = tower.prepare_inputs(pixel_values, grid_rows, pad_to=pad_to)
     out = tower(inputs)
