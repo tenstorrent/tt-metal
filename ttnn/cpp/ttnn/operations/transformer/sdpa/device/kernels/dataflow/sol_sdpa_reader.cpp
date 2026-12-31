@@ -313,33 +313,22 @@ __attribute__((noinline)) void write_pooled_bias_row0(
     cb_pb.reserve_back(C_t);
     const uint32_t dst_addr = cb_pb.get_write_ptr();
     const uint32_t lut[4] = {0u, neg_bf16, neg_bf16 << 16, neg_bf16 | (neg_bf16 << 16)};
-    if (all_full) {
-        // Hot path (every chunk but the ragged tail): branch-free 2-bit LUT per word.
-        for (uint32_t ti = 0u; ti < active_t; ++ti) {
-            volatile tt_l1_ptr uint32_t* p =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
-            uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
-            for (uint32_t half = 0u; half < 2u; ++half, p += kFaceWords) {
-                for (uint32_t w = 0u; w < kFaceRowWords; ++w) {
+    for (uint32_t ti = 0u; ti < active_t; ++ti) {
+        volatile tt_l1_ptr uint32_t* tile =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
+        uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
+        uint32_t t0 = ti << 5;
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
+            for (uint32_t w = 0u; w < kFaceRowWords; ++w, t0 += 2u) {
+                if (all_full) {
                     p[w] = lut[m & 3u];
-                    m >>= 2;
-                }
-            }
-        }
-    } else {
-        for (uint32_t ti = 0u; ti < active_t; ++ti) {
-            volatile tt_l1_ptr uint32_t* tile =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
-            uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
-            uint32_t t0 = ti << 5;
-            for (uint32_t half = 0u; half < 2u; ++half) {
-                volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
-                for (uint32_t w = 0u; w < kFaceRowWords; ++w, t0 += 2u) {
+                } else {
                     const uint32_t lo = (m & 1u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t0]);
                     const uint32_t hi = (m & 2u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t0 + 1u]);
                     p[w] = lo | (hi << 16);
-                    m >>= 2;
                 }
+                m >>= 2;
             }
         }
     }
