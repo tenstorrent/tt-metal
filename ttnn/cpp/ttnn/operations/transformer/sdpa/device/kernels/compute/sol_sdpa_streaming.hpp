@@ -1763,19 +1763,21 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                     if constexpr (kSolFuseExact) {
                         if (fused) {
                             // DEST[r][c] += max_tile[slot, r] @ (-1 column)^T = -m_old[row] on every column.
-                            // kt_dim = 1 strides the reuse-A unpack over the consecutive per-row max tiles.
+                            // One row per call (rt=1) keeps the unpacker in reuse-A mode with stride 1 over cb_max_in.
                             // The -1 tile sits in SrcA with an all-zero mantissa, so phase 0 alone is exact
                             // (the host only enables the fused path with a HiFi matmul fidelity).
                             if constexpr (MM_THROTTLE == 0) {
-                                sol_matmul_block_phase0(
-                                    cb_max_in,
-                                    cb_col_identity,
-                                    static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
-                                    1u,
-                                    st.uu_tiles,
-                                    cw,
-                                    Sq_chunk_t,
-                                    1u);
+                                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                                    sol_matmul_block_phase0(
+                                        cb_max_in,
+                                        cb_col_identity,
+                                        static_cast<uint32_t>(slots[g]) * Sq_chunk_t + r,
+                                        1u,
+                                        st.uu_tiles + r * cw,
+                                        cw,
+                                        1u,
+                                        1u);
+                                }
                             } else {
                                 sol_matmul_block(
                                     cb_max_in,
