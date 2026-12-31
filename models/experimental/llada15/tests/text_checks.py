@@ -3,6 +3,7 @@
 
 """Checks that a generated answer is a usable upsampled prompt: complete, on topic, not repeating itself."""
 
+import re
 from collections import Counter
 
 from models.experimental.llada15.tt.sampler import MASK_TOKEN_ID
@@ -37,6 +38,9 @@ def text_defects(user: str, token_ids: list[int], text: str) -> list[str]:
     missing = [group[0] for group in PROMPTS[user] if not any(word in text.lower() for word in group)]
     if missing:
         defects.append(f"does not mention {', '.join(missing)}")
+    sentence, count = Counter(re.split(r"(?<=[.!?])\s+", text.strip())).most_common(1)[0]
+    if count > 1:
+        defects.append(f"repeats a whole sentence {count} times: {sentence!r}")
     phrases = Counter(tuple(words[i : i + REPEAT_WORDS]) for i in range(len(words) - REPEAT_WORDS + 1))
     phrase, count = max(phrases.items(), key=lambda item: item[1], default=((), 0))
     if count > MAX_REPEATS:
