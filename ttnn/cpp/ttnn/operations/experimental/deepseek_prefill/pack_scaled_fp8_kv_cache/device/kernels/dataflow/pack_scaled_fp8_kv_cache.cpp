@@ -56,15 +56,17 @@ void kernel_main() {
             {.page_id = row, .offset_bytes = scale_offset});
         noc.async_write_barrier();
 
-        noc.async_read(rope, scratch, rope_bytes, {.page_id = row}, {.offset_bytes = 0});
-        noc.async_read_barrier();
-        noc.async_write(
-            use<CircularBuffer::AddrSelector::WRITE_PTR>(scratch),
-            output,
-            rope_bytes,
-            {.offset_bytes = 0},
-            {.page_id = row, .offset_bytes = rope_offset});
-        noc.async_write_barrier();
+        if constexpr (rope_bytes != 0) {
+            noc.async_read(rope, scratch, rope_bytes, {.page_id = row}, {.offset_bytes = 0});
+            noc.async_read_barrier();
+            noc.async_write(
+                use<CircularBuffer::AddrSelector::WRITE_PTR>(scratch),
+                output,
+                rope_bytes,
+                {.offset_bytes = 0},
+                {.page_id = row, .offset_bytes = rope_offset});
+            noc.async_write_barrier();
+        }
         scratch.push_back(1);
         scratch.pop_front(1);
     }

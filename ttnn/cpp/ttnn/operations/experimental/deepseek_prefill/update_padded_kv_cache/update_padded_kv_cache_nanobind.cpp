@@ -83,9 +83,9 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                     input is TILE BF16 latent and cache is ROW_MAJOR BF16, with width equal to
                     the sum of the two input widths. Packing and untilization are fused into
                     the cache write; both inputs must be interleaved, single-batch, single-head.
-                    With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows), the op quantizes
-                    the TILE BF16 latent (512 values) itself, per token and 128-value block with
-                    power-of-two scales, as ``per_token_cast_to_fp8(round_scale_to_power_of_two=True)``
+                    With a ROW_MAJOR FP8_E4M3 cache, a TILE BF16 latent (512 values) is quantized
+                    to a 528-byte row. Supplying 64 BF16 RoPE values extends the row to 656 bytes.
+                    Each 128-value block uses a power-of-two scale, as ``per_token_cast_to_fp8(round_scale_to_power_of_two=True)``
                     does.
                 input_row_offset (int, optional, tensor form): first input row (token, multiple of 32)
                     to write; with ``input_rows``, write rows ``[input_row_offset, input_row_offset +

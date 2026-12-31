@@ -45,22 +45,27 @@ void PackScaledFp8KvCacheDeviceOperation::validate_on_program_cache_miss(
         args.latent, "pack_scaled_fp8_kv_cache: latent", tt::tt_metal::DataType::FP8_E4M3, packed::LATENT_WIDTH);
     validate_input(
         args.scales, "pack_scaled_fp8_kv_cache: scales", tt::tt_metal::DataType::FLOAT32, packed::SCALE_WIDTH);
-    validate_input(args.rope, "pack_scaled_fp8_kv_cache: rope", tt::tt_metal::DataType::BFLOAT16, packed::ROPE_WIDTH);
+    if (args.rope) {
+        validate_input(
+            *args.rope, "pack_scaled_fp8_kv_cache: rope", tt::tt_metal::DataType::BFLOAT16, packed::ROPE_WIDTH);
+    }
     TT_FATAL(
         is_dram_interleaved(attrs.output_memory_config), "pack_scaled_fp8_kv_cache: output must be DRAM interleaved");
     TT_FATAL(args.latent.device()->arch() == tt::ARCH::BLACKHOLE, "pack_scaled_fp8_kv_cache requires Blackhole");
     TT_FATAL(
-        args.latent.device() == args.scales.device() && args.latent.device() == args.rope.device(),
+        args.latent.device() == args.scales.device() && (!args.rope || args.latent.device() == args.rope->device()),
         "all inputs must be on the same device");
 
     const auto& shape = args.latent.logical_shape();
     TT_FATAL(
-        shape.size() == args.scales.logical_shape().size() && shape.size() == args.rope.logical_shape().size(),
+        shape.size() == args.scales.logical_shape().size() &&
+            (!args.rope || shape.size() == args.rope->logical_shape().size()),
         "all inputs must have the same rank");
     uint64_t rows = 1;
     for (size_t dim = 0; dim + 1 < shape.size(); ++dim) {
         TT_FATAL(
-            shape[dim] == args.scales.logical_shape()[dim] && shape[dim] == args.rope.logical_shape()[dim],
+            shape[dim] == args.scales.logical_shape()[dim] &&
+                (!args.rope || shape[dim] == args.rope->logical_shape()[dim]),
             "all inputs must have identical leading shapes");
         rows *= static_cast<uint64_t>(shape[dim]);
         TT_FATAL(rows <= std::numeric_limits<uint32_t>::max(), "folded row count exceeds uint32_t");
@@ -81,7 +86,7 @@ PackScaledFp8KvCacheDeviceOperation::spec_return_value_t PackScaledFp8KvCacheDev
     for (size_t dim = 0; dim + 1 < input_shape.size(); ++dim) {
         dims.push_back(static_cast<uint32_t>(input_shape[dim]));
     }
-    dims.push_back(packed::PACKED_ROW_BYTES);
+    dims.push_back(args.rope ? packed::PACKED_ROW_BYTES : packed::SCALED_LATENT_BYTES);
     return tt::tt_metal::TensorSpec(
         ttnn::Shape(dims),
         tt::tt_metal::TensorLayout(
@@ -99,11 +104,11 @@ ttsl::hash::hash_t PackScaledFp8KvCacheDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     return tt::tt_metal::operation::hash_operation<PackScaledFp8KvCacheDeviceOperation>(
         attrs,
-        // Whole specs: all three inputs are row-major, and each accessor bakes in an aligned page size that
+        // Whole specs: the inputs are row-major, and each accessor bakes in an aligned page size that
         // follows the padded width (untilize's output layout records extra padding as Alignment).
         args.latent.tensor_spec(),
         args.scales.tensor_spec(),
-        args.rope.tensor_spec());
+        args.rope ? std::optional(args.rope->tensor_spec()) : std::nullopt);
 }
 
 }  // namespace ttnn::experimental::prim::pack_scaled_fp8_kv_cache
@@ -113,7 +118,7 @@ namespace ttnn::prim {
 ttnn::Tensor pack_scaled_fp8_kv_cache(
     const Tensor& latent,
     const Tensor& scales,
-    const Tensor& rope,
+    const std::optional<Tensor>& rope,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using Operation = ttnn::experimental::prim::pack_scaled_fp8_kv_cache::PackScaledFp8KvCacheDeviceOperation;
     return ttnn::device_operation::launch<Operation>(

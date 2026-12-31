@@ -202,6 +202,28 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
 
 
 @run_for_blackhole()
+@pytest.mark.parametrize("sink", [False, True], ids=["fused", "two-pass"])
+def test_sparse_sdpa_scaled_fp8_without_rope(device, sink):
+    """Removing the zero contribution from the query must leave the same scores and values."""
+    H, S, T, TOPK, kc = 64, 32, 512, 256, 64
+    q, _, indices = make_inputs(H, S, T, TOPK, V_DIM, nv_pattern("mixed", TOPK), seed=41)
+    full, kv = make_scaled_kv_cache(device, 1, T, seed=42)
+    row_bytes = V_DIM + V_DIM // SCALE_BLOCK_WIDTH * 4
+    compact = full[..., :row_bytes]
+    tt_idx = idx_dev(indices, device)
+    sinks = torch.linspace(-4, 8, H).reshape(1, 1, 1, H).bfloat16() if sink else None
+    options = dict(attention_sink=bf16_dev(sinks, device)) if sink else {}
+    padded = torch.nn.functional.pad(q, (0, K_DIM - V_DIM))
+    baseline = scaled_sdpa(bf16_dev(padded, device), full, tt_idx, kc, **options)
+    result = scaled_sdpa(bf16_dev(q, device), compact, tt_idx, kc, **options)
+    actual = ttnn.to_torch(result)
+    assert torch.equal(actual, ttnn.to_torch(baseline))
+    sink_ref = sinks.float().reshape(1, H, 1, 1) if sink else None
+    expected = golden(q, kv[..., :V_DIM], indices, SCALE, V_DIM, attention_sink=sink_ref)
+    assert_pcc_per_token(actual.float(), expected)
+
+
+@run_for_blackhole()
 def test_sparse_sdpa_scaled_fp8_rejects_malformed_packed_width(device, expect_error):
     H, S, T, TOPK = 32, 32, 128, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
