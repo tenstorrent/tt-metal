@@ -201,3 +201,57 @@ def test_nearly_tied_confidences(mesh_device):
     logger.info(f"largest confidence given up by a choice: {worst:.3e}")
     assert worst <= TIE
     assert torch.equal(from_mesh(sampler.token_ids()).long(), top)
+
+
+def assert_predictions(logits, mesh_device):
+    """Exact ids, lowest on ties, and probabilities within MAX_RELATIVE_ERROR of FP64 torch. Returns the latter."""
+    expected_token = lowest_argmax(logits)
+    expected = torch.softmax(logits.double(), dim=-1).gather(-1, expected_token[:, None]).flatten()
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+    token, probability = predict_tokens(to_mesh(logits, mesh_device), ccl_manager=ccl_manager)
+    token, probability = from_mesh(token).long(), from_mesh(probability)
+    wrong = (token != expected_token).nonzero().flatten().tolist()
+    worst = ((probability.double() - expected).abs() / expected).max().item()
+    logger.info(f"wrong ids {len(wrong)}/{len(logits)}, worst relative {worst:.3e}")
+    assert not wrong, [(r, token[r].item(), expected_token[r].item()) for r in wrong[:8]]
+    assert worst <= MAX_RELATIVE_ERROR
+    return probability
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("rows", [GEN_LENGTH, 64])
+@on_four_chips
+def test_ties_at_every_distance(mesh_device, rows):
+    """Two to five equal maxima per row, from neighbouring columns to other tiles, cores and chips; also below zero."""
+    logits = make_logits(5, rows=rows)
+    generator = torch.Generator().manual_seed(6)
+    distances = [1, 2, 15, 16, 17, 31, 32, 33, 64, 1000, 76 * 32, 77 * 32 + 5, SHARD - 1, SHARD, SHARD + 1, 3 * SHARD]
+    for row in range(rows):
+        distance = distances[row % len(distances)]
+        first = torch.randint(0, VOCAB_SIZE - distance, (1,), generator=generator).item()
+        others = torch.randint(first, VOCAB_SIZE, (row % 4,), generator=generator).tolist()
+        logits[row, [first, first + distance, *others]] = 20.0
+        if row % 3 == 0:
+            logits[row] -= 50.0
+    assert_predictions(logits, mesh_device)
+
+
+@pytest.mark.timeout(300)
+@on_four_chips
+def test_near_certain_probabilities(mesh_device):
+    """Peaks from 10 to 200: probabilities from under one half to exactly 1."""
+    logits = make_logits(7)
+    top = logits.argmax(dim=-1)
+    logits[torch.arange(GEN_LENGTH), top] = torch.linspace(10.0, 200.0, GEN_LENGTH)
+    probability = assert_predictions(logits, mesh_device)
+    assert probability.max().item() == 1.0
+
+
+@pytest.mark.timeout(300)
+@on_four_chips
+def test_equal_rows_get_equal_probabilities(mesh_device):
+    """Bit for bit, wherever the row lies: otherwise rounding, not the order of positions, would settle such ties."""
+    row = make_logits(8, rows=1)
+    row[0, row[0].argmax()] = 12.0
+    probability = assert_predictions(row.repeat(GEN_LENGTH, 1), mesh_device)
+    assert torch.equal(probability, probability[:1].expand(GEN_LENGTH))
