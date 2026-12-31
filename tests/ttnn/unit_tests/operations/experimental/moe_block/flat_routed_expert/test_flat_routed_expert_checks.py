@@ -60,11 +60,39 @@ BLOCK_LAYOUT = dict(down_projection_k_split=0)
 CALLS = 10  # (determinism calls; perf: PERF_RUNS)
 PCC = 0.99
 # The op's device time (us; the median of PERF_RUNS calls) by case id, on one chip of a Blackhole Galaxy - gated there
-# only (a p150's chip runs at its own clock: its numbers are logged, not checked). The moe_block CI leg's numbers
-# (bh_sc1_high_power), the mean of two runs, re-centred where a case moved 1% or more. (The block-setting cases have no
-# CI numbers yet: they log theirs.)
+# only (a p150's chip runs at its own clock: its numbers are logged, not checked). From CI run 52949835551
+# (bh_sc1_high_power, PR #71976).
 FLAT_US = {
-    "glm53-8x4-5120-uniform-defaults": 466.5,
+    "glm53-8x4-5120-uniform": 472.4,
+    "glm53-8x4-5120-hot": 1164.7,
+    "glm53-8x4-5120-zipf": 482.8,
+    "glm53-8x4-10240-uniform": 593.4,
+    "glm53-8x4-10240-zipf": 595.6,
+    "glm53-4x4-5120-uniform": 874.6,
+    "glm53-4x4-7680-uniform": 963.7,
+    "glm53-4x4-10240-uniform": 1087.1,
+    "glm53-4x4-10240-zipf": 1088.9,
+    "k3-8x4-5120-uniform": 1185.6,
+    "k3-8x4-5120-hot": 1416.1,
+    "k3-8x4-5120-zipf": 1221.7,
+    "k3-8x4-10240-uniform": 1292.3,
+    "k3-4x4-2560-uniform": 2238.5,
+    "dsv41_flash-8x4-5120-uniform": 568.9,
+    "dsv41_flash-8x4-5120-hot": 1352.2,
+    "dsv41_flash-8x4-5120-zipf": 582.7,
+    "dsv41_flash-8x4-10240-uniform": 658.0,
+    "mistral_large-8x4-5120-uniform": 634.9,
+    "mistral_large-8x4-5120-hot": 3189.1,
+    "mistral_large-8x4-5120-zipf": 664.5,
+    "mistral_large-8x4-10240-uniform": 912.0,
+    "m4-8x4-5120-uniform": 1559.6,
+    "m4-8x4-5120-hot": 4264.9,
+    "m4-8x4-5120-zipf": 1587.1,
+    "m4-8x4-10240-uniform": 1609.2,
+    "glm53_flash-8x4-5120-uniform": 342.6,
+    "k27-8x4-5120-uniform": 713.7,
+    "m3-8x4-5120-uniform": 356.8,
+    "glm53-8x4-5120-uniform-defaults": 440.0,
 }
 
 
