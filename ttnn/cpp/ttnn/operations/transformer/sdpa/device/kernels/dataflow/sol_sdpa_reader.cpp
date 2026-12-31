@@ -253,8 +253,12 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
             for (uint32_t half = 0u; half < 2u; ++half) {
                 const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
                 uint32_t half_bits = 0u;
+                // Software-pipelined: issue the next word's L1 load (~8 cyc latency) before this word's compare.
+                // The final iteration reads row 1 word 0 of the same face (in bounds, unused).
+                uint32_t w_next = ptr[0];
                 for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
-                    const uint32_t w = ptr[i];
+                    const uint32_t w = w_next;
+                    w_next = ptr[i + 1u];
                     const int32_t s0 = static_cast<int32_t>(w << 16) >> 16;
                     const int32_t o0 = s0 ^ ((s0 >> 31) & 0x7FFFu);
                     const uint32_t p0 = static_cast<uint32_t>(static_cast<uint32_t>(o0 - lo) < limit);
