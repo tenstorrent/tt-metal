@@ -108,6 +108,13 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to untilize need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to untilize need to be allocated in buffers on device!");
     TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Can only untilize tile major data");
+    // A transposed tile stores each face, and the faces, transposed; the untilize kernels lift the datums out as if it
+    // were not, and nothing configures the unpacker for it, so the result would be silently wrong.
+    TT_FATAL(
+        !input_tensor_a.tensor_spec().tile().get_transpose_within_face() &&
+            !input_tensor_a.tensor_spec().tile().get_transpose_of_faces(),
+        "{}: transposed tiles are not supported; convert the tensor with ttnn.to_torch on host instead",
+        "untilize");
 
     // Input must be in valid tile layout
     TT_FATAL(tensor_width % TILE_WIDTH == 0, "Width must be evenly divisible into tiles");

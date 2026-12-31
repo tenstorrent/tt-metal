@@ -144,6 +144,13 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
         !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
         "sub_core_grids must contain at least one core");
     TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Can only untilize tile major data");
+    // A transposed tile stores each face, and the faces, transposed; the untilize kernels lift the datums out as if it
+    // were not, and nothing configures the unpacker for it, so the result would be silently wrong.
+    TT_FATAL(
+        !input_tensor_a.tensor_spec().tile().get_transpose_within_face() &&
+            !input_tensor_a.tensor_spec().tile().get_transpose_of_faces(),
+        "{}: transposed tiles are not supported; convert the tensor with ttnn.to_torch on host instead",
+        "untilize_with_unpadding");
 
     TT_FATAL(
         input_tensor_a.physical_volume() % tt::constants::TILE_HW == 0,
