@@ -538,6 +538,7 @@ _PROCESSED_FACES = {
     VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
     VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.None_: (0,),
 }
 
 
@@ -548,6 +549,49 @@ def _skipped_result_faces(vector_mode, num_elements):
     face = position // MAX_FACE_ELEMENTS
     processed = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
     return (position < MAX_TILE_ELEMENTS) & ~processed
+
+
+def _out_of_place_binary_golden(
+    mathop,
+    golden_src,
+    out_of_place,
+    num_tiles_in_block,
+    vector_mode,
+    golden_format,
+    dest_acc,
+    output_format,
+    dtype,
+):
+    """The result of an out-of-place run: in each Dest block, the faces *vector_mode* selects
+    of tile _OUT_OF_PLACE_TILE hold left <op> right, read from the tiles *out_of_place* away
+    from it. Every other lane keeps its datacopied input."""
+    for offset in out_of_place:
+        if not 0 <= _OUT_OF_PLACE_TILE + offset < num_tiles_in_block:
+            raise ValueError(
+                f"tile offset {offset} is outside the Dest block of {num_tiles_in_block} tiles"
+            )
+    generate_golden = get_golden_generator(BinarySFPUGolden)
+    tiles = golden_src.flatten().to(dtype).view(-1, _ELEMENTS_PER_TILE)
+    result = tiles.clone()
+    face = torch.arange(_ELEMENTS_PER_TILE) // MAX_FACE_ELEMENTS
+    written = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+    left, right = out_of_place
+    for block in range(0, tiles.shape[0], num_tiles_in_block):
+        out = block + _OUT_OF_PLACE_TILE
+        value = generate_golden(
+            mathop,
+            torch.cat((tiles[out + left], tiles[out + right])),
+            0,
+            1,
+            0,
+            32,
+            [64, 32],
+            golden_format,
+            dest_acc=dest_acc,
+            output_format=output_format,
+        ).flatten()[:_ELEMENTS_PER_TILE]
+        result[out] = torch.where(written, value.to(dtype), tiles[out])
+    return result.flatten()
 
 
 def _override_src_A(src_A, src_A_override, *, repeat):
@@ -621,10 +665,15 @@ def sfpu_binary(
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
     vector_mode=VectorMode.RC,
+    out_of_place=None,
     raw_words=False,
 ):
     """*vector_mode* selects the faces of the even (result) tile the op runs on; the
     other faces keep the datacopied in0.
+
+    *out_of_place*, a (left, right) pair of tile offsets, runs the op once per Dest block: it
+    writes tile ``_OUT_OF_PLACE_TILE`` from the tiles that far from it (SFPU_OUT_OF_PLACE), and
+    every other lane keeps its datacopied input. Only the llk::sfpu op classes support it.
 
     *raw_words* writes the operand words to L1 as they are: the host packer would rewrite
     every bfloat16 NaN payload to 0x7FC0 / 0xFFC0.
@@ -806,11 +855,13 @@ def sfpu_binary(
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
 
-    if vector_mode != VectorMode.RC:
+    if vector_mode != VectorMode.RC or out_of_place is not None:
         if mixed_formats or broadcast_type not in (None, LlkBroadcastType.None_):
             raise ValueError(
-                "a partial vector_mode is modelled only for unbroadcast, same-format operands"
+                "a partial vector_mode or an out-of-place run is modelled only for "
+                "unbroadcast, same-format operands"
             )
+    if vector_mode != VectorMode.RC and out_of_place is None:
         skipped = _skipped_result_faces(vector_mode, golden_tensor.numel())
         golden_tensor[skipped] = golden_src.flatten().to(golden_tensor.dtype)[skipped]
 
@@ -819,6 +870,19 @@ def sfpu_binary(
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, block_dimensions, TILE_DIMENSIONS
     )
+
+    if out_of_place is not None:
+        golden_tensor = _out_of_place_binary_golden(
+            mathop,
+            golden_src,
+            out_of_place,
+            num_tiles_in_block,
+            vector_mode,
+            golden_format,
+            dest_acc,
+            formats.output_format,
+            golden_tensor.dtype,
+        )
 
     run_types = _resolve_perf_args(is_perf, perf_report, run_types)
 
@@ -844,7 +908,13 @@ def sfpu_binary(
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
             VECTOR_MODE(vector_mode),
-        ],
+        ]
+        # The out-of-place run is functional only: its tile offsets add no perf report column.
+        + (
+            []
+            if out_of_place is None
+            else [compile_only(SFPU_OUT_OF_PLACE(*out_of_place))]
+        ),
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
@@ -2130,6 +2200,87 @@ def test_eltwise_binary_sfpu_elu_bw(stimulus):
         raw_words=True,
     )
     _assert_elu_bw_words(result, x, grad, _elu_bw_goldens(x, grad))
+
+
+# x's and grad's tiles relative to the result's, in a Dest block of operand tiles: elu_bw_tile's
+# own layout, both before the result, one on each side, the result on grad's tile, and x and
+# grad on one tile.
+_ELU_BW_OUT_OF_PLACE = [(0, 1), (-2, -1), (-2, 1), (1, 0), (-1, -1)]
+# Seeded uniform operands, so every tile differs: finite normal values on both sides of x = 0
+# and below the clamp, which the datacopy passes through unchanged.
+_ELU_BW_OUT_OF_PLACE_RANGE = (-140.0, 10.0)
+_ELU_BW_SHAPES = [
+    (VectorMode.RC, _BW_WHOLE_TILE_ITERATIONS),
+    (VectorMode.R, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.C, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.None_, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.R, 4),
+    (VectorMode.R, 2),
+]
+
+
+def _elu_bw_out_of_place_goldens(words, out_of_place, vector_mode, iterations):
+    """The goldens of an out-of-place run (see _elu_bw_goldens) for every lane: in each Dest
+    block, the lanes the shape walks of tile _OUT_OF_PLACE_TILE hold the op on the tiles
+    *out_of_place* away from it, and every other lane keeps its input."""
+    _, block_tiles = get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        DestAccumulation.No,
+        _BF16_FORMATS,
+        _ELU_BW_DIMS,
+        TILE_DIMENSIONS,
+    )
+    tiles = words.reshape(-1, _ELEMENTS_PER_TILE)
+    goldens = (tiles.copy(), tiles.copy())
+    written = _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=False)
+    left, right = out_of_place
+    for block in range(0, tiles.shape[0], block_tiles):
+        out = block + _OUT_OF_PLACE_TILE
+        for golden, value in zip(
+            goldens, _elu_bw_goldens(tiles[out + left], tiles[out + right])
+        ):
+            golden[out] = np.where(written, value, tiles[out])
+    return tuple(golden.reshape(-1) for golden in goldens)
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "out_of_place",
+    _ELU_BW_OUT_OF_PLACE,
+    ids=_bw_offsets_id,
+)
+@pytest.mark.parametrize("vector_mode,iterations", _ELU_BW_SHAPES)
+def test_eltwise_binary_sfpu_elu_bw_out_of_place(out_of_place, vector_mode, iterations):
+    """llk::sfpu::EluBw writing one Dest tile from x and grad on others, over the legacy shape
+    of the vector mode and iterations, against the model of test_eltwise_binary_sfpu_elu_bw.
+    In place, a lane the op fails to store can still hold the right value; out of place it
+    holds the output tile's own input."""
+    generator = torch.Generator().manual_seed(0)
+    low, high = _ELU_BW_OUT_OF_PLACE_RANGE
+    lanes = _ELU_BW_DIMS[0] * _ELU_BW_DIMS[1]
+    operands = (torch.rand(lanes, generator=generator) * (high - low) + low).to(
+        torch.bfloat16
+    )
+    result, _ = sfpu_binary(
+        _BF16_FORMATS,
+        DestAccumulation.No,
+        MathOperation.SfpuEluBw,
+        src_A_override=operands,
+        input_dimensions=_ELU_BW_DIMS,
+        check_contract=False,
+        vector_mode=vector_mode,
+        iterations=iterations,
+        out_of_place=out_of_place,
+    )
+    words = operands.view(torch.int16).numpy().astype(np.int64) & _BF16_DROPPED
+    goldens = _elu_bw_out_of_place_goldens(words, out_of_place, vector_mode, iterations)
+    got = result.contiguous().view(torch.int16).numpy().astype(np.int64) & _BF16_DROPPED
+    wrong = np.flatnonzero((got != goldens[0]) & (got != goldens[1]))
+    assert (
+        wrong.size == 0
+    ), f"{wrong.size} of {got.size} lanes differ; first: " + ", ".join(
+        f"[{i}] got {got[i]:#06x} want {goldens[0][i]:#06x}" for i in wrong[:8]
+    )
 
 
 # =============================================================================
