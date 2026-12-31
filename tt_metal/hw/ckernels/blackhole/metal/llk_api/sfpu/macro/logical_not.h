@@ -42,9 +42,6 @@ private:
                                               : sfpi::DataLayout::Default;
     }
 
-    // As the legacy kernel: each face's row loop stays rolled.
-    static constexpr EltwiseOptions::Struct OPTIONS = EltwiseOptions().unroll_vectors(0).create();
-
 public:
     /**
      * @brief Reset the SFPU config and the read/write counters for @ref execute.
@@ -88,7 +85,7 @@ public:
 
         using vType = vector_type<format>;
 
-        eltwise_unary<shape, padding, OPTIONS>(
+        eltwise_unary<shape, padding>(
             output, input, [](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
                 vType x = in.mode<layout(format)>();
                 if constexpr (is_floating(format)) {
