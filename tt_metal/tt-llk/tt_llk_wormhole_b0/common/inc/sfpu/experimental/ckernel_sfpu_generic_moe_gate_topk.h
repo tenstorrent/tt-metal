@@ -248,8 +248,6 @@ inline void _generic_moe_gate_normalize_(std::uint32_t eps, std::uint32_t scale,
         TTI_SFPSTORE(p_sfpu::LREG2, 0, ADDR_MOD_3, scores_offset + 8);
         TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_3, scores_offset + 12);
     }
-    // Give LREG14 back: a later SFPU op that programs vConstFloatPrgm2 only in its init (the reciprocal) reads it.
-    sfpi::vConstFloatPrgm2 = RECIPROCAL_SEED_K2;
 }
 
 template <int num_total_experts>
@@ -364,7 +362,8 @@ namespace sfpu
 
 inline void _init_generic_moe_gate_topk_()
 {
-    sfpu_reciprocal_init<false>();
+    // Intentional no-op: only _generic_moe_gate_normalize_ reads LREG12-14, and it programs the reciprocal constants on
+    // every call, as its broadcast overwrites LREG14. Kept (empty) because the metal init passes it to the SFPU init.
 }
 
 // GPT-OSS uses biased logits both for selection and softmax. Copy the unsorted
