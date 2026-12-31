@@ -134,6 +134,45 @@ ALWI void sol_matmul_block(
     }
 }
 
+// Fidelity phase 0 only (LoFi) of the HiFi no-MOP replay image, for k-steps whose SrcA operand has no low
+// mantissa bits (e.g. +-1 tiles), where the later phases add exactly 0. Same unpack and DEST addressing as
+// _llk_math_matmul_no_mop_; the trailing SET_ABD_F rewinds the fidelity counter the phase-0 replay advanced.
+ALWI void sol_matmul_block_phase0(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t in0_index,
+    uint32_t in1_index,
+    uint32_t idst,
+    uint32_t ct_dim,
+    uint32_t rt_dim,
+    uint32_t kt_dim) {
+    UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, ct_dim, rt_dim, kt_dim)));
+#ifdef TRISC_MATH
+    const bool reuse_a = ct_dim >= rt_dim;
+    const uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+    const uint32_t rut_dim = reuse_a ? ct_dim : rt_dim;
+    for (uint32_t t = 0; t < t_dim; t++) {
+        for (uint32_t rut = 0; rut < rut_dim; rut++) {
+            math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(
+                idst + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
+            TTI_REPLAY(ckernel::math::replay_buf_offset, 16, 0, 0);
+            if (reuse_a) {
+                TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+            } else {
+                TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+            }
+            if (rut == rut_dim - 1) {
+                if (reuse_a) {
+                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                } else {
+                    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                }
+            }
+        }
+    }
+#endif
+}
+
 constexpr uint32_t sol_find_pv_w(uint32_t dht, uint32_t max_w) {
     uint32_t w = dht < max_w ? dht : max_w;
     while (w > 1 && (dht % w != 0)) {
@@ -1725,16 +1764,30 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                         if (fused) {
                             // DEST[r][c] += max_tile[slot, r] @ (-1 column)^T = -m_old[row] on every column.
                             // kt_dim = 1 strides the reuse-A unpack over the consecutive per-row max tiles.
-                            sol_matmul_block(
-                                cb_max_in,
-                                cb_col_identity,
-                                static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
-                                1u,
-                                st.uu_tiles,
-                                true,
-                                cw,
-                                Sq_chunk_t,
-                                1u);
+                            // The -1 tile sits in SrcA with an all-zero mantissa, so phase 0 alone is exact
+                            // (the host only enables the fused path with a HiFi matmul fidelity).
+                            if constexpr (MM_THROTTLE == 0) {
+                                sol_matmul_block_phase0(
+                                    cb_max_in,
+                                    cb_col_identity,
+                                    static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
+                                    1u,
+                                    st.uu_tiles,
+                                    cw,
+                                    Sq_chunk_t,
+                                    1u);
+                            } else {
+                                sol_matmul_block(
+                                    cb_max_in,
+                                    cb_col_identity,
+                                    static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
+                                    1u,
+                                    st.uu_tiles,
+                                    true,
+                                    cw,
+                                    Sq_chunk_t,
+                                    1u);
+                            }
                         }
                     }
                     st.unit_g[st.uu] = static_cast<uint8_t>(g);
