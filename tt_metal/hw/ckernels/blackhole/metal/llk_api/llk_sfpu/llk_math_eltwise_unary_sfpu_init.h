@@ -56,7 +56,6 @@ void relu_max_init();
 void reshuffle_rows_init();
 void right_shift_init();
 void selu_init();
-void sign_init();
 void softplus_init();
 void softshrink_init();
 void square_init();
@@ -201,8 +200,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::right_shift_init();
     } else if constexpr (sfpu_op == SfpuType::selu) {
         sfpu::selu_init();
-    } else if constexpr (sfpu_op == SfpuType::sign) {
-        sfpu::sign_init();
     } else if constexpr (sfpu_op == SfpuType::silu) {
         sfpu::silu_init();
     } else if constexpr (sfpu_op == SfpuType::softplus) {

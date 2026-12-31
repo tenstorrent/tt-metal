@@ -30,7 +30,7 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 
 ## False-positive guards (scalar-CPU intuitions that do NOT apply)
 - **Branch reordering by likelihood buys nothing** on SIMD predication — all lanes evaluate every branch; there is no branch prediction and no short-circuit. Do not file "put the common case first".
-- **The `v_else` in an if/elseif/else costs no extra compare** (it reuses the complemented predicate) — a predicated 3-region op needs 2 compares, not 3. An arithmetic form can still remove one (check B#1): Blackhole `ckernel_sfpu_heaviside.h` / `ckernel_sfpu_sign.h` use `copysgn` and compare only against zero.
+- **The `v_else` in an if/elseif/else costs no extra compare** (it reuses the complemented predicate) — a predicated 3-region op needs 2 compares, not 3. An arithmetic form can still remove one (check B#1): Blackhole `ckernel_sfpu_heaviside.h` and `sfpu/macro/sign.h` (the `Sign` op class) use `copysgn` and compare only against zero.
 - **Do not hand-insert NOPs / manual scheduling into sfpi-compiled code** — the compiler owns it (provenance lens).
 - **Do not replace `0.0f`/`1.0f` (or other common constants) with `vConst0`/`vConst1`** — current `sfpi-gcc` already lowers those literals to the const registers, so the rewrite is a no-op (check A#5).
 - **Do not remove a drain/stall for perf** unless it is provably redundant *for ordering too* — that is a correctness call; defer it to correctness review, never make it here.
