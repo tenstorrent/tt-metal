@@ -216,5 +216,7 @@ void kernel_main() {
         noc_semaphore_set(arrivals, 0);
         constexpr uint32_t predecessor_ring_id = my_ring_id == 0 ? ring_size - 1 : my_ring_id - 1;
         op_signaler.synchronize_workers_and_signal_op(predecessor_ring_id);
+        // Signal responses land before the next kernel starts.
+        noc.async_atomic_barrier();
     }
 }
