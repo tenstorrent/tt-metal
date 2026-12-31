@@ -162,6 +162,10 @@ struct FlatRoutedExpertPlan {
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
+    // LAB, MXFP4 weights decoded on the fly (kernels/mx_stream.hpp): the decoded rings, after the gate/up cores' pack
+    // CB and after the down cores' raw ring
+    static uint32_t mx_ring_tiles(bool down);
+    uint32_t mx_gate_up_offset = 0, mx_down_offset = 0;
     // Gather 64 tiles per read barrier, with two batches in flight. Each
     // 32-row plane has full 1,024-value row strides even for 512-value segments.
     uint32_t gather_batch() const { return 2 * tt::constants::TILE_WIDTH / super_block_tiles; }

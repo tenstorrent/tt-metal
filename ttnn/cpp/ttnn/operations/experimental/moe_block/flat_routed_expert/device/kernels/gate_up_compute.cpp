@@ -38,6 +38,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
+#include "mx_stream.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 // The activation: the named compile-time arg "expert_activation" (common/kernels/expert_activation.hpp, shared with
 // the shared expert); its constants the expert_activation_*_bits named args (fp32 bit patterns).
@@ -201,6 +202,95 @@ FORCE_INLINE void activate(uint32_t tiles) {
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
 
+// compute_sub_block with MXFP4 weights (mx_stream.hpp). A step = one row pass (pass_row_tiles rows over all K blocks);
+// `step` of the load's `steps`; `next` = the batches decoded before the step after this one ends.
+constexpr uint32_t load_tiles = blocks_per_load * weight_block_tiles;
+using MxLoad = mx::Load<load_tiles>;
+constexpr uint32_t steps_of_rows(uint32_t rows) { return rows == 0 ? 1 : (rows + pass_row_tiles - 1) / pass_row_tiles; }
+
+FORCE_INLINE void compute_sub_block_mx(
+    uint32_t first_block,
+    bool frees_weights,
+    uint32_t rows,
+    uint32_t entries,
+    uint32_t entry,
+    uint32_t& step,
+    uint32_t steps,
+    uint32_t next_steps) {
+    constexpr uint32_t dec_blocks = mx::on ? mx::dec_ring_tiles / weight_block_tiles : 1;
+    constexpr uint32_t x_tiles = pass_row_tiles * x_block_k_tiles;
+    const uint32_t passes = steps_of_rows(rows);
+    for (uint32_t pass = 0; pass < passes; ++pass, ++step) {
+        const uint32_t first_row = pass * pass_row_tiles;
+        const uint32_t pass_rows = rows - first_row < pass_row_tiles ? rows - first_row : pass_row_tiles;
+        const bool frees = frees_weights && pass + 1 == passes;
+        const uint32_t upto = MxLoad::target(entries, entry, step, steps);
+        const uint32_t next = step + 1 < steps      ? MxLoad::target(entries, entry, step + 1, steps)
+                              : entry + 1 < entries ? MxLoad::target(entries, entry + 1, 0, next_steps)
+                                                    : upto;
+        if (pass_rows != matmul_rows) {
+            matmul_block_init(x_cb, mx::dec_cb, true, row_width, pass_rows, x_block_k_tiles);
+            matmul_rows = pass_rows;
+        }
+        mx::begin_step(upto);
+        tile_regs_acquire();
+        for (uint32_t block = 0; block < blocks_per_load; ++block) {
+            const uint32_t b = first_block + block;
+            const uint32_t w_index =
+                static_cast<uint32_t>(
+                    static_cast<int32_t>(b % dec_blocks) - static_cast<int32_t>(weight_blocks_freed % dec_blocks)) *
+                weight_block_tiles;
+            UNPACK(mx::serve<MxLoad>());
+            UNPACK(mx::wait_front<MxLoad>(x_cb, x_tiles));
+            UNPACK(mx::wait_front<MxLoad>(mx::dec_cb, (b + 1 - weight_blocks_freed) * weight_block_tiles));
+            matmul_block_k(
+                x_cb,
+                mx::dec_cb,
+                0,
+                w_index,
+                0,
+                true,
+                row_width,
+                pass_rows,
+                x_block_k_tiles,
+                x_block_k_tiles,
+                row_width);
+            cb_pop_front(x_cb, x_tiles);
+            if (frees) {
+                cb_pop_front(mx::dec_cb, weight_block_tiles);
+                ++weight_blocks_freed;
+            }
+        }
+        mx::end_step<MxLoad>();
+        tile_regs_commit();
+        if (pass == 0) {
+            cb_reserve_back(h_cb, row_tiles * h_row_tiles);
+        }
+        tile_regs_wait();
+        PACK(mx::lap(0, true));
+        if constexpr (half_width) {
+            PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+        } else {
+            expert_activation::init<activation>();
+        }
+        activate(pass_rows * row_width);
+        PACK(mx::lap(5, true));
+        pack_reconfig_data_format(out_cb, h_cb);
+        for (uint32_t h_tile = 0; h_tile < h_row_tiles; ++h_tile) {
+            for (uint32_t row = 0; row < pass_rows; ++row) {
+                pack_tile<true>(row * row_width + h_tile_dest(h_tile), h_cb, h_tile * row_tiles + first_row + row);
+            }
+        }
+        if (pass + 1 == passes) {
+            cb_push_back(h_cb, row_tiles * h_row_tiles);
+        }
+        pack_reconfig_data_format(h_cb, mx::dec_pack_cb);
+        PACK(mx::decode_upto<MxLoad>(next));
+        pack_reconfig_data_format(mx::dec_pack_cb, out_cb);
+        tile_regs_release();
+    }
+}
+
 // One sub-block: its `rows` row tiles holding tokens (the rest of the block is neither computed nor packed; its rows
 // are never written out) over all K blocks, then the activation and the pack. The load's weight blocks start at
 // stream block `first_block`, ring slot `first_slot`; `frees_weights`: the load's last use, its blocks go as used.
@@ -362,8 +452,12 @@ void kernel_main() {
     if constexpr (units) {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
-    compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    constexpr uint32_t in1_cb = mx::on ? mx::dec_cb : weight_cb;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, in1_cb, out_cb);
+    matmul_block_init(x_cb, in1_cb, mx::on, row_width, mx::on ? pass_row_tiles : row_tiles, x_block_k_tiles);
+    if constexpr (mx::on) {
+        matmul_rows = pass_row_tiles;
+    }
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {
@@ -371,22 +465,57 @@ void kernel_main() {
     }
     // The schedule page (schedule_meta.hpp, from gate_up_core_reader.cpp)
     cb_wait_front(schedule_cb, 1);
-    const uint32_t entries = read_tile_value(schedule_cb, 0, schedule_page::kEntries);
+    if constexpr (mx::on) {
+        mx::open_page(schedule_cb);
+    }
+    auto page_word = [](uint32_t word) -> uint32_t {
+        if constexpr (mx::on) {
+            return mx::page[word];
+        } else {
+            return read_tile_value(schedule_cb, 0, word);
+        }
+    };
+    const uint32_t entries = page_word(schedule_page::kEntries);
+    auto steps_of = [&](uint32_t e) {
+        return (page_word(schedule_page::kSubBlocks + e) - 1) * steps_of_rows(row_tiles) +
+               steps_of_rows(page_word(schedule_page::kLastRowTiles + e));
+    };
+    if constexpr (mx::on) {
+        static_assert(
+            !mx::on ||
+            (col_pass_units == 0 && flat_options::x_row_tiles == pass_row_tiles && mx::dec_ring_tiles >= load_tiles &&
+             mx::dec_ring_tiles % weight_block_tiles == 0 && mx::dec_ring_tiles % 8 == 0));
+        if (entries != 0) {  // an empty step first: PACK decodes the first load in its half of DEST
+            const uint32_t first = MxLoad::target(entries, 0, 0, steps_of(0));
+            tile_regs_acquire();
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(out_cb, mx::dec_pack_cb);
+            PACK(mx::decode_upto<MxLoad>(first));
+            pack_reconfig_data_format(mx::dec_pack_cb, out_cb);
+            tile_regs_release();
+        }
+    }
     for (uint32_t entry = 0; entry < entries; ++entry) {
-        const uint32_t sub_blocks = read_tile_value(schedule_cb, 0, schedule_page::kSubBlocks + entry);
-        const uint32_t load_word = read_tile_value(schedule_cb, 0, schedule_page::kLoadWord + entry);
-        const uint32_t last_row_tiles = read_tile_value(schedule_cb, 0, schedule_page::kLastRowTiles + entry);
+        const uint32_t sub_blocks = page_word(schedule_page::kSubBlocks + entry);
+        const uint32_t load_word = page_word(schedule_page::kLoadWord + entry);
+        const uint32_t last_row_tiles = page_word(schedule_page::kLastRowTiles + entry);
         const uint32_t first_block = schedule_page::load_word_load(load_word) * blocks_per_load;
         const uint32_t first_slot =
             stream_ring ? first_block % ring_blocks : schedule_page::load_word_ring_region(load_word) * blocks_per_load;
         const bool last_use = schedule_page::load_word_last_use(load_word);
+        uint32_t mx_step = 0;
+        const uint32_t mx_steps = mx::on ? steps_of(entry) : 0,
+                       mx_next = mx::on && entry + 1 < entries ? steps_of(entry + 1) : 1;
         for (uint32_t sub_block = 0; sub_block < sub_blocks; ++sub_block) {
             const bool last_sub_block = sub_block + 1 == sub_blocks;
             // row tiles holding tokens (none: one row tile of garbage, the down cores never write it out)
             const uint32_t token_rows = last_sub_block ? last_row_tiles : row_tiles;
             const uint32_t rows = token_rows ? (token_rows < row_tiles ? token_rows : row_tiles) : 1;
             const bool frees_weights = last_use && last_sub_block;
-            if constexpr (col_pass_units != 0) {
+            if constexpr (mx::on) {
+                compute_sub_block_mx(first_block, frees_weights, rows, entries, entry, mx_step, mx_steps, mx_next);
+            } else if constexpr (col_pass_units != 0) {
                 compute_sub_block_in_column_passes(first_block, first_slot, frees_weights);
             } else if constexpr (row_passes) {
                 compute_sub_block_in_row_passes(first_block, first_slot, frees_weights, rows);
@@ -396,4 +525,7 @@ void kernel_main() {
         }
     }
     cb_pop_front(schedule_cb, 1);
+    if constexpr (mx::on) {
+        mx::report();
+    }
 }

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
@@ -378,6 +379,16 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_reads_in_flight"] = p.gate_up_reads_in_flight;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
+    // LAB: MXFP4 weights decoded on the fly (kernels/mx_stream.hpp): the decoded ring's tiles, 0 off
+    const uint32_t mx_ring_tiles = FlatRoutedExpertPlan::mx_ring_tiles(false);
+    const uint32_t mx_down_ring_tiles = FlatRoutedExpertPlan::mx_ring_tiles(true);
+    options["mx_ring_tiles"] = mx_ring_tiles;
+    options["mx_abl"] = std::getenv("FLAT_LAB_MXABL") ? std::atoi(std::getenv("FLAT_LAB_MXABL")) : 0;
+    options["mx_down_abl"] =
+        std::getenv("FLAT_LAB_MXABLD") ? std::atoi(std::getenv("FLAT_LAB_MXABLD")) : options["mx_abl"];
+    options["fast_act"] = std::getenv("FLAT_LAB_ACT") ? std::atoi(std::getenv("FLAT_LAB_ACT")) : 0;
+    options["mx_prof"] = std::getenv("FLAT_LAB_MXPROF") ? 1 : 0;
+    options["mx_down_ring_tiles"] = mx_down_ring_tiles;
     options["gate_up_mailbox_sem"] = MAILBOX;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;
@@ -412,7 +423,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["reduce_depth"] = p.down_rs_depth;
     options["down_writes_y"] = 1;  // (the down kernels': their group's)
     options["down_writers"] = p.down_writers;
-    options["team_arg_base"] = 0;  // (with the split: where a data-movement kernel's team args start)
+    options["team_arg_base"] = 0;         // (with the split: where a data-movement kernel's team args start)
     options["down_weight_arg_base"] = 0;  // (where the down BRISC's weight args start)
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
@@ -754,7 +765,11 @@ FlatProgramHandles add_flat_routed_expert_program(
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
                with_added(
-                   with(down_options, {{"down_columns", ow}, {"team_arg_base", KS > 1 ? relay_base : 0u}, {"down_weight_arg_base", weight_base}}),
+                   with(
+                       down_options,
+                       {{"down_columns", ow},
+                        {"team_arg_base", KS > 1 ? relay_base : 0u},
+                        {"down_weight_arg_base", weight_base}}),
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
                     {"h_all_cb", 2},
@@ -782,7 +797,12 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"weight_tile_bytes", w_tile},
                     {"down_weight_reads_per_barrier", down_reads_per_barrier}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
-        const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
+        const auto kc =
+            cp("down_compute.cpp",
+               cores,
+               down_options,
+               cfg.down_fp32,
+               cfg.down_fp32 && !mx_ring_tiles && !std::getenv("FLAT_LAB_HS"));  // (MXFP4: PACK decodes in one half)
         for (uint32_t d : ds) {
             const CoreCoord dc = p.down_cores[d];
             const uint32_t pred =
@@ -889,12 +909,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t rows = relays ? yrm_rows(pw) / MT * MT : yrm_rows(pw);
         TT_FATAL(rows >= 1, "flat_routed_expert: row-major y: no room for one {}", relays ? "sub-block" : "row tile");
         arena_cb(
-            16,
-            p.down_output_offset,
-            rows * pw * kBf16TileBytes,
-            cores,
-            tt::DataFormat::Float16_b,
-            kBf16TileBytes);
+            16, p.down_output_offset, rows * pw * kBf16TileBytes, cores, tt::DataFormat::Float16_b, kBf16TileBytes);
     };
     arena_cb(
         X_ROW_MAJOR_CB,
@@ -937,6 +952,15 @@ FlatProgramHandles add_flat_routed_expert_program(
                 cores,
                 bf16,
                 kBf16TileBytes);
+        }
+    }
+    if (mx_ring_tiles) {  // LAB: the decoded weights (bfp8); CB 21 the same bytes as 32-bit words
+        for (const bool down : {false, true}) {
+            const auto& cores = down ? p.down_cores : p.gate_up_cores;
+            const uint32_t bytes = (down ? mx_down_ring_tiles : mx_ring_tiles) * kBfp8TileBytes;
+            arena_cb(20, down ? p.mx_down_offset : p.mx_gate_up_offset, bytes, cores, bfp8, kBfp8TileBytes);
+            program.cbs.back().format_descriptors.push_back(CBFormatDescriptor{
+                .buffer_index = 21, .data_format = tt::DataFormat::UInt32, .page_size = kBfp8TileBytes});
         }
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)

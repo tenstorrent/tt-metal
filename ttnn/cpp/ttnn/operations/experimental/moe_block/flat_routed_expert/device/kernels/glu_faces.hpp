@@ -33,6 +33,47 @@
 
 namespace ckernel::sfpu {
 
+// LAB (FLAT_LAB_ACT=1): the sigmoid at bf16 accuracy (the h tiles are bfp8 or bf16), and for SiTU with beta 4 no
+// exponential at all: with T = tanh(gate / 4), sigmoid(gate) = (1 + T)^2 / (2 (1 + T^2)), T being the gate cap's tanh.
+constexpr bool fast_act = get_named_compile_time_arg_val("fast_act") != 0;
+
+sfpi_inline sfpi::vFloat situ_beta4(sfpi::vFloat gate, sfpi::vFloat up) {
+    using Config = ExpertActivationConstants;
+    sfpi::vFloat x1 = up * sfpi::vFloat(1.0f / Config::beta_up);
+    sfpi::vFloat x0 = gate * 0.25f;
+    sfpi::vFloat a1 = sfpi::abs(x1);
+    sfpi::vFloat a0 = sfpi::abs(x0);
+    sfpi::vFloat r1 = a1 * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+    sfpi::vFloat r0 = a0 * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+    r1 = a1 * r1 + sfpi::vConstFloatPrgm2;
+    r0 = a0 * r0 + sfpi::vConstFloatPrgm2;
+    sfpi::vFloat c = TANH_POLY_C3;
+    r1 = a1 * r1 + c;
+    r0 = a0 * r0 + c;
+    c = TANH_POLY_C2;
+    r1 = a1 * r1 + c;
+    r0 = a0 * r0 + c;
+    c = TANH_POLY_C1;
+    r1 = a1 * r1 + c;
+    r0 = a0 * r0 + c;
+    r1 = a1 * r1 + 0.0f;
+    r0 = a0 * r0 + 0.0f;
+    r1 = sfpi::min(r1, 1.0f);
+    r0 = sfpi::min(r0, 1.0f);
+    r1 = sfpi::copysgn(r1, x1);
+    r0 = sfpi::copysgn(r0, x0);
+    const sfpi::vFloat d = r0 * r0 + 1.0f;
+    const sfpi::vFloat q = r0 + 1.0f;
+    sfpi::vFloat y = sfpi::approx_recip(d);
+    r1 = r1 * r0;
+    const sfpi::vFloat t = d * y - 2.0f;
+    r1 = r1 * q;
+    y = y * -t;
+    r1 = r1 * q;
+    r1 = r1 * y;
+    return r1 * (2.0f * Config::beta_up);
+}
+
 template <bool is_fp32_dest_acc_en, expert_activation::Kind activation, int ITERATIONS = 8>
 inline void calculate_glu_faces(const uint src_tile, const uint /*unused*/, const uint out_tile, const uint half) {
     using Kind = expert_activation::Kind;
@@ -46,19 +87,26 @@ inline void calculate_glu_faces(const uint src_tile, const uint /*unused*/, cons
             gate = sfpi::min(gate, limit);
             const sfpi::vFloat up =
                 sfpi::clamp(sfpi::vFloat(sfpi::dst_reg[src_tile * tile_rows + up_face]), -limit, limit);
-            result = (up + 1.0f) * gate * _situ_glu_sigmoid_<is_fp32_dest_acc_en>(alpha * gate);
+            result = (up + 1.0f) * gate * _situ_glu_sigmoid_ < is_fp32_dest_acc_en && !fast_act > (alpha * gate);
         } else if constexpr (activation == Kind::Situ) {
             using Config = ExpertActivationConstants;
             const sfpi::vFloat up = sfpi::dst_reg[src_tile * tile_rows + up_face];
-            const sfpi::vFloat gate_part = _sfpu_softcap_(gate, Config::beta_gate, 1.0f / Config::beta_gate) *
-                                           _situ_glu_sigmoid_<is_fp32_dest_acc_en>(gate);
+            if constexpr (fast_act && Config::beta_gate == 4.0f) {
+                sfpi::dst_reg[out_tile * tile_rows + half * up_face] = situ_beta4(gate, up);
+                sfpi::dst_reg++;
+                continue;
+            }
+            const sfpi::vFloat gate_part =
+                _sfpu_softcap_(gate, Config::beta_gate, 1.0f / Config::beta_gate) * _situ_glu_sigmoid_ <
+                    is_fp32_dest_acc_en &&
+                !fast_act > (gate);
             result = gate_part * _sfpu_softcap_(up, Config::beta_up, 1.0f / Config::beta_up);
         } else {
             static_assert(activation == Kind::Silu || activation == Kind::ClampedSilu, "an expert_activation::Kind");
             if constexpr (activation == Kind::ClampedSilu) {
                 gate = sfpi::min(gate, ExpertActivationConstants::limit);
             }
-            const sfpi::vFloat silu = gate * _situ_glu_sigmoid_<is_fp32_dest_acc_en>(gate);
+            const sfpi::vFloat silu = gate * _situ_glu_sigmoid_ < is_fp32_dest_acc_en && !fast_act > (gate);
             sfpi::vFloat up = sfpi::dst_reg[src_tile * tile_rows + up_face];
             if constexpr (activation == Kind::ClampedSilu) {
                 up = sfpi::clamp(up, -ExpertActivationConstants::limit, ExpertActivationConstants::limit);

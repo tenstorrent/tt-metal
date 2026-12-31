@@ -271,6 +271,12 @@ uint32_t FlatRoutedExpertPlan::rectangle_of(const Core& c) const {
     TT_THROW("flat_routed_expert: core ({}, {}) in no gate/up rectangle", c.x, c.y);
 }
 
+uint32_t FlatRoutedExpertPlan::mx_ring_tiles(bool down) {
+    const char* gate_up = std::getenv("FLAT_LAB_MX");
+    const char* own = down ? std::getenv("FLAT_LAB_MXD") : nullptr;
+    return !gate_up ? 0 : std::atoi(own ? own : gate_up);
+}
+
 std::vector<Core> FlatRoutedExpertPlan::arena_cores() const {
     std::vector<Core> out = gate_up_cores;
     for (const auto* l : {&down_cores, &x_feeder_cores, &idle_gate_up_cores}) {
@@ -380,8 +386,8 @@ uint32_t even_down_core_load(const FlatRoutedExpertPlan& p, uint32_t free_cores)
 
 // The down projection K split of a plan whose gate/up side is set. A core's load is its tile products a row tile.
 // Automatic: the even split over the output columns stays while its busiest core has no more to do than a gate/up core
-// and each core has at least kMinSplitColumns columns; otherwise the teams that bring the busiest core down the most, then
-// the fewest cores, then the smallest team (fewer partials to exchange).
+// and each core has at least kMinSplitColumns columns; otherwise the teams that bring the busiest core down the most,
+// then the fewest cores, then the smallest team (fewer partials to exchange).
 DownProjectionKSplit choose_down_projection_k_split(
     const FlatRoutedExpertPlan& p, uint32_t requested, uint32_t free_cores) {
     if (requested == 1 || free_cores == 0) {
@@ -563,7 +569,11 @@ FlatRoutedExpertPlan make_plan(
             per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
         // whole pairs where DST holds a row of them, else 16-column units (a width of 3 / 4 pairs: a full-sync DST)
         const uint32_t k_blocks = p.hidden_tiles / kKBlk;
+        const char* lab_ring = std::getenv("FLAT_LAB_RING");  // LAB: gate/up weight ring, experts
         for (float ring_experts : kGateUpRingExperts) {
+            if (lab_ring && ring_experts > std::atof(lab_ring)) {
+                continue;
+            }
             const uint32_t ring_blocks = static_cast<uint32_t>(std::lround(ring_experts * k_blocks));
             for (bool pairs : {true, false}) {
                 if (pairs && !pairs_ok) {
@@ -576,13 +586,25 @@ FlatRoutedExpertPlan make_plan(
                 if (k_blocks > x_rings.front()) {
                     x_rings.insert(x_rings.begin(), k_blocks);
                 }
+                if (lab_ring &&
+                    std::find(x_rings.begin(), x_rings.end(), k_blocks) == x_rings.end()) {  // LAB: just the K row
+                    x_rings.push_back(k_blocks);
+                    std::sort(x_rings.rbegin(), x_rings.rend());
+                }
+                if (const char* lab_xr = std::getenv("FLAT_LAB_XR")) {  // LAB: the largest x ring tried first
+                    const uint32_t want = std::atoi(lab_xr);
+                    std::erase_if(x_rings, [&](uint32_t v) { return v >= want; });
+                    x_rings.insert(x_rings.begin(), want);
+                }
                 for (uint32_t xs : x_rings) {
                     const uint32_t dst = pairs ? gu_dst(np, p.hidden_tiles, xs).first
                                                : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
                     const uint32_t mt_ = std::min(dst / per, mt_max);
                     // (a gate/up core's arena: the weight ring and the x ring)
-                    if (mt_ >= 1 &&
-                        ring_blocks * kKBlk * per * p.weight_tile_bytes + xs * mt_ * kKBlk * p.x_tile_bytes <= budget) {
+                    if (mt_ >= 1 && ring_blocks * kKBlk * per * p.weight_tile_bytes +
+                                            xs * mt_ * kKBlk * p.x_tile_bytes +
+                                            FlatRoutedExpertPlan::mx_ring_tiles(false) * kBfp8TileBytes <=
+                                        budget) {
                         p.gate_up_pairs_per_core = pairs ? np : 0;
                         p.units_per_core = pairs ? 0 : per;
                         p.half_width_gate_up = !pairs;
@@ -653,7 +675,8 @@ FlatRoutedExpertPlan make_plan(
     const DownProjectionKSplit split =
         choose_down_projection_k_split(p, cfg.layout.down_projection_k_split, free_cores);
     // A split that relays its columns takes 128 rows a sub-block in row passes: its large teams amortize their
-    // hand-offs, and each h buffer holds one small K slice only. Each pass stays within the half-sync destination limit.
+    // hand-offs, and each h buffer holds one small K slice only. Each pass stays within the half-sync destination
+    // limit.
     const bool long_blocks = split.writers < split.members && p.gate_up_row_passes &&
                              p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles;
     // Short passes feed the streaming combine earlier and leave more L1 for its rings. They also help
@@ -1087,7 +1110,12 @@ FlatRoutedExpertPlan make_plan(
         }
         p.down_weight_ring_experts = experts;
     }
-    p.down_h_offset = al(down_ring_tiles(p.down_weight_ring_experts) * p.weight_tile_bytes);
+    if (const char* lab = std::getenv("FLAT_LAB_DRING")) {  // LAB: the raw MXFP4 ring in percent of a load (the decoded
+                                                            // ring holds the experts in use)
+        p.down_weight_ring_experts = std::atoi(lab) / 100.0f;
+    }
+    p.mx_down_offset = al(down_ring_tiles(p.down_weight_ring_experts) * p.weight_tile_bytes);
+    p.down_h_offset = p.mx_down_offset + al(FlatRoutedExpertPlan::mx_ring_tiles(true) * kBfp8TileBytes);
     // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
     p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
     p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
@@ -1113,7 +1141,8 @@ FlatRoutedExpertPlan make_plan(
     // gate/up: h_local (CB 3: hbuf x MT x hpc h tiles) and the pack CB (16: one bf16 tile) after the x ring
     p.pack_cb_offset =
         p.h_local_offset + al(p.down_h_buffers * p.row_tiles_per_sub_block * p.h_tiles_per_core * p.h_tile_bytes);
-    const uint32_t gu_bytes = p.pack_cb_offset + al(kBf16TileBytes);
+    p.mx_gate_up_offset = p.pack_cb_offset + al(kBf16TileBytes);
+    const uint32_t gu_bytes = p.mx_gate_up_offset + al(FlatRoutedExpertPlan::mx_ring_tiles(false) * kBfp8TileBytes);
     p.static_l1_bytes = 0;  // (every CB is in the arena)
     TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
     for (uint32_t t : kSuperBlockTiles) {
@@ -1323,7 +1352,8 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
     const int32_t want = cfg.layout.arena_bytes;
     const uint32_t budget = want > 0 ? std::min<uint32_t>(bank, static_cast<uint32_t>(want)) : bank;
     std::string tried;
-    for (uint32_t mt = MT_MAX; mt >= 1; mt /= 2) {
+    const char* lab_mt = std::getenv("FLAT_LAB_MT");  // LAB: cap on the row tiles a sub-block
+    for (uint32_t mt = lab_mt ? std::atoi(lab_mt) : MT_MAX; mt >= 1; mt /= 2) {
         for (uint32_t hbuf : {3u, 2u}) {
             try {
                 auto p = make_plan(mesh_device, cfg, budget, mt, hbuf);
@@ -1353,6 +1383,12 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
 std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& c) {
     // The L1 handoff changes the row block size. A standalone plan on the same mesh can use a different arena.
+    std::string lab_settings;  // LAB: every variable the plan reads
+    for (const char* name :
+         {"FLAT_LAB_MX", "FLAT_LAB_MXD", "FLAT_LAB_RING", "FLAT_LAB_DRING", "FLAT_LAB_XR", "FLAT_LAB_MT"}) {
+        const char* value = std::getenv(name);
+        lab_settings += std::string(value ? value : "") + ";";
+    }
     auto key = std::tuple{
         mesh_device.id(),
         static_cast<uint32_t>(mesh_device.shape().mesh_size()),
@@ -1365,7 +1401,8 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
         c.x_packed,
         c.y_l1,
         c.pin,
-        c.layout.key()};
+        c.layout.key(),
+        lab_settings};
     static std::mutex mu;
     static std::map<decltype(key), std::shared_ptr<const FlatRoutedExpertPlan>> cache;
     std::lock_guard<std::mutex> lock(mu);

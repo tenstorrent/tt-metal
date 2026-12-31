@@ -27,6 +27,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
+#define MX_RING "mx_down_ring_tiles"
+#define MX_ABL "mx_down_abl"
+#include "mx_stream.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 namespace {
@@ -55,7 +58,7 @@ constexpr uint32_t in0_block_k_tiles = k_tiles % 8 == 0 ? 8 : k_tiles % 4 == 0 ?
 constexpr uint32_t dest_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 constexpr bool reads_per_load = flat_options::down_weights_per_load;
 static_assert(columns <= 16 && k_tiles % k_tiles_per_block == 0 && k_tiles % in0_block_k_tiles == 0);
-static_assert(ring_blocks >= blocks_per_expert);
+static_assert(mx::on || ring_blocks >= blocks_per_expert);
 static_assert(!reads_per_load || ring_blocks == flat_options::gate_up_ring_regions * blocks_per_expert);
 
 constexpr uint32_t largest_divisor(uint32_t value, uint32_t cap) {
@@ -84,7 +87,8 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
 
 // Sums the members' partials of this core's reduced columns. A writer packs them row-major, next to the column its
 // partner relays (if any); a non-writer packs its one column as tiles for the relay.
-FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
+template <class Last>
+FORCE_INLINE void reduce_sub_block(uint32_t token_rows, Last&& in_last_section) {
     constexpr bool writes_y = flat_options::down_writes_y;
     constexpr bool takes_relay = flat_options::down_relays && writes_y;
     constexpr uint32_t reduced = flat_options::down_reduced_columns;
@@ -132,6 +136,12 @@ FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
             } else {
                 pack_tile<true>(r, out_cb, first + r);
             }
+        }
+        if (first + rows == token_rows) {
+            in_last_section();
+        }
+        if constexpr (mx::on) {
+            UNPACK(++mx::step);  // (a DEST section without a decode)
         }
         tile_regs_release();
     }
@@ -333,7 +343,7 @@ void compute_schedule() {
         }
         if constexpr (k_split > 1) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
             if (done != 0) {
-                reduce_sub_block(pending_rows);
+                reduce_sub_block(pending_rows, [] {});
                 restore_matmul();
             }
             pending_rows = rows;
@@ -346,7 +356,211 @@ void compute_schedule() {
     }
     if constexpr (k_split > 1) {
         if (total_sub_blocks != 0) {
-            reduce_sub_block(pending_rows);
+            reduce_sub_block(pending_rows, [] {});
+        }
+    }
+    cb_pop_front(schedule_cb, 1);
+}
+
+// The schedule (one load an entry) with MXFP4 weights (mx_stream.hpp). A step: one row tile x one column pass over all
+// K tiles. With the K split the decode after a sub-block's last step waits for the last DEST section of the reduce that
+// follows it: UNPACK brings raw batches only during a matmul step.
+constexpr uint32_t mx_pass_columns(bool untilize) {
+    const uint32_t widest = columns < 4 ? columns : 4, passes = (columns + widest - 1) / widest;
+    if (columns % passes == 0) {  // even passes: no re-initialization between them (6 columns: 3 + 3)
+        return columns / passes;
+    }
+    for (uint32_t p = widest; p > 1; --p) {
+        const uint32_t tail = columns % p;
+        if (!untilize || tail == 0 || (columns - tail) % tail == 0) {
+            return p;
+        }
+    }
+    return 1;
+}
+
+template <bool row_major_y>
+void compute_schedule_mx() {
+    static_assert(!reads_per_load);
+    static_assert(!mx::on || dest_tiles == 4, "PACK decodes in one half of DEST: half sync, fp32");
+    constexpr bool rm = row_major_y && k_split == 1;
+    constexpr uint32_t pass_columns = mx_pass_columns(rm), tail = columns % pass_columns;
+    constexpr uint32_t passes = (columns + pass_columns - 1) / pass_columns;
+    constexpr uint32_t expert_tiles = blocks_per_expert * block_tiles, dec_ring = mx::dec_ring_tiles;
+    using L = mx::Load<expert_tiles>;
+    constexpr uint32_t dec_blocks = mx::on ? dec_ring / block_tiles : 1;
+    static_assert(dec_ring >= expert_tiles && dec_ring % block_tiles == 0 && dec_ring % 8 == 0);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, mx::dec_cb, out_cb);
+    matmul_block_init<true>(h_cb, mx::dec_cb, true, pass_columns, 1, in0_block_k_tiles);
+    cb_wait_front(schedule_cb, 1);
+    mx::open_page(schedule_cb);
+    auto page_word = [](uint32_t word) -> uint32_t { return mx::page[word]; };
+    const uint32_t entries = page_word(schedule_page::kEntries);
+    auto steps_of = [&](uint32_t e) {
+        return ((page_word(schedule_page::kSubBlocks + e) - 1) * row_tiles +
+                page_word(schedule_page::kLastRowTiles + e)) *
+               passes;
+    };
+    // (`cb`: the CB the packer is set up for, before and after)
+    auto decode = [&](uint32_t upto, uint32_t cb) {
+        pack_reconfig_data_format(cb, mx::dec_pack_cb);
+        PACK((llk_pack_init<ckernel::PackMode::Default, false>(mx::dec_pack_cb)));
+        PACK((llk_init_packer_dest_offset_registers<ckernel::PackMode::Default, false>(mx::dec_pack_cb)));
+        PACK(mx::decode_upto<L>(upto));
+        pack_reconfig_data_format(mx::dec_pack_cb, cb);
+        PACK((llk_pack_init<ckernel::PackMode::Default, false>(cb)));
+    };
+    auto untilize_init = [&](uint32_t pass) {
+        if constexpr (tail != 0) {
+            if (pass + 1 == passes) {
+                pack_untilize_dest_init<tail, columns, false, TILE_C_DIM, false, false>(out_cb);
+                return;
+            }
+        }
+        pack_untilize_dest_init<pass_columns, columns, false, TILE_C_DIM, false, false>(out_cb);
+    };
+    if constexpr (k_split > 1) {
+        pack_reconfig_data_format(part_cb);
+    }
+    if (entries != 0) {
+        tile_regs_acquire();
+        tile_regs_commit();
+        tile_regs_wait();
+        decode(L::target(entries, 0, 0, steps_of(0)), mm_out_cb);
+        tile_regs_release();
+    }
+    if constexpr (rm) {
+        pack_untilize_dest_init<pass_columns, columns>(out_cb);
+    }
+    uint32_t freed = 0, done = 0, pending_rows = 0;
+    for (uint32_t entry = 0; entry < entries; ++entry) {
+        const uint32_t sub_blocks = page_word(schedule_page::kSubBlocks + entry), m = steps_of(entry);
+        const uint32_t next_m = entry + 1 < entries ? steps_of(entry + 1) : 0;
+        uint32_t j = 0;
+        for (uint32_t sub_block = 0; sub_block < sub_blocks; ++sub_block, ++done) {
+            const uint32_t rows =
+                sub_block + 1 == sub_blocks ? page_word(schedule_page::kLastRowTiles + entry) : row_tiles;
+            uint32_t deferred = 0;  // batches to decode up to in the reduce (0: none)
+            if constexpr (!rm) {
+                cb_reserve_back(mm_out_cb, row_tiles * columns);
+            }
+            for (uint32_t row = 0; row < rows; ++row) {
+                if constexpr (rm) {
+                    cb_reserve_back(out_cb, columns);
+                }
+                for (uint32_t pass = 0; pass < passes; ++pass, ++j) {
+                    const uint32_t first_column = pass * pass_columns;
+                    const uint32_t width = tail != 0 && pass + 1 == passes ? tail : pass_columns;
+                    const bool frees = j + 1 == m;
+                    const uint32_t upto = L::target(entries, entry, j, m);
+                    const uint32_t next = !frees        ? L::target(entries, entry, j + 1, m)
+                                          : next_m != 0 ? L::target(entries, entry + 1, 0, next_m)
+                                                        : upto;
+                    mx::begin_step(upto);
+                    if (row == 0 && pass == 0) {
+                        UNPACK(mx::wait_front<L>(h_cb, h_tiles));
+                    }
+                    if constexpr (tail != 0) {
+                        matmul_block_init<true>(h_cb, mx::dec_cb, true, width, 1, in0_block_k_tiles);
+                    }
+                    tile_regs_acquire();
+                    const uint32_t base = entry * blocks_per_expert;
+                    for (uint32_t block = 0; block < blocks_per_expert;) {
+                        const uint32_t slot = (base + block) % dec_blocks;
+                        uint32_t run = 1;  // (a call a block: UNPACK lands raw units between calls)
+                        run = block + run > blocks_per_expert ? blocks_per_expert - block : run;
+                        run = slot + run > dec_blocks ? dec_blocks - slot : run;
+                        UNPACK(mx::serve<L>());
+                        UNPACK(mx::wait_front<L>(mx::dec_cb, (base + block + run - freed) * block_tiles));
+                        const uint32_t w = static_cast<uint32_t>(
+                                               static_cast<int32_t>(slot) - static_cast<int32_t>(freed % dec_blocks)) *
+                                           block_tiles;
+                        matmul_block_k<true>(
+                            h_cb,
+                            mx::dec_cb,
+                            row + block * k_tiles_per_block * row_tiles,
+                            w + first_column,
+                            0,
+                            true,
+                            width,
+                            1,
+                            in0_block_k_tiles,
+                            run * k_tiles_per_block,
+                            columns,
+                            row_tiles);
+                        if (frees) {
+                            cb_pop_front(mx::dec_cb, run * block_tiles);
+                            freed += run;
+                        }
+                        block += run;
+                    }
+                    mx::end_step<L>();
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    PACK(mx::lap(0, true));
+                    if constexpr (rm) {
+                        if constexpr (tail != 0) {
+                            if (pass + 1 == passes) {
+                                pack_untilize_dest<tail, columns>(out_cb, 1, first_column / tail);
+                            } else {
+                                pack_untilize_dest<pass_columns, columns>(out_cb, 1, pass);
+                            }
+                        } else {
+                            pack_untilize_dest<pass_columns, columns>(out_cb, 1, pass);
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < width; ++c) {
+                            const uint32_t column = first_column + c;
+                            if constexpr (k_split > 1) {
+                                pack_tile<true>(
+                                    c, part_cb, flat_options::partial_column_place(column) * row_tiles + row);
+                            } else {
+                                pack_tile<true>(c, out_cb, row * columns + column);
+                            }
+                        }
+                    }
+                    if (k_split > 1 && done != 0 && row + 1 == rows && pass + 1 == passes) {
+                        deferred = next;
+                    } else if (next != upto || (rm && tail != 0)) {
+                        if constexpr (rm) {
+                            pack_untilize_uninit(out_cb);
+                        }
+                        if (next != upto) {
+                            decode(next, mm_out_cb);
+                        }
+                        if constexpr (rm) {
+                            untilize_init(pass + 1 == passes ? 0 : pass + 1);
+                        }
+                    }
+                    tile_regs_release();
+                }
+                if constexpr (rm) {
+                    cb_push_back(out_cb, columns);
+                }
+            }
+            cb_pop_front(h_cb, h_tiles);
+            if constexpr (!rm) {
+                cb_push_back(mm_out_cb, row_tiles * columns);
+            }
+            if constexpr (k_split > 1) {
+                if (done != 0) {
+                    reduce_sub_block(pending_rows, [&] {
+                        if constexpr (flat_options::down_writes_y) {
+                            pack_untilize_uninit(out_cb);
+                        }
+                        decode(deferred, out_cb);
+                    });
+                    reconfig_data_format<SrcOrder::Reverse>(h_cb, mx::dec_cb);
+                    pack_reconfig_data_format(part_cb);
+                    matmul_block_init<true>(h_cb, mx::dec_cb, true, pass_columns, 1, in0_block_k_tiles);
+                }
+                pending_rows = rows;
+            }
+        }
+    }
+    if constexpr (k_split > 1) {
+        if (done != 0) {
+            reduce_sub_block(pending_rows, [] {});
         }
     }
     cb_pop_front(schedule_cb, 1);
@@ -354,4 +568,11 @@ void compute_schedule() {
 
 }  // namespace
 
-void kernel_main() { compute_schedule<flat_options::y_row_major>(); }
+void kernel_main() {
+    if constexpr (mx::on) {
+        compute_schedule_mx<flat_options::y_row_major>();
+        mx::report();
+    } else {
+        compute_schedule<flat_options::y_row_major>();
+    }
+}
