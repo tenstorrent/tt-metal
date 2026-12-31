@@ -2525,8 +2525,43 @@ BITWISE_SWEEP = dict(
 
 @parametrize(**BITWISE_SWEEP)
 def test_eltwise_binary_sfpu_bitwise(formats, dest_acc, mathop, **run_kwargs):
-    # Bitwise AND/OR/XOR: exact on the full default int range.
+    # Bitwise AND/OR/XOR on the default stimuli, which are non-negative.
+    # test_eltwise_binary_sfpu_bitwise_signed sets the sign bit.
     sfpu_binary(formats, dest_acc, mathop, **run_kwargs)
+
+
+def _bitwise_signed_specs():
+    """Int32 operands of both signs over the whole range, INT32_MIN excluded.
+    A spec that asks for INT32_MIN is clamped to INT32_MIN + 1, so the range stops there.
+    """
+    bound = float(2**31 - 1)
+    return (
+        StimuliSpec(
+            distribution=DistributionKind.UNIFORM, low=-bound, high=bound, seed=0
+        ),
+        StimuliSpec(
+            distribution=DistributionKind.UNIFORM, low=-bound, high=bound, seed=1
+        ),
+    )
+
+
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=BITWISE_SWEEP["mathop"],
+    dest_acc=[DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_bitwise_signed(formats, dest_acc, mathop):
+    # Functional only: the Int32 cases of test_eltwise_binary_sfpu_bitwise build the same kernel.
+    # The stimuli are two's complement. Packed sign-magnitude, every negative lane would diverge.
+    spec_A, spec_B = _bitwise_signed_specs()
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=spec_A,
+        spec_B=spec_B,
+        twos_complement=True,
+    )
 
 
 @skip_for_quasar
@@ -2544,11 +2579,15 @@ def test_eltwise_binary_sfpu_bitwise_out_of_place(
 ):
     # Functional only: it checks which Dest lanes llk::sfpu::BinaryBitwise reads and writes.
     # In place, a lane the op fails to store can still hold the right value. Out of place it
-    # holds the output tile's own input.
+    # holds the output tile's own input. The operands have both signs.
+    spec_A, spec_B = _bitwise_signed_specs()
     sfpu_binary(
         formats,
         dest_acc,
         mathop,
+        spec_A=spec_A,
+        spec_B=spec_B,
+        twos_complement=True,
         operand_offsets=operand_offsets,
         vector_mode=vector_mode,
     )
