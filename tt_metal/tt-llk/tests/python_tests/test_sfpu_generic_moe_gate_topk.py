@@ -3,7 +3,7 @@
 """
 Generic MoE-gate top-k SFPU test.
 
-Covers tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_generic_moe_gate_topk.h
+Covers common/inc/sfpu/experimental/ckernel_sfpu_generic_moe_gate_topk.h
 and its two implementation halves (_top8.h, _top16.h):
 `_init_generic_moe_gate_topk_` / `_generic_moe_gate_topk_<normalize,
 num_selected_experts, num_total_experts, zero_tail, full_sort, generate_indices,
@@ -90,7 +90,7 @@ Configurations left uncovered
 """
 
 import torch
-from conftest import blackhole_only, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
@@ -207,7 +207,7 @@ def assert_odd_columns_untouched(
             )
 
 
-@skip_for_wormhole
+@skip_for_quasar
 @parametrize(
     num_selected_experts=[4, 8, *range(9, 17)],
     full_sort=[True, False],
@@ -220,7 +220,7 @@ def test_sfpu_generic_moe_gate_topk(
     _check_moe_gate(num_selected_experts, full_sort, normalize, zero_tail)
 
 
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[16, 32, 48, 64, 80, 112, 128, 144, 192, 240],
     num_selected_experts=[4, 8, 12, 16],
@@ -238,7 +238,7 @@ def test_sfpu_generic_moe_gate_partial_face(
     )
 
 
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[32, 64, 80],
     num_selected_experts=[4, 12],
@@ -258,7 +258,7 @@ def test_sfpu_generic_moe_gate_partial_face_negative_keys(
     )
 
 
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[80, 128, 256],
     num_selected_experts=[4, 12],
@@ -293,7 +293,7 @@ def test_sfpu_generic_moe_gate_biased_scores(
     )
 
 
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[512, 1024],
     num_selected_experts=[4, 12],
@@ -538,12 +538,18 @@ def _check_moe_gate(
         )
 
 
-@blackhole_only
-def test_sfpu_generic_moe_gate_topk_pack_formats_repeat():
+@skip_for_quasar
+@parametrize(
+    num_selected_experts=[4, 12],
+    normalize=[False, True],
+)
+def test_sfpu_generic_moe_gate_topk_pack_formats_repeat(
+    num_selected_experts, normalize
+):
     _check_moe_gate(
-        4,
+        num_selected_experts,
         full_sort=True,
-        normalize=False,
+        normalize=normalize,
         zero_tail=True,
         loop_factor=2,
     )

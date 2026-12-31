@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Driver for the generic MoE-gate top-k SFPU entry
-// (tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_generic_moe_gate_topk.h
+// (tt_llk_{blackhole,wormhole_b0}/common/inc/sfpu/experimental/ckernel_sfpu_generic_moe_gate_topk.h
 //  plus its _top8.h / _top16.h implementation halves).
 //
 // DEST contract (all offsets are the kernel's own constants, relative to the
@@ -39,7 +39,7 @@
 // `Converter::as_float` and ckernel_sfpu_recip.h for `sfpu_reciprocal`), so this
 // driver just includes the header itself. Note the recip include is spelled
 // unqualified there and the exp/recip kernels live one layer up in the metal tree
-// (hw/ckernels/blackhole/metal/llk_api/llk_sfpu/), so the tt-llk test build has to
+// (hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/llk_sfpu/), so the tt-llk test build has to
 // put that directory on the include path -- see setup_compilation_options in
 // helpers/test_config.py.
 

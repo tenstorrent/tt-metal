@@ -6,15 +6,15 @@
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
-// Blackhole-only: the MoE-gate FPU/SFPU LLKs live only in the Blackhole llk_lib.
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+// Blackhole and Wormhole B0: the MoE-gate FPU/SFPU LLKs are not ported to Quasar.
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_math_deepseek_moe_gate_eltwise_binary_api.h"  // fpu kernel which puts values into tile 0 of dest and values+bias into tile 2
 #include "experimental/llk_sfpu/llk_math_generic_moe_gate_topk_api.h"
 #endif
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 ALWI void generic_moe_gate_init(uint32_t icb0, uint32_t icb1) {
     UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));

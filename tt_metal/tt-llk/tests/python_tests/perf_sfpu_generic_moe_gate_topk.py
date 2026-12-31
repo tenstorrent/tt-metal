@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import blackhole_only
+from conftest import skip_for_quasar
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_sfpu_generic_moe_gate_topk import (
@@ -20,7 +20,7 @@ def _perf_kwargs(perf_report, run_types, loop_factor, is_perf):
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_selected_experts=[4, 8, *range(9, 17)],
     full_sort=[True, False],
@@ -48,7 +48,7 @@ def test_perf_sfpu_generic_moe_gate_topk(
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[16, 32, 48, 64, 80, 112, 128, 144, 192, 240],
     num_selected_experts=[4, 8, 12, 16],
@@ -75,7 +75,7 @@ def test_perf_sfpu_generic_moe_gate_partial_face(
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[80, 128, 256],
     num_selected_experts=[4, 12],
@@ -111,7 +111,7 @@ def test_perf_sfpu_generic_moe_gate_biased_scores(
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 @parametrize(
     num_total_experts=[512, 1024],
     num_selected_experts=[4, 12],
