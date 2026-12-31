@@ -97,8 +97,8 @@ std::string compiler_version(const std::string& gpp) {
     // A file in memory captures stdout without a pipe buffer limit. Not std::tmpfile(): it needs space in /tmp.
     // Stderr remains separate so diagnostics cannot become the compiler identity.
     const auto close_file = [](FILE* file) { std::fclose(file); };
-    const std::unique_ptr<FILE, decltype(close_file)> output(
-        fdopen(memfd_create("compiler-version", MFD_CLOEXEC), "w+"), close_file);
+    const int memfd = memfd_create("compiler-version", MFD_CLOEXEC);
+    const std::unique_ptr<FILE, decltype(close_file)> output(memfd == -1 ? nullptr : fdopen(memfd, "w+"), close_file);
     if (!output) {
         throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(errno)));
     }
