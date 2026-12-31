@@ -412,6 +412,7 @@
       step $PT $O/flat_routed_expert
       step $PT $O/routed_experts_combine $O/sparse_dispatch_2d
       step $PT $O/moe_tail $O/test_moe_head_lb.py $O/test_moe_tail_lb.py
+      step $PT tests/ttnn/integration_tests/deepseek_moe/test_experts_combine_checks.py -k "8x4"
       [ $rc -eq 0 ] && echo MOE_GATE_OK
       exit $rc
     ' 2>&1 | tee /tmp/moe_gate_ops.out
@@ -422,7 +423,7 @@
   test_group: module
   skus:
     bh_sc1_high_power:
-      timeout: 110
+      timeout: 150
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
