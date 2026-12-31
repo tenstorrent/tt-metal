@@ -1389,6 +1389,14 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
         }
     }
     const int ro_mode = ov.ro.value_or(REGION_OUTER);
+    const int t_stream = sd == -1 ? t_w : t_a;
+    const auto stagger_for = [&](const Sol& s) {
+        const Geo& g = s.geo;
+        const double win = static_cast<double>(static_cast<int64_t>(sd == -1 ? g.CN : g.CM) * s.kb * t_stream);
+        const double t_mm = static_cast<double>(g.P) * s.kb * cycles_per_tile(fidelity) / AICLK_HZ;
+        return stagger_rule(g.chunks_m * g.chunks_n, t_mm, (win / FEED_READ_BPS) + (win / FEED_MCAST_BPS));
+    };
+    bool regions_staggered = false;  // the regions were left out below and their plan had staggered senders
     if (ro_mode != 0 && sd == -1 && !ov.chunks.has_value() && (bal >= 2 || ro_mode == 2)) {
         ro = RO_REGIONS;
         const auto sol_ro = solve(0);
@@ -1401,10 +1409,15 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
             // plain plan that already is gets no such gain (measured, deepseek_v3_o_proj and kimi_k31_o_proj:
             // 239 and 185 us with the regions, 155 and 119 us without).
             const bool plain_resident = dr_req != 0 && g0.P <= DEST_RES_MAX_P;
-            ok = !plain_resident && sol.res_kt == Kt && path_ok &&
-                 geo_busiest(g1, G, sd, bal) < geo_busiest(g0, G, sd, bal) &&
+            ok = sol.res_kt == Kt && path_ok && geo_busiest(g1, G, sd, bal) < geo_busiest(g0, G, sd, bal) &&
                  bal_estimate(g1, G, sd, bal, Kt, fidelity, L, max_pkt) <
                      bal_estimate(g0, G, sd, bal, Kt, fidelity, L, max_pkt);
+            if (ok && plain_resident) {
+                // The plain plan's narrower W window alone would turn the stagger off (kimi_k3_kda_o_proj_ring: 1 %
+                // slower without it); keep what the regions' plan had.
+                regions_staggered = stagger_for(*sol_ro);
+                ok = false;
+            }
         }
         if (ok) {
             sol = *sol_ro;
@@ -1632,11 +1645,8 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
     }
     const int t_st = sd == -1 ? t_w : t_a;
     const int64_t stream_win_bytes = static_cast<int64_t>(sd == -1 ? geo.CN : geo.CM) * sol.kb * t_st;
-    const double t_mm = static_cast<double>(geo.P) * sol.kb * cycles_per_tile(fidelity) / AICLK_HZ;
-    const double t_feed =
-        static_cast<double>(stream_win_bytes) / FEED_READ_BPS + static_cast<double>(stream_win_bytes) / FEED_MCAST_BPS;
     const int C = geo.chunks_m * geo.chunks_n;
-    const bool stagger = ov.stagger.has_value() ? *ov.stagger != 0 : stagger_rule(C, t_mm, t_feed);
+    const bool stagger = ov.stagger.has_value() ? *ov.stagger != 0 : (stagger_for(sol) || regions_staggered);
     int d_stream = D_STREAM;
     while (!sol.d_stream_forced.has_value() && stagger && d_stream < D_STREAM_MAX &&
            sol.footprint + ((d_stream + 1 - D_STREAM) * stream_win_bytes) <= c.budget) {
