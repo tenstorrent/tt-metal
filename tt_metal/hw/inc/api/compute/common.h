@@ -42,7 +42,7 @@ extern uint32_t crta_count;
  *
  * | Argument       | Description                                                             | Type     | Valid Range | Required |
  * |----------------|-------------------------------------------------------------------------|----------|-------------|----------|
- * | arg_idx        | Unique Runtime argument index                                           | uint32_t | 0 to 341    | True     |
+ * | arg_idx        | Unique Runtime argument index                                           | int      | 0 to N - 1, where N is the number of values passed to SetRuntimeArgs() for this core | True     |
  */
 // clang-format on
 static FORCE_INLINE uint32_t get_arg_addr(int arg_idx) {
@@ -61,7 +61,7 @@ static FORCE_INLINE uint32_t get_arg_addr(int arg_idx) {
  *
  * | Argument       | Description                                                             | Type     | Valid Range | Required |
  * |----------------|-------------------------------------------------------------------------|----------|-------------|----------|
- * | arg_idx        | Common Runtime argument index                                           | uint32_t | 0 to 341    | True     |
+ * | arg_idx        | Common Runtime argument index                                           | int      | 0 to N - 1, where N is the number of values passed to SetCommonRuntimeArgs() | True     |
  */
 // clang-format on
 static FORCE_INLINE uint32_t get_common_arg_addr(int arg_idx) {
@@ -80,7 +80,7 @@ static FORCE_INLINE uint32_t get_common_arg_addr(int arg_idx) {
  *
  * | Argument              | Description                                    | Type                  | Valid Range | Required |
  * |-----------------------|------------------------------------------------|-----------------------|-------------|----------|
- * | arg_idx               | Unique Runtime argument index                  | uint32_t              | 0 to 341    | True     |
+ * | arg_idx               | Unique Runtime argument index                  | int                   | 0 to N - 1, where N is the number of values passed to SetRuntimeArgs() for this core | True     |
  * | T (template argument) | Data type of the returned argument             | Any 4-byte sized type | N/A         | True     |
  */
 // clang-format on
@@ -100,7 +100,7 @@ FORCE_INLINE T get_arg_val(int arg_idx) {
  *
  * | Argument              | Description                                    | Type                  | Valid Range | Required |
  * |-----------------------|------------------------------------------------|-----------------------|-------------|----------|
- * | arg_idx               | Common Runtime argument index                  | uint32_t              | 0 to 341    | True     |
+ * | arg_idx               | Common Runtime argument index                  | int                   | 0 to N - 1, where N is the number of values passed to SetCommonRuntimeArgs() | True     |
  * | T (template argument) | Data type of the returned argument             | Any 4-byte sized type | N/A         | True     |
  */
 // clang-format on
