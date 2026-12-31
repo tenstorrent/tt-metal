@@ -176,8 +176,10 @@ def test_http_transfer_service_client_migrate_fencing():
             (202, b'{"settled": true}', True),
             (500, b'{"settled":\nfalse}', False),
             (500, b'{"settled":\tfalse}', False),
+            (500, b'{"status": "FAILED"}', True),
+            (500, b"boom", False),
             (400, b'{"detail": {"settled": false}}', True),
-            (500, b"boom", True),
+            (400, b"bad request", True),
         ]
         for idx, (status_code, body, expected_settled) in enumerate(cases, start=1):
             response_cfg["status"] = status_code

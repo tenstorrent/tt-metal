@@ -6,17 +6,19 @@
 
 from __future__ import annotations
 
+import gc
 import http.client
 import json
-import math
 import socket
 import threading
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Tuple
 
 import pytest
 import torch
 import ttnn
+from grpo_weight_table_helpers import reassemble_slot_tensors_from_table
 
 import ttml
 from ttml.trainers.grpo_trainer.remote_rollout import disaggregated_weight_bridge as bridge
@@ -42,70 +44,6 @@ def _make_bf16_tensor(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     return dev_tensor, host
-
-
-def _reassemble_slot_tensors_from_table(
-    table: Any,
-    slot_pad: Dict[str, ttnn.Tensor],
-    *,
-    slot: int,
-    num_banks: int,
-) -> Dict[str, torch.Tensor]:
-    tile_bytes = weight_table.BF16_TILE_BYTES
-
-    tensor_info: Dict[str, Tuple[int, Tuple[int, ...], Tuple[int, ...], int, bytearray, list[bool]]] = {}
-    ranges: list[Tuple[int, int, int, str]] = []
-    for key in sorted(slot_pad.keys()):
-        chip0 = ttnn.get_device_tensors(slot_pad[key])[0]
-        base = int(chip0.buffer_address())
-        logical = tuple(int(d) for d in chip0.shape)
-        padded = tuple(int(d) for d in chip0.padded_shape)
-        num_tiles = math.prod(padded) // (weight_table.TILE_HEIGHT * weight_table.TILE_WIDTH)
-        buf = bytearray(num_tiles * tile_bytes)
-        seen = [False] * num_tiles
-        tensor_info[key] = (base, logical, padded, num_tiles, buf, seen)
-        for bank in range(min(num_banks, num_tiles)):
-            tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
-            ranges.append((bank, base, base + tiles_on_bank * tile_bytes, key))
-
-    for cfg_id in range(table.num_configs()):
-        cfg = table.config(cfg_id)
-        for pos in range(cfg.max_sequence_length):
-            loc = table.lookup(layer=0, position=pos, slot=slot, config_id=cfg_id)
-            raw = table.read_device_chunk(layer=0, position=pos, slot=slot, config_id=cfg_id)
-            assert len(raw) == cfg.chunk_size_bytes == loc.size_bytes
-            bank = int(loc.noc_addr) >> 32
-            offset = int(loc.noc_addr) & 0xFFFFFFFF
-
-            matched_key = None
-            for r_bank, r_start, r_end, r_key in ranges:
-                if r_bank == bank and r_start <= offset and offset + len(raw) <= r_end:
-                    matched_key = r_key
-                    break
-            assert matched_key is not None, f"chunk (bank={bank}, offset=0x{offset:x}, len={len(raw)}) outside all pads"
-
-            base, _, _, _, buf, seen = tensor_info[matched_key]
-            assert (offset - base) % tile_bytes == 0
-            k0 = (offset - base) // tile_bytes
-            n_chunk_tiles = len(raw) // tile_bytes
-            for i in range(n_chunk_tiles):
-                tile_idx = bank + (k0 + i) * num_banks
-                assert not seen[tile_idx], f"{matched_key}: tile {tile_idx} visited twice"
-                seen[tile_idx] = True
-                buf[tile_idx * tile_bytes : (tile_idx + 1) * tile_bytes] = raw[i * tile_bytes : (i + 1) * tile_bytes]
-
-    out: Dict[str, torch.Tensor] = {}
-    for key, (_, logical, padded, _, buf, seen) in tensor_info.items():
-        assert all(seen), f"{key}: missing {seen.count(False)} tiles from readback"
-        raw_bf16 = torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16)
-        lead = padded[:-2]
-        ht, wt = padded[-2] // weight_table.TILE_HEIGHT, padded[-1] // weight_table.TILE_WIDTH
-        tiles = raw_bf16.reshape(*lead, ht, wt, 2, 2, 16, 16)
-        perm = (*range(len(lead)), len(lead), len(lead) + 2, len(lead) + 4, len(lead) + 1, len(lead) + 3, len(lead) + 5)
-        full = tiles.permute(*perm).reshape(padded)
-        slices = tuple(slice(0, d) for d in logical)
-        out[key] = full[slices].clone()
-    return out
 
 
 def _serve_http(handler_cls: type[BaseHTTPRequestHandler]):
@@ -201,6 +139,52 @@ def test_wait_for_transfer_service_retries_parses_and_validates(expect_error):
         thread.join(timeout=5.0)
 
 
+def test_http_transfer_service_client_wait_settled_errors(expect_error):
+    # Malformed URL must fail immediately instead of spinning for timeout_s=30s.
+    bad_client = bridge.HttpTransferServiceClient("http://127.0.0.1:badport")
+    with expect_error((ValueError, http.client.InvalidURL), "port"):
+        bad_client.wait_settled(1, timeout_s=30.0, poll_interval_s=0.01)
+
+    mode = {"val": "404"}
+
+    class _StatusHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if mode["val"] == "404":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if mode["val"] == "405":
+                self.send_response(405)
+                self.end_headers()
+                return
+            body = json.dumps({"status": "SUCCESSFUL", "settled": True, "migrationId": 999}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv, thread, base_url = _serve_http(_StatusHandler)
+    try:
+        client = bridge.HttpTransferServiceClient(base_url)
+        with expect_error(RuntimeError, "HTTP 404"):
+            client.wait_settled(42, timeout_s=5.0, poll_interval_s=0.01)
+
+        mode["val"] = "405"
+        with expect_error(RuntimeError, "HTTP 405"):
+            client.wait_settled(42, timeout_s=5.0, poll_interval_s=0.01)
+
+        # Mismatched migrationId in 200 payload must not falsely report settled.
+        mode["val"] = "wrong_id"
+        assert client.wait_settled(42, timeout_s=0.05, poll_interval_s=0.01) is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
 def test_disaggregated_weight_sender_copies_into_device_pads_and_migrates(monkeypatch, tmp_path, expect_error):
     device = _device()
     template = {
@@ -275,6 +259,8 @@ def test_disaggregated_weight_sender_copies_into_device_pads_and_migrates(monkey
             pb_path=pb_path,
         )
         assert sender.host_name == "trainer-0"
+        assert sender.transfer_url == base_url
+        assert sender.http_timeout_s == 120.0
         assert sender.wait_ready(timeout_s=5.0) == {"status": "healthy"}
         events.clear()
 
@@ -300,7 +286,7 @@ def test_disaggregated_weight_sender_copies_into_device_pads_and_migrates(monkey
         assert payload["migration_id"] == stats.migration_id
 
         restored = ttnn.experimental.disaggregation.import_from_protobuf_file(pb_path)
-        readback1 = _reassemble_slot_tensors_from_table(
+        readback1 = reassemble_slot_tensors_from_table(
             restored,
             sender.send_pads,
             slot=0,
@@ -312,7 +298,7 @@ def test_disaggregated_weight_sender_copies_into_device_pads_and_migrates(monkey
         stats2 = sender.send_weights({"layer0.w": step2_w0, "layer1.w": step2_w1}, dst_slot=0)
         assert stats2.migration_id > stats.migration_id
         assert captured_payloads[1]["dst_slot"] == 0
-        readback2 = _reassemble_slot_tensors_from_table(
+        readback2 = reassemble_slot_tensors_from_table(
             restored,
             sender.send_pads,
             slot=0,
@@ -348,9 +334,10 @@ def test_disaggregated_weight_sender_copies_into_device_pads_and_migrates(monkey
         thread.join(timeout=5.0)
 
 
-def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, expect_error):
+def test_disaggregated_weight_sender_validation_cleanup_and_errors(monkeypatch, tmp_path, expect_error):
     device = _device()
     w, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=401)
+    w_b, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=403)
     bad_shape, _ = _make_bf16_tensor(device, (1, 1, 32, 64), seed=402)
     fp32 = ttnn.from_torch(
         torch.zeros((1, 1, 32, 32), dtype=torch.float32),
@@ -360,7 +347,45 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    # Bad max_chunk_bytes fails during build_weight_chunk_table and cleans up allocated pads.
+    # Reject passing both transfer_client and transfer_url / http_timeout_s.
+    explicit_client = bridge.HttpTransferServiceClient("http://127.0.0.1:1/", http_timeout_s=45.0)
+    with expect_error(ValueError, "not both"):
+        bridge.DisaggregatedWeightSender(
+            mesh_device=device,
+            template_weights={"w": w},
+            transfer_url="http://127.0.0.1:2",
+            transfer_client=explicit_client,
+            pb_path=str(tmp_path / "both.pb"),
+        )
+    with expect_error(ValueError, "http_timeout_s"):
+        bridge.DisaggregatedWeightSender(
+            mesh_device=device,
+            template_weights={"w": w},
+            transfer_client=explicit_client,
+            http_timeout_s=10.0,
+            pb_path=str(tmp_path / "both_timeout.pb"),
+        )
+    sender_from_client = bridge.DisaggregatedWeightSender(
+        mesh_device=device,
+        template_weights={"w": w},
+        transfer_client=explicit_client,
+        pb_path=str(tmp_path / "from_client.pb"),
+    )
+    try:
+        assert sender_from_client.transfer_url == "http://127.0.0.1:1"
+        assert sender_from_client.http_timeout_s == 45.0
+    finally:
+        sender_from_client.close()
+
+    # Bad max_chunk_bytes fails during build_weight_chunk_table and deallocates allocated pads.
+    deallocated: List[Any] = []
+    orig_deallocate = ttnn.deallocate
+
+    def _recording_deallocate(t, *args, **kwargs):
+        deallocated.append(t)
+        return orig_deallocate(t, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "deallocate", _recording_deallocate)
     with expect_error(ValueError, "positive multiple of 2048"):
         bridge.DisaggregatedWeightSender(
             mesh_device=device,
@@ -369,6 +394,8 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
             max_chunk_bytes=1024,
             pb_path=str(tmp_path / "never.pb"),
         )
+    assert len(deallocated) == 1
+    monkeypatch.setattr(ttnn, "deallocate", orig_deallocate)
 
     mode = {"val": "failed_json"}
 
@@ -376,22 +403,48 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            mid = payload["migration_id"]
             if mode["val"] == "failed_json":
                 body = json.dumps({"status": "FAILED", "reason": "peer down"}).encode("utf-8")
                 code = 200
+            elif mode["val"] == "cancelled_json":
+                body = json.dumps({"status": "CANCELLED", "migrationId": mid}).encode("utf-8")
+                code = 200
+            elif mode["val"] == "http_500_failed":
+                body = json.dumps({"status": "FAILED", "reason": "bad slot"}).encode("utf-8")
+                code = 500
+            elif mode["val"] == "http_400_plain":
+                body = b"bad request"
+                code = 400
+            elif mode["val"] == "http_422_json":
+                body = json.dumps({"error": "invalid payload"}).encode("utf-8")
+                code = 422
+            elif mode["val"] == "http_400_unsettled":
+                body = json.dumps({"settled": False, "error": "still running"}).encode("utf-8")
+                code = 400
+            elif mode["val"] == "http_500_unsettled":
+                body = json.dumps({"status": "FAILED", "settled": False}).encode("utf-8")
+                code = 500
+            elif mode["val"] == "http_503_empty_json":
+                body = b"{}"
+                code = 503
             elif mode["val"] == "invalid_json":
                 body = b"not-json{"
                 code = 200
             elif mode["val"] == "non_dict":
                 body = b'["ok"]'
                 code = 200
+            elif mode["val"] == "in_progress":
+                body = json.dumps({"status": "IN_PROGRESS", "migrationId": mid}).encode("utf-8")
+                code = 200
+            elif mode["val"] == "http_202":
+                body = json.dumps({"status": "ACCEPTED", "migrationId": mid}).encode("utf-8")
+                code = 202
             elif mode["val"] == "unsettled":
                 body = json.dumps({"status": "SUCCESSFUL", "settled": False}).encode("utf-8")
                 code = 200
             elif mode["val"] == "bad_migration_id":
-                body = json.dumps(
-                    {"status": "SUCCESSFUL", "settled": True, "migrationId": payload["migration_id"] + 99}
-                ).encode("utf-8")
+                body = json.dumps({"status": "SUCCESSFUL", "settled": True, "migrationId": mid + 99}).encode("utf-8")
                 code = 200
             else:
                 body = b"boom"
@@ -406,6 +459,7 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
 
     srv, thread, base_url = _serve_http(_ErrHandler)
     sender = None
+    sender_two_keys = None
     try:
         sender = bridge.DisaggregatedWeightSender(
             mesh_device=device,
@@ -426,31 +480,78 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
             sender.send_weights({"w": bad_shape}, dst_slot=0)
         assert sender._seq == 0
 
-        with expect_error(RuntimeError, "peer down"):
-            sender.send_weights({"w": w}, dst_slot=0)
+        # Device ownership check in _copy_to_pads rejects wrong-device key #2 before any ttnn.copy runs.
+        sender_two_keys = bridge.DisaggregatedWeightSender(
+            mesh_device=device,
+            template_weights={"a": w, "b": w_b},
+            transfer_url=base_url,
+            pb_path=str(tmp_path / "train_two.pb"),
+        )
 
-        mode["val"] = "invalid_json"
-        with expect_error(RuntimeError, "invalid JSON"):
-            sender.send_weights({"w": w}, dst_slot=0)
+        class _WrongDev:
+            def id(self):
+                return device.id() + 999
 
-        mode["val"] = "non_dict"
-        with expect_error(RuntimeError, "non-object JSON"):
-            sender.send_weights({"w": w}, dst_slot=0)
+        class _WrongDevTensorProxy:
+            def __init__(self, inner):
+                self._inner = inner
 
-        mode["val"] = "bad_migration_id"
-        with expect_error(RuntimeError, "migrationId"):
-            sender.send_weights({"w": w}, dst_slot=0)
+            def device(self):
+                return _WrongDev()
 
-        mode["val"] = "http_500"
-        with expect_error(RuntimeError, "HTTP 500"):
-            sender.send_weights({"w": w}, dst_slot=0)
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        copies: List[str] = []
+        orig_copy = ttnn.copy
+        monkeypatch.setattr(ttnn, "copy", lambda *a, **kw: (copies.append("copy"), orig_copy(*a, **kw))[1])
+        with expect_error(ValueError, "resides on device"):
+            sender_two_keys.send_weights({"a": w, "b": _WrongDevTensorProxy(w_b)}, dst_slot=0)
+        assert copies == []
+        monkeypatch.setattr(ttnn, "copy", orig_copy)
+
+        # Responses that prove the migration settled clear the fence automatically.
+        for settled_mode, expected_msg in (
+            ("failed_json", "peer down"),
+            ("cancelled_json", "CANCELLED"),
+            ("http_500_failed", "HTTP 500"),
+            ("http_400_plain", "HTTP 400"),
+            ("http_422_json", "HTTP 422"),
+        ):
+            mode["val"] = settled_mode
+            with expect_error(bridge.TransferMigrationError, expected_msg):
+                sender.send_weights({"w": w}, dst_slot=0)
+            assert sender.unsettled_migration_id is None, settled_mode
+            assert bridge.retained_unsettled_migration_ids() == (), settled_mode
+
+        # Ambiguous / unsettled responses fail closed and engage the fence + pad retention registry.
+        for fenced_mode, expected_msg in (
+            ("invalid_json", "invalid JSON"),
+            ("non_dict", "non-object JSON"),
+            ("bad_migration_id", "migrationId"),
+            ("http_500", "HTTP 500"),
+            ("http_500_unsettled", "HTTP 500"),
+            ("http_400_unsettled", "HTTP 400"),
+            ("http_503_empty_json", "HTTP 503"),
+            ("in_progress", "IN_PROGRESS"),
+            ("http_202", "HTTP 202"),
+        ):
+            mode["val"] = fenced_mode
+            with expect_error(bridge.TransferMigrationError, expected_msg):
+                sender.send_weights({"w": w}, dst_slot=0)
+            assert sender.unsettled_migration_id is not None, fenced_mode
+            assert sender.unsettled_migration_id in bridge.retained_unsettled_migration_ids(), fenced_mode
+            sender.abandon_unsettled_migration(confirmed_stopped=True)
+            assert sender.unsettled_migration_id is None
+            assert bridge.retained_unsettled_migration_ids() == ()
 
         mode["val"] = "unsettled"
-        with expect_error(RuntimeError, "settled=False"):
+        with expect_error(bridge.TransferMigrationError, "settled=False"):
             sender.send_weights({"w": w}, dst_slot=0)
 
         # Unsettled migration fences the publish pad against overwrite and premature close().
         assert sender.unsettled_migration_id is not None
+        assert sender.unsettled_migration_id in bridge.retained_unsettled_migration_ids()
         with expect_error(RuntimeError, "unsettled"):
             sender.send_weights({"w": w}, dst_slot=0)
         sender.close()
@@ -459,6 +560,7 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
             sender.abandon_unsettled_migration()
         sender.abandon_unsettled_migration(confirmed_stopped=True)
         assert sender.unsettled_migration_id is None
+        assert bridge.retained_unsettled_migration_ids() == ()
         sender.close()
         assert sender.send_pads == {}
     finally:
@@ -466,9 +568,82 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
             if sender.unsettled_migration_id is not None:
                 sender.abandon_unsettled_migration(confirmed_stopped=True)
             sender.close()
+        if sender_two_keys is not None:
+            sender_two_keys.close()
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
+
+
+def test_disaggregated_weight_sender_close_retains_pads_after_gc_until_released(monkeypatch, tmp_path, expect_error):
+    """Unwinding out of try/finally: sender.close() with an unsettled migration keeps pad DRAM pinned."""
+    device = _device()
+    w1, exp1 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=447)
+
+    class _UnsettledClient:
+        def wait_ready(self, timeout_s: float = 120.0) -> dict:
+            return {"status": "ok"}
+
+        def migrate(self, **kwargs) -> dict:
+            raise bridge.TransferMigrationError("still reading pads", settled=False)
+
+        def wait_settled(self, migration_id: int, *, timeout_s: float = 30.0, poll_interval_s: float = 0.25) -> bool:
+            return False
+
+    deallocated: List[Any] = []
+    orig_deallocate = ttnn.deallocate
+
+    def _recording_deallocate(t, *args, **kwargs):
+        deallocated.append(t)
+        return orig_deallocate(t, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "deallocate", _recording_deallocate)
+
+    captured: Dict[str, Any] = {}
+
+    def _run_in_inner_scope() -> None:
+        sender = bridge.DisaggregatedWeightSender(
+            mesh_device=device,
+            template_weights={"w": w1},
+            transfer_client=_UnsettledClient(),
+            pb_path=str(tmp_path / "gc_retain.pb"),
+        )
+        captured["sender_ref"] = weakref.ref(sender)
+        captured["pad_addr"] = int(ttnn.get_device_tensors(sender.send_pads["w"])[0].buffer_address())
+        try:
+            with expect_error(bridge.TransferMigrationError, "still reading pads"):
+                sender.send_weights({"w": w1}, dst_slot=0)
+            captured["migration_id"] = sender.unsettled_migration_id
+        finally:
+            sender.close()
+
+    try:
+        _run_in_inner_scope()
+        gc.collect()
+
+        mid = captured["migration_id"]
+        assert mid is not None
+        assert captured["sender_ref"]() is None
+        assert deallocated == []
+        assert mid in bridge.retained_unsettled_migration_ids()
+
+        retained_entries = [pads for (_, m), (_, pads) in bridge._RETAINED_UNSETTLED_PADS.items() if m == mid]
+        assert len(retained_entries) == 1
+        retained_pad = retained_entries[0]["w"]
+        assert int(ttnn.get_device_tensors(retained_pad)[0].buffer_address()) == captured["pad_addr"]
+        assert torch.equal(ttnn.to_torch(retained_pad), exp1)
+        del retained_entries, retained_pad
+
+        with expect_error(ValueError, "confirmed_stopped=True"):
+            bridge.release_retained_unsettled_pads(mid)
+
+        released = bridge.release_retained_unsettled_pads(mid, confirmed_stopped=True)
+        assert released == 1
+        assert len(deallocated) == 1
+        assert mid not in bridge.retained_unsettled_migration_ids()
+    finally:
+        if bridge.retained_unsettled_migration_ids():
+            bridge.release_retained_unsettled_pads(confirmed_stopped=True)
 
 
 def test_disaggregated_weight_sender_connection_refused_does_not_fence(tmp_path, expect_error):
@@ -650,6 +825,26 @@ def test_disaggregated_weight_receiver_single_slot_default_validation_and_close(
             pb_path=str(tmp_path / "multi_submesh.pb"),
         )
 
+    # Bad max_chunk_bytes during build_weight_chunk_table deallocates every allocated receiver slot pad.
+    deallocated: List[Any] = []
+    orig_deallocate = ttnn.deallocate
+
+    def _recording_deallocate(t, *args, **kwargs):
+        deallocated.append(t)
+        return orig_deallocate(t, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "deallocate", _recording_deallocate)
+    with expect_error(ValueError, "positive multiple of 2048"):
+        bridge.DisaggregatedWeightReceiver(
+            submeshes=[device],
+            manifest=manifest,
+            max_chunk_bytes=1024,
+            num_slots=2,
+            pb_path=str(tmp_path / "bad_chunk.pb"),
+        )
+    assert len(deallocated) == 2
+    monkeypatch.setattr(ttnn, "deallocate", orig_deallocate)
+
     pb_path = str(tmp_path / "rollout_1slot.pb")
     receiver = bridge.DisaggregatedWeightReceiver(
         submeshes=[device],
@@ -673,7 +868,7 @@ def test_disaggregated_weight_receiver_single_slot_default_validation_and_close(
         ttnn.copy(src_s0, receiver.slot_pads[0]["w"][0])
         ttnn.synchronize_device(device)
 
-        reconstructed = _reassemble_slot_tensors_from_table(
+        reconstructed = reassemble_slot_tensors_from_table(
             receiver.table,
             {"w": receiver.slot_pads[0]["w"][0]},
             slot=0,
@@ -756,7 +951,7 @@ def test_disaggregated_weight_bridge_rejects_multi_device_meshes(fresh_device_me
 
 
 def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(tmp_path, expect_error):
-    """Non-HTTP TransferServiceClient injection works and mesh_id_override defaults to None."""
+    """Non-HTTP TransferServiceClient injection works and mesh_id_override defaults to None (real FabricNodeId)."""
     import inspect
 
     assert inspect.signature(bridge.DisaggregatedWeightSender.__init__).parameters["mesh_id_override"].default is None
@@ -765,7 +960,7 @@ def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(
     class _FakeTransferClient:
         def __init__(self) -> None:
             self.calls: list[dict] = []
-            self.fail_unsettled = False
+            self.fail_mode: str = ""
             self.settled_now = False
 
         def wait_ready(self, timeout_s: float = 120.0) -> dict:
@@ -773,8 +968,10 @@ def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(
 
         def migrate(self, **kwargs) -> dict:
             self.calls.append(kwargs)
-            if self.fail_unsettled:
+            if self.fail_mode == "unsettled":
                 raise bridge.TransferMigrationError("in-flight error", settled=False)
+            if self.fail_mode == "unexpected":
+                raise RuntimeError("unexpected non-TransferMigrationError crash")
             return {"status": "SUCCESSFUL", "migrationId": kwargs["migration_id"]}
 
         def wait_settled(self, migration_id: int, *, timeout_s: float = 30.0, poll_interval_s: float = 0.25) -> bool:
@@ -782,6 +979,7 @@ def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(
 
     device = _device()
     src, _ = _make_bf16_tensor(device, (1, 1, 32, 64), seed=701)
+    manifest = weight_table.extract_weight_manifest({"w": src})
     client = _FakeTransferClient()
     sender = bridge.DisaggregatedWeightSender(
         mesh_device=device,
@@ -789,19 +987,56 @@ def test_disaggregated_weight_sender_custom_transfer_client_and_default_mesh_id(
         transfer_client=client,
         pb_path=str(tmp_path / "custom_client.pb"),
     )
+    receiver = bridge.DisaggregatedWeightReceiver(
+        submeshes=[device],
+        manifest=manifest,
+        pb_path=str(tmp_path / "default_mesh_id_recv.pb"),
+    )
     try:
+        assert sender.transfer_url is None
+        assert sender.http_timeout_s is None
+
+        # Default mesh_id_override=None preserves the device's real FabricNodeId on both tables.
+        expected_node = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 0))
+        assert sender.table.get_host(expected_node) == "trainer-0"
+        sender_loc = sender.table.lookup(layer=0, position=0, slot=0, config_id=0)
+        assert list(sender.table.get_device_group(sender_loc.device_group_index).fabric_node_ids) == [expected_node]
+
+        assert receiver.table.get_host(expected_node) == "rollout-0"
+        recv_loc = receiver.table.lookup(layer=0, position=0, slot=0, config_id=0)
+        assert list(receiver.table.get_device_group(recv_loc.device_group_index).fabric_node_ids) == [expected_node]
+
         assert sender.wait_ready() == {"status": "ok"}
         stats = sender.send_weights({"w": src}, dst_slot=0)
         assert len(client.calls) == 1
         assert stats.response["status"] == "SUCCESSFUL"
 
-        client.fail_unsettled = True
+        client.fail_mode = "unsettled"
         with expect_error(bridge.TransferMigrationError, "in-flight error"):
             sender.send_weights({"w": src}, dst_slot=0)
         assert sender.unsettled_migration_id is not None
+        assert sender.unsettled_migration_id in bridge.retained_unsettled_migration_ids()
         assert sender.wait_settled(timeout_s=0.0, poll_interval_s=0.0) is False
         client.settled_now = True
         assert sender.wait_settled(timeout_s=0.0, poll_interval_s=0.0) is True
         assert sender.unsettled_migration_id is None
+        assert bridge.retained_unsettled_migration_ids() == ()
+
+        # Non-TransferMigrationError exceptions hit the conservative BaseException fence.
+        client.fail_mode = "unexpected"
+        client.settled_now = False
+        with expect_error(RuntimeError, "unexpected non-TransferMigrationError crash"):
+            sender.send_weights({"w": src}, dst_slot=0)
+        assert sender.unsettled_migration_id is not None
+        assert sender.unsettled_migration_id in bridge.retained_unsettled_migration_ids()
+        with expect_error(RuntimeError, "unsettled"):
+            sender.send_weights({"w": src}, dst_slot=0)
+        client.settled_now = True
+        assert sender.wait_settled(timeout_s=0.0, poll_interval_s=0.0) is True
+        assert sender.unsettled_migration_id is None
+        assert bridge.retained_unsettled_migration_ids() == ()
     finally:
+        if sender.unsettled_migration_id is not None:
+            sender.abandon_unsettled_migration(confirmed_stopped=True)
         sender.close()
+        receiver.close()
