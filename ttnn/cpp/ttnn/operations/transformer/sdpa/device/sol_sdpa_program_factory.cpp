@@ -633,6 +633,13 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         return std::max(alpha_slots * kSolBlockTiles, tt::div_up(mg_slots, s2b_slots));
     };
 
+    // Lossless Blackhole (fp32 DEST, exact exp, HiFi matmul) fuses exact groups: S - m_old is formed in DEST by an
+    // extra matmul k-step against -1 column tiles, one per DEST column of a 2-row unit (cb_col_identity tiles 1..n).
+    const bool fuse_exact = mesh_device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en && !exp_approx_mode &&
+                            math_fidelity != MathFidelity::LoFi &&
+                            args.program_config.matmul_math_fidelity.value_or(MathFidelity::HiFi2) != MathFidelity::LoFi;
+    const uint32_t neg_identity_tiles = fuse_exact ? (4u * (dst_full_sync_en ? 2u : 1u)) / kSolBlockTiles : 0u;
+
     const auto lay_out_cbs = [&](uint32_t slots,
                                  uint32_t pg_slots,
                                  uint32_t mg_slots,
@@ -671,7 +678,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.exp_max_diff = tile_cb(exp_diff_cap, bf16_tile_size, bf16_df);
         l.out = tile_cb(DHt, out_tile_size, out_df);
         l.identity_scale_in = tile_cb(1u, bf16_tile_size, bf16_df);
-        l.col_identity = tile_cb(1u, bf16_tile_size, bf16_df);
+        l.col_identity = tile_cb(1u + neg_identity_tiles, bf16_tile_size, bf16_df);
         l.recip_scratch = tile_cb(1u, bf16_tile_size, bf16_df);
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
@@ -1202,6 +1209,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"exp_diff_cap", exp_diff_cap},
         {"scale_fp32", scale_packed},
         {"identity_scalar_packed", packed_identity_scalar},
+        {"neg_identity_tiles", neg_identity_tiles},
         {"logical_n", has_logical_n_tensor ? 0u : static_cast<uint32_t>(args.logical_n)},
         {"has_logical_n_tensor", has_logical_n_tensor ? 1u : 0u},
         {"has_exact_block_mask", has_exact_block_mask ? 1u : 0u},

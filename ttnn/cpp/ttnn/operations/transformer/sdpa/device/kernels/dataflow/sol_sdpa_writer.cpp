@@ -122,10 +122,15 @@ void kernel_main() {
         logical_n = raw_n > max_n ? max_n : raw_n;
     }
 
-    // 1. Constant tiles for compute: cb_col_identity, cb_identity_scale_in, cb_q_avg_row.
+    // 1. Constant tiles for compute: cb_col_identity (+1 column, then neg_identity_tiles -1 columns for the fused
+    //    exact -m injection), cb_identity_scale_in, cb_q_avg_row.
     {
-        fill_tile_zeros<get_tile_size(cb_col_identity)>(noc, cb_col_identity, 0);
-        generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+        constexpr uint32_t neg_identity_tiles = get_named_compile_time_arg_val("neg_identity_tiles");
+        for (uint32_t t = 0; t <= neg_identity_tiles; ++t) {
+            fill_tile_zeros<get_tile_size(cb_col_identity)>(noc, cb_col_identity, 0);
+            generate_bcast_col_scalar(
+                CircularBuffer(cb_col_identity), t == 0 ? identity_scalar_packed : (identity_scalar_packed ^ 0x80008000u));
+        }
     }
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
