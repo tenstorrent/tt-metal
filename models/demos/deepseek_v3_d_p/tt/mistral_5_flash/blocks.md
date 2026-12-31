@@ -307,16 +307,21 @@ following private artifacts from `M5_DSA_TRACE` for all 12 DSA layers.
 
 ## Roofline and capacity
 
-Each stage owns six DSA and 20 GDP layers. Two 1M slots cost 68.32 MiB
-per bank including padding. F4 adds 33.90 MiB once for token scratch. The
-[per-bank calculation](kv_layout.py) rounds each state type to whole pages.
+Each 4×4 stage owns six DSA and 20 GDP layers. One 1M user costs about
+34.16 MiB per DRAM bank. Only F4 reserves a private KV slot (33.90 MiB per bank).
+The defaults allocate 78 KV slots, using 2,138.91 MiB for scaled FP8 main KV and
+505.02 MiB for BFP8_B index KV per bank. The [layout](kv_layout.py) rounds each
+slab to whole pages. All figures below are MiB per bank, including padding.
 
-For each stage, add allocated state back to free space after trace capture and
-subtract the desired reserve. Use the tighter stage budget. At 64 slots the layout requires
-2,186.31 MiB per bank in F1 and 2,220.21 MiB in F4 for user state and scratch.
-These figures exclude weights, shared workspaces and traces. Verify allocation,
-last-slot retirement and reuse on both stages before increasing the slot limit.
+| Mode | Users | FP32 carry | BF16 history | Total state and scratch | Free after capture, stage 0 / 1 | Largest free block, stage 0 / 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| F1 | 78 | 18.28 | 2.36 | 2,664.56 | 156.4 / 244.4 | 153.9 / 243.6 |
+| F4 | 77 | 18.05 | 2.33 | 2,664.30 | 139.2 / 227.2 | 129.0 / 220.8 |
+
+Stage 0 sets both limits. Adding one user would leave about 122 MiB per bank
+in F1 or 105 MiB in F4, below the 128 MiB budget for free space. Recheck both stages after
+trace capture, full-depth retirement and slot reuse before increasing capacity.
 
 For a full host address audit run
 `M5_FULL_TABLE=1 python -m pytest "$pkg/tests/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table" -k full`.
-Both widths use all 64 slots at 1M. The smaller table case runs with the ordinary host tests.
+The audit covers every user at 1M for both widths. The ordinary host tests use a smaller table.
