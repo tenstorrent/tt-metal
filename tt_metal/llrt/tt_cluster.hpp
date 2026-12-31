@@ -11,9 +11,14 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -428,9 +433,18 @@ public:
     // Drops this process's power vote (GDDR, Tensix, L2CPU) and AICLK on its PCIe chips; other processes' votes still
     // count. Put the Tensix cores in reset first: a read of a gated tile hangs the NoC. Silicon only.
     void release_device_power();
-    // Undoes release_device_power(): claims power, waits for DRAM training, raises AICLK. No-op unless released.
+    // Undoes release_device_power(): cancels a scheduled release first, then claims power, waits for DRAM training and
+    // raises AICLK. No-op unless released.
     void claim_device_power();
     bool is_device_power_released() const { return device_power_released_; }
+    // Calls release_device_power() after `delay_ms` on a background thread, unless claim_device_power() or another
+    // schedule cancels it first; at once on this thread for 0. The hook set by set_power_release_hook() runs first,
+    // under the same lock, and can skip the release by returning false.
+    void schedule_device_power_release(uint32_t delay_ms);
+    // Cancels a scheduled release and waits for its thread.
+    void cancel_device_power_release();
+    // Sets the hook run before a scheduled release. Passing an empty hook clears it only if `owner` set it.
+    void set_power_release_hook(const void* owner, std::function<bool()> hook);
 
     const std::unordered_map<tt::tt_metal::CoreCoord, EthRouterMode>& get_eth_routing_info(ChipId chip_id) const {
         return this->device_eth_routing_info_.at(chip_id);
@@ -449,7 +463,16 @@ private:
     // Apply the TT_METAL_TDP_LIMIT_WATTS override to every local ASIC. No-op when it is unset.
     void apply_tdp_limit_override();
     // Here, not in MetalContext: the cluster outlives contexts, and the next one to open a device must claim power.
-    bool device_power_released_ = false;
+    std::atomic<bool> device_power_released_ = false;
+    // A scheduled release: the thread waits on the condition variable for the deadline or a cancel, then runs the hook
+    // and the release under the mutex.
+    void run_power_release_locked();
+    std::mutex power_release_mutex_;
+    std::condition_variable power_release_cv_;
+    std::thread power_release_thread_;
+    bool power_release_cancelled_ = false;
+    const void* power_release_hook_owner_ = nullptr;
+    std::function<bool()> power_release_hook_;
 
     void get_metal_desc_from_tt_desc();
     void generate_virtual_to_umd_coord_mapping();

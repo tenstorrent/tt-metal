@@ -54,6 +54,8 @@
 #include <ttnn/types.hpp>
 
 #include <functional>
+#include <thread>
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -474,18 +476,20 @@ std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, co
     return std::nullopt;
 }
 
-// Turns TT_METAL_RELEASE_POWER_ON_CLOSE on for one test.
+// Sets the TT_METAL_RELEASE_POWER_ON_CLOSE delay for one test (0: release at once, on the closing thread).
 class ReleasePowerOnCloseScope {
 public:
-    explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
-        rtoptions_.set_release_power_on_close(true);
+    explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions, uint32_t delay_ms = 0) :
+        rtoptions_(rtoptions), previous_(rtoptions.get_release_power_after_close_ms()) {
+        rtoptions_.set_release_power_after_close_ms(delay_ms);
     }
-    ~ReleasePowerOnCloseScope() { rtoptions_.set_release_power_on_close(false); }
+    ~ReleasePowerOnCloseScope() { rtoptions_.set_release_power_after_close_ms(previous_); }
     ReleasePowerOnCloseScope(const ReleasePowerOnCloseScope&) = delete;
     ReleasePowerOnCloseScope& operator=(const ReleasePowerOnCloseScope&) = delete;
 
 private:
     llrt::RunTimeOptions& rtoptions_;
+    std::optional<uint32_t> previous_;
 };
 
 // Two cycles of open, DRAM write and read-back, program, close: each close must release the chips' power and each
@@ -575,6 +579,36 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
         env_impl.get_cluster(),
         [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); },
         /*context_survives_close=*/true);
+}
+
+// A reopen within the delay keeps the power and the device state; with no reopen, the power goes once it passes.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseAfterDelay) {
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
+    }
+    const tt::Cluster& cluster = env_impl.get_cluster();
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions(), /*delay_ms=*/2000);
+    const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
+    auto open = [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); };
+
+    auto mesh_device = open();
+    PerformDeviceWork(mesh_device, 1000, "release_power_delay", "first open");
+    mesh_device->close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_FALSE(cluster.is_device_power_released()) << "released before the delay";
+
+    mesh_device = open();  // cancels the pending release
+    PerformDeviceWork(mesh_device, 2000, "release_power_delay", "reopen within the delay");
+    mesh_device->close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    EXPECT_TRUE(cluster.is_device_power_released()) << "not released after the delay";
+
+    mesh_device = open();
+    EXPECT_FALSE(cluster.is_device_power_released());
+    PerformDeviceWork(mesh_device, 3000, "release_power_delay", "reopen after a release");
+    mesh_device->close();
 }
 
 // Each open creates the context and each close destroys it; the cluster, owned by the MetalEnv, carries the release.

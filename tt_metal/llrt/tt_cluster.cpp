@@ -13,6 +13,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -404,7 +405,61 @@ void Cluster::release_device_power() {
     }
 }
 
+void Cluster::schedule_device_power_release(uint32_t delay_ms) {
+    if (this->target_type_ != TargetDevice::Silicon) {
+        return;
+    }
+    cancel_device_power_release();
+    if (delay_ms == 0) {
+        std::lock_guard lock(power_release_mutex_);
+        run_power_release_locked();
+        return;
+    }
+    power_release_cancelled_ = false;  // no release thread is running now
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+    power_release_thread_ = std::thread([this, deadline] {
+        std::unique_lock lock(power_release_mutex_);
+        if (power_release_cv_.wait_until(lock, deadline, [this] { return power_release_cancelled_; })) {
+            return;
+        }
+        try {
+            run_power_release_locked();
+        } catch (const std::exception& e) {
+            log_warning(tt::LogDevice, "Releasing device power after close failed: {}", e.what());
+        }
+    });
+}
+
+void Cluster::run_power_release_locked() {
+    if (power_release_hook_ && !power_release_hook_()) {
+        return;
+    }
+    release_device_power();
+    log_info(tt::LogDevice, "Released device power after the last device closed (TT_METAL_RELEASE_POWER_ON_CLOSE)");
+}
+
+void Cluster::cancel_device_power_release() {
+    {
+        std::lock_guard lock(power_release_mutex_);
+        power_release_cancelled_ = true;
+    }
+    power_release_cv_.notify_all();
+    if (power_release_thread_.joinable()) {
+        power_release_thread_.join();
+    }
+}
+
+void Cluster::set_power_release_hook(const void* owner, std::function<bool()> hook) {
+    std::lock_guard lock(power_release_mutex_);
+    if (!hook && power_release_hook_owner_ != owner) {
+        return;
+    }
+    power_release_hook_owner_ = hook ? owner : nullptr;
+    power_release_hook_ = std::move(hook);
+}
+
 void Cluster::claim_device_power() {
+    cancel_device_power_release();
     if (!device_power_released_) {
         return;
     }
@@ -673,6 +728,7 @@ void Cluster::start_driver(umd::DeviceParams& device_params) const {
 
 Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
+    cancel_device_power_release();
     if (device_power_released_) {
         // UMD's close may write to the Tensix cores, and a write to a gated tile hangs the chip, so power the domains
         // back up (not the clock) first. UMD's close then votes them down.

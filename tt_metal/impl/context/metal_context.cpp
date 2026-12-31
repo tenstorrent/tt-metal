@@ -149,7 +149,7 @@ void MetalContext::initialize(
     bool minimal) {
     ZoneScoped;
 
-    // Claim back power a previous close released, before anything reaches the chips.
+    // Cancel a scheduled power release, or claim back power one released, before anything reaches the chips.
     get_cluster().claim_device_power();
 
     // Workaround for galaxy, need to always re-init
@@ -410,8 +410,9 @@ bool MetalContext::teardown_device_state() {
 
 void MetalContext::release_device_power_after_close() {
     const auto& options = rtoptions();
+    const std::optional<uint32_t> delay_ms = options.get_release_power_after_close_ms();
     // After a device error, leave the chips as they are for re-init and triage.
-    if (!options.get_release_power_on_close() || !initialized_ || device_error_detected()) {
+    if (!delay_ms.has_value() || !initialized_ || device_error_detected()) {
         return;
     }
     auto& cluster = get_cluster();
@@ -420,7 +421,7 @@ void MetalContext::release_device_power_after_close() {
         cluster.is_ubb_galaxy()) {
         return;
     }
-    if (device_manager_ && !device_manager_->get_all_active_devices().empty()) {
+    if (any_device_open(env_)) {
         return;
     }
     // Debug and profiling tools keep state that callers read after a close, so keep the power while they are on.
@@ -428,14 +429,35 @@ void MetalContext::release_device_power_after_close() {
         options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
         return;
     }
+    // The hook runs on the release thread. Nothing else uses this context's device state until then: initialize()
+    // cancels the release before it touches anything, and the destructor clears the hook.
+    cluster.set_power_release_hook(this, [this] { return prepare_power_release(); });
+    cluster.schedule_device_power_release(*delay_ms);
+}
+
+bool MetalContext::prepare_power_release() {
+    if (device_error_detected() || any_device_open(env_)) {
+        return false;
+    }
     // A read of a gated tile hangs the NoC, so tear down the device state while the chips are still powered: it resets
     // the cores and stops the debug servers. The next initialize() loads the firmware from scratch.
     if (!teardown_device_state()) {
         log_warning(tt::LogMetal, "Not releasing device power: resetting the cores failed during close");
-        return;
+        return false;
     }
-    cluster.release_device_power();
-    log_info(tt::LogMetal, "Released device power after the last device closed (TT_METAL_RELEASE_POWER_ON_CLOSE=1)");
+    return true;
+}
+
+bool MetalContext::any_device_open(const MetalEnv* env) {
+    for (const auto& slot : g_instances) {
+        MetalContext* context = slot.load(std::memory_order_acquire);
+        if (context != nullptr && context->env_ == env && context->device_manager_ &&
+            context->device_manager_->is_initialized() &&
+            !context->device_manager_->get_all_active_devices().empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool MetalContext::instance_exists(ContextId context_id) {
@@ -584,6 +606,8 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 }
 
 MetalContext::~MetalContext() {
+    // Waits for a release hook that is running, so it can't race this teardown.
+    get_cluster().set_power_release_hook(this, nullptr);
     teardown();
     device_manager_.reset();
     if (env_owned_) {

@@ -53,6 +53,10 @@ void MetalEnvImpl::prefork_check_all() {
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     for (auto* impl : s_registry_) {
         impl->check_use_count_zero();
+        // A scheduled power release runs on a thread the child wouldn't have; the chips stay powered instead.
+        if (impl->cluster_) {
+            impl->cluster_->cancel_device_power_release();
+        }
     }
 }
 

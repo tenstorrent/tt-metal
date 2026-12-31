@@ -1153,11 +1153,32 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_FORCE_REINIT: this->force_context_reinit = true; break;
 
         // TT_METAL_RELEASE_POWER_ON_CLOSE
-        // Release the chips' power once the last device closes, instead of at process exit. Blackhole silicon only;
-        // skipped while watcher, DPRINT, the device profiler or the NoC debug dump is on.
-        // Default: false (power held until exit)
-        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=1
-        case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: this->release_power_on_close = is_env_enabled(value); break;
+        // Seconds from the last device close to releasing the chips' power, or "off" to hold it until process exit.
+        // Opening a device in the meantime cancels the release. Blackhole silicon only; skipped while watcher, DPRINT,
+        // the device profiler or the NoC debug dump is on.
+        // Default: 5
+        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=0 (release at once), or =off
+        case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: {
+            const std::string delay = trim_copy(value);
+            if (delay.empty()) {
+                break;
+            }
+            if (delay == "off") {
+                this->release_power_after_close_ms = std::nullopt;
+                break;
+            }
+            size_t parse_pos = 0;
+            double seconds = -1;
+            try {
+                seconds = std::stod(delay, &parse_pos);
+            } catch (const std::exception&) {
+            }
+            if (parse_pos != delay.size() || !(seconds >= 0 && seconds <= 3600)) {
+                TT_THROW("TT_METAL_RELEASE_POWER_ON_CLOSE must be a number of seconds (0 to 3600) or off: {}", value);
+            }
+            this->release_power_after_close_ms = static_cast<uint32_t>(seconds * 1000);
+            break;
+        }
 
         // TT_METAL_LOG_KERNELS_COMPILE_COMMANDS
         // Log kernel compilation commands for debugging.

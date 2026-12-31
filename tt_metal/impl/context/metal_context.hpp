@@ -182,8 +182,10 @@ public:
         bool minimal = false);
     void teardown();
 
-    // With TT_METAL_RELEASE_POWER_ON_CLOSE=1 on Blackhole silicon, once the last device is closed: tears down the
-    // device state and releases the chips' power, keeping host-side state. The next initialize() claims it back.
+    // Call once a mesh has closed its devices. With no device open on this context's cluster, schedules releasing the
+    // chips' power after TT_METAL_RELEASE_POWER_ON_CLOSE seconds (Blackhole silicon): the release tears down the device
+    // state and drops the power votes, keeping host-side state. Opening a device first cancels it; the next
+    // initialize() after a release claims the power back.
     void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
@@ -264,6 +266,11 @@ private:
     void teardown_dispatch_state();
     // The part of teardown() that touches the chips. Returns false if resetting some chip's cores failed.
     bool teardown_device_state();
+    // The release hook: tears down the device state before a scheduled power release, or returns false to skip it.
+    // Runs on the release thread.
+    bool prepare_power_release();
+    // Whether any context on `env` has a device open.
+    static bool any_device_open(const MetalEnv* env);
 
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);
     void init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker_l1_size);

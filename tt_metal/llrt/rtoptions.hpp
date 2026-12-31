@@ -362,8 +362,9 @@ class RunTimeOptions {
     // Forces MetalContext re-init on Device creation. Workaround for upstream issues that require re-init each time
     // (#25048) TODO: Once all of init is moved to MetalContext, investigate removing this option.
     bool force_context_reinit = false;
-    // Release the chips' power once the last device closes (TT_METAL_RELEASE_POWER_ON_CLOSE).
-    bool release_power_on_close = false;
+    // Milliseconds from the last device close to releasing the chips' power, or nullopt for never
+    // (TT_METAL_RELEASE_POWER_ON_CLOSE).
+    std::optional<uint32_t> release_power_after_close_ms = 5000;
     // Comma-separated list of device IDs to make visible to the runtime
     std::string visible_devices;
 
@@ -1019,8 +1020,8 @@ public:
 
     bool get_force_context_reinit() const { return force_context_reinit; }
 
-    bool get_release_power_on_close() const { return release_power_on_close; }
-    void set_release_power_on_close(bool enable) { release_power_on_close = enable; }
+    std::optional<uint32_t> get_release_power_after_close_ms() const { return release_power_after_close_ms; }
+    void set_release_power_after_close_ms(std::optional<uint32_t> delay_ms) { release_power_after_close_ms = delay_ms; }
 
     // Presence-based override to force-disable fabric 2-ERISC
     bool get_disable_fabric_2_erisc_mode() const { return disable_fabric_2_erisc_mode; }
