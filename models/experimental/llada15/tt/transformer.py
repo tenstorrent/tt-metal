@@ -36,19 +36,19 @@ class Precision:
     activations: ttnn.DataType = ttnn.bfloat16  # between the norm and the residual add, also over the fabric
     # HiFi2 skips the lowest mantissa bit of one BFLOAT16 operand: every matmul then comes out about 0.4 % small.
     linear_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi3
-    # Off: 16-bit registers in the blocks' matmuls, not the LM head's. 2 % faster in LOW_PRECISION, but one more of 8
-    # answers is unusable at block length 256.
-    linear_fp32: bool = True
+    linear_fp32: bool = True  # off: 16-bit registers in the blocks' matmuls; the LM head's stay 32-bit
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32: bool = True  # off: 16-bit registers and SDPA's faster streaming kernel
 
 
 LOSSLESS = Precision()
-# 99.1 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.8 % lossless.
+# 98.1 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless. Use it with short
+# blocks: at block length 256 more answers end before they have begun than in lossless.
 LOW_PRECISION = Precision(
     weights=ttnn.bfloat8_b,
     activations=ttnn.bfloat8_b,
     linear_fidelity=ttnn.MathFidelity.LoFi,
+    linear_fp32=False,
     sdpa_fidelity=ttnn.MathFidelity.HiFi2,
     sdpa_fp32=False,
 )
