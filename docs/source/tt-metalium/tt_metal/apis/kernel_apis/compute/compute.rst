@@ -215,6 +215,7 @@ Activation functions
   softsign_tile
   hardsigmoid_tile
   hardtanh_tile
+  hardswish_bw_tile
 
 Data manipulation and processing
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

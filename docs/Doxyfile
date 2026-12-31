@@ -949,6 +949,7 @@ INPUT                  = tt_metal/hw/inc/api/compile_time_args.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/trigonometry.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/rounding.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/activations.h \
+                         tt_metal/hw/inc/api/compute/hardswish_bw.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/clamp.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/binop_with_scalar.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/fill.h \
