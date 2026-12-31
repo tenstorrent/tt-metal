@@ -454,6 +454,51 @@ def test_sol_sdpa_sinks_and_exact_mask(device, mode, dense_prefix_queries):
     )
 
 
+def _make_rising_logit_qkv(H: int, seq_len: int, D: int, *, rise: float, seed: int):
+    """Coherent Q/K/V plus a shared direction whose key weight steps up at seq_len / 2, so the scaled scores of later
+    key blocks exceed the running max of earlier ones by about ``rise`` (natural-log units) per query row; the first
+    64 keys get a fixed sink-like offset. Real MiniMax-H3 attention (QK-norm, sinks) has this kind of growing, peaky
+    logits; the plain coherent inputs never raise the running max by more than a few units."""
+    q, k, v = make_coherent_qkv(H, seq_len, D, seed=seed)
+    gen = torch.Generator().manual_seed(seed + 1)
+    u = torch.randn(1, H, 1, D, generator=gen)
+    u = u / u.norm(dim=-1, keepdim=True)
+    scale = D**-0.5
+    c = 4.0
+    # Step (not ramp): the exact batch that crosses seq_len / 2 sees its max jump by ``rise`` over the running max.
+    step = (torch.arange(seq_len) >= seq_len // 2).float().reshape(1, 1, seq_len, 1)
+    g = (rise / (scale * c)) * step
+    g[:, :, :64, :] = 6.0 / (scale * c)  # sink-like early keys with a moderate score
+    q = q + c * u
+    k = k + g * u
+    return q, k, v
+
+
+@run_for_blackhole()
+@pytest.mark.parametrize("rise", [8.0, 24.0], ids=["rise8", "rise24"])
+@pytest.mark.parametrize("tau", [-1e4, 1.0], ids=["keep_all", "tau1"])
+def test_sol_sdpa_rising_logits(device, rise, tau):
+    """Lossless accuracy when later exact key blocks raise the row max by far more than the lazy-rescale threshold
+    (16 ln2): every exact path must rescale, none may keep the old max."""
+    H, seq_len, D = 4, 2048, 128
+    q, k, v = (x.bfloat16().float() for x in _make_rising_logit_qkv(H, seq_len, D, rise=rise, seed=907))
+    ref = sol_attn_algorithm1_ref(q, k, v, tau=tau, thresh_type="diag", ring_size=1, block_size=BLOCK_SIZE, band=1)
+
+    tt_q = _upload_tile(q, device, ttnn.bfloat16)
+    tt_k = _upload_tile(k, device, ttnn.bfloat16)
+    tt_v = _upload_tile(v, device, ttnn.bfloat16)
+    tt_out = _call_sol_sdpa(device, tt_q, tt_k, tt_v, seq_len=seq_len, head_dim=D, tau=tau, thresh_type="diag", band=1)
+    out = ttnn.to_torch(tt_out).float()[:, :, :seq_len, :]
+
+    _assert_accuracy(
+        f"sol_sdpa rising logits rise={rise} tau={tau} rho={ref['density']:.3f}",
+        out,
+        ref["output"][:, :, :seq_len, :],
+        min_pcc=HIFI2_MIN_PCC,
+        max_rel_rmse=HIFI2_MAX_REL_RMSE,
+    )
+
+
 @run_for_blackhole()
 def test_sol_sdpa_zero_exact_blocks(device):
     """Zero exact blocks anywhere (tau=50.0, band=-1, sink_tokens=0): approx-only path, no hang or NaN."""
