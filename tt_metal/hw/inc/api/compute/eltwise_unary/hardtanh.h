@@ -60,6 +60,10 @@ ALWI void hardtanh_tile(uint32_t idst, uint32_t param0, uint32_t param1) {
  * DST register. Out of place; pass the same index for output and input to operate in place.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
+ * Only available on Wormhole and Blackhole.
+ *
+ * Call hardtanh_tile_init() before this function, and again after an op that changes the SFPU config or the DST
+ * counters.
  *
  * Return value: None
  *
