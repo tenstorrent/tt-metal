@@ -25,10 +25,9 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import GALAXY_SHAPE, LO
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     BUCKETS,
     LONGEST_BUCKET_LENGTH,
-    MAX_FRAME_PATCHES,
-    MAX_PROCESSOR_PATCHES,
     BucketConfig,
 )
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import MAX_FRAME_PATCHES, MAX_PROCESSOR_PATCHES
 
 
 def bucket_id(bucket: BucketConfig) -> str:
@@ -286,44 +285,44 @@ class PerfCase(NamedTuple):
 PERF_CASES = {
     # The Galaxy limits are estimates in every bucket but the longest.
     1024: {
-        "image": PerfCase((1, 16, 64), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (12, 21)}),
-        "video": PerfCase((2, 18, 26), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (12, 21)}),
+        "image": PerfCase((1, 16, 64), {LOUDBOX_SHAPE: (8, 11), GALAXY_SHAPE: (8, 14)}),
+        "video": PerfCase((2, 18, 26), {LOUDBOX_SHAPE: (8, 11), GALAXY_SHAPE: (8, 14)}),
     },
     2048: {
-        "image": PerfCase((1, 32, 64), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (15, 25)}),
-        "video": PerfCase((4, 20, 24), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (15, 25)}),
+        "image": PerfCase((1, 32, 64), {LOUDBOX_SHAPE: (11, 15), GALAXY_SHAPE: (11, 19)}),
+        "video": PerfCase((4, 20, 24), {LOUDBOX_SHAPE: (11, 15), GALAXY_SHAPE: (11, 19)}),
     },
     4096: {
-        "image": PerfCase((1, 32, 128), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (26, 44)}),
-        "video": PerfCase((4, 30, 34), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (26, 44)}),
+        "image": PerfCase((1, 32, 128), {LOUDBOX_SHAPE: (20, 27), GALAXY_SHAPE: (20, 34)}),
+        "video": PerfCase((4, 30, 34), {LOUDBOX_SHAPE: (21, 28), GALAXY_SHAPE: (21, 35)}),
     },
     6144: {
-        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (36, 49), GALAXY_SHAPE: (36, 61)}),
-        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (39, 52), GALAXY_SHAPE: (39, 65)}),
+        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (33, 45), GALAXY_SHAPE: (33, 56)}),
+        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (35, 48), GALAXY_SHAPE: (35, 60)}),
     },
     8192: {
-        "image": PerfCase((1, 64, 128), {LOUDBOX_SHAPE: (83, 92), GALAXY_SHAPE: (83, 115)}),
-        "video": PerfCase((4, 40, 50), {LOUDBOX_SHAPE: (79, 88), GALAXY_SHAPE: (79, 110)}),
+        "image": PerfCase((1, 64, 128), {LOUDBOX_SHAPE: (60, 67), GALAXY_SHAPE: (60, 84)}),
+        "video": PerfCase((4, 40, 50), {LOUDBOX_SHAPE: (61, 68), GALAXY_SHAPE: (61, 85)}),
     },
     10240: {
-        "image": PerfCase((1, 80, 128), {LOUDBOX_SHAPE: (93, 103), GALAXY_SHAPE: (93, 129)}),
-        "video": PerfCase((4, 36, 62), {LOUDBOX_SHAPE: (90, 100), GALAXY_SHAPE: (90, 125)}),
+        "image": PerfCase((1, 80, 128), {LOUDBOX_SHAPE: (82, 91), GALAXY_SHAPE: (82, 114)}),
+        "video": PerfCase((4, 36, 62), {LOUDBOX_SHAPE: (80, 88), GALAXY_SHAPE: (80, 110)}),
     },
     12288: {
-        "image": PerfCase((1, 96, 128), {LOUDBOX_SHAPE: (117, 129), GALAXY_SHAPE: (117, 162)}),
-        "video": PerfCase((4, 54, 56), {LOUDBOX_SHAPE: (120, 133), GALAXY_SHAPE: (120, 166)}),
+        "image": PerfCase((1, 96, 128), {LOUDBOX_SHAPE: (114, 126), GALAXY_SHAPE: (114, 158)}),
+        "video": PerfCase((4, 54, 56), {LOUDBOX_SHAPE: (113, 125), GALAXY_SHAPE: (113, 156)}),
     },
     16384: {
-        "image": PerfCase((1, 64, 256), {LOUDBOX_SHAPE: (203, 225), GALAXY_SHAPE: (203, 281)}),
-        "video": PerfCase((4, 60, 68), {LOUDBOX_SHAPE: (203, 224), GALAXY_SHAPE: (203, 281)}),
+        "image": PerfCase((1, 64, 256), {LOUDBOX_SHAPE: (178, 197), GALAXY_SHAPE: (178, 246)}),
+        "video": PerfCase((4, 60, 68), {LOUDBOX_SHAPE: (181, 200), GALAXY_SHAPE: (181, 250)}),
     },
     20480: {
-        "image": PerfCase((1, 128, 160), {LOUDBOX_SHAPE: (267, 295), GALAXY_SHAPE: (267, 368)}),
-        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (257, 284), GALAXY_SHAPE: (257, 354)}),
+        "image": PerfCase((1, 128, 160), {LOUDBOX_SHAPE: (258, 285), GALAXY_SHAPE: (258, 356)}),
+        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (245, 271), GALAXY_SHAPE: (245, 339)}),
     },
     24576: {
-        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (379, 418), GALAXY_SHAPE: (379, 523)}),
-        "video": PerfCase((4, 74, 82), {LOUDBOX_SHAPE: (376, 416), GALAXY_SHAPE: (376, 520)}),
+        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (368, 407), GALAXY_SHAPE: (368, 509)}),
+        "video": PerfCase((4, 74, 82), {LOUDBOX_SHAPE: (367, 406), GALAXY_SHAPE: (367, 508)}),
     },
     30720: {
         "image": PerfCase((1, 160, 192), {LOUDBOX_SHAPE: (573, 633), GALAXY_SHAPE: (573, 791)}),
@@ -334,8 +333,8 @@ PERF_CASES = {
         "video": PerfCase((4, 94, 96), {LOUDBOX_SHAPE: (777, 858), GALAXY_SHAPE: (777, 1070)}),
     },
     45056: {
-        "image": PerfCase((1, 176, 256), {LOUDBOX_SHAPE: (1140, 1270), GALAXY_SHAPE: (1140, 1580)}),
-        "video": PerfCase((4, 78, 138), {LOUDBOX_SHAPE: (1090, 1210), GALAXY_SHAPE: (1090, 1510)}),
+        "image": PerfCase((1, 176, 256), {LOUDBOX_SHAPE: (1140, 1260), GALAXY_SHAPE: (1140, 1580)}),
+        "video": PerfCase((4, 78, 138), {LOUDBOX_SHAPE: (1090, 1200), GALAXY_SHAPE: (1090, 1500)}),
     },
     55296: {
         "image": PerfCase((1, 216, 256), {LOUDBOX_SHAPE: (1610, 1770), GALAXY_SHAPE: (1610, 2220)}),

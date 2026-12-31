@@ -58,9 +58,8 @@ from PIL import Image
 from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import RING_SIZE, HostConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import RING_SIZE
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import KimiK3VideoSegment, plan_segments, segment_frames
 
 if TYPE_CHECKING:
@@ -239,7 +238,8 @@ class KimiK3Media:
 
     def __init__(self, hf_config: dict, weights_path: str | None = None):
         # Raises for a vision_config that is not MoonViT-V2.
-        self.config = MoonViTConfig.from_hf_config(hf_config)
+        self.config = HostConfig.from_hf_config(hf_config)
+        self._hf_config = hf_config
         self.hidden = self.config.text_hidden_size
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
         source = tokenizer_source(weights_path)
@@ -394,6 +394,7 @@ class KimiK3Media:
             ParallelFactor,
             check_ring,
         )
+        from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
         from models.experimental.kimi_k3_moonvit_v2.tt.module import load_cached
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
         from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
@@ -402,7 +403,7 @@ class KimiK3Media:
         try:
             ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
             model = self._model = TT_MoonViT_Vision_Model(
-                self.config,
+                MoonViTConfig.from_hf_config(self._hf_config),
                 mesh_device=mesh_device,
                 sequence_parallel=ParallelFactor(RING_SIZE, RING_MESH_AXIS),
                 ccl=ccl,

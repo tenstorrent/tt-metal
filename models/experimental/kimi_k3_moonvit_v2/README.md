@@ -9,19 +9,24 @@ to 16,384 patches (a quarter of an image's), fewer frames over the 655,360-patch
 under 39 tokens a chunk rejected (both limits ours), and grouped in chunks of up to 4 (`tt/video_prep.py`, following
 SGLang's Kimi-K3 video path, which matches Moonshot's hosted API; Moonshot has released no K3 video processor).
 
-Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`); on a LoudBox
-(2x4) the tests use the first row. Patches are put in window order (each 2x2 merge window's four patches consecutive),
-padded to the length of their bucket (see [Buckets](#buckets)) and split along the ring, so the merger is a reshape on
-each chip. Attention is ring attention with the padding masked; everything else is sequence parallel. Weights are bf16
-and replicated. Activations are bf16, except the encoder's residual stream, which is fp32 (`tt/vision_block.py`).
-Activations are in DRAM, except in the encoder blocks: the norm outputs, the wo and fc1 outputs and the RoPE tables
-for each layer's RoPE calls are in L1, and none is allocated while a ring attention runs. All matmuls accumulate in
-fp32. The encoder's linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3
-with the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4. The linears run
-`ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear` with a 2D program config
-(`tt/linear.py`), with block sizes per layer and bucket in `tt/bucket_config.py`. The encoder norms, which cast the
-fp32 residual stream to bf16, and the final norm run `ttnn.experimental.dit_fused_distributed_rmsnorm` without a
-cluster axis (`tt/rms_norm.py`).
+Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`); on a LoudBox (2x4)
+the tests use the first row. Patches are put in window order (each 2x2 merge window's four patches consecutive), padded
+to the length of their bucket (see [Buckets](#buckets)) and split along the ring, so the merger is a reshape on each
+chip. Attention is ring attention with the padding masked; everything else is sequence parallel. Weights are bf16 and
+replicated. Activations are bf16, except the encoder's residual stream, which is fp32 (`tt/vision_block.py`).
+Activations are in DRAM, except in the merger and the encoder blocks. In every bucket a block has its norm outputs, the
+q and k heads and the RoPE tables for its RoPE calls in L1. Each bucket has its own memory configs, DRAM, L1 or block
+sharded L1, for the other tensors (`MemoryConfigs` in `tt/bucket_config.py`): the residual stream between blocks and the
+one between attention and MLP, wo's and fc1's outputs, wqkv's outputs, wo's input and the MLP's hidden activations. Only
+the residual stream between blocks is ever in L1 while a ring attention runs. The shards are `minimal_matmul`'s split of
+its output over the cores (`block_sharded` in `tt/bucket_config.py`), so each core writes its part of the output to its
+own L1. The patch embed's and the projector's outputs have a memory config per bucket too, DRAM in all of them. All
+matmuls accumulate in fp32. The encoder's linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring
+attention is HiFi3 with the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4. The
+linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear` with a 2D program config
+(`tt/linear.py`), with block sizes per layer and bucket in `tt/bucket_config.py`. The encoder norms, which cast the fp32
+residual stream to bf16, and the final norm run `ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis
+(`tt/rms_norm.py`).
 
 ## Buckets
 
@@ -54,14 +59,13 @@ longer, and 3-frame chunks in 67,584 and 73,728 (`processor_reaches` in `tests/g
 
 The model graph and the weights are shared. Each bucket has its own device inputs, op configs, ring attention gather
 buffers and traces: one encoder trace, and one merge-and-project trace per frame count. The op configs (`OpConfigs`:
-the attention chunk sizes and every linear's block sizes) are arguments of the modules' `forward`. All buckets have
-the same values.
+the attention chunk sizes, every linear's block sizes and the memory configs) are arguments of the modules' `forward`.
 
 A bucket's length must be a multiple of 512 rows (4 chips x 4 patches per merge window x 32 rows per tile) times the
-least common multiple of the frame counts it serves: 512 for images only, 6,144 for all four
-(`bucket_length_multiple`). The attention chunk sizes must be multiples of 32, and their buffers must fit in a core's
-L1: with K chunks of 512 rows, Q chunks can be at most 192. They do not have to divide a chip's rows, but then a chunk
-is partly empty: Q = 192 divides them only in the buckets that serve every frame count, and K = 512 in all but 1,024.
+least common multiple of the frame counts it serves: 512 for images only, 6,144 for all four (`bucket_length_multiple`).
+The attention chunk sizes must be multiples of 32, and their buffers must fit in a core's L1: with K chunks of 512 rows,
+Q chunks can be at most 192, or fewer with the residual stream in L1. They do not have to divide a chip's rows, but then
+a chunk is partly empty: in 10,240, 16,384, 20,480 and 45,056 Q does not divide them.
 
 To add a bucket, add a `BucketConfig` to `BUCKETS`, with its own full set of op configs: there are no defaults.
 Then add its test grids to `BUCKET_GRIDS` in `tests/grids.py`, the one table the per-bucket tests use.
@@ -81,15 +85,34 @@ How the bucket lengths were picked:
 - **36,864 and 55,296:** between two of those, to keep the steps small. From 6,144 up, each bucket is at most a
   third longer than the one before.
 
-How the op configs, the same in every bucket of `BUCKETS`, were picked:
+How the op configs were picked, for each bucket on its own except where noted. The full traced model was timed with the
+old and new values in turn, on the bucket's `PERF_CASES` image and video chunk and on a small image. A change was
+kept only if the model got faster by more than the times varied and its output stayed the same, bit for bit.
 
-- **Block sizes:** the fastest for each layer at the shape of one ring chip's share of the 67,584 bucket, 16,896 rows (a
-  quarter of that for the projector). `wqkv` and `fc0` read their norm's output from L1, and `wo` and `fc1` write theirs
-  to L1; an L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes those four can
-  use. Subblocks hold at most 4 tiles, since fp32 accumulation halves the destination register. Patch embed uses
-  `ttnn.linear`, which is faster there than `minimal_matmul`.
-- **Attention chunk sizes:** Q = 192 and K = 512, the fastest pair on the ring that fits in L1. K chunks of 1,024 do not
-  fit.
+- **Q chunk size:** ring attention hands out work as one Q chunk of one head at a time, over 110 cores. Most of the gain
+  comes from a Q that splits a chip's rows evenly over the cores: a smaller chunk can leave the busiest core fewer rows,
+  but adds a little work per chunk.
+- **K chunk size:** 512, and 256 in 1,024, where a chip holds only 256 rows. Any other K changes the output slightly,
+  so none was taken. In 36,864, Q = 256 with K = 384 is faster, but its error against the fp32 reference is larger.
+- **Block sizes of `wqkv`, `wo`, `fc0` and `fc1`:** the fastest for each layer at one ring chip's share of the bucket,
+  among those with the same K block (`k`), which changes the output slightly. Mostly this means an M block (`m`) that
+  fits the rows each core gets. In 30,720, 36,864, 55,296 and 67,584, no other blocks made the model faster than those
+  picked for 67,584 before, which 73,728 uses too. Subblocks hold at most 4 tiles, since fp32 accumulation halves the
+  destination register.
+- **L1 placements:** as many as fit and make the model faster. A tensor in L1 shares each core's L1 with the circular
+  buffers of the ops that run meanwhile, so the longer the bucket, the fewer fit.
+- **Sharded placements:** in 1,024, 2,048 and 4,096 the outputs of `wo` and `fc1` and the residual stream have the same
+  shards, so the residual adds read and write only their own core's L1. In 6,144, 8,192 and 12,288 only the outputs of
+  `wo` and `fc1` are sharded. In 10,240 those do not fit together with the residual stream in L1, which is faster. From
+  16,384 up, sharding made no clear difference or did not fit. Sharded norm outputs and sharded RoPE tables gave no
+  clear gain in any bucket. The ops that split and merge the heads, and ring attention, do not take sharded tensors in
+  the layouts used here.
+- **Ring attention's semaphores:** `TT_CCL` creates them when it is built, before any tensor is in L1 (`tt/ccl.py`).
+  They stay in L1, so created later they could land below the tensors of the bucket that runs first, and take the L1
+  above them from every other bucket.
+- **Patch embed and projector:** the same values in every bucket, picked for 67,584: they run once per input, and other
+  blocks made no measurable difference to the model. Patch embed uses `ttnn.linear`, which is faster there than
+  `minimal_matmul`.
 
 Two other choices were made for speed:
 
@@ -118,8 +141,9 @@ from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; 
 | `tt/image_prep.py` | PIL image to `(pixel_values, grid_thws)`, matching the HF processor: `resize_image` (resize, black padding to a multiple of 28 px; uint8), then `pixels_to_patches` (normalize, patchify; float32). `image_to_patches` runs both. `resize_array` is `resize_image` for a uint8 array, skipping PIL when no resize is needed |
 | `tt/video_prep.py` | A video's plan to its segments: `plan_video` (frames sampled at up to 8 a second, the per-frame resize, the 655,360-patch budget), `plan_segments` (the sampled frames in fours, each a `KimiK3VideoSegment` with its source frame indices, resized size and start time), `segment_frames` (a segment's decoded frames, each resized as `resize_array` resizes an image, at 16,384 patches, into one grid) and `format_timestamp` (a segment's start time, `hh:mm:ss.fff`). Follows SGLang's Kimi-K3 video path |
 | `tt/host_fill.py` | Device inputs built on the host, fast and only for the image's rows, in window order. The same values, bit for bit, as the readable form in `tests/host_prep.py`: patches from uint8 pixels through a table of the 256 normalized values, the position table interpolated as a batch of channel chunks, RoPE tables as sums of per-axis tables |
-| `tt/model_config.py` | `MoonViTConfig`, the grid check, `VisionParallel`, the compute kernel config |
-| `tt/bucket_config.py` | The buckets: `BucketConfig`, `OpConfigs`, `BUCKETS`, `select_bucket`, and the checks on them |
+| `tt/host_config.py` | `HostConfig`: the architecture and the processor's limits, the grid check, and the sizes host prep shares with the device side. No ttnn, so that the encoder service can prepare media without it |
+| `tt/model_config.py` | `MoonViTConfig` (`HostConfig` with the buckets), `VisionParallel`, the compute kernel config |
+| `tt/bucket_config.py` | The buckets: `BucketConfig`, `OpConfigs`, `MemoryConfigs`, `BUCKETS`, `select_bucket`, and the checks on them |
 | `tt/bucket.py` | `Bucket`: one bucket on device, with its inputs, op configs and traces |
 | `tt/module.py` | `Module`, `ModuleList`, `Parameter`, state-dict loading, `save`/`load`, `load_cached` |
 | `tt/linear.py`, `tt/rms_norm.py` | The leaf layers |

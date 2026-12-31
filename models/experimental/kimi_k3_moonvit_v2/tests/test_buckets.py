@@ -40,7 +40,8 @@ from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     check_buckets,
     select_bucket,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import check_grid, resolve_parallel
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import check_grid
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import resolve_parallel
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import frame_config, plan_video
 
 OP_CONFIGS = BUCKETS[0].op_configs

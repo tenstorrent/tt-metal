@@ -20,16 +20,16 @@ from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing 
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
 from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
 from models.experimental.kimi_k3_moonvit_v2.tt import image_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import (
     ALL_FRAME_COUNTS,
+    IN_PATCH_LIMIT,
     MAX_CHUNK_PATCHES,
     MAX_FRAME_PATCHES,
     MAX_PROCESSOR_PATCHES,
     TEMPORAL_MERGE_KERNEL_SIZE,
     bucket_length_multiple,
-    select_bucket,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import IN_PATCH_LIMIT
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import (
     frame_config,
     IN_PATCH_LIMIT_EACH_FRAME,
