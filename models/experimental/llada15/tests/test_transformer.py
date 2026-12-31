@@ -39,7 +39,7 @@ MAX_PCC_LOSS = 0.0005
 
 pytestmark = pytest.mark.parametrize(
     "mesh_device, device_params",
-    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D})],
+    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING})],
     ids=["1x4"],
     indirect=True,
 )
@@ -49,7 +49,7 @@ layers = pytest.mark.parametrize("layer", [0, 15, 31])
 
 @pytest.fixture
 def parallel(mesh_device):
-    ccl_manager = CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Ring)
     return {"mesh_device": mesh_device, "ccl_manager": ccl_manager}
 
 
@@ -106,7 +106,7 @@ def test_attention(mesh_device, parallel, layer, case):
     names = ("q_proj", "k_proj", "v_proj", "attn_out")
     attention.load_torch_state_dict({k: v for k, v in block.state_dict().items() if k.split(".")[0] in names})
     actual = attention(
-        from_torch(x[None], device=mesh_device),
+        from_torch(x[None], device=mesh_device, mesh_axes=SPLIT),
         rope=rope_tables(CONFIG, SEQUENCE, device=mesh_device),
         mask=None if keep is None else padding_mask(keep, device=mesh_device),
     )
@@ -127,7 +127,7 @@ def test_mlp(mesh_device, parallel, layer):
     mlp = LLaDAMLP(CONFIG, **parallel)
     names = ("ff_proj", "up_proj", "ff_out")
     mlp.load_torch_state_dict({k: v for k, v in block.state_dict().items() if k.split(".")[0] in names})
-    actual = mlp(from_torch(x[None], device=mesh_device))
+    actual = mlp(from_torch(x[None], device=mesh_device, mesh_axes=SPLIT))
     check(f"mlp, layer {layer}", expected, to_torch(actual, mesh_axes=SPLIT))
 
 

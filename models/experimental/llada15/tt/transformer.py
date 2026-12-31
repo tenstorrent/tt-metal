@@ -24,12 +24,35 @@ from models.tt_dit.layers.embeddings import Embedding
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from models.tt_dit.layers.module import Module, ModuleList
 from models.tt_dit.layers.normalization import DistributedRMSNorm
+from models.tt_dit.utils.matmul import get_matmul_config, register_matmul_configs
 from models.tt_dit.utils.substate import rename_substate
 from models.tt_dit.utils.tensor import from_torch
 
 # HiFi2 skips the lowest mantissa bit of one BFLOAT16 operand: every matmul then comes out about 0.4 % small.
 MATMUL_FIDELITY = ttnn.MathFidelity.HiFi3
 SDPA_FIDELITY = ttnn.MathFidelity.HiFi4
+
+# (rows, in, out) per chip on a 1x4 mesh with 768 tokens: qkv_proj, attn_out, up_gate, ff_out. Swept on a P300.
+register_matmul_configs(
+    {
+        "11x10": {
+            (768, 4096, 3072): (3, 4, 9, (3, 1)),
+            (768, 1024, 4096): (3, 2, 6, (3, 1)),
+            (768, 4096, 6144): (3, 4, 6, (3, 1)),
+            (768, 3072, 4096): (3, 4, 6, (3, 1)),
+            (256, 4096, 31616): (1, 4, 20, (1, 4)),  # LM head, DRAM-bound: any blocks do that fit beside L1 activations
+        }
+    }
+)
+
+# Every activation between the weights fits L1: 6 MB for the widest, over 110 cores.
+ACTIVATION_MEMORY = ttnn.L1_MEMORY_CONFIG
+REDUCE_SCATTER = {"chunks_per_sync": 16, "num_workers_per_link": 4, "num_buffers_per_channel": 2}
+
+# Multiply this chip's part of the input while the other parts arrive.
+FUSED_GATHER = True
+# out width per chip: (K block, N block) on 11x8 cores, 3 rows of tiles per core
+FUSED_GATHER_BLOCKS = {3072: (4, 6), 6144: (4, 6)}
 
 # Finite, so that a row with every key masked cannot produce NaN.
 MASKED = -(2.0**127)
@@ -70,6 +93,75 @@ def _linear_args(mesh_device, ccl_manager, mesh_axis):
     }
 
 
+def _matmul(layer, x: ttnn.Tensor, *, dtype=ttnn.bfloat16, memory_config=None) -> ttnn.Tensor:
+    """x @ the weight of a tt_dit parallel linear layer, without the layer's collectives."""
+    weight = layer.weight.data
+    grid = x.device().compute_with_storage_grid_size()
+    return ttnn.experimental.minimal_matmul(
+        input_tensor=x,
+        weight_tensor=weight,
+        config=get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid),
+        compute_kernel_config=layer.compute_config,
+        fuse_swiglu=getattr(layer, "fuse_swiglu", False),
+        dtype=dtype,
+        memory_config=memory_config or ACTIVATION_MEMORY,
+    )
+
+
+def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
+    """x, split by width over the mesh axis, @ the weight of a column-parallel layer."""
+    ccl, axis = layer.ccl_manager, layer.mesh_axis
+    out_width = layer.weight.data.padded_shape[-1]
+    grid = x.device().compute_with_storage_grid_size()
+    ring = ccl.get_topology(axis) == ttnn.Topology.Ring
+    swept = (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and out_width in FUSED_GATHER_BLOCKS
+    if not (FUSED_GATHER and ring and swept):
+        x = ccl.all_gather_persistent_buffer(
+            x, dim=3, mesh_axis=axis, use_hyperparams=True, memory_config=ACTIVATION_MEMORY
+        )
+        return _matmul(layer, x)
+    k_block, n_block = FUSED_GATHER_BLOCKS[out_width]
+    config = ttnn.MinimalMatmulConfig(
+        M_block_size=3,
+        K_block_size=k_block,
+        N_block_size=n_block,
+        subblock_h=3,
+        subblock_w=1,
+        compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),  # the gather's own cores take the other rows
+    )
+    return ttnn.experimental.all_gather_minimal_matmul_async(
+        input_tensor=x,
+        weight_tensor=layer.weight.data,
+        config=config,
+        compute_kernel_config=layer.compute_config,
+        persistent_output_buffer=ccl.get_ag_ping_pong_buffer(
+            x.shape, 3, axis, dtype=x.dtype, memory_config=ACTIVATION_MEMORY
+        ),
+        multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(axis),
+        num_links=ccl.num_links,
+        topology=ttnn.Topology.Ring,
+        cluster_axis=axis,
+        force_transpose=False,
+        num_workers_per_link=4,
+        num_buffers_per_channel=24,
+        chunks=1,
+        fuse_swiglu=getattr(layer, "fuse_swiglu", False),
+        memory_config=ACTIVATION_MEMORY,
+    )[0]
+
+
+def _matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
+    """Output projection of a sub-layer: its input and output are split by width."""
+    return layer.ccl_manager.reduce_scatter(
+        _matmul(layer, x),
+        dim=3,
+        mesh_axis=layer.mesh_axis,
+        use_persistent_buffer=True,
+        memory_config=ACTIVATION_MEMORY,
+        hyperparams=REDUCE_SCATTER,
+    )
+
+
 def rope_tables(
     config: LLaDAConfig, sequence_length: int, *, device: ttnn.MeshDevice
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -95,7 +187,7 @@ def padding_mask(keep: torch.Tensor, *, device: ttnn.MeshDevice, on_host: bool =
 
 
 class LLaDAAttention(Module):
-    """Bidirectional multi-head attention. Input replicated, output split by width."""
+    """Bidirectional multi-head attention. Input and output split by width."""
 
     def __init__(self, config: LLaDAConfig, *, mesh_device, ccl_manager, mesh_axis: int = 1) -> None:
         super().__init__()
@@ -125,14 +217,19 @@ class LLaDAAttention(Module):
         prompt_kv: PromptKV | None = None,
     ):
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            self.qkv_proj.forward(x),
+            _gather_matmul(self.qkv_proj, x),
             num_heads=self._num_local_heads,
             num_kv_heads=self._num_local_heads,
             transpose_k_heads=False,
+            memory_config=ACTIVATION_MEMORY,
         )
         q, k = (
             ttnn.experimental.rotary_embedding_hf(
-                t, *rope, is_decode_mode=False, compute_kernel_config=self._rope_compute_config
+                t,
+                *rope,
+                is_decode_mode=False,
+                memory_config=ACTIVATION_MEMORY,
+                compute_kernel_config=self._rope_compute_config,
             )
             for t in (q, k)
         )
@@ -148,12 +245,14 @@ class LLaDAAttention(Module):
                 compute_with_storage_grid_size=self._grid, q_chunk_size=64, k_chunk_size=128, exp_approx_mode=False
             ),
             compute_kernel_config=self._sdpa_compute_config,
+            memory_config=ACTIVATION_MEMORY,
         )
-        return self.attn_out.forward(ttnn.experimental.nlp_concat_heads(x))
+        x = ttnn.experimental.nlp_concat_heads(x, memory_config=ACTIVATION_MEMORY)
+        return _matmul_reduce_scatter(self.attn_out, x)
 
 
 class LLaDAMLP(Module):
-    """SwiGLU, down(silu(gate(x)) * up(x)). Input replicated, output split by width."""
+    """SwiGLU, down(silu(gate(x)) * up(x)). Input and output split by width."""
 
     def __init__(self, config: LLaDAConfig, *, mesh_device, ccl_manager, mesh_axis: int = 1) -> None:
         super().__init__()
@@ -167,7 +266,7 @@ class LLaDAMLP(Module):
             state["up_gate.weight"] = torch.cat([state.pop("up_proj.weight"), state.pop("ff_proj.weight")])
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        return self.ff_out.forward(self.up_gate.forward(x))
+        return _matmul_reduce_scatter(self.ff_out, _gather_matmul(self.up_gate, x))
 
 
 class LLaDABlock(Module):
@@ -175,9 +274,6 @@ class LLaDABlock(Module):
 
     def __init__(self, config: LLaDAConfig, *, mesh_device, ccl_manager, mesh_axis: int = 1) -> None:
         super().__init__()
-        self._ccl_manager = ccl_manager
-        self._mesh_axis = mesh_axis
-
         parallel = {"mesh_device": mesh_device, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
         self.attn_norm = DistributedRMSNorm(config.d_model, norm_eps=config.rms_norm_eps, **parallel)
         self.attn = LLaDAAttention(config, **parallel)
@@ -190,10 +286,9 @@ class LLaDABlock(Module):
         for name in ("ff_proj", "up_proj", "ff_out"):
             rename_substate(state, name, f"mlp.{name}")
 
-    def _normalize(self, norm: DistributedRMSNorm, x: ttnn.Tensor) -> ttnn.Tensor:
-        return self._ccl_manager.all_gather_persistent_buffer(
-            norm.forward(x, dtype=ttnn.bfloat16), dim=3, mesh_axis=self._mesh_axis, use_hyperparams=True
-        )
+    def _add(self, x: ttnn.Tensor, update: ttnn.Tensor) -> ttnn.Tensor:
+        update = ttnn.typecast(update, ttnn.float32, memory_config=ACTIVATION_MEMORY)
+        return ttnn.add(x, update, memory_config=ACTIVATION_MEMORY)
 
     def forward(
         self,
@@ -203,10 +298,12 @@ class LLaDABlock(Module):
         mask: ttnn.Tensor | None = None,
         prompt_kv: PromptKV | None = None,
     ):
-        update = self.attn.forward(self._normalize(self.attn_norm, x), rope=rope, mask=mask, prompt_kv=prompt_kv)
-        x = ttnn.add(x, ttnn.typecast(update, ttnn.float32))
-        update = self.mlp.forward(self._normalize(self.ff_norm, x))
-        return ttnn.add(x, ttnn.typecast(update, ttnn.float32))
+        normalized = self.attn_norm.forward(x, dtype=ttnn.bfloat16, memory_config=ACTIVATION_MEMORY)
+        update = self.attn.forward(normalized, rope=rope, mask=mask, prompt_kv=prompt_kv)
+        x = self._add(x, update)
+        normalized = self.ff_norm.forward(x, dtype=ttnn.bfloat16, memory_config=ACTIVATION_MEMORY)
+        update = self.mlp.forward(normalized)
+        return self._add(x, update)
 
 
 class LLaDALMHead(Module):
@@ -226,12 +323,16 @@ class LLaDALMHead(Module):
     def forward(self, x: ttnn.Tensor, *, rows: int) -> ttnn.Tensor:
         """[1, 1, rows, vocab / devices] FLOAT32 logits, split over the mesh axis as ``LLaDASampler`` takes them."""
         _, _, sequence, width = x.shape
-        x = ttnn.slice(x, [0, 0, sequence - rows, 0], [1, 1, sequence, width])
+        x = ttnn.slice(x, [0, 0, sequence - rows, 0], [1, 1, sequence, width], memory_config=ACTIVATION_MEMORY)
         x = self._ccl_manager.all_gather_persistent_buffer(
-            self.ln_f.forward(x, dtype=ttnn.bfloat16), dim=3, mesh_axis=self._mesh_axis, use_hyperparams=True
+            self.ln_f.forward(x, dtype=ttnn.bfloat16, memory_config=ACTIVATION_MEMORY),
+            dim=3,
+            mesh_axis=self._mesh_axis,
+            use_hyperparams=True,
+            memory_config=ACTIVATION_MEMORY,
         )
         # BFLOAT16 steps are 0.125 between 16 and 32, where confident logits lie: they would tie.
-        return self.ff_out.forward(x, dtype=ttnn.float32)
+        return _matmul(self.ff_out, x, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 class LLaDATransformer(Module):

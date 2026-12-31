@@ -77,7 +77,7 @@ class LLaDAPipeline:
         input_length: int = 512,
         gen_length: int = 256,
         num_links: int = 2,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
+        topology: ttnn.Topology = ttnn.Topology.Ring,
     ) -> None:
         checkpoint_dir = Path(checkpoint_dir)
         self.mesh_device = mesh_device

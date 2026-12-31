@@ -73,7 +73,7 @@ def test_threshold_selection(mesh_device):
     ]
     predictions = [token.tolist() for token in predictions]
 
-    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Ring)
     sampler = FastSampler(mesh_device, ccl_manager=ccl_manager, gen_length=GEN_LENGTH, end_token_ids=END_TOKEN_IDS)
     device_pool = [to_mesh(logits, mesh_device) for logits in pool]
     logits = to_mesh(pool[0], mesh_device)
@@ -116,7 +116,7 @@ def test_threshold_selection(mesh_device):
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     "mesh_device, device_params",
-    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 200_000_000})],
+    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 200_000_000})],
     ids=["1x4"],
     indirect=True,
 )
