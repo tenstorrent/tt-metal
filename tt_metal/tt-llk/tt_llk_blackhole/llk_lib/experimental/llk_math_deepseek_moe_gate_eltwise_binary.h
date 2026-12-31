@@ -33,13 +33,16 @@ namespace deepseek_moe_gate
 // Replay range of the DEST -> SrcA face reload: one stall and four four-row MOVD2A.
 inline constexpr hal::replay::BufferRange REPLAY_RELOAD {ckernel::math::replay_buf_offset, 5};
 
-// Replay range of one copy step: MOVA2D, one stall and the eltwise op. Without the stall, a copy step that follows an fp32
-// DEST op can leave some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op.
+// Replay range of the face copy: two MOVA2D and one stall. Without the stall, a copy that follows an fp32 DEST op can leave
+// some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op. The stall is an empirical fix, the root
+// cause is unknown: tt-metal#72127.
 inline constexpr hal::replay::BufferRange REPLAY_COPY {ckernel::math::replay_buf_offset, 3};
 
-// Eight SrcA rows into Dest.
-inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_8_ROWS_TO_DEST {
+// The two halves of a SrcA face into Dest.
+inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_ROWS_0_7_TO_DEST {
     .from_row = 0, .to_row = 0, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1};
+inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_ROWS_8_15_TO_DEST {
+    .from_row = 8, .to_row = 8, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1};
 
 inline constexpr std::uint32_t SETRWC_CLR_AB_CR_AB =
     hal::counters::rwc::MathCounter {
@@ -179,14 +182,14 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
     else
     {
         replay::record<deepseek_moe_gate::REPLAY_COPY>(
-            [math_op]
+            []
             {
-                fpu::MatrixUnit.transfer<deepseek_moe_gate::SRCA_8_ROWS_TO_DEST>();
+                fpu::MatrixUnit.transfer<deepseek_moe_gate::SRCA_ROWS_0_7_TO_DEST>();
+                fpu::MatrixUnit.transfer<deepseek_moe_gate::SRCA_ROWS_8_15_TO_DEST>();
                 sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle>();
-                hal::run(math_op);
             });
         constexpr std::uint32_t replay_instr = replay::get_operation(deepseek_moe_gate::REPLAY_COPY);
-        mop::program(mop::loop(outerloop, mop::loop(innerloop, replay_instr), deepseek_moe_gate::SETRWC_CLR_AB_CR_AB));
+        mop::program(mop::loop(outerloop, replay_instr, mop::loop(innerloop, math_op), deepseek_moe_gate::SETRWC_CLR_AB_CR_AB));
     }
 }
 
