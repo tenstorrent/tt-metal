@@ -677,8 +677,7 @@ void kernel_main() {
         return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     };
     uint32_t prof_ring_wait = 0, prof_kc_vc = 0, prof_route = 0, prof_res_k = 0, prof_fetch_k = 0, prof_res_v = 0,
-             prof_fetch_v = 0, prof_batches = 0, prof_blocks = 0, prof_psw = 0, prof_union = 0, prof_pbw = 0,
-             prof_nslot = 0;
+             prof_fetch_v = 0, prof_batches = 0, prof_blocks = 0;
 #endif
 
     uint32_t loaded_h = 0xFFFFFFFFu;
@@ -915,14 +914,7 @@ void kernel_main() {
 
                         for (uint32_t lg = 0; lg < n_pg; ++lg) {
                             const uint32_t g = pg0 + lg;
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            const uint32_t t_psw = read_clk();
-#endif
                             cb_ps.wait_front(C_t);
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            prof_psw += read_clk() - t_psw;
-                            ++prof_nslot;
-#endif
                             invalidate_l1_cache();
                             const bool has_approx = route_slot_from_proxy<has_density_stats, band>(
                                 cb_ps.get_read_ptr(),
@@ -944,9 +936,6 @@ void kernel_main() {
                                 sub_has_approx_mask |= (1u << lg);
                                 // Overlap first 2 pooled-bias writes with Compute's remaining Step 1b slots.
                                 if (cb_pb.pages_reservable_at_back(C_t)) {
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                                    const uint32_t t_pb0 = read_clk();
-#endif
                                     write_pooled_bias_row0<cb_pooled_bias, C_t>(
                                         active_t,
                                         chunk_all_full,
@@ -955,18 +944,12 @@ void kernel_main() {
                                         slot_exact_bits[g],
                                         neg_bf16);
                                     pb_pushed_mask |= (1u << lg);
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                                    prof_pbw += read_clk() - t_pb0;
-#endif
                                 }
                             }
                         }
 
                         // 2a-bis. On the last sub-group, all n_res slots have been routed: perform sub-group
                         // exact-union all-reduce (16 bytes) so leader & followers stream identical exact batches.
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        const uint32_t t_un = read_clk();
-#endif
                         if (is_last_pg && mcast_enabled) {
                             CoreLocalMem<volatile uint32_t> u_mem(mcast_union_addr);
                             if (mcast_is_leader) {
@@ -1008,9 +991,6 @@ void kernel_main() {
                                 }
                             }
                         }
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        prof_union += read_clk() - t_un;
-#endif
 
                         // Publish sub-group approx mask (and full exact routing plan on the last sub-group).
                         {
@@ -1038,9 +1018,6 @@ void kernel_main() {
                         // Generate row-0 pooled bias tiles for any remaining approx slots in this sub-group.
                         const uint32_t pb_rem_mask = sub_has_approx_mask & ~pb_pushed_mask;
                         if (pb_rem_mask != 0u) {
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            const uint32_t t_pb1 = read_clk();
-#endif
                             for (uint32_t lg = 0; lg < n_pg; ++lg) {
                                 if (((pb_rem_mask >> lg) & 1u) == 0u) {
                                     continue;
@@ -1053,9 +1030,6 @@ void kernel_main() {
                                     slot_exact_bits[pg0 + lg],
                                     neg_bf16);
                             }
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            prof_pbw += read_clk() - t_pb1;
-#endif
                         }
                     }
 
@@ -1292,15 +1266,11 @@ void kernel_main() {
     DeviceTimestampedData("R_RING_WAIT", prof_ring_wait);
     DeviceTimestampedData("R_KC_VC", prof_kc_vc);
     DeviceTimestampedData("R_ROUTE", prof_route);
-    (void)prof_res_k;
-    (void)prof_res_v;
-    (void)prof_fetch_v;
-    (void)prof_batches;
+    DeviceTimestampedData("R_RES_K", prof_res_k);
     DeviceTimestampedData("R_FETCH_K", prof_fetch_k);
+    DeviceTimestampedData("R_RES_V", prof_res_v);
+    DeviceTimestampedData("R_FETCH_V", prof_fetch_v);
+    DeviceTimestampedData("R_BATCHES", prof_batches);
     DeviceTimestampedData("R_BLOCKS", prof_blocks);
-    DeviceTimestampedData("R_PSW", prof_psw);
-    DeviceTimestampedData("R_UNION", prof_union);
-    DeviceTimestampedData("R_PBW", prof_pbw);
-    DeviceTimestampedData("R_NSLOT", prof_nslot);
 #endif
 }

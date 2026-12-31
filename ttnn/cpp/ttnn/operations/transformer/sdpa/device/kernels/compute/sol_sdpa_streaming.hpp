@@ -45,12 +45,6 @@ struct SolComputeProf {
     uint64_t s5_s6 = 0;
     uint64_t s6b = 0;
     uint64_t subgrps = 0;
-    uint32_t d_1a = 0;
-    uint32_t d_1b = 0;
-    uint32_t d_planw = 0;
-    uint32_t d_bias = 0;
-    uint32_t d_apsm = 0;
-    uint32_t d_npg = 0;
 };
 static SolComputeProf g_sol_cprof{};
 ALWI uint32_t sol_cprof_clk() {
@@ -1829,11 +1823,6 @@ void sol_process_pooled_chunk(
         if (is_last_pg) {
             CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
         }
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-        const uint32_t t_1a_end = sol_cprof_clk();
-        g_sol_cprof.d_1a += t_1a_end - t_st1;
-        g_sol_cprof.d_npg += 1u;
-#endif
 
         // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with ONE PACK_DONE barrier,
         //     ONE format reconfig, ONE HiFi2 sol_mm_init_fid, and ONE pack config.
@@ -1866,16 +1855,11 @@ void sol_process_pooled_chunk(
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
         const uint32_t t_st3 = sol_cprof_clk();
         g_sol_cprof.step1 += static_cast<uint32_t>(t_st3 - t_st1);
-        g_sol_cprof.d_1b += t_st3 - t_1a_end;
 #endif
         CircularBuffer(cb_route_plan).wait_front(1);
         plan_l1 = reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_route_plan, 0));
         invalidate_l1_cache();
         const uint32_t sub_has_approx_mask = plan_l1[0];
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-        const uint32_t t_pl = sol_cprof_clk();
-        g_sol_cprof.d_planw += t_pl - t_st3;
-#endif
         if (!is_last_pg) {
             CircularBuffer(cb_route_plan).pop_front(1);
         }
@@ -1925,10 +1909,6 @@ void sol_process_pooled_chunk(
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
             UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
             UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-            const uint32_t t_sm = sol_cprof_clk();
-            g_sol_cprof.d_bias += t_sm - t_pl;
-#endif
 
             sol_softmax_pv_from_qkt<
                 Sq_chunk_t,
@@ -1958,9 +1938,6 @@ void sol_process_pooled_chunk(
                 /*apply_col_bias=*/true,
                 vc_waited,
                 /*pop_v_after_s6=*/is_last_pg);
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-            g_sol_cprof.d_apsm += sol_cprof_clk() - t_sm;
-#endif
             initialized |= (sub_has_approx_mask << pg0);
         } else if (is_last_pg) {
             if (!vc_waited) {
