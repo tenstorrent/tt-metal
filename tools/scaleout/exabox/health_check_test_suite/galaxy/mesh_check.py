@@ -80,12 +80,12 @@ def l1_tensor(ttnn, mesh, span, rows, cols, dtype, layout):
 def run(tag, check, ttnn, mesh, wall_s, beat):
     """check(ttnn, mesh, bdfs, wall_s, beat) on an open mesh, whether a chip failed; ends the process when a chip hung or a
     core halted. tag: what the check's own FAIL and WARN lines start with"""
-    import yaml
-
-    with open(ttnn.cluster.serialize_cluster_descriptor()) as f:  # BaseLoader: 0000:01:00.0 stays text
-        by_id = {int(k): v for k, v in yaml.load(f, yaml.BaseLoader)["chip_pci_bdfs"].items()}
-    bdfs = [by_id[i] for i in mesh.get_device_ids()]
     try:
+        import yaml
+
+        with open(ttnn.cluster.serialize_cluster_descriptor()) as f:  # BaseLoader: 0000:01:00.0 stays text
+            by_id = {int(k): v for k, v in yaml.load(f, yaml.BaseLoader)["chip_pci_bdfs"].items()}
+        bdfs = [by_id[i] for i in mesh.get_device_ids()]
         return bool(check(ttnn, mesh, bdfs, wall_s, beat))
     except Stuck as e:
         who = name(bdfs[e.args[0]])
@@ -98,6 +98,7 @@ def run(tag, check, ttnn, mesh, wall_s, beat):
             print(f"L1 ECC FAIL {name(by_id.get(int(halt[1])))}: {halt[0]}", flush=True)
             os._exit(4)  # no close: it waits for the halted core, which the next open releases
         traceback.print_exc()
+        e.__traceback__ = None  # it holds the check's L1 buffers, which the next check needs free
         print(f"{tag} WARN not checked to the end: {type(e).__name__}: {' '.join(str(e).split())[:200]}", flush=True)
         return bool(getattr(e, "failed", 0))  # found before the error
 
@@ -105,23 +106,16 @@ def run(tag, check, ttnn, mesh, wall_s, beat):
 def main(tag, check, doc, argv=None):
     ap = argparse.ArgumentParser(description=doc.splitlines()[0])
     ap.add_argument("--wall-s", type=float, default=10, help="seconds of the check, after the mesh is open")
-    ap.add_argument("--beat", help="a file written at each launch: the caller sees that the program moves")
     ap.add_argument("--mesh", default="4x8", help="rows x columns")
     a = ap.parse_args(argv)
 
-    def beat(what):
-        if a.beat:
-            with open(a.beat, "w") as f:
-                f.write(f"{what}\n")
-
-    beat("open")
     import ttnn
 
     stop_signal.install("CHECK")  # TERM/INT: the finally below closes the mesh
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*map(int, a.mesh.split("x"))))
     try:
         stop_signal.arm()
-        bad = run(tag, check, ttnn, mesh, a.wall_s, beat)
+        bad = run(tag, check, ttnn, mesh, a.wall_s, lambda what: None)
     finally:
         with stop_signal.closing():
             ttnn.close_mesh_device(mesh)

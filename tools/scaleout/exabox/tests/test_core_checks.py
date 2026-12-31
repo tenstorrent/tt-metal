@@ -132,23 +132,22 @@ class MathSame(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def run_main(self, check):
-        """main() with a mesh of metal ids 1, 0: (exit code, output, whether it closed the mesh)"""
+    def run_main(self, check, ids=(1, 0)):
+        """main() with a mesh of these metal ids: (exit code, output)"""
         with tempfile.TemporaryDirectory() as tmp:
             text = "arch: x\nchip_pci_bdfs:\n   0: 0000:c2:00.0\n   1: 0000:01:00.0\nother:\n   2: 0000:03:00.0\n"
             (Path(tmp) / "cluster.yaml").write_text(text)
             ttnn = mock.MagicMock()
             ttnn.cluster.serialize_cluster_descriptor.return_value = str(Path(tmp) / "cluster.yaml")
-            ttnn.open_mesh_device.return_value.get_device_ids.return_value = [1, 0]
-            out, beat = io.StringIO(), Path(tmp) / "beat"
+            ttnn.open_mesh_device.return_value.get_device_ids.return_value = ids
+            out = io.StringIO()
             with mock.patch.dict(sys.modules, ttnn=ttnn), mock.patch.object(mesh_check, "stop_signal"):
                 with mock.patch.object(mesh_check.os, "_exit", side_effect=sys.exit), mock.patch("traceback.print_exc"):
                     with contextlib.redirect_stdout(out):
                         try:
-                            code = mesh_check.main("L1 ECC", check, "doc", ["--beat", str(beat)])
+                            code = mesh_check.main("L1 ECC", check, "doc", [])
                         except SystemExit as e:
                             code = e.code
-            self.assertTrue(beat.exists())
         return code, out.getvalue()
 
     def test_exit_code_and_chip_order(self):
@@ -172,10 +171,11 @@ class Main(unittest.TestCase):
             self.assertIn(f"L1 ECC FAIL c2:00.0 (tray 3): {halt}", out)
 
     def test_another_error_is_a_warn_not_a_fail(self):
-        code, out = self.run_main(mock.Mock(side_effect=RuntimeError("no kernel")))
-        self.assertEqual(code, 0)
-        self.assertRegex(out, PART_WARN_LINE)
-        self.assertIsNone(FAIL_LINE.search(out))
+        for ids in ((1, 0), (7,)):  # 7: a chip with no address
+            code, out = self.run_main(mock.Mock(side_effect=RuntimeError("no kernel")), ids)
+            self.assertEqual(code, 0)
+            self.assertRegex(out, PART_WARN_LINE)
+            self.assertIsNone(FAIL_LINE.search(out))
 
 
 class Words(unittest.TestCase):

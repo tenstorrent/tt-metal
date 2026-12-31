@@ -5,8 +5,8 @@
 """math_same.py: every worker core of every chip multiplies the same matrices; every result has to have the same bits.
 
 LoFi, bfloat16 x bfloat4_b, summed up in 32-bit Dest, over and over: the results are compared in time on the core, and across
-all cores and chips here. A weak math unit can give wrong sums with no error raised, and for some data only: one core gave
-6 % wrong sums with seed 4 and none with seed 1. So the matrices change from launch to launch."""
+all cores and chips here. A weak math unit can give wrong sums with no error raised, and for some data only: so the
+matrices change from launch to launch."""
 from __future__ import annotations
 
 import sys
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import mesh_check
 
-SEEDS = (4, 1, 2, 3, 5, 6, 7, 8)  # of the matrices; the first two have each shown a chip that the other one missed
+SEEDS = (4, 1, 2, 3, 5, 6, 7, 8)  # of the matrices
 INNER, COLS, CALLS = 128, 8, 1024  # tiles of the row, columns of the result, block products a result
 ROUNDS, HASH, BAD_ROUNDS, BAD_WORDS, ROUND, INDEX, GOT, WANT, INPUTS, LAUNCH = range(10)  # as in math_same.cpp
 
