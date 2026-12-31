@@ -253,15 +253,32 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
             for (uint32_t half = 0u; half < 2u; ++half) {
                 const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
                 uint32_t half_bits = 0u;
-                for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
-                    const uint32_t w = ptr[i];
-                    const int32_t s0 = static_cast<int32_t>(w << 16) >> 16;
-                    const int32_t o0 = s0 ^ ((s0 >> 31) & 0x7FFFu);
-                    const uint32_t p0 = static_cast<uint32_t>(static_cast<uint32_t>(o0 - lo) < limit);
-                    const int32_t s1 = static_cast<int32_t>(w) >> 16;
-                    const int32_t o1 = s1 ^ ((s1 >> 31) & 0x7FFFu);
-                    const uint32_t p1 = static_cast<uint32_t>(static_cast<uint32_t>(o1 - lo) < limit);
-                    half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                // Software-pipelined: issue the next word's L1 load (~8 cyc latency) before this word's compare.
+                // The final iteration reads row 1 word 0 of the same face (in bounds, unused).
+                uint32_t w_next = ptr[0];
+                if (lo > 0) {
+                    // Positive threshold: a negative score (sign bit set, raw half >= 0x8000) always fails the
+                    // unsigned range check on the raw bits, so the ordered-XOR map is not needed (bit-exact).
+                    const uint32_t ulo = static_cast<uint32_t>(lo);
+                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                        const uint32_t w = w_next;
+                        w_next = ptr[i + 1u];
+                        const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - ulo) < limit);
+                        const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - ulo) < limit);
+                        half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                        const uint32_t w = w_next;
+                        w_next = ptr[i + 1u];
+                        const int32_t s0 = static_cast<int32_t>(w << 16) >> 16;
+                        const int32_t o0 = s0 ^ ((s0 >> 31) & 0x7FFFu);
+                        const uint32_t p0 = static_cast<uint32_t>(static_cast<uint32_t>(o0 - lo) < limit);
+                        const int32_t s1 = static_cast<int32_t>(w) >> 16;
+                        const int32_t o1 = s1 ^ ((s1 >> 31) & 0x7FFFu);
+                        const uint32_t p1 = static_cast<uint32_t>(static_cast<uint32_t>(o1 - lo) < limit);
+                        half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                    }
                 }
                 score_bits |= half_bits << (half ? 16u : 0u);
             }
@@ -822,15 +839,19 @@ void kernel_main() {
             auto ring_seq_replay = ring_seq_start;
             for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
                 uint32_t ring_id = 0u;
+                bool ring_sync_pending = false;
+                uint32_t ring_sync_dir = 0u;
+                uint32_t ring_sync_val = 0u;
                 if constexpr (ring_size > 1) {
-                    if (!ring_arrived_all) {
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        const uint32_t t_rw = read_clk();
-#endif
+                    if (!ring_arrived_all && ((active_ring_iter_mask >> ring_iter) & 1u) == 0u) {
                         ring_id = fused_op_receiver.get_next_ring_id_and_sync();
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                        prof_ring_wait += static_cast<uint32_t>(read_clk() - t_rw);
-#endif
+                    } else if (!ring_arrived_all) {
+                        // Advance the sequencer now; the arrival wait is deferred to the first exact K/V read.
+                        ring_id = fused_op_receiver.seq.get_next_ring_id([&](uint32_t dir, uint32_t val) {
+                            ring_sync_dir = dir;
+                            ring_sync_val = val;
+                        });
+                        ring_sync_pending = true;
                     } else {
                         ring_id = ring_seq_replay.get_next_ring_id([](uint32_t, uint32_t) {});
                     }
@@ -1105,6 +1126,28 @@ void kernel_main() {
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                     prof_route += static_cast<uint32_t>(read_clk() - t_rt);
 #endif
+                    if constexpr (ring_size > 1) {
+                        // Deferred ring sync: KC/VC come from the pre-op pooled all-gather, so Step 1 and routing
+                        // of this shard ran while its exact K/V was still in flight; only exact reads need it.
+                        if (ring_sync_pending) {
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_rw = read_clk();
+#endif
+                            if (fused_op_receiver.wait_for_op_signal) {
+                                Semaphore<>(fused_op_receiver.signal_op_semaphore_ids[ring_sync_dir])
+                                    .wait_min(ring_sync_val);
+                                if (fused_op_receiver.split_forwarding_enabled &&
+                                    ring_id == fused_op_receiver.split_shard_id) {
+                                    Semaphore<>(fused_op_receiver.signal_op_semaphore_ids[0])
+                                        .wait_min(fused_op_receiver.split_second_half_wait);
+                                }
+                            }
+                            ring_sync_pending = false;
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            prof_ring_wait += static_cast<uint32_t>(read_clk() - t_rw);
+#endif
+                        }
+                    }
                     ExactBatchPlan<kMaxExactBlocks> plans[2];
                     uint32_t cur = 0u;
                     const auto prepare_batch = [&](ExactBatchPlan<kMaxExactBlocks>& pl) {

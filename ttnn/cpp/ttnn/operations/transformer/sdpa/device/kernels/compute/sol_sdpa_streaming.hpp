@@ -299,12 +299,14 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uin
     constexpr uint32_t kFmt = 0u;    // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
     constexpr uint32_t kNegVa = 1u;  // SFPMAD_MOD1_NEGATE_VA
 
-    if (bias_mode == 0u) {
-        // Exact branch: 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
+    if (bias_mode == 0u || bias_mode == 3u) {
+        // 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
+        // Exponent bias 127 (mode 0, exact branch) or 105 (mode 3, LoFi approx branch: 2^-22 scale).
         // LREG0 = (a1<<16)|a0, LREG4 = (c1<<16)|c0 loaded once per batch; LREG11 stays -1.0f.
         constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 127.0f);
+        constexpr uint32_t kBiasLoFiApproxBits = __builtin_bit_cast(uint32_t, 105.0f);
         load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
-        load_cfg32(p_sfpu::LREG14, kBiasExactBits);
+        load_cfg32(p_sfpu::LREG14, bias_mode == 0u ? kBiasExactBits : kBiasLoFiApproxBits);
 
         // InstructionTemplate[0..3] (selectors 4..7):
         //   T0 (4): MAD    z = LREG12 * macroVD + LREG14 -> macroVD
@@ -1496,13 +1498,13 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 
 #if EXP_APPROX_MODE
     if (apply_col_bias) {
-        // Use accurate Quad-14 SFPU exp on the sparse approx branch (~9% of tiles at 15s) with -22 octave shift
-        // so P_ap = 2^-22 * exp(...) = 64 * 2^-28 * exp(...) matches exact Schraudolph's 2^-28 scale
-        // without Schraudolph's +/-3% piecewise-linear ripple on 64-token pooled blocks.
+        // Approx branch: 177-cyc/tile LUT exp2 with a -22 octave bias (2^-22 = 64 * 2^-28 matches the exact
+        // branch's Schraudolph 2^-28 scale). Quad-14 (225 cyc) was more accurate than needed for the LP bar; the
+        // chained Schraudolph (64.5 cyc) is not accurate enough (RMSE/std 0.054 > 0.05 on approx_band, job 343056).
         st.use_exact_exp = true;
-        st.use_lut_exp = false;
 #ifdef ARCH_BLACKHOLE
-        PACK((sol_exp_packthread_init<scale_fp32>(2u)));
+        st.use_lut_exp = true;
+        PACK((sol_exp_packthread_init<scale_fp32>(3u)));
 #else
         sol_exp_21f_packthread_init<scale_fp32>(0x42d2u);
 #endif
@@ -1520,8 +1522,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         })
     }
 #else
-    st.use_lut_exp = !apply_col_bias;
 #ifdef ARCH_BLACKHOLE
+    // Lossless: the approx branch keeps the 0.04%-error Quad-14 (the 0.76% LUT fails RMSE <= 0.01 on
+    // approx-heavy cases, job 343030).
+    st.use_lut_exp = !apply_col_bias;
     PACK((sol_exp_packthread_init<scale_fp32>(apply_col_bias ? 1u : 0u)));
 #else
     sol_exp_21f_packthread_init<scale_fp32>(apply_col_bias ? 0x4305u : 0x42feu);
