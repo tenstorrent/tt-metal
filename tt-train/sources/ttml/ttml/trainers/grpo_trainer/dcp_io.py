@@ -5,8 +5,8 @@
 """Internal DCP checkpointing and sidecar helpers for GRPOTrainer.
 
 Delegates distributed checkpoint save/load to :class:`ttml.trainers.DcpCheckpointing`
-and directory discovery to :func:`ttml.distributed_checkpointing.parse_dir_name` /
-:func:`ttml.distributed_checkpointing.find_latest`.
+and directory discovery to :func:`ttml.distributed_checkpointing.find_latest` and
+:func:`ttml.distributed_checkpointing._index.parse_dir_name`.
 
 When running multi-rank MPI GRPO (``ttt_remote_sync`` / ``ttt_remote_async``),
 passes ``ranks=[0]`` so trainer rank 0 checkpoints without blocking on the
@@ -143,7 +143,7 @@ def find_latest_grpo_checkpoint(output_dir: str | os.PathLike) -> Optional[str]:
     """Return the newest complete GRPO DCP checkpoint directory under ``<output_dir>/checkpoints``, or ``None``.
 
     Uses :func:`dcp.find_latest` (for direct ``grpo_step_<N>`` DCP directories and
-    leftover ``.partial-`` warnings) and :func:`dcp.parse_dir_name` (for GRPO's
+    leftover ``.partial-`` warnings) and ``parse_dir_name`` (for GRPO's
     ``grpo_step_<N>/state/`` layout).
     """
     ckpts_root = Path(output_dir) / "checkpoints"

@@ -2,11 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Resumable ``SFTTrainer`` checkpoints with ``ttml.distributed_checkpointing``.
+"""Resumable trainer checkpoints with ``ttml.distributed_checkpointing``.
 
-``DcpCheckpointing`` saves and restores an ``SFTTrainer`` run into a given directory: the model, the optimizer state,
-the dataloader's position (when the dataloader implements stateful ``get_state_dict`` / ``set_state_dict``) and every
-random generator, so a run resumes where it stopped, on the mesh it was saved on or another one (see the
+``DcpCheckpointing`` saves and restores a trainer run (``SFTTrainer``, ``GRPOTrainer``, etc.) into a given directory:
+the model, the optimizer state, optional LR scheduler state, the dataloader's position (when the dataloader implements
+stateful ``get_state_dict`` / ``set_state_dict``) and every random generator, so a run resumes where it stopped, on the
+mesh it was saved on or another one (see the
 ``ttml.distributed_checkpointing`` docstring for the few layouts that reshard only between equal sizes). The header
 records the managed ``step`` and ``tt_metal_version`` keys alongside whatever caller fields are in ``header`` (the
 run's config, the model's), and ``load`` checks that every caller key in ``header`` (excluding ``step`` and
@@ -100,6 +101,9 @@ class DcpCheckpointing:
         overwrite: When ``True`` (default), ``save`` atomically replaces an existing complete checkpoint (or empty
             directory) at its target path while refusing non-empty non-checkpoint directories, files, and symlinks.
             Pass ``False`` to refuse overwriting any existing destination.
+        ranks: Optional sorted list of MPI world ranks participating in the checkpoint collective (``None`` uses every
+            rank in the current distributed context). Useful when non-training ranks (e.g. rollout workers) share the
+            MPI world.
     """
 
     header: dict[str, Any] = field(default_factory=dict)

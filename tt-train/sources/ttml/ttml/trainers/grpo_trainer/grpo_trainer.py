@@ -49,6 +49,7 @@ from .dcp_io import (
     _write_checkpoint_sidecars,
     find_latest_grpo_checkpoint,
     load_dcp_checkpoint,
+    resolve_dcp_ranks,
     resolve_state_dir,
     save_dcp_checkpoint,
 )
@@ -1770,6 +1771,7 @@ def save_checkpoint(
     *,
     lr_scheduler: Any = None,
     rollout_batch_source: Any = None,
+    ckpt_dir: Optional[str | os.PathLike] = None,
 ) -> None:
     if grpo_config is not None and getattr(grpo_config, "checkpoint_format", "dcp") == "dcp":
         save_dcp_checkpoint(
@@ -1783,11 +1785,14 @@ def save_checkpoint(
             rollout_batch_source=rollout_batch_source,
             model_source=model_source,
             learning_rate=learning_rate,
+            ckpt_dir=ckpt_dir,
         )
         return
 
-    ckpt_dir = os.path.join(output_dir, "checkpoints", f"grpo_step_{step}")
-    os.makedirs(ckpt_dir, exist_ok=True)
+    target_dir = (
+        os.fspath(ckpt_dir) if ckpt_dir is not None else os.path.join(output_dir, "checkpoints", f"grpo_step_{step}")
+    )
+    os.makedirs(target_dir, exist_ok=True)
 
     header = {
         "global_step": step,
@@ -1796,11 +1801,11 @@ def save_checkpoint(
         "grpo_config": asdict(grpo_config) if grpo_config is not None else None,
     }
     checkpointing.save_checkpoint(
-        os.path.join(ckpt_dir, CHECKPOINT_FILE), header=header, model_params=model.parameters(), optimizer=optimizer
+        os.path.join(target_dir, CHECKPOINT_FILE), header=header, model_params=model.parameters(), optimizer=optimizer
     )
 
     _write_checkpoint_sidecars(
-        ckpt_dir,
+        target_dir,
         model_source=model_source,
         tokenizer=tokenizer,
         grpo_config=grpo_config,
@@ -1941,11 +1946,13 @@ class GRPOTrainer:
             resume_path = config.resume_from_checkpoint
             if not os.path.isdir(resume_path):
                 raise FileNotFoundError(f"GRPOTrainer: resume_from_checkpoint path does not exist: {resume_path!r}")
-            state_dir = resolve_state_dir(resume_path)
-            if not dcp.is_complete(str(state_dir)):
-                raise ValueError(
-                    f"GRPOTrainer: resume_from_checkpoint directory is not a complete DCP checkpoint: {resume_path!r}"
-                )
+            if checkpoint_loader is None:
+                state_dir = resolve_state_dir(resume_path)
+                if not dcp.is_complete(str(state_dir)):
+                    raise ValueError(
+                        "GRPOTrainer: resume_from_checkpoint directory is not a complete DCP checkpoint: "
+                        f"{resume_path!r}"
+                    )
 
         self.model: Any = None
         self._ref_model: Any = ref_model
@@ -2040,6 +2047,7 @@ class GRPOTrainer:
                     cfg.backend.num_command_queues,
                     precision=self.config.precision,
                     peft_config=self.config.peft_config,
+                    dcp_ranks=resolve_dcp_ranks(cfg),
                 )
                 self._batch_layout = resolve_batch_layout()
                 self._init_ref_model()
@@ -2366,21 +2374,6 @@ class GRPOTrainer:
         lr = self.metrics.get("lr")
         if lr is None and self._optimizer is not None and hasattr(self._optimizer, "get_lr"):
             lr = self._optimizer.get_lr()
-        if getattr(cfg, "checkpoint_format", "dcp") == "dcp":
-            return save_dcp_checkpoint(
-                self.model,
-                step,
-                cfg.output_dir,
-                tokenizer=self.tokenizer,
-                grpo_config=cfg,
-                optimizer=self._optimizer,
-                lr_scheduler=self._lr_scheduler,
-                rollout_batch_source=self.rollout_batch_source,
-                model_source=self.model_source,
-                learning_rate=lr,
-                ckpt_dir=ckpt_dir,
-            )
-
         save_checkpoint(
             self.model,
             step,
@@ -2392,6 +2385,7 @@ class GRPOTrainer:
             learning_rate=lr,
             lr_scheduler=self._lr_scheduler,
             rollout_batch_source=self.rollout_batch_source,
+            ckpt_dir=ckpt_dir,
         )
         return ckpt_dir
 
@@ -2405,6 +2399,11 @@ class GRPOTrainer:
         if self._checkpoint_loader is not None:
             restored_step = int(self._checkpoint_loader(self, ckpt_path))
         else:
+            if self.config.rollout_backend == "ttt_remote_async":
+                raise ValueError(
+                    "GRPOTrainer.load_checkpoint: resuming is not yet supported with "
+                    "rollout_backend='ttt_remote_async' (rank-1 prompt cursor restore is not wired)."
+                )
             restored_step = int(
                 load_dcp_checkpoint(
                     ckpt_path,

@@ -386,6 +386,7 @@ class _StepRecorder(TrainerCallback):
         self.kl_means: Dict[int, float] = {}
         self.prompt_batches: Dict[int, List[str]] = {}
         self.completions: Dict[int, List[str]] = {}
+        self.saved_opt_states: Dict[int, tuple[Dict[str, Any], Dict[str, np.ndarray]]] = {}
 
     def on_step_end(self, trainer: Any, step: int, **metrics: Any) -> None:
         self.steps.append(int(step))
@@ -394,6 +395,40 @@ class _StepRecorder(TrainerCallback):
         self.kl_means[int(step)] = float(metrics.get("kl_mean", float("nan")))
         self.prompt_batches[int(step)] = list(metrics.get("prompts", []))
         self.completions[int(step)] = list(metrics.get("completions", []))
+
+    def on_save(self, trainer: Any, step: int, path: str) -> None:
+        if getattr(trainer, "_optimizer", None) is not None:
+            self.saved_opt_states[int(step)] = _snapshot_optimizer_state(trainer._optimizer)
+
+
+def _snapshot_optimizer_state(optimizer: Any) -> tuple[Dict[str, Any], Dict[str, np.ndarray]]:
+    """Return ``(scalars, tensors)`` flattened from ``optimizer.get_state_dict()``."""
+    scalars: Dict[str, Any] = {}
+    tensors: Dict[str, np.ndarray] = {}
+    dev = ttml.autograd.AutoContext.get_instance().get_device()
+    composer = ttnn.ConcatMeshToTensor(dev, dim=0) if dev is not None and dev.get_num_devices() > 1 else None
+
+    def _to_np(t: ttnn.Tensor) -> np.ndarray:
+        arr = ttnn.to_torch(t, mesh_composer=composer) if composer is not None else ttnn.to_torch(t)
+        return arr.float().numpy().copy()
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, ttml.NamedParameters):
+            for fqn, tensor in node.items():
+                key = f"{prefix}/{fqn}" if prefix else str(fqn)
+                tensors[key] = _to_np(tensor.get_value())
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                _walk(v, f"{prefix}/{k}" if prefix else str(k))
+        elif isinstance(node, (bool, int, float, str)):
+            scalars[prefix] = node
+        elif hasattr(node, "get_value"):
+            tensors[prefix] = _to_np(node.get_value())
+        elif isinstance(node, ttnn.Tensor):
+            tensors[prefix] = _to_np(node)
+
+    _walk(optimizer.get_state_dict(), "")
+    return scalars, tensors
 
 
 def _snapshot_params(model: Any, *, trainable_only: bool = False, mesh_device: Any = None) -> Dict[str, np.ndarray]:
@@ -580,9 +615,19 @@ def test_grpo_dcp_exact_resume_on_device(monkeypatch, tmp_path: Path, release_me
         )
         assert trainer_b.global_step == 2
         assert trainer_b.rollout_sampler.weight_version == 2
-        # Optimizer state must be non-empty / restored at step 2.
-        opt_sd = trainer_b._optimizer.get_state_dict()
-        assert opt_sd, "AdamW optimizer state must be restored on resume"
+        # Verify AdamW optimizer scalars and moment tensors match step-2 save directly (and moments are non-zero).
+        saved_opt_scalars, saved_opt_tensors = rec_a.saved_opt_states[2]
+        resumed_opt_scalars, resumed_opt_tensors = _snapshot_optimizer_state(trainer_b._optimizer)
+        assert saved_opt_tensors, "Expected non-empty AdamW moment tensors at step 2"
+        assert max(float(np.max(np.abs(v))) for v in saved_opt_tensors.values()) > 0.0
+        assert resumed_opt_scalars == saved_opt_scalars
+        assert set(resumed_opt_tensors.keys()) == set(saved_opt_tensors.keys())
+        for k in saved_opt_tensors:
+            np.testing.assert_array_equal(
+                resumed_opt_tensors[k],
+                saved_opt_tensors[k],
+                err_msg=f"AdamW moment mismatch after DCP resume on {k}",
+            )
 
         trainer_b.train()
         assert trainer_b.global_step == 4
@@ -618,6 +663,26 @@ def test_grpo_dcp_exact_resume_on_device(monkeypatch, tmp_path: Path, release_me
             _build_qwen3_transformer_cfg(), device_cfg, str(step2_ckpt), peft_config=peft_cfg
         )
         assert len(reloaded_model.parameters()) == len(final_params_a)
+
+        # Verify convert_ttml_ckpt_to_hf.py converts a dense DCP checkpoint directory to HF safetensors.
+        if not use_lora:
+            import importlib.util
+
+            conv_path = (
+                Path(__file__).resolve().parents[2]
+                / "sources"
+                / "examples"
+                / "grpo"
+                / "convert_ttml_ckpt_to_hf.py"
+            )
+            spec = importlib.util.spec_from_file_location("convert_ttml_ckpt_to_hf", conv_path)
+            assert spec is not None and spec.loader is not None
+            conv_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(conv_mod)
+            hf_out = tmp_path / "converted_hf_step2"
+            conv_mod.convert(step2_ckpt, hf_out, dtype=torch.bfloat16, root_prefix="Qwen3")
+            assert (hf_out / "model.safetensors").is_file()
+            assert (hf_out / "config.json").is_file()
     finally:
         _reset_and_close_device()
 
@@ -824,3 +889,47 @@ def test_dcp_checkpointing_reuse_trainer_hooks_and_private_exports(tmp_path: Pat
     assert gen_cfg["temperature"] == stub.config.temperature
     assert gen_cfg["max_new_tokens"] == stub.config.max_completion_length
     assert (sidecar_dir / "timestamp.txt").is_file()
+
+
+def test_legacy_checkpoint_format_and_async_mpi_load_guard(monkeypatch, tmp_path: Path, expect_error):
+    """Covers checkpoint_format='legacy' saving to default/custom paths and ttt_remote_async load_checkpoint guard."""
+    from ttml.trainers.grpo_trainer import grpo_trainer as grpo_mod
+
+    written: list[str] = []
+
+    def _fake_save(path, **_kw):
+        Path(path).write_bytes(b"pkl")
+        written.append(str(path))
+
+    monkeypatch.setattr(grpo_mod.checkpointing, "save_checkpoint", _fake_save)
+
+    stub = object.__new__(GRPOTrainer)
+    stub.config = _cfg(output_dir=str(tmp_path), checkpoint_format="legacy", checkpointing=True)
+    stub.global_step = 5
+    stub.metrics = {"lr": 1e-4}
+    stub.model = SimpleNamespace(parameters=lambda: {})
+    stub._optimizer = None
+    stub._lr_scheduler = None
+    stub.rollout_batch_source = None
+    stub.rollout_sampler = None
+    stub.tokenizer = None
+    stub.model_source = None
+    stub._checkpoint_saver = None
+    stub._checkpoint_loader = None
+
+    custom_dir = tmp_path / "custom_legacy"
+    out = stub.save_checkpoint(custom_dir)
+    assert out == str(custom_dir)
+    assert written == [str(custom_dir / "checkpoint.pkl")]
+    assert (custom_dir / "generation_config.json").is_file()
+    assert (custom_dir / "timestamp.txt").is_file()
+
+    # Direct load_checkpoint on ttt_remote_async is rejected cleanly.
+    async_stub = object.__new__(GRPOTrainer)
+    async_stub.config = _cfg(
+        rollout_backend="ttt_remote_async",
+        remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=4, max_seq_len=64),
+    )
+    async_stub._checkpoint_loader = None
+    with expect_error(ValueError, "ttt_remote_async"):
+        async_stub.load_checkpoint(tmp_path / "any_ckpt")

@@ -1525,6 +1525,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
             "num_iterations": 2,
             "checkpointing": True,
             "checkpoint_interval": 1,
+            "checkpoint_format": "legacy",
             **config_overrides,
         }
     )
