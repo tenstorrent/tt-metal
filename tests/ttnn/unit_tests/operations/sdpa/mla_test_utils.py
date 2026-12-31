@@ -413,7 +413,7 @@ def run_flash_mla_decode_impl(
     )
 
     def run_op():
-        if tt_page_table:
+        if tt_page_table is not None:
             tt_out = ttnn.transformer.paged_flash_multi_latent_attention_decode(
                 tt_q,
                 tt_k,
@@ -587,7 +587,7 @@ def run_flash_mla_prefill_impl(
     ##########################
     ### FlashMLA Prefill
     ##########################
-    if tt_page_table:
+    if tt_page_table is not None:
         tt_out = ttnn.transformer.chunked_flash_mla_prefill(
             tt_q,
             tt_k,
