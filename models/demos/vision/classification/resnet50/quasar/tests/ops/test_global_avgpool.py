@@ -12,18 +12,14 @@ ttnn_functional_resnet50.py ~line 1131):
   x = ttnn.experimental.quasar.avg_pool2d(
         input_tensor=x,                       # WIDTH_SHARDED, TILE layout, [1,1,N*H*W, C]
         kernel_size=[H, W], stride=[1,1], padding=[0,0,0,0],
-        output_layout=ttnn.TILE_LAYOUT,       # -> the OUTPUT_TILED compute path
+        output_layout=ttnn.TILE_LAYOUT,
         dtype=ttnn.bfloat16,
         compute_kernel_config=LoFi)
 
-This exercises a DIFFERENT Quasar pool path than the stem max-pool: output_layout=TILE_LAYOUT takes
-the OUTPUT_TILED branch of compute_pool_2d.cpp, which packs straight into the real out_cb via
-tilize_block (fast_tilize is unported on Quasar) and NEVER touches the scratch-roundtrip scaffold
-that the max-pool uses -- so it is an independent de-risk. Known Quasar concerns on this path:
-  - fast_tilize unported -> QSR uses tilize_init/tilize_block with an explicit llk_pack_init(out_cb)
-    retarget (else PCC 0.0 / all-zero output);
-  - AVG reduce uses fp32 accumulation (is_avg_pool) which caps tiles/reduction to 4;
-  - width-sharded channel tiling across cores.
+This does NOT run the pool kernel the stem max-pool uses: a pool over the whole input is routed to the
+Quasar reduce op (generic_pools.cpp: reshape to [N, 1, H*W, C], then pool_sum). Its compute kernel is
+reduction/generic/device/kernels/compute/reduce_metal2.cpp (2.0 compute API): a column SUM over H
+followed by an SFPU multiply by 1 / (H * W), on interleaved input and output.
 
 Gates:
   - PCC vs torch F.avg_pool2d (global) golden;
@@ -58,6 +54,11 @@ _CASES = [
     (256, "C256"),
     (512, "C512"),
     (2048, "C2048"),  # the true resnet50 layer4 channel count
+    # Engines per node of the reduce (one tile column per engine at a time), on a 32-node grid:
+    (2560, "C2560"),  # 3 and 2 columns per node: two engines, uneven split on half the nodes
+    (3072, "C3072"),  # 3 columns per node: two engines, uneven split
+    (4096, "C4096"),  # 4 columns per node: four engines, one column each
+    (5120, "C5120"),  # 5 columns per node: four engines, uneven split
 ]
 
 

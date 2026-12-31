@@ -213,7 +213,10 @@ ALWI void pack_untilize_src_to_dest_block(
  * back() of the ring. Re-init when another op ran in between (Quasar rule). Formats as pack_init.
  * Output tile shape (legacy: the output CB's face geometry): 32x32, or a tile of one face row (for example 1x32, one
  * output row per tile): then only the first rows of each Dest tile are untilized. On Quasar Dest must hold tiles of
- * out's shape, and an output tile of one face needs a 16-row face.
+ * out's shape (for example a column reduce with dense_tiles); an output tile of one face needs a 16-row face.
+ * narrow_row (as legacy): only the first face column of each Dest tile is packed, row_num_datums datums of it per
+ * output row, so an output row is full_ct_dim * row_num_datums datums long. out keeps the shape of the Dest tiles.
+ * Quasar: row_num_datums is FACE_C_DIM with narrow_row and TILE_C_DIM without it; no MX output with narrow_row.
  * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
  * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
@@ -222,8 +225,8 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | block_ct_dim  | Width of a single block in tiles                  | uint32_t   | 1 to max (DEST size)      | False (default = 8)   |
  * | Template   | full_ct_dim   | Width of a full input in tiles                    | uint32_t   | Divisible by block_ct_dim | False                 |
  * | Template   | diagonal      | Diagonal packing (unused on Blackhole; must be false) | bool   | false                     | False                 |
- * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
- * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
+ * | Template   | narrow_row    | Pack only the first face column of each tile      | bool       | true/false                | False                 |
+ * | Template   | row_num_datums| Datums per tile in an output row                  | uint32_t   | >= 1; <= 16 if narrow_row (Quasar: 16) | False    |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
  * | Template   | configure_remap | (Re)configure the Blackhole Dest remap (as legacy; false skips it when an earlier init already did) | bool | true/false | False (default true) |
  * | Template   | relu          | Packer ReLU, as pack_init                         | Relu       | None, Zero, MinThreshold, MaxThreshold | False (default None) |
@@ -276,14 +279,16 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * Quasar: tile row r of out starts full_ct_dim * r tiles after out's first tile. Contiguous out (stride 1, asserted):
  * bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives stride_tiles > 1.
  * Tiles of out count in out's tile shape (with 1x32 tiles, output_tile_index counts output rows of one tile width).
+ * Quasar, narrow_row: tile row r of out starts full_ct_dim * r face columns (not tiles) after out's first tile, so a
+ * tile row of two-face-wide tiles takes full_ct_dim / 2 tiles of out; output_tile_index still counts tiles of out.
  *
  * | Param Type | Name               | Description                                                    | Type       | Valid Range                             | Required              |
  * |------------|--------------------|----------------------------------------------------------------|------------|-----------------------------------------|-----------------------|
  * | Template   | block_ct_dim       | Width of a single block in tiles                               | uint32_t   | 1 to max (DEST size)                    | False (default = 8)   |
  * | Template   | full_ct_dim        | Width of a full input in tiles                                 | uint32_t   | Divisible by block_ct_dim               | False                 |
  * | Template   | diagonal           | Diagonal packing (unused on Blackhole; must be false)          | bool       | false                                   | False                 |
- * | Template   | narrow_row         | Whether the provided input is narrow                           | bool       | true/false                              | False                 |
- * | Template   | row_num_datums     | Number of datums per row                                        | uint32_t   | >= 1; <= 16 if narrow_row               | False                 |
+ * | Template   | narrow_row         | Pack only the first face column of each tile (must match the init) | bool   | true/false                              | False                 |
+ * | Template   | row_num_datums     | Datums per tile in an output row (must match the init)         | uint32_t   | >= 1; <= 16 if narrow_row (Quasar: 16)  | False                 |
  * | Template   | tile_dst_ct_offset | Compile-time offset of the tile index in DEST from which to pack | uint32_t | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Template   | dense              | Packs two 2-face tiles in a single 4-face region               | bool       | true/false                              | False (default false) |
  * | Template   | block_rt_dim       | Height of the block in tiles (rows to pack)                    | uint32_t   | >= 1; block must fit the Dest section   | False (default = 1)   |
@@ -291,7 +296,6 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Function   | output_tile_index  | Tile of out where the block's first tile row starts            | uint32_t   | >= 0                                    | False (default = 0)   |
- * | Function   | row_offset         | Row-major rows to shift the output down by (a stick inside a tile row, e.g. pooling one output row at a time); non-block-float out | uint32_t | >= 0 | False (default = 0) |
  */
 // clang-format on
 template <
@@ -309,8 +313,7 @@ ALWI void pack_untilize_dest_block(
     LLKOperand<OutFormat, OutShape> out,
     std::uint32_t block_c_index = 0,
     std::uint32_t tile_dst_rt_offset = 0,
-    std::uint32_t output_tile_index = 0,
-    std::uint32_t row_offset = 0) {
+    std::uint32_t output_tile_index = 0) {
     static_assert(diagonal == false, "pack_untilize_dest_block: diagonal is only supported on WH.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_dest_block: illegal output tile shape.");
     static_assert(
@@ -332,8 +335,7 @@ ALWI void pack_untilize_dest_block(
           narrow_row,
           row_num_datums,
           tile_dst_ct_offset,
-          dense>(
-        block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset, row_offset)));
+          dense>(block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
 }
 
 // clang-format off

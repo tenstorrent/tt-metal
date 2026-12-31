@@ -65,6 +65,10 @@ inline void llk_math_hw_configure() {
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(
         static_cast<std::uint32_t>(ckernel::infer_unpack_dst_format_2op<A, B>(is_fp32_dest_acc_en)),
         static_cast<std::uint32_t>(ckernel::infer_unpack_dst_format_2op<B, A>(is_fp32_dest_acc_en)));
+    // The Dest remap an untilize pack reads through. pack_untilize_*_init enables it too, but on this thread and only
+    // once pending packs are done: called between tile_regs_commit and the pack (init right before the op, as
+    // Quasar needs), it would land after a core's first untilize pack. Nothing turns it off.
+    llk_math_reconfig_remap(true);
 }
 #endif
 

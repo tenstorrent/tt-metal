@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Metal 2.0 fork of writer_unary_interleaved_start_id.cpp (reduction op copy). Identical dataflow; the
-// output CB index → dfb:: binding, the destination TensorAccessor → tensor:: binding (dst_addr runtime
-// arg gone), count/start → named RTAs. OUT_SHARDED / BACKWARDS defines preserved.
+// Metal 2.0 fork of writer_unary_interleaved_start_id.cpp (reduction op copy). The output CB index → dfb:: binding,
+// the destination TensorAccessor → tensor:: binding (dst_addr runtime arg gone), count/start → named RTAs.
+// One wait / pop covers one share of the ring: one entry, or a block with one entry from every compute thread.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -24,27 +24,19 @@ void kernel_main() {
     // Metal-2.0 DFBs.
     const uint32_t page_bytes = cb.get_entry_size();
 
-#ifdef OUT_SHARDED
-    cb.wait_front(num_pages);
-#else
-
-    // single-page ublocks (works for both TILE and ROW_MAJOR layouts)
-    constexpr uint32_t onepage = 1;
-
     const auto s = TensorAccessor(tensor::output);
 
-#ifdef BACKWARDS
-    uint32_t end_id = start_id - num_pages;
-    for (uint32_t i = start_id; i != end_id; --i) {
-#else
-    uint32_t end_id = start_id + num_pages;
-    for (uint32_t i = start_id; i < end_id; ++i) {
-#endif
-        cb.wait_front(onepage);
-        noc.async_write(cb, s, page_bytes, {}, {.page_id = i});
+    // The entries of a share are stride_bytes apart. The last share may hold padding entries past the last page.
+    const uint32_t share = cb.get_consumer_share();
+    const uint32_t stride_bytes = page_bytes * cb.get_consumer_stride_tiles();
+    const uint32_t end_id = start_id + num_pages;
+    for (uint32_t i = start_id; i < end_id; i += share) {
+        cb.wait_front(share);
+        for (uint32_t k = 0; k < share && i + k < end_id; ++k) {
+            noc.async_write(cb, s, page_bytes, {.offset_bytes = k * stride_bytes}, {.page_id = i + k});
+        }
         noc.async_writes_flushed();
-        cb.pop_front(onepage);
+        cb.pop_front(share);
     }
     noc.async_write_barrier();
-#endif
 }

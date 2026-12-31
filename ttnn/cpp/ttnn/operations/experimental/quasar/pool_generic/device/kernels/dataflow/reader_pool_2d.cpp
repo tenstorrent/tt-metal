@@ -177,7 +177,6 @@ void kernel_main() {
 
     constexpr uint32_t reader_id = get_arg(args::reader_id);
 
-    constexpr uint32_t bf16_scalar = get_arg(args::bf16_scalar);
     // Lane identity: reader thread i and compute thread i form a private (DM, NEO) lane — symmetric
     // STRIDED pairs producer thread i with consumer thread i, so this thread's pushes feed NEO i only.
     const uint32_t my_lane = get_my_thread_id();
@@ -194,15 +193,8 @@ void kernel_main() {
     // DFBs bound under the same accessor names, so the kernel references one name regardless
     // of reader_id (the host binds the right DFB per reader KernelSpec).
     constexpr uint32_t in_cb_id = dfb::in_cb;
-    // [DEBUG scratch->DM] this reader's scratch CB (reader0->scratch_cb_0, reader1->scratch_cb_1; the
-    // factory routes dfb::scratch_cb per reader). Compute produces it; we consume it and NoC-copy row 0
-    // into out_shard_cb (borrowed OUTPUT view), working around the broken narrow pack.
-    constexpr uint32_t scratch_cb_id = dfb::scratch_cb;
-    constexpr uint32_t out_shard_cb_id = dfb::out_shard_cb;
-    constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
     constexpr uint32_t in_shard_cb_id = dfb::in_shard_cb;
     constexpr uint32_t in_reader_indices_cb_id = dfb::reader_indices_cb;
-    constexpr uint32_t in_scalar_cb_id = dfb::in_scalar_cb;
     constexpr uint32_t clear_value_cb_id = dfb::clear_value_cb;
     constexpr bool is_avg_pool = (bool)get_arg(args::pool_type_is_avg);
     constexpr bool one_scalar_per_core = get_arg(args::one_scalar_per_core);
@@ -211,6 +203,7 @@ void kernel_main() {
     // tensor::config reference: `if constexpr (!one_scalar_per_core)` is not enough since the
     // discarded branch still name-looks-up the (then-undeclared) tokens.
 #ifdef HAS_CONFIG
+    constexpr uint32_t in_scalar_cb_id = dfb::in_scalar_cb;  // per-stick scalars
     constexpr uint32_t config_cb_id = dfb::config_cb;
     constexpr uint32_t config_page_size = get_arg(args::config_page_size);
 #endif
@@ -247,13 +240,10 @@ void kernel_main() {
 
     DataflowBuffer in_cb(in_cb_id);
     DataflowBuffer clear_value_cb(clear_value_cb_id);
-    DataflowBuffer in_scalar_cb(in_scalar_cb_id);
     DataflowBuffer in_shard_cb(in_shard_cb_id);
-    DataflowBuffer scratch_cb(scratch_cb_id);      // [DEBUG scratch->DM]
-    DataflowBuffer out_shard_cb(out_shard_cb_id);  // [DEBUG scratch->out] borrowed OUTPUT view (NoC dest)
-    constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
     DataflowBuffer reader_indices_cb(in_reader_indices_cb_id);
 #ifdef HAS_CONFIG
+    DataflowBuffer in_scalar_cb(in_scalar_cb_id);
     DataflowBuffer config_cb(config_cb_id);
 #endif
 
@@ -265,17 +255,23 @@ void kernel_main() {
     // fill the clear cb (every reader thread fills and reads back its own lane's copy at its write
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
-        fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
-        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
-        // clear_value_cb tile over the NoC: DM-core stores to L1 are slow on Quasar. Large avg windows need this
-        // too: with a c-block narrower than its tiles (e.g. 16 channels), each chunk writes only part of its entry.
-        // The fence makes the clear_value_cb stores visible to the NoC, which reads L1 directly on Quasar.
+        // DM-core stores to L1 are slow on Quasar, so only the first row of the clear tile is written with stores;
+        // local NoC copies double it until the tile is full. The fence makes the stores visible to the NoC, which
+        // reads L1 directly on Quasar.
+        fill_with_val(clear_value_cb.get_write_ptr(), TILE_WIDTH, bf16_init_value);
         asm volatile("fence" ::: "memory");
         Noc noc;
         UnicastEndpoint self_ep;
         constexpr uint32_t clear_tile_bytes = TILE_HEIGHT * TILE_WIDTH * 2;
         const auto clear_src = experimental::local_addr(clear_value_cb.get_write_ptr(), noc.get_noc_id());
+        for (uint32_t filled = TILE_WIDTH * 2; filled < clear_tile_bytes; filled *= 2) {
+            noc.async_read(self_ep, clear_value_cb, filled, clear_src, {.offset_bytes = filled});
+            noc.async_read_barrier();  // the next copy reads what this one wrote
+        }
+        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
+        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
+        // clear_value_cb tile over the NoC. Large avg windows need this too: with a c-block narrower than its tiles
+        // (e.g. 16 channels), each chunk writes only part of its entry.
         for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
             for (uint32_t b = 0; b < in_cb.get_entry_size(); b += clear_tile_bytes) {
                 noc.async_read(
@@ -285,14 +281,6 @@ void kernel_main() {
         noc.async_read_barrier();
     }
 
-    // initialize the scalar CB: each reader thread pushes one copy into its lane (feeds its NEO).
-    if constexpr (one_scalar_per_core) {
-        // Fill only the first FACE_WIDTH, since we set reload_srcB = true in unpack_tilizeA_B_block, meaning the
-        // values for the remaining faces will be reused from the first one. This is safe here because there’s no
-        // difference between the first and second face.
-        fill_with_val(in_scalar_cb.get_write_ptr(), FACE_WIDTH, bf16_scalar >> 16);
-        in_scalar_cb.push_back(1);
-    }
     const uint32_t core_nhw_index = get_arg(args::core_nhw_index);
 
     // Shared raw views (reader holds the PRODUCER face only; compute closes the census): each
@@ -361,24 +349,39 @@ void kernel_main() {
     // (e.g. unwritten reader_indices config) or stride_w==0 makes while(num_segments--)/the inner stride
     // loop spin forever. Compare these against the host sliding-window config for this pool.
 
-    // Global output-stick index on this core, in segment order. Sticks are dealt whole to lanes:
-    // this thread gathers and writes only sticks where stick_idx % num_lanes == my_lane, and its
-    // in-order lane pushes deliver exactly those sticks to its paired NEO.
+    // Global output-stick index on this core, in segment order. Sticks are dealt whole to lanes, one at a time
+    // (row-major output) or one output tile row of 32 at a time (TILE output: a compute thread tilizes whole tile
+    // rows): this thread gathers and writes only its lane's sticks, and its in-order lane pushes deliver exactly
+    // those sticks to its paired NEO.
     uint32_t stick_idx = 0;
+#ifdef OUTPUT_TILED
+    constexpr uint32_t sticks_per_deal = TILE_HEIGHT;
+#else
+    constexpr uint32_t sticks_per_deal = 1;
+#endif
+    // Lane of stick_idx and the sticks left in its deal, stepped with the stick: a divide per stick is slow on a
+    // data-movement core.
+    uint32_t stick_lane = 0;
+    uint32_t deal_left = sticks_per_deal;
 
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
+    // Row-major output sticks that are not a whole number of tiles wide: compute packs each stick into a scratch entry
+    // (it can only write whole tiles) and this reader copies the stick into the borrowed output shard. Every other
+    // output is packed by compute alone.
     // Copy each output stick out only after the next window is pushed, so the second in_cb entry
     // (multi_buffering_factor) gathers window n+1 while compute reduces window n. Chunks and c-blocks within a
-    // window already overlapped; the scratch wait after each window's last one did not. Not needed once compute
-    // packs straight into out_cb.
+    // window already overlapped; the scratch wait after each window's last one did not.
+    constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
+    DataflowBuffer scratch_cb(dfb::scratch_cb);
+    DataflowBuffer out_shard_cb(dfb::out_shard_cb);
     bool stick_pending = false;
     uint32_t pending_stick = 0;
     Noc out_noc;
     UnicastEndpoint out_self_ep;
     auto write_out_stick = [&](uint32_t global_stick) __attribute__((always_inline)) {
         scratch_cb.wait_front(1);
-        // Untilized row 0 = the result. Scratch and the borrowed output shard are both local L1: copy the row with a
-        // local NoC read (DM-core loads and stores are slow on Quasar).
+        // Scratch and the borrowed output shard are both local L1: copy the stick with a local NoC read (DM-core
+        // loads and stores are slow on Quasar).
         out_noc.async_read(
             out_self_ep,
             out_shard_cb,
@@ -388,7 +391,7 @@ void kernel_main() {
         out_noc.async_read_barrier();
         scratch_cb.pop_front(1);
     };
-#endif  // !OUTPUT_TILED
+#endif  // STICK_SCRATCH
 
     while (num_segments--) {
         uint32_t start_end_segment = reader_indices_ptr[segments_counter++];
@@ -396,14 +399,21 @@ void kernel_main() {
         uint16_t end = start_end_segment >> 16;
 
         for (uint16_t ind = start; ind <= end; ind += stride_w) {
-            if (stick_idx % num_lanes != my_lane) {
+            const bool my_stick = stick_lane == my_lane;
+            if (--deal_left == 0) {
+                deal_left = sticks_per_deal;
+                if (++stick_lane == num_lanes) {
+                    stick_lane = 0;
+                }
+            }
+            if (!my_stick) {
                 stick_idx++;
                 continue;
             }
-            if constexpr (!one_scalar_per_core) {
-                fill_scalar<one_scalar_per_core, in_scalar_cb_id, reader_nindices>(
-                    in_scalar_cb, scalar_start, scalar_end, scalar_value, scalar_index, stick_idx, config_ptr);
-            }
+#ifdef HAS_CONFIG
+            fill_scalar<one_scalar_per_core, in_scalar_cb_id, reader_nindices>(
+                in_scalar_cb, scalar_start, scalar_end, scalar_value, scalar_index, stick_idx, config_ptr);
+#endif
             read_kernel_with_top_left_index<
                 in_nblocks_c,
                 in_cb_id,
@@ -428,31 +438,19 @@ void kernel_main() {
                 in_cb_sz,
                 bf16_init_value,
                 max_tiles_per_reduction>(in_cb, clear_value_cb, ind, in_l1_read_base_addr);
-            // [DEBUG scratch->out workaround] We just fed the input for this output stick; compute reduces
-            // it and packs the CORRECT full-tile reduced DEST into our scratch CB (row 0 = all channels).
-            // write_out_stick (for the previous stick) wait_fronts that push (ordering for free via the SPSC
-            // credit), then, from this DM core (the only reliable L1 path on the sim), copies scratch row 0 ->
-            // the output tensor at that stick's row, bypassing the broken narrow pack entirely, and releases it.
-            //
-            // OUTPUT_TILED (TILE output layout): compute packs straight into the real out_cb (borrowed
-            // from the output tensor, via pre_tilize_cb -> tilize_block -> out_cb) and never produces
-            // scratch_cb_0/1 in that mode (see compute_pool_2d.cpp's `if constexpr (is_output_tiled)`
-            // branch). This whole scratch-consume/NoC-copy workaround exists only to route around the
-            // ROW_MAJOR path's broken narrow pack, so it must be skipped here -- otherwise this wait_front
-            // blocks forever on a push that will never come (the actual bug behind this fix).
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
             if (stick_pending) {
                 write_out_stick(pending_stick);
             }
             stick_pending = true;
             pending_stick = stick_idx;
-#endif  // !OUTPUT_TILED
+#endif
             stick_idx++;
         }
     }
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
     if (stick_pending) {
         write_out_stick(pending_stick);
     }
-#endif  // !OUTPUT_TILED
+#endif
 }  // kernel_main()

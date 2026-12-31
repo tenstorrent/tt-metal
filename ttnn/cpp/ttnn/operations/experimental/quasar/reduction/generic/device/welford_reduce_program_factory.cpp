@@ -268,16 +268,13 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     if (use_post_mul) {
         reduce_defines.emplace("WELFORD_POST_MUL", "1");
     }
-    // Legacy readers also filled a scalar CB that no Welford kernel reads; NO_REDUCE_SCALER skips it.
-    KernelSpec::CompilerOptions::Defines reader_defines = reduce_defines;
-    reader_defines.emplace("NO_REDUCE_SCALER", "1");
 
     const std::filesystem::path kdir("ttnn/cpp/ttnn/operations/experimental/quasar/reduction/generic/device/kernels/");
 
     // --- Reader kernel ---
     KernelSpec reader{
         .unique_id = READER,
-        .compiler_options = {.defines = std::move(reader_defines)},
+        .compiler_options = {.defines = reduce_defines},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"}},

@@ -160,6 +160,17 @@ def test_quasar_adaptive_pool2d(device, pool_type, batch_size, channels, in_h, i
     assert_with_pcc(expected, actual, 0.999)
 
 
+# ResNet's global average pool untilizes a [1, 1, 49, 2048] tensor before its reduce. On a one-node grid the block
+# split of a row wider than 32 tiles has to fit that one node.
+def test_quasar_untilize_with_unpadding_wide_row_on_one_core(device):
+    torch.manual_seed(0)
+    x = torch.rand((1, 1, 49, 2048), dtype=torch.bfloat16)
+    tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+    one_core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    tt_out = ttnn.experimental.quasar.untilize_with_unpadding(tt_x, [0, 0, 48, 2047], sub_core_grids=one_core)
+    assert torch.equal(ttnn.to_torch(tt_out), x)
+
+
 # Bilinear mode builds a halo from the scale factors before the device operation validates them.
 @pytest.mark.parametrize(
     "scale_factor, message",
