@@ -45,6 +45,7 @@ from ttml.modules import RunMode
 from ttml.modules.lora import LoraBlocks, LoraConfig, LoraModel
 
 from ..callback import TrainerCallback
+from .chunked_loss import chunked_grpo_loss_and_backward, chunked_ref_nlog_probs
 from .dcp_io import (
     _write_checkpoint_sidecars,
     find_latest_grpo_checkpoint,
@@ -525,6 +526,10 @@ class GRPOConfig:
     # Optional path to a GRPO DCP checkpoint directory to resume from, or ``"latest"`` to resume from the
     # newest complete checkpoint under ``<output_dir>/checkpoints/grpo_step_*``.
     resume_from_checkpoint: Optional[str] = None
+    # Optional token chunk size for flat token-chunked LM-head + GRPO loss. When set (e.g. 1024),
+    # avoids materializing the full ``[B, Tp, V]`` logits tensor so long sequences fit in DRAM
+    # with O(B_local * loss_chunk_size * V / tp) peak logits memory. Must be a positive multiple of 32.
+    loss_chunk_size: Optional[int] = None
 
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
@@ -619,6 +624,16 @@ class GRPOConfig:
                 f"'checkpoint_interval' ({self.checkpoint_interval}) must be a multiple of 'num_iterations' "
                 "so checkpoints land on prompt-batch boundaries."
             )
+        if self.loss_chunk_size is not None:
+            if (
+                not isinstance(self.loss_chunk_size, int)
+                or isinstance(self.loss_chunk_size, bool)
+                or self.loss_chunk_size <= 0
+                or self.loss_chunk_size % 32 != 0
+            ):
+                raise ValueError(
+                    f"grpo_config: 'loss_chunk_size' must be a positive multiple of 32 (got {self.loss_chunk_size!r})."
+                )
 
         # num_generations is the GRPO group size: each prompt must produce at least
         # one completion to form a group (advantages are computed within a group,
@@ -1554,7 +1569,7 @@ def policy_nlog_probs(
     if temperature > 0 and temperature != 1.0:
         logits = logits * (1.0 / temperature)
     tgt = ttml.autograd.Tensor.from_numpy(targets, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper)
-    nlog = ttml.ops.loss.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
+    nlog = ttml.parallel.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
     return ttml.ops.reshape.reshape(nlog, [B_local, Tp])
 
 
@@ -2670,6 +2685,60 @@ class GRPOTrainer:
             # cannot poison BF16 autograd (0 * NaN == NaN), TIS weights, or clipping_stats.
             old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
             ppo_old_np, tis_np = old_np, None
+            if cfg.loss_chunk_size is not None:
+                ref_np = None
+                if cfg.kl_coef > 0.0:
+                    if ref_nlogs is not None and i < len(ref_nlogs):
+                        ref_np = ref_nlogs[i]
+                    else:
+                        ref_source = self._ref_model if self._ref_model is not None else self.model
+                        ref_np = chunked_ref_nlog_probs(
+                            ref_source,
+                            inputs,
+                            targets,
+                            chunk_size=cfg.loss_chunk_size,
+                            mapper=self._batch_layout.mapper,
+                            composer=self._batch_layout.composer,
+                            temperature=cfg.temperature,
+                            use_disable_adapters=(self._ref_model is None),
+                        )
+                        if ref_nlogs is not None:
+                            ref_nlogs.append(ref_np)
+                if prox_nlogs is not None:
+                    if len(prox_nlogs) == i:
+                        prox_nlogs.append(
+                            chunked_ref_nlog_probs(
+                                self.model,
+                                inputs,
+                                targets,
+                                chunk_size=cfg.loss_chunk_size,
+                                mapper=self._batch_layout.mapper,
+                                composer=self._batch_layout.composer,
+                                temperature=cfg.temperature,
+                                use_disable_adapters=False,
+                            )
+                        )
+                    ppo_old_np = prox_nlogs[i]
+                    tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, cfg.tis_cap)
+                new_np = chunked_grpo_loss_and_backward(
+                    self.model,
+                    self._batch_layout,
+                    cfg,
+                    inputs,
+                    targets,
+                    mask_np,
+                    ppo_old_np,
+                    advantages_np[rows],
+                    global_len,
+                    chunk_size=cfg.loss_chunk_size,
+                    ref_np=ref_np,
+                    tis_np=tis_np,
+                    step_total_tokens=step_total_tokens,
+                )
+                if ref_np is not None:
+                    micro_batch_ref_logprobs.append((new_np, ref_np, mask_np))
+                micro_batch_logprobs.append((old_np, ppo_old_np, new_np, mask_np, advantages_np[rows], tis_np))
+                continue
             nlog_ref = None
             cached_ref_np = None
             if cfg.kl_coef > 0.0:

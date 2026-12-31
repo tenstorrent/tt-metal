@@ -400,9 +400,20 @@ def _load_qwen3_weights(
 
 
 def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
-    """Wrap each block, then the root, with FSDP; params matching ``replicate`` are not sharded."""
+    """Wrap each block, untied LM head, then the root, with FSDP; params matching ``replicate`` are not sharded."""
     for block in tt_model.blocks:
         ttml.fsdp.fully_shard(block, reshard_after_forward=True, replicate=replicate)
+    head = getattr(tt_model, "fc", None) or getattr(tt_model, "lm_head", None)
+    if head is not None:
+        tok_emb = getattr(tt_model, "tok_emb", None)
+        is_tied = (
+            tok_emb is not None
+            and hasattr(head, "weight")
+            and hasattr(tok_emb, "weight")
+            and head.weight is tok_emb.weight
+        )
+        if not is_tied:
+            ttml.fsdp.fully_shard(head, reshard_after_forward=True, replicate=replicate)
     ttml.fsdp.fully_shard(tt_model, reshard_after_forward=True, replicate=replicate)
     replicated = ttml.fsdp.replicated_parameters(tt_model)
     if replicated:

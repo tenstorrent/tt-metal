@@ -345,6 +345,19 @@ class Llama(AbstractModuleBase):
         if sequence_parallel:
             mark_partial(self.ln_fc, "tp")
 
+    def project_logits(self, hidden: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        logits = self.fc(hidden)
+        if self.padded_vocab_size != self.config.vocab_size:
+            if self.config.tp_strategy.tensor_parallel:
+                # Vocab-sharded logits can't be sliced, so mask the padded columns: at -1e4 they get zero probability
+                # and zero gradient.
+                logits = ttml.ops.binary.add(
+                    logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
+                )
+            else:
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
+        return logits
+
     def forward(
         self,
         input: ttml.autograd.Tensor,
@@ -352,6 +365,7 @@ class Llama(AbstractModuleBase):
         kv_cache: Optional[ttml.models.KvCache] = None,
         new_tokens: Optional[int] = None,
         unpadded_token_positions: Optional[ttml.autograd.Tensor] = None,
+        return_hidden: bool = False,
     ) -> ttml.autograd.Tensor:
         """``unpadded_token_positions``: [B, S] UINT32 ROW_MAJOR, sharded like input, ids < max_position_embeddings."""
         # Token IDs must be padded to the tile boundary so the embedding lookup
@@ -410,17 +424,9 @@ class Llama(AbstractModuleBase):
                 raise ValueError("Unknown runner type. Supported runner types ['default', 'memory_efficient']")
 
         out = self.ln_fc(out)
-        logits = self.fc(out)
-        if self.padded_vocab_size != self.config.vocab_size:
-            if self.config.tp_strategy.tensor_parallel:
-                # Vocab-sharded logits can't be sliced, so mask the padded columns: at -1e4 they get zero probability
-                # and zero gradient.
-                logits = ttml.ops.binary.add(
-                    logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
-                )
-            else:
-                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
-        return logits
+        if return_hidden:
+            return out
+        return self.project_logits(out)
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:
         """The mask added to the vocab-sharded logits: 0 on real columns, -1e4 on padded ones, in ``dtype``."""

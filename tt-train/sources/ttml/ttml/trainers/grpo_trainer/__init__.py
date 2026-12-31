@@ -26,6 +26,7 @@ from .grpo_trainer import (
     save_checkpoint,
     upload_micro_advantages,
 )
+from .chunked_loss import chunked_grpo_loss_and_backward, chunked_ref_nlog_probs
 from .rollout_batch_source import (
     InProcessRolloutBatchSource,
     RolloutBatchSource,
