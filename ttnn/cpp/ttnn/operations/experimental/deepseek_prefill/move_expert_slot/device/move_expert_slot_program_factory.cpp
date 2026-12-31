@@ -19,7 +19,7 @@
 //   4. The receiver waits for DONE, resets it and ends; later programs on its chip see the whole copy.
 //
 // NoCs: the reader reads DRAM on NOC_0 and the writer writes on NOC_1 (the reader/writer defaults). Fabric routers
-// deliver every incoming packet into the chip's DRAM on NOC_1, so the reader's DRAM reads must stay off it.
+// deliver every incoming packet into the chip on NOC_1, so the reader's DRAM reads stay off that NoC.
 
 #include "move_expert_slot_program_factory.hpp"
 
