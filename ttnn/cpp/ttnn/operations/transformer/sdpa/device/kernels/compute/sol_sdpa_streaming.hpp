@@ -39,12 +39,9 @@ struct SolComputeProf {
     uint64_t step3 = 0;
     uint64_t wait_k = 0;
     uint64_t s1 = 0;
-    uint64_t s2 = 0;
-    uint64_t s2b = 0;
-    uint64_t s3_s4 = 0;
-    uint64_t s5_s6 = 0;
-    uint64_t s6b = 0;
-    uint64_t subgrps = 0;
+    uint64_t s2 = 0;     // S2 + S2b + S3/S4
+    uint64_t s5_s6 = 0;  // S5 + S6 + S6b, and whole fused exact groups
+    uint64_t subgrps = 0;  // unfused exact groups + (fused exact groups << 16)
 };
 static SolComputeProf g_sol_cprof{};
 ALWI uint32_t sol_cprof_clk() {
@@ -1215,10 +1212,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         CircularBuffer(cb_exp_max_diff).wait_front(kExpDiffCap);
 
         // ---- S2b: single-pass SFPU-reduced lazy-rescale growth check ----
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-        const uint32_t t_s2b = sol_cprof_clk();
-        g_sol_cprof.s2 += static_cast<uint32_t>(t_s2b - t_s2);
-#endif
         if (n_init > 0) {
 #ifdef ARCH_BLACKHOLE
             uint32_t n_batches = 0;
@@ -1333,10 +1326,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 
         // ---- S3 + S4: compute local alpha & update cb_max_in; when rescale, immediately rescale prev_out/sum ----
         // Fusing S4 inside the g0 loop lets cb_exp_max_diff stay compact (kExpDiffCap <= 4-8 tiles instead of 2*mg).
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-        const uint32_t t_s3 = sol_cprof_clk();
-        g_sol_cprof.s2b += static_cast<uint32_t>(t_s3 - t_s2b);
-#endif
         if (rescale) {
             exp_packthread_tile_init<EXP_APPROX_MODE>();
         }
@@ -1434,7 +1423,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         }
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-        g_sol_cprof.s3_s4 += static_cast<uint32_t>(sol_cprof_clk() - t_s3);
+        // C_S2 covers S2 + S2b + S3/S4 (kept as one zone for the Tracy kernel config buffer budget).
+        g_sol_cprof.s2 += static_cast<uint32_t>(sol_cprof_clk() - t_s2);
 #endif
     }
 
@@ -1558,10 +1548,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         // Early-pop cb_v_in immediately after S6 (hardware-pipelined via STALL_THCON/UNPACK).
         CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
     }
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-    const uint32_t t_s6b = sol_cprof_clk();
-    g_sol_cprof.s5_s6 += static_cast<uint32_t>(t_s6b - t_s5);
-#endif
     // s5_flush(st, true) leaves packer in cb_prev_out (compile-time no-op -> cb_sum_in on bf16/HiFi2).
     sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_sum_in>();
     sol_s6b_sum_batched<Sq_chunk_t, kDst, cb_qkt_im, cb_col_identity, cb_sum_in>(
@@ -1572,7 +1558,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     }
     sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-    g_sol_cprof.s6b += static_cast<uint32_t>(sol_cprof_clk() - t_s6b);
+    // C_S5_S6 covers S5 + S6 + S6b (one zone for the Tracy kernel config buffer budget).
+    g_sol_cprof.s5_s6 += static_cast<uint32_t>(sol_cprof_clk() - t_s5);
 #endif
 
     CircularBuffer(cb_max_scratch).pop_front(kGroupStatsCap);
@@ -1660,6 +1647,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     SolStepState<kDst, kMaxGroupSlots> st{};
     st.W = W;
     st.off = off;
+    st.sub_init_done = true;
     if constexpr (kSolFuseExact) {
         if (fused) {
             cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
@@ -1694,7 +1682,18 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                     if (st.uu == 0) {
                         tile_regs_acquire();
                     }
-                    if (cw != mm_cw) {
+                    if (kSolFuseExact && !st.sub_init_done) {
+                        // A P@V ran since the last QK^T: restore the transposed QK^T unpack/addrmod state (the HiFi
+                        // no-MOP replay image is shared by both matmuls).
+                        if (st.mm_fmt) {
+                            sdpa_maybe_reconfig_data_format<cb_v_in, cb_kt_in, cb_qkt_im, cb_q_in>();
+                            st.mm_fmt = false;
+                        }
+                        sol_pv_mm_reinit_no_replay(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                        st.sub_init_done = true;
+                        st.pv_stride = 0;
+                        mm_cw = cw;
+                    } else if (cw != mm_cw) {
                         if constexpr (
                             (sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) ||
                             sdpa_compute_lofi) {
@@ -1717,19 +1716,17 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                     if constexpr (kSolFuseExact) {
                         if (fused) {
                             // DEST[r][c] += max_tile[slot, r] @ (-1 column)^T = -m_old[row] on every column.
-                            // One row per call (rt=1) keeps the unpacker in reuse-A mode with stride 1 over cb_max_in.
-                            for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                                sol_matmul_block(
-                                    cb_max_in,
-                                    cb_col_identity,
-                                    static_cast<uint32_t>(slots[g]) * Sq_chunk_t + r,
-                                    1u,
-                                    st.uu_tiles + r * cw,
-                                    true,
-                                    cw,
-                                    1u,
-                                    1u);
-                            }
+                            // kt_dim = 1 strides the reuse-A unpack over the consecutive per-row max tiles.
+                            sol_matmul_block(
+                                cb_max_in,
+                                cb_col_identity,
+                                static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
+                                1u,
+                                st.uu_tiles,
+                                true,
+                                cw,
+                                Sq_chunk_t,
+                                1u);
                         }
                     }
                     st.unit_g[st.uu] = static_cast<uint8_t>(g);
@@ -1741,18 +1738,16 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 }
                 col += rw;
             }
+            // Members' P@V interleaves with the next members' QK^T (PV of g runs once its last P batch is packed).
+            st.cbatch[g] = static_cast<uint8_t>(st.batch_idx);
+            st.batch_completes = true;
+            st.n_done = g + 1;
         }
         if (fused) {
-            // P@V is deferred until every member's P is packed: K is released here (as early as the unfused S1)
-            // so the Reader prefetches the next batch's K while the PV phase runs, and one PACK_DONE covers all.
+            // Every QK^T is issued: release K before the trailing P@V so the Reader can start the next batch's K.
             if (is_last_group) {
                 CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
             }
-            for (uint32_t g = 0; g < n_slots; ++g) {
-                st.cbatch[g] = static_cast<uint8_t>(st.batch_idx);
-            }
-            st.batch_completes = true;
-            st.n_done = n_slots;
             s5_flush(st, true);
         } else {
             sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);

@@ -283,10 +283,7 @@ void kernel_main() {
     DeviceTimestampedData("C_WAIT_K", sol_sdpa_compute::g_sol_cprof.wait_k);
     DeviceTimestampedData("C_S1", sol_sdpa_compute::g_sol_cprof.s1);
     DeviceTimestampedData("C_S2", sol_sdpa_compute::g_sol_cprof.s2);
-    DeviceTimestampedData("C_S2B", sol_sdpa_compute::g_sol_cprof.s2b);
-    DeviceTimestampedData("C_S3_S4", sol_sdpa_compute::g_sol_cprof.s3_s4);
     DeviceTimestampedData("C_S5_S6", sol_sdpa_compute::g_sol_cprof.s5_s6);
-    DeviceTimestampedData("C_S6B", sol_sdpa_compute::g_sol_cprof.s6b);
     DeviceTimestampedData("C_SUBGRPS", sol_sdpa_compute::g_sol_cprof.subgrps);
 #endif
 }
