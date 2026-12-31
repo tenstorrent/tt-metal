@@ -19,14 +19,14 @@ accumulates in fp32 and rounds once. The fp32 slices and sums sit in L1. t is a 
 op sequence: each t runs its own programs, so a trace serves one t.
 
 Each device's share of a bucket must be a whole number of 32-row tiles of merged rows for every t the
-bucket serves (`bucket_config.bucket_length_multiple`; `resolve_parallel` checks the buckets, `forward` its input).
+bucket serves (`host_config.bucket_length_multiple`; `resolve_parallel` checks the buckets, `forward` its input).
 """
 
 from __future__ import annotations
 
 import ttnn
 
-from .bucket_config import TILE_SIZE
+from .host_config import TILE_SIZE
 from .model_config import MoonViTConfig
 from .module import Module
 

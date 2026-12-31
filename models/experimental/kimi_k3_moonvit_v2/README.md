@@ -85,34 +85,29 @@ How the bucket lengths were picked:
 - **36,864 and 55,296:** between two of those, to keep the steps small. From 6,144 up, each bucket is at most a
   third longer than the one before.
 
-How the op configs were picked, for each bucket on its own except where noted. The full traced model was timed with the
-old and new values in turn, on the bucket's `PERF_CASES` image and video chunk and on a small image. A change was
-kept only if the model got faster by more than the times varied and its output stayed the same, bit for bit.
+The op configs are chosen per bucket, except where noted, for the speed of the full traced model. A value that changes
+the output is not used just because it is faster.
 
-- **Q chunk size:** ring attention hands out work as one Q chunk of one head at a time, over 110 cores. Most of the gain
-  comes from a Q that splits a chip's rows evenly over the cores: a smaller chunk can leave the busiest core fewer rows,
-  but adds a little work per chunk.
-- **K chunk size:** 512, and 256 in 1,024, where a chip holds only 256 rows. Any other K changes the output slightly,
-  so none was taken. In 36,864, Q = 256 with K = 384 is faster, but its error against the fp32 reference is larger.
-- **Block sizes of `wqkv`, `wo`, `fc0` and `fc1`:** the fastest for each layer at one ring chip's share of the bucket,
-  among those with the same K block (`k`), which changes the output slightly. Mostly this means an M block (`m`) that
-  fits the rows each core gets. In 30,720, 36,864, 55,296 and 67,584, no other blocks made the model faster than those
-  picked for 67,584 before, which 73,728 uses too. Subblocks hold at most 4 tiles, since fp32 accumulation halves the
-  destination register.
-- **L1 placements:** as many as fit and make the model faster. A tensor in L1 shares each core's L1 with the circular
-  buffers of the ops that run meanwhile, so the longer the bucket, the fewer fit.
+- **Q chunk size:** ring attention hands out work as one Q chunk of one head at a time, over 110 cores. Q is set to
+  split a chip's rows evenly over the cores: a smaller chunk can leave the busiest core fewer rows, but adds a little
+  work per chunk.
+- **K chunk size:** 512, and 256 in 1,024, where a chip holds only 256 rows. K changes the output slightly, so it is the
+  same in every other bucket.
+- **Block sizes of `wqkv`, `wo`, `fc0` and `fc1`:** each layer has the same K block (`k`) in every bucket, because it
+  changes the output slightly. The M block (`m`) mostly fits the rows each core gets. 30,720, 36,864, 55,296, 67,584 and
+  73,728 share one set. Subblocks hold at most 4 tiles, since fp32 accumulation halves the destination register.
+- **L1 placements:** a tensor in L1 saves DRAM traffic, but shares each core's L1 with the circular buffers of the ops
+  that run meanwhile, so the longer the bucket, the fewer fit.
 - **Sharded placements:** in 1,024, 2,048 and 4,096 the outputs of `wo` and `fc1` and the residual stream have the same
   shards, so the residual adds read and write only their own core's L1. In 6,144, 8,192 and 12,288 only the outputs of
-  `wo` and `fc1` are sharded. In 10,240 those do not fit together with the residual stream in L1, which is faster. From
-  16,384 up, sharding made no clear difference or did not fit. Sharded norm outputs and sharded RoPE tables gave no
-  clear gain in any bucket. The ops that split and merge the heads, and ring attention, do not take sharded tensors in
-  the layouts used here.
+  `wo` and `fc1` are sharded. 10,240 has the residual stream in interleaved L1 instead. 16,384 and longer shard
+  nothing. The ops that split and merge the heads, and ring attention, do not take sharded tensors in the layouts used
+  here.
 - **Ring attention's semaphores:** `TT_CCL` creates them when it is built, before any tensor is in L1 (`tt/ccl.py`).
   They stay in L1, so created later they could land below the tensors of the bucket that runs first, and take the L1
   above them from every other bucket.
-- **Patch embed and projector:** the same values in every bucket, picked for 67,584: they run once per input, and other
-  blocks made no measurable difference to the model. Patch embed uses `ttnn.linear`, which is faster there than
-  `minimal_matmul`.
+- **Patch embed and projector:** the same values in every bucket, since they run only once per input. Patch embed uses
+  `ttnn.linear`, which is faster there than `minimal_matmul`.
 
 Two other choices were made for speed:
 

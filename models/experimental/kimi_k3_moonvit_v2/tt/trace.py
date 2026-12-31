@@ -30,7 +30,7 @@ class Trace:
 
     `forward` must read only inputs that keep their address (tensors kept alive, or `DeviceInput`s),
     and must have run once untraced first: that compiles its programs and allocates the ring attention
-    semaphores and buffers, which cannot happen inside a capture. Every replay writes `output`. Use it
+    buffers, neither of which can happen inside a capture. Every replay writes `output`. Use it
     as a context manager, or call `release`, so the trace is released when a check fails.
     """
 

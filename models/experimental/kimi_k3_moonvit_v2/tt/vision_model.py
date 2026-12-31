@@ -88,17 +88,14 @@ class TT_MoonViT_Encoder(Module):
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """`MoonViT3dEncoder.forward`: every block, then the final norm. [1, 1, rows, hidden_size] ->
-        the same shape. Each block's output is freed once the next has read it; `x` is left
-        allocated: the caller owns it."""
-        h = x
+        the same shape. `x` and each block's output are freed once the next block has read them: the caller
+        hands `x` over. The residual stream may be in L1, where `x` would otherwise stay through every block."""
         for block in self.blocks:
-            out = block(h, rope, logical_n, op_configs)
-            if h is not x:
-                ttnn.deallocate(h)
-            h = out
-        out = self.final_layernorm(h)
-        if h is not x:
-            ttnn.deallocate(h)
+            out = block(x, rope, logical_n, op_configs)
+            ttnn.deallocate(x)
+            x = out
+        out = self.final_layernorm(x)
+        ttnn.deallocate(x)
         return out
 
 
@@ -124,9 +121,7 @@ class TT_MoonViT_Vision_Tower(Module):
         """Patch embed, every block and the final norm -> bf16 [1, 1, S/sp, hidden], rows in window order. The same ops
         for a still image and for a video chunk of any t: the rows of every frame are attended to together."""
         embedded = self.patch_embed(patches, pos_emb, op_configs)
-        encoded = self.encoder(embedded, rope, logical_n, op_configs)
-        ttnn.deallocate(embedded)
-        return encoded
+        return self.encoder(embedded, rope, logical_n, op_configs)  # frees the patch embed's output
 
 
 class TT_MoonViT_Vision_Model(Module):

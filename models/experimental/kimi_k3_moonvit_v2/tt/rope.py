@@ -22,8 +22,8 @@ import torch
 
 import ttnn
 
-from .bucket_config import TILE_SIZE
 from .device_input import DeviceInput
+from .host_config import TILE_SIZE
 from .model_config import MoonViTConfig, VisionParallel
 
 
