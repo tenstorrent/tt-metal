@@ -1,7 +1,7 @@
 # ViT Quasar per-op tests on ttsim
 
 All 31 cases: 31 passed, 0 xfail, 0 failed, 0 skipped, 0 not run.
-Last run: 2026-12-14, commit 44fb7fbf7e9, ttsim 5d9074a6 (libttsim.so built 2026-12-14 09:16 UTC), grid end 3,2, all 31 cases, in 8 `-k` parts run side by side.
+Last run: 2026-12-30, commit 6d28990cbe7e + uncommitted changes in quasar/, ttsim 8a5ed0ea (libttsim.so built 2026-12-30 15:03 UTC), grid end 3,2, all 31 cases, in 8 `-k` parts run side by side.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.

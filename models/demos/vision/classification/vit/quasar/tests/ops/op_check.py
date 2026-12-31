@@ -104,7 +104,7 @@ def _build(value, device, generator):
 
 
 def _run(name, device, args, kwargs, where, device_error=None):
-    """The call's tensor outputs in torch, with every device tensor of the call freed:
+    """The call's tensor outputs in torch and their specs, with every device tensor of the call freed:
     the inputs fill L1 as they did in the model, which had room for one call at a time. An op that
     raises ``device_error`` is an expected failure; any other error fails the test."""
     generator = torch.Generator().manual_seed(0)
@@ -121,11 +121,14 @@ def _run(name, device, args, kwargs, where, device_error=None):
                 pytest.xfail(device_error)
             raise
     outputs = result if isinstance(result, (tuple, list)) else (result,)
-    outputs = [ttnn.to_torch(output) for output in outputs if isinstance(output, ttnn.Tensor)]
+    outputs = [output for output in outputs if isinstance(output, ttnn.Tensor)]
+    # to_torch drops the spec, the only thing to_layout and to_memory_config change.
+    specs = [(output.dtype, output.layout, output.memory_config()) for output in outputs]
+    outputs = [ttnn.to_torch(output) for output in outputs]
     for tensor in _tensors([args, list(kwargs.values()), result]):
         if ttnn.is_tensor_storage_on_device(tensor) and tensor.is_allocated():
             ttnn.deallocate(tensor)
-    return outputs
+    return outputs, specs
 
 
 def _mismatch(host, dev):
@@ -155,9 +158,11 @@ def _mismatch(host, dev):
 def check_call(name, device, args, kwargs, device_error=None):
     """``qttnn.<name>(*args, **kwargs)`` on the device matches the host op. ``device_error``: the
     reason the op raised on the device in the recorded run; the same error again is an xfail."""
-    expected = _run(name, device, args, kwargs, "host")
-    actual = _run(name, device, args, kwargs, "device", device_error)
+    expected, host_specs = _run(name, device, args, kwargs, "host")
+    actual, dev_specs = _run(name, device, args, kwargs, "device", device_error)
     assert len(actual) == len(expected), f"{len(actual)} device outputs, {len(expected)} host outputs"
+    for i, (host_spec, dev_spec) in enumerate(zip(host_specs, dev_specs)):
+        assert host_spec == dev_spec, f"output {i}: host {host_spec}, device {dev_spec}"
     for i, (host, dev) in enumerate(zip(expected, actual)):
         assert host.shape == dev.shape, f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
         mismatch = _mismatch(host, dev)

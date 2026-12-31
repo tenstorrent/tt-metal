@@ -25,8 +25,8 @@ error. When such a case runs:
 The recording on Blackhole (2 cores) has one: the softmax, whose kernel needs the multi-threaded data
 movement Blackhole lacks.
 
-A case passes when the device output has PCC >= 0.99 with the host output and differs from it by at
-most 10% of the host's largest value.
+A case passes when the device output has the host output's shape, dtype, layout and memory config, has
+PCC >= 0.99 with it and differs from it by at most 10% of the host's largest value.
 
 ## Run
 

@@ -126,8 +126,9 @@ class _Results:
             outcome, why = "failed", _why(crash.message if crash is not None else str(report.longrepr))
         else:
             outcome, why = "passed", ""
-        # The first result that is not a pass: a teardown error must not hide the call's failure.
-        if report.nodeid not in self.not_passed:
+        # The first failure, else the first skip or xfail: a teardown error must not hide the call's failure,
+        # nor an xfail the teardown error.
+        if report.nodeid not in self.not_passed or (outcome == "failed" and self.updates[report.nodeid][0] != "failed"):
             self.record(report.nodeid, (outcome, why, _device_op(_case(report.nodeid)[0])))
         if outcome != "passed":
             self.not_passed.add(report.nodeid)
