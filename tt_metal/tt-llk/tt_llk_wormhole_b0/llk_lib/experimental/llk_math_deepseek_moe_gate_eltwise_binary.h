@@ -13,8 +13,6 @@
 #include "llk_assert.h"
 #include "llk_math_common.h"
 
-using namespace ckernel;
-
 enum class DeepseekMoeGateEltwiseBinaryMode
 {
     COPY,
@@ -122,31 +120,33 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
     // Just hardcode the math ops in _llk_math_deepseek_moe_gate_eltwise_binary_ since we only have 1 face
     if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWADD)
     {
-        math_op = TT_OP_ELWADD(0, acc_to_dest, broadcast_type, addr_mod, dst_math_offset);
+        math_op = TT_OP_ELWADD(0 /*clear_dvalid*/, acc_to_dest, broadcast_type, addr_mod, dst_math_offset);
     }
     else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWSUB)
     {
-        math_op = TT_OP_ELWSUB(0, acc_to_dest, broadcast_type, addr_mod, dst_math_offset);
+        math_op = TT_OP_ELWSUB(0 /*clear_dvalid*/, acc_to_dest, broadcast_type, addr_mod, dst_math_offset);
     }
     else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL)
     {
         static_assert(!high_fidelity, "High fidelity is not supported for ELWMUL");
-        math_op = TT_OP_ELWMUL(0, 0, broadcast_type, addr_mod, dst_math_offset);
+        math_op = TT_OP_ELWMUL(0 /*clear_dvalid*/, 0 /*dest_accum_en*/, broadcast_type, addr_mod, dst_math_offset);
     }
     if constexpr (mode == DeepseekMoeGateEltwiseBinaryMode::RELOAD)
     {
-        TTI_REPLAY(ckernel::math::replay_buf_offset, 5 /*len*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+        // Replay length of the Dest -> SrcA face reload: one stall and four four-row MOVD2A.
+        constexpr std::uint32_t reload_replay_len = 5;
+        TTI_REPLAY(ckernel::math::replay_buf_offset, reload_replay_len /*len*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
         deepseek_moe_gate_eltwise_binary_reuse_dest_as_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>();
-        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 5, 0, 0);
+        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, reload_replay_len /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
         ckernel_template tmp(outerloop, innerloop, math_op);
         tmp.set_start_op(replay_instr);
-        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
+        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB));
         tmp.program();
     }
     else
     {
-        ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(0, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0), math_op);
-        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
+        ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(0 /*dest_32b_lo*/, 0 /*src*/, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0 /*dst*/), math_op);
+        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB));
         tmp.program();
     }
 }
