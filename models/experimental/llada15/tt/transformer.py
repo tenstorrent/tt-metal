@@ -35,16 +35,18 @@ class Precision:
     activations: ttnn.DataType = ttnn.bfloat16  # between the norm and the residual add, also over the fabric
     # HiFi2 skips the lowest mantissa bit of one BFLOAT16 operand: every matmul then comes out about 0.4 % small.
     linear_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi3
+    linear_fp32: bool = True  # off: 16-bit registers in the blocks' matmuls; the LM head's stay 32-bit
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32: bool = True  # off: 16-bit registers and SDPA's faster streaming kernel
 
 
 LOSSLESS = Precision()
-# 98.8 % top-1 agreement with the CPU reference on masked positions, against 99.5 % lossless.
+# 98.3 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless.
 LOW_PRECISION = Precision(
     weights=ttnn.bfloat8_b,
     activations=ttnn.bfloat8_b,
     linear_fidelity=ttnn.MathFidelity.LoFi,
+    linear_fp32=False,
     sdpa_fidelity=ttnn.MathFidelity.HiFi2,
     sdpa_fp32=False,
 )
@@ -73,6 +75,9 @@ FUSED_GATHER_BLOCKS = {3072: (4, 6), 6144: (4, 6)}
 
 # Reduce ff_out's blocks while the matmul computes the next ones. For attn_out, a smaller matmul, it is slower.
 FUSED_REDUCE_SCATTER = True
+
+# The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
+HEAD_1D = True
 
 # Finite, so that a row with every key masked cannot produce NaN.
 MASKED = -(2.0**127)
@@ -104,14 +109,24 @@ def _compute_config(mesh_device, fidelity, *, packer_l1_acc=False, fp32=True):
     )
 
 
-def _linear_args(precision, mesh_device, ccl_manager, mesh_axis):
+def _subblock_width(layer) -> int:
+    """Of the blocks' matmuls, whose subblocks are 3 high: DST holds 4 tiles of 32 bits or 8 of 16."""
+    return 1 if layer.compute_config.fp32_dest_acc_en else 2
+
+
+def _linear_args(precision, mesh_device, ccl_manager, mesh_axis, *, fp32=None):
     return {
         "bias": False,
         "dtype": precision.weights,
         "mesh_device": mesh_device,
         "mesh_axis": mesh_axis,
         "ccl_manager": ccl_manager,
-        "compute_kernel_config": _compute_config(mesh_device, precision.linear_fidelity, packer_l1_acc=True),
+        "compute_kernel_config": _compute_config(
+            mesh_device,
+            precision.linear_fidelity,
+            packer_l1_acc=True,
+            fp32=precision.linear_fp32 if fp32 is None else fp32,
+        ),
     }
 
 
@@ -119,14 +134,44 @@ def _matmul(layer, x: ttnn.Tensor, *, dtype=None, memory_config=None) -> ttnn.Te
     """x @ the weight of a tt_dit parallel linear layer, without the layer's collectives. Keeps x's dtype by default."""
     weight = layer.weight.data
     grid = x.device().compute_with_storage_grid_size()
+    config = get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid)
+    if config.subblock_h == 3 and config.N_block_size % 2 == 0:
+        config.subblock_w = _subblock_width(layer)
     return ttnn.experimental.minimal_matmul(
         input_tensor=x,
         weight_tensor=weight,
-        config=get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid),
+        config=config,
         compute_kernel_config=layer.compute_config,
         fuse_swiglu=getattr(layer, "fuse_swiglu", False),
         dtype=dtype or x.dtype,
         memory_config=memory_config or ACTIVATION_MEMORY,
+    )
+
+
+def _head_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
+    """FLOAT32 logits, each core computing the same number of vocabulary columns for all rows."""
+    grid = x.device().compute_with_storage_grid_size()
+    rows, columns = x.padded_shape[-2] // 32, layer.weight.data.padded_shape[-1] // 32
+    per_core = -(-columns // (grid.x * grid.y))
+    if not HEAD_1D or per_core % 3 or rows > 8:  # what fits beside the blocks' L1 buffers, with subblocks 3 wide
+        return _matmul(layer, x, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.linear(
+        x,
+        layer.weight.data,
+        program_config=ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=grid,
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=3,
+            per_core_M=rows,
+            per_core_N=per_core,
+            fuse_batch=True,
+            fused_activation=None,
+            mcast_in0=True,
+        ),
+        compute_kernel_config=layer.compute_config,
+        dtype=ttnn.float32,
+        memory_config=ACTIVATION_MEMORY,
     )
 
 
@@ -148,7 +193,7 @@ def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
         K_block_size=k_block,
         N_block_size=n_block,
         subblock_h=3,
-        subblock_w=1,
+        subblock_w=_subblock_width(layer),
         compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),  # the gather's own cores take the other rows
     )
     return ttnn.experimental.all_gather_minimal_matmul_async(
@@ -184,7 +229,7 @@ def _fused_matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
         K_block_size=4,
         N_block_size=6,
         subblock_h=3,
-        subblock_w=1,
+        subblock_w=_subblock_width(layer),
         compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),
     )
     return ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
@@ -363,11 +408,16 @@ class LLaDALMHead(Module):
         parallel = {"mesh_device": mesh_device, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
         self.ln_f = DistributedRMSNorm(config.d_model, norm_eps=config.rms_norm_eps, **parallel)
         self.ff_out = ColParallelLinear(
-            config.d_model, config.vocab_size, **_linear_args(config.precision, mesh_device, ccl_manager, mesh_axis)
+            config.d_model,
+            config.vocab_size,
+            **_linear_args(config.precision, mesh_device, ccl_manager, mesh_axis, fp32=True),
         )
 
     def forward(self, x: ttnn.Tensor, *, rows: int) -> ttnn.Tensor:
-        """[1, 1, rows, vocab / devices] FLOAT32 logits, split over the mesh axis as ``LLaDASampler`` takes them."""
+        """[1, 1, rows, vocab / devices] FLOAT32 logits, split over the mesh axis as ``LLaDASampler`` takes them.
+
+        They are in L1 and the blocks need that memory: free them before the next forward.
+        """
         _, _, sequence, width = x.shape
         x = ttnn.slice(x, [0, 0, sequence - rows, 0], [1, 1, sequence, width], memory_config=ACTIVATION_MEMORY)
         x = self._ccl_manager.all_gather_persistent_buffer(
@@ -378,7 +428,7 @@ class LLaDALMHead(Module):
             memory_config=ACTIVATION_MEMORY,
         )
         # BFLOAT16 steps are 0.125 between 16 and 32, where confident logits lie: they would tie.
-        return _matmul(self.ff_out, x, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return _head_matmul(self.ff_out, x)
 
 
 class LLaDATransformer(Module):
