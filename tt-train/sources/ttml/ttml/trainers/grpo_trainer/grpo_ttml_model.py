@@ -132,7 +132,11 @@ def _is_lora_legacy_checkpoint(checkpoint_path: str) -> bool:
     try:
         with open(checkpoint_path, "rb") as f:
             manifest = _read_record0(f).get("manifest", {})
-        model_keys = manifest.get("model", ())
+        model_skeleton = manifest.get("model", {})
+        if isinstance(model_skeleton, dict) and isinstance(model_skeleton.get("named_parameters"), dict):
+            model_keys = model_skeleton["named_parameters"]
+        else:
+            model_keys = model_skeleton
         return any(str(k).startswith("LoraModel/") for k in model_keys)
     except Exception:
         return False

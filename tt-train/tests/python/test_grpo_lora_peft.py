@@ -160,6 +160,40 @@ def test_grpo_config_peft_validation_roundtrip_and_yaml(expect_error):
             optimizer_dict={"type": "AdamW", "lr": 1e-3},
         )
 
+    # _init_ref_model must reject non-LoRA trainable params (e.g. trainable_modules / is_bias_trainable)
+    # when kl_coef > 0 relies on disable_adapters().
+    stub = object.__new__(GRPOTrainer)
+    stub.config = GRPOConfig(
+        **{
+            **_BASE_GRPO_DICT,
+            "kl_coef": 0.01,
+            "peft_config": LoraConfig(rank=4, target_modules=["q_proj"]),
+        }
+    )
+
+    class _FakeParam:
+        def __init__(self, req: bool) -> None:
+            self._req = req
+
+        def get_requires_grad(self) -> bool:
+            return self._req
+
+    class _FakeLoraWithBias:
+        def disable_adapters(self):
+            raise NotImplementedError
+
+        def parameters(self):
+            return {
+                "LoraModel/model/blocks/0/self_attn/q_proj/weight": _FakeParam(False),
+                "LoraModel/model/blocks/0/self_attn/q_proj/lora_A": _FakeParam(True),
+                "LoraModel/model/blocks/0/self_attn/q_proj/lora_B": _FakeParam(True),
+                "LoraModel/model/blocks/0/self_attn/q_proj/bias": _FakeParam(True),
+            }
+
+    stub.model = _FakeLoraWithBias()
+    with expect_error(ValueError, "requires all non-LoRA parameters to be frozen"):
+        stub._init_ref_model()
+
 
 # ---------------------------------------------------------------------------
 # Helpers for tiny HF model + deterministic tokenizer
@@ -239,7 +273,9 @@ def _reset_and_close_device() -> None:
 
 
 @pytest.mark.requires_device
-def test_grpo_lora_e2e_training_kl_disable_adapters_merged_export_and_peft_parity(tmp_path, release_metal_env):
+def test_grpo_lora_e2e_training_kl_disable_adapters_merged_export_and_peft_parity(
+    tmp_path, release_metal_env, monkeypatch
+):
     """End-to-end device test covering LoRA GRPO, KL-to-base, merged/streaming export, and HF PEFT delta parity."""
     pytest.importorskip("peft")
     release_metal_env()
@@ -436,7 +472,8 @@ def test_grpo_lora_e2e_training_kl_disable_adapters_merged_export_and_peft_parit
             np.testing.assert_array_equal(before, trainer.model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32))
 
         # 6. PEFT export (auto-checkpoint + explicit with base_model_name_or_path override) & adapter-delta parity.
-        ckpt_peft_dir = out_dir / "checkpoints" / "grpo_step_2" / "peft_adapter"
+        ckpt_dir = out_dir / "checkpoints" / "grpo_step_2"
+        ckpt_peft_dir = ckpt_dir / "peft_adapter"
         assert (ckpt_peft_dir / ADAPTER_CONFIG_NAME).is_file()
         assert (ckpt_peft_dir / ADAPTER_WEIGHTS_NAME).is_file()
 
@@ -462,6 +499,34 @@ def test_grpo_lora_e2e_training_kl_disable_adapters_merged_export_and_peft_parit
         assert np.linalg.norm(hf_delta) > 1e-3, "premise: training moved the logits"
         rel_delta_err = float(np.linalg.norm(ttml_delta - hf_delta) / np.linalg.norm(hf_delta))
         assert rel_delta_err < MAX_DELTA_ERROR, f"Adapter logit delta off by {rel_delta_err:.2%}"
+
+        # 7. Legacy LoRA checkpoint.pkl detection & resume preserves BF16 base + FP32 trained LoRA weights.
+        assert grpo_ttml_model._is_lora_legacy_checkpoint(str(ckpt_dir / grpo_ttml_model.CHECKPOINT_FILE))
+        monkeypatch.setattr(
+            grpo_ttml_model,
+            "open_device",
+            lambda *_a, **_kw: ttml.autograd.AutoContext.get_instance().get_device(),
+        )
+        resumed_model, _ = grpo_ttml_model.setup_ttml_model(
+            tf_cfg,
+            dev_cfg,
+            str(ckpt_dir),
+            precision={"master_dtype": "float32"},
+            peft_config=lora_cfg,
+        )
+        assert isinstance(resumed_model, LoraModel)
+        resumed_params = resumed_model.parameters()
+        resumed_lora_b_moved = 0
+        for k, t in resumed_params.items():
+            native_dt = t.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype
+            expected_dt = ttnn.DataType.FLOAT32 if t.get_requires_grad() else ttnn.DataType.BFLOAT16
+            assert native_dt == expected_dt, f"Resumed param {k} has dtype {native_dt}, expected {expected_dt}"
+            if not t.get_requires_grad():
+                np.testing.assert_array_equal(base_before[k], t.to_numpy(ttnn.DataType.FLOAT32))
+            elif "lora_B" in k and np.any(t.to_numpy(ttnn.DataType.FLOAT32) != 0):
+                resumed_lora_b_moved += 1
+        assert resumed_lora_b_moved == len(lora_b_before), "Resumed LoRA checkpoint should restore non-zero lora_B"
+        del resumed_model, resumed_params
     finally:
         _reset_and_close_device()
 
