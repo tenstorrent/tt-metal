@@ -607,15 +607,16 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     // plans: there every extra pass re-walks all ring shards and the 5s single-pass full head-group multicast is
     // lost (measured 15s 8K +-1%, 10s +1-3%, 5s +41%). Forced-dense query rows (dense-prefix sinks, exact mask)
     // cluster into one contiguous item and serialize on one team (10s dense_prefix 13.8 -> 24.0 ms).
-    const bool dyn_work = ring_size == 1u && nb > 0u && num_cores >= 2u && !has_exact_block_mask &&
-                          !(args.dense_prefix_queries && args.num_sinks() > 0u);
-    // bf16 K/V: 2-core multicast teams, last 15% of each head in half-size items. Compact (bf8) K/V: DRAM is cheap,
-    // solo cores with full-size items only.
+    // Also bf16 K/V only (bf8 K/V single chip: sc_8192 +34%, sc_16384 +4%, sc_32768 -2%), and only with >= 8 Q blocks
+    // per core so there are enough items to balance (sc_2048 bf16 +9%).
     const bool dyn_wide_kv = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_k.dtype())) >=
                              tt::tile_size(tt::DataFormat::Float16_b);
-    const uint32_t dyn_team_req = dyn_wide_kv ? 2u : 1u;
+    const bool dyn_work = ring_size == 1u && dyn_wide_kv && num_cores >= 2u && NH * nb >= 8u * num_cores &&
+                          !has_exact_block_mask && !(args.dense_prefix_queries && args.num_sinks() > 0u);
+    // 2-core multicast teams; the last 15% of each head goes in half-size items queued last to even out the tail.
+    const uint32_t dyn_team_req = 2u;
     const uint32_t dyn_slots_req = 0u;  // 0 = resident_slots
-    const uint32_t dyn_frac_a_pct = dyn_wide_kv ? 85u : 100u;
+    const uint32_t dyn_frac_a_pct = 85u;
     const uint32_t dyn_slots_b_req = 0u;  // 0 = ceil(slots / 2)
     const uint32_t dyn_union_slots = std::max(max_g_size, dyn_team_req);
     const uint32_t dyn_ret_offset = dyn_union_slots * 16u;

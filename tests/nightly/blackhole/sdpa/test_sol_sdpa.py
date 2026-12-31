@@ -193,6 +193,39 @@ def test_sol_sdpa_bf16_hifi2(device, D, seq_len, tau):
 
 
 @run_for_blackhole()
+@pytest.mark.parametrize("tau", [-1e4, 1.0], ids=["keep_all", "tau1"])
+def test_sol_sdpa_dynamic_queue(device, tau):
+    """bf16 shape with >= 8 Q blocks per core, so the single-chip dynamic work queue is used: accuracy on a subset
+    of heads vs the fp64 reference, and bitwise-identical output across runs (each Q block is computed by exactly
+    one core whatever order the teams claim items in)."""
+    H, seq_len, D = 16, 4096, 128
+    heads = [0, 9, 15]
+    q, k, v = (x.bfloat16().float() for x in make_coherent_qkv(H, seq_len, D, seed=404))
+    ref = sol_attn_algorithm1_ref(
+        q, k, v, tau=tau, thresh_type="diag", ring_size=1, block_size=BLOCK_SIZE, band=1, heads=heads
+    )
+
+    tt_q = _upload_tile(q, device, ttnn.bfloat16)
+    tt_k = _upload_tile(k, device, ttnn.bfloat16)
+    tt_v = _upload_tile(v, device, ttnn.bfloat16)
+    outs = []
+    for _ in range(3):
+        tt_out = _call_sol_sdpa(device, tt_q, tt_k, tt_v, seq_len=seq_len, head_dim=D, tau=tau, band=1)
+        outs.append(ttnn.to_torch(tt_out).float()[:, :, :seq_len, :])
+        ttnn.deallocate(tt_out)
+    for i in (1, 2):
+        assert torch.equal(outs[0], outs[i]), f"run {i} differs from run 0"
+
+    _assert_accuracy(
+        f"sol_sdpa dyn-queue bf16/HiFi2 H={H} S={seq_len} tau={tau} rho={ref['density']:.3f}",
+        outs[0][:, heads],
+        ref["output"][:, heads, :seq_len, :],
+        min_pcc=HIFI2_MIN_PCC,
+        max_rel_rmse=HIFI2_MAX_REL_RMSE,
+    )
+
+
+@run_for_blackhole()
 @pytest.mark.parametrize("tau", [-1e4, 1.0, 50.0], ids=["keep_all", "tau1", "approx_band"])
 def test_sol_sdpa_bf8_lofi(device, tau):
     """Low-precision bf16 Q + bfloat8_b K/V with LoFi matmuls vs fp64 Algorithm 1 reference."""
