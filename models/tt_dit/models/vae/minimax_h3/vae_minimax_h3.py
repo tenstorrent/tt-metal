@@ -1002,10 +1002,9 @@ class MiniMaxH3Vae:
 
         mesh_rows, mesh_cols = tuple(self.mesh_device.shape)
         wave_size = self.mesh_device.get_num_devices()
-        assert (
-            tiles_per_chunk <= wave_size
-        ), f"a device-stitched chunk must fit one wave; {tiles_per_chunk} tiles against {wave_size} devices"
-        chunks_per_wave = wave_size // tiles_per_chunk
+        # A chunk with more tiles than devices (the 4:1 and 1:4 canvases on 4x8 have 33) decodes alone, over
+        # several waves whose gathered tiles all stay live until it is stitched.
+        chunks_per_wave = max(1, wave_size // tiles_per_chunk)
 
         decoder = self.decoder
         profile = self._profile
@@ -1035,44 +1034,50 @@ class MiniMaxH3Vae:
                 width,
             ), f"unit shape {(num_frames, height, width)} != decoder {decoder.latent_shape}"
 
-            mark = time.perf_counter()
-            wave = [unit.permute(0, 2, 3, 4, 1).reshape(1, num_frames * height * width, -1) for unit in units]
-            batch = torch.cat(wave + [wave[-1]] * (wave_size - len(wave)), dim=0)
-            profile["host_prep"] += time.perf_counter() - mark
+            gathered_waves = []
+            for wave_start in range(0, len(units), wave_size):
+                wave_units = units[wave_start : wave_start + wave_size]
+                mark = time.perf_counter()
+                wave = [unit.permute(0, 2, 3, 4, 1).reshape(1, num_frames * height * width, -1) for unit in wave_units]
+                batch = torch.cat(wave + [wave[-1]] * (wave_size - len(wave)), dim=0)
+                profile["host_prep"] += time.perf_counter() - mark
 
-            mark = time.perf_counter()
-            tokens = ttnn.from_torch(
-                batch,
-                dtype=ttnn.bfloat16,
-                device=self.mesh_device,
-                layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0),
-            )
-            profile["upload"] += time.perf_counter() - mark
+                mark = time.perf_counter()
+                tokens = ttnn.from_torch(
+                    batch,
+                    dtype=ttnn.bfloat16,
+                    device=self.mesh_device,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0),
+                )
+                profile["upload"] += time.perf_counter() - mark
 
-            mark = time.perf_counter()
-            decoded = decoder(tokens)
-            ttnn.deallocate(tokens)
-            # Row-major from here to the DMA. `unpatchify_device`'s rank-8 intermediate has trailing dims
-            # of 16, which a tiled reshape pads to 32x32 -- a 4x blowup for a view -- and the stitch's
-            # slices and concats land off tile boundaries on this grid's overlaps. One conversion here
-            # keeps every step after it on a fast path, `mesh_partition` included.
-            pixels = self._unpatchify(decoded, num_frames, height, width)
-            gathered = ttnn.all_gather(pixels, 0, cluster_axis=0, topology=ttnn.Topology.Ring)
-            ttnn.deallocate(pixels)
-            gathered = ttnn.all_gather(gathered, 0, cluster_axis=1, topology=ttnn.Topology.Ring)
-            elapsed = time.perf_counter() - mark
-            profile["device"] += elapsed
-            profile["waves"] += 1
-            profile["units"] += len(units)
+                mark = time.perf_counter()
+                decoded = decoder(tokens)
+                ttnn.deallocate(tokens)
+                # Row-major from here to the DMA. `unpatchify_device`'s rank-8 intermediate has trailing dims
+                # of 16, which a tiled reshape pads to 32x32 -- a 4x blowup for a view -- and the stitch's
+                # slices and concats land off tile boundaries on this grid's overlaps. One conversion here
+                # keeps every step after it on a fast path, `mesh_partition` included.
+                pixels = self._unpatchify(decoded, num_frames, height, width)
+                gathered = ttnn.all_gather(pixels, 0, cluster_axis=0, topology=ttnn.Topology.Ring)
+                ttnn.deallocate(pixels)
+                gathered = ttnn.all_gather(gathered, 0, cluster_axis=1, topology=ttnn.Topology.Ring)
+                gathered_waves.append(gathered)
+                elapsed = time.perf_counter() - mark
+                profile["device"] += elapsed
+                profile["waves"] += 1
+                profile["units"] += len(wave_units)
 
             # `ttnn.Shape` does not support slicing, so materialize it as a list once.
-            gathered_shape = list(gathered.shape)
+            gathered_shape = list(gathered_waves[0].shape)
 
             # The ROW_MAJOR blend mis-executes on bf16 tiles against its fp32 ramps, so cast each tile.
             def tile_at(offset: int, row: int, col: int) -> ttnn.Tensor:
-                index = position[offset + row * grid_cols + col]
-                tile = ttnn.slice(gathered, [index, 0, 0, 0, 0], [index + 1, *gathered_shape[1:]])
+                wave_index, unit = divmod(offset + row * grid_cols + col, wave_size)
+                index = position[unit]
+                source = gathered_waves[wave_index]
+                tile = ttnn.slice(source, [index, 0, 0, 0, 0], [index + 1, *gathered_shape[1:]])
                 return ttnn.typecast(tile, ttnn.float32)
 
             for chunk_index in range(len(group)):
@@ -1108,7 +1113,8 @@ class MiniMaxH3Vae:
                     mark = time.perf_counter()
                     canvases.append(pending.pop(0).result())
                     profile["readback_join"] += time.perf_counter() - mark
-            ttnn.deallocate(gathered)
+            for gathered in gathered_waves:
+                ttnn.deallocate(gathered)
         if pending:
             mark = time.perf_counter()
             canvases.extend(future.result() for future in pending)
