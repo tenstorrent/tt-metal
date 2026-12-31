@@ -129,19 +129,18 @@ Tensor unary_impl(
                           output_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), sharded_memory_config));
         const uint32_t l1_alignment =
             tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
-        if (!get_shard_specs(input_tensor.tensor_spec(), output_spec, l1_alignment).has_value() &&
-            !get_rm_page_units(input_tensor.tensor_spec(), output_spec).aligned) {
+        // A HEIGHT_SHARDED output wider than the row pads each row up to the shard width, so the pitch
+        // isn't DRAM-aligned on BH; detour even when page units look aligned (clean-multiple shards, #69720).
+        const bool hs_wider = ttnn::operations::data_movement::height_shard_wider_than_row(
+            sharded_memory_config, input_tensor.logical_shape()[-1]);
+        if (hs_wider || (!get_shard_specs(input_tensor.tensor_spec(), output_spec, l1_alignment).has_value() &&
+                         !get_rm_page_units(input_tensor.tensor_spec(), output_spec).aligned)) {
             const auto input_interleaved =
                 input_tensor.memory_config().is_sharded()
                     ? ttnn::to_memory_config(
                           input_tensor,
                           MemoryConfig(TensorMemoryLayout::INTERLEAVED, input_tensor.memory_config().buffer_type()))
                     : input_tensor;
-            // A HEIGHT_SHARDED output wider than the row pads each row up to the shard width, so the pitch
-            // isn't 64 B-aligned on BH; reshard it instead of writing it directly (#69720). sharded_memory_config
-            // holds the resolved (full-width for spec-less) output spec.
-            const bool hs_wider = ttnn::operations::data_movement::height_shard_wider_than_row(
-                sharded_memory_config, input_tensor.logical_shape()[-1]);
             const bool output_pages_by_row =
                 (!output_memory_config.is_sharded() ||
                  output_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) &&
@@ -160,11 +159,7 @@ Tensor unary_impl(
             if (output_pages_by_row) {
                 return interleaved;
             }
-            if (optional_output_tensor.has_value()) {
-                return ttnn::interleaved_to_sharded(
-                    interleaved, sharded_memory_config, std::nullopt, std::nullopt, optional_output_tensor);
-            }
-            return ttnn::to_memory_config(interleaved, sharded_memory_config);
+            return ttnn::to_memory_config(interleaved, sharded_memory_config, std::nullopt, optional_output_tensor);
         }
     }
 

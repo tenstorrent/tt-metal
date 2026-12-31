@@ -216,3 +216,50 @@ def test_row_major_height_wider_width_broadcast(device):
     b_t = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     out = ttnn.add(a_t, b_t, memory_config=_hs_wider_config())
     assert_close(a.double() + b.double(), ttnn.to_torch(out))
+
+
+@pytest.mark.parametrize("op", ["add", "relu", "add_scalar"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+def test_row_major_height_wider_aligned_pitch(device, op, dtype):
+    # shard width 128 is a clean multiple of row 64, so page units look aligned and the
+    # detour used to be skipped (#69720 Copilot review); still a wider-than-row write.
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    shape = (1, 1, 33, 64)
+    a = torch.randn(shape).to(torch_dtype)
+    b = torch.randn(shape).to(torch_dtype)
+    a_t = ttnn.from_torch(a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    b_t = ttnn.from_torch(b, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out_config = _hs_wider_config(h=11, w=128)
+    if op == "add":
+        out, expected = ttnn.add(a_t, b_t, memory_config=out_config), a.double() + b.double()
+    elif op == "relu":
+        out, expected = ttnn.relu(a_t, memory_config=out_config), torch.relu(a.double())
+    else:
+        out, expected = ttnn.add(a_t, 1.5, memory_config=out_config), a.double() + 1.5
+    assert_close(expected, ttnn.to_torch(out))
+
+
+def _run_prealloc_relu_wider(device, out_mem_config, out_dtype):
+    # Only unary supports a preallocated RM output; ttnn.add rejects it (binary.cpp:930).
+    torch.manual_seed(0)
+    shape = (1, 1, 33, 65)
+    a = torch.randn(shape, dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros(shape), dtype=out_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=out_mem_config
+    )
+    ttnn.relu(a_t, output_tensor=out)
+    assert_close(torch.relu(a.double()), ttnn.to_torch(out))
+
+
+def test_row_major_height_wider_prealloc_dtype_mismatch(device):
+    # bf16 input, fp32 preallocated wider-HS output, no output_dtype: the detour must carry
+    # the output dtype into the interleaved intermediate (#69720 Copilot review).
+    _run_prealloc_relu_wider(device, _hs_wider_config(), ttnn.float32)
+
+
+def test_row_major_height_wider_prealloc_unaligned_shard(device):
+    # shard width 81 -> 162 B rows are not L1-aligned; the detour must use the general copy
+    # fallback that accepts them instead of interleaved_to_sharded (#69720 Copilot review).
+    _run_prealloc_relu_wider(device, _hs_wider_config(w=81), ttnn.bfloat16)
