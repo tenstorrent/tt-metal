@@ -124,6 +124,9 @@ void update_row_max_values(
 // P = exp(scale * (score - max)) written over the whole rows x Sk_chunk_t score block, pass_tiles tiles
 // (in row-major order) per DST pass. Each row's sum of P is built in cb_cur_exp_sum[row] by the packer: the
 // row's first tile is packed normally, the rest with L1-accumulate on, which adds the tile onto the slot.
+// P is truncated to Tf32 in DEST, before both packs: the P @ V matmul reads P through SrcA/SrcB as Tf32, so the row
+// sum then adds exactly the weights the matmul uses. Summing the full FP32 P instead makes every row of O small by
+// about 2^-12 on average.
 template <uint32_t scaler_fp32, uint32_t scaler_bf16, uint32_t rows, uint32_t Sk_chunk_t, uint32_t pass_tiles>
 void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
     constexpr uint32_t total = rows * Sk_chunk_t;
@@ -144,7 +147,7 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
                 /* in0 tile_idx */ t0 + i,
                 /* in1 tile_idx (row) */ (t0 + i) / Sk_chunk_t,
                 /* dst_reg_idx */ i);
-            sdpa_exp_tile_scaled<scaler_fp32, scaler_bf16>(i);
+            sdpa_exp_tile_scaled<scaler_fp32, scaler_bf16, /* TRUNC_TF32 */ true>(i);
         }
         tile_regs_commit();
 
