@@ -196,15 +196,13 @@ extern "C" __attribute__((naked)) void enter_reset(void) {
     );
 }
 
+#if defined(ENABLE_2_ERISC_MODE)
 // Called by active_erisc-crt0 before it returns to base firmware
 void __attribute__((noinline)) on_erisc_exit() {
-#if defined(ENABLE_2_ERISC_MODE)
     mailboxes->ncrisc_halt.resume_addr = 0;
-#endif
     set_eth_fw_stage(ETH_FW_STAGE_BASE_FW);
 }
 
-#if defined(ENABLE_2_ERISC_MODE)
 // Resets this core and returns false. If the host resets it again, because a kernel hangs, this returns a second time,
 // with true, and the caller goes back to base firmware.
 bool __attribute__((noinline)) reset_erisc0() {
@@ -297,6 +295,7 @@ int __attribute__((noinline)) main(void) {
             // to reset its launch message read pointer.
             if (flag_disable[0] != 1) {
                 aerisc_ptp_trace_exit();
+                set_eth_fw_stage(ETH_FW_STAGE_BASE_FW);
                 return 0;
             } else if (go_message_signal == RUN_MSG_RESET_READ_PTR_FROM_HOST) {
                 // Host-driven (slow dispatch) read-pointer reset. The dispatcher-driven resets

@@ -403,8 +403,8 @@
 #define MEM_AERISC_VOID_LAUNCH_FLAG_SIZE 16
 
 #define MEM_AERISC_FIRMWARE_BASE (MEM_AERISC_VOID_LAUNCH_FLAG + MEM_AERISC_VOID_LAUNCH_FLAG_SIZE)
-// The end of the firmware region keeps the local memory (variables and stack) of the base firmware, which ERISC0 needs
-// to return to it after a reset. Programs never write here, so the host can still reset ERISC0 when a kernel hangs.
+// The end of the firmware region, where programs never write, keeps the local memory (variables and stack) of base
+// firmware. ERISC0 needs it to return to base firmware after a reset.
 #define MEM_AERISC_BASE_FW_STACK_SIZE 2048
 #define MEM_AERISC_BASE_FW_STATE_SIZE (MEM_ERISC_BASE_FW_LOCAL_SIZE + MEM_AERISC_BASE_FW_STACK_SIZE)
 #define MEM_AERISC_FIRMWARE_SIZE (MEM_ERISC_FIRMWARE_SIZE - MEM_AERISC_BASE_FW_STATE_SIZE)
