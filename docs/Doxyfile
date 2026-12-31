@@ -940,6 +940,7 @@ INPUT                  = tt_metal/hw/inc/api/compile_time_args.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/sqrt.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/rsqrt.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/elu.h \
+                         tt_metal/hw/inc/api/compute/elu_bw.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/relu.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/rsub.h \
                          tt_metal/hw/inc/api/compute/eltwise_unary/i0.h \

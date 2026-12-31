@@ -206,6 +206,7 @@ Activation functions
 
   relu_tile
   elu_tile
+  elu_bw_tile
   gelu_tile
   sigmoid_tile
   celu_tile
