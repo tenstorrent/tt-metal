@@ -26,18 +26,18 @@ def test_native_schedule(cfg, expect_error):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_stage(cfg, rank, expect_error):
-    count = FlashConfig.MAX_USERS
+    count = FlashConfig.MAX_TOKEN_SLOTS
     s = FlashStage.build(cfg, rank, forward_chunks=1, users=count)
     assert s.layout.layers == list(range(26 * rank, 26 * (rank + 1)))
     assert len(s.layout.dsa) == 6 and len(s.layout.gdp) == 20
     assert s.layout.layers[-1] in s.layout.gdp
     assert s.token_slots() == count
-    for width in (1, 4):
-        for users in (0, count + 1):
-            with expect_error(ValueError, f"1 to {count} user slots"):
+    for width, limit in ((1, count), (4, count - 1)):
+        for users in (0, limit + 1):
+            with expect_error(ValueError, f"1 to {limit} user slots"):
                 FlashStage.build(cfg, rank, forward_chunks=width, users=users)
-    packed = FlashStage.build(cfg, rank, forward_chunks=4, users=count)
-    assert packed.token_slots() == count + 1 and packed.layout.slots == count
+    packed = FlashStage.build(cfg, rank, forward_chunks=4, users=count - 1)
+    assert packed.token_slots() == count and packed.layout.slots == count - 1
     assert packed.for_width(4) is packed
     assert packed.for_width(1).layout is packed.layout
     assert packed.for_width(1).forward_chunks == 1

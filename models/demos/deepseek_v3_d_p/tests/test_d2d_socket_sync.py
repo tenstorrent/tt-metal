@@ -690,7 +690,7 @@ def test_d2d_stage_handoff():
     from models.demos.common.prefill.runners.stage_layout import StageLayout
 
     spec = get_case(runner.ADAPTER.name).STAGE
-    assert runner.FORWARD_CHUNKS in spec.widths
+    assert runner.FORWARD_CHUNKS in spec.slots
     assert runner.NUM_LAYERS == sum(spec.layers)
     hidden = runner.MODEL_CFG.EMB_SIZE
     if not ttnn.distributed_context_is_initialized():
@@ -712,7 +712,7 @@ def test_d2d_stage_handoff():
         inbound = runner.D2DBoundary(incoming)
         outbound = runner.D2DBoundary(outgoing)
         # Reuse credits and staging buffers with different metadata and bytes on every transfer.
-        slot = min(spec.slots - 1, 15)
+        slot = spec.slots[width] - 1
         batches = (
             [PrefillChunk(slot, 0, 2560) for slot in (1, 2, 3, 4)],
             [PrefillChunk(slot, 672, 3232), PrefillChunk(slot, 3232, 3297), PrefillChunk(0, 0, 123), EMPTY_CHUNK],

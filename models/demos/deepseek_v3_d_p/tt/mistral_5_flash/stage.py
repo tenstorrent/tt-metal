@@ -25,8 +25,9 @@ class FlashStage:
     def build(cls, config, rank, *, forward_chunks, users):
         if rank not in (0, 1) or forward_chunks not in (1, 4):
             raise ValueError("Expected rank 0 or 1 and F1/F4")
-        if not 1 <= users <= FlashConfig.MAX_USERS:
-            raise ValueError(f"Flash supports 1 to {FlashConfig.MAX_USERS} user slots")
+        max_users = FlashConfig.MAX_TOKEN_SLOTS - (forward_chunks == 4)
+        if not 1 <= users <= max_users:
+            raise ValueError(f"Flash F{forward_chunks} supports 1 to {max_users} user slots")
         if config["num_hidden_layers"] != FlashConfig.NUM_LAYERS or config["max_position_embeddings"] != DEPTH:
             raise ValueError("Unsupported Flash model")
         start = rank * LAYERS_PER_STAGE

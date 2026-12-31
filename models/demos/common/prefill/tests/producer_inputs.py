@@ -160,7 +160,7 @@ def configure_producer(monkeypatch, stage, checkpoint=None):
     """Match the reconnect client to the worker before submitting any runtime requests."""
     budget = int(os.environ["PREFILL_FORWARD_TOKENS_BUDGET"])
     width, tail = divmod(budget, int(stage.env()["PREFILL_CHUNK_SIZE"]))
-    if tail or width not in stage.widths:
+    if tail or width not in stage.slots:
         raise ValueError(f"Unexpected {stage.name} forward token budget")
     env = stage.env(width)
     for name in ("PREFILL_CHUNK_SIZE", "PREFILL_SP", "PREFILL_TP", "PREFILL_MAX_SEQ_LEN", "PREFILL_LAYER_ACK_D2H"):
@@ -182,7 +182,7 @@ def boundary_lengths(users):
 @contextmanager
 def stage_wire(name, width, users=None):
     case = get_case(name)
-    users = case.STAGE.slots if users is None else users
+    users = case.STAGE.slots[width] if users is None else users
     source = getattr(case, "CONFIG", None)
     with manifest_producer(
         case.STAGE.manifest(width),

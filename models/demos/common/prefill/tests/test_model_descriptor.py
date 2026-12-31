@@ -113,7 +113,7 @@ def _descriptor(stage, width, checkpoint):
 
     return model_descriptor.prefill_descriptor(
         model_id=str(checkpoint),
-        max_slots=stage.slots,
+        max_slots=stage.slots[width],
         kv_depth=1064960,
         num_layers=sum(stage.layers),
         page_tokens=32,
@@ -136,14 +136,14 @@ def test_worker_descriptor(tmp_path, expect_error, monkeypatch, stage):
     monkeypatch.setenv(model_descriptor.PATH_ENV, str(path))
     monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
     monkeypatch.setenv("PREFILL_H2D_SERVICE_ID", "dedicated")
-    for width in stage.widths:
+    for width in stage.slots:
         doc = _descriptor(stage, width, tmp_path)
         env = stage.env(width)
         for section, key, bad in (
             (None, "role", "decode"),
             (None, "schema_version", True),
             ("model", "id", "/wrong/snapshot"),
-            ("capacity", "max_slots", stage.slots + 1),
+            ("capacity", "max_slots", stage.slots[width] + 1),
             ("capacity", "max_slots", 0),
             ("capacity", "kv_depth", 1048576),
             ("kv", "layer_begin", 1),
@@ -172,7 +172,7 @@ def test_worker_reconnect(tmp_path, monkeypatch, expect_error, stage):
     from models.demos.common.prefill.runners import prefill_producer as producer
 
     path = tmp_path / "worker.json"
-    for width in stage.widths:
+    for width in stage.slots:
         doc = _descriptor(stage, width, tmp_path)
         path.write_text(json.dumps(doc))
         # The worker manifest is applied in another process. The producer cannot
@@ -194,11 +194,11 @@ def test_worker_reconnect(tmp_path, monkeypatch, expect_error, stage):
                 stale.setenv("PREFILL_H2D_SERVICE_ID", "replacement")
                 with expect_error(ValueError, "io.service_id"):
                     configure_producer(stale, stage)
-            doc["capacity"]["max_slots"] = stage.slots - 1
+            doc["capacity"]["max_slots"] = stage.slots[width] - 1
             path.write_text(json.dumps(doc))
             with expect_error(ValueError, "capacity.max_slots"):
                 configure_producer(env, stage)
-            doc["capacity"]["max_slots"] = stage.slots
+            doc["capacity"]["max_slots"] = stage.slots[width]
             doc["prefill"]["max_chunks_per_batch"] = 5 - width
             path.write_text(json.dumps(doc))
             with expect_error(ValueError, "live worker descriptor"):

@@ -29,7 +29,7 @@ from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
 from models.demos.common.prefill.runners.stage_layout import StageLayout
 from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case, stage_widths
 
 C, SP, F = 1024, 8, 4
 
@@ -995,18 +995,19 @@ def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
 
 
 @pytest.mark.parametrize(
-    "model,field", [(name, field) for name in TWO_STAGE_MODELS for field in (None, *get_case(name).OUTPUT_FIELDS)]
+    "model,width,field",
+    [(name, width, field) for name, width in stage_widths() for field in (None, *get_case(name).OUTPUT_FIELDS)],
 )
-def test_worker_output(model, field, monkeypatch, capsys, expect_error):
+def test_worker_output(model, width, field, monkeypatch, capsys, expect_error):
     """The adapter must fail the worker and report the same CI verdict on each bad output."""
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.deepseek_v3_d_p.tt.runners import output_check
 
     case = get_case(model)
-    extents = {case.STAGE.slots - 1: 1}
+    extents = {case.STAGE.slots[width] - 1: 1}
     if field is None:
         extents[0] = 2561  # A full chunk and a one-token continuation beside the last user slot.
-    state, slots, seen, expected, messages = case.worker_probe(monkeypatch, field, extents)
+    state, slots, seen, expected, messages = case.worker_probe(monkeypatch, field, extents, width)
     error = expect_error(RuntimeError, "are not finite") if field else nullcontext()
     with np.errstate(over="ignore"), error:
         get_adapter(model).check_output_finite(

@@ -288,7 +288,7 @@ def test_two_stage_cache_footprint(mesh_device, device_params, model, width, ran
     assert (kv.dtype, kv.layout) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
     assert kv.buffer_aligned_page_size() * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK == case.KV_RECORD_BYTES
     assert (index.dtype, index.layout, index.buffer_aligned_page_size()) == (ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088)
-    assert p.num_users == case.STAGE.slots
+    assert p.num_users == case.STAGE.slots[width]
     for tensor, shape, dtype, page in snapshots:
         assert (tuple(tensor.shape), tensor.dtype, tensor.buffer_aligned_page_size()) == (shape, dtype, page)
     addresses = {t.buffer_address() for t in [kv, index, *(row[0] for row in snapshots)]}

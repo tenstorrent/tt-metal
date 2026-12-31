@@ -21,7 +21,7 @@ NAME = "mistral_5_flash"
 STAGE = StageProfile(
     NAME,
     (26, 26),
-    slots=64,
+    slots={1: 78, 4: 77},
     planes=3,
     relay=True,
     verify=True,
@@ -29,7 +29,6 @@ STAGE = StageProfile(
     small_l1=12288,
     capacity=2,
     gate="DEVICE_FP32",
-    widths=(1, 4),
 )
 CONFIG = Path(__file__).resolve().parents[1] / NAME / "fixtures"
 fixture_config = partial(load_config, CONFIG)
@@ -170,10 +169,10 @@ def worker_state(monkeypatch, users):
 OUTPUT_FIELDS = ("key", "value", "index_key", "gdp_state", "conv_state")
 
 
-def worker_probe(monkeypatch, field, extents):
+def worker_probe(monkeypatch, field, extents, width):
     from models.demos.common.prefill.runners import prefill_producer
 
-    state, pages = worker_state(monkeypatch, STAGE.slots)
+    state, pages = worker_state(monkeypatch, STAGE.slots[width])
     if field in ("value", "key"):
         pages[0][0 if field == "value" else 256] = 0x7F  # E4M3 NaN
     if field == "index_key":
@@ -203,7 +202,7 @@ def worker_probe(monkeypatch, field, extents):
         f"Flash output {k} nonfinite_rows={int(k == field)} rows={totals.get(k,sum(extents.values()))}\n"
         for k in OUTPUT_FIELDS
     ]
-    return state, STAGE.slots + 1, seen, expected, messages
+    return state, STAGE.slots[width] + (width == 4), seen, expected, messages
 
 
 KV_HEAD_DIM = 512
@@ -216,10 +215,10 @@ CACHE_PARAMS = [STAGE.device_case(0, 2560, NAME, sum(STAGE.layers[:rank]), id=f"
 
 
 def table_cases(model):
-    for width in STAGE.widths:
+    for width in STAGE.slots:
         yield pytest.param(model, dict(users=2, depth=2592, width=width), id=f"{model}-f{width}")
         if os.getenv("M5_FULL_TABLE") == "1":
-            full = dict(users=STAGE.slots, depth=1048576, width=width)
+            full = dict(users=STAGE.slots[width], depth=1048576, width=width)
             yield pytest.param(model, full, marks=pytest.mark.timeout(1200), id=f"{model}-full-f{width}")
 
 
@@ -453,7 +452,7 @@ def dsa_layer(mesh, request, layer, extent=None, slots=1):
     ref = NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
     if extent is None:
-        stage = FlashStage.build(ref.cfg, layer // LAYERS_PER_STAGE, forward_chunks=1, users=STAGE.slots)
+        stage = FlashStage.build(ref.cfg, layer // LAYERS_PER_STAGE, forward_chunks=1, users=STAGE.slots[1])
     else:
         stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots), 1)
     block = stage.direct_mqa(mesh, ref.cfg, ref.w[layer], layer)
@@ -574,7 +573,7 @@ def reference_cases():
 
     for i in range(sum(STAGE.layers)):
         label = "family" if i in (0, 2, 3, 4, 26, 27, 28, 50) else "layer"
-        for width in STAGE.widths:
+        for width in STAGE.slots:
             yield STAGE.device_case(
                 recorded_layer,
                 i,

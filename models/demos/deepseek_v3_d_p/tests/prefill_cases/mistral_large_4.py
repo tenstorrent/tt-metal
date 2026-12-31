@@ -20,7 +20,7 @@ KV_RECORD_BYTES = 32 * 704
 STAGE = StageProfile(
     "mistral_large_4",
     (35, 37),
-    slots=5,
+    slots={1: 5},
     planes=1,
     relay=False,
     verify=False,
@@ -218,13 +218,13 @@ def claim_cache(source, directory, arch):
 OUTPUT_FIELDS = ("kv",)
 
 
-def worker_probe(monkeypatch, field, extents):
+def worker_probe(monkeypatch, field, extents, width):
     """Keep the last-layer selection and CI verdict real, simulating only device readback."""
     from types import SimpleNamespace
 
     from models.demos.deepseek_v3_d_p.tt.runners import output_check
 
-    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * STAGE.slots,)))
+    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * STAGE.slots[width],)))
 
     seen = []
 
@@ -234,7 +234,7 @@ def worker_probe(monkeypatch, field, extents):
 
     monkeypatch.setattr(output_check, "count_nonfinite_rows", count)
 
-    return SimpleNamespace(kvpe=kv), STAGE.slots, seen, [(True, 5, 6, extents)], ["cache_layer=5"]
+    return SimpleNamespace(kvpe=kv), STAGE.slots[width], seen, [(True, 5, 6, extents)], ["cache_layer=5"]
 
 
 def reference_cases():
