@@ -117,13 +117,11 @@ ALWI void bitwise_xor_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
 }
 
 #ifndef ARCH_QUASAR
-// The overloads below spell their parameters std::uint32_t. Each one takes three 32-bit integers, as the
-// legacy call of the same name does. The docs build (Breathe) tells two overloads apart only by how their
-// parameter types are written.
 // clang-format off
 /**
  * Performs element-wise computation of output = left & right, bit by bit, on the region *shape* of the tiles in
  * DST register. Out of place; any of the three indices may be the same tile.
+ * The indices come in the order of the legacy call: left, right, output.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  *
@@ -134,13 +132,13 @@ ALWI void bitwise_xor_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
  * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
  * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
  * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
- * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | left    | The index of the tile in DST REG of the first input       | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | right   | The index of the tile in DST REG of the second input      | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  */
 // clang-format on
 template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
-ALWI void bitwise_and_binary_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+ALWI void bitwise_and_binary_tile(std::uint32_t left, std::uint32_t right, std::uint32_t output) {
     MATH((llk::sfpu::BinaryBitwise::execute<llk::sfpu::BinaryBitwiseMode::And, format, DST_SYNC_MODE, shape, padding>(
         output, left, right)));
 }
@@ -149,6 +147,7 @@ ALWI void bitwise_and_binary_tile(std::uint32_t output, std::uint32_t left, std:
 /**
  * Performs element-wise computation of output = left | right, bit by bit, on the region *shape* of the tiles in
  * DST register. Out of place; any of the three indices may be the same tile.
+ * The indices come in the order of the legacy call: left, right, output.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  *
@@ -159,13 +158,13 @@ ALWI void bitwise_and_binary_tile(std::uint32_t output, std::uint32_t left, std:
  * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
  * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
  * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
- * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | left    | The index of the tile in DST REG of the first input       | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | right   | The index of the tile in DST REG of the second input      | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  */
 // clang-format on
 template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
-ALWI void bitwise_or_binary_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+ALWI void bitwise_or_binary_tile(std::uint32_t left, std::uint32_t right, std::uint32_t output) {
     MATH((llk::sfpu::BinaryBitwise::execute<llk::sfpu::BinaryBitwiseMode::Or, format, DST_SYNC_MODE, shape, padding>(
         output, left, right)));
 }
@@ -174,6 +173,7 @@ ALWI void bitwise_or_binary_tile(std::uint32_t output, std::uint32_t left, std::
 /**
  * Performs element-wise computation of output = left ^ right, bit by bit, on the region *shape* of the tiles in
  * DST register. Out of place; any of the three indices may be the same tile.
+ * The indices come in the order of the legacy call: left, right, output.
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  *
@@ -184,13 +184,13 @@ ALWI void bitwise_or_binary_tile(std::uint32_t output, std::uint32_t left, std::
  * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
  * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
  * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
- * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | left    | The index of the tile in DST REG of the first input       | uint32_t        | Must be less than the acquired size of DST REG | True     |
  * | Function   | right   | The index of the tile in DST REG of the second input      | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
  */
 // clang-format on
 template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
-ALWI void bitwise_xor_binary_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+ALWI void bitwise_xor_binary_tile(std::uint32_t left, std::uint32_t right, std::uint32_t output) {
     MATH((llk::sfpu::BinaryBitwise::execute<llk::sfpu::BinaryBitwiseMode::Xor, format, DST_SYNC_MODE, shape, padding>(
         output, left, right)));
 }
