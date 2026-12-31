@@ -602,3 +602,6 @@ def test_create_system_mesh_table_deprecation_warning(monkeypatch):
     )
     with pytest.warns(FutureWarning, match=r"ttnn\.distributed\.distributed\.create_system_mesh_table\(env\)"):
         dist_mod.create_system_mesh_table()
+
+    assert ".. deprecated:: 0.86" in (ttnn.open_device.__doc__ or "")
+    assert ".. deprecated:: 0.86" in (ttnn.create_mesh_device.__doc__ or "")

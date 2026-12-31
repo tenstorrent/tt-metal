@@ -848,6 +848,10 @@ def create_mesh_device(
     create_mesh_device(*args, **kwargs) -> ttnn.MeshDevice
 
     Context manager for opening and closing a device.
+
+    .. deprecated:: 0.86
+       A call without ``env``, and with it the ``dispatch_core_config`` argument. Pass a ``ttnn.MetalEnv`` as ``env``
+       instead, with ``dispatch_core_type`` and ``dispatch_core_axis``.
     """
     # Warns here rather than in the generator, which runs from contextlib's frames instead of the caller's.
     _validate_open_mesh_device_args(env, dispatch_core_config, dispatch_core_type, dispatch_core_axis)

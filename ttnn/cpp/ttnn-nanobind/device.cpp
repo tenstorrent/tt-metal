@@ -106,6 +106,10 @@ void ttnn_device(nb::module_& mod) {
                 >>> device = ttnn.open_device(device_id=device_id)
                 >>> print(device)
                 <ttnn._ttnn.device.Device object at 0x7fbac5bfc1b0>
+
+            .. deprecated:: 0.86
+               Use ``ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)`` with a
+               ``ttnn.MetalEnv`` instead.
         )doc");
 
     mod.def(
